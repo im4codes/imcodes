@@ -72,7 +72,7 @@ adminRoutes.post('/users/:id/approve', async (c) => {
   let txResult:
     | { kind: 'not_found' }
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
-    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'deny'; status: 400 | 403 | 404 | 409 | 503; error: string; reason?: string }
     | { kind: 'ok'; previousStatus: string };
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
@@ -91,7 +91,7 @@ adminRoutes.post('/users/:id/approve', async (c) => {
           return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
         }
         if (dispatch.outcome === 'deny') {
-          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error, reason: dispatch.reason };
         }
       }
       // Approving / enabling restores the STATUS and nothing else: the API keys and sessions a disable ended stay ended
@@ -111,7 +111,9 @@ adminRoutes.post('/users/:id/approve', async (c) => {
   }
 
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
-  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'deny') {
+    return c.json(txResult.reason ? { error: txResult.error, reason: txResult.reason } : { error: txResult.error }, txResult.status);
+  }
   if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
 
   await logAudit({ userId: adminUserId, action: 'admin.approve_user', ip, details: { targetId, previousStatus: txResult.previousStatus } }, c.env.DB);
@@ -130,7 +132,7 @@ adminRoutes.post('/users/:id/disable', async (c) => {
     | { kind: 'cannot_disable_admin' }
     | { kind: 'last_admin' }
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
-    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'deny'; status: 400 | 403 | 404 | 409 | 503; error: string; reason?: string }
     | { kind: 'ok'; previousStatus: string; ended: Awaited<ReturnType<typeof disableUserEndingSessionsTx>> };
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
@@ -154,7 +156,7 @@ adminRoutes.post('/users/:id/disable', async (c) => {
           return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
         }
         if (dispatch.outcome === 'deny') {
-          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error, reason: dispatch.reason };
         }
       }
       const ended = await disableUserEndingSessionsTx(tx, targetId, Date.now());
@@ -174,7 +176,9 @@ adminRoutes.post('/users/:id/disable', async (c) => {
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
   if (txResult.kind === 'cannot_disable_admin') return c.json({ error: 'cannot_disable_admin' }, 403);
   if (txResult.kind === 'last_admin') return c.json({ error: 'last_admin' }, 403);
-  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'deny') {
+    return c.json(txResult.reason ? { error: txResult.error, reason: txResult.reason } : { error: txResult.error }, txResult.status);
+  }
   if (txResult.kind === 'handled') {
     await revokeAccountEverywhere(c.env.DB, targetId, { kind: 'disable', notifyPg: false }).catch(() => undefined);
     return c.json(txResult.body, txResult.status as 200);
@@ -205,7 +209,7 @@ adminRoutes.delete('/users/:id', async (c) => {
     | { kind: 'cannot_delete_admin' }
     | { kind: 'last_admin' }
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
-    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'deny'; status: 400 | 403 | 404 | 409 | 503; error: string; reason?: string }
     | { kind: 'ok' };
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
@@ -229,7 +233,7 @@ adminRoutes.delete('/users/:id', async (c) => {
           return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
         }
         if (dispatch.outcome === 'deny') {
-          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error, reason: dispatch.reason };
         }
       }
       await deleteUser(tx, targetId);
@@ -249,7 +253,9 @@ adminRoutes.delete('/users/:id', async (c) => {
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
   if (txResult.kind === 'cannot_delete_admin') return c.json({ error: 'cannot_delete_admin' }, 403);
   if (txResult.kind === 'last_admin') return c.json({ error: 'last_admin' }, 403);
-  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'deny') {
+    return c.json(txResult.reason ? { error: txResult.error, reason: txResult.reason } : { error: txResult.error }, txResult.status);
+  }
   if (txResult.kind === 'handled') {
     await revokeAccountEverywhere(c.env.DB, targetId, { kind: 'delete' }).catch(() => undefined);
     return c.json(txResult.body, txResult.status as 200);

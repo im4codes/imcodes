@@ -1,4 +1,5 @@
 import type { Database } from './client.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { isActorAndServerOwnerActive } from '../security/user-status.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
@@ -272,10 +273,34 @@ export async function listManagedShares(db: Database, serverId: string): Promise
 }
 
 export async function listActiveSharesForUser(db: Database, userId: string, now: number): Promise<ShareRow[]> {
-  return mapShareRows(await db.query<DbShareRow>(
+  const rows = mapShareRows(await db.query<DbShareRow>(
     allSharesSql(`WHERE target_user_id = $2 AND ${ACTIVE_SQL} ORDER BY created_at ASC`),
     [now, userId],
   ));
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.authorizeServerShareInTx || rows.length === 0) {
+    return rows;
+  }
+  const authorizeShare = plugin.authorizeServerShareInTx.bind(plugin);
+  const serverIds = [...new Set(rows.map((r) => r.serverId))];
+  const allowedServers = new Set<string>();
+  await Promise.all(serverIds.map(async (serverId) => {
+    const serverRow = await db.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [serverId]);
+    if (!serverRow) return;
+    const decision = await authorizeShare(db, {
+      kind: 'tab_share',
+      stage: 'redeem',
+      actorUserId: userId,
+      serverId,
+      serverOwnerUserId: serverRow.user_id,
+      targetUserId: userId,
+      shareMode: 'user',
+    });
+    if (decision.allowed) {
+      allowedServers.add(serverId);
+    }
+  }));
+  return rows.filter((r) => allowedServers.has(r.serverId));
 }
 
 export async function getShareById(db: Database, serverId: string, shareId: string): Promise<ShareRow | null> {
@@ -293,6 +318,24 @@ export async function resolveEffectiveShareCoverage(
   if (!await targetExists(db, params.target)) return null;
   // A disabled grantee operates nothing, and a server whose owner is disabled is out of service for everyone it was shared with.
   if (!await isActorAndServerOwnerActive(db, params.userId, params.target.serverId)) return null;
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.authorizeServerShareInTx) {
+    const serverRow = await db.queryOne<{ user_id: string }>(
+      'SELECT user_id FROM servers WHERE id = $1',
+      [params.target.serverId],
+    );
+    if (!serverRow) return null;
+    const decision = await plugin.authorizeServerShareInTx(db, {
+      kind: 'tab_share',
+      stage: 'redeem',
+      actorUserId: params.userId,
+      serverId: params.target.serverId,
+      serverOwnerUserId: serverRow.user_id,
+      targetUserId: params.userId,
+      shareMode: 'user',
+    });
+    if (!decision.allowed) return null;
+  }
   const rows = await coveringShareRows(db, params.userId, params.target, params.now);
   if (rows.length === 0) return null;
   const grants: ShareGrantLike[] = rows.map((row) => ({

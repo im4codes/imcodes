@@ -18,6 +18,7 @@ import {
   UNATTENDED_PASSWORD_MUTATION_ERROR,
   UNATTENDED_PASSWORD_PUBLIC_RATE_LIMITED,
   UnattendedPasswordMutationError,
+  UnattendedPasswordPolicyDeniedError,
   createServerUnattendedPasswordPepperRing,
   mutateUnattendedPassword,
   selectUnattendedPasswordServerSecret,
@@ -64,6 +65,9 @@ remoteDesktopUnattendedPasswordRoutes.post('/remote-desktop/unattended-password'
     if (!used.ok) return c.json({ error: UNATTENDED_PASSWORD_MUTATION_ERROR.STEP_UP }, 403);
     return c.json({ ...used.result, replayed: used.replayed });
   } catch (error) {
+    if (error instanceof UnattendedPasswordPolicyDeniedError) {
+      return c.json(error.reason ? { error: error.code, reason: error.reason } : { error: error.code }, error.status);
+    }
     if (error instanceof UnattendedPasswordMutationError) {
       const status = error.code === UNATTENDED_PASSWORD_MUTATION_ERROR.NOT_OWNER ? 403 : 409;
       return c.json({ error: error.code }, status);
@@ -97,6 +101,7 @@ export function createRemoteDesktopUnattendedPasswordPublicRoutes(
         password: parsed.password,
         browserPublicKeySpki: parsed.browserPublicKeySpki,
         browserKeyThumbprint: parsed.browserKeyThumbprint,
+        actorUserId: auth.session.userId,
         source: (c.get('clientIp' as never) as string | undefined) ?? 'unknown',
         now: Date.now(),
         onRefusal: (reason) => { refusal = reason; },

@@ -5,6 +5,12 @@ import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { randomHex, signJwt } from '../security/crypto.js';
 import { requireAuth, resolveServerMembershipRole } from '../security/authorization.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
@@ -525,18 +531,57 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
   const target = await normalizeExistingShareTarget(c.env.DB, parsed.data.target as ShareTargetInput);
   if (!target) return c.json({ error: 'invalid_body', reason: 'share-target-unavailable' }, 400);
 
-  let share: Awaited<ReturnType<typeof createOrUpdateShare>>;
+  let txResult:
+    | { kind: 'ok'; share: Awaited<ReturnType<typeof createOrUpdateShare>> }
+    | { kind: 'target_unavailable' }
+    | { kind: 'denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string };
   try {
-    // One upsert changes role/expiry/grant together; POST omission revokes a prior grant.
-    share = await createOrUpdateShare(c.env.DB, {
-      id: randomHex(16), target, targetUserId, role: parsed.data.role as ShareRole,
-      createdBy: userId, expiresAt: parsed.data.expiresAt ?? null,
-      execGranted: parsed.data.execGranted, now,
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      if (plugin?.authorizeServerShareInTx) {
+        await assertEnterpriseSchemaGuardInTx(tx, plugin);
+        const serverRow = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [serverId]);
+        if (!serverRow) {
+          return { kind: 'target_unavailable' as const };
+        }
+        const policy = await plugin.authorizeServerShareInTx(tx, {
+          kind: 'tab_share',
+          stage: 'grant',
+          actorUserId: userId,
+          serverId,
+          serverOwnerUserId: serverRow.user_id,
+          targetUserId,
+          shareMode: 'user',
+        });
+        if (!policy.allowed) {
+          return { kind: 'denied' as const, status: policy.status, error: policy.error, reason: policy.reason };
+        }
+      }
+      // One upsert changes role/expiry/grant together; POST omission revokes a prior grant.
+      const created = await createOrUpdateShare(tx, {
+        id: randomHex(16), target, targetUserId, role: parsed.data.role as ShareRole,
+        createdBy: userId, expiresAt: parsed.data.expiresAt ?? null,
+        execGranted: parsed.data.execGranted, now,
+      });
+      return { kind: 'ok' as const, share: created };
     });
   } catch (error) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(error);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
     if (error instanceof InvalidShareExecGrantError) return c.json({ error: 'invalid_body', reason: error.message }, 400);
     throw error;
   }
+  if (txResult.kind === 'target_unavailable') {
+    return c.json({ error: 'invalid_body', reason: 'share-target-unavailable' }, 400);
+  }
+  if (txResult.kind === 'denied') {
+    // Anti-enumeration parity: map cross-tenant user-target denials (400/404) to the exact same payload as unknown user (line 510).
+    if (txResult.status === 400 || txResult.status === 404) {
+      return c.json({ error: 'invalid_body', reason: txResult.reason ?? 'target_user_unavailable' }, 400);
+    }
+    return c.json(txResult.reason ? { error: txResult.error, reason: txResult.reason } : { error: txResult.error }, txResult.status);
+  }
+  const share = txResult.share;
   const wantsExecGrant = share.execGranted;
   await auditShareLifecycle(c, {
     actionType: share.createdAt === now ? 'share.create' : 'share.update',

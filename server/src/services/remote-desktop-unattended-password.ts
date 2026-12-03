@@ -16,6 +16,10 @@ import {
 } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { Database } from '../db/client.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+} from '../enterprise-host.js';
 import { hashPassword, verifyPassword } from '../security/crypto.js';
 import {
   REMOTE_DESKTOP_ACCESS_LIMITS,
@@ -1013,6 +1017,21 @@ export async function applyUnattendedPasswordMutationTx(
   if (host.owner_user_id !== input.accountSession.userId) {
     throw new UnattendedPasswordMutationError(UNATTENDED_PASSWORD_MUTATION_ERROR.NOT_OWNER);
   }
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.authorizeServerShareInTx) {
+    await assertEnterpriseSchemaGuardInTx(tx, plugin);
+    const decision = await plugin.authorizeServerShareInTx(tx, {
+      kind: 'remote_desktop_unattended',
+      stage: 'grant',
+      actorUserId: input.accountSession.userId,
+      hostId: host.id,
+      serverOwnerUserId: host.owner_user_id,
+      shareMode: input.mutation.action === 'disable' ? 'disable' : 'unattended',
+    });
+    if (!decision.allowed) {
+      throw new UnattendedPasswordPolicyDeniedError(decision.status, decision.error, decision.reason);
+    }
+  }
   await requireShieldedEpochTx(tx, {
     hostId: host.id,
     epochId: input.privacyEpoch.epochId,
@@ -1223,6 +1242,17 @@ export async function isUnattendedPasswordGenerationCurrent(input: {
     && row.generation === input.generation;
 }
 
+export class UnattendedPasswordPolicyDeniedError extends Error {
+  constructor(
+    readonly status: 400 | 403 | 404 | 409,
+    readonly code: string,
+    readonly reason?: string,
+  ) {
+    super(code);
+    this.name = 'UnattendedPasswordPolicyDeniedError';
+  }
+}
+
 export interface UnattendedPasswordControlBootstrapIssuer {
   /**
    * Implementations must recheck the exact credential generation in the same
@@ -1236,6 +1266,7 @@ export interface UnattendedPasswordControlBootstrapIssuer {
     credentialGeneration: number;
     browserPublicKeySpki: string;
     browserKeyThumbprint: string;
+    actorUserId?: string | null;
     now: number;
   }): Promise<ProofSuccess | null>;
 }
@@ -1309,6 +1340,7 @@ export class RemoteDesktopUnattendedPasswordProofService {
     password: string;
     browserPublicKeySpki: string;
     browserKeyThumbprint: string;
+    actorUserId?: string | null;
     source: string;
     now: number;
     onRefusal?: (reason: UnattendedPasswordProofRefusal) => void;
@@ -1338,6 +1370,7 @@ export class RemoteDesktopUnattendedPasswordProofService {
       credentialGeneration: verified.generation,
       browserPublicKeySpki: input.browserPublicKeySpki,
       browserKeyThumbprint: input.browserKeyThumbprint,
+      ...(input.actorUserId !== undefined ? { actorUserId: input.actorUserId } : {}),
       now: input.now,
     });
     if (!issued

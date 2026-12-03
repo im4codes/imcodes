@@ -25,6 +25,10 @@ import { isUserActive } from '../security/user-status.js';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+} from '../enterprise-host.js';
+import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_LINK_KIND,
   REMOTE_DESKTOP_LINK_USE_POLICY,
@@ -75,6 +79,42 @@ export class LinkAuthorityError extends Error {
   constructor(readonly refusal: LinkRefusal) {
     super(refusal);
     this.name = 'LinkAuthorityError';
+  }
+}
+
+export class LinkPolicyDeniedError extends Error {
+  constructor(
+    readonly status: 400 | 403 | 404 | 409,
+    readonly code: string,
+    readonly reason?: string,
+  ) {
+    super(code);
+    this.name = 'LinkPolicyDeniedError';
+  }
+}
+
+async function assertGuestLinkPolicyInTx(
+  tx: Database,
+  params: {
+    actorUserId: string;
+    hostId: string;
+    serverOwnerUserId: string;
+    shareMode: string;
+  },
+): Promise<void> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.authorizeServerShareInTx) return;
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  const decision = await plugin.authorizeServerShareInTx(tx, {
+    kind: 'remote_desktop_guest',
+    stage: 'grant',
+    actorUserId: params.actorUserId,
+    hostId: params.hostId,
+    serverOwnerUserId: params.serverOwnerUserId,
+    shareMode: params.shareMode,
+  });
+  if (!decision.allowed) {
+    throw new LinkPolicyDeniedError(decision.status, decision.error, decision.reason);
   }
 }
 
@@ -273,6 +313,12 @@ export async function createGuestLink(
     // The barrier must be authoritative at the moment of commit, not merely
     // at the moment the client opened its dialog.
     await requirePrivacyTx(tx, input.hostId, input.privacy);
+    await assertGuestLinkPolicyInTx(tx, {
+      actorUserId: input.ownerUserId,
+      hostId: input.hostId,
+      serverOwnerUserId: input.ownerUserId,
+      shareMode: input.kind,
+    });
 
     const existing = await findExistingCreateTx(tx, input, policyHash);
     if (existing) return { link: existing, replayed: true };
@@ -534,6 +580,12 @@ export async function mutateGuestLink(
         durationMs: row.expires_at === null ? undefined : Math.max(1, row.expires_at - row.created_at),
         label: row.label,
       };
+      await assertGuestLinkPolicyInTx(tx, {
+        actorUserId: input.ownerUserId,
+        hostId: input.hostId,
+        serverOwnerUserId: input.ownerUserId,
+        shareMode: input.mutation === REMOTE_DESKTOP_LINK_MUTATION.REVOKE ? 'revoke' : current.kind,
+      });
 
       const applied = await applyMutationTx(tx, { input, row, current });
       const updated = await tx.queryOne<LinkRow>(

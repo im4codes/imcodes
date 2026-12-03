@@ -4,7 +4,7 @@ import { Cron } from 'croner';
 import { z } from 'zod';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
-import type { DbCronJob } from '../db/queries.js';
+import type { DbCronJob, DbSubSession } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { resolveHttpShareAccessForCoveredSession, resolveServerMemberAccessOrShareDeny } from './share-http-auth.js';
@@ -541,12 +541,112 @@ function cronPayloadRoleRefs(payload: {
   return [...refs];
 }
 
+async function batchResolveSessionProjectsByServer(
+  db: Database,
+  rows: ReadonlyArray<{ server_id: string; project_name?: string | null; target_session_name: string | null }>,
+  parsedPayloads: ReadonlyArray<{ targetRole?: string | null; targetSessionName?: string | null; action?: z.infer<typeof cronActionSchema> }>,
+  scope: CronScope,
+): Promise<Map<string, Map<string, string | null>>> {
+  const byServer = new Map<string, Map<string, string | null>>();
+  if (rows.length === 0 || !scope.shared || scope.sharedTargetKind === 'server' || scope.sharedTargetKind === 'subsession' || !scope.projectName) {
+    return byServer;
+  }
+
+  const refsByServer = new Map<string, Set<string>>();
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    if (row.project_name !== scope.projectName) continue;
+    const payload = parsedPayloads[i]!;
+    let set = refsByServer.get(row.server_id);
+    const addRef = (sessionName: string | null | undefined) => {
+      if (!sessionName) return;
+      if (!set) {
+        set = new Set<string>();
+        refsByServer.set(row.server_id, set);
+      }
+      set.add(sessionName);
+    };
+    addRef(payload.targetSessionName);
+    for (const ref of cronPayloadSessionRefs(payload)) {
+      addRef(ref);
+    }
+  }
+
+  for (const [serverId, sessionNames] of refsByServer) {
+    const resolved = new Map<string, string | null>();
+    byServer.set(serverId, resolved);
+    const subTargets = new Map<string, string>(); // sessionName -> subSessionId
+    const mainNames = new Set<string>();
+    for (const sessionName of sessionNames) {
+      const target = shareTargetFromSessionName(serverId, sessionName);
+      if (!target) {
+        resolved.set(sessionName, null);
+        continue;
+      }
+      if (target.kind === 'subsession') {
+        subTargets.set(sessionName, target.subSessionId);
+      } else if (target.kind === 'main') {
+        mainNames.add(target.sessionName);
+      } else {
+        resolved.set(sessionName, null);
+      }
+    }
+
+    const activeSubsById = new Map<string, DbSubSession>();
+    const uniqueSubIds = [...new Set(subTargets.values())];
+    if (uniqueSubIds.length > 0) {
+      const placeholders = uniqueSubIds.map((_, idx) => `$${idx + 2}`).join(', ');
+      const subRows = await db.query<DbSubSession>(
+        `SELECT * FROM sub_sessions WHERE server_id = $1 AND id IN (${placeholders})`,
+        [serverId, ...uniqueSubIds],
+      );
+      for (const child of subRows) {
+        if (child.closed_at === null && !isExecutionCloneRow(child) && child.parent_session) {
+          activeSubsById.set(child.id, child);
+          mainNames.add(child.parent_session);
+        }
+      }
+    }
+
+    const mainProjectMap = new Map<string, string>();
+    const uniqueMainNames = [...mainNames];
+    if (uniqueMainNames.length > 0) {
+      const placeholders = uniqueMainNames.map((_, idx) => `$${idx + 2}`).join(', ');
+      const sessionRows = await db.query<{ name: string; project_name: string }>(
+        `SELECT name, project_name FROM sessions WHERE server_id = $1 AND name IN (${placeholders})`,
+        [serverId, ...uniqueMainNames],
+      );
+      for (const row of sessionRows) {
+        mainProjectMap.set(row.name, row.project_name);
+      }
+    }
+
+    for (const sessionName of sessionNames) {
+      if (resolved.has(sessionName)) continue;
+      const subId = subTargets.get(sessionName);
+      if (subId !== undefined) {
+        const child = activeSubsById.get(subId);
+        resolved.set(sessionName, child?.parent_session ? (mainProjectMap.get(child.parent_session) ?? null) : null);
+      } else {
+        resolved.set(sessionName, mainProjectMap.get(sessionName) ?? null);
+      }
+    }
+  }
+
+  return byServer;
+}
+
 async function sessionBelongsToProject(
   db: Database,
   serverId: string,
   sessionName: string,
   projectName: string,
+  resolvedSessionsByServer?: ReadonlyMap<string, ReadonlyMap<string, string | null>>,
 ): Promise<boolean> {
+  const preResolved = resolvedSessionsByServer?.get(serverId);
+  if (preResolved && preResolved.has(sessionName)) {
+    return preResolved.get(sessionName) === projectName;
+  }
   const target = shareTargetFromSessionName(serverId, sessionName);
   if (!target) return false;
   if (target.kind === 'subsession') {
@@ -577,6 +677,7 @@ async function cronScopeCoversPayload(
   payload: { targetRole?: string | null; targetSessionName?: string | null; action?: z.infer<typeof cronActionSchema> },
   pinnedSessionName?: string | null,
   db: Database = c.env.DB,
+  resolvedSessionsByServer?: ReadonlyMap<string, ReadonlyMap<string, string | null>>,
 ): Promise<boolean> {
   if (pinnedSessionName && !pinnedSessionCoversPayload(pinnedSessionName, payload)) {
     return false;
@@ -613,7 +714,7 @@ async function cronScopeCoversPayload(
   }
 
   if (payload.targetSessionName) {
-    if (!await sessionBelongsToProject(db, serverId, payload.targetSessionName, scope.projectName)) {
+    if (!await sessionBelongsToProject(db, serverId, payload.targetSessionName, scope.projectName, resolvedSessionsByServer)) {
       return false;
     }
   } else if (payload.targetRole) {
@@ -627,7 +728,7 @@ async function cronScopeCoversPayload(
 
   const sessionRefs = cronPayloadSessionRefs(payload);
   for (const name of sessionRefs) {
-    if (!await sessionBelongsToProject(db, serverId, name, scope.projectName)) {
+    if (!await sessionBelongsToProject(db, serverId, name, scope.projectName, resolvedSessionsByServer)) {
       return false;
     }
   }
@@ -693,15 +794,25 @@ async function filterCronRowsForSharedScope<T extends {
   action: string;
 }>(c: Context<CronRouteEnv>, scope: CronScope, rows: T[], pinnedSessionName?: string | null): Promise<T[]> {
   if (!scope.shared && !pinnedSessionName) return rows;
+  if (rows.length === 0) return [];
   if (scope.shared && scope.sharedTargetKind !== 'server' && !scope.projectName) return [];
-  const checks = await Promise.all(rows.map(async (row) => {
+  const payloads = rows.map((row) => ({
+    targetRole: row.target_role,
+    targetSessionName: row.target_session_name,
+    action: parsePersistedCronAction(row.action).action,
+  }));
+  const resolvedSessionsByServer = await batchResolveSessionProjectsByServer(c.env.DB, rows, payloads, scope);
+  const checks = await Promise.all(rows.map(async (row, index) => {
     if (scope.shared && scope.sharedTargetKind !== 'server' && row.project_name !== scope.projectName) return false;
-    const action = parsePersistedCronAction(row.action).action;
-    return await cronScopeCoversPayload(c, row.server_id, scope, {
-      targetRole: row.target_role,
-      targetSessionName: row.target_session_name,
-      action,
-    }, pinnedSessionName);
+    return await cronScopeCoversPayload(
+      c,
+      row.server_id,
+      scope,
+      payloads[index]!,
+      pinnedSessionName,
+      c.env.DB,
+      resolvedSessionsByServer,
+    );
   }));
   return rows.filter((_, index) => checks[index]);
 }

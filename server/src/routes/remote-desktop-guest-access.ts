@@ -35,6 +35,7 @@ import {
 import {
   LINK_REFUSAL,
   LinkAuthorityError,
+  LinkPolicyDeniedError,
   createGuestLink,
   listOwnerLinks,
   mutateGuestLink,
@@ -277,6 +278,9 @@ function presentOwnerLink(link: OwnerLinkView): Record<string, unknown> {
 }
 
 function mapOwnerError(c: Context<RouteEnv>, error: unknown): Response | null {
+  if (error instanceof LinkPolicyDeniedError) {
+    return c.json(error.reason ? { error: error.code, reason: error.reason } : { error: error.code }, error.status);
+  }
   if (error instanceof LinkAuthorityError) {
     if (error.refusal === LINK_REFUSAL.INVALID) return c.json({ error: 'request_invalid' }, 400);
     if (error.refusal === LINK_REFUSAL.UNAUTHORIZED || error.refusal === LINK_REFUSAL.NOT_FOUND) {
@@ -335,6 +339,7 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/resolve', async (c) =
   const endpointEligible = createPostgresRemoteDesktopEndpointEligibility({ db: c.env.DB });
   const result = await resolveLinkProof(c.env.DB, {
     proof: parsed.value,
+    actorUserId: auth.session.userId,
     now: Date.now(),
     fullEndpointEligible: endpointEligible,
     endpointEligible,

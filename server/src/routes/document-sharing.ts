@@ -6,6 +6,12 @@ import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { authFailureResponse, requireAuth, resolveAuthOutcome, resolveServerMembershipRole } from '../security/authorization.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
 import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import { createUser, getUserByPlatformId, upsertPlatformIdentity } from '../db/queries.js';
@@ -279,22 +285,58 @@ documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): P
   }
 
   try {
-    const { share: createdShare, rawShareToken } = await createDocumentShare(c.env.DB, {
-      serverId,
-      targetKind,
-      targetPath: normPath,
-      label,
-      shareMode,
-      targetUserId: resolvedTargetUserId,
-      targetTeamId: matchedGroup?.id ?? null,
-      participantLabel,
-      accessCode,
-      deviceLockEnabled,
-      role,
-      allowDownload,
-      createdBy: userId,
-      expiresAt,
+    const txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      if (plugin?.authorizeServerShareInTx) {
+        await assertEnterpriseSchemaGuardInTx(tx, plugin);
+        const serverRow = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [serverId]);
+        if (!serverRow) {
+          return { kind: 'denied' as const, status: 404 as const, error: 'server_not_found' };
+        }
+        const policy = await plugin.authorizeServerShareInTx(tx, {
+          kind: 'daemon_doc_share',
+          stage: 'grant',
+          actorUserId: userId,
+          serverId,
+          serverOwnerUserId: serverRow.user_id,
+          targetUserId: resolvedTargetUserId ?? null,
+          shareMode,
+        });
+        if (!policy.allowed) {
+          if (shareMode === 'user' && (policy.status === 404 || policy.status === 400)) {
+            return { kind: 'denied' as const, status: 404 as const, error: 'target_user_not_found' };
+          }
+          return { kind: 'denied' as const, status: policy.status, error: policy.error, reason: policy.reason };
+        }
+      }
+
+      const created = await createDocumentShare(tx, {
+        serverId,
+        targetKind,
+        targetPath: normPath,
+        label,
+        shareMode,
+        targetUserId: resolvedTargetUserId,
+        targetTeamId: matchedGroup?.id ?? null,
+        participantLabel,
+        accessCode,
+        deviceLockEnabled,
+        role,
+        allowDownload,
+        createdBy: userId,
+        expiresAt,
+      });
+      return { kind: 'ok' as const, ...created };
     });
+
+    if (txResult.kind === 'denied') {
+      return c.json(
+        txResult.reason ? { error: txResult.error, reason: txResult.reason } : { error: txResult.error },
+        txResult.status,
+      );
+    }
+
+    const { share: createdShare, rawShareToken } = txResult;
     const share = matchedGroup
       ? { ...createdShare, targetTeamId: matchedGroup.id, targetTeamName: matchedGroup.name }
       : createdShare;
@@ -313,6 +355,8 @@ documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): P
       201,
     );
   } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
     const msg = err instanceof Error ? err.message : String(err);
     return c.json({ error: msg }, 400);
   }

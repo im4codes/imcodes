@@ -24,6 +24,10 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { isIP } from 'node:net';
 import type { Database } from '../db/client.js';
 import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+} from '../enterprise-host.js';
+import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_LINK_KIND,
   REMOTE_DESKTOP_LINK_USE_POLICY,
@@ -134,9 +138,42 @@ export type RemoteDesktopLinkProofRefusal = typeof REMOTE_DESKTOP_LINK_PROOF_REF
   keyof typeof REMOTE_DESKTOP_LINK_PROOF_REFUSAL
 ];
 
+async function isRemoteDesktopShareAllowedInTx(
+  tx: Database,
+  params: {
+    kind: 'remote_desktop_guest' | 'remote_desktop_unattended';
+    stage: 'grant' | 'redeem';
+    actorUserId: string | null;
+    hostId: string;
+    serverId?: string | null;
+    shareMode?: string | null;
+  },
+): Promise<boolean> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.authorizeServerShareInTx) return true;
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  const host = await tx.queryOne<{ owner_user_id: string }>(
+    'SELECT owner_user_id FROM remote_desktop_hosts WHERE id = $1',
+    [params.hostId],
+  );
+  if (!host) return false;
+  const decision = await plugin.authorizeServerShareInTx(tx, {
+    kind: params.kind,
+    stage: params.stage,
+    actorUserId: params.actorUserId,
+    hostId: params.hostId,
+    serverId: params.serverId ?? null,
+    serverOwnerUserId: host.owner_user_id,
+    targetUserId: params.actorUserId,
+    shareMode: params.shareMode ?? null,
+  });
+  return decision.allowed;
+}
+
 export interface ResolveLinkProofInput {
   /** Signature proof. The browser never sends, or learns, an internal link id. */
   proof: RemoteDesktopClaimProof;
+  actorUserId?: string | null;
   now: number;
   ttlMs?: number;
   /** Injected liveness seam for FULL daemons; absent means only controlled endpoints qualify. */
@@ -294,6 +331,16 @@ export async function resolveLinkProof(
       input.endpointEligible,
     );
     if (!endpoint) return refuse(REMOTE_DESKTOP_LINK_PROOF_REFUSAL.TARGET_UNAVAILABLE);
+    if (!await isRemoteDesktopShareAllowedInTx(tx, {
+      kind: 'remote_desktop_guest',
+      stage: 'redeem',
+      actorUserId: input.actorUserId ?? null,
+      hostId: link.host_id,
+      serverId: endpoint,
+      shareMode: link.attendance,
+    })) {
+      return refuse(REMOTE_DESKTOP_LINK_PROOF_REFUSAL.INVITATION_UNAVAILABLE);
+    }
 
     // 4. Bind this browser key under the link's policy. The locked link row
     // serializes the single-use first-claim decision; reusable links keep one
@@ -445,6 +492,7 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
   credentialGeneration: number;
   browserPublicKeySpki: string;
   browserKeyThumbprint: string;
+  actorUserId?: string | null;
   now: number;
   ttlMs?: number;
   fullEndpointEligible?: FullEndpointEligibility;
@@ -477,6 +525,16 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
       input.endpointEligible,
     );
     if (!endpoint) return null;
+    if (!await isRemoteDesktopShareAllowedInTx(tx, {
+      kind: 'remote_desktop_unattended',
+      stage: 'redeem',
+      actorUserId: input.actorUserId ?? null,
+      hostId: input.hostId,
+      serverId: endpoint,
+      shareMode: 'unattended',
+    })) {
+      return null;
+    }
     const issued = await issueBootstrapTx(tx, {
       hostId: input.hostId,
       linkId: null,
@@ -675,6 +733,16 @@ export async function redeemBootstrapForRoute(input: {
   return input.db.transaction(async (tx) => {
     const redeemed = await redeemBootstrapTx(tx, input);
     if (!redeemed) return null;
+    if (!await isRemoteDesktopShareAllowedInTx(tx, {
+      kind: redeemed.linkId !== null ? 'remote_desktop_guest' : 'remote_desktop_unattended',
+      stage: 'redeem',
+      actorUserId: null,
+      hostId: redeemed.hostId,
+      serverId: input.redeemingServerId,
+      shareMode: redeemed.actorSource,
+    })) {
+      throw new GuestAdmissionRefused();
+    }
     const keyHash = hashBrowserKey(redeemed.browserKeyThumbprint);
     let sessionId: string;
     let expiresAt = 0;

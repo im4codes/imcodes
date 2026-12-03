@@ -2,6 +2,11 @@ import path from 'node:path';
 import type { verifyAuthenticationResponse as VerifyAuthenticationResponse } from '@simplewebauthn/server';
 import type { Database } from './client.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
 import { resolveServerMembershipRole } from '../security/authorization.js';
 import {
   isEffectiveTeamMembershipPluginActive,
@@ -1040,6 +1045,76 @@ export async function redeemMagicInviteShare(
     }
   }
 
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const redeemActorId = input.existingUserId?.trim() || null;
+  if (plugin?.authorizeServerShareInTx) {
+    return withEnterpriseGuardedTransaction(db, async (tx) => {
+      await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      const serverRow = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [share.serverId]);
+      if (!serverRow) {
+        return { ok: false, status: 404, error: 'magic_invite_not_found' };
+      }
+      const policy = await plugin.authorizeServerShareInTx!(tx, {
+        kind: 'daemon_doc_share',
+        stage: 'redeem',
+        actorUserId: redeemActorId,
+        serverId: share.serverId,
+        serverOwnerUserId: serverRow.user_id,
+        targetUserId: redeemActorId,
+        shareMode: 'magic_invite',
+      });
+      if (!policy.allowed) {
+        return { ok: false, status: policy.status, error: policy.error };
+      }
+
+      if (share.redeemedAt !== null) {
+        if (input.existingUserId && share.redeemedByUserId === input.existingUserId) {
+          return {
+            ok: true,
+            share,
+            userId: share.redeemedByUserId,
+            displayName: share.participantLabel || displayName,
+          };
+        }
+        return { ok: false, status: 409, error: 'magic_invite_already_redeemed' };
+      }
+
+      let userId = input.existingUserId?.trim() || '';
+      if (!userId) {
+        userId = `extusr_${randomHex(12)}`;
+        await tx.execute(
+          `INSERT INTO users (id, display_name, status, created_at)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (id) DO NOTHING`,
+          [userId, displayName, USER_STATUS.ACTIVE, now],
+        );
+      }
+
+      const updated = await tx.queryOne<DbDocumentShareRow>(
+        `UPDATE document_shares
+            SET redeemed_by_user_id = $1,
+                redeemed_at = $2,
+                target_user_id = $1,
+                participant_label = COALESCE(participant_label, $3),
+                updated_at = $2
+          WHERE id = $4 AND redeemed_at IS NULL AND revoked_at IS NULL
+          RETURNING *`,
+        [userId, now, displayName, share.id],
+      );
+
+      if (!updated) {
+        return { ok: false, status: 409, error: 'magic_invite_already_redeemed' };
+      }
+
+      return {
+        ok: true,
+        share: mapDbRow(updated),
+        userId,
+        displayName,
+      };
+    });
+  }
+
   // If already redeemed, refuse re-redemption unless it's the exact same user
   if (share.redeemedAt !== null) {
     if (input.existingUserId && share.redeemedByUserId === input.existingUserId) {
@@ -1317,6 +1392,22 @@ export async function resolveEffectiveDocumentAccess(
       }
     }
 
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (plugin?.authorizeServerShareInTx) {
+      const policy = await plugin.authorizeServerShareInTx(db, {
+        kind: 'daemon_doc_share',
+        stage: 'redeem',
+        actorUserId: userId,
+        serverId: input.serverId,
+        serverOwnerUserId: server.user_id,
+        targetUserId: userId,
+        shareMode: extRow.share_mode,
+      });
+      if (!policy.allowed) {
+        return denied(policy.error);
+      }
+    }
+
     return {
       allowed: true,
       role: effectiveRole,
@@ -1394,6 +1485,28 @@ export async function resolveEffectiveDocumentAccess(
     return denied('no_active_share');
   }
 
+  const plugin = getLoadedEnterpriseServerPlugin();
+  let authorizedShares = activeShares;
+  if (plugin?.authorizeServerShareInTx) {
+    const allowedByMode = new Map<string, boolean>();
+    for (const mode of new Set(activeShares.map((r) => r.share_mode))) {
+      const decision = await plugin.authorizeServerShareInTx(db, {
+        kind: 'daemon_doc_share',
+        stage: 'redeem',
+        actorUserId: userId,
+        serverId: input.serverId,
+        serverOwnerUserId: server.user_id,
+        targetUserId: userId,
+        shareMode: mode,
+      });
+      allowedByMode.set(mode, decision.allowed);
+    }
+    authorizedShares = activeShares.filter((r) => allowedByMode.get(r.share_mode) === true);
+    if (authorizedShares.length === 0) {
+      return denied('enterprise_external_share_forbidden');
+    }
+  }
+
   // Priority tier: specific user (0) > explicit group share team:<id> (1) > legacy wildcard * (2)
   const sharePrincipalTier = (r: DbDocumentShareRow): number => {
     if (r.target_user_id === userId || r.redeemed_by_user_id === userId) return 0;
@@ -1415,7 +1528,7 @@ export async function resolveEffectiveDocumentAccess(
 
   // Priority 3a: Exact single-file match (`target_kind = 'file'`) overrides folder inheritance!
   // Specific user (`userId`) takes priority over explicit group (`team:<id>`), which beats wildcard (`'*'`).
-  const exactFileMatches = activeShares
+  const exactFileMatches = authorizedShares
     .filter((r) => r.target_kind === 'file' && r.target_path === normPath)
     .sort(compareTieAtSameDepth);
 
@@ -1439,7 +1552,7 @@ export async function resolveEffectiveDocumentAccess(
 
   // Priority 3b: Ancestor folder match (`target_kind = 'folder'`), deepest folder path first,
   // then specific user (`userId`) before explicit group (`team:<id>`) before wildcard (`'*'`).
-  const folderMatches = activeShares
+  const folderMatches = authorizedShares
     .filter((r) => r.target_kind === 'folder' && isPathWithinSharedFolder(normPath, r.target_path))
     .sort((a, b) => {
       if (b.target_path.length !== a.target_path.length) {

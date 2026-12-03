@@ -32,6 +32,7 @@ import {
   toPublicServerAsrService,
   type StoredServerAsrServiceRecord,
 } from '../services/remote-voice-asr.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { remoteVoiceHub } from '../services/remote-voice-hub.js';
 
 export const remoteVoiceRoutes = new Hono<{ Bindings: Env; Variables: { userId: string } }>();
@@ -87,7 +88,19 @@ remoteVoiceRoutes.get('/providers', async (c) => {
   const providers = await remoteVoiceHub.listProvidersHydrated(c.env.DB, userId, c.env);
   const primaryDeviceId = parseStoredPrimaryDeviceId(rawPrimary);
   const canManageServerSharing = Boolean(user && user.is_admin && isUserStatusActive(user.status));
-  const canShareOwnProviderToServer = Boolean(user && isUserStatusActive(user.status));
+  const plugin = getLoadedEnterpriseServerPlugin();
+  let canShareOwnProviderToServer = canManageServerSharing;
+  if (plugin?.authorizeVoiceServerShare) {
+    if (user && isUserStatusActive(user.status)) {
+      const decision = await plugin.authorizeVoiceServerShare(c.env.DB, {
+        action: 'publish',
+        actorUserId: userId,
+      });
+      canShareOwnProviderToServer = decision.allowed;
+    } else {
+      canShareOwnProviderToServer = false;
+    }
+  }
   return c.json({ primaryDeviceId, canManageServerSharing, canShareOwnProviderToServer, providers });
 });
 
@@ -202,15 +215,33 @@ remoteVoiceRoutes.put('/provider-nickname', async (c) => {
   return c.json({ ok: true, deviceId: validated.deviceId, nickname: validated.nickname });
 });
 
-/** PUT /api/voice/server-shared-providers — active user manual toggle for sharing own PC App voice server-wide */
+/** PUT /api/voice/server-shared-providers — active admin (or plugin-authorized) toggle for sharing own PC App voice server-wide */
 remoteVoiceRoutes.put('/server-shared-providers', async (c) => {
   const userId = c.get('userId' as never) as string;
-  const user = await getUserById(c.env.DB, userId);
-  if (!user) {
-    return c.json({ error: 'forbidden' }, 403);
-  }
-  if (!isUserStatusActive(user.status)) {
-    return c.json({ error: userStatusDenialCode(user.status) }, 403);
+  const plugin = getLoadedEnterpriseServerPlugin();
+  let user: Awaited<ReturnType<typeof getUserById>> = null;
+  if (plugin?.authorizeVoiceServerShare) {
+    user = await getUserById(c.env.DB, userId);
+    if (!user) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    if (!isUserStatusActive(user.status)) {
+      return c.json({ error: userStatusDenialCode(user.status) }, 403);
+    }
+    const publishDecision = await plugin.authorizeVoiceServerShare(c.env.DB, {
+      action: 'publish',
+      actorUserId: userId,
+    });
+    if (!publishDecision.allowed) {
+      return c.json({ error: publishDecision.error }, publishDecision.status);
+    }
+  } else {
+    const adminCheck = await requireActiveAdmin(c);
+    if (!adminCheck.ok) return adminCheck.response;
+    user = await getUserById(c.env.DB, userId);
+    if (!user) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
   }
 
   let rawBody: unknown;

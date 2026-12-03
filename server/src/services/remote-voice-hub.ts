@@ -34,6 +34,7 @@ import {
 } from '../../../shared/remote-voice.js';
 import { hasPcm16SpeechEnergy } from '../../../shared/voice-hotwords.js';
 import type { Database } from '../db/client.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { getSetting, getUserById, getUserPref } from '../db/queries.js';
 import {
   encodePcm16MonoToWav,
@@ -507,7 +508,37 @@ export class RemoteVoiceHub {
     });
   }
 
-  listProviders(userId: string): RemoteVoiceProviderInfo[] {
+  private async resolveVisibleSharedOwners(
+    db: Database | undefined,
+    userId: string,
+  ): Promise<ReadonlySet<string> | undefined> {
+    const ownerIds: string[] = [];
+    for (const [ownerUserId, byDevice] of this.providers) {
+      if (ownerUserId === userId) continue;
+      for (const conn of byDevice.values()) {
+        if (this.isServerShared(ownerUserId, conn.info.deviceId)) {
+          ownerIds.push(ownerUserId);
+          break;
+        }
+      }
+    }
+    if (ownerIds.length === 0) return new Set<string>();
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (!db || !plugin?.authorizeVoiceServerShare) {
+      return undefined;
+    }
+    const vis = await plugin.authorizeVoiceServerShare(db, {
+      action: 'filter_visible',
+      actorUserId: userId,
+      providerOwnerUserIds: ownerIds,
+    });
+    if (!vis.allowed) {
+      return new Set<string>();
+    }
+    return vis.visibleOwnerUserIds ? new Set(vis.visibleOwnerUserIds) : undefined;
+  }
+
+  listProviders(userId: string, visibleSharedOwners?: ReadonlySet<string>): RemoteVoiceProviderInfo[] {
     const ownProviders: RemoteVoiceProviderInfo[] = [];
 
     const own = this.providers.get(userId);
@@ -521,6 +552,7 @@ export class RemoteVoiceHub {
 
     for (const [ownerUserId, byDevice] of this.providers) {
       if (ownerUserId === userId) continue;
+      if (visibleSharedOwners !== undefined && !visibleSharedOwners.has(ownerUserId)) continue;
       for (const conn of byDevice.values()) {
         if (!this.isServerShared(ownerUserId, conn.info.deviceId)) continue;
         out.push(this.formatProviderInfo(conn, false));
@@ -573,7 +605,8 @@ export class RemoteVoiceHub {
       }
     }
     await Promise.all([...ownerIdsToLoad].map((id) => this.loadOwnerMetaFromDb(db, id)));
-    return this.listProviders(userId);
+    const visibleOwners = await this.resolveVisibleSharedOwners(db, userId);
+    return this.listProviders(userId, visibleOwners);
   }
 
   getActiveSessionCount(): number {
@@ -891,11 +924,21 @@ export class RemoteVoiceHub {
         this.refreshServerAsrServices(this.db, this.envConfig),
       ]);
     }
+    const plugin = getLoadedEnterpriseServerPlugin();
     for (const [ownerUserId, byDevice] of this.providers) {
       if (ownerUserId === callerUserId) continue;
       if (!this.isServerShared(ownerUserId, targetDeviceId)) continue;
       const candidate = byDevice.get(targetDeviceId);
-      if (candidate) return { kind: 'pc_app', provider: candidate };
+      if (!candidate) continue;
+      if (this.db && plugin?.authorizeVoiceServerShare) {
+        const decision = await plugin.authorizeVoiceServerShare(this.db, {
+          action: 'connect',
+          actorUserId: callerUserId,
+          providerOwnerUserId: ownerUserId,
+        });
+        if (!decision.allowed) continue;
+      }
+      return { kind: 'pc_app', provider: candidate };
     }
     const asrSvc = this.serverAsrServices.get(targetDeviceId);
     if (asrSvc && asrSvc.enabled) {
@@ -1524,6 +1567,20 @@ export class RemoteVoiceHub {
   private broadcastProvidersUpdated(userId: string): void {
     const sockets = this.userSockets.get(userId);
     if (!sockets || sockets.size === 0) return;
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (this.db && plugin?.authorizeVoiceServerShare) {
+      void this.resolveVisibleSharedOwners(this.db, userId)
+        .then((visibleOwners) => {
+          const currentSockets = this.userSockets.get(userId);
+          if (!currentSockets || currentSockets.size === 0) return;
+          const providers = this.listProviders(userId, visibleOwners);
+          for (const ws of currentSockets) {
+            safeSendWs(ws, { type: 'voice.providers.updated', providers });
+          }
+        })
+        .catch(() => {});
+      return;
+    }
     const providers = this.listProviders(userId);
     for (const ws of sockets) {
       safeSendWs(ws, { type: 'voice.providers.updated', providers });

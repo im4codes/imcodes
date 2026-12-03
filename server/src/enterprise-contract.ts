@@ -55,6 +55,7 @@ export interface EnterpriseCloudDocExtraGrant extends EnterpriseCloudDocExtraGra
 }
 
 export type EnterpriseTeamMutationAction =
+  | 'create'
   | 'rename'
   | 'delete'
   | 'invite'
@@ -121,7 +122,43 @@ export interface EnterpriseCloudDocShareChangeContext {
 export type EnterpriseMutationDispatchResult =
   | { outcome: 'passthrough' }
   | { outcome: 'handled'; status: number; body: Record<string, unknown> }
-  | { outcome: 'deny'; status: 403 | 409 | 503; error: string };
+  | { outcome: 'deny'; status: 400 | 403 | 404 | 409 | 503; error: string; reason?: string };
+
+export type EnterpriseServerShareKind =
+  | 'tab_share'
+  | 'daemon_doc_share'
+  | 'remote_desktop_guest'
+  | 'remote_desktop_unattended';
+
+export interface EnterpriseServerShareAuthContext {
+  kind: EnterpriseServerShareKind;
+  stage: 'grant' | 'redeem';
+  actorUserId: string | null;
+  serverId?: string | null;
+  hostId?: string | null;
+  serverOwnerUserId: string;
+  targetUserId?: string | null;
+  shareMode?: string | null;
+}
+
+export type EnterprisePolicyDecision =
+  | { allowed: true }
+  | { allowed: false; status: 400 | 403 | 404 | 409; error: string; reason?: string };
+
+export interface EnterpriseVoiceShareContext {
+  action: 'publish' | 'filter_visible' | 'connect';
+  actorUserId: string;
+  providerOwnerUserIds?: readonly string[];
+  providerOwnerUserId?: string;
+}
+
+export type EnterpriseVoiceShareResult =
+  | { allowed: true; visibleOwnerUserIds?: readonly string[] }
+  | { allowed: false; status: 403 | 409; error: string };
+
+export type EnterpriseSharedContextRoleResult =
+  | { managed: false }
+  | { managed: true; role: 'owner' | 'admin' | 'member' | null };
 
 export interface EffectiveUserIdentityPayload {
   content: string;
@@ -481,6 +518,19 @@ export interface EnterpriseServerPlugin {
       maxTokens: number;
     },
   ) => Promise<{ text: string; model: string } | null>;
+  authorizeServerShareInTx?: (
+    tx: Database,
+    ctx: EnterpriseServerShareAuthContext,
+  ) => Promise<EnterprisePolicyDecision>;
+  authorizeVoiceServerShare?: (
+    db: Database,
+    ctx: EnterpriseVoiceShareContext,
+  ) => Promise<EnterpriseVoiceShareResult>;
+  resolveSharedContextEnterpriseRole?: (
+    db: Database,
+    enterpriseId: string,
+    userId: string,
+  ) => Promise<EnterpriseSharedContextRoleResult>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

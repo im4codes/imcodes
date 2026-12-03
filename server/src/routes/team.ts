@@ -17,7 +17,7 @@ import type { EnterpriseMutationDispatchResult, EnterpriseTeamMutationContext } 
 
 class TeamRouteAbortError extends Error {
   constructor(
-    public readonly status: 403 | 404 | 409 | 503,
+    public readonly status: 400 | 403 | 404 | 409 | 503,
     public readonly code: string,
     public readonly reason?: string,
   ) {
@@ -66,22 +66,56 @@ teamRoutes.post('/', requireAuth(), async (c) => {
   const body = await c.req.json<{ name: string }>().catch(() => null);
   if (!body?.name) return c.json({ error: 'name required' }, 400);
 
+  const teamName = body.name;
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
   const teamId = randomHex(16);
   const now = Date.now();
 
-  await c.env.DB.execute(
-    "INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)",
-    [teamId, body.name, userId, now],
-  );
+  let handledResponse: { status: number; body: Record<string, unknown> } | null = null;
+  try {
+    await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId: null,
+        actorUserId: userId,
+        action: 'create',
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        handledResponse = { status: dispatch.status, body: dispatch.body };
+        return;
+      }
+      if (dispatch.outcome === 'deny') {
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
+      }
 
-  await c.env.DB.execute(
-    "INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)",
-    [teamId, userId, now],
-  );
+      await tx.execute(
+        "INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)",
+        [teamId, teamName, userId, now],
+      );
 
-  await logAudit({ userId, action: 'team.create', details: { teamId, name: body.name } }, c.env.DB);
+      await tx.execute(
+        "INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)",
+        [teamId, userId, now],
+      );
+    });
+  } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
+    }
+    if (err instanceof TeamRouteAbortError) {
+      return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
+    }
+    throw err;
+  }
 
-  return c.json({ id: teamId, name: body.name, role: 'owner' }, 201);
+  if (handledResponse) {
+    return c.json((handledResponse as { status: number; body: Record<string, unknown> }).body, (handledResponse as { status: number; body: Record<string, unknown> }).status as 200);
+  }
+
+  await logAudit({ userId, action: 'team.create', details: { teamId, name: teamName } }, c.env.DB);
+
+  return c.json({ id: teamId, name: teamName, role: 'owner' }, 201);
 });
 
 // GET /api/team/:id — get team details
@@ -136,7 +170,7 @@ teamRoutes.post('/:id/invite', requireAuth(), async (c) => {
         return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
       }
       if (dispatch.outcome === 'deny') {
-        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
       }
 
       const userLock = await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR SHARE', [userId]);
@@ -205,7 +239,7 @@ teamRoutes.post('/join/:token', requireAuth(), async (c) => {
         return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
       }
       if (dispatch.outcome === 'deny') {
-        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
       }
       const inviteMeta = await tx.queryOne<{ team_id: string }>(
         'SELECT team_id FROM team_invites WHERE token = $1 AND used_at IS NULL AND expires_at > $2',
@@ -274,7 +308,7 @@ teamRoutes.post('/:id/join', requireAuth(), async (c) => {
         return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
       }
       if (dispatch.outcome === 'deny') {
-        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
       }
       const userLock = await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR SHARE', [userId]);
       const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [teamId]);
@@ -338,7 +372,7 @@ teamRoutes.patch('/:id', requireAuth(), async (c) => {
         return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
       }
       if (dispatch.outcome === 'deny') {
-        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
       }
       const manager = await tx.queryOne<{ role: string }>(
         "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
@@ -401,7 +435,7 @@ teamRoutes.delete('/:id', requireAuth(), async (c) => {
         return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
       }
       if (dispatch.outcome === 'deny') {
-        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
       }
       const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
       if (!teamLock) return { kind: 'owner_required' as const };
@@ -526,7 +560,7 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
         return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
       }
       if (dispatch.outcome === 'deny') {
-        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
       }
 
       // Already a member: succeed without changing their role. Re-adding someone
@@ -625,7 +659,7 @@ teamRoutes.put('/:id/member/:memberId/role', requireAuth(), async (c) => {
         return;
       }
       if (dispatch.outcome === 'deny') {
-        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
       }
       await tx.execute(
         'UPDATE team_members SET role = $1 WHERE team_id = $2 AND user_id = $3',
@@ -662,10 +696,14 @@ teamRoutes.delete('/:id/member/:memberId', requireAuth(), async (c) => {
       await assertEnterpriseSchemaGuardInTx(tx, getLoadedEnterpriseServerPlugin());
       const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [teamId]);
       const me = await tx.queryOne<{ role: string }>(
-        "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
+        'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
         [teamId, userId],
       );
       if (!teamLock || !me) throw new TeamRouteAbortError(403, 'forbidden');
+      const isSelfLeave = memberId === userId;
+      if (!isSelfLeave && me.role !== 'owner' && me.role !== 'admin') {
+        throw new TeamRouteAbortError(403, 'forbidden');
+      }
 
       const target = await tx.queryOne<{ role: string }>(
         'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
@@ -673,7 +711,7 @@ teamRoutes.delete('/:id/member/:memberId', requireAuth(), async (c) => {
       );
       if (!target) throw new TeamRouteAbortError(404, 'not_found');
       if (target.role === 'owner') throw new TeamRouteAbortError(403, 'forbidden', 'owner_target_protected');
-      if (target.role === 'admin' && me.role !== 'owner') {
+      if (!isSelfLeave && target.role === 'admin' && me.role !== 'owner') {
         throw new TeamRouteAbortError(403, 'forbidden', 'owner_required_to_manage_admin');
       }
 
@@ -689,7 +727,7 @@ teamRoutes.delete('/:id/member/:memberId', requireAuth(), async (c) => {
         return;
       }
       if (dispatch.outcome === 'deny') {
-        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error, dispatch.reason);
       }
       await tx.execute(
         'DELETE FROM team_members WHERE team_id = $1 AND user_id = $2',

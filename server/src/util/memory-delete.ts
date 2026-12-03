@@ -29,7 +29,7 @@ export interface RetireSharedContextProjectionParams {
   userId: string;
   isParticipantDaemon?: boolean;
   requiredEnterpriseId?: string;
-  skipRoleCheckWhenEnterpriseScoped?: boolean;
+  skipFallbackTeamRoleCheckWhenEnterpriseScoped?: boolean;
 }
 
 export type RetireSharedContextProjectionOutcome =
@@ -143,7 +143,7 @@ async function authorizeRowForRetirement(
     if (!decision.allowed) {
       return { ok: false, status: decision.status === 409 ? 403 : decision.status, error: decision.error };
     }
-  } else if (!params.skipRoleCheckWhenEnterpriseScoped) {
+  } else if (!params.skipFallbackTeamRoleCheckWhenEnterpriseScoped) {
     const member = await tx.queryOne<{ role: string }>(
       'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
       [row.enterprise_id, params.actorUserId],
@@ -390,7 +390,7 @@ export async function deleteEnterpriseMemoryProjectionWithOutcome(
     actorUserId: actorUserId ?? enterpriseId,
     userId: actorUserId ?? enterpriseId,
     requiredEnterpriseId: enterpriseId,
-    skipRoleCheckWhenEnterpriseScoped: true,
+    skipFallbackTeamRoleCheckWhenEnterpriseScoped: true,
   });
 }
 

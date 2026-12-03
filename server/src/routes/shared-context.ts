@@ -88,6 +88,13 @@ function isUserMemoryFeatureEnabled(
 }
 
 async function getEnterpriseRole(db: Env['DB'], enterpriseId: string, userId: string): Promise<EnterpriseRole | null> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.resolveSharedContextEnterpriseRole) {
+    const resolved = await plugin.resolveSharedContextEnterpriseRole(db, enterpriseId, userId);
+    if (resolved.managed) {
+      return resolved.role;
+    }
+  }
   const row = await db.queryOne<{ role: EnterpriseRole }>(
     'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
     [enterpriseId, userId],
@@ -1478,7 +1485,7 @@ sharedContextRoutes.delete('/enterprises/:enterpriseId/memory/:memoryId', async 
       actorUserId: auth.userId,
       userId: auth.userId,
       requiredEnterpriseId: enterpriseId,
-      skipRoleCheckWhenEnterpriseScoped: true,
+      skipFallbackTeamRoleCheckWhenEnterpriseScoped: true,
     });
     if (!outcome.ok) return { outcome, preRecordedEventId: null as string | null };
     const invPayload = {

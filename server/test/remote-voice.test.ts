@@ -548,7 +548,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       providers: unknown[];
     };
     expect(listB.canManageServerSharing).toBe(false);
-    expect(listB.canShareOwnProviderToServer).toBe(true);
+    expect(listB.canShareOwnProviderToServer).toBe(false);
     expect(listB.providers).toEqual([]);
 
     const clientB = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('user-b'));
@@ -1051,7 +1051,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       providers: Array<Record<string, unknown>>;
     };
     expect(nonAdminProvidersJson.canManageServerSharing).toBe(false);
-    expect(nonAdminProvidersJson.canShareOwnProviderToServer).toBe(true);
+    expect(nonAdminProvidersJson.canShareOwnProviderToServer).toBe(false);
     expect(nonAdminProvidersJson.providers).toEqual([
       {
         deviceId: createdJson.service.id,
@@ -1525,14 +1525,14 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     hub.stop();
   });
 
-  it('allows active non-admin users to share own PC device server-wide with atomic FOR UPDATE writes, immediate revocation, and status/admin-ASR isolation', async () => {
-    memDb.seedUser({ id: 'user-c', username: 'charlie', displayName: 'Charlie', isAdmin: false, status: 'active' });
+  it('requires active admin for PUT /api/voice/server-shared-providers in OSS mode while supporting atomic FOR UPDATE writes, immediate revocation, and status/admin-ASR isolation', async () => {
+    memDb.seedUser({ id: 'admin-c', username: 'charlie', displayName: 'Charlie', isAdmin: true, status: 'active' });
     memDb.seedUser({ id: 'user-pending', username: 'pend', displayName: 'Pending', isAdmin: false, status: 'pending' });
     memDb.seedUser({ id: 'user-disabled', username: 'dis', displayName: 'Disabled', isAdmin: false, status: 'disabled' });
 
     const providerA = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('admin-a'));
     const providerB = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('user-b'));
-    const providerC = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('user-c'));
+    const providerC = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('admin-c'));
     openSockets.push(providerA.ws, providerB.ws, providerC.ws);
 
     providerA.ws.send(JSON.stringify({
@@ -1551,7 +1551,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     }));
     providerC.ws.send(JSON.stringify({
       type: 'voice.provider.register',
-      deviceId: 'userc-pc',
+      deviceId: 'adminc-pc',
       model: 'qwen3-0.6b',
       modelLabel: 'Qwen3-ASR 0.6B',
       ready: true,
@@ -1562,16 +1562,21 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       providerC.inbox.next((f) => f.type === 'voice.providers.updated' && (f.providers as unknown[]).length > 0),
     ]);
 
-    // Pending & disabled accounts are rejected with specific denial codes
-    for (const [uid, expectedCode] of [['user-pending', 'account_pending'], ['user-disabled', 'account_disabled']] as const) {
+    // Pending, disabled, AND active non-admin accounts are rejected from PUT /api/voice/server-shared-providers in OSS mode
+    for (const [uid, expectedCode] of [
+      ['user-pending', 'account_pending'],
+      ['user-disabled', 'account_disabled'],
+      ['user-b', 'forbidden'],
+    ] as const) {
       const deniedToggle = await fetch(`${baseUrl}/api/voice/server-shared-providers`, {
         method: 'PUT',
         headers: { Authorization: makeAuthHeader(uid), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: 'any-pc', shared: true }),
+        body: JSON.stringify({ deviceId: uid === 'user-b' ? 'userb-pc' : 'any-pc', shared: true }),
       });
       expect(deniedToggle.status).toBe(403);
       expect(await deniedToggle.json()).toEqual({ error: expectedCode });
-
+    }
+    for (const [uid, expectedCode] of [['user-pending', 'account_pending'], ['user-disabled', 'account_disabled']] as const) {
       const deniedSnapRes = await fetch(`${baseUrl}/api/voice/providers`, {
         headers: { Authorization: makeAuthHeader(uid) },
       });
@@ -1579,58 +1584,52 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       expect(await deniedSnapRes.json()).toEqual({ error: expectedCode });
     }
 
-    // Concurrent server-shared-providers toggles from two non-admins (starting from empty settings row) preserve BOTH entries
+    // Concurrent server-shared-providers toggles from two admins (starting from empty settings row) preserve BOTH entries
     memDb.queryLog.length = 0;
-    const [resB, resC] = await Promise.all([
+    const [resA, resC] = await Promise.all([
       fetch(`${baseUrl}/api/voice/server-shared-providers`, {
         method: 'PUT',
-        headers: { Authorization: makeAuthHeader('user-b'), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: 'userb-pc', shared: true, nickname: 'Bob Mac' }),
+        headers: { Authorization: makeAuthHeader('admin-a'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: 'admin-pc', shared: true, nickname: 'Admin Mac' }),
       }),
       fetch(`${baseUrl}/api/voice/server-shared-providers`, {
         method: 'PUT',
-        headers: { Authorization: makeAuthHeader('user-c'), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: 'userc-pc', shared: true, nickname: 'Charlie Mac' }),
+        headers: { Authorization: makeAuthHeader('admin-c'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: 'adminc-pc', shared: true, nickname: 'Charlie Mac' }),
       }),
     ]);
-    expect(resB.status).toBe(200);
+    expect(resA.status).toBe(200);
     expect(resC.status).toBe(200);
     expect(memDb.queryLog.some((q) => q.includes('for update'))).toBe(true);
     const storedAfterConcurrent = JSON.parse(memDb.settings.get(REMOTE_VOICE_SERVER_SHARED_SETTING_KEY)!) as Array<{
       ownerUserId: string; deviceId: string; nickname?: string;
     }>;
     expect(storedAfterConcurrent).toEqual(expect.arrayContaining([
-      { ownerUserId: 'user-b', deviceId: 'userb-pc', nickname: 'Bob Mac' },
-      { ownerUserId: 'user-c', deviceId: 'userc-pc', nickname: 'Charlie Mac' },
+      { ownerUserId: 'admin-a', deviceId: 'admin-pc', nickname: 'Admin Mac' },
+      { ownerUserId: 'admin-c', deviceId: 'adminc-pc', nickname: 'Charlie Mac' },
     ]));
     expect(storedAfterConcurrent).toHaveLength(2);
 
-    // Non-admin user-b cannot touch user-c's online device or open admin ASR routes
-    const stealAttempt = await fetch(`${baseUrl}/api/voice/server-shared-providers`, {
-      method: 'PUT',
-      headers: { Authorization: makeAuthHeader('user-b'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId: 'userc-pc', shared: true }),
-    });
-    expect(stealAttempt.status).toBe(403);
+    // Non-admin user-b cannot open admin ASR routes or toggle server sharing
     const nonAdminAsrList = await fetch(`${baseUrl}/api/voice/server-asr-services`, {
       headers: { Authorization: makeAuthHeader('user-b') },
     });
     expect(nonAdminAsrList.status).toBe(403);
 
-    // Admin A sees non-admin shared providers with zero sensitive leaks and can run a live session against userb-pc
-    const adminProvidersRes = await (await fetch(`${baseUrl}/api/voice/providers`, {
-      headers: { Authorization: makeAuthHeader('admin-a') },
+    // User B sees admin-shared providers with zero sensitive leaks and can run a live session against adminc-pc
+    const userBProvidersRes = await (await fetch(`${baseUrl}/api/voice/providers`, {
+      headers: { Authorization: makeAuthHeader('user-b') },
     })).json() as {
       canManageServerSharing: boolean;
       canShareOwnProviderToServer: boolean;
       providers: Array<Record<string, unknown>>;
     };
-    expect(adminProvidersRes.canManageServerSharing).toBe(true);
-    expect(adminProvidersRes.canShareOwnProviderToServer).toBe(true);
-    const sharedBForAdmin = adminProvidersRes.providers.find((p) => p.deviceId === 'userb-pc');
-    expect(sharedBForAdmin).toEqual({
-      deviceId: 'userb-pc',
-      displayName: 'Bob Mac',
+    expect(userBProvidersRes.canManageServerSharing).toBe(false);
+    expect(userBProvidersRes.canShareOwnProviderToServer).toBe(false);
+    const sharedCForB = userBProvidersRes.providers.find((p) => p.deviceId === 'adminc-pc');
+    expect(sharedCForB).toEqual({
+      deviceId: 'adminc-pc',
+      displayName: 'Charlie Mac',
       model: 'qwen3-0.6b',
       modelLabel: 'Qwen3-ASR 0.6B',
       ready: true,
@@ -1638,45 +1637,45 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       shareScope: 'server',
       isOwnDevice: false,
     });
-    expect(JSON.stringify(sharedBForAdmin)).not.toContain('user-b');
-    expect(JSON.stringify(sharedBForAdmin)).not.toContain('bob');
+    expect(JSON.stringify(sharedCForB)).not.toContain('admin-c');
+    expect(JSON.stringify(sharedCForB)).not.toContain('charlie');
 
-    // Nickname update on userb-pc syncs server-shared entry without dropping user-c's entry
+    // Nickname update on admin-pc syncs server-shared entry without dropping admin-c's entry
     const nickSyncRes = await fetch(`${baseUrl}/api/voice/provider-nickname`, {
       method: 'PUT',
-      headers: { Authorization: makeAuthHeader('user-b'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId: 'userb-pc', nickname: 'Bob Studio' }),
+      headers: { Authorization: makeAuthHeader('admin-a'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'admin-pc', nickname: 'Admin Studio' }),
     });
     expect(nickSyncRes.status).toBe(200);
     expect(JSON.parse(memDb.settings.get(REMOTE_VOICE_SERVER_SHARED_SETTING_KEY)!)).toEqual(expect.arrayContaining([
-      { ownerUserId: 'user-c', deviceId: 'userc-pc', nickname: 'Charlie Mac' },
-      { ownerUserId: 'user-b', deviceId: 'userb-pc', nickname: 'Bob Studio' },
+      { ownerUserId: 'admin-c', deviceId: 'adminc-pc', nickname: 'Charlie Mac' },
+      { ownerUserId: 'admin-a', deviceId: 'admin-pc', nickname: 'Admin Studio' },
     ]));
 
-    // Start live session from admin-a -> userb-pc, then user-b turns sharing off -> immediate abort + revocation
-    const clientA = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('admin-a'));
-    openSockets.push(clientA.ws);
-    clientA.ws.send(JSON.stringify({
+    // Start live session from user-b -> adminc-pc, then admin-c turns sharing off -> immediate abort + revocation
+    const clientB = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('user-b'));
+    openSockets.push(clientB.ws);
+    clientB.ws.send(JSON.stringify({
       type: 'voice.session.start',
-      sessionId: 'nonadmin-shared-1',
-      targetDeviceId: 'userb-pc',
+      sessionId: 'admin-shared-1',
+      targetDeviceId: 'adminc-pc',
       sampleRate: REMOTE_VOICE_SAMPLE_RATE,
     }));
-    await providerB.inbox.next((f) => f.type === 'voice.session.start' && f.sessionId === 'nonadmin-shared-1');
-    providerB.ws.send(JSON.stringify({ type: 'voice.session.ready', sessionId: 'nonadmin-shared-1' }));
-    await clientA.inbox.next((f) => f.type === 'voice.session.ready' && f.sessionId === 'nonadmin-shared-1');
+    await providerC.inbox.next((f) => f.type === 'voice.session.start' && f.sessionId === 'admin-shared-1');
+    providerC.ws.send(JSON.stringify({ type: 'voice.session.ready', sessionId: 'admin-shared-1' }));
+    await clientB.inbox.next((f) => f.type === 'voice.session.ready' && f.sessionId === 'admin-shared-1');
 
-    const disableB = await fetch(`${baseUrl}/api/voice/server-shared-providers`, {
+    const disableC = await fetch(`${baseUrl}/api/voice/server-shared-providers`, {
       method: 'PUT',
-      headers: { Authorization: makeAuthHeader('user-b'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId: 'userb-pc', shared: false }),
+      headers: { Authorization: makeAuthHeader('admin-c'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'adminc-pc', shared: false }),
     });
-    expect(disableB.status).toBe(200);
-    await providerB.inbox.next((f) => f.type === 'voice.session.abort' && f.sessionId === 'nonadmin-shared-1');
-    const revokedA = await clientA.inbox.next((f) => f.type === 'voice.session.error' && f.sessionId === 'nonadmin-shared-1');
-    expect(revokedA).toMatchObject({ sessionId: 'nonadmin-shared-1', code: 'provider_offline' });
+    expect(disableC.status).toBe(200);
+    await providerC.inbox.next((f) => f.type === 'voice.session.abort' && f.sessionId === 'admin-shared-1');
+    const revokedB = await clientB.inbox.next((f) => f.type === 'voice.session.error' && f.sessionId === 'admin-shared-1');
+    expect(revokedB).toMatchObject({ sessionId: 'admin-shared-1', code: 'provider_offline' });
     expect(JSON.parse(memDb.settings.get(REMOTE_VOICE_SERVER_SHARED_SETTING_KEY)!)).toEqual([
-      { ownerUserId: 'user-c', deviceId: 'userc-pc', nickname: 'Charlie Mac' },
+      { ownerUserId: 'admin-a', deviceId: 'admin-pc', nickname: 'Admin Studio' },
     ]);
   });
 
