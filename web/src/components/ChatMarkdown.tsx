@@ -20,7 +20,7 @@ import {
   normalizeLocalMarkdownDestinations,
   resolveDelimitedChatFileReference,
 } from '@shared/chat-local-path.js';
-import { isHttpUrl, splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
+import { isHttpUrl, sanitizePublicImageSrc, sanitizePublicLinkHref, splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import { shouldSkipRichTextEnhancement } from '../chat-render-limits.js';
 import { repairStreamingMarkdown, STREAMING_MARKDOWN_REFRESH_MS } from '../streaming-markdown.js';
@@ -379,9 +379,18 @@ function renderToken(
         ? inlineText.slice(sanitizedHref.length)
         : '';
       const linkText = isAutoLinkLike ? sanitizedHref : renderInlineTokens(t.tokens, ctx, true);
+      const safeHref = sanitizePublicLinkHref(resolvedHref);
+      if (!safeHref) {
+        return (
+          <span key={key} class="chat-unsafe-link">
+            {linkText}
+            {trailingText ? <span>{trailingText}</span> : null}
+          </span>
+        );
+      }
       const link = (
         <ChatLoopbackLink
-          href={resolvedHref}
+          href={safeHref}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -394,7 +403,7 @@ function renderToken(
       return (
         <ChatLoopbackLink
           key={key}
-          href={resolvedHref}
+          href={safeHref}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -419,7 +428,11 @@ function renderToken(
           htmlPreviewLabel: ctx.htmlPreviewLabel,
         });
       }
-      return <img key={key} src={t.href} alt={t.text} title={t.title ?? undefined} style={{ maxWidth: '100%' }} />;
+      const safeSrc = sanitizePublicImageSrc(t.href);
+      if (!safeSrc) {
+        return <span key={key} class="chat-unsafe-link">{t.text || t.href}</span>;
+      }
+      return <img key={key} src={safeSrc} alt={t.text} title={t.title ?? undefined} style={{ maxWidth: '100%' }} />;
     }
 
     case 'table': {

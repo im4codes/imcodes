@@ -96,6 +96,35 @@ script:window.parent.__pwned = true">bad</a>
     expect(srcDoc).not.toContain('window.parent.__pwned');
   });
 
+  it.each([
+    ['png base64', 'data:image/png;base64,iVBORw0KGgo=', true],
+    ['jpeg base64', 'data:image/jpeg;base64,/9j/4AAQ', true],
+    ['gif base64', 'data:image/gif;base64,R0lGODlh', true],
+    ['webp base64', 'data:image/webp;base64,UklGRh4=', true],
+    ['avif base64', 'data:image/avif;base64,AAAAIGZ0eXA=', true],
+    ['bmp base64', 'data:image/bmp;base64,Qk0=', true],
+    ['tiff base64', 'data:image/tiff;base64,SUkqAA==', true],
+    ['x-icon base64', 'data:image/x-icon;base64,AAABAA==', true],
+    ['vnd.microsoft.icon base64', 'data:image/vnd.microsoft.icon;base64,AAABAA==', true],
+    ['svg+xml base64', 'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIj48L3N2Zz4=', false],
+    ['svg+xml utf8', 'data:image/svg+xml;utf8,<svg onload="alert(1)"/>', false],
+    ['svg+xml raw', 'data:image/svg+xml,<svg/>', false],
+    ['png non-base64 charset', 'data:image/png;charset=utf-8,AA==', false],
+    ['png unencoded', 'data:image/png,raw', false],
+    ['unknown image mime', 'data:image/unknown;base64,AA==', false],
+    ['external remote image', 'https://example.invalid/pic.png', false],
+  ])('enforces raster data-image allowlist on HTML preview src: %s', (_label, src, shouldKeep) => {
+    const srcDoc = okSrcDoc(createSafeHtmlPreviewDocument(`<html><body><img id="target" src='${src}'></body></html>`));
+    const doc = parsePreviewDocument(srcDoc);
+    const img = doc.querySelector('#target');
+    expect(img).not.toBeNull();
+    if (shouldKeep) {
+      expect(img?.getAttribute('src')).toBe(src);
+    } else {
+      expect(img?.hasAttribute('src')).toBe(false);
+    }
+  });
+
   it('inserts the restrictive CSP as the first head element and base href after it', () => {
     const srcDoc = okSrcDoc(createSafeHtmlPreviewDocument('<html><head><title>x</title></head><body>ok</body></html>'));
     const doc = parsePreviewDocument(srcDoc);

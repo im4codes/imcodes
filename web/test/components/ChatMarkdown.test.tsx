@@ -1241,4 +1241,90 @@ describe('streaming render mode', () => {
       expect(container.textContent).not.toContain('pending');
     });
   });
+
+  describe('URI scheme allowlist (P1-5)', () => {
+    it.each([
+      ['javascript scheme', '[click me](javascript:alert(1))', 'click me'],
+      ['leading whitespace javascript', '[ws](  javascript:alert(1))', 'ws'],
+      ['newline entity obfuscation', '[nl](java&#x0a;script:alert(1))', 'nl'],
+      ['tab entity obfuscation', '[tab](java&#x09;script:alert(1))', 'tab'],
+      ['colon entity obfuscation', '[colon](javascript&#x3a;alert(1))', 'colon'],
+      ['DATA html URI', '[data](DATA:text/html,<script>alert(1)</script>)', 'data'],
+      ['vbscript URI', '[vbs](vbscript:msgbox(1))', 'vbs'],
+      ['remote file URI', '[file](file://evil.example/etc/passwd)', 'file'],
+      ['percent-encoded javascript', '[enc](%6A%61%76%61%73%63%72%69%70%74%3Aalert(1))', 'enc'],
+    ])('renders unsafe %s as inert span even when onUrlClick is omitted', (_name, markdown, label) => {
+      const { container } = render(<ChatMarkdown text={markdown} />);
+      expect(container.querySelector('a')).toBeNull();
+      expect(container.querySelector('span.chat-unsafe-link')?.textContent).toBe(label);
+    });
+
+    it('never renders an anchor for local file:/// URIs when path handler is omitted', () => {
+      const { container } = render(<ChatMarkdown text="[passwd](file:///etc/passwd)" />);
+      expect(container.querySelector('a')).toBeNull();
+      expect(container.textContent).toContain('passwd');
+    });
+
+    it('blocks unsafe markdown image schemes while preserving http/https/mailto links and typed callbacks', () => {
+      const onPathClick = vi.fn();
+      const onCloudDocClick = vi.fn();
+      const onOpenLocalWebPreview = vi.fn();
+
+      const { container } = render(
+        <ChatMarkdown
+          text={[
+            '[ext](https://example.com/ok?a=1)',
+            '[plainhttp](http://example.com/plain)',
+            '[mail](mailto:sec@im.codes)',
+            '[localapp](http://127.0.0.1:8787/docs)',
+            '[file](./README.md)',
+            '![badimg](javascript:alert(1))',
+            '![badhtml](data:text/html,<script>alert(1)</script>)',
+            '[Doc](cdoc_abc123)',
+          ].join(' ')}
+          onPathClick={onPathClick}
+          onCloudDocClick={onCloudDocClick}
+          onOpenLocalWebPreview={onOpenLocalWebPreview}
+        />,
+      );
+
+      const anchors = Array.from(container.querySelectorAll('a'));
+      expect(anchors.map((a) => a.getAttribute('href'))).toEqual([
+        'https://example.com/ok?a=1',
+        'http://example.com/plain',
+        'mailto:sec@im.codes',
+        'http://127.0.0.1:8787/docs',
+      ]);
+      expect(container.querySelector('img')).toBeNull();
+      expect(container.querySelectorAll('span.chat-unsafe-link')).toHaveLength(2);
+      expect(container.querySelector('.chat-path-link')?.textContent).toBe('file');
+      expect(container.querySelector('.chat-loopback-link')).not.toBeNull();
+      expect(container.querySelector('.chat-cloud-doc-link')?.textContent).toContain('Doc');
+    });
+
+    it('preserves an ordinary protocol-relative Markdown link and image using normalized https:// while rejecting malformed refs and SVG data images', () => {
+      const onUrlClick = vi.fn();
+      const { container } = render(
+        <ChatMarkdown
+          text={[
+            '[CDN Docs](//cdn.example.com/docs?v=1#top)',
+            '![CDN Logo](//cdn.example.com/logo.png)',
+            '![SVG](data:image/svg+xml;base64,PHN2Zz4=)',
+            '[Bad Triple](///etc/passwd)',
+            '[Bad Backslash](//\\\\evil.example/x)',
+          ].join(' ')}
+          onUrlClick={onUrlClick}
+        />,
+      );
+
+      const anchors = Array.from(container.querySelectorAll('a'));
+      expect(anchors.map((a) => a.getAttribute('href'))).toEqual(['https://cdn.example.com/docs?v=1#top']);
+      fireEvent.click(anchors[0]!);
+      expect(onUrlClick).toHaveBeenCalledWith('https://cdn.example.com/docs?v=1#top');
+
+      const imgs = Array.from(container.querySelectorAll('img'));
+      expect(imgs.map((img) => img.getAttribute('src'))).toEqual(['https://cdn.example.com/logo.png']);
+      expect(container.querySelectorAll('span.chat-unsafe-link')).toHaveLength(3);
+    });
+  });
 });

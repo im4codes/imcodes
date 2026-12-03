@@ -1,4 +1,5 @@
 import { HTML_RENDER_MAX_BYTES } from '@shared/html-preview.js';
+import { sanitizeSafeRasterDataImageUrl } from '../link-detection.js';
 
 export const HTML_PREVIEW_CSP = [
   "default-src 'none'",
@@ -101,7 +102,7 @@ function isUnsafeStyle(value: string): boolean {
 function shouldRemoveUrlAttr(name: string, value: string): boolean {
   if (name === 'srcdoc') return true;
   if (hasJavascriptScheme(value)) return true;
-  if (name === 'src' && /^\s*data:image\//i.test(value)) return false;
+  if (name === 'src' && sanitizeSafeRasterDataImageUrl(value) !== null) return false;
   if (name === 'href' && /^\s*#/.test(value)) return false;
   return true;
 }
@@ -169,9 +170,13 @@ function injectPolicy(doc: Document): void {
   head.appendChild(fitStyle);
 }
 
-export function createSafeHtmlPreviewDocument(content: string | null | undefined): HtmlPreviewDocumentResult {
+export function createSafeHtmlPreviewDocument(
+  content: string | null | undefined,
+  options?: { maxBytes?: number },
+): HtmlPreviewDocumentResult {
   if (typeof content !== 'string') return { status: 'unavailable' };
-  if (content.length > HTML_RENDER_MAX_BYTES) return { status: 'too-large', maxBytes: HTML_RENDER_MAX_BYTES };
+  const maxBytes = options?.maxBytes ?? HTML_RENDER_MAX_BYTES;
+  if (content.length > maxBytes) return { status: 'too-large', maxBytes };
   if (typeof DOMParser === 'undefined') return { status: 'unavailable' };
 
   try {

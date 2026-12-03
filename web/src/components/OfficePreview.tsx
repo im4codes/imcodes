@@ -25,6 +25,8 @@ import { scaledCssFontPx } from '../global-font.js';
 import { isFileUploadCanceled } from '../download-destination.js';
 import { installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
+import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
+import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
 
 export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
@@ -297,29 +299,81 @@ function PdfPreview({ data }: { data: ArrayBuffer }) {
   return <div ref={containerRef} style={{ overflow: 'auto', width: '100%', height: '100%' }} />;
 }
 
+const DOCX_BASE64_RASTER_MIMES: Array<[string, string]> = [
+  ['iVBOR', 'image/png'],
+  ['/9j/', 'image/jpeg'],
+  ['R0lGOD', 'image/gif'],
+  ['UklGR', 'image/webp'],
+  ['Qk', 'image/bmp'],
+  ['AAABAA', 'image/x-icon'],
+  ['SUkq', 'image/tiff'],
+  ['TU0A', 'image/tiff'],
+];
+
+/**
+ * docx-preview reads embedded OOXML images from untyped ZIP Blobs via FileReader,
+ * yielding `data:application/octet-stream;base64,...` or `data:;base64,...`.
+ * Normalize recognized raster image payloads to `data:image/...` so the strict
+ * preview sanitizer (`img src` requires `data:image/`) preserves legitimate figures.
+ */
+function normalizeDocxRasterImageSrc(src: string): string {
+  const m = /^\s*data:(?:application\/octet-stream)?\s*;base64,([A-Za-z0-9+/=\s]+)$/i.exec(src);
+  if (!m) return src;
+  const payload = m[1].replace(/\s+/g, '');
+  for (const [prefix, mime] of DOCX_BASE64_RASTER_MIMES) {
+    if (payload.startsWith(prefix)) return `data:${mime};base64,${payload}`;
+  }
+  return src;
+}
+
 function DocxPreview({ data }: { data: ArrayBuffer }) {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    setSrcDoc(null);
+    setError(null);
     (async () => {
       try {
         const docxPreview = await import('docx-preview');
-        if (cancelled || !containerRef.current) return;
-        const buf = data;
-        await docxPreview.renderAsync(buf, containerRef.current, undefined, {
+        if (cancelled) return;
+        const styleContainer = document.createElement('div');
+        const bodyContainer = document.createElement('div');
+        await docxPreview.renderAsync(data, bodyContainer, styleContainer, {
           ignoreWidth: true,
           ignoreHeight: true,
-          ignoreFonts: false,
+          ignoreFonts: true,
+          inWrapper: true,
+          renderAltChunks: false,
+          useBase64URL: true,
         });
+        if (cancelled) return;
+        for (const img of bodyContainer.querySelectorAll('img')) {
+          const src = img.getAttribute('src');
+          if (src) {
+            const normalized = normalizeDocxRasterImageSrc(src);
+            if (normalized !== src) img.setAttribute('src', normalized);
+          }
+        }
         // Force all docx-preview wrapper sections to fill width
-        const sections = containerRef.current.querySelectorAll('section');
+        const sections = bodyContainer.querySelectorAll('section');
         for (const s of sections) {
           (s as HTMLElement).style.width = '100%';
           (s as HTMLElement).style.maxWidth = '100%';
           (s as HTMLElement).style.padding = '12px';
           (s as HTMLElement).style.boxSizing = 'border-box';
+        }
+        const rawHtml = `<!doctype html><html><head><meta charset="utf-8">${styleContainer.innerHTML}</head><body>${bodyContainer.innerHTML}</body></html>`;
+        const safe = createSafeHtmlPreviewDocument(rawHtml, { maxBytes: 16 * 1024 * 1024 });
+        if (!cancelled) {
+          if (safe.status === 'ok') {
+            setSrcDoc(safe.srcDoc);
+          } else if (safe.status === 'too-large') {
+            setError(`DOCX preview exceeds maximum size (${safe.maxBytes} bytes)`);
+          } else {
+            setError('DOCX preview failed');
+          }
         }
       } catch (e) {
         if (!cancelled) setError(`DOCX preview failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -329,7 +383,17 @@ function DocxPreview({ data }: { data: ArrayBuffer }) {
   }, [data]);
 
   if (error) return <div style={{ color: '#f87171', padding: 12 }}>{error}</div>;
-  return <div ref={containerRef} style={{ overflow: 'auto', width: '100%', background: '#fff', color: '#000', borderRadius: 4 }} />;
+  if (!srcDoc) return <div style={{ padding: 12, color: '#64748b' }}>Loading...</div>;
+  return (
+    <iframe
+      data-testid="docx-preview-frame"
+      title="DOCX Preview"
+      sandbox={HTML_PREVIEW_SANDBOX}
+      referrerPolicy="no-referrer"
+      srcDoc={srcDoc}
+      style={{ width: '100%', height: '100%', minHeight: 360, border: 'none', background: '#fff', borderRadius: 4, display: 'block' }}
+    />
+  );
 }
 
 function XlsxPreview({ data }: { data: ArrayBuffer }) {

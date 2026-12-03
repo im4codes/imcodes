@@ -1462,7 +1462,11 @@ describe('FileBrowser', () => {
       } as unknown as ServerMessage);
     });
 
-    await waitFor(() => expect(view.container.textContent).toContain(MINIMAL_DOCX_TEXT), { timeout: 5000 });
+    await waitFor(() => {
+      const frame = view.container.querySelector('iframe[data-testid="docx-preview-frame"]');
+      expect(frame?.getAttribute('sandbox')).toBe('');
+      expect(frame?.getAttribute('srcdoc')).toContain(MINIMAL_DOCX_TEXT);
+    }, { timeout: 5000 });
 
     // Bytes came over the authenticated chunked URL, never back through the WS.
     const downloadCall = fetchMock.mock.calls.find(([callUrl]) => {

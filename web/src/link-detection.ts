@@ -28,6 +28,91 @@ export function isHttpUrl(value: string): boolean {
   return /^https?:\/\//i.test(value);
 }
 
+const ALLOWED_PUBLIC_LINK_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+const SAFE_RASTER_DATA_IMAGE_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|tiff|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/=]+$/i;
+
+function trimControlWhitespace(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Shared strict allowlist for inline raster data-URL images across Markdown and HTML/DOCX previews.
+ * Permits only base64-encoded raster image MIME types and rejects `image/svg+xml`, HTML, and
+ * non-base64/malformed data URLs.
+ */
+export function sanitizeSafeRasterDataImageUrl(rawSrc: string): string | null {
+  const trimmed = trimControlWhitespace(rawSrc);
+  if (!trimmed) return null;
+  return SAFE_RASTER_DATA_IMAGE_URL_RE.test(trimmed) ? trimmed : null;
+}
+
+function normalizeAllowedPublicUrl(rawUrl: string, allowMailto: boolean): string | null {
+  let candidate = trimControlWhitespace(rawUrl);
+  if (!candidate) return null;
+
+  if (candidate.startsWith('//')) {
+    if (!/^\/\/[^/\\?#]+(?:[/?#]|$)/.test(candidate)) return null;
+    try {
+      const parsed = new URL(candidate, 'https://placeholder.invalid');
+      if (
+        parsed.protocol !== 'https:'
+        || !parsed.hostname
+        || parsed.hostname === 'placeholder.invalid'
+        || parsed.hostname === '.'
+        || parsed.hostname === '..'
+      ) {
+        return null;
+      }
+      return `https:${candidate}`;
+    } catch {
+      return null;
+    }
+  }
+
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
+    // Support percent-encoded HTTP(S)/mailto URLs (e.g. %68%74%74%70%73%3A...) while
+    // rejecting percent-encoded unsafe schemes or control characters.
+    try {
+      const decoded = trimControlWhitespace(decodeURIComponent(candidate));
+      if (!decoded || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decoded)) return null;
+      candidate = decoded;
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    const protocol = parsed.protocol.toLowerCase();
+    if (!ALLOWED_PUBLIC_LINK_PROTOCOLS.has(protocol)) return null;
+    if (!allowMailto && protocol === 'mailto:') return null;
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strict scheme allowlist (`http:`, `https:`, `mailto:`, plus validated protocol-relative
+ * `//host/...` upgraded to `https://`) for final public link rendering.
+ * Rejects `javascript:`, `data:`, `vbscript:`, `file:`, control-char obfuscation, and malformed
+ * schemeless/protocol-relative refs (`///...`, `//\...`, `//`).
+ */
+export function sanitizePublicLinkHref(rawHref: string): string | null {
+  return normalizeAllowedPublicUrl(rawHref, true);
+}
+
+/**
+ * Safe image `src` allowlist for non-local-path Markdown images (`http:`, `https:`, validated
+ * protocol-relative `//host/...` upgraded to `https://`, and safe base64 raster data URLs).
+ */
+export function sanitizePublicImageSrc(rawSrc: string): string | null {
+  return sanitizeSafeRasterDataImageUrl(rawSrc) ?? normalizeAllowedPublicUrl(rawSrc, false);
+}
+
 export function splitTextByHttpUrls(text: string): HttpUrlChunk[] {
   const matches = linkify.match(text) ?? [];
   const chunks: HttpUrlChunk[] = [];

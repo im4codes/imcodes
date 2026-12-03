@@ -170,6 +170,24 @@ function localPathFromFileUrl(value: string): string | null {
   return pathname || null;
 }
 
+function decodeHtmlControlAndColonEntities(input: string): string {
+  return input
+    .replace(/&#(\d+);?/g, (_, d: string) => {
+      const code = Number(d);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);?/gi, (_, h: string) => {
+      const code = Number.parseInt(h, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&(?:Tab|NewLine|colon);/gi, (m: string) => {
+      const lower = m.toLowerCase();
+      if (lower === '&tab;') return '\t';
+      if (lower === '&newline;') return '\n';
+      return ':';
+    });
+}
+
 /** Canonicalize a visible reference without resolving it against a filesystem. */
 export function normalizeChatFileReference(input: string): string | null {
   let value = input.trim().replace(/^`+|`+$/g, '').trim();
@@ -189,6 +207,11 @@ export function normalizeChatFileReference(input: string): string | null {
   if (isLikelyDomainPath(value)) return null;
   if (/^https?:\/\//i.test(value) || /^mailto:/i.test(value)) return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[/\\]/i.test(value)) return null;
+  // Also reject entity/control-char obfuscated URI schemes (e.g. `java&#x0a;script:...`,
+  // `javascript&#x3a;...`, `java&Tab;script:...`) so they fall through to URL/XSS checks
+  // rather than being treated as local file paths.
+  const decodedSchemeCheck = decodeHtmlControlAndColonEntities(value).replace(/[\u0000-\u0020\u007F]+/g, '');
+  if (/^[a-z][a-z0-9+.-]*:/i.test(decodedSchemeCheck) && !/^[a-z]:[/\\]/i.test(value)) return null;
   return value;
 }
 
