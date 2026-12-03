@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 import { MuseCodeSdkProvider } from '../../src/agent/providers/muse-code-sdk.js';
 import {
+  DEFAULT_FALLBACK_PROBE_TIMEOUT_MS,
+  DEFAULT_PROBE_TIMEOUT_MS,
   WELCOME_FALLBACK_PROVIDER_ID,
   WELCOME_PROJECT_NAME,
   WELCOME_SDK_PROBE_ORDER,
@@ -730,5 +732,257 @@ describe('welcome-session-bootstrap', () => {
     expect(r1).toEqual({ status: 'skipped_existing_sessions' });
     expect(r2).toEqual({ status: 'skipped_existing_sessions' });
     expect(launchSession).not.toHaveBeenCalled();
+  });
+
+  it('scopes welcome sentinel by serverId across rebinds and handles legacy unscoped sentinels safely', async () => {
+    const stateDir = makeStateDir();
+    let sessions: Array<{ name: string }> = [];
+    const launchSession = vi.fn(async () => {
+      sessions.push({ name: WELCOME_SESSION_NAME });
+    });
+
+    // 1) Server 1 creates Welcome and stamps serverId = 'srv-1'
+    const first = await maybeBootstrapWelcomeSession({
+      stateDir,
+      serverId: 'srv-1',
+      allowInTest: true,
+      env: {},
+      hasWorkerCreds: true,
+      workerSyncOutcome: { status: 'applied', remoteSessionCount: 0, remoteSubSessionCount: 0 },
+      listSessions: () => sessions,
+      detectInstalledAgents: async () => ({ 'agy-sdk': { installed: true } }),
+      ensureProviderConnected: async () => ({
+        listModels: async () => ({
+          isAuthenticated: true,
+          defaultModel: 'gemini-2.5-pro',
+          models: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' }],
+        }),
+      }),
+      launchSession,
+    });
+    expect(first.status).toBe('created');
+    expect(JSON.parse(readFileSync(join(stateDir, WELCOME_SENTINEL_FILENAME), 'utf8')).serverId).toBe('srv-1');
+
+    // 2) Same serverId restart after user deleted Welcome -> still already_bootstrapped
+    sessions = [];
+    const sameServerRestart = await maybeBootstrapWelcomeSession({
+      stateDir,
+      serverId: 'srv-1',
+      allowInTest: true,
+      env: {},
+      hasWorkerCreds: true,
+      workerSyncOutcome: { status: 'applied', remoteSessionCount: 0, remoteSubSessionCount: 0 },
+      listSessions: () => sessions,
+      launchSession,
+    });
+    expect(sameServerRestart).toEqual({ status: 'already_bootstrapped' });
+    expect(launchSession).toHaveBeenCalledTimes(1);
+
+    // 3) Rebinding machine to a brand-new user/server ('srv-2') with 0 sessions creates Welcome for 'srv-2'
+    const rebound = await maybeBootstrapWelcomeSession({
+      stateDir,
+      serverId: 'srv-2',
+      allowInTest: true,
+      env: {},
+      hasWorkerCreds: true,
+      workerSyncOutcome: { status: 'applied', remoteSessionCount: 0, remoteSubSessionCount: 0 },
+      listSessions: () => sessions,
+      detectInstalledAgents: async () => ({ 'codex-sdk': { installed: true } }),
+      ensureProviderConnected: async () => ({
+        listModels: async () => ({
+          isAuthenticated: true,
+          defaultModel: 'gpt-5.4',
+          models: [{ id: 'gpt-5.4', name: 'GPT-5.4' }],
+        }),
+      }),
+      launchSession,
+    });
+    expect(rebound).toMatchObject({ status: 'created', agentType: 'codex-sdk', model: 'gpt-5.4' });
+    expect(JSON.parse(readFileSync(join(stateDir, WELCOME_SENTINEL_FILENAME), 'utf8')).serverId).toBe('srv-2');
+    expect(launchSession).toHaveBeenCalledTimes(2);
+
+    // 4) Legacy unscoped sentinel (no serverId): blocks when remote sessions > 0, but bootstraps fresh 0-session bound server
+    const legacyDir = makeStateDir();
+    writeFileSync(join(legacyDir, WELCOME_SENTINEL_FILENAME), JSON.stringify({ status: 'created', at: 100 }));
+    const legacyWithRemote = await maybeBootstrapWelcomeSession({
+      stateDir: legacyDir,
+      serverId: 'srv-legacy-existing',
+      allowInTest: true,
+      env: {},
+      hasWorkerCreds: true,
+      workerSyncOutcome: { status: 'applied', remoteSessionCount: 1, remoteSubSessionCount: 0 },
+      listSessions: () => [],
+      launchSession,
+    });
+    expect(legacyWithRemote).toEqual({ status: 'already_bootstrapped' });
+
+    const legacyDeferred = await maybeBootstrapWelcomeSession({
+      stateDir: legacyDir,
+      serverId: 'srv-legacy-fresh',
+      allowInTest: true,
+      env: {},
+      hasWorkerCreds: true,
+      workerSyncOutcome: { status: 'retryable' },
+      listSessions: () => [],
+      launchSession,
+    });
+    expect(legacyDeferred).toEqual({ status: 'deferred_worker_sync' });
+
+    const legacyFresh = await maybeBootstrapWelcomeSession({
+      stateDir: legacyDir,
+      serverId: 'srv-legacy-fresh',
+      allowInTest: true,
+      env: {},
+      hasWorkerCreds: true,
+      workerSyncOutcome: { status: 'applied', remoteSessionCount: 0, remoteSubSessionCount: 0 },
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({ 'agy-sdk': { installed: true } }),
+      ensureProviderConnected: async () => ({
+        listModels: async () => ({
+          isAuthenticated: true,
+          defaultModel: 'gemini-2.5-pro',
+          models: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' }],
+        }),
+      }),
+      launchSession,
+    });
+    expect(legacyFresh).toMatchObject({ status: 'created', agentType: 'agy-sdk' });
+    expect(JSON.parse(readFileSync(join(legacyDir, WELCOME_SENTINEL_FILENAME), 'utf8')).serverId).toBe('srv-legacy-fresh');
+  });
+
+  it('triggers non-blocking single-flight background OpenCode install, refreshes availability, uses 30s fallback timeout, and respects IMCODES_SKIP_OPENCODE & offline failures', async () => {
+    expect(DEFAULT_PROBE_TIMEOUT_MS).toBe(12_000);
+    expect(DEFAULT_FALLBACK_PROBE_TIMEOUT_MS).toBe(30_000);
+
+    // 1) IMCODES_SKIP_OPENCODE=1 prevents background install attempts
+    const skipDir = makeStateDir();
+    const skippedInstall = vi.fn(async () => ({ status: 'installed' }));
+    const skippedRes = await maybeBootstrapWelcomeSession({
+      stateDir: skipDir,
+      serverId: 'srv-skip-oc',
+      allowInTest: true,
+      env: { IMCODES_SKIP_OPENCODE: '1' },
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({ 'opencode-sdk': { installed: false } }),
+      installOpenCodeCli: skippedInstall,
+      launchSession: vi.fn(async () => {}),
+    });
+    expect(skippedRes).toEqual({ status: 'no_available_sdk' });
+    expect(skippedInstall).not.toHaveBeenCalled();
+
+    // 2) Slow/non-resolving installOpenCodeCli MUST NOT block maybeBootstrapWelcomeSession; single-flight prevents duplicate installs;
+    // resolving install asynchronously refreshes availability, probes OpenCode with fallback timeout, creates Welcome, and notifies callbacks.
+    const stateDir = makeStateDir();
+    let openCodeInstalled = false;
+    let resolveInstall!: (v: { status: string; path?: string }) => void;
+    const installGate = new Promise<{ status: string; path?: string }>((resolve) => {
+      resolveInstall = resolve;
+    });
+    const installMock = vi.fn(async () => await installGate);
+    const onAgentsRefreshed = vi.fn();
+    const onSessionCreated = vi.fn();
+    const emitTimelineNotice = vi.fn();
+    const launchSession = vi.fn(async () => {});
+    let resolveBgDone!: () => void;
+    const bgDone = new Promise<void>((resolve) => { resolveBgDone = resolve; });
+
+    const startedAt = Date.now();
+    const firstCall = await maybeBootstrapWelcomeSession({
+      stateDir,
+      serverId: 'srv-bg-oc',
+      allowInTest: true,
+      env: {},
+      probeTimeoutMs: 15,
+      fallbackProbeTimeoutMs: 150,
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({
+        'codex-sdk': { installed: false },
+        'opencode-sdk': { installed: openCodeInstalled },
+      }),
+      installOpenCodeCli: installMock,
+      onAgentsRefreshed,
+      onBackgroundBootstrapResult: () => { resolveBgDone(); },
+      ensureProviderConnected: async (id) => {
+        if (id === 'opencode-sdk') {
+          return {
+            listModels: async () => {
+              // Slower than primary probeTimeoutMs (15ms) to prove fallbackProbeTimeoutMs (150ms) is used for OpenCode
+              await new Promise((r) => setTimeout(r, 30));
+              return {
+                isAuthenticated: true,
+                models: [{ id: 'opencode/big-pickle', name: 'Big Pickle' }],
+              };
+            },
+          };
+        }
+        throw new Error(`unexpected ${id}`);
+      },
+      launchSession,
+      emitTimelineNotice,
+      onSessionCreated,
+    });
+    expect(Date.now() - startedAt).toBeLessThan(100);
+    expect(firstCall).toEqual({ status: 'no_available_sdk' });
+    expect(installMock).toHaveBeenCalledTimes(1);
+
+    // Second trigger while background install is still running MUST NOT block or launch duplicate install
+    const secondCall = await maybeBootstrapWelcomeSession({
+      stateDir,
+      serverId: 'srv-bg-oc',
+      allowInTest: true,
+      env: {},
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({ 'opencode-sdk': { installed: false } }),
+      installOpenCodeCli: installMock,
+      launchSession,
+    });
+    expect(secondCall).toEqual({ status: 'no_available_sdk' });
+    expect(installMock).toHaveBeenCalledTimes(1);
+
+    // Finish background install -> availability refresh -> fallback probe -> Welcome session created!
+    openCodeInstalled = true;
+    resolveInstall({ status: 'installed', path: '/home/u/.opencode/bin/opencode' });
+    await bgDone;
+
+    expect(onAgentsRefreshed).toHaveBeenCalledWith(
+      expect.objectContaining({ 'opencode-sdk': { installed: true } }),
+      expect.any(Number),
+    );
+    expect(launchSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: WELCOME_SESSION_NAME,
+        agentType: 'opencode-sdk',
+        requestedModel: 'opencode/big-pickle',
+      }),
+    );
+    expect(emitTimelineNotice).toHaveBeenCalledTimes(1);
+    expect(onSessionCreated).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(join(stateDir, WELCOME_SENTINEL_FILENAME), 'utf8')).serverId).toBe('srv-bg-oc');
+
+    // 3) Offline install failure fails soft without crashing or writing sentinel
+    const offlineDir = makeStateDir();
+    let resolveOfflineBg!: () => void;
+    const offlineBgPromise = new Promise<void>((resolve) => { resolveOfflineBg = resolve; });
+    const offlineInstall = vi.fn(async () => {
+      try {
+        return { status: 'failed', reason: 'network_error' };
+      } finally {
+        queueMicrotask(resolveOfflineBg);
+      }
+    });
+    const offlineRes = await maybeBootstrapWelcomeSession({
+      stateDir: offlineDir,
+      serverId: 'srv-offline',
+      allowInTest: true,
+      env: {},
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({ 'opencode-sdk': { installed: false } }),
+      installOpenCodeCli: offlineInstall,
+      launchSession: vi.fn(async () => {}),
+    });
+    expect(offlineRes).toEqual({ status: 'no_available_sdk' });
+    await offlineBgPromise;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(existsSync(join(offlineDir, WELCOME_SENTINEL_FILENAME))).toBe(false);
   });
 });

@@ -20,7 +20,9 @@ import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 function createFakeDeps(options: {
   platform?: NodeJS.Platform;
   arch?: string;
+  nodeVersion?: string;
   isMusl?: boolean;
+  isElevated?: boolean;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   imcodesHomeDir?: string;
@@ -36,7 +38,9 @@ function createFakeDeps(options: {
   return {
     platform: options.platform ?? 'linux',
     arch: options.arch ?? 'x64',
+    ...(options.nodeVersion !== undefined ? { nodeVersion: options.nodeVersion } : {}),
     ...(options.isMusl !== undefined ? { isMusl: options.isMusl } : {}),
+    ...(options.isElevated !== undefined ? { isElevated: options.isElevated } : {}),
     env: options.env ?? { PATH: '/usr/local/bin:/usr/bin' },
     homeDir: options.homeDir ?? '/home/alice',
     imcodesHomeDir: options.imcodesHomeDir ?? '/home/alice/.imcodes',
@@ -776,5 +780,56 @@ describe('detectInstalledAgents()', () => {
     });
     expect(unixElevated['codex-sdk']?.installed).toBe(false);
     expect(unixElevated.codex?.installed).toBe(false);
+  });
+
+  it('probes opencode-sdk accurately across Node >= 24 embedded SDK, Node < 24 mismatch, and external opencode CLI fallback', async () => {
+    // 1) Node 22 with @opencode/sdk package present but NO external opencode CLI -> installed: false with actionable reason
+    const node22NoCli = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        nodeVersion: '22.12.0',
+        env: { PATH: '/usr/bin' },
+        packages: { '@opencode/sdk': '/opt/imcodes/node_modules/@opencode/sdk' },
+      }),
+    });
+    expect(node22NoCli['opencode-sdk']?.installed).toBe(false);
+    expect(node22NoCli['opencode-sdk']?.reason).toContain('Node.js >= 24');
+
+    // 2) Node 22 with external opencode CLI in ~/.opencode/bin/opencode -> opencode-sdk falls back cleanly to installed: true
+    const node22WithCli = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        nodeVersion: '22.12.0',
+        env: { PATH: '/usr/bin' },
+        isElevated: false,
+        executables: ['/home/alice/.opencode/bin/opencode'],
+      }),
+    });
+    expect(node22WithCli['opencode-sdk']?.installed).toBe(true);
+    expect(node22WithCli['opencode']?.installed).toBe(true);
+
+    // 3) Bundled Node 24 binary without @opencode/sdk package, but with external opencode CLI on PATH -> installed: true
+    const bundledNoPkgWithCli = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        nodeVersion: '24.16.0',
+        env: { PATH: '/opt/bin' },
+        packages: {},
+        executables: ['/opt/bin/opencode'],
+      }),
+    });
+    expect(bundledNoPkgWithCli['opencode-sdk']?.installed).toBe(true);
+    expect(bundledNoPkgWithCli['opencode']?.installed).toBe(true);
+
+    // 4) Node 24 without @opencode/sdk package AND without opencode CLI -> installed: false
+    const missingBoth = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: createFakeDeps({
+        nodeVersion: '24.16.0',
+        env: { PATH: '/usr/bin' },
+        packages: {},
+      }),
+    });
+    expect(missingBoth['opencode-sdk']?.installed).toBe(false);
   });
 });

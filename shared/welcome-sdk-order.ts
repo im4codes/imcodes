@@ -3,6 +3,7 @@ import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 
 export const WELCOME_FALLBACK_PROVIDER_ID = 'opencode-sdk' as const;
+export const WELCOME_SENTINEL_FILENAME = 'welcome-session-bootstrapped.json' as const;
 
 /**
  * Exact New Session dialog transport SDK probe priority order:

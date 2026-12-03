@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import {
 import {
   WELCOME_FALLBACK_PROVIDER_ID,
   WELCOME_SDK_PROBE_ORDER,
+  WELCOME_SENTINEL_FILENAME,
   type WelcomeCandidateSdkId,
   type WelcomePrimarySdkId,
 } from '../../shared/welcome-sdk-order.js';
@@ -20,6 +21,7 @@ import { detectInstalledAgentsWithMetadata } from '../agent/agent-availability.j
 import { ensureProviderConnected } from '../agent/provider-registry.js';
 import { launchTransportSession } from '../agent/session-manager.js';
 import type { ProviderConfig, ProviderModelList, TransportProvider } from '../agent/transport-provider.js';
+import { isOpenCodeOptedOut } from '../node/install-opencode-cli.js';
 import { listSessions, type SessionRecord } from '../store/session-store.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 import logger from '../util/logger.js';
@@ -28,6 +30,7 @@ import { timelineEmitter } from './timeline-emitter.js';
 export {
   WELCOME_FALLBACK_PROVIDER_ID,
   WELCOME_SDK_PROBE_ORDER,
+  WELCOME_SENTINEL_FILENAME,
   type WelcomeCandidateSdkId,
   type WelcomePrimarySdkId,
 };
@@ -35,9 +38,9 @@ export {
 export const WELCOME_PROJECT_NAME = 'welcome' as const;
 export const WELCOME_SESSION_NAME = 'deck_welcome_brain' as const;
 export const WELCOME_SESSION_LABEL = 'Welcome' as const;
-export const WELCOME_SENTINEL_FILENAME = 'welcome-session-bootstrapped.json' as const;
 
-const DEFAULT_PROBE_TIMEOUT_MS = 12_000;
+export const DEFAULT_PROBE_TIMEOUT_MS = 12_000;
+export const DEFAULT_FALLBACK_PROBE_TIMEOUT_MS = 30_000;
 const OPENCODE_PROVIDER_PREFIX = 'opencode/';
 const OPENCODE_BIG_PICKLE_ID = 'opencode/big-pickle';
 const OPENCODE_EXCLUDED_FREE_MODELS = new Set<string>([
@@ -114,6 +117,7 @@ export interface WelcomeWorkerSyncOutcomeLike {
 export interface WelcomeSentinelRecord {
   status: 'created' | 'skipped_existing_sessions';
   at: number;
+  serverId?: string;
   sessionName?: string;
   agentType?: string;
   model?: string;
@@ -143,10 +147,12 @@ export interface WelcomeProbeCandidateDeps {
   installedAgents: Partial<AgentAvailabilityMap>;
   ensureProviderConnected: (id: string, config: ProviderConfig) => Promise<Pick<TransportProvider, 'listModels'>>;
   timeoutMs?: number;
+  onDiagnostic?: (reason: string) => void;
 }
 
 export interface WelcomeBootstrapDeps {
   stateDir?: string;
+  serverId?: string;
   env?: NodeJS.ProcessEnv;
   /** Must be explicitly set `true` when exercising bootstrap logic under Vitest/`NODE_ENV=test`. */
   allowInTest?: boolean;
@@ -154,8 +160,14 @@ export interface WelcomeBootstrapDeps {
   hasWorkerCreds?: boolean;
   workerSyncOutcome?: WelcomeWorkerSyncOutcomeLike | null;
   probeTimeoutMs?: number;
+  fallbackProbeTimeoutMs?: number;
+  allowBackgroundInstall?: boolean;
+  preDetectedAgents?: Partial<AgentAvailabilityMap>;
   listSessions?: () => Pick<SessionRecord, 'name'>[];
   detectInstalledAgents?: () => Promise<Partial<AgentAvailabilityMap>>;
+  installOpenCodeCli?: () => Promise<{ status: string; path?: string; reason?: string }>;
+  onAgentsRefreshed?: (agents: Partial<AgentAvailabilityMap>, checkedAt: number) => Promise<void> | void;
+  onBackgroundBootstrapResult?: (result: WelcomeBootstrapResult) => Promise<void> | void;
   ensureProviderConnected?: (id: string, config: ProviderConfig) => Promise<Pick<TransportProvider, 'listModels'>>;
   launchSession?: (opts: {
     name: string;
@@ -176,15 +188,23 @@ export interface WelcomeBootstrapDeps {
 }
 
 const singleFlightBySentinel = new Map<string, Promise<WelcomeBootstrapResult>>();
+const openCodeInstallInFlight = new Map<string, Promise<void>>();
 
-async function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
+async function withBoundedTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout?: () => void,
+): Promise<T | null> {
   if (!(timeoutMs > 0)) return await promise;
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     return await Promise.race([
       promise,
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
+        timer = setTimeout(() => {
+          onTimeout?.();
+          resolve(null);
+        }, timeoutMs);
         timer.unref?.();
       }),
     ]);
@@ -201,11 +221,14 @@ export async function probeWelcomeSdkCandidate(
   providerId: WelcomeCandidateSdkId,
   deps: WelcomeProbeCandidateDeps,
 ): Promise<WelcomeSdkProbeSelection | null> {
-  if (deps.installedAgents[providerId]?.installed !== true) {
+  const entry = deps.installedAgents[providerId];
+  if (entry?.installed !== true) {
+    deps.onDiagnostic?.(entry?.reason ?? 'not_installed');
     return null;
   }
 
   const timeoutMs = deps.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  let timedOut = false;
   let modelList: ProviderModelList | null = null;
   try {
     modelList = await withBoundedTimeout(
@@ -215,9 +238,11 @@ export async function probeWelcomeSdkCandidate(
         return await provider.listModels(true);
       })(),
       timeoutMs,
+      () => { timedOut = true; },
     );
   } catch (err) {
     logger.debug({ err, providerId }, 'welcome bootstrap: SDK probe failed');
+    deps.onDiagnostic?.(err instanceof Error ? err.message : String(err));
     return null;
   }
 
@@ -228,11 +253,22 @@ export async function probeWelcomeSdkCandidate(
     || !Array.isArray(modelList.models)
     || modelList.models.length === 0
   ) {
+    const reason = timedOut
+      ? 'timeout'
+      : !modelList
+        ? 'empty_catalog'
+        : modelList.isAuthenticated !== true
+          ? 'unauthenticated'
+          : modelList.modelCatalogSource === 'static-fallback'
+            ? 'static_fallback'
+            : 'no_models';
+    deps.onDiagnostic?.(reason);
     return null;
   }
 
   if (providerId === WELCOME_FALLBACK_PROVIDER_ID) {
     const freeModel = selectOpenCodeFreeModel(modelList);
+    if (!freeModel) deps.onDiagnostic?.('no_free_model');
     return freeModel ? { providerId, model: freeModel } : null;
   }
 
@@ -240,9 +276,68 @@ export async function probeWelcomeSdkCandidate(
     && modelList.models.some((m) => m.id === modelList.defaultModel)
     ? modelList.defaultModel
     : modelList.models[0]?.id;
-  if (!preferred) return null;
+  if (!preferred) {
+    deps.onDiagnostic?.('no_preferred_model');
+    return null;
+  }
 
   return { providerId, model: preferred };
+}
+
+function normalizeServerId(serverId?: string): string | undefined {
+  const trimmed = serverId?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function readSentinelRecord(sentinelPath: string): WelcomeSentinelRecord | null {
+  if (!existsSync(sentinelPath)) return null;
+  try {
+    const raw = readFileSync(sentinelPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object') {
+      return parsed as WelcomeSentinelRecord;
+    }
+  } catch {
+    // Unparseable legacy sentinel falls back to non-server-scoped sentinel record.
+  }
+  return { status: 'created', at: 0 };
+}
+
+function resolveSentinelBlockingStatus(
+  sentinel: WelcomeSentinelRecord | null,
+  currentServerId: string | undefined,
+  localSessionCount: number,
+  hasWorkerCreds: boolean,
+  workerSyncOutcome?: WelcomeWorkerSyncOutcomeLike | null,
+): 'already_bootstrapped' | 'deferred_worker_sync' | null {
+  if (!sentinel) return null;
+  const sentinelServerId = normalizeServerId(sentinel.serverId);
+  if (sentinelServerId) {
+    // Scoped sentinel: only applies to the matching serverId (or when caller supplies no serverId).
+    if (currentServerId && sentinelServerId !== currentServerId) {
+      return null;
+    }
+    return 'already_bootstrapped';
+  }
+
+  // Legacy sentinel without serverId: preserve idempotency for unbound callers without serverId,
+  // or when the current bound server already has local/remote sessions; on a fresh 0-session bound server,
+  // allow bootstrap to run once and stamp the new serverId.
+  if (!currentServerId) {
+    return 'already_bootstrapped';
+  }
+  if (localSessionCount > 0) {
+    return 'already_bootstrapped';
+  }
+  if (hasWorkerCreds) {
+    if (workerSyncOutcome?.status !== 'applied') {
+      return 'deferred_worker_sync';
+    }
+    const hasRemote = (workerSyncOutcome.remoteSessionCount ?? 0) > 0
+      || (workerSyncOutcome.remoteSubSessionCount ?? 0) > 0;
+    return hasRemote ? 'already_bootstrapped' : null;
+  }
+  return null;
 }
 
 function writeSentinelAtomic(sentinelPath: string, stateDir: string, record: WelcomeSentinelRecord): void {
@@ -250,6 +345,77 @@ function writeSentinelAtomic(sentinelPath: string, stateDir: string, record: Wel
   const tmpPath = `${sentinelPath}.tmp-${process.pid}-${Date.now()}`;
   writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
   renameSync(tmpPath, sentinelPath);
+}
+
+function scheduleBackgroundOpenCodeInstall(
+  stateDir: string,
+  sentinelPath: string,
+  env: NodeJS.ProcessEnv,
+  deps?: WelcomeBootstrapDeps,
+): void {
+  if (openCodeInstallInFlight.has(stateDir)) {
+    return;
+  }
+  const installFn = deps?.installOpenCodeCli ?? (async () => {
+    const { installOpenCodeCli } = await import('../node/install-opencode-cli.js');
+    return await installOpenCodeCli({ env });
+  });
+  let bgTask!: Promise<void>;
+  bgTask = (async () => {
+    try {
+      const installRes = await installFn();
+      if (installRes.status !== 'installed' && installRes.status !== 'existing') {
+        logger.warn(
+          { status: installRes.status, reason: installRes.reason ?? null },
+          'welcome bootstrap: background OpenCode CLI install did not produce a binary',
+        );
+        return;
+      }
+
+      let refreshedAgents: Partial<AgentAvailabilityMap>;
+      let checkedAt: number;
+      if (deps?.detectInstalledAgents) {
+        refreshedAgents = await deps.detectInstalledAgents();
+        checkedAt = (deps?.now ?? (() => Date.now()))();
+      } else {
+        const refreshed = await detectInstalledAgentsWithMetadata({ forceRefresh: true });
+        refreshedAgents = refreshed.agents;
+        checkedAt = refreshed.checkedAt;
+      }
+      await deps?.onAgentsRefreshed?.(refreshedAgents, checkedAt);
+
+      const readSessions = deps?.listSessions ?? (() => listSessions());
+      const localCount = readSessions().length;
+      if (localCount > 0) return;
+
+      const sentinel = readSentinelRecord(sentinelPath);
+      const blocking = resolveSentinelBlockingStatus(
+        sentinel,
+        normalizeServerId(deps?.serverId),
+        localCount,
+        deps?.hasWorkerCreds ?? false,
+        deps?.workerSyncOutcome,
+      );
+      if (blocking) return;
+
+      const followUpResult = await maybeBootstrapWelcomeSession({
+        ...deps,
+        stateDir,
+        env,
+        allowBackgroundInstall: false,
+        preDetectedAgents: refreshedAgents,
+      });
+      await deps?.onBackgroundBootstrapResult?.(followUpResult);
+    } catch (err) {
+      logger.warn({ err }, 'welcome bootstrap: background OpenCode CLI install failed (non-fatal)');
+    } finally {
+      if (openCodeInstallInFlight.get(stateDir) === bgTask) {
+        openCodeInstallInFlight.delete(stateDir);
+      }
+    }
+  })();
+  openCodeInstallInFlight.set(stateDir, bgTask);
+  void bgTask;
 }
 
 /**
@@ -291,19 +457,34 @@ async function runBootstrap(
   sentinelPath: string,
   deps?: WelcomeBootstrapDeps,
 ): Promise<WelcomeBootstrapResult> {
+  const env = deps?.env ?? process.env;
   const now = deps?.now ?? (() => Date.now());
   const readSessions = deps?.listSessions ?? (() => listSessions());
+  const currentServerId = normalizeServerId(deps?.serverId);
+  const hasWorkerCreds = deps?.hasWorkerCreds ?? false;
+  const localCount = readSessions().length;
 
-  if (existsSync(sentinelPath)) {
-    return { status: 'already_bootstrapped' };
+  const existingSentinel = readSentinelRecord(sentinelPath);
+  const blockingSentinelStatus = resolveSentinelBlockingStatus(
+    existingSentinel,
+    currentServerId,
+    localCount,
+    hasWorkerCreds,
+    deps?.workerSyncOutcome,
+  );
+  if (blockingSentinelStatus) {
+    return { status: blockingSentinelStatus };
   }
 
-  if (readSessions().length > 0) {
-    writeSentinelAtomic(sentinelPath, stateDir, { status: 'skipped_existing_sessions', at: now() });
+  if (localCount > 0) {
+    writeSentinelAtomic(sentinelPath, stateDir, {
+      status: 'skipped_existing_sessions',
+      ...(currentServerId ? { serverId: currentServerId } : {}),
+      at: now(),
+    });
     return { status: 'skipped_existing_sessions' };
   }
 
-  const hasWorkerCreds = deps?.hasWorkerCreds ?? false;
   if (hasWorkerCreds) {
     const outcome = deps?.workerSyncOutcome;
     if (outcome?.status !== 'applied') {
@@ -311,53 +492,98 @@ async function runBootstrap(
       return { status: 'deferred_worker_sync' };
     }
     if ((outcome.remoteSessionCount ?? 0) > 0 || (outcome.remoteSubSessionCount ?? 0) > 0) {
-      writeSentinelAtomic(sentinelPath, stateDir, { status: 'skipped_existing_sessions', at: now() });
+      writeSentinelAtomic(sentinelPath, stateDir, {
+        status: 'skipped_existing_sessions',
+        ...(currentServerId ? { serverId: currentServerId } : {}),
+        at: now(),
+      });
       return { status: 'skipped_existing_sessions' };
     }
   }
 
   let installedAgents: Partial<AgentAvailabilityMap>;
-  try {
-    installedAgents = deps?.detectInstalledAgents
-      ? await deps.detectInstalledAgents()
-      : (await detectInstalledAgentsWithMetadata({ forceRefresh: true })).agents;
-  } catch (err) {
-    logger.warn({ err }, 'welcome bootstrap: failed to detect installed agents');
-    return { status: 'no_available_sdk' };
+  if (deps?.preDetectedAgents) {
+    installedAgents = deps.preDetectedAgents;
+  } else {
+    try {
+      installedAgents = deps?.detectInstalledAgents
+        ? await deps.detectInstalledAgents()
+        : (await detectInstalledAgentsWithMetadata({ forceRefresh: true })).agents;
+    } catch (err) {
+      logger.warn({ err }, 'welcome bootstrap: failed to detect installed agents');
+      return { status: 'no_available_sdk' };
+    }
   }
 
   const connect = deps?.ensureProviderConnected ?? ((id: string, cfg: ProviderConfig) => ensureProviderConnected(id, cfg));
-  const timeoutMs = deps?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const primaryTimeoutMs = deps?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const fallbackTimeoutMs = deps?.fallbackProbeTimeoutMs ?? deps?.probeTimeoutMs ?? DEFAULT_FALLBACK_PROBE_TIMEOUT_MS;
+  const candidatesTried: Array<{ providerId: WelcomeCandidateSdkId; outcome: string }> = [];
+  let fallbackError: string | null = null;
 
   let selected: WelcomeSdkProbeSelection | null = null;
   for (const providerId of WELCOME_SDK_PROBE_ORDER) {
+    let diag = 'ok';
     selected = await probeWelcomeSdkCandidate(providerId, {
       installedAgents,
       ensureProviderConnected: connect,
-      timeoutMs,
+      timeoutMs: primaryTimeoutMs,
+      onDiagnostic: (reason) => { diag = reason; },
     });
+    candidatesTried.push({ providerId, outcome: selected ? `selected:${selected.model}` : diag });
     if (selected) break;
   }
 
   if (!selected) {
+    const openCodeInstalled = installedAgents[WELCOME_FALLBACK_PROVIDER_ID]?.installed === true;
+    if (!openCodeInstalled && deps?.allowBackgroundInstall !== false && !isOpenCodeOptedOut({ env })) {
+      scheduleBackgroundOpenCodeInstall(stateDir, sentinelPath, env, deps);
+    }
+
+    let fallbackDiag = 'ok';
     selected = await probeWelcomeSdkCandidate(WELCOME_FALLBACK_PROVIDER_ID, {
       installedAgents,
       ensureProviderConnected: connect,
-      timeoutMs,
+      timeoutMs: fallbackTimeoutMs,
+      onDiagnostic: (reason) => { fallbackDiag = reason; },
     });
+    if (!selected) {
+      fallbackError = fallbackDiag;
+      candidatesTried.push({ providerId: WELCOME_FALLBACK_PROVIDER_ID, outcome: fallbackDiag });
+    }
   }
 
   if (!selected) {
-    logger.info('welcome bootstrap: no installed and authenticated SDK or OpenCode fallback available; skipping');
+    logger.info(
+      {
+        serverId: currentServerId ?? null,
+        candidatesTried: candidatesTried.filter((c) => c.outcome !== 'not_installed'),
+        fallbackError,
+        backgroundOpenCodeInstallActive: openCodeInstallInFlight.has(stateDir),
+      },
+      'welcome bootstrap: no installed and authenticated SDK or OpenCode fallback available; skipping',
+    );
     return { status: 'no_available_sdk' };
   }
 
   // Re-check guards after asynchronous SDK probing in case sessions arrived mid-probe.
-  if (existsSync(sentinelPath)) {
-    return { status: 'already_bootstrapped' };
+  const midProbeSessions = readSessions().length;
+  const postProbeBlocking = resolveSentinelBlockingStatus(
+    readSentinelRecord(sentinelPath),
+    currentServerId,
+    midProbeSessions,
+    hasWorkerCreds,
+    deps?.workerSyncOutcome,
+  );
+  if (postProbeBlocking) {
+    return { status: postProbeBlocking };
   }
-  if (readSessions().length > 0) {
-    writeSentinelAtomic(sentinelPath, stateDir, { status: 'skipped_existing_sessions', at: now() });
+  if (midProbeSessions > 0) {
+    writeSentinelAtomic(sentinelPath, stateDir, {
+      status: 'skipped_existing_sessions',
+      ...(currentServerId ? { serverId: currentServerId } : {}),
+      at: now(),
+    });
     return { status: 'skipped_existing_sessions' };
   }
 
@@ -380,6 +606,7 @@ async function runBootstrap(
   const fallbackUsed = selected.providerId === WELCOME_FALLBACK_PROVIDER_ID;
   writeSentinelAtomic(sentinelPath, stateDir, {
     status: 'created',
+    ...(currentServerId ? { serverId: currentServerId } : {}),
     sessionName: WELCOME_SESSION_NAME,
     agentType: selected.providerId,
     model: selected.model,

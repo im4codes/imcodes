@@ -1,4 +1,5 @@
 import { isIncognitoSession } from '../../shared/session-incognito-types.js';
+import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
 import { taskPairService } from './task-pairs/service.js';
@@ -121,7 +122,7 @@ import {
   type WorkerSessionSyncStatus,
 } from '../../shared/worker-session-snapshot.js';
 import { buildWorkerSessionSyncPlan, type WorkerSessionSyncPlanInput } from './worker-session-sync-plan.js';
-import { maybeBootstrapWelcomeSession, type WelcomeWorkerSyncOutcomeLike } from './welcome-session-bootstrap.js';
+import { maybeBootstrapWelcomeSession, type WelcomeBootstrapResult, type WelcomeWorkerSyncOutcomeLike } from './welcome-session-bootstrap.js';
 import { buildTransportQueueSnapshotPayload } from './transport-queue-projection.js';
 import { getStaleSessionCompressionRun, resolveSessionCompressionWatchRuns } from '../context/summary-compressor.js';
 import {
@@ -1986,7 +1987,7 @@ export async function startup(): Promise<DaemonContext> {
       sync: () => syncSessionsFromWorker(workerUrl!, serverId, token),
       onRecovered: (outcome) => {
         startupWorkerSessionSyncOutcome = outcome;
-        return reconcileRuntimesAfterWorkerSessionSync(serverLink, outcome);
+        return reconcileRuntimesAfterWorkerSessionSync(serverLink, outcome, serverId);
       },
       logger,
     });
@@ -2021,23 +2022,71 @@ export async function startup(): Promise<DaemonContext> {
   );
   scheduleDaemonStartupBackgroundTask(
     'welcome default session bootstrap',
-    () => runWelcomeBootstrapNonBlocking(serverLink, Boolean(creds), startupWorkerSessionSyncOutcome),
+    async () => {
+      await runWelcomeBootstrapNonBlocking(serverLink, Boolean(creds), startupWorkerSessionSyncOutcome, creds?.serverId);
+    },
     startupBackgroundBaseDelayMs,
   );
 
   return ctx;
 }
 
+export const WELCOME_RETRY_DELAY_MS = 30_000;
+let welcomeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let welcomeRetryAttempted = false;
+
+export function __resetWelcomeBootstrapRetryForTests(): void {
+  if (welcomeRetryTimer) {
+    clearTimeout(welcomeRetryTimer);
+    welcomeRetryTimer = null;
+  }
+  welcomeRetryAttempted = false;
+}
+
+export interface RunWelcomeBootstrapOptions {
+  allowInTest?: boolean;
+  allowRetry?: boolean;
+  retryDelayMs?: number;
+  bootstrapFn?: typeof maybeBootstrapWelcomeSession;
+  listSessionsFn?: () => Pick<SessionRecord, 'name'>[];
+}
+
 export async function runWelcomeBootstrapNonBlocking(
   serverLink: ServerLink | null,
   hasWorkerCreds: boolean,
   workerSyncOutcome: WelcomeWorkerSyncOutcomeLike | null,
-): Promise<void> {
-  if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
+  serverId?: string,
+  options?: RunWelcomeBootstrapOptions,
+): Promise<WelcomeBootstrapResult | undefined> {
+  if (!options?.allowInTest && (process.env.VITEST || process.env.NODE_ENV === 'test')) return undefined;
+  const bootstrap = options?.bootstrapFn ?? maybeBootstrapWelcomeSession;
+  const readSessions = options?.listSessionsFn ?? listSessions;
   try {
-    await maybeBootstrapWelcomeSession({
+    const result = await bootstrap({
+      ...(options?.allowInTest ? { allowInTest: true } : {}),
+      ...(serverId ? { serverId } : {}),
       hasWorkerCreds,
       workerSyncOutcome,
+      onAgentsRefreshed: async (agents, checkedAt) => {
+        if (!serverLink) return;
+        try {
+          serverLink.send({
+            type: AGENT_AVAILABILITY_MSG.RESULT,
+            agents,
+            checkedAt,
+          });
+        } catch (err) {
+          logger.debug({ err }, 'welcome bootstrap agent_availability broadcast skipped');
+        }
+      },
+      onBackgroundBootstrapResult: (bgResult) => {
+        if (bgResult.status !== 'no_available_sdk' && bgResult.status !== 'deferred_worker_sync') {
+          if (welcomeRetryTimer) {
+            clearTimeout(welcomeRetryTimer);
+            welcomeRetryTimer = null;
+          }
+        }
+      },
       onSessionCreated: async () => {
         if (!serverLink) return;
         try {
@@ -2052,14 +2101,42 @@ export async function runWelcomeBootstrapNonBlocking(
         }
       },
     });
+    if (
+      result.status === 'no_available_sdk'
+      && options?.allowRetry !== false
+      && !welcomeRetryAttempted
+      && !welcomeRetryTimer
+      && readSessions().length === 0
+    ) {
+      welcomeRetryAttempted = true;
+      const delayMs = options?.retryDelayMs ?? WELCOME_RETRY_DELAY_MS;
+      logger.info({ delayMs, serverId: serverId ?? null }, 'welcome bootstrap: scheduling one delayed retry after no_available_sdk');
+      welcomeRetryTimer = setTimeout(() => {
+        welcomeRetryTimer = null;
+        if (readSessions().length > 0) return;
+        void runWelcomeBootstrapNonBlocking(serverLink, hasWorkerCreds, workerSyncOutcome, serverId, {
+          ...options,
+          allowRetry: false,
+        });
+      }, delayMs);
+      welcomeRetryTimer.unref?.();
+    } else if (result.status !== 'no_available_sdk' && result.status !== 'deferred_worker_sync') {
+      if (welcomeRetryTimer) {
+        clearTimeout(welcomeRetryTimer);
+        welcomeRetryTimer = null;
+      }
+    }
+    return result;
   } catch (err) {
     logger.warn({ err }, 'welcome bootstrap failed (non-blocking)');
+    return undefined;
   }
 }
 
 export async function reconcileRuntimesAfterWorkerSessionSync(
   serverLink: ServerLink | null,
   outcome: WorkerSessionSyncOutcome,
+  serverId?: string,
 ): Promise<void> {
   logger.info({
     status: outcome.status,
@@ -2091,7 +2168,7 @@ export async function reconcileRuntimesAfterWorkerSessionSync(
       logger.warn({ err }, 'Worker session sync recovery session_list broadcast failed');
     }
   }
-  void runWelcomeBootstrapNonBlocking(serverLink, true, outcome);
+  void runWelcomeBootstrapNonBlocking(serverLink, true, outcome, serverId);
 }
 
 function hasRestorableLocalTransportSessions(
@@ -2458,6 +2535,7 @@ async function performShutdown(exitCode: number): Promise<void> {
     }
     workerSessionSyncRetrier?.stop();
     workerSessionSyncRetrier = null;
+    __resetWelcomeBootstrapRetryForTests();
     configureSharedContextRuntime(null);
     const { stopSupervisorDefaultsCacheRefresh } = await import('./supervisor-defaults-cache.js');
     stopSupervisorDefaultsCacheRefresh();

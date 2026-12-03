@@ -4,7 +4,7 @@ import { accessSync, constants as fsConstants, readFileSync, statSync } from 'no
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { bindSharedProviderProcessResource, type AgentProcessResource } from './agent-process-resource.js';
-import { parseNpmCmdShim, resolveBinaryOnWindows } from '../transport-paths.js';
+import { parseNpmCmdShim, resolveBinaryOnWindows, resolveNodePackageRoot } from '../transport-paths.js';
 import { PROVIDER_ERROR_CODES, type ProviderConfig, type ProviderError } from '../transport-provider.js';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import { execFileOffMain } from '../../util/exec-helper.js';
@@ -21,6 +21,24 @@ const LOOPBACK_HOST = '127.0.0.1';
 const DEFAULT_CLI_PROBE_TIMEOUT_MS = 3_000;
 const PLUGIN_WARMUP_POLL_MS = 75;
 const OPENCODE_SERVER_USERNAME = 'opencode';
+
+export const MIN_EMBEDDED_OPENCODE_NODE_MAJOR = 24;
+
+export function parseNodeMajorVersion(nodeVersion = process.versions.node): number {
+  return Number.parseInt(String(nodeVersion).split('.')[0] ?? '', 10);
+}
+
+export function isEmbeddedOpenCodeRuntimeSupported(options: {
+  nodeVersion?: string;
+  resolvePackageRoot?: (specifier: string, packageName?: string) => string | null;
+} = {}): boolean {
+  const major = parseNodeMajorVersion(options.nodeVersion);
+  if (!Number.isFinite(major) || major < MIN_EMBEDDED_OPENCODE_NODE_MAJOR) {
+    return false;
+  }
+  const resolveRoot = options.resolvePackageRoot ?? resolveNodePackageRoot;
+  return Boolean(resolveRoot('@opencode/sdk', '@opencode/sdk'));
+}
 
 export const OPENCODE_TRANSPORT_MODES = {
   HOOK_OVERRIDE: 'hook-override',
@@ -415,6 +433,8 @@ export async function resolveOpenCodeTransport(options: {
   signal?: AbortSignal;
   execProbe?: NonNullable<Parameters<typeof probeOpenCodeCli>[1]>['execProbe'];
   includeSystemFallback?: boolean;
+  nodeVersion?: string;
+  resolvePackageRoot?: (specifier: string, packageName?: string) => string | null;
 }): Promise<OpenCodeTransportResolution> {
   if (options.hookOverridden) {
     return { mode: OPENCODE_TRANSPORT_MODES.HOOK_OVERRIDE, reason: 'runtime-hook-override' };
@@ -428,7 +448,11 @@ export async function resolveOpenCodeTransport(options: {
   if (explicitTransport === 'embedded') {
     return { mode: OPENCODE_TRANSPORT_MODES.EMBEDDED, reason: 'explicit-embedded' };
   }
-  if (databasePath && (!explicitTransport || explicitTransport === 'auto')) {
+  const embeddedSupported = isEmbeddedOpenCodeRuntimeSupported({
+    nodeVersion: options.nodeVersion,
+    resolvePackageRoot: options.resolvePackageRoot,
+  });
+  if (databasePath && (!explicitTransport || explicitTransport === 'auto') && embeddedSupported) {
     return { mode: OPENCODE_TRANSPORT_MODES.EMBEDDED, reason: 'database-path' };
   }
   if (

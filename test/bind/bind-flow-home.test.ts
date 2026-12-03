@@ -32,4 +32,28 @@ describe('bind credential state home isolation', () => {
     const { loadCredentials } = await import('../../src/bind/bind-flow.js');
     await expect(loadCredentials()).resolves.toMatchObject({ serverId: 'scoped', workerUrl: 'https://scoped' });
   });
+
+  it('clears stale or legacy welcome sentinel when binding produces a different serverId while preserving matching serverId', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-bind-sentinel-'));
+    roots.push(root);
+    const { clearStaleWelcomeSentinel } = await import('../../src/bind/bind-flow.js');
+    const { existsSync } = await import('node:fs');
+
+    const sentinelPath = join(root, 'welcome-session-bootstrapped.json');
+
+    // Old serverId -> cleared
+    await writeFile(sentinelPath, JSON.stringify({ status: 'created', serverId: 'srv-old', at: 1 }));
+    await expect(clearStaleWelcomeSentinel(sentinelPath, 'srv-new')).resolves.toBe(true);
+    expect(existsSync(sentinelPath)).toBe(false);
+
+    // Unscoped legacy sentinel -> cleared
+    await writeFile(sentinelPath, JSON.stringify({ status: 'created', at: 1 }));
+    await expect(clearStaleWelcomeSentinel(sentinelPath, 'srv-new')).resolves.toBe(true);
+    expect(existsSync(sentinelPath)).toBe(false);
+
+    // Matching serverId -> preserved
+    await writeFile(sentinelPath, JSON.stringify({ status: 'created', serverId: 'srv-new', at: 1 }));
+    await expect(clearStaleWelcomeSentinel(sentinelPath, 'srv-new')).resolves.toBe(false);
+    expect(existsSync(sentinelPath)).toBe(true);
+  });
 });

@@ -52,6 +52,8 @@ import {
   isRecoverableFreeLimitOnlyEmbeddedSession,
   isLoopbackHostname,
   redactSecretText,
+  MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
+  parseNodeMajorVersion,
   resolveOpenCodeTransport,
   startOpenCodeV2CliHost,
   stopOpenCodeServerAndWait,
@@ -806,10 +808,10 @@ export async function applyOpenCodeDirectoryMcpServers(
   return allAdded;
 }
 
-export const MIN_EMBEDDED_OPENCODE_NODE_MAJOR = 24;
+export { MIN_EMBEDDED_OPENCODE_NODE_MAJOR };
 
 export function assertEmbeddedOpenCodeSdkNodeSupport(nodeVersion = process.versions.node): void {
-  const major = Number.parseInt(String(nodeVersion).split('.')[0] ?? '', 10);
+  const major = parseNodeMajorVersion(nodeVersion);
   if (!Number.isFinite(major) || major < MIN_EMBEDDED_OPENCODE_NODE_MAJOR) {
     throw providerError(
       PROVIDER_ERROR_CODES.CONFIG_ERROR,
@@ -826,7 +828,20 @@ export const openCodeSdkRuntimeHooks: OpenCodeSdkRuntimeHooks = {
     // so Node 22 surfaces an actionable CONFIG_ERROR instead.
     assertEmbeddedOpenCodeSdkNodeSupport();
     // Dynamic import keeps the controlled-node thin bundle free of `@opencode/sdk` native addons.
-    const { OpenCode } = await import('@opencode/sdk');
+    let OpenCode: (typeof import('@opencode/sdk'))['OpenCode'];
+    try {
+      ({ OpenCode } = await import('@opencode/sdk'));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') {
+        throw providerError(
+          PROVIDER_ERROR_CODES.CONFIG_ERROR,
+          'Embedded @opencode/sdk package is not installed and no external `opencode` CLI/server transport is available.',
+          false,
+        );
+      }
+      throw err;
+    }
     if (options.signal.aborted) {
       const abortErr = new Error('OpenCode startup aborted');
       abortErr.name = 'AbortError';

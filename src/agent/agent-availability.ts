@@ -13,6 +13,11 @@ import { getProvider } from './provider-registry.js';
 import { DSH_BINARY_ENV, DSH_DEFAULT_BINARY } from './providers/deepseek-harness/runtime.js';
 import { GROK_CLI_BINARY, GROK_CLI_PATH_ENV } from './providers/grok-sdk.js';
 import { canUseOpenCodeHomeFallbackAsync, resolveOpenCodeCliAsync } from './opencode-cli-path.js';
+import {
+  MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
+  isEmbeddedOpenCodeRuntimeSupported,
+  parseNodeMajorVersion,
+} from './providers/opencode-cli.js';
 import { PI_BINARY_ENV, PI_DEFAULT_BINARY } from './providers/pi/runtime.js';
 import {
   getBundledClaudeBinaryCandidates,
@@ -32,6 +37,7 @@ const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 export interface AgentAvailabilityProbeDeps {
   platform: NodeJS.Platform;
   arch: NodeJS.Architecture | string;
+  nodeVersion?: string;
   isMusl?: boolean;
   env: NodeJS.ProcessEnv;
   homeDir: string;
@@ -107,6 +113,7 @@ function buildDefaultDeps(overrides?: Partial<AgentAvailabilityProbeDeps>): Agen
   return {
     platform,
     arch: overrides?.arch ?? process.arch,
+    nodeVersion: overrides?.nodeVersion ?? process.versions.node,
     ...(overrides?.isMusl !== undefined ? { isMusl: overrides.isMusl } : {}),
     env,
     homeDir: overrides?.homeDir ?? homedir(),
@@ -413,15 +420,23 @@ async function probeCursorHeadless(deps: AgentAvailabilityProbeDeps): Promise<Ag
 }
 
 async function probeOpenCode(deps: AgentAvailabilityProbeDeps, requireSdkPackage: boolean): Promise<AgentAvailabilityEntry> {
-  if (requireSdkPackage) {
-    // `@opencode/sdk` v2 runs an embedded host in-process (`OpenCode.create()`)
-    // and does not spawn the external `opencode` CLI binary.
-    const rootMain = deps.resolvePackageRoot('@opencode/sdk', '@opencode/sdk');
-    if (!rootMain) {
-      return { installed: false, reason: '@opencode/sdk package not installed' };
-    }
+  const nodeVersion = deps.nodeVersion ?? process.versions.node;
+  const nodeMajor = parseNodeMajorVersion(nodeVersion);
+  const rootMain = requireSdkPackage ? deps.resolvePackageRoot('@opencode/sdk', '@opencode/sdk') : null;
+  if (requireSdkPackage && isEmbeddedOpenCodeRuntimeSupported({
+    nodeVersion,
+    resolvePackageRoot: deps.resolvePackageRoot,
+  })) {
     return { installed: true };
   }
+
+  if (requireSdkPackage) {
+    const explicitBin = deps.env.OPENCODE_BIN?.trim();
+    if (explicitBin && (await deps.isExecutableFile(explicitBin))) {
+      return { installed: true };
+    }
+  }
+
   const resolved = await resolveOpenCodeCliAsync({
     platform: deps.platform,
     env: deps.env,
@@ -429,9 +444,23 @@ async function probeOpenCode(deps: AgentAvailabilityProbeDeps, requireSdkPackage
     ...(deps.isElevated !== undefined ? { isElevated: deps.isElevated } : {}),
     isExecutableFile: deps.isExecutableFile,
   });
-  return resolved.source === 'missing'
-    ? { installed: false, reason: 'opencode CLI not found' }
-    : { installed: true };
+  if (resolved.source !== 'missing') {
+    return { installed: true };
+  }
+
+  if (!requireSdkPackage) {
+    return { installed: false, reason: 'opencode CLI not found' };
+  }
+  if (!rootMain) {
+    return { installed: false, reason: '@opencode/sdk package not installed and opencode CLI not found' };
+  }
+  if (!Number.isFinite(nodeMajor) || nodeMajor < MIN_EMBEDDED_OPENCODE_NODE_MAJOR) {
+    return {
+      installed: false,
+      reason: `Embedded @opencode/sdk requires Node.js >= ${MIN_EMBEDDED_OPENCODE_NODE_MAJOR} (current: v${nodeVersion}) and opencode CLI not found`,
+    };
+  }
+  return { installed: false, reason: '@opencode/sdk package not installed and opencode CLI not found' };
 }
 
 async function probeGrokSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {

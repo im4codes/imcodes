@@ -3280,4 +3280,34 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
 
     await pV1Coll.disconnect();
   }, 45_000);
+
+  it('falls back to external opencode CLI when embedded @opencode/sdk is unsupported (Node < 24 or missing package) even with databasePath set, and errors clearly when both are missing', async () => {
+    const root = mkTemp();
+    const v2Bin = makeFakeExecutable(join(root, 'v2fallback'), 'opencode', '#!/bin/sh\necho "opencode v2.4.2"\n');
+    const emptyHome = join(root, 'empty-home');
+
+    // 1) Even when databasePath is configured in auto mode, Node < 24 with an installed CLI selects V2_CLI instead of failing on embedded Node check
+    const node22CliFallback = await resolveOpenCodeTransport({
+      hookOverridden: false,
+      config: { binaryPath: v2Bin, databasePath: '/tmp/test.db' },
+      env: { PATH: '', HOME: emptyHome },
+      platform: 'linux',
+      homeDir: emptyHome,
+      nodeVersion: '22.12.0',
+      resolvePackageRoot: () => '/opt/imcodes/node_modules/@opencode/sdk',
+    });
+    expect(node22CliFallback).toMatchObject({ mode: OPENCODE_TRANSPORT_MODES.V2_CLI, cli: { family: 'v2' } });
+
+    // 2) Missing @opencode/sdk package with databasePath and CLI also selects V2_CLI cleanly
+    const noPkgCliFallback = await resolveOpenCodeTransport({
+      hookOverridden: false,
+      config: { binaryPath: v2Bin, databasePath: '/tmp/test.db' },
+      env: { PATH: '', HOME: emptyHome },
+      platform: 'linux',
+      homeDir: emptyHome,
+      nodeVersion: '24.16.0',
+      resolvePackageRoot: () => null,
+    });
+    expect(noPkgCliFallback).toMatchObject({ mode: OPENCODE_TRANSPORT_MODES.V2_CLI, cli: { family: 'v2' } });
+  });
 });

@@ -6,9 +6,12 @@ import * as agentAvailability from '../../src/agent/agent-availability.js';
 import * as providerRegistry from '../../src/agent/provider-registry.js';
 import * as sessionManager from '../../src/agent/session-manager.js';
 import {
+  WELCOME_RETRY_DELAY_MS,
+  __resetWelcomeBootstrapRetryForTests,
   reconcileRuntimesAfterWorkerSessionSync,
   runWelcomeBootstrapNonBlocking,
 } from '../../src/daemon/lifecycle.js';
+import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
 import { WORKER_SESSION_SYNC_STATUS } from '../../shared/worker-session-snapshot.js';
 
 let tempDir = '';
@@ -21,6 +24,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __resetWelcomeBootstrapRetryForTests();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   if (tempDir) {
@@ -61,5 +65,71 @@ describe('lifecycle welcome bootstrap test-mode guard', () => {
     expect(detectSpy).not.toHaveBeenCalled();
     expect(connectSpy).not.toHaveBeenCalled();
     expect(launchSpy).not.toHaveBeenCalled();
+  });
+
+  it('passes serverId, broadcasts refreshed availability, and schedules one bounded delayed retry on transient no_available_sdk', async () => {
+    expect(WELCOME_RETRY_DELAY_MS).toBe(30_000);
+    const sentMessages: Array<Record<string, unknown>> = [];
+    const fakeServerLink = {
+      daemonVersion: '0.1.2',
+      send: (msg: Record<string, unknown>) => {
+        sentMessages.push(msg);
+      },
+    } as unknown as Parameters<typeof runWelcomeBootstrapNonBlocking>[0];
+
+    let attempt = 0;
+    const bootstrapFn = vi.fn(async (deps) => {
+      attempt += 1;
+      expect(deps?.serverId).toBe('srv-retry-1');
+      if (attempt === 1) {
+        await deps?.onAgentsRefreshed?.({ 'opencode-sdk': { installed: true } }, 1_700_000_000_123);
+        return { status: 'no_available_sdk' as const };
+      }
+      await deps?.onSessionCreated?.();
+      return {
+        status: 'created' as const,
+        sessionName: 'deck_welcome_brain',
+        agentType: 'opencode-sdk' as const,
+        model: 'opencode/big-pickle',
+        fallbackUsed: true,
+      };
+    });
+
+    const first = await runWelcomeBootstrapNonBlocking(
+      fakeServerLink,
+      true,
+      { status: WORKER_SESSION_SYNC_STATUS.APPLIED, remoteSessionCount: 0, remoteSubSessionCount: 0 },
+      'srv-retry-1',
+      {
+        allowInTest: true,
+        retryDelayMs: 15,
+        bootstrapFn,
+        listSessionsFn: () => [],
+      },
+    );
+    expect(first).toEqual({ status: 'no_available_sdk' });
+    expect(bootstrapFn).toHaveBeenCalledTimes(1);
+    expect(sentMessages).toContainEqual({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      agents: { 'opencode-sdk': { installed: true } },
+      checkedAt: 1_700_000_000_123,
+    });
+
+    // Wait for bounded delayed retry to execute once
+    await new Promise((r) => setTimeout(r, 45));
+    expect(bootstrapFn).toHaveBeenCalledTimes(2);
+    expect(sentMessages.some((m) => m.type === 'session_list')).toBe(true);
+
+    // Repeating retry after persistent no_available_sdk stays strictly bounded to 1 retry (no infinite loop)
+    __resetWelcomeBootstrapRetryForTests();
+    const persistentFailBootstrap = vi.fn(async () => ({ status: 'no_available_sdk' as const }));
+    await runWelcomeBootstrapNonBlocking(null, false, null, 'srv-retry-2', {
+      allowInTest: true,
+      retryDelayMs: 15,
+      bootstrapFn: persistentFailBootstrap,
+      listSessionsFn: () => [],
+    });
+    await new Promise((r) => setTimeout(r, 70));
+    expect(persistentFailBootstrap).toHaveBeenCalledTimes(2);
   });
 });
