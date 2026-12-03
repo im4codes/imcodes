@@ -369,6 +369,8 @@ interface CaptureOwner {
   hasAudioLevel?: boolean;
   maxAudioLevel?: number;
   lastTrustedRealText?: string;
+  lastNonEmptyText?: string;
+  preFallbackText?: string;
   emittedPendingSingleHotword?: boolean;
   notifiedListening?: boolean;
   normalStopRequested?: boolean;
@@ -1097,10 +1099,50 @@ function isOwnerSilentAudio(owner: CaptureOwner | null | undefined): boolean {
   return Boolean(owner?.hasAudioLevel && (owner.maxAudioLevel ?? 0) < SILENT_AUDIO_LEVEL_THRESHOLD);
 }
 
+function mergeVoiceFallbackTranscript(prev: string, next: string): string {
+  const p = prev.trim();
+  const n = next.trim();
+  if (!p) return next;
+  if (!n) return prev;
+  const pClean = p.toLowerCase().replace(/[,.!?;:，。！？；：、]+$/u, '');
+  const nLower = n.toLowerCase();
+  if (nLower === pClean || nLower.startsWith(p.toLowerCase())) {
+    return next;
+  }
+  if (pClean && nLower.startsWith(pClean)) {
+    const tailChar = n.charAt(pClean.length);
+    const endsWithCjk = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(pClean.slice(-1));
+    if (endsWithCjk || !tailChar || !/[a-z0-9]/i.test(tailChar)) {
+      return next;
+    }
+  }
+  const prevLast = p.slice(-1);
+  const nextFirst = n.charAt(0);
+  const cjkOrPunctBoundary =
+    /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？；：、]/u.test(prevLast)
+    || /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af，。！？；：、]/u.test(nextFirst);
+  return cjkOrPunctBoundary ? `${p}${n}` : `${p} ${n}`;
+}
+
 function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: boolean): void {
   if (!isOwnerCurrent(owner)) return;
   const currentOwner = owner!;
   if (!currentOwner.hotwords) {
+    if (text.trim().length > 0) {
+      const resolved = currentOwner.preFallbackText
+        ? mergeVoiceFallbackTranscript(currentOwner.preFallbackText, text)
+        : text;
+      currentOwner.lastNonEmptyText = resolved;
+      currentOwner.onResult?.(resolved, isFinal);
+      return;
+    }
+    const preserved = currentOwner.lastNonEmptyText ?? currentOwner.preFallbackText;
+    if (preserved) {
+      if (isFinal) {
+        currentOwner.onResult?.(preserved, true);
+      }
+      return;
+    }
     currentOwner.onResult?.(text, isFinal);
     return;
   }
@@ -1112,9 +1154,10 @@ function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: bool
 
   const wasSuppressed = processed.trim().length > 0 && filtered.length === 0;
   if (wasSuppressed) {
-    if (currentOwner.lastTrustedRealText) {
+    const preserved = currentOwner.lastTrustedRealText ?? currentOwner.preFallbackText;
+    if (preserved) {
       if (isFinal) {
-        currentOwner.onResult?.(currentOwner.lastTrustedRealText, true);
+        currentOwner.onResult?.(preserved, true);
       }
       return;
     }
@@ -1129,20 +1172,33 @@ function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: bool
     processed.trim().length > 0
     && stripVoiceHotwordHallucination(processed, currentOwner.hotwords, { silentAudio: true }).length > 0;
   if (hasNonHotwordContent) {
-    currentOwner.lastTrustedRealText = filtered;
+    const resolved = currentOwner.preFallbackText
+      ? mergeVoiceFallbackTranscript(currentOwner.preFallbackText, filtered)
+      : filtered;
+    currentOwner.lastTrustedRealText = resolved;
+    currentOwner.lastNonEmptyText = resolved;
     currentOwner.emittedPendingSingleHotword = false;
-  } else if (filtered.trim().length > 0 && !currentOwner.lastTrustedRealText) {
+    currentOwner.onResult?.(resolved, isFinal);
+    return;
+  } else if (filtered.trim().length > 0 && !currentOwner.lastTrustedRealText && !currentOwner.preFallbackText) {
     currentOwner.emittedPendingSingleHotword = true;
   } else if (filtered.length === 0) {
-    if (currentOwner.lastTrustedRealText) {
+    const preserved = currentOwner.lastTrustedRealText ?? currentOwner.preFallbackText;
+    if (preserved) {
       if (isFinal) {
-        currentOwner.onResult?.(currentOwner.lastTrustedRealText, true);
+        currentOwner.onResult?.(preserved, true);
       }
       return;
     }
     currentOwner.emittedPendingSingleHotword = false;
   }
-  currentOwner.onResult?.(filtered, isFinal);
+  const resolved = filtered.trim().length > 0 && currentOwner.preFallbackText
+    ? mergeVoiceFallbackTranscript(currentOwner.preFallbackText, filtered)
+    : filtered;
+  if (resolved.trim().length > 0 && !currentOwner.emittedPendingSingleHotword) {
+    currentOwner.lastNonEmptyText = resolved;
+  }
+  currentOwner.onResult?.(resolved, isFinal);
 }
 
 const _stoppedSessionRecognitions = new WeakMap<NativeSession, WeakSet<NativeSpeechRecognition>>();
@@ -3815,6 +3871,7 @@ export async function startListening(
               owner.pendingFallback = { promise: finalizePromise, abort: abortFinalize };
               return true;
             }
+            const preFallbackText = owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '';
             _generation++;
             const hadNotified = Boolean(owner.notifiedListening);
             const localAvail = isLocalAvailable();
@@ -3834,6 +3891,8 @@ export async function startListening(
               bufferedPcm && bufferedPcm.length > 0 ? bufferedPcm : undefined,
               compiledHotwords,
               sessionCtx,
+              false,
+              preFallbackText,
             );
             return true;
           },
@@ -4110,6 +4169,7 @@ async function startLocalListening(
   hotwords?: CompiledVoiceHotwords,
   sessionCtx?: HotwordsSessionContext,
   interruptPendingStop = false,
+  preFallbackText = '',
 ): Promise<boolean> {
   const effectiveScope = sessionCtx?.scope ?? getVoiceHotwordsScopeSnapshot();
   if (!isVoiceHotwordsScopeValid(effectiveScope)) {
@@ -4184,6 +4244,9 @@ async function startLocalListening(
       }
     }
     const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope);
+    if (preFallbackText) {
+      owner.preFallbackText = preFallbackText;
+    }
     if (alreadyNotifiedListening) {
       owner.notifiedListening = true;
     }
@@ -4289,6 +4352,9 @@ async function startLocalListening(
   }
 
   const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope);
+  if (preFallbackText) {
+    owner.preFallbackText = preFallbackText;
+  }
   if (alreadyNotifiedListening) {
     owner.notifiedListening = true;
   }

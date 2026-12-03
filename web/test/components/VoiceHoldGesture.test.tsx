@@ -163,7 +163,7 @@ function readInlineWebkitUserModify(el: HTMLElement): string {
   return style.getPropertyValue('-webkit-user-modify') || style.webkitUserModify || '';
 }
 
-const makeSession = (): SessionInfo => ({
+const makeSession = (overrides?: Partial<SessionInfo>): SessionInfo => ({
   name: 'deck_main',
   project: 'main',
   role: 'main',
@@ -171,6 +171,7 @@ const makeSession = (): SessionInfo => ({
   state: 'idle',
   runtimeType: 'transport',
   projectDir: '/tmp/project',
+  ...overrides,
 });
 
 const makeQuickData = () => ({
@@ -1193,6 +1194,140 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     const zoneEditActive = readRule('.voice-hold-zone-edit.is-active');
     expect(zoneEditActive).toContain('rgba(16, 185, 129');
     expect(zoneEditActive).toContain('rgba(52, 211, 153');
+  });
+
+  it('rescues partial transcript + baseText into composer on mid-hold error and stop drain timeout without auto-sending or double-restoring', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    input.textContent = 'Fix bug:';
+    fireEvent.input(input);
+    input.blur();
+
+    // 1. Mid-hold error rescues baseText + spoken transcript directly into composer
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('check auth flow');
+    await vi.advanceTimersByTimeAsync(0);
+    voiceMock.errorHandler?.('provider_offline');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(input.textContent).toBe('Fix bug: check auth flow');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    // 2. Late error during post-release drain rescues transcript into composer (never wipes or auto-sends)
+    input.textContent = '';
+    fireEvent.input(input);
+    input.blur();
+
+    let resolveStop!: () => void;
+    voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>((res) => {
+      resolveStop = res;
+    }));
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('late drain speech');
+    await vi.advanceTimersByTimeAsync(0);
+    dispatchPointer(input, 'pointerup', 180);
+    await vi.advanceTimersByTimeAsync(0);
+    voiceMock.errorHandler?.('stop_drain_timeout');
+    resolveStop();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(input.textContent).toBe('late drain speech');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    // 3. Hung stop drain exceeding VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS still rescues once without double-restore
+    input.textContent = '';
+    fireEvent.input(input);
+    input.blur();
+    voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>(() => {}));
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('stuck stop speech');
+    await vi.advanceTimersByTimeAsync(0);
+    voiceMock.errorHandler?.('network_timeout');
+    await vi.advanceTimersByTimeAsync(2600);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(input.textContent).toBe('stuck stop speech');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+  });
+
+  it('preserves baseText on empty failure, keeps discarding on explicit cancel, and skips rescue after session switch', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const view = render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession({ name: 'session-a' })}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLElement;
+
+    // 1. Explicit slide-to-cancel MUST still discard spoken words
+    dispatchPointer(input, 'pointerdown', 200);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('discard canceled speech');
+    dispatchPointer(input, 'pointermove', 130); // left cancel zone
+    await vi.advanceTimersByTimeAsync(0);
+    dispatchPointer(input, 'pointerup', 130);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(input.textContent).toBe('');
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+
+    // 2. Empty speech + failed start preserves existing composer draft
+    input.textContent = 'keep existing draft';
+    fireEvent.input(input);
+    input.blur();
+    dispatchPointer(input, 'pointerdown', 200);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.errorHandler?.('permission_denied');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(input.textContent).toBe('keep existing draft');
+
+    // 3. Session switch before error must NOT write prior session speech into new session composer
+    input.textContent = '';
+    fireEvent.input(input);
+    input.blur();
+    dispatchPointer(input, 'pointerdown', 200);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('session a speech');
+    await vi.advanceTimersByTimeAsync(0);
+
+    view.rerender(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession({ name: 'session-b' })}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    voiceMock.errorHandler?.('provider_offline');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect((document.querySelector('.controls-input') as HTMLElement).textContent).toBe('');
   });
 
   it('disables animations/transitions under prefers-reduced-motion, fits all 7 locales safely, and stacks above isolated session activity strips in chromium', { timeout: 60000 }, async () => {

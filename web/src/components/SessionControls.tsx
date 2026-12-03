@@ -3364,18 +3364,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     id: number;
     baseText: string;
     transcript: string;
+    lastNonEmptyTranscript: string;
+    draftScope: string | null;
     zone: 'send' | 'cancel' | 'edit';
     phase: 'starting' | 'recording' | 'ended' | 'draining' | 'dropping' | 'failed' | 'settled';
     error: string | null;
     pointerType: string;
+    hudShownAt: number;
+    readyHapticFired: boolean;
     didStartRecording: boolean;
     settled: boolean;
     startSettled: boolean;
+    restoredToComposer: boolean;
     awaitingNativePermission: boolean;
     pointerEndedDuringPermissionPrompt: 'up' | 'cancel' | null;
     startPromise: Promise<boolean> | null;
     drainPromise: Promise<void> | null;
   } | null>(null);
+  const composerDraftScopeRef = useRef<string | null>(null);
   const voiceHoldLiveAudioRef = useRef(false);
   const voiceHoldTranscriptRef = useRef<HTMLDivElement | null>(null);
   const inputDisabledRef = useRef(false);
@@ -4045,6 +4051,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const activeSessionIncognito = isIncognitoSession(activeSession)
     || (activeSession?.name ? isIncognitoTimelineSession(serverId ?? null, activeSession.name) : false);
   const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId);
+  composerDraftScopeRef.current = composerDraftScope;
   useEffect(() => {
     histIdxRef.current = -1;
     draftRef.current = '';
@@ -8382,6 +8389,38 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     syncHistoryEditOrDraft,
   ]);
 
+  const buildVoiceHoldCombinedText = (base: string, spoken: string): string => {
+    const trimmedSpoken = spoken.trim();
+    if (!trimmedSpoken) return base;
+    if (!base) return trimmedSpoken;
+    return `${base}${base.endsWith(' ') || base.endsWith('\n') ? '' : ' '}${trimmedSpoken}`;
+  };
+
+  const rescueVoiceHoldToComposer = useCallback((
+    tx: NonNullable<typeof voiceHoldTxRef.current>,
+  ) => {
+    if (
+      tx.restoredToComposer
+      || !mountedRef.current
+      || voiceHoldTxRef.current !== tx
+      || tx.draftScope !== composerDraftScopeRef.current
+    ) {
+      return;
+    }
+    const recoveredSpoken = tx.transcript.trim() || tx.lastNonEmptyTranscript.trim();
+    if (!recoveredSpoken) {
+      if (!tx.baseText) return;
+      const currentComposer = divRef.current ? readComposerElementText(divRef.current) : '';
+      if (currentComposer === tx.baseText) {
+        tx.restoredToComposer = true;
+        return;
+      }
+    }
+    tx.restoredToComposer = true;
+    const rescuedText = buildVoiceHoldCombinedText(tx.baseText, recoveredSpoken);
+    restoreVoiceHoldToComposer(rescuedText, tx.pointerType === 'touch');
+  }, [restoreVoiceHoldToComposer]);
+
   const finalizeVoiceHold = useCallback((
     tx: NonNullable<typeof voiceHoldTxRef.current>,
     outcome: 'send' | 'cancel' | 'edit' | 'failed',
@@ -8477,16 +8516,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           started = await work;
         }
 
+        const spoken = tx.transcript.trim() || tx.lastNonEmptyTranscript.trim();
         if (
           timedOut
           || tx.settled
           || outcome === 'failed'
           || tx.phase === 'failed'
           || !started
-          || (!tx.didStartRecording && !tx.transcript.trim())
+          || (!tx.didStartRecording && !spoken)
           || tx.error !== null
           || !mountedRef.current
         ) {
+          rescueVoiceHoldToComposer(tx);
           if (
             !didPreRecordingFallback
             && (!started || !tx.didStartRecording || tx.error !== null || timedOut)
@@ -8501,11 +8542,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           return;
         }
 
-        const spoken = tx.transcript.trim();
-        const base = tx.baseText;
-        const combined = base
-          ? (spoken ? `${base}${base.endsWith(' ') || base.endsWith('\n') ? '' : ' '}${spoken}` : base)
-          : spoken;
+        const combined = buildVoiceHoldCombinedText(tx.baseText, spoken);
 
         if (outcome === 'edit') {
           triggerVoiceHoldHaptic('light', 12);
@@ -8525,7 +8562,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             setVoiceHoldPhase('dropping');
           }
           const completed = await waitForVoiceHoldDrop();
-          if (!completed || tx.settled || !mountedRef.current) {
+          if (!completed || tx.settled || tx.error !== null || !mountedRef.current) {
+            if (!tx.settled && mountedRef.current) {
+              rescueVoiceHoldToComposer(tx);
+            }
             return;
           }
           tx.settled = true;
@@ -8571,6 +8611,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     fallbackToComposerClick,
     handleVoiceSend,
     releaseVoiceHoldInteraction,
+    rescueVoiceHoldToComposer,
     resetVoiceHoldInteractionState,
     restoreVoiceHoldToComposer,
     waitForVoiceHoldDrop,
@@ -8663,6 +8704,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       id: ++voiceHoldTokenRef.current,
       baseText: base,
       transcript: '',
+      lastNonEmptyTranscript: '',
+      draftScope: composerDraftScopeRef.current,
       zone: 'send' as 'send' | 'cancel' | 'edit',
       phase: 'starting' as 'starting' | 'recording' | 'ended' | 'draining' | 'dropping' | 'failed' | 'settled',
       error: null as string | null,
@@ -8672,6 +8715,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       didStartRecording: false,
       settled: false,
       startSettled: false,
+      restoredToComposer: false,
       awaitingNativePermission: false,
       pointerEndedDuringPermissionPrompt: null as 'up' | 'cancel' | null,
       startPromise: null as Promise<boolean> | null,
@@ -8706,6 +8750,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (mountedRef.current) {
         setVoiceHoldError(tx.error);
       }
+      rescueVoiceHoldToComposer(tx);
       if (tx.drainPromise !== null) {
         closeVoiceHoldHud();
         return;
@@ -8764,6 +8809,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         (partial) => {
           if (voiceHoldTxRef.current !== tx || tx.settled || tx.error !== null) return;
           tx.transcript = partial;
+          if (partial.trim()) {
+            tx.lastNonEmptyTranscript = partial;
+          }
           if (tx.phase === 'starting' && partial.trim()) {
             clearVoiceHoldStartTimeout(tx);
             tx.didStartRecording = true;

@@ -1821,6 +1821,19 @@ export async function startRemoteVoiceSession(
     resolveReady(outcome);
   };
 
+  let setupFailed = false;
+  const beginTermination = (reason: string): boolean => {
+    if (cancelled || terminated) return false;
+    terminated = true;
+    terminalReason = reason;
+    setupFailed = true;
+    if (readyTimer !== null) {
+      clearTimeout(readyTimer);
+      readyTimer = null;
+    }
+    return true;
+  };
+
   const cancelOrStopEarly = () => {
     cancelled = true;
     terminated = true;
@@ -1862,6 +1875,7 @@ export async function startRemoteVoiceSession(
         }
       }
       flushPcmChunks(true);
+      let stopDrainTimedOut = false;
       if (ws && ws.readyState === WebSocket.OPEN && !endReceived) {
         if (!stopSent) {
           stopSent = true;
@@ -1883,8 +1897,28 @@ export async function startRemoteVoiceSession(
             res();
           };
           resolveEnd = finish;
-          drainTimer = setTimeout(finish, stopDrainMs);
+          drainTimer = setTimeout(() => {
+            stopDrainTimedOut = true;
+            finish();
+          }, stopDrainMs);
         });
+      }
+      if (stopDrainTimedOut && !cancelled && !endReceived) {
+        endReceived = true;
+        const didTerminate = beginTermination('stop_drain_timeout');
+        cleanupWs();
+        if (didTerminate) {
+          if (!hasDeliveredTranscript) {
+            const bufferedPcm = consumeFallbackPcm();
+            const handled = opts.onFallback?.('stop_drain_timeout', { bufferedPcm, stoppedByCaller: true });
+            if (!opts.onFallback || handled === false) {
+              opts.onError?.('stop_drain_timeout');
+            }
+          } else {
+            opts.onError?.('stop_drain_timeout');
+          }
+        }
+        return;
       }
       cleanupWs();
     },
@@ -1914,19 +1948,6 @@ export async function startRemoteVoiceSession(
         ...(drainedPrime.length > 0 ? { bufferedPcm: drainedPrime } : {}),
       };
     }
-
-    let setupFailed = false;
-    const beginTermination = (reason: string): boolean => {
-      if (cancelled || terminated) return false;
-      terminated = true;
-      terminalReason = reason;
-      setupFailed = true;
-      if (readyTimer !== null) {
-        clearTimeout(readyTimer);
-        readyTimer = null;
-      }
-      return true;
-    };
 
     const onSessionFrame = (level: number, samples: Int16Array) => {
       if (cancelled) return;

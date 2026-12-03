@@ -3185,4 +3185,51 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('never overwrites non-empty transcript with empty interim/final updates during local recognition', async () => {
+    const instances = browser({ autoStart: false });
+    const partials: Array<[string, boolean]> = [];
+    const errors: string[] = [];
+    try {
+      await expect(VoiceInput.startListening(
+        (text, isFinal) => partials.push([text, isFinal]),
+        undefined,
+        (err) => errors.push(err),
+      )).resolves.toBe(true);
+      const rec = instances[instances.length - 1];
+      rec.onstart?.();
+      rec.onaudiostart?.();
+      rec.onresult?.({
+        results: {
+          length: 1,
+          0: { 0: { transcript: 'keep spoken words' }, isFinal: false },
+        },
+      });
+      // Subsequent empty interim & empty final must NOT wipe non-empty transcript
+      rec.onresult?.({
+        results: {
+          length: 1,
+          0: { 0: { transcript: '' }, isFinal: false },
+        },
+      });
+      expect(partials).toEqual([['keep spoken words', false]]);
+
+      rec.onresult?.({
+        results: {
+          length: 1,
+          0: { 0: { transcript: '' }, isFinal: true },
+        },
+      });
+      expect(partials).toEqual([
+        ['keep spoken words', false],
+        ['keep spoken words', true],
+      ]);
+      const stopP = VoiceInput.stopListening();
+      rec.onend?.();
+      await stopP;
+      expect(errors).toEqual([]);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+    }
+  });
+
 });
