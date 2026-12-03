@@ -982,6 +982,7 @@ export function useSubSessions(
     const requestDisableHttpLoad = disableHttpLoadRef.current;
     const requestWs = ws;
     const autoBootstrap = extra?.autoBootstrap === true;
+    const rethrowRetryable = extra?.rethrowRetryable === true;
     try {
       const effectiveParentSession = (extra?.parentSession as string | undefined) ?? activeSession ?? null;
       const siblings = subSessions.filter((s) =>
@@ -1009,7 +1010,9 @@ export function useSubSessions(
       const transportConfig = extra?.transportConfig as Record<string, unknown> | undefined;
       const incognito = extra?.incognito === true;
       const wsExtras = extra
-        ? Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'autoBootstrap'))
+        ? Object.fromEntries(
+            Object.entries(extra).filter(([key]) => key !== 'autoBootstrap' && key !== 'rethrowRetryable'),
+          )
         : undefined;
       const res = await apiCreate(requestServerId, {
         type,
@@ -1124,6 +1127,14 @@ export function useSubSessions(
       console.error('Sub-session create failed:', msg);
       if (!autoBootstrap) {
         alert(`Failed to create session: ${msg}`);
+      }
+      if (rethrowRetryable) {
+        const status = typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : null;
+        if (status === null || status === 429 || status >= 500) {
+          throw err;
+        }
       }
       return null;
     }

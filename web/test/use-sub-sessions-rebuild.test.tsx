@@ -909,5 +909,37 @@ describe('useSubSessions rebuild gating', () => {
     });
     expect(ws.subSessionStart).toHaveBeenCalledTimes(1);
     expect(ws.subSessionStart).toHaveBeenLastCalledWith('sh-legacy', 'shell', '/bin/bash', undefined, undefined, 'deck_srv1_brain');
+
+    // 6. rethrowRetryable: true strips control flag from WS payloads, throws retryable 503/network errors, and suppresses throw on 403
+    const retryErr = Object.assign(new Error('subsession_start_unavailable'), { status: 503 });
+    createSubSessionMock.mockRejectedValueOnce(retryErr);
+    await expect(
+      state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true, rethrowRetryable: true }),
+    ).rejects.toBe(retryErr);
+
+    const forbiddenErr = Object.assign(new Error('member_read_only'), { status: 403 });
+    createSubSessionMock.mockRejectedValueOnce(forbiddenErr);
+    let nonRetryableRes: any = 'unset';
+    await act(async () => {
+      nonRetryableRes = await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true, rethrowRetryable: true });
+    });
+    expect(nonRetryableRes).toBeNull();
+
+    // Ensure rethrowRetryable never leaks onto transport WS extras
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'q-strip',
+      sessionName: 'deck_sub_q-strip',
+      subSession: {
+        ...queuedShell,
+        id: 'q-strip',
+        type: 'qwen',
+        runtimeType: 'transport',
+        providerId: 'qwen',
+      },
+    });
+    await act(async () => {
+      await state.create('qwen', undefined, '/tmp', 'Qw1', { autoBootstrap: true, rethrowRetryable: true });
+    });
+    expect(ws.send).toHaveBeenCalledWith(expect.not.objectContaining({ rethrowRetryable: expect.anything(), autoBootstrap: expect.anything() }));
   });
 });

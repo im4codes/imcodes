@@ -6,6 +6,8 @@ import { SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-ty
 const createSubSessionMock = vi.fn();
 const updateSubSessionMock = vi.fn();
 const sendToDaemonMock = vi.fn();
+const clearAutoBootstrapStateMock = vi.fn();
+const forceRegisterDeferredMock = vi.fn();
 const mockResolveServerMemberAccessOrShareDeny = vi.fn();
 const mockResolveHttpShareAccess = vi.fn();
 const mockResolveHttpShareAccessForCoveredSession = vi.fn();
@@ -39,6 +41,8 @@ vi.mock('../src/ws/bridge.js', () => ({
     get: () => ({
       sendToDaemon: sendToDaemonMock,
       revalidateShareSocketsForTarget: vi.fn(),
+      clearAutoBootstrapStartState: clearAutoBootstrapStateMock,
+      forceRegisterDeferredAutoBootstrapStart: forceRegisterDeferredMock,
     }),
   },
 }));
@@ -756,5 +760,60 @@ describe('sub-session routes', () => {
     expect(getSubSessionsByServer).not.toHaveBeenCalled();
     expect(sendToDaemonMock).not.toHaveBeenCalled();
     expect(createSubSessionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains deferred auto-bootstrap recovery when rollback deleteSubSession throws on rejected dispatch', async () => {
+    const { getSubSessionsByServer, deleteSubSession } = await import('../src/db/queries.js');
+    vi.mocked(getSubSessionsByServer).mockResolvedValue([]);
+    vi.mocked(deleteSubSession).mockRejectedValueOnce(new Error('db_delete_failed'));
+    createSubSessionMock.mockImplementationOnce(async (_db, id, serverId, type, shellBin, cwd, _label, ccId, _gemId, parentSession) => ({
+      id,
+      server_id: serverId,
+      type,
+      shell_bin: shellBin ?? null,
+      cwd: cwd ?? null,
+      label: 'Sh1',
+      closed_at: null,
+      cc_session_id: ccId ?? null,
+      gemini_session_id: null,
+      parent_session: parentSession ?? null,
+      sort_order: null,
+      runtime_type: 'process',
+      provider_id: null,
+      provider_session_id: null,
+      description: null,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+      cc_preset_id: null,
+      requested_model: null,
+      active_model: null,
+      effort: null,
+      transport_config: {},
+    }));
+    sendToDaemonMock.mockReturnValueOnce(false);
+
+    const res = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_pending_brain',
+        auto_bootstrap: true,
+      }),
+    });
+
+    expect(res.status).toBe(503);
+    expect(clearAutoBootstrapStateMock).not.toHaveBeenCalled();
+    expect(forceRegisterDeferredMock).toHaveBeenCalledTimes(1);
+    expect(forceRegisterDeferredMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        parentSession: 'deck_pending_brain',
+      }),
+      {},
+    );
   });
 });

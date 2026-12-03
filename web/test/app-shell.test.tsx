@@ -4436,7 +4436,7 @@ describe('App shell', () => {
       useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
       view.rerender(<App />);
       await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
-      expect(createMock).toHaveBeenCalledWith('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+      expect(createMock).toHaveBeenCalledWith('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true, rethrowRetryable: true });
 
       // While first auto-create is still in-flight, rerendering App must not duplicate createSubSession
       view.rerender(<App />);
@@ -4496,6 +4496,74 @@ describe('App shell', () => {
       view.rerender(<App />);
       await new Promise((r) => setTimeout(r, 20));
       expect(createMock).toHaveBeenCalledTimes(1);
+    }, 30_000);
+
+    it('recovers empty-session auto-shell on daemon.reconnected after retryable 503 failure without duplicating while waiting, and cancels pending retry on session switch', async () => {
+      seedLogin('srv-1');
+      const retryErr = Object.assign(new Error('subsession_start_unavailable'), { status: 503 });
+      const createdSub = {
+        id: 'alpha-sub-recovered',
+        sessionName: 'deck_sub_alpha_rec',
+        parentSession: 'deck_alpha_brain',
+        label: 'Sh1',
+        type: 'shell',
+        state: 'running',
+      };
+      const createMock = vi.fn()
+        .mockRejectedValueOnce(retryErr)
+        .mockResolvedValueOnce(createdSub);
+      useSubSessionsState.createMock = createMock;
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      installApi();
+
+      const { App } = await importApp();
+      const view = render(<App />);
+
+      await expectActive('deck_alpha_brain');
+      const ws1 = await getActiveWsClient();
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+
+      await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+
+      // Unrelated rerenders while waiting for retry timer or daemon.reconnected must not stampede
+      view.rerender(<App />);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      // Daemon reconnects while still on the empty alpha session -> retries cleanly and succeeds
+      await act(async () => {
+        ws1.emit({ type: 'daemon.reconnected' });
+      });
+      await waitFor(() => expect(createMock).toHaveBeenCalledTimes(2));
+
+      // Switch to server 2 (empty), let it fail with 503 -> schedules timer -> immediately switch back to srv-1
+      // before 1000ms timer fires; pending retry for srv-2 must be cancelled and never fire for srv-2!
+      createMock.mockRejectedValueOnce(retryErr);
+      useSubSessionsState.loadedServerId = 'srv-2';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-2';
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      fireEvent.click(screen.getByText('server-select-srv-2'));
+      await expectActive('deck_gamma_brain');
+      const ws2 = await getActiveWsClient();
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+      await waitFor(() => expect(createMock).toHaveBeenCalledTimes(3));
+
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      useSubSessionsState.subSessions = [createdSub];
+      useSubSessionsState.visibleSubSessions = [createdSub];
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      await expectActive('deck_alpha_brain');
+      await new Promise((r) => setTimeout(r, 1_150));
+      expect(createMock).toHaveBeenCalledTimes(3);
     }, 30_000);
 
     it('closes mobile sidebar and mobile server menu immediately when switching servers on mobile', async () => {

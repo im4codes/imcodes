@@ -330,7 +330,7 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
           cwd: sub.cwd,
           ccSessionId: sub.cc_session_id,
           parentSession: sub.parent_session,
-        });
+        }, { db: c.env.DB });
       } else if (typeof bridge.sendToDaemon === 'function') {
         const sent = bridge.sendToDaemon(JSON.stringify({
           type: 'subsession.start',
@@ -363,12 +363,25 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
         startDisposition: 'queued',
       }, 201);
     }
+    let rollbackSucceeded = false;
     try {
       await deleteSubSession(c.env.DB, sub.id, serverId);
+      rollbackSucceeded = true;
     } catch (err) {
-      logger.warn({ serverId, id: sub.id, err }, 'Failed rolling back unstarted auto-bootstrap reservation row');
+      logger.warn({ serverId, id: sub.id, err }, 'Failed rolling back unstarted auto-bootstrap reservation row; retaining deferred start recovery');
     }
-    bridge.clearAutoBootstrapStartState?.(sub.id);
+    if (rollbackSucceeded) {
+      bridge.clearAutoBootstrapStartState?.(sub.id);
+    } else {
+      bridge.forceRegisterDeferredAutoBootstrapStart?.({
+        id: sub.id,
+        type: sub.type,
+        shellBin: sub.shell_bin,
+        cwd: sub.cwd,
+        ccSessionId: sub.cc_session_id,
+        parentSession: sub.parent_session,
+      }, c.env.DB);
+    }
     return c.json({ error: 'subsession_start_unavailable', retryable: true }, 503);
   };
 

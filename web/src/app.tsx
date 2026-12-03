@@ -6800,27 +6800,116 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Auto-create a shell sub-session when switching to a session with none.
   // Require both server-scoped state and an authoritative fresh sub-session load
   // (never cached/stale/unhydrated state), and track per-(serverId, activeSession)
-  // handled + in-flight keys to prevent duplicate bootstrap creation.
+  // handled + in-flight keys to prevent duplicate bootstrap creation. Only mark
+  // a session handled once shells exist or createSubSession settles without a
+  // retryable failure; retryable errors (e.g. 503 while daemon/bridge is down)
+  // schedule bounded retries and recover immediately on DAEMON_MSG.RECONNECTED.
   const prevActiveSessionRef = useRef<string | null>(null);
   const inFlightAutoShellKeysRef = useRef<Set<string>>(new Set());
+  const currentAutoShellKey = !selectedShareTarget && selectedServerId && activeSession
+    ? `${selectedServerId}\0${activeSession}`
+    : null;
+  const activeAutoShellKeyRef = useRef<string | null>(currentAutoShellKey);
+  const pendingAutoShellRetryRef = useRef<{
+    key: string;
+    attempts: number;
+    waiting: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const [autoShellRetryTick, setAutoShellRetryTick] = useState(0);
+
   useEffect(() => {
-    if (selectedShareTarget) return;
-    if (!selectedServerId || !activeSession) return;
+    activeAutoShellKeyRef.current = currentAutoShellKey;
+    if (
+      pendingAutoShellRetryRef.current
+      && (pendingAutoShellRetryRef.current.key !== currentAutoShellKey || !connected)
+    ) {
+      if (pendingAutoShellRetryRef.current.timer) {
+        clearTimeout(pendingAutoShellRetryRef.current.timer);
+      }
+      pendingAutoShellRetryRef.current = null;
+    }
+  }, [currentAutoShellKey, connected]);
+
+  useEffect(() => () => {
+    if (pendingAutoShellRetryRef.current?.timer) {
+      clearTimeout(pendingAutoShellRetryRef.current.timer);
+    }
+    pendingAutoShellRetryRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!currentAutoShellKey) return;
     if (!connected || !subSessionsScopedToServer || !subSessionsAuthoritativelyLoaded) return;
     if (!defaultShellPref.loaded) return;
-    const autoShellKey = `${selectedServerId}\0${activeSession}`;
+    const autoShellKey = currentAutoShellKey;
+    if (visibleSubSessions.length > 0) {
+      prevActiveSessionRef.current = autoShellKey;
+      if (pendingAutoShellRetryRef.current?.key === autoShellKey) {
+        if (pendingAutoShellRetryRef.current.timer) {
+          clearTimeout(pendingAutoShellRetryRef.current.timer);
+        }
+        pendingAutoShellRetryRef.current = null;
+      }
+      return;
+    }
     if (prevActiveSessionRef.current === autoShellKey || inFlightAutoShellKeysRef.current.has(autoShellKey)) return;
-    // Conditions met — mark this (serverId, session) as handled
-    prevActiveSessionRef.current = autoShellKey;
-    if (visibleSubSessions.length > 0) return;
+    if (pendingAutoShellRetryRef.current?.key === autoShellKey && pendingAutoShellRetryRef.current.waiting) return;
     inFlightAutoShellKeysRef.current.add(autoShellKey);
     const shell = defaultShellPref.value || '/bin/bash';
     void Promise.resolve(
-      createSubSession('shell', shell, undefined, undefined, { autoBootstrap: true }),
+      createSubSession('shell', shell, undefined, undefined, { autoBootstrap: true, rethrowRetryable: true }),
+    ).then(
+      () => {
+        if (activeAutoShellKeyRef.current === autoShellKey) {
+          prevActiveSessionRef.current = autoShellKey;
+        }
+        if (pendingAutoShellRetryRef.current?.key === autoShellKey) {
+          if (pendingAutoShellRetryRef.current.timer) {
+            clearTimeout(pendingAutoShellRetryRef.current.timer);
+          }
+          pendingAutoShellRetryRef.current = null;
+        }
+      },
+      () => {
+        if (activeAutoShellKeyRef.current !== autoShellKey || prevActiveSessionRef.current === autoShellKey) return;
+        const prevAttempts = pendingAutoShellRetryRef.current?.key === autoShellKey
+          ? pendingAutoShellRetryRef.current.attempts
+          : 0;
+        const retryDelaysMs = [1000, 2000, 4000];
+        if (prevAttempts < retryDelaysMs.length) {
+          const nextAttempts = prevAttempts + 1;
+          const delayMs = retryDelaysMs[prevAttempts]!;
+          const timer = setTimeout(() => {
+            if (
+              pendingAutoShellRetryRef.current?.key !== autoShellKey
+              || activeAutoShellKeyRef.current !== autoShellKey
+            ) {
+              return;
+            }
+            pendingAutoShellRetryRef.current.timer = null;
+            pendingAutoShellRetryRef.current.waiting = false;
+            setAutoShellRetryTick((t) => t + 1);
+          }, delayMs);
+          pendingAutoShellRetryRef.current = {
+            key: autoShellKey,
+            attempts: nextAttempts,
+            waiting: true,
+            timer,
+          };
+        } else {
+          pendingAutoShellRetryRef.current = {
+            key: autoShellKey,
+            attempts: prevAttempts,
+            waiting: true,
+            timer: null,
+          };
+        }
+      },
     ).finally(() => {
       inFlightAutoShellKeysRef.current.delete(autoShellKey);
     });
-  }, [activeSession, connected, subSessionsScopedToServer, subSessionsAuthoritativelyLoaded, selectedServerId, selectedShareTarget, visibleSubSessions.length, createSubSession, defaultShellPref.loaded, defaultShellPref.value]);
+  }, [currentAutoShellKey, connected, subSessionsScopedToServer, subSessionsAuthoritativelyLoaded, visibleSubSessions.length, createSubSession, defaultShellPref.loaded, defaultShellPref.value, autoShellRetryTick]);
 
   // Load P2P config — determine which sessions are enabled for P2P tagging
   useEffect(() => {
@@ -8529,6 +8618,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // the daemon WS was down can remain visually "running" until a manual
         // refresh or unrelated session_list broadcast.
         ws.requestSessionList();
+        const pendingRetry = pendingAutoShellRetryRef.current;
+        const activeAutoKey = activeAutoShellKeyRef.current;
+        if (pendingRetry && activeAutoKey && pendingRetry.key === activeAutoKey) {
+          if (pendingRetry.timer) clearTimeout(pendingRetry.timer);
+          pendingAutoShellRetryRef.current = null;
+          setAutoShellRetryTick((t) => t + 1);
+        }
         // Daemon process (re)started — all its subscriptions are gone.
         // Re-subscribe active targets first, then stagger the rest to avoid a herd.
         const activeName = activeSessionRef.current;

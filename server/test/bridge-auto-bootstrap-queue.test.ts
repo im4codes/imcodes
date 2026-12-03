@@ -16,6 +16,7 @@ import {
   WsBridge,
   DAEMON_QUEUE_MAX_SIZE,
   DAEMON_DEFERRED_AUTO_BOOTSTRAP_MAX_SIZE,
+  DAEMON_QUEUE_REPLAY_MAX_AGE_MS,
 } from '../src/ws/bridge.js';
 
 class MockWs extends EventEmitter {
@@ -53,7 +54,7 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
   });
 
   afterEach(() => {
-    WsBridge.getAll().clear();
+    WsBridge.disposeAll();
     vi.restoreAllMocks();
   });
 
@@ -280,5 +281,128 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
     const startFrames = sentMsgs.filter((m) => m.type === 'subsession.start');
     expect(startFrames).toHaveLength(1);
     expect(startFrames[0]).toMatchObject({ type: 'subsession.start', id: 'subfull1' });
+  });
+
+  it('keeps WsBridge alive across last-browser close while auto-bootstrap work is pending, replays on reconnect, and cleans DB + bridge on expiration', async () => {
+    const subRows = new Map<string, { id: string; closed_at: number | null } | null>([
+      ['subpersist', { id: 'subpersist', closed_at: null }],
+    ]);
+    const deletedIds: string[] = [];
+    const db = {
+      ...createDb(subRows),
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('DELETE FROM sub_sessions WHERE id =')) {
+          const id = String(params[0] ?? '');
+          deletedIds.push(id);
+          subRows.delete(id);
+        }
+        return { changes: 1 };
+      },
+    };
+    const bridge = WsBridge.get(serverId);
+    const browserWs1 = new MockWs();
+    const browserWs2 = new MockWs();
+    bridge.handleBrowserConnection(browserWs1 as never, 'u1', db as never);
+    bridge.handleBrowserConnection(browserWs2 as never, 'u1', db as never);
+    await flushAsync();
+
+    expect(bridge.dispatchAutoBootstrapSubSessionStart({
+      id: 'subpersist',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+    }, { db: db as never })).toBe('queued');
+
+    // Close ALL browsers while daemon is offline — bridge must NOT dispose or lose queued start
+    browserWs1.close();
+    browserWs2.close();
+    await flushAsync();
+    expect(WsBridge.getAll().get(serverId)).toBe(bridge);
+    expect(bridge.hasQueuedAutoBootstrapStart('subpersist')).toBe(true);
+
+    // Daemon reconnects via WsBridge.get(serverId) (same factory path index.ts uses) -> receives start frame once
+    const daemonWs = new MockWs();
+    WsBridge.get(serverId).handleDaemonConnection(daemonWs as never, db as never, {} as never);
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'secret-token' }));
+    await flushAsync();
+
+    const startFrames = daemonWs.sent
+      .map((raw) => JSON.parse(String(raw)))
+      .filter((msg) => msg.type === 'subsession.start' && msg.id === 'subpersist');
+    expect(startFrames).toHaveLength(1);
+    expect(deletedIds).toHaveLength(0);
+
+    // Separate server: queue expired item, close all browsers, sweepExpiredAutoBootstrapStarts -> DB placeholder deleted & idle bridge disposed
+    const expiredServerId = `${serverId}-exp`;
+    const expRows = new Map<string, { id: string; closed_at: number | null } | null>([
+      ['subexp1', { id: 'subexp1', closed_at: null }],
+    ]);
+    const expDeleted: string[] = [];
+    const expDb = {
+      ...createDb(expRows),
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('DELETE FROM sub_sessions WHERE id =')) {
+          const id = String(params[0] ?? '');
+          expDeleted.push(id);
+          expRows.delete(id);
+        }
+        return { changes: 1 };
+      },
+    };
+    const expBridge = WsBridge.get(expiredServerId);
+    const expBrowser = new MockWs();
+    expBridge.handleBrowserConnection(expBrowser as never, 'u1', expDb as never);
+    await flushAsync();
+    expect(expBridge.dispatchAutoBootstrapSubSessionStart({
+      id: 'subexp1',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+    }, { db: expDb as never })).toBe('queued');
+    expBrowser.close();
+    await flushAsync();
+    expect(WsBridge.getAll().has(expiredServerId)).toBe(true);
+
+    const swept = await expBridge.sweepExpiredAutoBootstrapStarts(Date.now() + DAEMON_QUEUE_REPLAY_MAX_AGE_MS + 1_000);
+    expect(swept).toBe(1);
+    expect(expDeleted).toEqual(['subexp1']);
+    expect(WsBridge.getAll().has(expiredServerId)).toBe(false);
+  });
+
+  it('retains deferred recovery via forceRegisterDeferredAutoBootstrapStart and cleans expired DB placeholders on daemon reconnect', async () => {
+    const subRows = new Map<string, { id: string; closed_at: number | null } | null>([
+      ['subrb1', { id: 'subrb1', closed_at: null }],
+    ]);
+    const deletedIds: string[] = [];
+    const db = {
+      ...createDb(subRows),
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('DELETE FROM sub_sessions WHERE id =')) {
+          const id = String(params[0] ?? '');
+          deletedIds.push(id);
+          subRows.delete(id);
+        }
+        return { changes: 1 };
+      },
+    };
+    const bridge = WsBridge.get(serverId);
+    bridge.forceRegisterDeferredAutoBootstrapStart({
+      id: 'subrb1',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+    }, db as never);
+    expect(bridge.hasQueuedAutoBootstrapStart('subrb1')).toBe(true);
+
+    // Simulate reconnect occurring after replay max age -> expired entry must clean unstarted DB row
+    const realNow = Date.now;
+    vi.spyOn(Date, 'now').mockReturnValue(realNow() + DAEMON_QUEUE_REPLAY_MAX_AGE_MS + 1_000);
+    const daemonWs = new MockWs();
+    bridge.handleDaemonConnection(daemonWs as never, db as never, {} as never);
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'secret-token' }));
+    await flushAsync();
+
+    expect(daemonWs.sent.map((raw) => JSON.parse(String(raw))).filter((m) => m.type === 'subsession.start')).toHaveLength(0);
+    expect(deletedIds).toEqual(['subrb1']);
   });
 });
