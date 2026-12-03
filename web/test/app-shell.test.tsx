@@ -408,11 +408,39 @@ vi.mock('../src/hooks/useUnreadCounts.js', () => ({
   useUnreadCounts: () => new Map(),
 }));
 
-vi.mock('../src/hooks/usePref.js', () => ({
-  parseString: (value: unknown) => String(value),
-  parseBooleanish: (value: unknown) => value === true,
-  usePref: () => ({ loaded: true, value: '/bin/bash' }),
+const nonDevMockState = vi.hoisted(() => ({
+  value: 'developer',
+  listeners: new Set<(val: string) => void>(),
+  set(next: string) {
+    this.value = next;
+    for (const l of this.listeners) l(next);
+  },
 }));
+
+vi.mock('../src/hooks/usePref.js', async () => {
+  const { useState, useEffect } = await vi.importActual<typeof import('preact/hooks')>('preact/hooks');
+  return {
+    parseString: (value: unknown) => (typeof value === 'string' && value ? value : null),
+    parseBooleanish: (value: unknown) => value === true,
+    usePref: (key?: string) => {
+      const [nonDevVal, setNonDevVal] = useState(nonDevMockState.value);
+      useEffect(() => {
+        if (key !== 'non_developer_mode') return undefined;
+        setNonDevVal(nonDevMockState.value);
+        nonDevMockState.listeners.add(setNonDevVal);
+        return () => { nonDevMockState.listeners.delete(setNonDevVal); };
+      }, [key]);
+      if (key === 'non_developer_mode') {
+        return {
+          loaded: true,
+          value: nonDevVal,
+          save: async (next: string) => { nonDevMockState.set(next); },
+        };
+      }
+      return { loaded: true, value: '/bin/bash' };
+    },
+  };
+});
 
 vi.mock('../src/hooks/useSyncedPreference.js', async () => {
   const { useState } = await vi.importActual<typeof import('preact/hooks')>('preact/hooks');
@@ -933,10 +961,17 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
     onTeamDiscussionLayoutChange,
     teamDiscussionRailHost,
     daemonBadgeState,
+    nonDevActiveAutoDeliverRuns = [],
+    onStopAutoDeliverRun,
+    nonDevActiveDiscussions = [],
+    nonDevStoppingDiscussionIds,
+    nonDevFailedStopDiscussionIds,
   }: any) => (
     <div
       data-testid="app-shell-subsession-bar"
       data-running-discussions={String(totalRunningDiscussions)}
+      data-nondev-discussions={JSON.stringify(nonDevActiveDiscussions.map((d: any) => d.id))}
+      data-nondev-auto-runs={JSON.stringify(nonDevActiveAutoDeliverRuns.map((r: any) => r.runId))}
       data-collapsed={String(collapsed)}
       data-desktop-layout={desktopLayout}
       data-desktop-dock-side={desktopDockSide}
@@ -1039,6 +1074,28 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
       <button onClick={onViewRepo}>subbar-repo</button>
       <button onClick={() => onStopDiscussion?.('p2p_run-1')}>subbar-stop-p2p</button>
       <button onClick={() => onStopDiscussion?.('discussion-1')}>subbar-stop-discussion</button>
+      {nonDevActiveDiscussions?.map((d: any) => (
+        <button
+          key={`nd-d-${d.id}`}
+          data-testid={`mock-nd-stop-disc-${d.id}`}
+          data-stop-failed={nonDevFailedStopDiscussionIds?.has(d.id) ? 'true' : undefined}
+          disabled={nonDevStoppingDiscussionIds?.has(d.id) === true}
+          onClick={() => onStopDiscussion?.(d.id)}
+        >
+          stop-{d.id}
+        </button>
+      ))}
+      {nonDevActiveAutoDeliverRuns?.map((r: any) => (
+        <button
+          key={`nd-a-${r.runId}`}
+          data-testid={`mock-nd-stop-auto-${r.runId}`}
+          data-stop-failed={r.failed ? 'true' : undefined}
+          disabled={r.stopPending === true}
+          onClick={() => onStopAutoDeliverRun?.(r.runId)}
+        >
+          stop-{r.runId}
+        </button>
+      ))}
     </div>
   ),
 }));
@@ -19000,5 +19057,126 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(errToasts.some((el) => el.textContent?.includes('ccPreset.codexChatIncompatible'))).toBe(true);
     });
     expect(vi.mocked(watchProjectionStore.pushDurableEvent)).not.toHaveBeenCalled();
+  }, 15000);
+
+  it('closes open technical panels on entering Non-Developer Mode and exposes machine-wide cross-session stop buttons until terminal state', async () => {
+    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_beta_brain');
+
+    const { App } = await importApp();
+    const { UsageFooter } = await import('../src/components/UsageFooter.js');
+    const view = render(
+      <>
+        <App />
+        <UsageFooter
+          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
+          sessionName="deck_beta_brain"
+          agentType="claude-code-sdk"
+        />
+      </>,
+    );
+
+    expect(await screen.findByText('session-tabs')).toBeTruthy();
+    const ws = await getActiveWsClient();
+
+    // Session alpha runs both a P2P team discussion and an OpenSpec Auto-Deliver run, while UI is on session beta.
+    await act(async () => {
+      ws.emit({
+        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        run: {
+          id: 'run-alpha',
+          initiatorSession: 'deck_alpha_brain',
+          mainSession: 'deck_alpha_brain',
+          state: 'running',
+          current_round: 1,
+          max_rounds: 2,
+          mode_key: 'brainstorm',
+        },
+      });
+    });
+
+    // Open technical Discussions panel in Developer Mode first
+    fireEvent.click(screen.getByText('subbar-discussions'));
+    expect(await screen.findByTestId('floating-panel-discussions')).toBeTruthy();
+
+    // Switch global Non-Developer Mode ON via UsageFooter toggle
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+
+    // Open detail panels close immediately and App requests machine-wide active Auto-Deliver runs
+    await waitFor(() => {
+      expect(screen.queryByTestId('floating-panel-discussions')).toBeNull();
+    });
+
+    await act(async () => {
+      ws.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        rows: [
+          {
+            visibility: 'full',
+            projectionVersion: 1,
+            runId: 'ad-run-alpha',
+            changeName: 'alpha-change',
+            presetId: 'standard',
+            status: 'implementation_task_loop',
+            stage: 'implementation_task_loop',
+            owningMainSessionName: 'deck_alpha_brain',
+            launchedFromSessionName: 'deck_alpha_brain',
+            targetImplementationSessionName: 'deck_alpha_brain',
+            elapsedMs: 1200,
+          },
+        ],
+      });
+    });
+
+    // Session beta in Non-Developer Mode exposes concise Stop buttons for BOTH of session alpha's active workflows
+    const discStopBtn = await screen.findByTestId('mock-nd-stop-disc-p2p_run-alpha');
+    const autoStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-run-alpha');
+
+    // Stopping sends daemon commands and keeps buttons visible until terminal ack/state
+    fireEvent.click(discStopBtn);
+    fireEvent.click(autoStopBtn);
+    await waitFor(() => {
+      expect(discStopBtn.hasAttribute('disabled')).toBe(true);
+      expect(autoStopBtn.hasAttribute('disabled')).toBe(true);
+    });
+
+    // Failure on stop ACK re-enables for retry and keeps the stop button present
+    await act(async () => {
+      ws.emit({ type: P2P_WORKFLOW_MSG.CANCEL_RESPONSE, ok: false, runId: 'run-alpha' });
+      ws.emit({ type: OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK, ok: false, runId: 'ad-run-alpha' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('mock-nd-stop-disc-p2p_run-alpha').getAttribute('data-stop-failed')).toBe('true');
+      expect(screen.getByTestId('mock-nd-stop-auto-ad-run-alpha').getAttribute('data-stop-failed')).toBe('true');
+    });
+
+    // Terminal events remove both Stop buttons cleanly
+    await act(async () => {
+      ws.emit({ type: P2P_WORKFLOW_MSG.CANCEL_RESPONSE, ok: true, runId: 'run-alpha' });
+      ws.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.TERMINAL,
+        projection: {
+          visibility: 'full',
+          projectionVersion: 2,
+          runId: 'ad-run-alpha',
+          changeName: 'alpha-change',
+          presetId: 'standard',
+          status: 'stopped',
+          stage: 'stopped',
+          terminal: true,
+          owningMainSessionName: 'deck_alpha_brain',
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('mock-nd-stop-disc-p2p_run-alpha')).toBeNull();
+      expect(screen.queryByTestId('mock-nd-stop-auto-ad-run-alpha')).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    nonDevMockState.set('developer');
+    view.unmount();
   }, 15000);
 });

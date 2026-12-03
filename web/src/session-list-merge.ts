@@ -84,6 +84,8 @@ export interface IncomingSessionListEntry {
   transportConfig?: Record<string, unknown> | null;
   supervisionMode?: SessionInfo['supervisionMode'];
   supervisionHeartbeat?: unknown;
+  taskPairEngineState?: SessionInfo['taskPairEngineState'];
+  taskPairEngineEnvDisabled?: boolean;
   transportPendingMessages?: unknown;
   transportPendingMessageEntries?: unknown;
   pendingMessageEntries?: unknown;
@@ -258,6 +260,12 @@ export function mergeSessionListEntry(
     supervisionMode: incoming.supervisionMode !== undefined
       ? incoming.supervisionMode
       : existing?.supervisionMode,
+    taskPairEngineState: incoming.taskPairEngineState !== undefined
+      ? incoming.taskPairEngineState
+      : existing?.taskPairEngineState,
+    taskPairEngineEnvDisabled: incoming.taskPairEngineEnvDisabled !== undefined
+      ? incoming.taskPairEngineEnvDisabled
+      : existing?.taskPairEngineEnvDisabled,
     transportPendingMessages: nextPendingMessages,
     transportPendingMessageEntries: nextPendingEntries,
     queueEpoch: hasPendingSyncPatch ? (pendingSyncPatch.queueEpoch ?? existing?.queueEpoch) : existing?.queueEpoch,

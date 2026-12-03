@@ -1238,6 +1238,7 @@ function buildViewItemsTail(
   showToolCalls: boolean,
   wantItems: number,
   localizeEvent?: (event: TimelineEvent) => TimelineEvent,
+  nonDeveloperMode = false,
 ): DerivedViewTail {
   // Every exit below is a numeric comparison, and every comparison against NaN
   // is false — a non-finite want would therefore loop forever, on the main
@@ -1253,7 +1254,7 @@ function buildViewItemsTail(
     const startIndex = Math.max(0, events.length - windowSize);
     const rawSlice = startIndex === 0 ? events : events.slice(startIndex);
     const windowEvents = localizeEvent ? rawSlice.map(localizeEvent) : rawSlice;
-    const items = buildViewItems(windowEvents, showToolCalls);
+    const items = buildViewItems(windowEvents, showToolCalls, nonDeveloperMode);
     // A folded run touching the left edge may have started before this window.
     // Widen until the first visible item is not foldable (or history begins),
     // otherwise a 700-row restored run would display only the last 200 count.
@@ -1269,7 +1270,7 @@ function buildViewItemsTail(
     windowSize = Math.min(events.length, windowSize * 4);
   }
   const windowEvents = localizeEvent ? events.map(localizeEvent) : events;
-  return { items: buildViewItems(windowEvents, showToolCalls), windowStartIndex: 0, windowEvents };
+  return { items: buildViewItems(windowEvents, showToolCalls, nonDeveloperMode), windowStartIndex: 0, windowEvents };
 }
 
 /** Test seam for the windowed derivation; production goes through the memo. */
@@ -1278,14 +1279,19 @@ export function __buildViewItemsTailForTests(
   showToolCalls: boolean,
   wantItems: number,
   localizeEvent?: (event: TimelineEvent) => TimelineEvent,
+  nonDeveloperMode = false,
 ): { items: ViewItem[]; windowStartIndex: number; windowEvents: TimelineEvent[] } {
-  return buildViewItemsTail(events, showToolCalls, wantItems, localizeEvent);
+  return buildViewItemsTail(events, showToolCalls, wantItems, localizeEvent, nonDeveloperMode);
 }
 
 
 
-export function __buildViewItemsForTests(events: TimelineEvent[], showToolCalls: boolean): ViewItem[] {
-  return buildViewItems(events, showToolCalls);
+export function __buildViewItemsForTests(
+  events: TimelineEvent[],
+  showToolCalls: boolean,
+  nonDeveloperMode = false,
+): ViewItem[] {
+  return buildViewItems(events, showToolCalls, nonDeveloperMode);
 }
 
 function deduplicateTaskPairTimelineEvents(events: TimelineEvent[]): TimelineEvent[] {
@@ -1354,14 +1360,17 @@ function parseTaskPairEventNotification(event: TimelineEvent) {
   return value;
 }
 
-function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewItem[] {
-  // Simple view still needs tool call/result (and structured file.change) events
-  // to build its compact live activity rail. Other developer details remain fully filtered.
+function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeveloperMode = false): ViewItem[] {
+  // Structured file.change counts apply ONLY in Non-Developer Mode (when showToolCalls is forced false).
+  // Developer Mode with the wrench preference turned OFF keeps file.change hidden.
+  const includeStructuredFileChanges = nonDeveloperMode && !showToolCalls;
   const visible = events.filter((event) => (
     isVisibleChatTimelineEvent(event, showToolCalls)
     || (!showToolCalls
       && !event.hidden
-      && (event.type === 'tool.call' || event.type === 'tool.result' || event.type === 'file.change'))
+      && (event.type === 'tool.call'
+        || event.type === 'tool.result'
+        || (includeStructuredFileChanges && event.type === 'file.change')))
   ));
 
   // Pre-pass: merge tool.call+tool.result pairs, dedup session.state,
@@ -1683,7 +1692,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewIt
       continue;
     } else if ((event.type === 'tool.call' && !isAskQuestionToolCallEvent(event))
       || event.type === 'tool.result'
-      || (!showToolCalls && event.type === 'file.change')) {
+      || (includeStructuredFileChanges && event.type === 'file.change')) {
       flushPending();
       pendingTools.push(event);
     } else if (event.type === 'assistant.thinking' && pendingTools.length > 0) {
@@ -4097,8 +4106,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // conversation. See `buildViewItemsTail`. Daemon notices are localized only
   // on the sliced window events rather than copying the full history on every chunk.
   const derivedTail = useMemo(
-    () => buildViewItemsTail(rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent),
-    [rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent],
+    () => buildViewItemsTail(rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent, nonDeveloperMode),
+    [rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent, nonDeveloperMode],
   );
   const viewItems = derivedTail.items;
   const windowEvents = derivedTail.windowEvents;
@@ -4304,8 +4313,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     [visibleScrollViewItems, historyGapPlacement],
   );
   const renderedRevision = useMemo(
-    () => `${getRenderedViewRevision(displayViewItems)}:${nonDeveloperMode ? 'nd' : 'dev'}`,
-    [displayViewItems, nonDeveloperMode],
+    () => `${getRenderedViewRevision(displayViewItems)}:${nonDeveloperMode ? 'nd' : 'dev'}:${showToolCalls ? 'tools' : 'notools'}`,
+    [displayViewItems, nonDeveloperMode, showToolCalls],
   );
   const viewItemsRef = useRef(viewItems);
   viewItemsRef.current = viewItems;

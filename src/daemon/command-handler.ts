@@ -3,6 +3,7 @@ import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPO
 import { isIncognitoSessionName, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import { TASK_PAIR_DECISION_MSG } from '../../shared/task-pair-decision.js';
 import {
+  SUPERVISION_AUTO_RESOLVE_ERROR,
   SUPERVISION_AUTO_RESOLVE_MSG,
   resolveSupervisorDefaultsFromSdks,
 } from '../../shared/supervision-auto-resolve.js';
@@ -241,7 +242,7 @@ import {
   resolveP2pConfigScopeSession as resolveP2pConfigScopeSessionShared,
   resolveStructuredP2pSessionConfig as resolveStructuredP2pSessionConfigShared,
 } from './p2p-target-selection.js';
-import { buildSessionList } from './session-list.js';
+import { buildSessionList, isTaskPairEngineDisabledByDeploymentEnv } from './session-list.js';
 import { setClaudeUsageQuotaOptIn, recordClaudeQuotaActivity } from '../agent/claude-usage-quota.js';
 import { getLastAgyQuotaActivityAt, recordAgyQuotaActivity, refreshAgyQuotaMetadata } from '../agent/agy-usage-quota.js';
 import { getLastGrokQuotaActivityAt, recordGrokQuotaActivity, refreshGrokQuotaMetadata } from '../agent/grok-usage-quota.js';
@@ -3359,6 +3360,16 @@ async function handleSupervisionAutoResolveRequest(cmd: Record<string, unknown>,
   const sessionName = typeof cmd.sessionName === 'string' ? cmd.sessionName.trim() : '';
   const requestedAgentType = typeof cmd.agentType === 'string' ? cmd.agentType.trim() : '';
   const requestedModel = typeof cmd.requestedModel === 'string' ? cmd.requestedModel.trim() : '';
+  if (isTaskPairEngineDisabledByDeploymentEnv()) {
+    serverLink?.send({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId,
+      ok: false,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED,
+      message: 'Automatic task pairs are disabled by deployment configuration.',
+    });
+    return;
+  }
   try {
     const callerSession = sessionName ? getSession(sessionName) : undefined;
     const probe = await probeExecutionPoolSdks(callerSession ? { callerSessionName: callerSession.name } : {});
@@ -7950,7 +7961,12 @@ async function handleGetSessions(serverLink: ServerLink): Promise<void> {
   lastQuotaPushServerLink = serverLink;
   const sessions = await buildSessionList();
   try {
-    serverLink.send({ type: 'session_list', daemonVersion: serverLink.daemonVersion, sessions });
+    serverLink.send({
+      type: 'session_list',
+      daemonVersion: serverLink.daemonVersion,
+      sessions,
+      ...(isTaskPairEngineDisabledByDeploymentEnv() ? { taskPairEngineEnvDisabled: true } : {}),
+    });
   } catch {
     // not connected
   }

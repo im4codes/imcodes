@@ -13,6 +13,7 @@ import {
 import { configFromExecutionPoolEntry } from '../../shared/execution-pool-mcp.js';
 
 const mockUpdateSession = vi.fn();
+const mockUpdateSessionTransportConfigCas = vi.fn();
 const mockGetDbSessionByName = vi.fn();
 const mockGetUserPref = vi.fn();
 const mockSetUserPref = vi.fn();
@@ -48,6 +49,7 @@ vi.mock('../src/db/queries.js', () => ({
   updateSessionLabel: vi.fn(),
   updateProjectName: vi.fn(),
   updateSession: (...args: unknown[]) => mockUpdateSession(...args),
+  updateSessionTransportConfigCas: (...args: unknown[]) => mockUpdateSessionTransportConfigCas(...args),
   updateSubSession: vi.fn(),
 }));
 
@@ -55,6 +57,10 @@ vi.mock('../src/security/crypto.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/security/crypto.js')>(),
   randomHex: vi.fn(() => 'req-auto-1'),
 }));
+
+const bridgeState = {
+  taskPairEngineEnvDisabled: false,
+};
 
 vi.mock('../src/ws/bridge.js', () => ({
   WsBridge: {
@@ -65,6 +71,7 @@ vi.mock('../src/ws/bridge.js', () => ({
       getActiveDispatchIdForSession: () => 'dispatch-1',
       resolveSessionIdentityProjectKey: () => null,
       isDaemonConnected: () => true,
+      isTaskPairEngineEnvDisabled: () => bridgeState.taskPairEngineEnvDisabled,
       resolveSessionAgentType: async () => null,
       invalidateSessionAgentTypeCache: vi.fn(),
     }),
@@ -110,6 +117,8 @@ function makeConfiguredDefaults() {
 describe('POST supervision/auto-resolve routes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    bridgeState.taskPairEngineEnvDisabled = false;
+    mockUpdateSessionTransportConfigCas.mockResolvedValue(true);
     mockResolveHttpShareAccess.mockResolvedValue({ actor: { kind: 'owner', userId: 'owner-user' } });
     mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({ actor: { kind: 'owner', userId: 'owner-user' } });
     mockGetDbSessionByName.mockResolvedValue({
@@ -344,5 +353,192 @@ describe('POST supervision/auto-resolve routes', () => {
     expect(body.ok).toBe(false);
     expect(body.error).toBe('stale_session_version');
     expect(mockUpdateSession).not.toHaveBeenCalled();
+  });
+
+  it('upgrades legacy pairEngine=legacy defaults and existing session snapshots to runnable pairEngine=pairs without failing', async () => {
+    const legacyDefaults = normalizeSupervisorDefaultConfig({
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      pairEngine: 'legacy',
+      executionPools: makeConfiguredDefaults().executionPools,
+    });
+    mockGetUserPref.mockResolvedValueOnce(JSON.stringify(legacyDefaults));
+    mockGetDbSessionByName.mockResolvedValue({
+      server_id: 'srv-1',
+      name: 'deck_app_brain',
+      role: 'brain',
+      agent_type: 'claude-code-sdk',
+      updated_at: 100,
+      transport_config: {
+        supervision: {
+          mode: SUPERVISION_MODE.OFF,
+          pairEngine: 'legacy',
+          backend: 'claude-code-sdk',
+          model: 'sonnet',
+          timeoutMs: 30_000,
+          promptVersion: 'supervision_decision_v1',
+          maxParseRetries: 2,
+          maxAutoContinueStreak: 3,
+          maxAutoContinueTotal: 10,
+          maxAuditLoops: 3,
+          taskRunPromptVersion: 'task_run_v1',
+          executionPools: legacyDefaults.executionPools,
+        },
+      },
+    });
+    const app = buildApp();
+
+    const res = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as { transportConfig: { supervision: { mode: string; pairEngine: string } } };
+    expect(body.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
+    expect(body.transportConfig.supervision.pairEngine).toBe('pairs');
+  });
+
+  it('returns 422 pair_engine_disabled when daemon deployment disables task pairs', async () => {
+    bridgeState.taskPairEngineEnvDisabled = true;
+    const existingDefaults = makeConfiguredDefaults();
+    mockGetUserPref.mockResolvedValueOnce(JSON.stringify(existingDefaults));
+    const app = buildApp();
+
+    const res = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+
+    expect(res.status).toBe(422);
+    const body = await res.json() as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toBe(SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED);
+  });
+
+  it('preserves concurrent non-supervision fields saved during probe and rejects concurrent OFF even when pools are already configured', async () => {
+    // Case A: Pools already configured; another tab updates non-supervision transport_config field concurrently,
+    // and then a third tab saves supervision OFF before CAS commit -> returns 409 without overwriting OFF.
+    const existingDefaults = makeConfiguredDefaults();
+    mockGetUserPref.mockResolvedValueOnce(JSON.stringify(existingDefaults));
+    const concurrentOffConfig = {
+      customMeta: 'kept-from-tab2',
+      supervision: {
+        mode: SUPERVISION_MODE.OFF,
+        pairEngine: 'pairs',
+        backend: 'claude-code-sdk',
+        model: 'sonnet',
+        timeoutMs: 30_000,
+        promptVersion: 'supervision_decision_v1',
+        maxParseRetries: 2,
+        maxAutoContinueStreak: 3,
+        maxAutoContinueTotal: 10,
+        maxAuditLoops: 3,
+        taskRunPromptVersion: 'task_run_v1',
+        executionPools: existingDefaults.executionPools,
+      },
+    };
+    mockGetDbSessionByName
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        updated_at: 200,
+        transport_config: null,
+      })
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        updated_at: 201,
+        transport_config: null,
+      })
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        updated_at: 202,
+        transport_config: concurrentOffConfig,
+      })
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        updated_at: 202,
+        transport_config: concurrentOffConfig,
+      });
+    mockUpdateSessionTransportConfigCas.mockResolvedValueOnce(false);
+    const app = buildApp();
+
+    const conflictRes = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+
+    expect(conflictRes.status).toBe(409);
+    const conflictBody = await conflictRes.json() as { error: string; transportConfig: typeof concurrentOffConfig };
+    expect(conflictBody.error).toBe('stale_session_version');
+    expect(conflictBody.transportConfig).toEqual(concurrentOffConfig);
+
+    // Case B: Non-supervision field changed during daemon probe -> auto-resolve constructs update from fresh row inside transaction and preserves it!
+    mockGetUserPref.mockResolvedValueOnce(null);
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-auto-1',
+      ok: true,
+      defaults: existingDefaults,
+    });
+    mockGetDbSessionByName.mockResolvedValueOnce({
+      server_id: 'srv-1',
+      name: 'deck_app_brain',
+      role: 'brain',
+      agent_type: 'claude-code-sdk',
+      updated_at: 300,
+      transport_config: null,
+    });
+    const txDb = {
+      queryOne: vi.fn(async () => ({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        updated_at: 301,
+        transport_config: { unrelatedSetting: 'from-other-tab' },
+      })),
+      execute: vi.fn(async () => ({ changes: 1 })),
+    };
+    const appWithTx = new Hono<{ Bindings: { DB: typeof mockDb & { transaction?: unknown } }; Variables: { userId: string; role: string } }>();
+    appWithTx.use('*', async (c, next) => {
+      c.set('userId', 'owner-user');
+      c.set('role', 'owner');
+      (c as unknown as { env: { DB: typeof mockDb & { transaction: (fn: (tx: typeof txDb) => Promise<unknown>) => Promise<unknown> } } }).env = {
+        DB: {
+          ...mockDb,
+          transaction: async (fn: (tx: typeof txDb) => Promise<unknown>) => fn(txDb),
+        },
+      };
+      await next();
+    });
+    appWithTx.route('/api/server', sessionMgmtRoutes);
+
+    const mergeRes = await appWithTx.request('/api/server/srv-1/sessions/deck_app_brain/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+
+    expect(mergeRes.status).toBe(200);
+    const mergeBody = await mergeRes.json() as { transportConfig: { unrelatedSetting?: string; supervision: { mode: string; pairEngine: string } } };
+    expect(mergeBody.transportConfig.unrelatedSetting).toBe('from-other-tab');
+    expect(mergeBody.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
+    expect(mergeBody.transportConfig.supervision.pairEngine).toBe('pairs');
   });
 });

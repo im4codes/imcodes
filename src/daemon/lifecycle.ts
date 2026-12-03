@@ -39,7 +39,7 @@ import { loadMemoryShortRefsFromStore } from '../context/memory-short-ref.js';
 import { notifySessionIdle, listP2pRuns, serializeP2pRun } from './p2p-orchestrator.js';
 import { isP2pParticipantMemoryNoise } from './p2p-memory-filter.js';
 import { handleTcpTunnelBinaryFrame } from './tcp-tunnel-relay.js';
-import { buildSessionList, resolveAuthoritativeSessionListState } from './session-list.js';
+import { buildSessionList, isTaskPairEngineDisabledByDeploymentEnv, resolveAuthoritativeSessionListState } from './session-list.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import {
   clearAllDaemonTurnAuthoritiesOnDisconnect,
@@ -199,7 +199,12 @@ export function createSupervisionHeartbeatProjectionSyncHandler(deps: {
       void (async () => {
         if (names.some((name) => !name.startsWith('deck_sub_'))) {
           const sessions = await buildList();
-          link.send({ type: 'session_list', daemonVersion: link.daemonVersion, sessions });
+          link.send({
+            type: 'session_list',
+            daemonVersion: link.daemonVersion,
+            sessions,
+            ...(isTaskPairEngineDisabledByDeploymentEnv() ? { taskPairEngineEnvDisabled: true } : {}),
+          });
         }
         for (const name of names) {
           if (!name.startsWith('deck_sub_')) continue;
@@ -1425,6 +1430,7 @@ export async function startup(): Promise<DaemonContext> {
           type: 'session_list',
           daemonVersion: serverLink.daemonVersion,
           sessions,
+          ...(isTaskPairEngineDisabledByDeploymentEnv() ? { taskPairEngineEnvDisabled: true } : {}),
         });
       } catch { /* not connected */ }
     });

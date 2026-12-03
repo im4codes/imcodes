@@ -237,7 +237,15 @@ import {
 import { StableSubSessionWindow as SubSessionWindow } from './components/StableSubSessionWindow.js';
 import { OpenSpecAutoDeliverDetailsPanel } from './components/OpenSpecAutoDeliver.js';
 import { useOpenSpecAutoDeliver } from './hooks/useOpenSpecAutoDeliver.js';
-import { isOpenSpecAutoDeliverActiveProjection } from './openspec-auto-deliver.js';
+import {
+  OPENSPEC_AUTO_DELIVER_MSG,
+  isOpenSpecAutoDeliverActiveProjection,
+  isOpenSpecAutoDeliverTerminalStatus,
+} from './openspec-auto-deliver.js';
+import {
+  normalizeOpenSpecAutoDeliverListRow,
+  normalizeOpenSpecAutoDeliverProjection,
+} from './openspec-auto-deliver-normalize.js';
 import { DesktopWindowMaximizeButton } from './components/DesktopWindowMaximizeButton.js';
 import { useSharedGitChangesCount, requestSharedChangesCount, clearSharedChangesCache } from './git-status-store.js';
 import { clearFileBrowserCache } from './file-browser-cache.js';
@@ -5945,6 +5953,155 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection);
   const appOpenSpecAutoRunbarVisible = appOpenSpecAutoHasActiveRun
     && !appOpenSpecAutoRunbarHidden;
+
+  type MachineAutoDeliverEntry = {
+    runId: string;
+    sessionName: string | null;
+    canStop: boolean;
+    stopPending: boolean;
+    failed: boolean;
+    stopRequestId: string | null;
+  };
+  const [machineAutoDeliverRuns, setMachineAutoDeliverRuns] = useState<Map<string, MachineAutoDeliverEntry>>(() => new Map());
+  const machineAutoDeliverStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const [nonDevStoppingDiscussionIds, setNonDevStoppingDiscussionIds] = useState<Set<string>>(() => new Set());
+  const [nonDevFailedStopDiscussionIds, setNonDevFailedStopDiscussionIds] = useState<Set<string>>(() => new Set());
+  const discussionStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const nonDeveloperModeRef = useRef(nonDeveloperMode);
+  nonDeveloperModeRef.current = nonDeveloperMode;
+
+  useEffect(() => {
+    setMachineAutoDeliverRuns(new Map());
+    for (const timer of machineAutoDeliverStopTimersRef.current.values()) clearTimeout(timer);
+    machineAutoDeliverStopTimersRef.current.clear();
+    setNonDevStoppingDiscussionIds(new Set());
+    setNonDevFailedStopDiscussionIds(new Set());
+    for (const timer of discussionStopTimersRef.current.values()) clearTimeout(timer);
+    discussionStopTimersRef.current.clear();
+  }, [selectedServerId]);
+
+  useEffect(() => () => {
+    for (const timer of machineAutoDeliverStopTimersRef.current.values()) clearTimeout(timer);
+    machineAutoDeliverStopTimersRef.current.clear();
+    for (const timer of discussionStopTimersRef.current.values()) clearTimeout(timer);
+    discussionStopTimersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    if (!nonDeveloperMode) return;
+    setAppOpenSpecAutoDetailsOpen(false);
+    setShowDiscussionsPage(false);
+    closeSupervisionTaskConsole();
+    setShowRepoPage(false);
+  }, [nonDeveloperMode, closeSupervisionTaskConsole]);
+
+  useEffect(() => {
+    if (!nonDeveloperMode || !connected || !wsRef.current || !selectedServerId) return;
+    try {
+      wsRef.current.send({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+        requestId: `openspec-auto-list-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+      });
+    } catch {
+      // Ignore send errors; user retries or reconnect refreshes.
+    }
+  }, [connected, nonDeveloperMode, selectedServerId]);
+
+  const stopMachineAutoDeliverRun = useCallback((runId: string) => {
+    const ws = wsRef.current;
+    const entry = machineAutoDeliverRuns.get(runId);
+    const targetSession = entry?.sessionName
+      ?? appOpenSpecAutoProjection?.targetImplementationSessionName
+      ?? appOpenSpecAutoProjection?.launchedFromSessionName
+      ?? appOpenSpecAutoProjection?.owningMainSessionName
+      ?? appOpenSpecAutoSessionName;
+    if (!ws || !ws.connected || !targetSession) {
+      setMachineAutoDeliverRuns((prev) => {
+        const next = new Map(prev);
+        const cur = next.get(runId) ?? { runId, sessionName: targetSession ?? null, canStop: true, stopPending: false, failed: true, stopRequestId: null };
+        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
+        return next;
+      });
+      const id = Date.now() + Math.random();
+      setToasts((prev) => [...prev, {
+        id,
+        sessionName: targetSession ?? '',
+        project: '',
+        kind: 'notification',
+        title: transRef.current('openspec.auto.stop'),
+        message: transRef.current('openspec.auto.error.daemon_offline'),
+      }]);
+      setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 8000);
+      return;
+    }
+    const requestId = `openspec-auto-stop-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const existingTimer = machineAutoDeliverStopTimersRef.current.get(runId);
+    if (existingTimer) clearTimeout(existingTimer);
+    setMachineAutoDeliverRuns((prev) => {
+      const next = new Map(prev);
+      const cur = next.get(runId) ?? { runId, sessionName: targetSession, canStop: true, stopPending: false, failed: false, stopRequestId: null };
+      next.set(runId, { ...cur, stopPending: true, failed: false, stopRequestId: requestId });
+      return next;
+    });
+    const timer = setTimeout(() => {
+      machineAutoDeliverStopTimersRef.current.delete(runId);
+      setMachineAutoDeliverRuns((prev) => {
+        const cur = prev.get(runId);
+        if (!cur || cur.stopRequestId !== requestId) return prev;
+        const next = new Map(prev);
+        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
+        return next;
+      });
+    }, 15_000);
+    machineAutoDeliverStopTimersRef.current.set(runId, timer);
+    try {
+      const payload = {
+        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
+        requestId,
+        serverId: selectedServerId ?? undefined,
+        sessionName: targetSession,
+        runId,
+      };
+      const sendUrgent = (ws as { sendUrgent?: (msg: object) => void }).sendUrgent;
+      if (sendUrgent) sendUrgent.call(ws, payload);
+      else ws.send(payload);
+    } catch {
+      clearTimeout(timer);
+      machineAutoDeliverStopTimersRef.current.delete(runId);
+      setMachineAutoDeliverRuns((prev) => {
+        const cur = prev.get(runId);
+        if (!cur) return prev;
+        const next = new Map(prev);
+        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
+        return next;
+      });
+    }
+  }, [appOpenSpecAutoProjection, appOpenSpecAutoSessionName, machineAutoDeliverRuns, selectedServerId]);
+
+  const nonDevActiveAutoDeliverList = useMemo(() => {
+    if (!nonDeveloperMode) return undefined;
+    const merged = new Map(machineAutoDeliverRuns);
+    if (
+      appOpenSpecAutoProjection
+      && appOpenSpecAutoProjection.visibility !== 'conflict'
+      && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection)
+      && appOpenSpecAutoProjection.canStop !== false
+      && !merged.has(appOpenSpecAutoProjection.runId)
+    ) {
+      merged.set(appOpenSpecAutoProjection.runId, {
+        runId: appOpenSpecAutoProjection.runId,
+        sessionName: appOpenSpecAutoProjection.targetImplementationSessionName
+          ?? appOpenSpecAutoProjection.launchedFromSessionName
+          ?? appOpenSpecAutoProjection.owningMainSessionName
+          ?? null,
+        canStop: true,
+        stopPending: appOpenSpecAutoDeliver.stopPending,
+        failed: false,
+        stopRequestId: null,
+      });
+    }
+    return Array.from(merged.values()).filter((entry) => entry.canStop);
+  }, [appOpenSpecAutoDeliver.stopPending, appOpenSpecAutoProjection, machineAutoDeliverRuns, nonDeveloperMode]);
   useEffect(() => {
     setAppOpenSpecAutoRunbarHiddenRunId(null);
   }, [appOpenSpecAutoProjection?.runId]);
@@ -7346,6 +7503,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       visibleSubSessionNames: p2pDiscussionScopeSubSessionNames,
     })
   )), [activeRootSession, activeSession, discussions, p2pDiscussionScopeSubSessionNames]);
+  const nonDevActiveMachineDiscussions = useMemo(
+    () => (nonDeveloperMode ? discussions.filter(isBarActiveDiscussion) : undefined),
+    [discussions, nonDeveloperMode],
+  );
   const mobileRemoteSurfaceActive = isMobile
     && ((remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
       || (remoteDesktopWallOpen && !remoteDesktopWallMinimized));
@@ -8329,6 +8490,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
       }
       if (msg.type === 'discussion.done') {
+        const doneId = typeof msg.discussionId === 'string' ? msg.discussionId : '';
+        if (doneId) {
+          const timer = discussionStopTimersRef.current.get(doneId);
+          if (timer) { clearTimeout(timer); discussionStopTimersRef.current.delete(doneId); }
+          setNonDevStoppingDiscussionIds((prev) => { if (!prev.has(doneId)) return prev; const next = new Set(prev); next.delete(doneId); return next; });
+          setNonDevFailedStopDiscussionIds((prev) => { if (!prev.has(doneId)) return prev; const next = new Set(prev); next.delete(doneId); return next; });
+        }
         setDiscussions((prev) => {
           const idx = matchDiscussionIndex(prev, msg);
           if (idx < 0) return prev;
@@ -8363,6 +8531,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (matchedId) scheduleClassicDiscussionCleanup(matchedId);
       }
       if (msg.type === 'discussion.list') {
+        const liveIds = new Set(
+          ((msg.discussions ?? []) as Array<{ id?: unknown }>)
+            .map((d) => (typeof d.id === 'string' ? d.id : ''))
+            .filter(Boolean),
+        );
+        setNonDevStoppingDiscussionIds((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const id of prev) {
+            if (!id.startsWith('p2p_') && !liveIds.has(id)) {
+              const timer = discussionStopTimersRef.current.get(id);
+              if (timer) { clearTimeout(timer); discussionStopTimersRef.current.delete(id); }
+              next.delete(id);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
         // Single requestId-aware reconciler: preserve unresolved pending entries,
         // merge present entries in place (no daemon-shaped replacement), keep
         // terminal history + p2p_ entries, drop resolved active classic entries
@@ -8408,8 +8594,129 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }, 120_000);
         }
       }
-      if (msg.type === P2P_WORKFLOW_MSG.CANCEL_RESPONSE && msg.ok && msg.runId) {
-        setDiscussions((prev) => prev.filter((d) => d.id !== `p2p_${msg.runId}`));
+      if (msg.type === P2P_WORKFLOW_MSG.CANCEL_RESPONSE && msg.runId) {
+        const discId = `p2p_${msg.runId}`;
+        const stopTimer = discussionStopTimersRef.current.get(discId);
+        if (stopTimer) {
+          clearTimeout(stopTimer);
+          discussionStopTimersRef.current.delete(discId);
+        }
+        setNonDevStoppingDiscussionIds((prev) => {
+          if (!prev.has(discId)) return prev;
+          const next = new Set(prev);
+          next.delete(discId);
+          return next;
+        });
+        if (msg.ok) {
+          setNonDevFailedStopDiscussionIds((prev) => {
+            if (!prev.has(discId)) return prev;
+            const next = new Set(prev);
+            next.delete(discId);
+            return next;
+          });
+          setDiscussions((prev) => prev.filter((d) => d.id !== discId));
+        } else {
+          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(discId));
+        }
+      }
+      const msgType = String((msg as { type?: unknown }).type ?? '');
+      if (msgType === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE) {
+        const rawRows = Array.isArray((msg as { rows?: unknown }).rows)
+          ? (msg as unknown as { rows: unknown[] }).rows
+          : [];
+        const rows = rawRows
+          .map(normalizeOpenSpecAutoDeliverListRow)
+          .filter((row): row is NonNullable<ReturnType<typeof normalizeOpenSpecAutoDeliverListRow>> => row !== null);
+        setMachineAutoDeliverRuns((prev) => {
+          const next = new Map<string, MachineAutoDeliverEntry>();
+          for (const row of rows) {
+            if (isOpenSpecAutoDeliverTerminalStatus(row.status)) continue;
+            if (row.visibility === 'conflict') continue;
+            const existing = prev.get(row.runId);
+            next.set(row.runId, {
+              runId: row.runId,
+              sessionName: row.targetImplementationSessionName ?? row.launchedFromSessionName ?? row.owningMainSessionName ?? null,
+              canStop: true,
+              stopPending: existing?.stopPending ?? false,
+              failed: existing?.failed ?? false,
+              stopRequestId: existing?.stopRequestId ?? null,
+            });
+          }
+          return next;
+        });
+      }
+      if (
+        msgType === OPENSPEC_AUTO_DELIVER_MSG.LAUNCH_ACK
+        || msgType === OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION
+        || msgType === OPENSPEC_AUTO_DELIVER_MSG.PROJECTION
+        || msgType === OPENSPEC_AUTO_DELIVER_MSG.CONFLICT_SUMMARY
+        || msgType === OPENSPEC_AUTO_DELIVER_MSG.TERMINAL
+      ) {
+        const proj = normalizeOpenSpecAutoDeliverProjection((msg as { projection?: unknown; run?: unknown }).projection ?? (msg as { run?: unknown }).run);
+        if (proj && proj.runId) {
+          const terminal = proj.terminal === true || isOpenSpecAutoDeliverTerminalStatus(proj.status);
+          if (terminal) {
+            const timer = machineAutoDeliverStopTimersRef.current.get(proj.runId);
+            if (timer) {
+              clearTimeout(timer);
+              machineAutoDeliverStopTimersRef.current.delete(proj.runId);
+            }
+            setMachineAutoDeliverRuns((prev) => {
+              if (!prev.has(proj.runId)) return prev;
+              const next = new Map(prev);
+              next.delete(proj.runId);
+              return next;
+            });
+          } else if (proj.visibility !== 'conflict' && proj.canStop !== false) {
+            setMachineAutoDeliverRuns((prev) => {
+              const next = new Map(prev);
+              const existing = prev.get(proj.runId);
+              next.set(proj.runId, {
+                runId: proj.runId,
+                sessionName: proj.targetImplementationSessionName ?? proj.launchedFromSessionName ?? proj.owningMainSessionName ?? null,
+                canStop: true,
+                stopPending: existing?.stopPending ?? false,
+                failed: existing?.failed ?? false,
+                stopRequestId: existing?.stopRequestId ?? null,
+              });
+              return next;
+            });
+          }
+        }
+      }
+      if (msgType === OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK) {
+        const ackRaw = msg as { ok?: unknown; requestId?: unknown; projection?: unknown; runId?: unknown };
+        const ackReqId = typeof ackRaw.requestId === 'string' ? ackRaw.requestId : null;
+        const ackProj = normalizeOpenSpecAutoDeliverProjection(ackRaw.projection);
+        const matchedRunId = ackProj?.runId ?? (typeof ackRaw.runId === 'string' ? ackRaw.runId : null);
+        if (ackProj && (ackProj.terminal === true || isOpenSpecAutoDeliverTerminalStatus(ackProj.status))) {
+          const timer = machineAutoDeliverStopTimersRef.current.get(ackProj.runId);
+          if (timer) { clearTimeout(timer); machineAutoDeliverStopTimersRef.current.delete(ackProj.runId); }
+          setMachineAutoDeliverRuns((prev) => {
+            if (!prev.has(ackProj.runId)) return prev;
+            const next = new Map(prev);
+            next.delete(ackProj.runId);
+            return next;
+          });
+        } else {
+          setMachineAutoDeliverRuns((prev) => {
+            let changed = false;
+            const next = new Map(prev);
+            for (const [id, entry] of prev.entries()) {
+              if ((matchedRunId && id === matchedRunId) || (ackReqId && entry.stopRequestId === ackReqId)) {
+                const timer = machineAutoDeliverStopTimersRef.current.get(id);
+                if (timer) { clearTimeout(timer); machineAutoDeliverStopTimersRef.current.delete(id); }
+                if (ackRaw.ok === false) {
+                  next.set(id, { ...entry, stopPending: false, failed: true, stopRequestId: null });
+                } else {
+                  next.set(id, { ...entry, stopPending: false, failed: false, stopRequestId: null });
+                }
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
       }
       if (msg.type === P2P_WORKFLOW_MSG.STATUS_RESPONSE) {
         const runs = Array.isArray(msg.runs)
@@ -13898,7 +14205,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   coordinatorSessionName={activeSessionInfo.name}
                 />
               )}
-              {showSupervisionTaskConsole && canViewTaskConsole && activeSessionInfo && (
+              {!nonDeveloperMode && showSupervisionTaskConsole && canViewTaskConsole && activeSessionInfo && (
                 <SupervisionTaskConsole
                   key={`${auth.userId}:${selectedServerId}:${activeSessionInfo.project}:${activeSessionInfo.name}`}
                   ws={wsRef.current}
@@ -14001,7 +14308,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               </FloatingPanel>
             )}
 
-            {appOpenSpecAutoDetailsOpen && (
+            {!nonDeveloperMode && appOpenSpecAutoDetailsOpen && (
               <OpenSpecAutoDeliverDetailsPanel
                 projection={appOpenSpecAutoProjection}
                 stopPending={appOpenSpecAutoDeliver.stopPending}
@@ -14057,9 +14364,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onOpenSpecAutoHide={() => {
                   if (appOpenSpecAutoProjection) setAppOpenSpecAutoRunbarHiddenRunId(appOpenSpecAutoProjection.runId);
                 }}
+                nonDevActiveAutoDeliverRuns={nonDevActiveAutoDeliverList}
+                onStopAutoDeliverRun={stopMachineAutoDeliverRun}
                 onViewDiscussions={() => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(null); setDiscussionInitialTab('team'); setShowDiscussionsPage(true); })}
                 onViewDiscussion={(fileId) => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(fileId); setDiscussionInitialTab('team'); setShowDiscussionsPage(true); })}
                 discussions={visibleTeamDiscussions}
+                nonDevActiveDiscussions={nonDevActiveMachineDiscussions}
+                nonDevStoppingDiscussionIds={nonDevStoppingDiscussionIds}
+                nonDevFailedStopDiscussionIds={nonDevFailedStopDiscussionIds}
                 // Daemon-wide running count (NOT scoped to this
                 // session) so the View Discussions (📋) button shows
                 // a badge even when the user is viewing a session
@@ -14075,11 +14387,91 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                       setDiscussions((prev) => prev.filter((d) => d.id !== id));
                       break;
                     case 'p2p-cancel':
+                      if (nonDeveloperModeRef.current) {
+                        const ws = wsRef.current;
+                        if (!ws || !ws.connected) {
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                          break;
+                        }
+                        const prevTimer = discussionStopTimersRef.current.get(id);
+                        if (prevTimer) clearTimeout(prevTimer);
+                        setNonDevStoppingDiscussionIds((prev) => new Set(prev).add(id));
+                        setNonDevFailedStopDiscussionIds((prev) => {
+                          if (!prev.has(id)) return prev;
+                          const next = new Set(prev);
+                          next.delete(id);
+                          return next;
+                        });
+                        const timer = setTimeout(() => {
+                          discussionStopTimersRef.current.delete(id);
+                          setNonDevStoppingDiscussionIds((prev) => {
+                            if (!prev.has(id)) return prev;
+                            const next = new Set(prev);
+                            next.delete(id);
+                            return next;
+                          });
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                        }, 15_000);
+                        discussionStopTimersRef.current.set(id, timer);
+                        try {
+                          ws.send({ type: P2P_WORKFLOW_MSG.CANCEL, runId: id.slice(4) });
+                        } catch {
+                          clearTimeout(timer);
+                          discussionStopTimersRef.current.delete(id);
+                          setNonDevStoppingDiscussionIds((prev) => {
+                            const next = new Set(prev);
+                            next.delete(id);
+                            return next;
+                          });
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                        }
+                        break;
+                      }
                       // P2P runs use p2p.cancel with the actual run ID (strip p2p_ prefix)
                       wsRef.current?.send({ type: P2P_WORKFLOW_MSG.CANCEL, runId: id.slice(4) });
                       setDiscussions((prev) => prev.filter((d) => d.id !== id));
                       break;
                     case 'daemon-stop':
+                      if (nonDeveloperModeRef.current) {
+                        const ws = wsRef.current;
+                        if (!ws || !ws.connected) {
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                          break;
+                        }
+                        const prevTimer = discussionStopTimersRef.current.get(id);
+                        if (prevTimer) clearTimeout(prevTimer);
+                        setNonDevStoppingDiscussionIds((prev) => new Set(prev).add(id));
+                        setNonDevFailedStopDiscussionIds((prev) => {
+                          if (!prev.has(id)) return prev;
+                          const next = new Set(prev);
+                          next.delete(id);
+                          return next;
+                        });
+                        const timer = setTimeout(() => {
+                          discussionStopTimersRef.current.delete(id);
+                          setNonDevStoppingDiscussionIds((prev) => {
+                            if (!prev.has(id)) return prev;
+                            const next = new Set(prev);
+                            next.delete(id);
+                            return next;
+                          });
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                        }, 15_000);
+                        discussionStopTimersRef.current.set(id, timer);
+                        try {
+                          ws.discussionStop(id);
+                        } catch {
+                          clearTimeout(timer);
+                          discussionStopTimersRef.current.delete(id);
+                          setNonDevStoppingDiscussionIds((prev) => {
+                            const next = new Set(prev);
+                            next.delete(id);
+                            return next;
+                          });
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                        }
+                        break;
+                      }
                       wsRef.current?.discussionStop(id);
                       break;
                   }
@@ -14382,7 +14774,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </div>
       )}
 
-      {showDiscussionsPage && selectedServerId && (
+      {!nonDeveloperMode && showDiscussionsPage && selectedServerId && (
         <FloatingPanel
           id="discussions"
           title={trans('p2p.discussions.title')}
@@ -14426,7 +14818,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </FloatingPanel>
       )}
 
-      {showRepoPage && wsRef.current && repoPanelProjectDir && (
+      {!nonDeveloperMode && showRepoPage && wsRef.current && repoPanelProjectDir && (
         <FloatingPanel
           id="repo"
           title="Repository"

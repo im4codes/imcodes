@@ -189,8 +189,18 @@ interface Props {
   onOpenSpecAutoStop?: () => void;
   onOpenSpecAutoToggleCompact?: () => void;
   onOpenSpecAutoHide?: () => void;
+  nonDevActiveAutoDeliverRuns?: Array<{
+    runId: string;
+    sessionName?: string | null;
+    stopPending?: boolean;
+    failed?: boolean;
+  }>;
+  onStopAutoDeliverRun?: (runId: string) => void;
 
   discussions?: DiscussionSummary[];
+  nonDevActiveDiscussions?: DiscussionSummary[];
+  nonDevStoppingDiscussionIds?: ReadonlySet<string>;
+  nonDevFailedStopDiscussionIds?: ReadonlySet<string>;
   /**
    * Total number of in-progress P2P discussions across the whole
    * daemon (NOT scoped to the active session). The scoped
@@ -849,10 +859,30 @@ function DaemonStatsModal({
   );
 }
 
-export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewAutoDeliver, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, openSpecAutoProjection, openSpecAutoStopPending = false, openSpecAutoCompact = false, onOpenSpecAutoView, onOpenSpecAutoStop, onOpenSpecAutoToggleCompact, onOpenSpecAutoHide, discussions = [], totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState }: Props) {
+export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewAutoDeliver, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, openSpecAutoProjection, openSpecAutoStopPending = false, openSpecAutoCompact = false, onOpenSpecAutoView, onOpenSpecAutoStop, onOpenSpecAutoToggleCompact, onOpenSpecAutoHide, nonDevActiveAutoDeliverRuns, onStopAutoDeliverRun, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState }: Props) {
   const { enabled: nonDeveloperMode } = useNonDeveloperMode();
-  const activeDiscussions = useMemo(() => discussions.filter(isBarActiveDiscussion), [discussions]);
+  const activeDiscussions = useMemo(
+    () => (nonDevActiveDiscussions ?? discussions).filter(isBarActiveDiscussion),
+    [discussions, nonDevActiveDiscussions],
+  );
   const openSpecAutoIsActive = isOpenSpecAutoDeliverActiveProjection(openSpecAutoProjection);
+  const activeNonDevAutoDeliverRuns = useMemo(() => {
+    if (nonDevActiveAutoDeliverRuns && nonDevActiveAutoDeliverRuns.length > 0) {
+      return nonDevActiveAutoDeliverRuns;
+    }
+    if (
+      openSpecAutoProjection
+      && openSpecAutoProjection.visibility !== 'conflict'
+      && openSpecAutoIsActive
+      && openSpecAutoProjection.canStop !== false
+    ) {
+      return [{
+        runId: openSpecAutoProjection.runId,
+        stopPending: openSpecAutoStopPending,
+      }];
+    }
+    return [];
+  }, [nonDevActiveAutoDeliverRuns, openSpecAutoIsActive, openSpecAutoProjection, openSpecAutoStopPending]);
   recordPerfRender('SubSessionBar');
   const { t } = useTranslation();
   const isMobile = !desktopLayoutCapable;
@@ -1829,20 +1859,26 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     if (nonDeveloperMode) {
       return (
         <div class="nondev-active-automation-stop-group">
-          {visibleList.map((discussion) => (
-            <button
-              key={discussion.id}
-              type="button"
-              class="shortcut-btn nondev-active-automation-stop-btn"
-              data-testid="nondev-active-discussion-stop"
-              onClick={() => onStopDiscussion?.(discussion.id)}
-              disabled={!onStopDiscussion}
-              title={t('non_dev_mode.stop_active_automation')}
-            >
-              <span aria-hidden="true">⏹</span>
-              <span>{t('non_dev_mode.stop_active_automation')}</span>
-            </button>
-          ))}
+          {visibleList.map((discussion) => {
+            const isStopping = nonDevStoppingDiscussionIds?.has(discussion.id) === true;
+            const isFailed = nonDevFailedStopDiscussionIds?.has(discussion.id) === true;
+            return (
+              <button
+                key={discussion.id}
+                type="button"
+                class="shortcut-btn nondev-active-automation-stop-btn"
+                data-testid="nondev-active-discussion-stop"
+                data-discussion-id={discussion.id}
+                data-stop-failed={isFailed ? 'true' : undefined}
+                onClick={() => onStopDiscussion?.(discussion.id)}
+                disabled={!onStopDiscussion || isStopping}
+                title={t('non_dev_mode.stop_active_automation')}
+              >
+                <span aria-hidden="true">⏹</span>
+                <span>{t('non_dev_mode.stop_active_automation')}</span>
+              </button>
+            );
+          })}
         </div>
       );
     }
@@ -2291,22 +2327,30 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         </div>
       )}
 
-      {openSpecAutoProjection && openSpecAutoProjection.visibility !== 'conflict' && (!nonDeveloperMode || openSpecAutoIsActive) && (
-        nonDeveloperMode ? (
-          <div class="openspec-auto-subsession-progress nondev-active-automation-stop-group">
+      {nonDeveloperMode && activeNonDevAutoDeliverRuns.length > 0 && (
+        <div class="openspec-auto-subsession-progress nondev-active-automation-stop-group">
+          {activeNonDevAutoDeliverRuns.map((run) => (
             <button
+              key={run.runId}
               type="button"
               class="shortcut-btn nondev-active-automation-stop-btn"
               data-testid="nondev-active-openspec-stop"
-              disabled={openSpecAutoStopPending || !onOpenSpecAutoStop}
-              onClick={onOpenSpecAutoStop ?? (() => {})}
+              data-run-id={run.runId}
+              data-stop-failed={run.failed ? 'true' : undefined}
+              disabled={run.stopPending === true || (!onStopAutoDeliverRun && !onOpenSpecAutoStop)}
+              onClick={() => {
+                if (onStopAutoDeliverRun) onStopAutoDeliverRun(run.runId);
+                else onOpenSpecAutoStop?.();
+              }}
               title={t('non_dev_mode.stop_active_automation')}
             >
               <span aria-hidden="true">⏹</span>
               <span>{t('non_dev_mode.stop_active_automation')}</span>
             </button>
-          </div>
-        ) : (
+          ))}
+        </div>
+      )}
+      {!nonDeveloperMode && openSpecAutoProjection && openSpecAutoProjection.visibility !== 'conflict' && (
           <div class="openspec-auto-subsession-progress">
             <OpenSpecAutoDeliverRunBar
               projection={openSpecAutoProjection}
@@ -2318,7 +2362,6 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
               onHide={onOpenSpecAutoHide}
             />
           </div>
-        )
       )}
 
       {/* Empty state: no sub-sessions and expanded */}

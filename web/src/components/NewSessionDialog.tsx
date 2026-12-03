@@ -773,13 +773,15 @@ export function NewSessionDialog({
       && !incognito
       && serverId
       && isSupportedSupervisionTargetSessionType(agentType)
+      && ws?.isTaskPairEngineEnvDisabled?.() !== true
     ) {
+      let deploymentDisabled = false;
       if (typeof autoResolveServerSupervision === 'function') {
         let resolved;
         try {
           resolved = await autoResolveServerSupervision(serverId, {
             agentType,
-            ...(requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
+            ...(!nonDeveloperMode && requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
           });
         } catch (err) {
           resolved = {
@@ -790,38 +792,46 @@ export function NewSessionDialog({
         }
         if (expectedOwner && !isSameConnectionOwner(currentOwnerRef.current, expectedOwner)) return;
         if (!resolved.ok) {
-          pendingStartRef.current = null;
-          setStarting(false);
-          setError(
-            resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER
-              ? t("session.supervision.no_logged_in_provider")
-              : (resolved.message || t("session.supervision.modeSaveFailed")),
-          );
-          return;
+          if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED) {
+            deploymentDisabled = true;
+          } else {
+            pendingStartRef.current = null;
+            setStarting(false);
+            setError(
+              resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER
+                ? t("session.supervision.no_logged_in_provider")
+                : (resolved.message || t("session.supervision.modeSaveFailed")),
+            );
+            return;
+          }
         }
-        const uiLocale = normalizeSupervisionUiLocale(i18n?.language);
-        const initialSnapshot = parseSessionSupervisionSnapshot({
-          mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-          backend: resolved.defaults.backend,
-          model: resolved.defaults.model,
-          timeoutMs: resolved.defaults.timeoutMs,
-          promptVersion: resolved.defaults.promptVersion,
-          maxAutoContinueStreak: resolved.defaults.maxAutoContinueStreak,
-          maxAutoContinueTotal: resolved.defaults.maxAutoContinueTotal,
-          executionPools: resolved.defaults.executionPools,
-          ...(resolved.defaults.pairEngine ? { pairEngine: resolved.defaults.pairEngine } : {}),
-          ...(resolved.defaults.pairMaxConcurrency ? { pairMaxConcurrency: resolved.defaults.pairMaxConcurrency } : {}),
-          ...(uiLocale ? { uiLocale } : {}),
-        });
-        if (!initialSnapshot) {
-          pendingStartRef.current = null;
-          setStarting(false);
-          setError(t("session.supervision.modeSaveFailed"));
-          return;
+        if (!deploymentDisabled && resolved.ok) {
+          const uiLocale = normalizeSupervisionUiLocale(i18n?.language);
+          const initialSnapshot = parseSessionSupervisionSnapshot({
+            mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+            pairEngine: 'pairs',
+            backend: resolved.defaults.backend,
+            model: resolved.defaults.model,
+            timeoutMs: resolved.defaults.timeoutMs,
+            promptVersion: resolved.defaults.promptVersion,
+            maxAutoContinueStreak: resolved.defaults.maxAutoContinueStreak,
+            maxAutoContinueTotal: resolved.defaults.maxAutoContinueTotal,
+            executionPools: resolved.defaults.executionPools,
+            ...(resolved.defaults.pairMaxConcurrency ? { pairMaxConcurrency: resolved.defaults.pairMaxConcurrency } : {}),
+            ...(uiLocale ? { uiLocale } : {}),
+          });
+          if (!initialSnapshot) {
+            pendingStartRef.current = null;
+            setStarting(false);
+            setError(t("session.supervision.modeSaveFailed"));
+            return;
+          }
+          initialTransportConfig = buildTransportConfigWithSupervision(null, initialSnapshot) ?? undefined;
         }
-        initialTransportConfig = buildTransportConfigWithSupervision(null, initialSnapshot) ?? undefined;
       }
-      setNonDevSupervisionDisabled(serverId, `deck_${slug}_brain`, false);
+      if (!deploymentDisabled) {
+        setNonDevSupervisionDisabled(serverId, `deck_${slug}_brain`, false);
+      }
     }
 
     if (agentType === "openclaw") {
@@ -1446,7 +1456,7 @@ export function NewSessionDialog({
           <QwenCodingPlanHint selected={customProviderSdk || agentType === "qwen"} />
         </div>
 
-        {thinkingLevels.length > 0 && (
+        {!nonDeveloperMode && thinkingLevels.length > 0 && (
           <div class="form-group">
             <label>{t("session.thinking")}</label>
             <select
@@ -1476,7 +1486,7 @@ export function NewSessionDialog({
           </div>
         )}
 
-        {supportsModelSelection && (
+        {!nonDeveloperMode && supportsModelSelection && (
           <div class="form-group">
             <label>{t("session.supervision.model")}</label>
             {modelSuggestions.length > 0 ? (

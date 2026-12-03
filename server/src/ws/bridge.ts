@@ -2369,6 +2369,7 @@ export class WsBridge {
   /** Current daemon generation has completed durable route reconciliation. */
   private remoteDesktopAuthorityReadyGeneration: number | null = null;
   private daemonVersion: string | null = null;
+  private taskPairEngineEnvDisabled = false;
   private supportedSharedContextRuntimeBackends: readonly string[] | null = null;
   private daemonControlledAbiProfile: ControlledNodeAbiProfile = CONTROLLED_NODE_ABI_MODERN;
   private daemonControlledOs: ControlledNodeOs | null = null;
@@ -10659,6 +10660,7 @@ export class WsBridge {
             else this.incognitoSessions.delete(session.name);
           }
         }
+        this.taskPairEngineEnvDisabled = msg.taskPairEngineEnvDisabled === true;
         this.replaceActiveMainSessions(msg.sessions);
         this.pruneMainSessionRecentText(msg.sessions);
         const sessions = Array.isArray(msg.sessions)
@@ -17127,6 +17129,11 @@ export class WsBridge {
   /** Returns true if the daemon WebSocket is connected and authenticated. */
   isDaemonConnected(): boolean {
     return !!(this.daemonWs && this.authenticated);
+  }
+
+  /** Returns true when the connected daemon reported IMCODES_TASK_PAIR_ENGINE=legacy. */
+  isTaskPairEngineEnvDisabled(): boolean {
+    return this.taskPairEngineEnvDisabled;
   }
 
   /**

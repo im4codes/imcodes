@@ -1147,13 +1147,40 @@ export async function updateSession(
   if ('serviceTier' in fields) { parts.push(`service_tier = $${idx++}`); vals.push(fields.serviceTier ?? null); }
   if ('transport_config' in fields) { parts.push(`transport_config = $${idx++}::jsonb`); vals.push(JSON.stringify(fields.transport_config ?? {})); }
   if (parts.length === 0) return;
-  parts.push(`updated_at = $${idx++}`);
+  parts.push(`updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $${idx++})`);
   vals.push(Date.now());
   vals.push(serverId, name);
   await db.execute(
     `UPDATE sessions SET ${parts.join(', ')} WHERE server_id = $${idx++} AND name = $${idx++}`,
     vals,
   );
+}
+
+/**
+ * Conditionally update `sessions.transport_config` only when neither `updated_at`
+ * nor `transport_config` changed since the caller's read.
+ */
+export async function updateSessionTransportConfigCas(
+  db: Database,
+  serverId: string,
+  name: string,
+  expectedUpdatedAt: number,
+  expectedTransportConfig: Record<string, unknown> | null,
+  nextTransportConfig: Record<string, unknown> | null,
+): Promise<boolean> {
+  const nextUpdatedAt = Math.max(Date.now(), (Number.isFinite(expectedUpdatedAt) ? expectedUpdatedAt : 0) + 1);
+  const nextJson = JSON.stringify(nextTransportConfig ?? {});
+  const expectedJson = JSON.stringify(expectedTransportConfig ?? {});
+  const res = await db.execute(
+    `UPDATE sessions
+     SET transport_config = $1::jsonb, updated_at = $2
+     WHERE server_id = $3
+       AND name = $4
+       AND updated_at = $5
+       AND COALESCE(transport_config, '{}'::jsonb) = $6::jsonb`,
+    [nextJson, nextUpdatedAt, serverId, name, expectedUpdatedAt, expectedJson],
+  );
+  return (res.changes ?? 0) > 0;
 }
 
 const SESSION_TEXT_TAIL_PG_TRIM_CHARS =

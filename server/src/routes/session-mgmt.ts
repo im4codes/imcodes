@@ -1,7 +1,8 @@
 import { Hono, type Context } from 'hono';
 import { TRANSPORT_STOP_QUEUE_FIELDS } from '../../../shared/transport-queue-types.js';
 import type { Env } from '../env.js';
-import { getServerById, getDbSessionByName, getDbSessionsByServer, getSubSessionById, getSubSessionsByServer, getUserPref, setUserPref, upsertDbSession, deleteDbSession, updateSessionLabel, updateProjectName, updateSession, updateSubSession } from '../db/queries.js';
+import type { Database } from '../db/client.js';
+import { getServerById, getDbSessionByName, getDbSessionsByServer, getSubSessionById, getSubSessionsByServer, getUserPref, setUserPref, upsertDbSession, deleteDbSession, updateSessionLabel, updateProjectName, updateSession, updateSessionTransportConfigCas, updateSubSession, type DbSession } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import type { ServerRole } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
@@ -656,6 +657,14 @@ async function resolveAndPersistOwnerSupervisionDefaults(
     requestedModel?: string;
   },
 ) {
+  if (WsBridge.get(params.serverId).isTaskPairEngineEnvDisabled?.() === true) {
+    return {
+      ok: false as const,
+      status: 422 as const,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED,
+      message: 'Automatic task pairs are disabled by deployment configuration.',
+    };
+  }
   const existingRaw = await getUserPref(c.env.DB, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
   let existingDefaults: ReturnType<typeof parseSupervisorDefaultConfig> = null;
   if (existingRaw) {
@@ -802,6 +811,9 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
     return c.json({ error: 'unsupported_session_type' }, 400);
   }
 
+  const initialTransportConfig = parseStoredTransportConfig(row.transport_config);
+  const initialSupervisionJson = JSON.stringify(extractSessionSupervisionSnapshot(initialTransportConfig));
+
   const body = await c.req.json().catch(() => ({})) as { enableOnSession?: unknown; actionId?: unknown };
   const defaultsOutcome = await resolveAndPersistOwnerSupervisionDefaults(c, {
     serverId,
@@ -817,78 +829,141 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
     return c.json({ ok: true, defaults: defaultsOutcome.defaults, autoConfigured: defaultsOutcome.autoConfigured });
   }
 
-  if (defaultsOutcome.autoConfigured) {
-    const freshRow = await getDbSessionByName(c.env.DB, serverId, target.sessionName);
-    if (!freshRow) return c.json({ error: 'not_found' }, 404);
-    const initialSnap = JSON.stringify(extractSessionSupervisionSnapshot(parseStoredTransportConfig(row.transport_config)));
-    const currentSnap = JSON.stringify(extractSessionSupervisionSnapshot(parseStoredTransportConfig(freshRow.transport_config)));
-    if (initialSnap !== currentSnap) {
-      return c.json({
-        ok: false,
-        error: 'stale_session_version',
-        message: 'Session supervision settings changed concurrently.',
-        transportConfig: parseStoredTransportConfig(freshRow.transport_config),
-      }, 409);
+  const defaults = defaultsOutcome.defaults;
+  const isSessionShareParticipant = resolvedOwner.access.actor.kind === 'share'
+    && !isWholeServerShareAccess(resolvedOwner.access);
+
+  const buildNextSnapshot = (freshTransportConfig: Record<string, unknown> | null): SessionSupervisionSnapshot => {
+    const freshSnapshot = extractSessionSupervisionSnapshot(freshTransportConfig);
+    if (freshSnapshot) {
+      const {
+        auditTargetSessionName: _legacyTarget,
+        auditTargetFingerprint: _legacyFingerprint,
+        peerAuditPromptVersion: _legacyPrompt,
+        ...automaticSnapshot
+      } = freshSnapshot;
+      const existingPoolValid = evaluateAutomaticSupervisionEnablement({
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        executionPools: automaticSnapshot.executionPools,
+      }).ok;
+      return {
+        ...automaticSnapshot,
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        pairEngine: 'pairs',
+        executionPools: existingPoolValid
+          ? automaticSnapshot.executionPools
+          : defaults.executionPools,
+        ...(!existingPoolValid
+          ? {
+              backend: defaults.backend,
+              model: defaults.model,
+              ...(defaults.preset ? { preset: defaults.preset } : {}),
+            }
+          : {}),
+      };
+    }
+    return parseSessionSupervisionSnapshot({
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      pairEngine: 'pairs',
+      backend: defaults.backend,
+      model: defaults.model,
+      timeoutMs: defaults.timeoutMs,
+      promptVersion: defaults.promptVersion,
+      maxAutoContinueStreak: defaults.maxAutoContinueStreak,
+      maxAutoContinueTotal: defaults.maxAutoContinueTotal,
+      executionPools: defaults.executionPools,
+    })!;
+  };
+
+  type CommitOutcome =
+    | { outcome: 'committed'; transportConfig: Record<string, unknown> }
+    | { outcome: 'conflict'; transportConfig: Record<string, unknown> | null }
+    | { outcome: 'retry_cas'; transportConfig: Record<string, unknown> | null }
+    | { outcome: 'not_found' }
+    | { outcome: 'invalid_preset'; guidance: string };
+
+  const attemptCommitWithRow = async (
+    dbOrTx: Database,
+    freshRow: DbSession | null,
+    allowCasCheck: boolean,
+  ): Promise<CommitOutcome> => {
+    if (!freshRow) return { outcome: 'not_found' };
+    const freshTransportConfig = parseStoredTransportConfig(freshRow.transport_config);
+    const freshSupervisionJson = JSON.stringify(extractSessionSupervisionSnapshot(freshTransportConfig));
+    if (freshSupervisionJson !== initialSupervisionJson) {
+      return { outcome: 'conflict', transportConfig: freshTransportConfig };
+    }
+    const nextSnapshot = buildNextSnapshot(freshTransportConfig);
+    const poolGate = evaluateAutomaticSupervisionEnablement(nextSnapshot);
+    if (!poolGate.ok) {
+      return { outcome: 'invalid_preset', guidance: poolGate.guidance };
+    }
+    const nextTransportConfig = (isSessionShareParticipant
+      ? embedSessionSupervisionSnapshot(freshTransportConfig, nextSnapshot)
+      : buildTransportConfigWithSupervision(freshTransportConfig, nextSnapshot))!;
+    if (
+      allowCasCheck
+      && typeof updateSessionTransportConfigCas === 'function'
+      && typeof freshRow.updated_at === 'number'
+    ) {
+      const updated = await updateSessionTransportConfigCas(
+        dbOrTx,
+        serverId,
+        target.sessionName,
+        freshRow.updated_at,
+        freshTransportConfig,
+        nextTransportConfig,
+      );
+      if (!updated) {
+        return { outcome: 'retry_cas', transportConfig: freshTransportConfig };
+      }
+      return { outcome: 'committed', transportConfig: nextTransportConfig };
+    }
+    await updateSession(dbOrTx, serverId, target.sessionName, { transport_config: nextTransportConfig });
+    return { outcome: 'committed', transportConfig: nextTransportConfig };
+  };
+
+  let commitOutcome: CommitOutcome = { outcome: 'not_found' };
+  const dbWithOptionalTx = c.env.DB as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> };
+  if (typeof dbWithOptionalTx.transaction === 'function') {
+    commitOutcome = await dbWithOptionalTx.transaction(async (tx) => {
+      const lockedRow = await tx.queryOne<DbSession>(
+        'SELECT * FROM sessions WHERE server_id = $1 AND name = $2 FOR UPDATE',
+        [serverId, target.sessionName],
+      );
+      return attemptCommitWithRow(tx, lockedRow, false);
+    });
+  } else {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const freshRow = await getDbSessionByName(c.env.DB, serverId, target.sessionName);
+      commitOutcome = await attemptCommitWithRow(c.env.DB, freshRow, true);
+      if (commitOutcome.outcome !== 'retry_cas') break;
     }
   }
 
-  const existingTransportConfig = parseStoredTransportConfig(row.transport_config);
-  const existingSnapshot = extractSessionSupervisionSnapshot(existingTransportConfig);
-  const defaults = defaultsOutcome.defaults;
-  const nextSnapshot: SessionSupervisionSnapshot = existingSnapshot
-    ? (() => {
-        const {
-          auditTargetSessionName: _legacyTarget,
-          auditTargetFingerprint: _legacyFingerprint,
-          peerAuditPromptVersion: _legacyPrompt,
-          ...automaticSnapshot
-        } = existingSnapshot;
-        const existingPoolValid = evaluateAutomaticSupervisionEnablement({
-          mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-          executionPools: automaticSnapshot.executionPools,
-        }).ok;
-        return {
-          ...automaticSnapshot,
-          mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-          executionPools: existingPoolValid
-            ? automaticSnapshot.executionPools
-            : defaults.executionPools,
-          ...(!existingPoolValid
-            ? {
-                backend: defaults.backend,
-                model: defaults.model,
-                ...(defaults.preset ? { preset: defaults.preset } : {}),
-              }
-            : {}),
-        };
-      })()
-    : parseSessionSupervisionSnapshot({
-        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-        backend: defaults.backend,
-        model: defaults.model,
-        timeoutMs: defaults.timeoutMs,
-        promptVersion: defaults.promptVersion,
-        maxAutoContinueStreak: defaults.maxAutoContinueStreak,
-        maxAutoContinueTotal: defaults.maxAutoContinueTotal,
-        executionPools: defaults.executionPools,
-      })!;
-
-  const poolGate = evaluateAutomaticSupervisionEnablement(nextSnapshot);
-  if (!poolGate.ok) {
+  if (commitOutcome.outcome === 'not_found') {
+    return c.json({ error: 'not_found' }, 404);
+  }
+  if (commitOutcome.outcome === 'conflict' || commitOutcome.outcome === 'retry_cas') {
+    const latestRow = await getDbSessionByName(c.env.DB, serverId, target.sessionName).catch(() => null);
+    const latestTransportConfig = latestRow
+      ? parseStoredTransportConfig(latestRow.transport_config)
+      : commitOutcome.transportConfig;
+    return c.json({
+      ok: false,
+      error: 'stale_session_version',
+      message: 'Session supervision settings changed concurrently.',
+      transportConfig: latestTransportConfig,
+    }, 409);
+  }
+  if (commitOutcome.outcome === 'invalid_preset') {
     return c.json({
       ok: false,
       error: SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET,
-      message: poolGate.guidance,
+      message: commitOutcome.guidance,
     }, 422);
   }
-
-  const isSessionShareParticipant = resolvedOwner.access.actor.kind === 'share'
-    && !isWholeServerShareAccess(resolvedOwner.access);
-  const nextTransportConfig = isSessionShareParticipant
-    ? embedSessionSupervisionSnapshot(existingTransportConfig, nextSnapshot)
-    : buildTransportConfigWithSupervision(existingTransportConfig, nextSnapshot);
-
-  await updateSession(c.env.DB, serverId, target.sessionName, { transport_config: nextTransportConfig });
+  const nextTransportConfig = commitOutcome.transportConfig;
   try {
     const now = Date.now();
     const actionId = typeof body.actionId === 'string' && body.actionId.trim()

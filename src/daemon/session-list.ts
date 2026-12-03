@@ -25,6 +25,8 @@ import { isWorkingSessionState } from '../../shared/session-activity-types.js';
 import type { SupervisionHeartbeatSnapshot } from '../../shared/supervision-heartbeat.js';
 import { getSupervisionHeartbeatProjectionForWire } from './supervision-heartbeat-projection.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
+import { resolveTaskPairEngineState } from './task-pairs/engine.js';
+import { TASK_PAIR_ENGINE_ENV, type TaskPairEngineState } from '../../shared/task-pair.js';
 import {
   scheduleBackgroundQuotaRefresh,
   serializeQuotaSnapshot,
@@ -88,6 +90,12 @@ export interface SessionListItem extends SessionContextBootstrapState, SessionIn
    *  when `executionTemplateEligible` is false. Absent when eligible. */
   executionTemplateIneligibleReason?: string;
   supervisionHeartbeat?: SupervisionHeartbeatSnapshot;
+  taskPairEngineState?: TaskPairEngineState;
+  taskPairEngineEnvDisabled?: boolean;
+}
+
+export function isTaskPairEngineDisabledByDeploymentEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[TASK_PAIR_ENGINE_ENV]?.trim() === 'legacy';
 }
 
 /**
@@ -212,6 +220,8 @@ function baseItem(s: SessionRecord): SessionListItem {
     userCreated: s.userCreated,
     transportConfig: s.transportConfig,
     supervisionHeartbeat: getSupervisionHeartbeatProjectionForWire(s.name),
+    ...(s.role === 'brain' ? { taskPairEngineState: resolveTaskPairEngineState(s.projectName) } : {}),
+    ...(isTaskPairEngineDisabledByDeploymentEnv() ? { taskPairEngineEnvDisabled: true } : {}),
     ...(queuePayload ?? {}),
     executionTemplateEligible: eligibility.eligible,
     ...(eligibility.eligible

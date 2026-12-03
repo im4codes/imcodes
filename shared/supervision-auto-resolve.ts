@@ -29,6 +29,7 @@ export const SUPERVISION_AUTO_RESOLVE_MSG = {
 export const SUPERVISION_AUTO_RESOLVE_ERROR = {
   NO_LOGGED_IN_PROVIDER: 'no_logged_in_provider',
   NO_USABLE_PRESET: 'no_usable_preset',
+  PAIR_ENGINE_DISABLED: 'pair_engine_disabled',
   DAEMON_OFFLINE: 'daemon_offline',
   TIMEOUT: 'timeout',
 } as const;

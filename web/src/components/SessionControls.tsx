@@ -4946,6 +4946,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const quickSupervisionMode = isShareScopedSession
     ? activeSession?.supervisionMode ?? SUPERVISION_MODE.OFF
     : supervisionSnapshot?.mode ?? SUPERVISION_MODE.OFF;
+  const isPairEngineDisabledByDeployment = activeSession?.taskPairEngineEnvDisabled === true
+    || ws?.isTaskPairEngineEnvDisabled?.() === true;
+  const isPairEngineInactive = supervisionSnapshot?.pairEngine === 'legacy'
+    || activeSession?.taskPairEngineState === 'off'
+    || isPairEngineDisabledByDeployment;
+  const isNonDevSupervisionActive = quickSupervisionMode !== SUPERVISION_MODE.OFF
+    && !isPairEngineInactive;
   const auditedSessionName = activeSession?.name ?? null;
   const supportsSupervisionSurface = !!(
     activeSession
@@ -6057,40 +6064,61 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setNonDevSupervisionDisabled(targetServerId, targetSessionName, false);
 
     if (nonDeveloperMode && typeof autoResolveSessionSupervision === 'function') {
+      if (isPairEngineDisabledByDeployment) {
+        coord.status = 'permanent_error';
+        return;
+      }
+      const initialSnapJson = JSON.stringify(supervisionSnapshot);
       const runAutoOn = coord.tail.catch(() => undefined).then(async () => {
-        if (coord.intentEpoch !== myEpoch) return;
-        let resolved;
-        try {
-          resolved = await autoResolveSessionSupervision(targetServerId, targetSessionName);
-        } catch (err) {
-          resolved = {
-            ok: false as const,
-            error: 'auto_resolve_failed',
-            message: err instanceof Error ? err.message : String(err),
-          };
-        }
-        if (coord.intentEpoch !== myEpoch) return;
-        if (resolved.ok) {
-          coord.status = 'succeeded';
-          coord.transientAttempts = 0;
-          applyPersistedSupervisionForSession(targetKey, resolved.transportConfig);
-          setAutoOpen(false);
-          if (currentSupervisionKeyRef.current === targetKey) {
-            showSupervisionModeNoticeRef.current(nextMode);
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (coord.intentEpoch !== myEpoch) return;
+          let resolved;
+          try {
+            resolved = await autoResolveSessionSupervision(targetServerId, targetSessionName);
+          } catch (err) {
+            resolved = {
+              ok: false as const,
+              error: 'auto_resolve_failed',
+              message: err instanceof Error ? err.message : String(err),
+            };
           }
-        } else if (resolved.error === 'stale_session_version' || resolved.status === 409) {
-          if (resolved.transportConfig) {
+          if (coord.intentEpoch !== myEpoch) return;
+          if (resolved.ok) {
+            coord.status = 'succeeded';
+            coord.transientAttempts = 0;
             applyPersistedSupervisionForSession(targetKey, resolved.transportConfig);
+            setAutoOpen(false);
+            if (currentSupervisionKeyRef.current === targetKey) {
+              showSupervisionModeNoticeRef.current(nextMode);
+            }
+            return;
           }
-        } else if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
-          coord.status = 'permanent_error';
-          if (currentSupervisionKeyRef.current === targetKey) {
-            showSendWarningRef.current(tRef.current('session.supervision.no_logged_in_provider'));
+          if (resolved.error === 'stale_session_version' || resolved.status === 409) {
+            if (resolved.transportConfig !== undefined) {
+              applyPersistedSupervisionForSession(targetKey, resolved.transportConfig);
+            }
+            const returnedSnapJson = JSON.stringify(extractSessionSupervisionSnapshot(resolved.transportConfig ?? null));
+            // Only retry a still-valid explicit ON intent when supervision itself did not change concurrently.
+            if (attempt === 0 && returnedSnapJson === initialSnapJson) {
+              continue;
+            }
+            return;
           }
-        } else {
+          if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED) {
+            coord.status = 'permanent_error';
+            return;
+          }
+          if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
+            coord.status = 'permanent_error';
+            if (currentSupervisionKeyRef.current === targetKey) {
+              showSendWarningRef.current(tRef.current('session.supervision.no_logged_in_provider'));
+            }
+            return;
+          }
           if (currentSupervisionKeyRef.current === targetKey) {
             showSendWarningRef.current(tRef.current('session.supervision.modeSaveFailed'));
           }
+          return;
         }
       });
       coord.tail = runAutoOn;
@@ -6186,6 +6214,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     hasInvalidSupervisionConfig,
     i18n?.language,
     i18n?.resolvedLanguage,
+    isPairEngineDisabledByDeployment,
     nonDeveloperMode,
     onSettings,
     serverId,
@@ -6213,7 +6242,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (!nonDeveloperMode || !canQuickViewSupervision || !canQuickControlSupervision) return;
     if (!serverId || !activeSession?.name || !connected) return;
-    if (quickSupervisionMode !== SUPERVISION_MODE.OFF || hasInvalidSupervisionConfig) return;
+    if (isNonDevSupervisionActive || isPairEngineDisabledByDeployment || hasInvalidSupervisionConfig) return;
     if (!nonDevDisabledPrefLoaded) return;
     if (isNonDevSupervisionManuallyDisabled(serverId, activeSession.name)) return;
     if (typeof autoResolveSessionSupervision !== 'function') return;
@@ -6262,6 +6291,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (
         resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER
         || resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET
+        || resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED
       ) {
         coord.status = 'permanent_error';
         if (
@@ -6294,11 +6324,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     connected,
     getSupervisionCoord,
     hasInvalidSupervisionConfig,
+    isNonDevSupervisionActive,
     isNonDevSupervisionManuallyDisabled,
+    isPairEngineDisabledByDeployment,
     nonDevDisabledPrefLoaded,
     nonDevRetryTick,
     nonDeveloperMode,
-    quickSupervisionMode,
     serverId,
   ]);
 
@@ -12757,21 +12788,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             ) : (
               <button
                 type="button"
-                class={`shortcut-btn shortcut-btn-nondev-supervision ${quickSupervisionMode !== SUPERVISION_MODE.OFF ? 'is-on' : 'is-off'}`}
+                class={`shortcut-btn shortcut-btn-nondev-supervision ${isNonDevSupervisionActive ? 'is-on' : 'is-off'}`}
                 data-testid="nondev-supervision-toggle"
-                aria-pressed={quickSupervisionMode !== SUPERVISION_MODE.OFF}
-                disabled={participantControlDisabled || !canQuickControlSupervision}
+                aria-pressed={isNonDevSupervisionActive}
+                disabled={participantControlDisabled || !canQuickControlSupervision || isPairEngineDisabledByDeployment}
                 onClick={() => {
-                  const next = quickSupervisionMode === SUPERVISION_MODE.OFF
-                    ? SUPERVISION_MODE.SUPERVISED_AUDIT
-                    : SUPERVISION_MODE.OFF;
+                  const next = isNonDevSupervisionActive
+                    ? SUPERVISION_MODE.OFF
+                    : SUPERVISION_MODE.SUPERVISED_AUDIT;
                   void handleQuickSupervisionModeSelect(next);
                 }}
                 title={t('non_dev_mode.supervision_toggle_hint')}
               >
                 <span class="shortcut-btn-auto-dot" aria-hidden="true" />
                 <span>
-                  {quickSupervisionMode !== SUPERVISION_MODE.OFF
+                  {isNonDevSupervisionActive
                     ? t('non_dev_mode.supervision_on')
                     : t('non_dev_mode.supervision_off')}
                 </span>

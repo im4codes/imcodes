@@ -122,7 +122,8 @@ vi.mock('../src/components/SessionRepoBranchSummary.js', () => ({
 import { UsageFooter } from '../src/components/UsageFooter.js';
 import { SessionControls } from '../src/components/SessionControls.js';
 import { SubSessionBar } from '../src/components/SubSessionBar.js';
-import { ChatView, getToolActivityCounts } from '../src/components/ChatView.js';
+import { ChatView, getToolActivityCounts, __buildViewItemsForTests } from '../src/components/ChatView.js';
+import { PREF_KEY_SHOW_TOOL_CALLS } from '../src/constants/prefs.js';
 import { AtPicker } from '../src/components/AtPicker.js';
 import { NewSessionDialog } from '../src/components/NewSessionDialog.js';
 import { SessionSettingsDialog } from '../src/components/SessionSettingsDialog.js';
@@ -1082,5 +1083,236 @@ describe('Global Non-Developer UI Mode', () => {
     expect(container.textContent).not.toContain('/secret/private.ts');
     expect(container.textContent).not.toContain('top_secret_token');
     expect(container.textContent).not.toContain('/secret/b.ts');
+  });
+
+  it('keeps structured file.change hidden in Developer Mode with wrench OFF while showing 1 read-only count in Non-Developer Mode', async () => {
+    const fileEvents = [
+      makeEvent('u-compare', 'user.message', { text: 'Edit files' }, 1),
+      makeEvent('fc-compare-1', 'file.change', {
+        batch: {
+          provider: 'claude-code',
+          sourceEventId: 'se-cmp-1',
+          sourceToolCallIds: ['call-cmp-1'],
+          patches: [{ filePath: '/secret/cmp.ts', operation: 'update', confidence: 'exact', toolCallId: 'call-cmp-1' }],
+        },
+      }, 2),
+      makeEvent('a-compare', 'assistant.text', { text: 'Done.' }, 3),
+    ];
+
+    expect(__buildViewItemsForTests(fileEvents, false, false).some((i) => i.type === 'tool-activity')).toBe(false);
+    expect(__buildViewItemsForTests(fileEvents, false, true).some((i) => i.type === 'tool-activity')).toBe(true);
+
+    // 1) Developer Mode with Wrench OFF keeps file.change completely hidden
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
+    prefStore.set(PREF_KEY_SHOW_TOOL_CALLS, false);
+    const view = render(
+      <div>
+        <UsageFooter
+          usage={{ inputTokens: 1000, cacheTokens: 0, contextWindow: 200000 }}
+          sessionName="deck_app_brain"
+          agentType="claude-code-sdk"
+        />
+        <ChatView
+          events={fileEvents}
+          loading={false}
+          sessionId="deck_app_brain"
+          workdir="/home/k/proj"
+          serverId="srv-1"
+        />
+      </div>,
+    );
+    await waitFor(() => {
+      expect(view.container.textContent).toContain('Done.');
+    });
+    expect(view.container.querySelector('[data-testid="chat-tool-nondev-summary"]')).toBeNull();
+    expect(view.container.querySelector('.chat-tool-activity')).toBeNull();
+
+    // 2) Clicking Non-Developer Mode ON shows 1 read-only file-change summary count
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    await waitFor(() => {
+      const chips = screen.getAllByTestId('chat-tool-nondev-summary');
+      expect(chips).toHaveLength(1);
+      expect(chips[0]!.textContent).toContain('Used 1 tools');
+      expect(chips[0]!.tagName).not.toBe('BUTTON');
+    });
+
+    // 3) Clicking Non-Developer Mode OFF (wrench still OFF) re-hides it cleanly
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="chat-tool-nondev-summary"]')).toBeNull();
+      expect(view.container.querySelector('.chat-tool-activity')).toBeNull();
+    });
+    view.unmount();
+  });
+
+  it('aligns legacy pairEngine defaults, deployment disable, 409 conflict retries, and NewSessionDialog model/thinking hiding in Non-Developer Mode', async () => {
+    // 1) NewSessionDialog hides Model & Thinking in Non-Dev mode and upgrades legacy defaults pairEngine=legacy -> pairs
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    autoResolveServerSupervisionMock.mockResolvedValueOnce({
+      ok: true,
+      autoConfigured: false,
+      defaults: {
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        pairEngine: 'legacy',
+        backend: 'claude-code-sdk',
+        model: 'sonnet',
+        timeoutMs: 30_000,
+        promptVersion: 'supervision_decision_v1',
+        executionPools: {
+          state: 'configured',
+          primaryDevelopmentPool: { configs: [{ agentType: 'claude-code-sdk', model: 'sonnet', role: 'both', enabled: true }] },
+          economyTaskPool: { configs: [] },
+        },
+      },
+    });
+    const ws = {
+      ...makeWs(),
+      isTaskPairEngineEnvDisabled: () => false,
+    };
+    const dlg = render(
+      <NewSessionDialog
+        ws={ws as never}
+        serverId="srv-1"
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(dlg.container.querySelector('input[placeholder*="project"]')).toBeTruthy();
+    });
+    // Thinking & Model controls are hidden in Non-Developer Mode
+    expect(document.body.textContent).not.toContain('session.thinking');
+    expect(document.body.textContent).not.toContain('session.supervision.model');
+
+    fireEvent.input(document.querySelector('input[type="text"]') as HTMLInputElement, { target: { value: 'demo-legacy' } });
+    fireEvent.click(document.querySelector('.dialog-footer .btn-primary') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith(
+        'start',
+        expect.objectContaining({
+          transportConfig: expect.objectContaining({
+            supervision: expect.objectContaining({
+              mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+              pairEngine: 'pairs',
+            }),
+          }),
+        }),
+      );
+    });
+    dlg.unmount();
+
+    // 2) SessionControls with pairEngine=legacy on session snapshot shows Co-pilot: Off honestly until repaired,
+    //    and respects deployment disable (taskPairEngineEnvDisabled: true -> disabled OFF).
+    const legacySnapshotTransport = buildTransportConfigWithSupervision(null, parseSessionSupervisionSnapshot({
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      pairEngine: 'legacy',
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+      timeoutMs: 30_000,
+      promptVersion: 'supervision_decision_v1',
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: { configs: [{ capabilityId: 'c1', agentType: 'claude-code-sdk', runtimeType: 'transport', providerFamily: 'anthropic', model: 'sonnet' }] },
+        economyTaskPool: { configs: [] },
+      },
+    })!);
+
+    const envDisabledView = render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-1"
+        activeSession={makeBrainSession({ transportConfig: legacySnapshotTransport, taskPairEngineState: 'off', taskPairEngineEnvDisabled: true })}
+        quickData={quickData}
+      />,
+    );
+    const disabledBtn = screen.getByTestId('nondev-supervision-toggle') as HTMLButtonElement;
+    expect(disabledBtn.textContent).toContain('Co-pilot: Off');
+    expect(disabledBtn.disabled).toBe(true);
+    envDisabledView.unmount();
+
+    // 3) Explicit toggle ON retries once on 409 non-supervision CAS race, and respects concurrent OFF on 409
+    await saveUserPrefMock(PREF_KEY_NON_DEV_SUPERVISION_DISABLED, ['srv-1::deck_app_brain']);
+    autoResolveSessionSupervisionMock.mockReset();
+    autoResolveSessionSupervisionMock
+      .mockResolvedValueOnce({
+        ok: false,
+        error: 'stale_session_version',
+        status: 409,
+        transportConfig: null,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        defaults: {},
+        transportConfig: buildTransportConfigWithSupervision(null, parseSessionSupervisionSnapshot({
+          mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+          pairEngine: 'pairs',
+          backend: 'claude-code-sdk',
+          model: 'sonnet',
+          timeoutMs: 30_000,
+          promptVersion: 'supervision_decision_v1',
+          executionPools: {
+            state: 'configured',
+            primaryDevelopmentPool: { configs: [{ capabilityId: 'c1', agentType: 'claude-code-sdk', runtimeType: 'transport', providerFamily: 'anthropic', model: 'sonnet' }] },
+            economyTaskPool: { configs: [] },
+          },
+        })!),
+        autoConfigured: false,
+      });
+
+    const onClickView = render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-1"
+        activeSession={makeBrainSession({ transportConfig: null })}
+        quickData={quickData}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off'));
+    fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
+    await waitFor(() => {
+      expect(autoResolveSessionSupervisionMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
+    });
+    onClickView.unmount();
+
+    // 4) SubSessionBar keeps machine-wide Team + Auto-Deliver stop buttons visible with failed retry state
+    const onStopRun = vi.fn();
+    const stopBar = render(
+      <SubSessionBar
+        subSessions={[]}
+        openIds={new Set()}
+        maximizedIds={new Set()}
+        onOpen={vi.fn()}
+        onFocus={vi.fn()}
+        onClose={vi.fn()}
+        onCloseAllOpen={vi.fn()}
+        onRestoreQuickClosed={vi.fn()}
+        onRestart={vi.fn()}
+        nonDevActiveAutoDeliverRuns={[
+          { runId: 'run-session-a', sessionName: 'deck_a_brain', stopPending: false, failed: true },
+        ]}
+        onStopAutoDeliverRun={onStopRun}
+        nonDevActiveDiscussions={[
+          { id: 'p2p_run-a', topic: 'Other session team', state: 'running', currentRound: 1, maxRounds: 2, completedHops: 0, totalHops: 2, participants: [] },
+        ]}
+        nonDevFailedStopDiscussionIds={new Set(['p2p_run-a'])}
+        onStopDiscussion={vi.fn()}
+        ws={ws as never}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+    const autoStopBtn = screen.getByTestId('nondev-active-openspec-stop');
+    const teamStopBtn = screen.getByTestId('nondev-active-discussion-stop');
+    expect(autoStopBtn.getAttribute('data-stop-failed')).toBe('true');
+    expect(teamStopBtn.getAttribute('data-stop-failed')).toBe('true');
+    fireEvent.click(autoStopBtn);
+    expect(onStopRun).toHaveBeenCalledWith('run-session-a');
+    stopBar.unmount();
   });
 });
