@@ -6281,5 +6281,22 @@
     "download_latest": "最新版をダウンロード",
     "later": "後で",
     "dismiss": "閉じる"
+  },
+  "android_app_update": {
+    "downloading_title": "IM.codes を v{{version}} に更新中",
+    "downloading_body": "APK 更新をバックグラウンドでダウンロード中（{{percent}}%）…",
+    "downloaded_title": "IM.codes v{{version}} のインストール準備が整いました",
+    "downloaded_body": "「今すぐインストール」をタップして Android インストーラーを開きます。",
+    "install_now": "今すぐインストール",
+    "installing": "インストーラーを起動中…",
+    "permission_title": "インストールの許可が必要です",
+    "permission_body": "Android 設定で IM.codes からのインストールを許可してから「今すぐインストール」で v{{version}} に更新してください。",
+    "error_title": "Android の更新に失敗しました",
+    "error_body": "自動更新を完了できませんでした（{{error}}）。再試行するか最新の APK をダウンロードしてください。",
+    "retry": "再試行",
+    "download_apk": "APK をダウンロード",
+    "cancel": "キャンセル",
+    "later": "後で",
+    "dismiss": "閉じる"
   }
 }

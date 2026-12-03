@@ -298,6 +298,7 @@ import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
 import { DownloadTransferCenter } from './components/DownloadTransferCenter.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
+import { AndroidUpdateBanner } from './components/AndroidUpdateBanner.js';
 import { ServerSwitchWatermark } from './components/ServerSwitchWatermark.js';
 import { MobileSwipeHudOverlay, resolveMobileSwipeTargets, type MobileSwipeHudOverlayHandle } from './components/MobileSwipeHud.js';
 import { mergeUsageUpdate } from './usage-data.js';
@@ -13334,6 +13335,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       {/* Main */}
       <main class="main">
         <PcAppUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
+        <AndroidUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
         {!selectedServerId && !manualDashboard && (!serversLoaded || autoEnteringRecent || servers.length > 0) ? (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', flexDirection: 'column', gap: 12 }}>
             <div class="spinner" />

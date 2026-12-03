@@ -6281,5 +6281,22 @@
     "download_latest": "Download Latest",
     "later": "Later",
     "dismiss": "Dismiss"
+  },
+  "android_app_update": {
+    "downloading_title": "Updating IM.codes to v{{version}}",
+    "downloading_body": "Downloading APK update in the background ({{percent}}%)…",
+    "downloaded_title": "IM.codes v{{version}} is ready to install",
+    "downloaded_body": "Tap Install Now to open the Android package installer.",
+    "install_now": "Install Now",
+    "installing": "Opening installer…",
+    "permission_title": "Install permission required",
+    "permission_body": "Allow IM.codes to install updates in Android Settings, then tap Install Now to update to v{{version}}.",
+    "error_title": "Android update failed",
+    "error_body": "Could not update automatically ({{error}}). Retry or download the latest APK.",
+    "retry": "Retry",
+    "download_apk": "Download APK",
+    "cancel": "Cancel",
+    "later": "Later",
+    "dismiss": "Dismiss"
   }
 }

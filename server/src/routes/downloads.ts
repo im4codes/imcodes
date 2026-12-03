@@ -11,6 +11,7 @@ import {
 } from '../../../shared/client-downloads.js';
 import {
   extractArtifactDistributionEnv,
+  fetchAndroidReleaseManifest,
   loadReleaseArtifactsManifest,
   resolveArtifactChannel,
   resolveControlledNodeManifestEntryByKey,
@@ -118,6 +119,28 @@ export function createDownloadsRoutes(
   artifactDirectory: () => string | undefined = () => process.env.IMCODES_NODE_EXE_DIR,
 ): Hono<{ Bindings: Env }> {
   const routes = new Hono<{ Bindings: Env }>();
+
+  routes.get('/android/manifest', async (c) => {
+    setSecurityHeaders(c);
+    const channelQuery = parseChannelQuery(c.req.query('channel'));
+    if (!channelQuery.valid) {
+      return c.json({ error: 'invalid_channel' }, 400);
+    }
+    const env = extractArtifactDistributionEnv((c.env ?? {}) as Partial<EnvConfig>);
+    const dir = artifactDirectory()?.trim();
+    const manifest = dir ? await loadReleaseArtifactsManifest(dir) : null;
+    const serverChannel: ArtifactReleaseChannel = resolveArtifactChannel(manifest?.version);
+    const channel: ArtifactReleaseChannel = channelQuery.channel ?? serverChannel;
+
+    const resolved = await fetchAndroidReleaseManifest(env, channel, channelQuery.channel);
+    if (resolved.status === 'not_found') {
+      return c.json({ error: 'not_found' }, 404);
+    }
+    if (resolved.status !== 'ok') {
+      return c.json({ error: 'manifest_unavailable' }, 503);
+    }
+    return c.json(resolved.manifest, 200);
+  });
 
   routes.get('/latest/:target', async (c) => {
     setSecurityHeaders(c);

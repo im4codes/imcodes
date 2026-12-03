@@ -1273,6 +1273,54 @@ describe('generic i18n coverage guard', () => {
     }
   });
 
+  it('keeps android_app_update.* keys translated with matching placeholders across all 7 locales', async () => {
+    const localeResources: Record<string, { translation: Record<string, any> }> = {};
+    for (const locale of SUPPORTED_LOCALES) {
+      localeResources[locale] = {
+        translation: JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>,
+      };
+    }
+    const i18nInstance = i18next.createInstance();
+    await i18nInstance.init({
+      resources: localeResources,
+      lng: 'en',
+      fallbackLng: 'en',
+      interpolation: { escapeValue: false },
+    });
+
+    const keys = [
+      'android_app_update.downloading_title',
+      'android_app_update.downloading_body',
+      'android_app_update.downloaded_title',
+      'android_app_update.downloaded_body',
+      'android_app_update.install_now',
+      'android_app_update.installing',
+      'android_app_update.permission_title',
+      'android_app_update.permission_body',
+      'android_app_update.error_title',
+      'android_app_update.error_body',
+      'android_app_update.retry',
+      'android_app_update.download_apk',
+      'android_app_update.cancel',
+      'android_app_update.later',
+      'android_app_update.dismiss',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = localeResources[locale].translation;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+        expect(i18nInstance.getFixedT(locale)(key), `${locale}:i18n(${key})`).toBe(val);
+      }
+      expect(String(readPath(messages, 'android_app_update.downloading_title'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.downloading_body'))).toContain('{{percent}}');
+      expect(String(readPath(messages, 'android_app_update.downloaded_title'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.permission_body'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.error_body'))).toContain('{{error}}');
+    }
+  });
+
   it('keeps email-auth login.* and settings.* keys localized across all 7 locales', () => {
     const keys = [
       'login.username_or_email_placeholder',

@@ -6281,5 +6281,22 @@
     "download_latest": "Скачать новейшую версию",
     "later": "Позже",
     "dismiss": "Закрыть"
+  },
+  "android_app_update": {
+    "downloading_title": "Обновление IM.codes до v{{version}}",
+    "downloading_body": "Загрузка обновления APK в фоновом режиме ({{percent}}%)…",
+    "downloaded_title": "IM.codes v{{version}} готово к установке",
+    "downloaded_body": "Нажмите «Установить сейчас», чтобы открыть системный установщик Android.",
+    "install_now": "Установить сейчас",
+    "installing": "Открытие установщика…",
+    "permission_title": "Требуется разрешение на установку",
+    "permission_body": "Разрешите IM.codes установку обновлений в настройках Android, затем нажмите «Установить сейчас» для обновления до v{{version}}.",
+    "error_title": "Ошибка обновления Android",
+    "error_body": "Не удалось выполнить автоматическое обновление ({{error}}). Повторите попытку или скачайте новый APK.",
+    "retry": "Повторить",
+    "download_apk": "Скачать APK",
+    "cancel": "Отмена",
+    "later": "Позже",
+    "dismiss": "Закрыть"
   }
 }

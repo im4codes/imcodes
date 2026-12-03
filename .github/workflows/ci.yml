@@ -2593,13 +2593,19 @@ jobs:
                 sizeBytes: b.length,
               };
             };
-            const versionLine = fs.readFileSync("web/android/app/build.gradle", "utf8")
+            const buildGradle = fs.readFileSync("web/android/app/build.gradle", "utf8");
+            const versionLine = buildGradle
               .split("\n").find((l) => l.includes("versionName")) || "";
             const m = versionLine.match(/"([^"]+)"/);
+            const versionCodeLine = buildGradle
+              .split("\n").find((l) => /\bversionCode\s+\d+/.test(l)) || "";
+            const codeMatch = versionCodeLine.match(/\bversionCode\s+(\d+)/);
+            const parsedVersionCode = codeMatch ? Number(codeMatch[1]) : undefined;
             const manifest = {
               schemaVersion: 1,
               tag: process.env.ANDROID_TAG,
               version: m ? m[1] : process.env.ANDROID_TAG,
+              ...(Number.isSafeInteger(parsedVersionCode) && parsedVersionCode > 0 ? { versionCode: parsedVersionCode } : {}),
               branch: process.env.ANDROID_BRANCH,
               updatedAt: new Date().toISOString(),
               files: {

@@ -2336,6 +2336,7 @@ describe('styles.css regression contracts', () => {
     expect(bannerRule).toMatch(/flex-shrink:\s*0/);
     expect(bannerRule).not.toMatch(/position:\s*fixed/);
     expect(cssWithoutComments).toMatch(/\.pc-app-update-progress-fill\s*\{/);
+    expect(cssWithoutComments).toMatch(/\.pc-app-update-banner\.is-permission\s*\{/);
   });
 
   it('scopes session-tree hover and hover-reveal rules to hover: hover and pointer: fine, and stabilizes touch opacity', () => {

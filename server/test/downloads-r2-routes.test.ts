@@ -806,4 +806,143 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     const missingRes = await localApp.request('/api/downloads/latest/unknown-target?resolve=json');
     expect(missingRes.status).toBe(404);
   });
+
+  it('serves GET /api/downloads/android/manifest with channel selection, backward-compat versionCode, caching, and safe errors', async () => {
+    const dir = makeTempDir('imcodes-downloads-android-manifest-');
+    writeDesktopAndRdFixtures(dir, '2026.11.7099-dev.1');
+
+    const withFcmHash = sha256('with-fcm-apk');
+    const withoutFcmHash = sha256('without-fcm-apk');
+    let fetchCount = 0;
+    const fetchedUrls: string[] = [];
+    setR2ManifestFetchForTests(async (input) => {
+      fetchCount += 1;
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchedUrls.push(url);
+      if (url.includes('/dev/android/latest.json')) {
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-dev-123',
+          version: '1.2',
+          versionCode: 5,
+          branch: 'dev',
+          updatedAt: '2026-12-03T10:00:00.000Z',
+          files: {
+            withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: withFcmHash, sizeBytes: 123456 },
+            withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: withoutFcmHash, sizeBytes: 234567 },
+          },
+        }), { status: 200 });
+      }
+      if (url.includes('/master/android/latest.json')) {
+        // Older CI manifest without versionCode must stay schemaVersion=1 compatible
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'v1.1.0',
+          version: '1.1',
+          branch: 'master',
+          updatedAt: '2026-12-01T10:00:00.000Z',
+          files: {
+            withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: withFcmHash, sizeBytes: 111111 },
+            withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: withoutFcmHash, sizeBytes: 222222 },
+          },
+        }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    const makeApp = (extraEnv: Partial<Env> = {}) => {
+      const app = new Hono<{ Bindings: Env }>();
+      app.use('*', async (c, next) => {
+        (c as unknown as { env: Record<string, unknown> }).env = {
+          CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: 'https://cdn.imcodes.example',
+          CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'releases',
+          ...extraEnv,
+        };
+        await next();
+      });
+      app.route('/api/downloads', createDownloadsRoutes(() => dir));
+      return app;
+    };
+
+    const app = makeApp();
+    // Default channel comes from server version (-dev.1 -> dev)
+    const devRes = await app.request('/api/downloads/android/manifest');
+    expect(devRes.status).toBe(200);
+    expect(devRes.headers.get('cache-control')).toBe('private, no-store');
+    expect(await devRes.json()).toEqual({
+      schemaVersion: 1,
+      version: '1.2',
+      versionCode: 5,
+      tag: 'android-dev-123',
+      updatedAt: '2026-12-03T10:00:00.000Z',
+      variants: {
+        withFcm: {
+          sha256: withFcmHash,
+          sizeBytes: 123456,
+          downloadPath: '/api/downloads/latest/android-with-fcm',
+        },
+        withoutFcm: {
+          sha256: withoutFcmHash,
+          sizeBytes: 234567,
+          downloadPath: '/api/downloads/latest/android-without-fcm',
+        },
+      },
+    });
+
+    // Cached repeat within 60s should not hit R2 again, while preserving explicit ?channel=dev downloadPath
+    const devExplicitRes = await app.request('/api/downloads/android/manifest?channel=dev');
+    expect(devExplicitRes.status).toBe(200);
+    const devExplicitBody = await devExplicitRes.json();
+    expect(devExplicitBody.variants.withFcm.downloadPath).toBe('/api/downloads/latest/android-with-fcm?channel=dev');
+    expect(devExplicitBody.variants.withoutFcm.downloadPath).toBe('/api/downloads/latest/android-without-fcm?channel=dev');
+    expect(fetchCount).toBe(1);
+
+    // Explicit ?channel=master returns legacy manifest without versionCode
+    const masterRes = await app.request('/api/downloads/android/manifest?channel=master');
+    expect(masterRes.status).toBe(200);
+    expect(await masterRes.json()).toEqual({
+      schemaVersion: 1,
+      version: '1.1',
+      tag: 'v1.1.0',
+      updatedAt: '2026-12-01T10:00:00.000Z',
+      variants: {
+        withFcm: {
+          sha256: withFcmHash,
+          sizeBytes: 111111,
+          downloadPath: '/api/downloads/latest/android-with-fcm?channel=master',
+        },
+        withoutFcm: {
+          sha256: withoutFcmHash,
+          sizeBytes: 222222,
+          downloadPath: '/api/downloads/latest/android-without-fcm?channel=master',
+        },
+      },
+    });
+    expect(fetchedUrls).toEqual([
+      'https://cdn.imcodes.example/releases/dev/android/latest.json',
+      'https://cdn.imcodes.example/releases/master/android/latest.json',
+    ]);
+
+    // Invalid channel rejected with 400
+    const badRes = await app.request('/api/downloads/android/manifest?channel=nightly');
+    expect(badRes.status).toBe(400);
+
+    // R2 disabled -> safe 503
+    const disabledApp = makeApp({ USE_R2_ARTIFACT: 'false' });
+    const disabledRes = await disabledApp.request('/api/downloads/android/manifest');
+    expect(disabledRes.status).toBe(503);
+    expect(await disabledRes.json()).toEqual({ error: 'manifest_unavailable' });
+
+    // Malformed upstream manifest -> safe 503 without leaking details
+    setR2ManifestFetchForTests(async () => new Response('{invalid', { status: 200 }));
+    const malformedRes = await app.request('/api/downloads/android/manifest?channel=master');
+    expect(malformedRes.status).toBe(503);
+    expect(await malformedRes.json()).toEqual({ error: 'manifest_unavailable' });
+
+    // Missing upstream manifest (404) -> 404
+    setR2ManifestFetchForTests(async () => new Response('not found', { status: 404 }));
+    const notFoundRes = await app.request('/api/downloads/android/manifest?channel=dev');
+    expect(notFoundRes.status).toBe(404);
+    expect(await notFoundRes.json()).toEqual({ error: 'not_found' });
+  });
 });

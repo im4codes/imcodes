@@ -6281,5 +6281,22 @@
     "download_latest": "최신 버전 다운로드",
     "later": "나중에",
     "dismiss": "닫기"
+  },
+  "android_app_update": {
+    "downloading_title": "IM.codes v{{version}} 업데이트 중",
+    "downloading_body": "백그라운드에서 APK 업데이트를 다운로드 중 ({{percent}}%)…",
+    "downloaded_title": "IM.codes v{{version}} 설치 준비 완료",
+    "downloaded_body": "지금 설치를 탭하여 Android 패키지 설치 프로그램을 엽니다.",
+    "install_now": "지금 설치",
+    "installing": "설치 프로그램 여는 중…",
+    "permission_title": "앱 설치 권한 필요",
+    "permission_body": "Android 설정에서 IM.codes의 앱 설치 권한을 허용한 뒤 지금 설치를 탭하여 v{{version}}(으)로 업데이트하세요.",
+    "error_title": "Android 업데이트 실패",
+    "error_body": "자동으로 업데이트하지 못했습니다 ({{error}}). 다시 시도하거나 최신 APK를 다운로드하세요.",
+    "retry": "다시 시도",
+    "download_apk": "APK 다운로드",
+    "cancel": "취소",
+    "later": "나중에",
+    "dismiss": "닫기"
   }
 }

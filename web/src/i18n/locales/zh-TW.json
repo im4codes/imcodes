@@ -6281,5 +6281,22 @@
     "download_latest": "下載最新版",
     "later": "稍後",
     "dismiss": "關閉"
+  },
+  "android_app_update": {
+    "downloading_title": "正在更新 IM.codes 至 v{{version}}",
+    "downloading_body": "背景正在自動下載 APK 更新檔（{{percent}}%）…",
+    "downloaded_title": "IM.codes v{{version}} 已下載完成",
+    "downloaded_body": "點擊「立即安裝」將開啟系統安裝程式進行更新。",
+    "install_now": "立即安裝",
+    "installing": "正在開啟安裝程式…",
+    "permission_title": "需要安裝應用程式權限",
+    "permission_body": "請在系統設定中允許 IM.codes 安裝更新，返回後點擊「立即安裝」升級至 v{{version}}。",
+    "error_title": "Android 更新失敗",
+    "error_body": "自動更新失敗（{{error}}），可重試或下載最新 APK 安裝檔。",
+    "retry": "重試",
+    "download_apk": "下載 APK",
+    "cancel": "取消",
+    "later": "稍後",
+    "dismiss": "關閉"
   }
 }
