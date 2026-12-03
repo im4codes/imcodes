@@ -608,8 +608,6 @@ import {
 } from './port-forward-trust-cli.js';
 import { REPO_MSG } from '../shared/repo-types.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../shared/supervision-task-console.js';
-import { handlePreviewCommand } from './preview-relay.js';
-import { PREVIEW_MSG } from '../../shared/preview-types.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
 import { resolveContextWindow } from '../util/model-context.js';
 import { QWEN_MODEL_IDS } from '../../shared/qwen-models.js';
@@ -3123,14 +3121,6 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       void import('./cron-executor.js')
         .then(({ executeCronJob }) => executeCronJob(cmd as unknown as import('../../shared/cron-types.js').CronDispatchMessage, serverLink))
         .catch((err) => { logger.warn({ err }, 'cron dispatch failed'); });
-      break;
-    case PREVIEW_MSG.REQUEST:
-    case PREVIEW_MSG.REQUEST_END:
-    case PREVIEW_MSG.CLOSE:
-    case PREVIEW_MSG.ABORT:
-    case PREVIEW_MSG.WS_OPEN:
-    case PREVIEW_MSG.WS_CLOSE:
-      if (handlePreviewCommand(cmd, serverLink)) break;
       break;
     case 'auth_ok':
       invalidateCloudSkillDocsForServerLink(serverLink);

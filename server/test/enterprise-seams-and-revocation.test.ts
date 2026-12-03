@@ -1447,13 +1447,15 @@ describe('Enterprise Server Seams, Password Gate & Cross-Replica Revocation', ()
     expect(unattendedGate.status).toBe(403);
     expect(await unattendedGate.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
 
-    const previewHttpGate = await fullApp.request('/api/server/srv-1/local-web/prev-1/', {
-      headers: { Cookie: cookieHeader },
+    const tcpTunnelTicketGate = await fullApp.request('/api/server/srv-1/tcp-tunnel/ticket', {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({ port: 3000 }),
     });
-    expect(previewHttpGate.status).toBe(403);
-    expect(await previewHttpGate.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+    expect(tcpTunnelTicketGate.status).toBe(403);
+    expect(await tcpTunnelTicketGate.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
 
-    // Preview WS upgrade rejects password_must_change cookie with 403 Forbidden + password_change_required
+    // TCP tunnel WS upgrade without valid single-use ticket rejects cleanly (does not trust cookies)
     const httpSrv: HttpServer = createServer();
     setupWebSocketUpgrade(httpSrv, makeEnv(store.db));
     await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', resolve));
@@ -1461,7 +1463,7 @@ describe('Enterprise Server Seams, Password Gate & Cross-Replica Revocation', ()
       const addr = httpSrv.address();
       if (!addr || typeof addr === 'string') throw new Error('Expected address');
       const wsStatus = await new Promise<{ code?: number; body: string }>((resolve, reject) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/server/srv-1/local-web/prev-1/ws`, {
+        const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/server/srv-1/tcp-tunnel`, {
           headers: { Origin: 'http://localhost', Cookie: cookieHeader },
         });
         ws.on('unexpected-response', (_req, res) => {
@@ -1471,12 +1473,11 @@ describe('Enterprise Server Seams, Password Gate & Cross-Replica Revocation', ()
         });
         ws.on('open', () => {
           ws.close();
-          reject(new Error('Preview WS should not open for password_must_change cookie'));
+          reject(new Error('TCP tunnel WS should not open without valid ticket'));
         });
         ws.on('error', () => {});
       });
-      expect(wsStatus.code).toBe(403);
-      expect(wsStatus.body).toContain(AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED);
+      expect(wsStatus.code).toBe(401);
     } finally {
       await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
     }

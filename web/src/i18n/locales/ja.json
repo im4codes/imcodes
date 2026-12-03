@@ -3302,7 +3302,7 @@
     "refresh": "更新",
     "openInNewTab": "新しいタブで開く",
     "closePreview": "プレビューを閉じる",
-    "sandboxNote": "プレビューは sandbox 制限付き iframe で実行されます。一部のアプリは新しいタブのほうが適しています。",
+    "sandboxNote": "ローカルループバック TCP トンネル (127.0.0.1) 経由で接続します。",
     "invalidPort": "1 から 65535 の間のポートを入力してください。",
     "openFailed": "ローカルプレビューを開けませんでした。",
     "opening": "プレビューを開いています…",
@@ -3311,7 +3311,10 @@
     "previewing": "プレビュー中：",
     "initialPathNote": "このパスは最初に開くページだけを指定します。読み込み後の移動範囲はこのパスではなくポート単位です。",
     "portHistoryLabel": "最近のポート",
-    "pathHistoryLabel": "最近のパス"
+    "pathHistoryLabel": "最近のパス",
+    "appRequiredTitle": "IM.codes アプリが必要です",
+    "appRequiredDesc": "ローカルWebプレビューは IM.codes デスクトップ/モバイルアプリのローカルループバック TCP トンネル (127.0.0.1) 経由で動作します。",
+    "downloadApp": "IM.codes アプリをダウンロード"
   },
   "cron": {
     "send_only_when_idle_help": "対象がビジーなら今回の実行をスキップ（すべての頻度で既定オン）",

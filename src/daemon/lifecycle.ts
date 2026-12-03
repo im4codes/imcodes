@@ -38,7 +38,7 @@ import { initializeDirectFileTransfer, shutdownDirectFileTransfers } from './dir
 import { loadMemoryShortRefsFromStore } from '../context/memory-short-ref.js';
 import { notifySessionIdle, listP2pRuns, serializeP2pRun } from './p2p-orchestrator.js';
 import { isP2pParticipantMemoryNoise } from './p2p-memory-filter.js';
-import { handlePreviewBinaryFrame } from './preview-relay.js';
+import { handleTcpTunnelBinaryFrame } from './tcp-tunnel-relay.js';
 import { buildSessionList, resolveAuthoritativeSessionListState } from './session-list.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import {
@@ -1306,7 +1306,7 @@ export async function startup(): Promise<DaemonContext> {
       handleWebCommand(msg, serverLink!);
     });
     serverLink.onBinaryMessage((data) => {
-      handlePreviewBinaryFrame(data, serverLink!);
+      handleTcpTunnelBinaryFrame(data, serverLink!);
     });
 
     // Expose to the global error handlers in src/index.ts so uncaught

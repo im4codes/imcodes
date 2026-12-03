@@ -95,7 +95,6 @@ vi.mock('../../src/daemon/file-transfer-handler.js', () => ({
   tryCreateProjectFileHandle: vi.fn(),
   lookupAttachment: vi.fn(() => undefined),
 }));
-vi.mock('../../src/daemon/preview-relay.js', () => ({ handlePreviewCommand: vi.fn() }));
 vi.mock('../../src/daemon/provider-sessions.js', () => ({ listProviderSessions: vi.fn(() => []) }));
 vi.mock('../../src/util/logger.js', () => ({ default: { info: vi.fn(), warn: loggerWarnMock, error: loggerErrorMock, debug: vi.fn() } }));
 vi.mock('../../src/util/imc-dir.js', () => ({ ensureImcDir: vi.fn().mockResolvedValue('/tmp/imc'), imcSubDir: vi.fn((dir: string, sub: string) => `${dir}/.imc/${sub}`) }));

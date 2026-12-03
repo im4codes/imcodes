@@ -6,8 +6,7 @@ import { describe, expect, it } from 'vitest';
 const apiSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/api.ts'), 'utf8');
 
 const daemonRouteTerms = [
-  'local-web',
-  'local-web-preview',
+  'tcp-tunnel',
   'p2p/runs',
   'session/cancel',
   'session/send',

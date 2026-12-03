@@ -50,6 +50,12 @@ const AUTH_CHANNELS = {
   cancelPasskey: 'imcodes:pc-auth:cancel-passkey',
 } as const;
 
+const TCP_TUNNEL_CHANNELS = {
+  open: 'imcodes:pc-tcp-tunnel:open',
+  close: 'imcodes:pc-tcp-tunnel:close',
+  closeAll: 'imcodes:pc-tcp-tunnel:close-all',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -158,6 +164,15 @@ if (isHttpContext) {
       ipcRenderer.invoke(AUTH_CHANNELS.cancelPasskey),
   });
 
+  const localTunnelBridge = Object.freeze({
+    open: (options: { wsUrl: string }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.open, options ?? {}),
+    close: (options: { tunnelId: string }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.close, options ?? {}),
+    closeAll: () =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.closeAll),
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -171,5 +186,6 @@ if (isHttpContext) {
     updater: updaterBridge,
     clipboard: clipboardBridge,
     auth: authBridge,
+    localTunnel: localTunnelBridge,
   }));
 }

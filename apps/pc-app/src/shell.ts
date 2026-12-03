@@ -47,6 +47,11 @@ import {
   type PcAppClipboardController,
 } from './clipboard-ipc.js';
 import {
+  appendLoopbackFrameSrcToCsp,
+  createPcAppTcpTunnelController,
+  type PcAppTcpTunnelController,
+} from './tcp-tunnel-ipc.js';
+import {
   createPcAppDownloadController,
   type PcAppDownloadController,
   type PcAppDownloadSaveDialogResult,
@@ -73,6 +78,18 @@ export interface ShellWindowLike extends TrustedWindowLike {
     session: SecuritySessionLike & {
       cookies?: CookiesChangeEventLike;
       clearStorageData?(options?: { origin?: string }): Promise<void>;
+      webRequest?: {
+        onHeadersReceived(
+          listener: (
+            details: {
+              url: string;
+              resourceType?: string;
+              responseHeaders?: Record<string, string | string[]>;
+            },
+            callback: (response: { responseHeaders?: Record<string, string | string[]> }) => void,
+          ) => void,
+        ): void;
+      };
     };
     on(event: 'did-navigate', listener: () => void): unknown;
     on(event: 'did-finish-load', listener: () => void): unknown;
@@ -179,6 +196,7 @@ export interface PcAppShellInstance {
   downloads: PcAppDownloadController;
   clipboard: PcAppClipboardController;
   auth: PcAppAuthController;
+  tcpTunnel: PcAppTcpTunnelController;
   getLocale: () => PcAppLocale;
   getWindow: () => ShellWindowLike | null;
   getMainWindow: () => ShellWindowLike | null;
@@ -603,12 +621,19 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
     getLocale: () => activeLocale,
   });
+  const tcpTunnelController = createPcAppTcpTunnelController({
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getActiveOrigin: () => controller.getActiveOrigin(),
+    getTrustedOrigins: () => store.trustedOrigins(),
+  });
+  const cspHookedSessions = new WeakSet<object>();
   if (deps.ipcMain) {
     voice.registerIpc(deps.ipcMain);
     downloads.registerIpc(deps.ipcMain);
     deps.autoUpdater?.registerIpc(deps.ipcMain, isTrustedMainWindowSender);
     clipboardController.registerIpc(deps.ipcMain);
     authController.registerIpc(deps.ipcMain);
+    tcpTunnelController.registerIpc(deps.ipcMain);
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -657,7 +682,39 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       },
       preloadPath: deps.preloadPath,
       externalDocsHosts: deps.externalDocsHosts,
+      isAllowedSubframeUrl: (targetUrl) => tcpTunnelController.isAllowedLoopbackUrl(targetUrl),
     });
+
+    if (win.webContents.session.webRequest && !cspHookedSessions.has(win.webContents.session)) {
+      cspHookedSessions.add(win.webContents.session);
+      win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+        const headers = details.responseHeaders;
+        const activeOrigin = controller.getActiveOrigin();
+        const trustedOrigins = store.trustedOrigins();
+        const isMainFrame = details.resourceType === undefined || details.resourceType === 'mainFrame';
+        if (
+          !headers
+          || !isMainFrame
+          || !isSameActiveOrigin(details.url, activeOrigin, trustedOrigins)
+        ) {
+          callback({});
+          return;
+        }
+        const nextHeaders: Record<string, string | string[]> = { ...headers };
+        let changed = false;
+        for (const [key, val] of Object.entries(nextHeaders)) {
+          if (key.toLowerCase() !== 'content-security-policy') continue;
+          if (typeof val === 'string') {
+            nextHeaders[key] = appendLoopbackFrameSrcToCsp(val);
+            changed = true;
+          } else if (Array.isArray(val) && val.length > 0) {
+            nextHeaders[key] = val.map((entry) => appendLoopbackFrameSrcToCsp(entry));
+            changed = true;
+          }
+        }
+        callback(changed ? { responseHeaders: nextHeaders } : {});
+      });
+    }
 
     win.webContents.on('will-navigate', (event, rawTarget) => {
       let parsed: URL;
@@ -742,12 +799,14 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
       void authController.dispose('navigation');
+      void tcpTunnelController.closeAll();
       rebuildMenu();
     });
 
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void authController.dispose('renderer_gone');
+      void tcpTunnelController.closeAll();
     });
 
     win.webContents.on('did-finish-load', () => {
@@ -789,6 +848,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void downloads.cleanupOriginMismatch(null);
       void authController.dispose();
+      void tcpTunnelController.closeAll();
       allowedDownloadWebContents.clear();
       if (mainWindow === win) {
         mainWindow = null;
@@ -824,6 +884,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         voice.dispose(),
         downloads.dispose(),
         authController.dispose(),
+        tcpTunnelController.dispose(),
       ]);
       if (deps.ipcMain) {
         voice.unregisterIpc(deps.ipcMain);
@@ -831,6 +892,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         deps.autoUpdater?.unregisterIpc(deps.ipcMain);
         clipboardController.unregisterIpc(deps.ipcMain);
         authController.unregisterIpc(deps.ipcMain);
+        tcpTunnelController.unregisterIpc(deps.ipcMain);
       }
     })();
     return disposePromise;
@@ -844,6 +906,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     downloads,
     clipboard: clipboardController,
     auth: authController,
+    tcpTunnel: tcpTunnelController,
     getLocale: () => activeLocale,
     getWindow: () => mainWindow,
     getMainWindow: () => mainWindow,

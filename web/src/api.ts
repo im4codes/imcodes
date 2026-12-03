@@ -74,7 +74,6 @@ import {
   CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING,
 } from '@shared/controlled-node-artifacts.js';
 import { normalizeClientTimezone } from '@shared/client-timezone.js';
-import { PREVIEW_ACCESS_TOKEN_QUERY_PARAM } from '@shared/preview-types.js';
 import {
   FILE_TRANSFER_RESUMABLE_UPLOAD,
   FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD,
@@ -389,18 +388,12 @@ export function normalizeLocalWebPreviewPath(path: string): string {
   }
 }
 
-/** Build the same-origin or absolute proxy URL for a local web preview. */
-export function buildLocalWebPreviewProxyUrl(serverId: string, previewId: string, path = '/', accessToken?: string): string {
-  return buildLocalWebPreviewProxyUrlWithToken(serverId, previewId, path, accessToken);
-}
-
-export function buildLocalWebPreviewProxyUrlWithToken(serverId: string, previewId: string, path = '/', accessToken?: string): string {
-  const base = getApiBaseUrl();
-  const normalizedPath = normalizeLocalWebPreviewPath(path);
-  const url = new URL(`${base}/api/server/${encodeURIComponent(serverId)}/local-web/${encodeURIComponent(previewId)}${normalizedPath}`);
-  if (accessToken) {
-    url.searchParams.set(PREVIEW_ACCESS_TOKEN_QUERY_PARAM, accessToken);
-  }
+/** Build the WebSocket URL for opening an L4 TCP tunnel on the server. */
+export function buildLocalTcpTunnelWsUrl(wsPath: string, ticket: string): string {
+  const base = getApiBaseUrl() || (typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
+  const url = new URL(wsPath, base);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('ticket', ticket);
   return url.toString();
 }
 
@@ -1095,38 +1088,13 @@ async function rawFetchUrl(url: string, opts: RequestInit = {}): Promise<Respons
   return rawFetch(`${resolved.pathname}${resolved.search}`, opts, resolved.origin);
 }
 
-export interface LocalWebPreviewCreateResponse {
-  previewId: string;
-  previewUrl?: string;
-  previewAccessToken?: string;
-  serverId?: string;
+export interface LocalTcpTunnelTicketResponse {
+  ok: boolean;
+  ticket: string;
+  serverId: string;
   port: number;
-  path: string;
-  expiresAt?: string | number | null;
-}
-
-interface RawLocalWebPreviewCreateResponse {
-  ok?: boolean;
-  preview?: {
-    id: string;
-    url?: string;
-    accessToken?: string;
-    serverId?: string;
-    port: number;
-    path: string;
-    expiresAt?: string | number | null;
-  };
-  previewId?: string;
-  previewUrl?: string;
-  previewAccessToken?: string;
-  serverId?: string;
-  port?: number;
-  path?: string;
-  expiresAt?: string | number | null;
-}
-
-export interface LocalWebPreviewCloseResponse {
-  ok: true;
+  wsPath: string;
+  expiresAt: number;
 }
 
 export interface NativeAuthExchangeResponse {
@@ -1135,47 +1103,17 @@ export interface NativeAuthExchangeResponse {
   keyId: string;
 }
 
-export async function createLocalWebPreview(
+export async function requestLocalTcpTunnelTicket(
   serverId: string,
   port: number,
-  path = '/',
-): Promise<LocalWebPreviewCreateResponse> {
-  const response = await apiFetch<RawLocalWebPreviewCreateResponse>(`/api/server/${encodeURIComponent(serverId)}/local-web-preview`, {
-    method: 'POST',
-    body: JSON.stringify({ port, path: normalizeLocalWebPreviewPath(path) }),
-  });
-
-  if (response.preview) {
-    return {
-      previewId: response.preview.id,
-      previewUrl: response.preview.url,
-      previewAccessToken: response.preview.accessToken,
-      serverId: response.preview.serverId,
-      port: response.preview.port,
-      path: response.preview.path,
-      expiresAt: response.preview.expiresAt,
-    };
-  }
-
-  if (response.previewId && typeof response.port === 'number' && typeof response.path === 'string') {
-    return {
-      previewId: response.previewId,
-      previewUrl: response.previewUrl,
-      previewAccessToken: response.previewAccessToken,
-      serverId: response.serverId,
-      port: response.port,
-      path: response.path,
-      expiresAt: response.expiresAt,
-    };
-  }
-
-  throw new Error('Invalid preview create response');
-}
-
-export async function closeLocalWebPreview(serverId: string, previewId: string): Promise<LocalWebPreviewCloseResponse> {
-  return apiFetch(`/api/server/${encodeURIComponent(serverId)}/local-web-preview/${encodeURIComponent(previewId)}`, {
-    method: 'DELETE',
-  });
+): Promise<LocalTcpTunnelTicketResponse> {
+  return apiFetch<LocalTcpTunnelTicketResponse>(
+    `/api/server/${encodeURIComponent(serverId)}/tcp-tunnel/ticket`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ port }),
+    },
+  );
 }
 
 export interface SessionIdentityAccessContext {

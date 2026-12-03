@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'preact/hooks';
-import { LOCAL_PREVIEW_HISTORY_MAX } from '@shared/preview-types.js';
+import { LOCAL_PREVIEW_HISTORY_MAX } from '@shared/local-tcp-tunnel.js';
 
 /**
  * Validator/normalizer for a single preview input field.
@@ -7,9 +7,7 @@ import { LOCAL_PREVIEW_HISTORY_MAX } from '@shared/preview-types.js';
  * Receives the raw user input and returns the canonical value that will be
  * BOTH stored in history and used as the dedup key, or `null` to reject the
  * input (it is not written to history). For the path field the caller's
- * validator MUST strip `preview_access_token` (via
- * `stripPreviewAccessTokenFromUpstreamPath`) before returning, so the access
- * token never lands in localStorage.
+ * validator normalizes the URL path before returning.
  */
 export type PreviewInputValidator = (raw: string) => string | null;
 

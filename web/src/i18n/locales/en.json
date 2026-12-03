@@ -3302,7 +3302,7 @@
     "refresh": "Refresh",
     "openInNewTab": "Open in new tab",
     "closePreview": "Close preview",
-    "sandboxNote": "The preview runs in a sandboxed iframe. Some apps may work better in a new tab.",
+    "sandboxNote": "Connected via local loopback TCP tunnel (127.0.0.1).",
     "invalidPort": "Enter a port between 1 and 65535.",
     "openFailed": "Failed to open local preview.",
     "opening": "Opening preview…",
@@ -3311,7 +3311,10 @@
     "previewing": "Previewing:",
     "initialPathNote": "Path sets only the initial page. After load, navigation is scoped by port, not by this path.",
     "portHistoryLabel": "Recent ports",
-    "pathHistoryLabel": "Recent paths"
+    "pathHistoryLabel": "Recent paths",
+    "appRequiredTitle": "IM.codes App Required",
+    "appRequiredDesc": "Local web previews run over a direct loopback TCP tunnel (127.0.0.1) in the IM.codes desktop or mobile app.",
+    "downloadApp": "Download IM.codes App"
   },
   "cron": {
     "title": "Scheduled Tasks",

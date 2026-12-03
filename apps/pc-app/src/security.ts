@@ -214,6 +214,7 @@ export interface ChildWindowSecurityGuardOptions {
   preloadPath?: string;
   externalDocsHosts?: readonly string[];
   onChildWindowCreated?: (childWindow: ChildWindowLike) => void;
+  isAllowedSubframeUrl?: (url: string) => boolean;
 }
 
 export interface WindowSecurityGuardOptions {
@@ -234,6 +235,7 @@ export interface WindowSecurityGuardOptions {
   onWebContentsNavigatedAway?: (webContents: unknown) => void;
   preloadPath?: string;
   externalDocsHosts?: readonly string[];
+  isAllowedSubframeUrl?: (url: string) => boolean;
 }
 
 /**
@@ -249,9 +251,19 @@ export function attachChildWindowSecurityGuards(options: ChildWindowSecurityGuar
     preloadPath,
     externalDocsHosts,
     onChildWindowCreated,
+    isAllowedSubframeUrl,
   } = options;
 
-  const enforceNavigation = (event: PreventableEventLike, targetUrl: string) => {
+  const enforceNavigation = (event: PreventableEventLike, targetUrl: string, _isInPlace?: unknown, isMainFrame?: unknown) => {
+    const mainFrame = (event as { isMainFrame?: unknown }).isMainFrame;
+    const isTopFrame = typeof mainFrame === 'boolean'
+      ? mainFrame
+      : typeof isMainFrame === 'boolean'
+        ? isMainFrame
+        : true;
+    if (!isTopFrame && isAllowedSubframeUrl?.(targetUrl)) {
+      return;
+    }
     if (!isSameActiveOrigin(targetUrl, getActiveOrigin(), getTrustedOrigins())) {
       event.preventDefault();
     }
@@ -294,6 +306,7 @@ export function attachChildWindowSecurityGuards(options: ChildWindowSecurityGuar
       preloadPath,
       externalDocsHosts,
       onChildWindowCreated,
+      isAllowedSubframeUrl,
     });
   });
 }
@@ -326,6 +339,7 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
     onWebContentsNavigatedAway,
     preloadPath,
     externalDocsHosts,
+    isAllowedSubframeUrl,
   } = options;
 
   const allowedWebContents = new Set<unknown>([webContents]);
@@ -353,6 +367,7 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
     openExternal,
     preloadPath,
     externalDocsHosts,
+    isAllowedSubframeUrl,
     onChildWindowCreated: (childWindow) => {
       allowedWebContents.add(childWindow.webContents);
       onWebContentsAdded?.(childWindow.webContents);

@@ -3302,7 +3302,7 @@
     "refresh": "刷新",
     "openInNewTab": "在新标签页打开",
     "closePreview": "关闭预览",
-    "sandboxNote": "预览在受 sandbox 限制的 iframe 中运行。某些应用在新标签页中效果更好。",
+    "sandboxNote": "通过本地回环 TCP 隧道 (127.0.0.1) 直连预览。",
     "invalidPort": "请输入 1 到 65535 之间的端口。",
     "openFailed": "打开本地预览失败。",
     "opening": "正在打开预览…",
@@ -3311,7 +3311,10 @@
     "previewing": "预览中：",
     "initialPathNote": "这个路径只决定初始打开页面；加载后，后续导航按端口范围处理，而不是按这个路径限制。",
     "portHistoryLabel": "最近使用的端口",
-    "pathHistoryLabel": "最近使用的路径"
+    "pathHistoryLabel": "最近使用的路径",
+    "appRequiredTitle": "请使用 IM.codes 客户端",
+    "appRequiredDesc": "本地网页预览通过客户端内置的本地回环 TCP 隧道 (127.0.0.1) 直接转发流量，网页端无法使用。请使用 IM.codes 桌面端或移动端 App。",
+    "downloadApp": "下载 IM.codes 客户端"
   },
   "cron": {
     "title": "定时任务",

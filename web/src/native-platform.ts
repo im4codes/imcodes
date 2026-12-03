@@ -159,6 +159,12 @@ export interface PcAppAuthBridge {
   cancelPasskeyAuth?: () => Promise<boolean>;
 }
 
+export interface PcAppLocalTunnelBridge {
+  open?: (options: { wsUrl: string }) => Promise<{ tunnelId: string; localPort: number }>;
+  close?: (options: { tunnelId: string }) => Promise<boolean>;
+  closeAll?: () => Promise<boolean>;
+}
+
 export interface PcAppBridge {
   platform?: string;
   isElectron?: boolean;
@@ -167,6 +173,7 @@ export interface PcAppBridge {
   updater?: PcAppUpdaterBridge;
   clipboard?: PcAppClipboardBridge;
   auth?: PcAppAuthBridge;
+  localTunnel?: PcAppLocalTunnelBridge;
   voice?: {
     isNativeSpeechSupported?: () => boolean;
     getPermissions?: () => Promise<PcAppVoicePermissions>;

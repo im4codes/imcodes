@@ -64,7 +64,7 @@ import { promisify } from 'node:util';
 import { gzip as gzipCallback } from 'node:zlib';
 
 const gzipAsync = promisify(gzipCallback);
-import { STATUS_CODES, type IncomingMessage } from 'node:http';
+import type { IncomingMessage } from 'node:http';
 
 import { createConfiguredSshAliasResolver, loadEnv, isAutoMigrateEnabled, type Env, type EnvConfig } from './env.js';
 import { createDatabase, type Database } from './db/client.js';
@@ -151,11 +151,8 @@ import {
   remoteDesktopUnattendedPasswordRoutes,
 } from './routes/remote-desktop-unattended-password.js';
 import { remoteDesktopWallRoutes } from './routes/remote-desktop-wall.js';
-import { localWebPreviewRoutes } from './routes/local-web-preview.js';
-import { resolveLocalPreviewAccess, commitAuthorizedAccess } from './preview/access.js';
-import { sanitizePreviewRequestHeaders, stripPreviewAccessTokenFromUpstreamPath } from '../../shared/preview-policy.js';
-import { PREVIEW_ACCESS_TOKEN_QUERY_PARAM, PREVIEW_LIMITS } from '../../shared/preview-types.js';
-import { COOKIE_SESSION, COOKIE_PREVIEW_ACCESS } from '../../shared/cookie-names.js';
+import { localTcpTunnelRoutes, handleTcpTunnelWsUpgrade } from './routes/local-tcp-tunnel.js';
+import { COOKIE_SESSION } from '../../shared/cookie-names.js';
 import { healthCheckCron } from './cron/health-check.js';
 import { jobDispatchCron } from './cron/job-dispatch.js';
 import { memoryPruningCron } from './cron/memory-pruning.js';
@@ -180,7 +177,6 @@ import { csrfMiddleware } from './security/csrf.js';
 import { cors } from 'hono/cors';
 import { verifyJwt } from './security/crypto.js';
 import { evaluateUserAccess, loadUserAccess, nextSessionValidAfter } from './security/user-status.js';
-import { AUTH_ERROR_CODES } from '../../shared/auth-error-codes.js';
 import {
   requireAuth,
   resolveAuth,
@@ -876,9 +872,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     }
   });
 
-  // Registered BEFORE `/api` sub-routers whose wildcard `.use('/*')` middleware sets
-  // `Cache-Control: no-store` so proxied HTML/JS/CSS/SSE keep upstream / SSE Cache-Control headers.
-  app.route('/api/server', localWebPreviewRoutes);
+  app.route('/api/server', localTcpTunnelRoutes);
   app.route('/api/auth', authRoutes);
   app.route('/api/auth/github', githubAuthRoutes);
   app.route('/api/auth/google', googleAuthRoutes);
@@ -1183,10 +1177,10 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
   server.on('upgrade', async (req: IncomingMessage, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
 
-    // Preview WebSocket tunnel: /api/server/:id/local-web/:previewId/*
-    const previewWsMatch = url.pathname.match(/^\/api\/server\/([^/]+)\/local-web\/([^/]+)(\/.*)?$/);
-    if (previewWsMatch) {
-      await handlePreviewWsUpgrade(previewWsMatch[1]!, previewWsMatch[2]!, previewWsMatch[3] ?? '/', req, socket, head, url, wss, env);
+    // L4 TCP loopback tunnel: /api/server/:id/tcp-tunnel
+    const tcpTunnelWsMatch = url.pathname.match(/^\/api\/server\/([^/]+)\/tcp-tunnel$/);
+    if (tcpTunnelWsMatch) {
+      await handleTcpTunnelWsUpgrade(tcpTunnelWsMatch[1]!, req, socket, head, url, wss, env, validateOrigin);
       return;
     }
 
@@ -1542,206 +1536,6 @@ function validateOrigin(origin: string, env: Env): boolean {
   return env.ALLOWED_ORIGINS.split(',').map((s) => s.trim()).includes(origin);
 }
 
-// ── Preview WebSocket upgrade handler ─────────────────────────────────────────
-
-async function handlePreviewWsUpgrade(
-  serverId: string,
-  previewId: string,
-  rawPath: string,
-  req: IncomingMessage,
-  socket: import('node:stream').Duplex,
-  head: Buffer,
-  url: URL,
-  wss: WebSocketServer,
-  env: Env,
-): Promise<void> {
-  // 1. Validate Origin
-  const origin = req.headers['origin'] ?? '';
-  if (!validateOrigin(origin, env)) {
-    socket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-
-  // 2. Resolve the preview access token (query param or cookie) and any session
-  //    identity (cookie JWT), then run the SAME pure authorization function the
-  //    HTTP route uses (run 8a975732-23a P0.1/P0.2). This closes the prior gap
-  //    where WS upgrade skipped resolveServerRole — a revoked/downgraded user
-  //    (role === 'none') is now rejected with 403 just like HTTP. No side
-  //    effects (no Set-Cookie — WS upgrade has no Hono Context).
-  const previewAccessToken = url.searchParams.get(PREVIEW_ACCESS_TOKEN_QUERY_PARAM)
-    ?? parseCookieHeader(req.headers['cookie'] ?? '', COOKIE_PREVIEW_ACCESS)
-    ?? null;
-
-  let sessionUserId: string | null = null;
-  const sessionCookieToken = parseCookieHeader(req.headers['cookie'] ?? '', COOKIE_SESSION);
-  if (sessionCookieToken && env.JWT_SIGNING_KEY) {
-    const payload = verifyJwt(sessionCookieToken, env.JWT_SIGNING_KEY);
-    if (isAccountSessionJwt(payload) && (payload as Record<string, unknown>).scope !== 'doc_collaborator') {
-      // A disabled user's cookie is no identity (security/user-status.ts): the upgrade proceeds as an anonymous visitor, which the
-      // access resolver below then decides (a preview access token may still be valid on its own).
-      // Forced-password-change sessions are explicitly refused so callers can direct the user to password change.
-      const userAccess = await loadUserAccess(env.DB, payload.sub);
-      const decision = evaluateUserAccess(userAccess, typeof payload.iat === 'number' ? payload.iat : undefined);
-      if (decision.ok && userAccess?.passwordMustChange) {
-        const body = JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
-        socket.write(`HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
-        socket.destroy();
-        return;
-      }
-      if (decision.ok) sessionUserId = payload.sub;
-    }
-  }
-
-  const access = await resolveLocalPreviewAccess({
-    db: env.DB,
-    serverId,
-    previewId,
-    previewAccessToken,
-    session: sessionUserId ? { userId: sessionUserId } : null,
-  });
-  if (!access.ok) {
-    const statusLine = access.status === 401 ? '401 Unauthorized'
-      : access.status === 404 ? '404 Not Found'
-      : '403 Forbidden';
-    socket.write(`HTTP/1.1 ${statusLine}\r\nContent-Length: 0\r\n\r\n`);
-    socket.destroy();
-    return;
-  }
-  const preview = access.preview;
-
-  // 3. Check per-preview and per-server WS tunnel limits
-  const bridge = WsBridge.get(serverId);
-  if (bridge.getPreviewWsCount(previewId) >= PREVIEW_LIMITS.MAX_WS_PER_PREVIEW) {
-    socket.write('HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-  if (bridge.getServerWsCount() >= PREVIEW_LIMITS.MAX_WS_PER_SERVER) {
-    socket.write('HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-
-  // 4. Verify daemon is connected
-  if (!bridge.isDaemonConnected()) {
-    daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
-    socket.write(`HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n`);
-    socket.destroy();
-    return;
-  }
-
-  // Authorized → commit the TTL slide (commit, not peek). No Set-Cookie here.
-  commitAuthorizedAccess(serverId, previewId);
-
-  // 5. Build the upstream path WITH the access token stripped — the same shared
-  //    single entry point the HTTP getUpstreamPath uses (run 8a975732-23a P0.3).
-  const upstreamPath = rawPath || '/';
-  const upstreamPathWithQuery = stripPreviewAccessTokenFromUpstreamPath(`${upstreamPath}${url.search}`);
-
-  // 6. Sanitize headers for upstream
-  const reqHeaders = new Headers(req.headers as Record<string, string>);
-  const sanitizedHeaders = sanitizePreviewRequestHeaders(reqHeaders, previewId);
-
-  // Extract subprotocols from Sec-WebSocket-Protocol header
-  const protocolHeader = req.headers['sec-websocket-protocol'] ?? '';
-  const protocols = protocolHeader ? protocolHeader.split(',').map((p) => p.trim()).filter(Boolean) : [];
-
-  // 7. Generate wsId (32 hex chars, consistent with requestId format)
-  const wsId = crypto.randomUUID().replace(/-/g, '');
-
-  logger.info({
-    serverId,
-    previewId,
-    wsId,
-    path: upstreamPathWithQuery,
-    protocols,
-  }, 'Preview WS tunnel upgrade');
-
-  // 8. Defer the browser handshake until the daemon reports the upstream-
-  //    negotiated subprotocol (run 8a975732-23a P1.5.1), then complete the
-  //    handshake echoing exactly that protocol so the browser's
-  //    `WebSocket.protocol` matches the upstream end-to-end.
-  let upgradedWsSettled = false;
-  const onPreUpgradeSocketEnd = () => {
-    if (!upgradedWsSettled) {
-      bridge.cancelPendingPreviewWsUpgrade(wsId);
-    }
-  };
-  socket.once('close', onPreUpgradeSocketEnd);
-  socket.once('error', onPreUpgradeSocketEnd);
-
-  bridge.beginPreviewWsTunnel({
-    wsId,
-    previewId,
-    port: preview.port,
-    path: upstreamPathWithQuery,
-    headers: sanitizedHeaders,
-    protocols,
-    completeUpgrade: (selectedProtocol) => new Promise((resolve) => {
-      let settled = false;
-      const onUpgradeSocketEnd = () => finish(null);
-      const finish = (ws: import('ws').WebSocket | null) => {
-        if (settled) return;
-        settled = true;
-        upgradedWsSettled = true;
-        socket.off('close', onUpgradeSocketEnd);
-        socket.off('error', onUpgradeSocketEnd);
-        socket.off('close', onPreUpgradeSocketEnd);
-        socket.off('error', onPreUpgradeSocketEnd);
-        resolve(ws);
-      };
-      if (socket.destroyed || !socket.readable || !socket.writable) {
-        finish(null);
-        return;
-      }
-      socket.once('close', onUpgradeSocketEnd);
-      socket.once('error', onUpgradeSocketEnd);
-      if (selectedProtocol) {
-        req.headers['sec-websocket-protocol'] = selectedProtocol;
-      } else {
-        delete req.headers['sec-websocket-protocol'];
-      }
-      try {
-        wss.handleUpgrade(req, socket, head, (ws) => finish(ws as unknown as import('ws').WebSocket));
-        // ws@8.23.0 may decline/abort silently without calling callback if the socket
-        // loses readability or handshake checks fail internally; settle promptly.
-        queueMicrotask(() => {
-          if (!settled && (socket.destroyed || !socket.readable || !socket.writable)) {
-            finish(null);
-          }
-        });
-      } catch (err) {
-        logger.warn({ serverId, previewId, wsId, err }, 'Preview WS handleUpgrade failed');
-        try { socket.destroy(); } catch { /* ignore */ }
-        finish(null);
-      }
-    }),
-    rejectUpgrade: (status) => {
-      upgradedWsSettled = true;
-      socket.off('close', onPreUpgradeSocketEnd);
-      socket.off('error', onPreUpgradeSocketEnd);
-      if (socket.destroyed || !socket.writable) return;
-      const safeStatus = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502;
-      const statusText = STATUS_CODES[safeStatus] ?? 'Bad Gateway';
-      try {
-        socket.write(`HTTP/1.1 ${safeStatus} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-      } catch { /* ignore */ }
-      try { socket.destroy(); } catch { /* ignore */ }
-    },
-  });
-}
-
-/**
- * Simple cookie header parser — extracts a single named cookie value.
- */
-function parseCookieHeader(cookieHeader: string, name: string): string | null {
-  for (const part of cookieHeader.split(';')) {
-    const [k, ...rest] = part.split('=');
-    if (k?.trim() === name) return rest.join('=').trim();
-  }
-  return null;
-}
 
 // ── Cron ──────────────────────────────────────────────────────────────────────
 

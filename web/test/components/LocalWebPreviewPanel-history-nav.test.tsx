@@ -23,15 +23,23 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('../../src/native.js', () => ({ isNative: () => false }));
 
+vi.mock('../../src/local-tcp-tunnel.js', () => ({
+  isLocalTcpTunnelSupported: () => true,
+  openLocalTcpTunnel: vi.fn(async () => ({ tunnelId: 'tun-nav-1', localPort: 45111, transport: 'pc-app' })),
+  closeLocalTcpTunnel: vi.fn(async () => {}),
+}));
+
 vi.mock('../../src/api.js', () => ({
-  createLocalWebPreview: vi.fn(async () => ({
-    previewId: 'preview-1',
-    previewAccessToken: 'tok',
+  requestLocalTcpTunnelTicket: vi.fn(async () => ({
+    ok: true,
+    ticket: 't-nav-1',
+    serverId: 's1',
+    port: 3000,
+    wsPath: '/api/server/s1/tcp-tunnel',
+    expiresAt: 1_900_000_000_000,
   })),
-  closeLocalWebPreview: vi.fn(async () => {}),
+  buildLocalTcpTunnelWsUrl: (wsPath: string, ticket: string) => `wss://app.im.codes${wsPath}?ticket=${ticket}`,
   normalizeLocalWebPreviewPath: (p: string) => (p && p.startsWith('/') ? p : `/${p || ''}`),
-  buildLocalWebPreviewProxyUrl: (_s: string, id: string, path: string) =>
-    `${window.location.origin}/api/server/s1/local-web/${id}${path}`,
 }));
 
 const { LocalWebPreviewPanel } = await import('../../src/components/LocalWebPreviewPanel.js');

@@ -367,25 +367,18 @@ import {
   ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
 } from '../../../shared/ask-answer.js';
 import {
-  PREVIEW_BINARY_FRAME,
-  PREVIEW_ERROR,
-  PREVIEW_LIMITS,
-  PREVIEW_MSG,
-  PREVIEW_TERMINAL_OUTCOME,
-  packPreviewBinaryFrame,
-  packPreviewWsFrame,
-  parsePreviewBinaryFrame,
-  parsePreviewWsFrame,
-  type PreviewErrorMessage,
-  type PreviewResponseStartMessage,
-  type PreviewWsCloseMessage,
-  type PreviewWsErrorMessage,
-  type PreviewWsOpenedMessage,
-} from '../../../shared/preview-types.js';
-import { isSendableWsCloseCode } from '../../../shared/preview-policy.js';
-import { isSseResponse, isStreamingResponse } from '../../../shared/preview-stream-policy.js';
+  TCP_TUNNEL_DAEMON_MAGIC,
+  TCP_TUNNEL_LIMITS,
+  TCP_TUNNEL_OP,
+  packClientTcpTunnelFrame,
+  packDaemonTcpTunnelFrame,
+  packDaemonTcpTunnelOpenFrame,
+  parseClientTcpTunnelFrame,
+  parseDaemonTcpTunnelFrame,
+} from '../../../shared/local-tcp-tunnel.js';
+import { resolveServerMemberAccessOrShareDeny } from '../routes/share-http-auth.js';
+import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { LocalWebPreviewRegistry, setPreviewActiveRelayHook, setPreviewEvictedHook } from '../preview/registry.js';
 import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, createSubSession, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
@@ -1395,12 +1388,6 @@ function parseRawFrameSession(data: Buffer): string | null {
   return data.subarray(3, 3 + nameLen).toString('utf8');
 }
 
-type PreviewStartPayload = {
-  status: number;
-  statusText?: string;
-  headers: Record<string, string | string[]>;
-};
-
 export interface WatchRecentTextRow {
   eventId: string;
   type: 'user.message' | 'assistant.text' | 'session.error';
@@ -1440,56 +1427,6 @@ interface DaemonP2pWorkflowCapabilities {
   receivedAt: number;
 }
 
-type PendingPreviewRequest = {
-  /**
-   * Owning preview. Added (run 8a975732-23a P0.4.4) so the in-flight HTTP
-   * concurrency floor can attribute per-preview counts and so cleanup×relay
-   * (P1.4) can map a request to its preview. A pending request IS an in-flight
-   * slot: it is created when the proxy decides to forward upstream and removed
-   * on any terminal (complete/fail/abort/rejectAllPending).
-   */
-  previewId: string;
-  readable: ReadableStream<Uint8Array>;
-  controller: ReadableStreamDefaultController<Uint8Array> | null;
-  started: boolean;
-  terminalOutcome: string | null;
-  responseBytes: number;
-  /**
-   * Decided ONCE at RESPONSE_START via the shared `isStreamingResponse`
-   * predicate (run 8a975732-23a P1.1/P1.2). A streaming response is EXEMPT from
-   * the cumulative `MAX_RESPONSE_BYTES` cap and instead bounded by the
-   * unconsumed-buffer high-watermark below.
-   */
-  streaming: boolean;
-  /** True iff `RESPONSE_START` Content-Type is `text/event-stream` (exempt from STREAM_IDLE_TIMEOUT_MS). */
-  sse: boolean;
-  /**
-   * Unconsumed (received-but-not-yet-delivered-to-consumer) bytes — the total
-   * byte size of `pendingChunks` (run 8a975732-23a P1.2 / N1 fix 394c114e-11f).
-   * Tracked explicitly in BYTES (MUST NOT use `controller.desiredSize` as a byte
-   * measure). Incremented when the daemon pushes a chunk; decremented when a chunk
-   * is actually handed off to the stream in `flushPreviewChunksToStream`
-   * (demand-driven) — NOT on the `pull` callback cadence, which under-fires under
-   * backlog (HWM=1: `pull` only fires when desiredSize>0) and would over-count →
-   * false LIMIT_EXCEEDED on a healthy bursty stream. When it exceeds
-   * `MAX_PREVIEW_STREAM_BUFFER_BYTES` the stream is deterministically closed.
-   */
-  unconsumedBytes: number;
-  /**
-   * External FIFO of received-but-undelivered chunks. The daemon push path
-   * appends here (NOT directly to the ReadableStream's internal queue); the
-   * stream's `pull` and the push path drain from here via
-   * `flushPreviewChunksToStream`, keeping `unconsumedBytes` 1:1 with actual
-   * consumer demand. At most ~1 chunk may sit pre-buffered in the stream's
-   * internal queue (HWM=1) → effective memory bound = cap + one max chunk.
-   */
-  pendingChunks: Uint8Array[];
-  timer: ReturnType<typeof setTimeout>;
-  timerMode: 'start' | 'idle';
-  resolveStart: (payload: PreviewStartPayload) => void;
-  rejectStart: (err: Error) => void;
-};
-
 type PendingP2pWorkflowRequest = {
   socket: WebSocket;
   timer: ReturnType<typeof setTimeout>;
@@ -1509,20 +1446,18 @@ interface SessionGroupCloneCachedEvent {
   createdAt: number;
 }
 
-// ── WS tunnel state ───────────────────────────────────────────────────────────
+interface TcpTunnelSessionState {
+  ws: WebSocket;
+  userId: string;
+  port: number;
+  sessionEpoch: number;
+  connToStream: Map<number, number>;
+}
 
-interface WsTunnelState {
-  /** The browser-side WebSocket for this tunnel. */
-  browserWs: WebSocket;
-  previewId: string;
-  idleTimer: ReturnType<typeof setTimeout> | null;
-  openTimer: ReturnType<typeof setTimeout> | null;
-  pingTimer: ReturnType<typeof setInterval> | null;
-  state: 'pending' | 'active';
-  /** Messages queued while waiting for preview.ws.opened. */
-  messageQueue: Buffer[];
-  queueBytes: number;
-  createdAt: number;
+interface TcpTunnelStreamState {
+  streamId: number;
+  connId: number;
+  session: TcpTunnelSessionState;
 }
 
 type PendingHttpTimelineRequest = {
@@ -3223,35 +3158,9 @@ export class WsBridge {
   private readonly machineConfigRequests = new DaemonRequestTracker();
   private readonly cloudDocSummaryAckRequests = new DaemonRequestTracker();
 
-  private pendingPreviewRequests = new Map<string, PendingPreviewRequest>();
-
-  /** Active preview WS tunnels: wsId → WsTunnelState */
-  private previewWsTunnels = new Map<string, WsTunnelState>();
-
-  /**
-   * Deferred preview WS upgrades awaiting the upstream subprotocol (run
-   * 8a975732-23a P1.5.1). The HTTP upgrade handshake is held open until the
-   * daemon reports the upstream-negotiated subprotocol via `WS_OPENED.protocol`,
-   * so the proxy can echo it in the `Sec-WebSocket-Protocol` handshake response
-   * and the browser's `WebSocket.protocol` reads the correct value end-to-end.
-   * On `WS_OPENED` we call `completeUpgrade(protocol)` to finish the handshake.
-   */
-  private pendingPreviewWsUpgrades = new Map<string, {
-    previewId: string;
-    /** Completes the held-open handshake selecting `protocol`; resolves the upgraded browser socket, null on failure. */
-    completeUpgrade: (protocol: string | undefined) => Promise<WebSocket | null>;
-    /** Rejects the held-open handshake with a real HTTP status without upgrading to 101. */
-    rejectUpgrade?: (status: number, reason: string) => void;
-    /** Open timeout guarding against a daemon that never replies WS_OPENED/WS_ERROR. */
-    openTimer: ReturnType<typeof setTimeout>;
-    /** Distinguishes waiting for WS_OPENED from async completeUpgrade() completion. */
-    state: 'opening' | 'upgrading';
-    /** Daemon -> browser WS_DATA frames arriving during the WS_OPENED -> completeUpgrade window. */
-    incomingQueue: Array<{ isBinary: boolean; payload: Buffer }>;
-    incomingQueueBytes: number;
-    /** Daemon WS_CLOSE/WS_ERROR arriving during the WS_OPENED -> completeUpgrade window. */
-    earlyClose?: { code: number; reason: string };
-  }>();
+  private readonly tcpTunnelSessions = new Set<TcpTunnelSessionState>();
+  private readonly tcpTunnelStreams = new Map<number, TcpTunnelStreamState>();
+  private nextTcpTunnelStreamId = 1;
 
   /**
    * Per-session subscription reference counts derived from browser sockets.
@@ -3303,18 +3212,6 @@ export class WsBridge {
       // Don't keep the process alive just for cleanup
       cleanupSweepHandle.unref?.();
     }
-    // Tell the registry which previews still have a live relay so its idle
-    // cleanup skips them (run 8a975732-23a P1.4). Installed once; routes to the
-    // owning bridge instance by serverId. Idempotent re-install is harmless.
-    setPreviewActiveRelayHook((serverId, previewId) =>
-      WsBridge.instances.get(serverId)?.hasActivePreviewRelay(previewId) ?? false,
-    );
-    // When the registry evicts a preview (idle or hard-lifetime), tear down any
-    // relay that survived the race — abort pending HTTP relays + close WS
-    // tunnels deterministically (P1.4.2). Routes to the owning bridge instance.
-    setPreviewEvictedHook((serverId, previewId) =>
-      WsBridge.instances.get(serverId)?.terminatePreviewRelaysForPreview(previewId),
-    );
   }
 
   private static shareSweepBridges = new Set<WsBridge>();
@@ -7554,13 +7451,12 @@ export class WsBridge {
         this.rejectAllPendingFileTransfers('daemon_disconnected');
         this.rejectAllPendingMemorySourcesRequests('daemon_disconnected');
         this.rejectAllPendingHttpTimelineRequests('daemon_disconnected');
-        this.rejectAllPendingPreviewRequests('daemon_disconnected');
         this.rejectAllPendingOpenSpecAutoDeliverRequests('daemon_offline');
         this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
         defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
         revokeAllTurnAuthorityGrantsForServer(this.serverId);
-        // Close all preview WS tunnels — daemon is gone
-        this.closeAllPreviewWsTunnels(1001, 'daemon disconnected');
+        // Close all L4 TCP tunnel sessions — daemon is gone
+        this.closeAllTcpTunnels(1001, 'daemon_disconnected');
         // Clear provider statuses — daemon is gone, providers are unreachable
         for (const [providerId] of this.providerStatus) {
           this.broadcastToBrowsers(JSON.stringify({ type: TRANSPORT_MSG.PROVIDER_STATUS, providerId, connected: false }));
@@ -7631,9 +7527,9 @@ export class WsBridge {
       this.rejectAllPendingFileTransfers('daemon_error');
       this.rejectAllPendingMemorySourcesRequests('daemon_error');
       this.rejectAllPendingHttpTimelineRequests('daemon_error');
-      this.rejectAllPendingPreviewRequests('daemon_error');
       this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
       defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
+      this.closeAllTcpTunnels(1001, 'daemon_error');
     });
   }
 
@@ -7727,12 +7623,17 @@ export class WsBridge {
         this.cleanupBrowserSocket(ws);
         try { ws.close(1008, 'machine_group_authority_unavailable'); } catch { /* ignore */ }
       }
+      this.closeAllTcpTunnels(1008, 'machine_group_authority_unavailable');
     }
   }
 
   /** A node's group association changed: revoke lost reads immediately, preserving other live coverage. */
   async revalidateMachineGroupAccess(): Promise<void> {
-    await Promise.all([this.controlledBrowserReads.revalidate(), this.remoteDesktopRouter.revalidateUser()]);
+    await Promise.all([
+      this.controlledBrowserReads.revalidate(),
+      this.remoteDesktopRouter.revalidateUser(),
+      this.revalidateTcpTunnelSessions(),
+    ]);
   }
 
   async revalidateShareSocketsForUser(userId: string): Promise<void> {
@@ -7748,6 +7649,7 @@ export class WsBridge {
     await Promise.all([
       remoteDesktopRevalidation,
       this.controlledBrowserReads.revalidate(userId),
+      this.revalidateTcpTunnelSessions(userId),
       ...sockets.map((ws) => this.revalidateShareSocket(ws)),
     ]);
   }
@@ -7799,6 +7701,7 @@ export class WsBridge {
     if (firstFailure !== null) {
       throw firstFailure;
     }
+    await this.revalidateTcpTunnelSessions(userId, activeDb);
   }
 
   remoteDesktopSessionsForUser(userId: string) {
@@ -10452,35 +10355,6 @@ export class WsBridge {
       return;
     }
 
-    // ── Preview WS tunnel control messages ──────────────────────────────────
-    if (type === PREVIEW_MSG.WS_OPENED) {
-      this.resolvePreviewWsOpened(msg as unknown as PreviewWsOpenedMessage);
-      return;
-    }
-    if (type === PREVIEW_MSG.WS_ERROR) {
-      this.handlePreviewWsError(msg as unknown as PreviewWsErrorMessage);
-      return;
-    }
-    if (type === PREVIEW_MSG.WS_CLOSE) {
-      this.handlePreviewWsClose(msg as unknown as PreviewWsCloseMessage);
-      return;
-    }
-
-    if (type === PREVIEW_MSG.RESPONSE_START) {
-      this.resolvePreviewStart(msg as unknown as PreviewResponseStartMessage);
-      return;
-    }
-
-    if (type === PREVIEW_MSG.RESPONSE_END) {
-      this.completePreviewRequest((msg.requestId as string | undefined) ?? '', PREVIEW_TERMINAL_OUTCOME.RESPONSE_END);
-      return;
-    }
-
-    if (type === PREVIEW_MSG.ERROR) {
-      this.failPreviewRequest(msg as unknown as PreviewErrorMessage);
-      return;
-    }
-
     if (isMemoryManagementResponseType(type)) {
       const requestId = msg.requestId as string | undefined;
       const pending = requestId ? this.pendingMemoryManagementRequests.get(requestId) : undefined;
@@ -11553,20 +11427,8 @@ export class WsBridge {
   }
 
   private routeBinaryFrame(data: Buffer): void {
-    // WS_DATA frames (type 0x04) are handled separately — parsePreviewBinaryFrame returns null for them.
-    if (data.length > 0 && data[0] === PREVIEW_BINARY_FRAME.WS_DATA) {
-      const wsFrame = parsePreviewWsFrame(data);
-      if (wsFrame) {
-        this.relayWsDataToBrowser(wsFrame.wsId, wsFrame.isBinary, wsFrame.payload);
-      } else {
-        logger.warn({ serverId: this.serverId }, 'Binary frame: malformed WS_DATA frame');
-      }
-      return;
-    }
-
-    const previewFrame = parsePreviewBinaryFrame(data);
-    if (previewFrame && previewFrame.frameType === PREVIEW_BINARY_FRAME.RESPONSE_BODY) {
-      this.pushPreviewResponseChunk(previewFrame.requestId, previewFrame.payload);
+    if (data.length > 0 && data[0] === TCP_TUNNEL_DAEMON_MAGIC) {
+      this.handleDaemonTcpTunnelFrame(data);
       return;
     }
 
@@ -14719,6 +14581,11 @@ export class WsBridge {
       browserSockets += 1;
       try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* already closing */ }
     }
+    for (const session of [...this.tcpTunnelSessions]) {
+      if (!userIds.has(session.userId)) continue;
+      browserSockets += 1;
+      this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, reason);
+    }
     const daemon = Boolean(this.daemonWs && this.daemonOwnerUserId && userIds.has(this.daemonOwnerUserId));
     if (daemon) this.kickDaemon({ code: ACCOUNT_WS_CLOSE_CODE, reason });
     return { browserSockets, daemon };
@@ -14738,6 +14605,13 @@ export class WsBridge {
       closed += 1;
       this.cleanupBrowserSocket(ws);
       try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* already closing */ }
+    }
+    for (const session of [...this.tcpTunnelSessions]) {
+      const minValidAfter = userValidAfter.get(session.userId);
+      if (minValidAfter === undefined || minValidAfter <= 0) continue;
+      if (session.sessionEpoch >= minValidAfter) continue;
+      closed += 1;
+      this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, reason);
     }
     return closed;
   }
@@ -14778,6 +14652,7 @@ export class WsBridge {
       this.controlledNodeArtifactUnavailableReason = null;
       this.resetLegacyUpgradeRescueForGeneration(this.daemonGeneration);
       this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED);
+      this.closeAllTcpTunnels(1001, 'daemon_disconnected');
     }
   }
 
@@ -16314,163 +16189,233 @@ export class WsBridge {
     return backfill;
   }
 
-  /**
-   * Register an in-flight preview HTTP relay and forward the response back as a
-   * ReadableStream. The pending entry IS the in-flight slot (run 8a975732-23a
-   * P0.4): callers MUST check `tryReservePreviewInflight(previewId)` BEFORE
-   * calling this (the proxy "decides to forward upstream" only after passing the
-   * concurrency floor). The slot is released on any terminal
-   * (complete/fail/abort/rejectAllPending) — all of which delete the pending
-   * entry.
-   *
-   * The stream uses an explicit unconsumed-byte counter (NOT desiredSize) so a
-   * streaming response with a slow consumer is deterministically closed once the
-   * server-side unconsumed buffer exceeds `MAX_PREVIEW_STREAM_BUFFER_BYTES`
-   * (P1.2). `previewId` lets cleanup×relay (P1.4) treat live relays as non-idle.
-   */
-  createPreviewRelay(
-    requestId: string,
-    previewId: string,
-    timeoutMs = PREVIEW_LIMITS.RESPONSE_START_TIMEOUT_MS,
-  ): {
-    start: Promise<PreviewStartPayload & { body: ReadableStream<Uint8Array> }>;
-    abort: (reason?: string) => void;
-  } {
-    if (!this.isDaemonConnected()) {
-      throw new Error(PREVIEW_ERROR.DAEMON_OFFLINE);
-    }
-
-    let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
-    let resolveStart!: (payload: PreviewStartPayload & { body: ReadableStream<Uint8Array> }) => void;
-    let rejectStart!: (err: Error) => void;
-
-    const readable = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        controllerRef = controller;
-      },
-      pull: () => {
-        // Demand signal: the consumer read, freeing internal-queue room. Deliver
-        // from our external `pendingChunks` FIFO (decrementing unconsumedBytes 1:1
-        // as each chunk is handed off) — NOT a per-`pull` chunkSizes shift, which
-        // under-fires under backlog. See flushPreviewChunksToStream.
-        this.flushPreviewChunksToStream(requestId);
-      },
-      cancel: () => {
-        this.abortPreviewRequest(requestId, PREVIEW_ERROR.ABORTED, true);
-      },
-    });
-
-    const start = new Promise<PreviewStartPayload & { body: ReadableStream<Uint8Array> }>((resolve, reject) => {
-      resolveStart = resolve;
-      rejectStart = reject;
-    });
-
-    const timer = setTimeout(() => {
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.TIMEOUT,
-        message: 'preview relay response start timeout',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.TIMEOUT,
-      });
-      this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason: PREVIEW_ERROR.TIMEOUT });
-    }, timeoutMs);
-
-    this.pendingPreviewRequests.set(requestId, {
-      previewId,
-      readable,
-      controller: controllerRef,
-      started: false,
-      terminalOutcome: null,
-      responseBytes: 0,
-      streaming: false,
-      sse: false,
-      unconsumedBytes: 0,
-      pendingChunks: [],
-      timer,
-      timerMode: 'start',
-      resolveStart: (payload) => resolveStart({ ...payload, body: readable }),
-      rejectStart,
-    });
-
-    return {
-      start,
-      abort: (reason) => this.abortPreviewRequest(requestId, reason ?? PREVIEW_ERROR.ABORTED, true),
-    };
-  }
-
-  /**
-   * Deliver buffered chunks from the external `pendingChunks` FIFO into the
-   * ReadableStream, decrementing `unconsumedBytes` 1:1 as each chunk is handed
-   * off — the demand-driven replacement for the broken per-`pull` decrement
-   * (N1 / audit 394c114e-11f). Stops on backpressure (`desiredSize <= 0`) so at
-   * most ~1 chunk sits pre-buffered in the stream's internal queue (HWM=1).
-   * Re-invoked from both the stream's `pull` (a consumer read) and the daemon
-   * push path (to satisfy an already-parked read for the just-arrived chunk).
-   */
-  private flushPreviewChunksToStream(requestId: string): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || !pending.controller || pending.terminalOutcome) return;
-    while (pending.pendingChunks.length > 0) {
-      const desired = pending.controller.desiredSize;
-      if (desired !== null && desired <= 0) break; // internal queue full → wait for next pull
-      const chunk = pending.pendingChunks.shift()!;
-      pending.unconsumedBytes = Math.max(0, pending.unconsumedBytes - chunk.byteLength);
-      pending.controller.enqueue(chunk);
-    }
-  }
-
-  /**
-   * In-flight HTTP concurrency floor (run 8a975732-23a P0.4). Returns true if a
-   * new request for `previewId` is allowed to be forwarded upstream (both the
-   * per-preview and per-server in-flight ceilings have headroom). Pure read — it
-   * does NOT reserve; the reservation happens implicitly when `createPreviewRelay`
-   * adds the pending entry. Callers reject with
-   * `PREVIEW_INFLIGHT_REJECT_HTTP_STATUS` (503) + `PREVIEW_ERROR.INFLIGHT_LIMIT`
-   * when this returns false. WS tunnels are NOT counted here.
-   *
-   * In-flight invariant (run 8a975732-23a A28): EVERY terminal —
-   * `completePreviewRequest` / `failPreviewRequest` / `abortPreviewRequest` /
-   * `rejectAllPendingPreviewRequests` / `terminatePreviewRelaysForPreview` —
-   * deletes the pending entry, so this Map's membership is exact and no stale
-   * terminal entry can inflate the count (count → 0 once all settle).
-   */
-  canAcceptPreviewInflight(previewId: string): boolean {
-    if (this.pendingPreviewRequests.size >= PREVIEW_LIMITS.MAX_INFLIGHT_PREVIEW_HTTP_PER_SERVER) return false;
-    let perPreview = 0;
-    for (const pending of this.pendingPreviewRequests.values()) {
-      if (pending.previewId === previewId) perPreview += 1;
-    }
-    return perPreview < PREVIEW_LIMITS.MAX_INFLIGHT_PREVIEW_HTTP_PER_PREVIEW;
-  }
-
-  /**
-   * Whether `previewId` currently has any live relay — an in-flight HTTP request
-   * OR an active/pending WS tunnel. Used by registry cleanup to skip live
-   * previews (run 8a975732-23a P1.4.1).
-   */
-  hasActivePreviewRelay(previewId: string): boolean {
-    for (const pending of this.pendingPreviewRequests.values()) {
-      if (pending.previewId === previewId && !pending.terminalOutcome) return true;
-    }
-    for (const tunnel of this.previewWsTunnels.values()) {
-      if (tunnel.previewId === previewId) return true;
-    }
-    return false;
-  }
-
-  sendPreviewControl(message: Record<string, unknown>): void {
-    this.sendToDaemon(JSON.stringify(message));
-  }
-
   /** Current daemon connection generation (binds pending MACHINE_EXEC results). */
   daemonConnectionGeneration(): number {
     return this.daemonGeneration;
   }
 
-  sendPreviewRequestBodyChunk(requestId: string, payload: Uint8Array): void {
-    if (!this.daemonWs || !this.authenticated) throw new Error(PREVIEW_ERROR.DAEMON_OFFLINE);
-    this.daemonWs.send(packPreviewBinaryFrame(PREVIEW_BINARY_FRAME.REQUEST_BODY, requestId, payload));
+  // ── L4 TCP Tunnel Multiplexer ──────────────────────────────────────────────
+
+  private allocateTcpTunnelStreamId(): number {
+    for (let attempts = 0; attempts < 1024; attempts++) {
+      const id = this.nextTcpTunnelStreamId;
+      this.nextTcpTunnelStreamId = this.nextTcpTunnelStreamId >= 0xffff_ffff ? 1 : this.nextTcpTunnelStreamId + 1;
+      if (id !== 0 && !this.tcpTunnelStreams.has(id)) return id;
+    }
+    return 0;
+  }
+
+  private sendDaemonTcpFrame(frame: Uint8Array): boolean {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(frame);
+      return true;
+    } catch (err) {
+      logger.warn({ serverId: this.serverId, err }, 'Failed to send daemon tcp-tunnel frame');
+      return false;
+    }
+  }
+
+  registerTcpTunnelSession(
+    ws: WebSocket,
+    userId: string,
+    port: number,
+    sessionEpoch: number,
+    db?: Database,
+  ): void {
+    if (db && !this.db) this.db = db;
+    const session: TcpTunnelSessionState = {
+      ws,
+      userId,
+      port,
+      sessionEpoch,
+      connToStream: new Map(),
+    };
+    this.tcpTunnelSessions.add(session);
+
+    ws.on('message', (data: RawData, isBinary: boolean) => {
+      if (!isBinary) {
+        this.closeTcpTunnelSession(session, 1008, 'binary_required');
+        return;
+      }
+      const raw = Buffer.isBuffer(data)
+        ? data
+        : Array.isArray(data)
+          ? Buffer.concat(data)
+          : Buffer.from(data as ArrayBuffer);
+      const parsed = parseClientTcpTunnelFrame(raw);
+      if (!parsed) {
+        this.closeTcpTunnelSession(session, 1008, 'invalid_tunnel_frame');
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.OPEN) {
+        if (!this.isDaemonConnected()) {
+          this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
+          return;
+        }
+        if (session.connToStream.has(parsed.connId)) {
+          return;
+        }
+        if (
+          session.connToStream.size >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_SESSION
+          || this.tcpTunnelStreams.size >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_BRIDGE
+        ) {
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(packClientTcpTunnelFrame(parsed.connId, TCP_TUNNEL_OP.CLOSE));
+            }
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        const streamId = this.allocateTcpTunnelStreamId();
+        if (streamId === 0) {
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(packClientTcpTunnelFrame(parsed.connId, TCP_TUNNEL_OP.CLOSE));
+            }
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        session.connToStream.set(parsed.connId, streamId);
+        this.tcpTunnelStreams.set(streamId, { streamId, connId: parsed.connId, session });
+        if (!this.sendDaemonTcpFrame(packDaemonTcpTunnelOpenFrame(streamId, session.port))) {
+          session.connToStream.delete(parsed.connId);
+          this.tcpTunnelStreams.delete(streamId);
+          this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
+        }
+        return;
+      }
+
+      const streamId = session.connToStream.get(parsed.connId);
+      if (streamId === undefined) return;
+
+      if (parsed.op === TCP_TUNNEL_OP.DATA) {
+        this.sendDaemonTcpFrame(packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.DATA, parsed.payload));
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
+        session.connToStream.delete(parsed.connId);
+        this.tcpTunnelStreams.delete(streamId);
+        this.sendDaemonTcpFrame(packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE));
+      }
+    });
+
+    ws.on('close', () => {
+      this.cleanupTcpTunnelSession(session);
+    });
+
+    ws.on('error', () => {
+      this.cleanupTcpTunnelSession(session);
+    });
+  }
+
+  private handleDaemonTcpTunnelFrame(data: Buffer): void {
+    const parsed = parseDaemonTcpTunnelFrame(data);
+    if (!parsed) return;
+    const stream = this.tcpTunnelStreams.get(parsed.streamId);
+    if (!stream) return;
+
+    if (parsed.op === TCP_TUNNEL_OP.DATA) {
+      if (stream.session.ws.readyState === WebSocket.OPEN) {
+        try {
+          stream.session.ws.send(
+            packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.DATA, parsed.payload),
+          );
+        } catch {
+          this.cleanupTcpTunnelSession(stream.session);
+        }
+      }
+      return;
+    }
+
+    if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
+      stream.session.connToStream.delete(stream.connId);
+      this.tcpTunnelStreams.delete(parsed.streamId);
+      if (stream.session.ws.readyState === WebSocket.OPEN) {
+        try {
+          stream.session.ws.send(packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.CLOSE));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private cleanupTcpTunnelSession(session: TcpTunnelSessionState): void {
+    if (!this.tcpTunnelSessions.delete(session)) return;
+    for (const [, streamId] of session.connToStream) {
+      this.tcpTunnelStreams.delete(streamId);
+      this.sendDaemonTcpFrame(packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE));
+    }
+    session.connToStream.clear();
+    this.maybeCleanup();
+  }
+
+  private closeTcpTunnelSession(session: TcpTunnelSessionState, code: number, reason: string): void {
+    this.cleanupTcpTunnelSession(session);
+    try {
+      session.ws.close(code, reason);
+    } catch {
+      // ignore already closed
+    }
+  }
+
+  private closeAllTcpTunnels(code: number, reason: string): void {
+    for (const session of [...this.tcpTunnelSessions]) {
+      this.closeTcpTunnelSession(session, code, reason);
+    }
+  }
+
+  private async revalidateTcpTunnelSessions(userId?: string, dbOverride?: Database): Promise<void> {
+    const activeDb = dbOverride ?? this.db;
+    if (!activeDb) return;
+    const candidates = [...this.tcpTunnelSessions].filter((s) => !userId || s.userId === userId);
+    if (candidates.length === 0) return;
+
+    const uniqueUsers = [...new Set(candidates.map((s) => s.userId))];
+    for (const uid of uniqueUsers) {
+      try {
+        const userAccess = await loadUserAccess(activeDb, uid);
+        const decision = evaluateUserAccess(userAccess);
+        const memberAccess = await resolveServerMemberAccessOrShareDeny(activeDb, {
+          serverId: this.serverId,
+          userId: uid,
+        });
+        for (const session of candidates) {
+          if (session.userId !== uid) continue;
+          if (
+            !decision.ok
+            || userAccess?.passwordMustChange
+            || !memberAccess.ok
+            || (userAccess && userAccess.sessionsValidAfter > session.sessionEpoch)
+          ) {
+            this.closeTcpTunnelSession(session, 1008, 'access_revoked');
+          }
+        }
+      } catch {
+        for (const session of candidates) {
+          if (session.userId === uid) {
+            this.closeTcpTunnelSession(session, 1008, 'revalidation_failed');
+          }
+        }
+      }
+    }
+  }
+
+  getActiveTcpTunnelSessionCount(): number {
+    return this.tcpTunnelSessions.size;
+  }
+
+  getActiveTcpTunnelStreamCount(): number {
+    return this.tcpTunnelStreams.size;
   }
 
   // ── File transfer correlation ──────────────────────────────────────────────
@@ -17764,787 +17709,15 @@ export class WsBridge {
     }
   }
 
-  private resolvePreviewStart(msg: PreviewResponseStartMessage): void {
-    const pending = this.pendingPreviewRequests.get(msg.requestId);
-    if (!pending || pending.terminalOutcome) return;
-    if (pending.started) return;
-    pending.started = true;
-    // Classify ONCE at RESPONSE_START via the SAME shared predicate the daemon
-    // uses (run 8a975732-23a P1.1) so the two sides can never disagree (no
-    // one-side-exempt/one-side-abort half-truncation). Streaming → exempt from
-    // the cumulative MAX_RESPONSE_BYTES cap; bounded instead by stream-idle +
-    // the unconsumed-buffer high-watermark.
-    pending.streaming = isStreamingResponse(msg.headers);
-    pending.sse = isSseResponse(msg.headers);
-    if (pending.sse) {
-      clearTimeout(pending.timer);
-    } else {
-      this.resetPreviewTimeout(msg.requestId, PREVIEW_LIMITS.STREAM_IDLE_TIMEOUT_MS, 'idle');
-    }
-    pending.resolveStart({
-      status: msg.status,
-      statusText: msg.statusText,
-      headers: msg.headers,
-    });
-  }
-
-  private pushPreviewResponseChunk(requestId: string, chunk: Buffer): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || pending.terminalOutcome) return;
-    if (!pending.started || !pending.controller) {
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.INVALID_REQUEST,
-        message: 'preview response body arrived before response start',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.ERROR,
-      });
-      return;
-    }
-
-    pending.responseBytes += chunk.length;
-    // Non-streaming responses keep the cumulative byte-cap protection. Streaming
-    // responses (SSE / ndjson / chunked non-JSON) are EXEMPT (P1.2.1).
-    if (!pending.streaming && pending.responseBytes > PREVIEW_LIMITS.MAX_RESPONSE_BYTES) {
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.LIMIT_EXCEEDED,
-        message: 'preview response exceeded max bytes',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.LIMIT_EXCEEDED,
-      });
-      this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason: PREVIEW_ERROR.LIMIT_EXCEEDED });
-      return;
-    }
-
-    // Unconsumed-buffer high-watermark (P1.2.2). Measured in BYTES via an
-    // explicit counter — NOT controller.desiredSize. A slow consumer + fast
-    // stream that lets unconsumed bytes exceed MAX_PREVIEW_STREAM_BUFFER_BYTES
-    // is deterministically closed (emit terminal, not silent).
-    // Buffer in the EXTERNAL FIFO (NOT directly into the ReadableStream's internal
-    // queue) so unconsumedBytes accounting stays 1:1 with actual consumer demand
-    // (N1 fix / 394c114e-11f). The cap is checked on the explicit byte counter.
-    pending.unconsumedBytes += chunk.length;
-    pending.pendingChunks.push(chunk);
-    if (pending.unconsumedBytes > PREVIEW_LIMITS.MAX_PREVIEW_STREAM_BUFFER_BYTES) {
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.LIMIT_EXCEEDED,
-        message: 'preview stream unconsumed buffer exceeded high-watermark',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.LIMIT_EXCEEDED,
-      });
-      this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason: PREVIEW_ERROR.LIMIT_EXCEEDED });
-      return;
-    }
-
-    if (!pending.sse) {
-      this.resetPreviewTimeout(requestId, PREVIEW_LIMITS.STREAM_IDLE_TIMEOUT_MS, 'idle');
-    }
-    // Slide the preview TTL while a stream is actively delivering data, so a
-    // long-lived SSE (> preview_session_idle) is not idle-evicted (P1.3.2).
-    // touch() is clamped by the absolute lifetime hard ceiling.
-    LocalWebPreviewRegistry.get(this.serverId).touch(pending.previewId);
-    // Deliver to the consumer (drains pendingChunks subject to backpressure),
-    // satisfying an already-parked read for this just-arrived chunk.
-    this.flushPreviewChunksToStream(requestId);
-  }
-
-  private resetPreviewTimeout(requestId: string, timeoutMs: number, mode: 'start' | 'idle'): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || pending.terminalOutcome) return;
-    clearTimeout(pending.timer);
-    pending.timerMode = mode;
-    pending.timer = setTimeout(() => {
-      const active = this.pendingPreviewRequests.get(requestId);
-      if (!active || active.terminalOutcome) return;
-      this.failPreviewRequest({
-        type: PREVIEW_MSG.ERROR,
-        requestId,
-        code: PREVIEW_ERROR.TIMEOUT,
-        message: mode === 'start' ? 'preview relay response start timeout' : 'preview relay stream idle timeout',
-        terminalOutcome: PREVIEW_TERMINAL_OUTCOME.TIMEOUT,
-      });
-      this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason: PREVIEW_ERROR.TIMEOUT });
-    }, timeoutMs);
-  }
-
-  private completePreviewRequest(requestId: string, outcome: string): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || pending.terminalOutcome) return;
-    pending.terminalOutcome = outcome;
-    clearTimeout(pending.timer);
-    if (!pending.started) {
-      pending.rejectStart(new Error(outcome));
-    } else if (pending.controller) {
-      // Drain any still-buffered chunks into the stream BEFORE closing, so a
-      // RESPONSE_END that races ahead of a slow consumer does not drop queued data
-      // (N1 metering fix — chunks live in pendingChunks, not the internal queue).
-      for (const chunk of pending.pendingChunks) {
-        pending.unconsumedBytes = Math.max(0, pending.unconsumedBytes - chunk.byteLength);
-        pending.controller.enqueue(chunk);
-      }
-      pending.pendingChunks = [];
-      pending.controller.close();
-    }
-    this.pendingPreviewRequests.delete(requestId);
-  }
-
-  private failPreviewRequest(msg: PreviewErrorMessage): void {
-    const pending = this.pendingPreviewRequests.get(msg.requestId);
-    if (!pending || pending.terminalOutcome) return;
-    pending.terminalOutcome = msg.terminalOutcome ?? PREVIEW_TERMINAL_OUTCOME.ERROR;
-    clearTimeout(pending.timer);
-    const error = new Error(msg.message || msg.code);
-    if (!pending.started) pending.rejectStart(error);
-    else pending.controller?.error(error);
-    this.pendingPreviewRequests.delete(msg.requestId);
-    logger.warn({
-      serverId: this.serverId,
-      requestId: msg.requestId,
-      code: msg.code,
-      message: msg.message,
-    }, 'Preview relay failed');
-  }
-
-  private abortPreviewRequest(requestId: string, reason: string, propagate: boolean): void {
-    const pending = this.pendingPreviewRequests.get(requestId);
-    if (!pending || pending.terminalOutcome) return;
-    pending.terminalOutcome = PREVIEW_TERMINAL_OUTCOME.ABORTED;
-    clearTimeout(pending.timer);
-    const error = new Error(reason);
-    if (!pending.started) pending.rejectStart(error);
-    else pending.controller?.error(error);
-    this.pendingPreviewRequests.delete(requestId);
-    if (propagate) this.sendPreviewControl({ type: PREVIEW_MSG.ABORT, requestId, reason });
-  }
-
-  private rejectAllPendingPreviewRequests(reason: string): void {
-    for (const requestId of this.pendingPreviewRequests.keys()) {
-      this.abortPreviewRequest(requestId, reason, false);
-    }
-  }
-
-  /**
-   * Tear down every relay belonging to `previewId` (run 8a975732-23a P1.4.2).
-   * Called when the registry evicts the preview (idle/hard-lifetime) so the
-   * client always sees a deterministic terminal: pending HTTP relays are aborted
-   * (and the abort is propagated to the daemon so the upstream fetch stops), and
-   * all WS tunnels for the preview are closed (NON-silent). MUST NOT leave a
-   * half-dead SSE or silently 404 a freshly-requested sub-resource.
-   */
-  terminatePreviewRelaysForPreview(previewId: string): void {
-    for (const [requestId, pending] of [...this.pendingPreviewRequests]) {
-      if (pending.previewId !== previewId) continue;
-      this.abortPreviewRequest(requestId, PREVIEW_ERROR.PREVIEW_EXPIRED, true);
-    }
-    this.closeAllPreviewWsForPreview(previewId);
-  }
-
-  // ── Preview WS Tunnel ──────────────────────────────────────────────────────
-
-  /**
-   * Begin a preview WS tunnel with a DEFERRED browser handshake (run
-   * 8a975732-23a P1.5.1). Sends `preview.ws.open` to the daemon and holds the
-   * browser HTTP upgrade open until the daemon reports the upstream-negotiated
-   * subprotocol via `WS_OPENED.protocol`. Only then do we complete the handshake
-   * (echoing that protocol) and promote to an active tunnel — so the browser's
-   * `WebSocket.protocol` matches the upstream end-to-end. On WS_ERROR / open
-   * timeout the handshake is failed without ever upgrading.
-   *
-   * `completeUpgrade(protocol)` MUST perform `wss.handleUpgrade(...)` selecting
-   * `protocol` and resolve the upgraded `WebSocket` (or null on failure).
-   */
-  beginPreviewWsTunnel(args: {
-    wsId: string;
-    previewId: string;
-    port: number;
-    path: string;
-    headers: Record<string, string>;
-    protocols: string[];
-    completeUpgrade: (protocol: string | undefined) => Promise<WebSocket | null>;
-    rejectUpgrade?: (status: number, reason: string) => void;
-  }): void {
-    const { wsId, previewId, port, path, headers, protocols, completeUpgrade, rejectUpgrade } = args;
-    const openTimer = setTimeout(() => {
-      const pending = this.pendingPreviewWsUpgrades.get(wsId);
-      if (!pending) return;
-      this.pendingPreviewWsUpgrades.delete(wsId);
-      pending.incomingQueue = [];
-      pending.incomingQueueBytes = 0;
-      logger.warn({ serverId: this.serverId, wsId, previewId, state: pending.state }, 'Preview WS tunnel open/upgrade timeout (deferred upgrade)');
-      if (pending.state === 'opening') {
-        if (pending.rejectUpgrade) {
-          pending.rejectUpgrade(504, 'open timeout');
-        } else {
-          void pending.completeUpgrade(undefined).catch(() => null);
-        }
-      }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1001, reason: 'open timeout' });
-      this.maybeCleanup();
-    }, PREVIEW_LIMITS.WS_OPEN_TIMEOUT_MS);
-    openTimer.unref?.();
-
-    this.pendingPreviewWsUpgrades.set(wsId, {
-      previewId,
-      completeUpgrade,
-      rejectUpgrade,
-      openTimer,
-      state: 'opening',
-      incomingQueue: [],
-      incomingQueueBytes: 0,
-    });
-
-    this.sendPreviewControl({
-      type: PREVIEW_MSG.WS_OPEN,
-      wsId,
-      previewId,
-      port,
-      path,
-      headers,
-      protocols,
-    });
-  }
-
-  /**
-   * Cancel a pending deferred WS upgrade when the browser socket closes or errors
-   * before `completeUpgrade` adopts an active tunnel. Releases quota and closes upstream.
-   */
-  cancelPendingPreviewWsUpgrade(wsId: string): void {
-    const pending = this.pendingPreviewWsUpgrades.get(wsId);
-    if (!pending) return;
-    this.pendingPreviewWsUpgrades.delete(wsId);
-    clearTimeout(pending.openTimer);
-    pending.incomingQueue = [];
-    pending.incomingQueueBytes = 0;
-    this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1001, reason: 'client disconnected' });
-    this.maybeCleanup();
-  }
-
-  /**
-   * Create a new WS tunnel in pending state.
-   * Sends preview.ws.open to daemon and starts open timeout timer.
-   */
-  createPreviewWsTunnel(
-    wsId: string,
-    previewId: string,
-    port: number,
-    path: string,
-    browserWs: WebSocket,
-    headers: Record<string, string>,
-    protocols: string[],
-  ): void {
-    const openTimer = setTimeout(() => {
-      const tunnel = this.previewWsTunnels.get(wsId);
-      if (!tunnel) return;
-      logger.warn({ serverId: this.serverId, wsId, previewId }, 'Preview WS tunnel open timeout');
-      try { tunnel.browserWs.close(1001, 'open timeout'); } catch { /* ignore */ }
-      this.cleanupTunnel(wsId);
-    }, PREVIEW_LIMITS.WS_OPEN_TIMEOUT_MS);
-
-    const tunnel: WsTunnelState = {
-      browserWs,
-      previewId,
-      idleTimer: null,
-      openTimer,
-      pingTimer: null,
-      state: 'pending',
-      messageQueue: [],
-      queueBytes: 0,
-      createdAt: Date.now(),
-    };
-    this.previewWsTunnels.set(wsId, tunnel);
-
-    // Wire browser WS events
-    browserWs.on('message', (data: Buffer | string, isBinary: boolean) => {
-      this.handleBrowserWsTunnelMessage(wsId, data, isBinary);
-    });
-
-    browserWs.on('close', (code: number, reason: Buffer) => {
-      this.handleBrowserWsTunnelClose(wsId, code, reason.toString());
-    });
-
-    browserWs.on('error', () => {
-      this.handleBrowserWsTunnelClose(wsId, 1011, 'error');
-    });
-
-    // Send preview.ws.open to daemon
-    this.sendPreviewControl({
-      type: PREVIEW_MSG.WS_OPEN,
-      wsId,
-      previewId,
-      port,
-      path,
-      headers,
-      protocols,
-    });
-  }
-
-  /**
-   * Adopt an already-upgraded browser socket into an ACTIVE tunnel (run
-   * 8a975732-23a P1.5.1, deferred-upgrade path).
-   */
-  private adoptActivePreviewWsTunnel(
-    wsId: string,
-    previewId: string,
-    browserWs: WebSocket,
-    protocol: string | undefined,
-  ): void {
-    const tunnel: WsTunnelState = {
-      browserWs,
-      previewId,
-      idleTimer: null,
-      openTimer: null,
-      pingTimer: null,
-      state: 'active',
-      messageQueue: [],
-      queueBytes: 0,
-      createdAt: Date.now(),
-    };
-    this.previewWsTunnels.set(wsId, tunnel);
-
-    browserWs.on('message', (data: Buffer | string, isBinary: boolean) => {
-      this.handleBrowserWsTunnelMessage(wsId, data, isBinary);
-    });
-    browserWs.on('close', (code: number, reason: Buffer) => {
-      this.handleBrowserWsTunnelClose(wsId, code, reason.toString());
-    });
-    browserWs.on('error', () => {
-      this.handleBrowserWsTunnelClose(wsId, 1011, 'error');
-    });
-
-    this.resetWsTunnelIdleTimer(wsId);
-    this.startWsTunnelKeepalive(wsId);
-    logger.info({ serverId: this.serverId, wsId, previewId, protocol }, 'Preview WS tunnel active (deferred upgrade)');
-  }
-
-  /**
-   * Called when daemon sends preview.ws.opened.
-   * Transitions tunnel to active state, flushes queued messages.
-   */
-  private closeWsTunnelSocket(ws: WebSocket, code?: number, reason?: string): void {
-    const sock = ws as WebSocket & { terminate?: () => void };
-    try {
-      if (isSendableWsCloseCode(code)) {
-        sock.close(code, reason);
-      } else if (typeof sock.terminate === 'function') {
-        sock.terminate();
-      } else {
-        sock.close();
-      }
-    } catch {
-      try {
-        if (typeof sock.terminate === 'function') {
-          sock.terminate();
-        } else {
-          sock.close();
-        }
-      } catch { /* ignore */ }
-    }
-  }
-
-  private resolvePreviewWsOpened(msg: PreviewWsOpenedMessage): void {
-    // Deferred-upgrade path (P1.5.1): keep entry + openTimer in pendingPreviewWsUpgrades
-    // until completeUpgrade() settles so an un-called wss.handleUpgrade cannot leak slots
-    // and early daemon WS_DATA/WS_CLOSE frames are buffered and never dropped.
-    const deferred = this.pendingPreviewWsUpgrades.get(msg.wsId);
-    if (deferred) {
-      if (deferred.state !== 'opening') return;
-      deferred.state = 'upgrading';
-      void deferred.completeUpgrade(msg.protocol).then((browserWs) => {
-        clearTimeout(deferred.openTimer);
-        const current = this.pendingPreviewWsUpgrades.get(msg.wsId);
-        if (current === deferred) {
-          this.pendingPreviewWsUpgrades.delete(msg.wsId);
-        }
-        if (current !== deferred) {
-          // Cancelled or timed out during upgrade — close socket safely and avoid orphan.
-          if (browserWs) {
-            this.closeWsTunnelSocket(browserWs, 1001, 'closed');
-          }
-          deferred.incomingQueue = [];
-          deferred.incomingQueueBytes = 0;
-          this.maybeCleanup();
-          return;
-        }
-        if (!browserWs) {
-          deferred.incomingQueue = [];
-          deferred.incomingQueueBytes = 0;
-          // Handshake failed after WS_OPENED — tell daemon to close upstream.
-          this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId: msg.wsId, code: 1011, reason: 'handshake failed' });
-          this.maybeCleanup();
-          return;
-        }
-        this.adoptActivePreviewWsTunnel(msg.wsId, deferred.previewId, browserWs, msg.protocol);
-        for (const frame of deferred.incomingQueue) {
-          if (!this.previewWsTunnels.has(msg.wsId)) break;
-          this.relayWsDataToBrowser(msg.wsId, frame.isBinary, frame.payload);
-        }
-        deferred.incomingQueue = [];
-        deferred.incomingQueueBytes = 0;
-        if (deferred.earlyClose && this.previewWsTunnels.has(msg.wsId)) {
-          this.closeWsTunnelSocket(browserWs, deferred.earlyClose.code, deferred.earlyClose.reason);
-          this.cleanupTunnel(msg.wsId);
-        }
-      }).catch((err) => {
-        clearTimeout(deferred.openTimer);
-        if (this.pendingPreviewWsUpgrades.get(msg.wsId) === deferred) {
-          this.pendingPreviewWsUpgrades.delete(msg.wsId);
-        }
-        deferred.incomingQueue = [];
-        deferred.incomingQueueBytes = 0;
-        logger.warn({ serverId: this.serverId, wsId: msg.wsId, err }, 'Preview WS deferred upgrade failed');
-        this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId: msg.wsId, code: 1011, reason: 'handshake failed' });
-        this.maybeCleanup();
-      });
-      return;
-    }
-
-    const tunnel = this.previewWsTunnels.get(msg.wsId);
-    if (!tunnel) return;
-
-    // Cancel open timeout
-    if (tunnel.openTimer) {
-      clearTimeout(tunnel.openTimer);
-      tunnel.openTimer = null;
-    }
-
-    tunnel.state = 'active';
-
-    // Flush queued messages to daemon
-    for (const queued of tunnel.messageQueue) {
-      const isBinary = (queued[0] & 0x01) !== 0;
-      const payload = queued.subarray(1);
-      if (this.daemonWs && this.authenticated) {
-        try {
-          this.daemonWs.send(packPreviewWsFrame(msg.wsId, isBinary, payload));
-        } catch (err) {
-          logger.warn({ serverId: this.serverId, wsId: msg.wsId, err }, 'Failed to flush queued WS message to daemon');
-        }
-      }
-    }
-    tunnel.messageQueue = [];
-    tunnel.queueBytes = 0;
-
-    // Start idle + keepalive timers
-    this.resetWsTunnelIdleTimer(msg.wsId);
-    this.startWsTunnelKeepalive(msg.wsId);
-
-    logger.info({ serverId: this.serverId, wsId: msg.wsId, previewId: tunnel.previewId, protocol: msg.protocol }, 'Preview WS tunnel active');
-  }
-
-  /**
-   * Called when daemon sends preview.ws.error.
-   * Rejects deferred handshake with HTTP status (no fake 101) or closes active WS with 1011.
-   */
-  private handlePreviewWsError(msg: PreviewWsErrorMessage): void {
-    const deferred = this.pendingPreviewWsUpgrades.get(msg.wsId);
-    if (deferred) {
-      if (deferred.state === 'upgrading') {
-        deferred.earlyClose = { code: 1011, reason: 'upstream error' };
-        return;
-      }
-      this.pendingPreviewWsUpgrades.delete(msg.wsId);
-      clearTimeout(deferred.openTimer);
-      const status = typeof msg.status === 'number' && Number.isInteger(msg.status) && msg.status >= 400 && msg.status <= 599
-        ? msg.status
-        : 502;
-      logger.warn({ serverId: this.serverId, wsId: msg.wsId, status, error: msg.error }, 'Preview WS upstream error before upgrade');
-      if (deferred.rejectUpgrade) {
-        deferred.rejectUpgrade(status, msg.error);
-      } else {
-        void deferred.completeUpgrade(undefined).catch(() => null);
-      }
-      this.maybeCleanup();
-      return;
-    }
-    const tunnel = this.previewWsTunnels.get(msg.wsId);
-    if (!tunnel) return;
-    logger.warn({ serverId: this.serverId, wsId: msg.wsId, error: msg.error }, 'Preview WS tunnel error from daemon');
-    this.closeWsTunnelSocket(tunnel.browserWs, 1011, 'upstream error');
-    this.cleanupTunnel(msg.wsId);
-  }
-
-  /**
-   * Called when daemon sends preview.ws.close.
-   * Rejects pre-open handshake cleanly or defers close until upgrading completes, or closes active WS.
-   */
-  private handlePreviewWsClose(msg: PreviewWsCloseMessage): void {
-    const deferred = this.pendingPreviewWsUpgrades.get(msg.wsId);
-    if (deferred) {
-      if (deferred.state === 'upgrading') {
-        deferred.earlyClose = { code: msg.code, reason: msg.reason };
-        return;
-      }
-      this.pendingPreviewWsUpgrades.delete(msg.wsId);
-      clearTimeout(deferred.openTimer);
-      if (deferred.rejectUpgrade) {
-        deferred.rejectUpgrade(502, msg.reason || 'upstream closed');
-      } else {
-        void deferred.completeUpgrade(undefined).catch(() => null);
-      }
-      this.maybeCleanup();
-      return;
-    }
-    const tunnel = this.previewWsTunnels.get(msg.wsId);
-    if (!tunnel) return;
-    this.closeWsTunnelSocket(tunnel.browserWs, msg.code, msg.reason);
-    this.cleanupTunnel(msg.wsId);
-  }
-
-  /**
-   * Relay a WS_DATA frame from daemon to the browser WS (or buffer while deferred upgrade completes).
-   */
-  private relayWsDataToBrowser(wsId: string, isBinary: boolean, payload: Buffer): void {
-    const deferred = this.pendingPreviewWsUpgrades.get(wsId);
-    if (deferred && deferred.state === 'upgrading') {
-      if (deferred.earlyClose) return;
-      if (payload.length > PREVIEW_LIMITS.MAX_WS_MESSAGE_BYTES) {
-        logger.warn({ serverId: this.serverId, wsId, size: payload.length }, 'Preview WS: daemon→browser pre-activation message too large — closing with 1009');
-        deferred.incomingQueue = [];
-        deferred.incomingQueueBytes = 0;
-        deferred.earlyClose = { code: 1009, reason: 'message too large' };
-        this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1009, reason: 'message too large' });
-        return;
-      }
-      const newBytes = deferred.incomingQueueBytes + payload.length;
-      if (newBytes > PREVIEW_LIMITS.MAX_WS_PENDING_QUEUE_BYTES) {
-        logger.warn({ serverId: this.serverId, wsId, size: newBytes }, 'Preview WS: pre-activation incoming queue overflow — closing with 1008');
-        deferred.incomingQueue = [];
-        deferred.incomingQueueBytes = 0;
-        deferred.earlyClose = { code: 1008, reason: 'policy violation' };
-        this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1008, reason: 'policy violation' });
-        return;
-      }
-      deferred.incomingQueue.push({ isBinary, payload: Buffer.from(payload) });
-      deferred.incomingQueueBytes = newBytes;
-      return;
-    }
-
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel || tunnel.state !== 'active') return;
-
-    // Enforce max message size
-    if (payload.length > PREVIEW_LIMITS.MAX_WS_MESSAGE_BYTES) {
-      logger.warn({ serverId: this.serverId, wsId, size: payload.length }, 'Preview WS: daemon→browser message too large — closing with 1009');
-      try { tunnel.browserWs.close(1009, 'message too large'); } catch { /* ignore */ }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1009, reason: 'message too large' });
-      this.cleanupTunnel(wsId);
-      return;
-    }
-
-    this.resetWsTunnelIdleTimer(wsId);
-    LocalWebPreviewRegistry.get(this.serverId).touch(tunnel.previewId);
-
-    try {
-      tunnel.browserWs.send(payload, { binary: isBinary });
-    } catch (err) {
-      logger.warn({ serverId: this.serverId, wsId, err }, 'Failed to relay WS_DATA to browser');
-    }
-  }
-
-  /**
-   * Handle message from browser on a WS tunnel connection.
-   */
-  private handleBrowserWsTunnelMessage(wsId: string, data: Buffer | string, isBinary: boolean): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-
-    const payload = Buffer.isBuffer(data) ? data : Buffer.from(data as string);
-
-    // Enforce max message size
-    if (payload.length > PREVIEW_LIMITS.MAX_WS_MESSAGE_BYTES) {
-      logger.warn({ serverId: this.serverId, wsId, size: payload.length }, 'Preview WS: browser→daemon message too large — closing with 1009');
-      try { tunnel.browserWs.close(1009, 'message too large'); } catch { /* ignore */ }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1009, reason: 'message too large' });
-      this.cleanupTunnel(wsId);
-      return;
-    }
-
-    if (tunnel.state === 'pending') {
-      // Queue message while waiting for preview.ws.opened
-      // Encode binary flag in first byte: 1=binary, 0=text
-      const flagByte = Buffer.allocUnsafe(1);
-      flagByte[0] = isBinary ? 1 : 0;
-      const entry = Buffer.concat([flagByte, payload]);
-      const newBytes = tunnel.queueBytes + entry.length;
-
-      if (newBytes > PREVIEW_LIMITS.MAX_WS_PENDING_QUEUE_BYTES) {
-        logger.warn({ serverId: this.serverId, wsId }, 'Preview WS: pending queue overflow — closing with 1008');
-        try { tunnel.browserWs.close(1008, 'policy violation'); } catch { /* ignore */ }
-        this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1008, reason: 'policy violation' });
-        this.cleanupTunnel(wsId);
-        return;
-      }
-
-      tunnel.messageQueue.push(entry);
-      tunnel.queueBytes = newBytes;
-      return;
-    }
-
-    // Active state — relay to daemon
-    this.resetWsTunnelIdleTimer(wsId);
-    LocalWebPreviewRegistry.get(this.serverId).touch(tunnel.previewId);
-
-    if (this.daemonWs && this.authenticated) {
-      try {
-        this.daemonWs.send(packPreviewWsFrame(wsId, isBinary, payload));
-      } catch (err) {
-        logger.warn({ serverId: this.serverId, wsId, err }, 'Failed to relay browser WS message to daemon');
-      }
-    }
-  }
-
-  /**
-   * Handle browser-side WS close on a tunnel connection.
-   * Notifies daemon and cleans up.
-   */
-  private handleBrowserWsTunnelClose(wsId: string, code: number, reason: string): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-    this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code, reason });
-    this.cleanupTunnel(wsId);
-  }
-
-  /**
-   * Close all WS tunnels for a given previewId.
-   * Called when the preview expires or is stopped.
-   */
-  closeAllPreviewWsForPreview(previewId: string): void {
-    for (const [wsId, tunnel] of this.previewWsTunnels) {
-      if (tunnel.previewId !== previewId) continue;
-      try { tunnel.browserWs.close(1001, 'preview closed'); } catch { /* ignore */ }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1001, reason: 'preview closed' });
-      this.cleanupTunnel(wsId);
-    }
-    // Also fail any deferred upgrades still awaiting WS_OPENED for this preview.
-    for (const [wsId, pending] of [...this.pendingPreviewWsUpgrades]) {
-      if (pending.previewId !== previewId) continue;
-      this.pendingPreviewWsUpgrades.delete(wsId);
-      clearTimeout(pending.openTimer);
-      if (pending.state === 'opening') {
-        if (pending.rejectUpgrade) {
-          pending.rejectUpgrade(502, 'preview closed');
-        } else {
-          void pending.completeUpgrade(undefined).catch(() => null);
-        }
-      }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1001, reason: 'preview closed' });
-    }
-  }
-
-  /**
-   * Close all WS tunnels. Called on daemon disconnect.
-   */
-  private closeAllPreviewWsTunnels(code: number, reason: string): void {
-    for (const [wsId, tunnel] of this.previewWsTunnels) {
-      try { tunnel.browserWs.close(code, reason); } catch { /* ignore */ }
-      this.cleanupTunnel(wsId);
-    }
-    // Fail any deferred upgrades — the daemon is gone, so the upstream can never open.
-    for (const [wsId, pending] of [...this.pendingPreviewWsUpgrades]) {
-      this.pendingPreviewWsUpgrades.delete(wsId);
-      clearTimeout(pending.openTimer);
-      if (pending.state === 'opening') {
-        if (pending.rejectUpgrade) {
-          pending.rejectUpgrade(502, reason);
-        } else {
-          void pending.completeUpgrade(undefined).catch(() => null);
-        }
-      }
-    }
-  }
-
-  /**
-   * Clean up a single tunnel entry (timers, map removal).
-   * Does NOT close the browserWs or send preview.ws.close — callers handle that.
-   */
-  private cleanupTunnel(wsId: string): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-    if (tunnel.idleTimer) { clearTimeout(tunnel.idleTimer); tunnel.idleTimer = null; }
-    if (tunnel.openTimer) { clearTimeout(tunnel.openTimer); tunnel.openTimer = null; }
-    if (tunnel.pingTimer) { clearInterval(tunnel.pingTimer); tunnel.pingTimer = null; }
-    this.previewWsTunnels.delete(wsId);
-    this.maybeCleanup();
-  }
-
-  /**
-   * Start periodic WS ping frames toward the browser to prevent intermediate proxies
-   * (Nginx/Cloudflare 60-100s timeouts) from dropping quiet active connections.
-   * Does NOT reset `idleTimer` so business idle timeout (WS_IDLE_TIMEOUT_MS) still applies.
-   */
-  private startWsTunnelKeepalive(wsId: string): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-    if (tunnel.pingTimer) clearInterval(tunnel.pingTimer);
-    tunnel.pingTimer = setInterval(() => {
-      const t = this.previewWsTunnels.get(wsId);
-      if (!t || t.state !== 'active') return;
-      try {
-        const sock = t.browserWs as WebSocket & { ping?: () => void; readyState?: number };
-        if (sock.readyState === 1 && typeof sock.ping === 'function') {
-          sock.ping();
-        }
-      } catch {
-        // ignore ping failure; socket close/error listeners handle cleanup
-      }
-    }, PREVIEW_LIMITS.WS_KEEPALIVE_MS);
-    tunnel.pingTimer.unref?.();
-  }
-
-  /**
-   * Reset (or start) the idle timer for a tunnel.
-   */
-  private resetWsTunnelIdleTimer(wsId: string): void {
-    const tunnel = this.previewWsTunnels.get(wsId);
-    if (!tunnel) return;
-    if (tunnel.idleTimer) clearTimeout(tunnel.idleTimer);
-    tunnel.idleTimer = setTimeout(() => {
-      const t = this.previewWsTunnels.get(wsId);
-      if (!t) return;
-      logger.info({ serverId: this.serverId, wsId, previewId: t.previewId }, 'Preview WS tunnel idle timeout — closing with 1000');
-      try { t.browserWs.close(1000, 'idle timeout'); } catch { /* ignore */ }
-      this.sendPreviewControl({ type: PREVIEW_MSG.WS_CLOSE, wsId, code: 1000, reason: 'idle timeout' });
-      this.cleanupTunnel(wsId);
-    }, PREVIEW_LIMITS.WS_IDLE_TIMEOUT_MS);
-  }
-
-  /**
-   * Periodic cleanup: remove tunnel entries where browser WS is no longer open.
-   * Defense-in-depth against missed close events.
-   */
   sweepStaleTunnels(): void {
-    for (const [wsId, tunnel] of this.previewWsTunnels) {
-      if (tunnel.browserWs.readyState !== WebSocket.OPEN) {
-        logger.info({ serverId: this.serverId, wsId }, 'Preview WS tunnel sweep: removing stale entry');
-        this.cleanupTunnel(wsId);
+    for (const session of [...this.tcpTunnelSessions]) {
+      if (session.ws.readyState !== WebSocket.OPEN) {
+        this.cleanupTcpTunnelSession(session);
       }
     }
     void this.sweepExpiredAutoBootstrapStarts().catch((err) => {
       logger.warn({ serverId: this.serverId, err }, 'Failed sweeping expired auto-bootstrap starts');
     });
-  }
-
-  /**
-   * Count WS tunnels for a given previewId (active + deferred-upgrade pending).
-   * Used by the upgrade handler to enforce `MAX_WS_PER_PREVIEW`; pending upgrades
-   * are counted so a flood of simultaneous handshakes can't bypass the ceiling.
-   */
-  getPreviewWsCount(previewId: string): number {
-    let count = 0;
-    for (const tunnel of this.previewWsTunnels.values()) {
-      if (tunnel.previewId === previewId) count++;
-    }
-    for (const pending of this.pendingPreviewWsUpgrades.values()) {
-      if (pending.previewId === previewId) count++;
-    }
-    return count;
-  }
-
-  /** Total WS tunnel count across all previews (active + deferred-upgrade pending). */
-  getServerWsCount(): number {
-    return this.previewWsTunnels.size + this.pendingPreviewWsUpgrades.size;
   }
 
   // ── Push notifications ──────────────────────────────────────────────────────
@@ -19055,8 +18228,8 @@ export class WsBridge {
       !this.daemonWs
       && !this.graceTimer
       && this.browserSockets.size === 0
-      && this.previewWsTunnels.size === 0
-      && this.pendingPreviewWsUpgrades.size === 0
+      && this.tcpTunnelSessions.size === 0
+      && this.tcpTunnelStreams.size === 0
       && !this.hasPendingAutoBootstrapWork()
     ) {
       this.dispose();

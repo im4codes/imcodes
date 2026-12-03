@@ -3302,7 +3302,7 @@
     "refresh": "Actualizar",
     "openInNewTab": "Abrir en una nueva pestaña",
     "closePreview": "Cerrar vista previa",
-    "sandboxNote": "La vista previa se ejecuta en un iframe con sandbox. Algunas apps funcionan mejor en una pestaña nueva.",
+    "sandboxNote": "Conectado mediante túnel TCP de bucle local (127.0.0.1).",
     "invalidPort": "Introduce un puerto entre 1 y 65535.",
     "openFailed": "No se pudo abrir la vista previa local.",
     "opening": "Abriendo vista previa…",
@@ -3311,7 +3311,10 @@
     "previewing": "Vista previa:",
     "initialPathNote": "La ruta solo establece la página inicial. Después de cargar, la navegación queda limitada por el puerto, no por esta ruta.",
     "portHistoryLabel": "Puertos recientes",
-    "pathHistoryLabel": "Rutas recientes"
+    "pathHistoryLabel": "Rutas recientes",
+    "appRequiredTitle": "Se requiere la app de IM.codes",
+    "appRequiredDesc": "Las vistas previas web locales funcionan mediante un túnel TCP de bucle local (127.0.0.1) en la app de escritorio o móvil de IM.codes.",
+    "downloadApp": "Descargar app de IM.codes"
   },
   "cron": {
     "send_only_when_idle_help": "Omitir esta ejecución si el destino está ocupado (activado por defecto con cualquier frecuencia)",

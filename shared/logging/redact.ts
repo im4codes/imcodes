@@ -1,4 +1,3 @@
-import { PREVIEW_ACCESS_TOKEN_QUERY_PARAM } from '../preview-types.js';
 
 export type Redactable = Record<string, unknown>;
 
@@ -45,7 +44,8 @@ export function isSensitiveValue(value: unknown): boolean {
  * is embedded in a URL VALUE, not a structured field key.
  */
 const SENSITIVE_QUERY_PARAM_KEYS = [
-  PREVIEW_ACCESS_TOKEN_QUERY_PARAM,
+  'preview_access_token',
+  'ticket',
   'access_token',
   'token',
 ];

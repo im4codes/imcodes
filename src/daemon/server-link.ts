@@ -19,7 +19,7 @@ import {
 } from '../../shared/shared-context-runtime-config.js';
 import { setTransportRelaySend } from './transport-relay.js';
 import { invalidateSharedMemoryAclForReconnect } from './shared-context-acl-state.js';
-import { cleanupPreviewRelaysForLink } from './preview-relay.js';
+import { cleanupTcpTunnelsForLink } from './tcp-tunnel-relay.js';
 import { cleanupStagedTempFilesForLink } from './file-transfer-handler.js';
 import { setProviderRegistryServerLink } from '../agent/provider-registry.js';
 import { flushPendingSubSessionClosedNotices, setActiveServerLink } from './active-server-link.js';
@@ -658,7 +658,7 @@ export class ServerLink {
     // A new authentication attempt replaces all authority learned over the
     // prior socket, even if that socket never delivers a close event.
     clearServerLinkSecurity('connect_replacement');
-    cleanupPreviewRelaysForLink(this);
+    cleanupTcpTunnelsForLink(this);
     void cleanupStagedTempFilesForLink(this).catch(() => {});
     // Clean up previous connection if any
     this.stopHeartbeat();
@@ -900,7 +900,7 @@ export class ServerLink {
       clearConnectTimeout();
       const errorMessage = (event as ErrorEvent).message ?? 'unknown';
       clearServerLinkSecurity('socket_error');
-      cleanupPreviewRelaysForLink(this);
+      cleanupTcpTunnelsForLink(this);
       void cleanupStagedTempFilesForLink(this).catch(() => {});
       logger.warn({ error: errorMessage }, 'ServerLink: error');
       this.diagnostics.record(STARTUP_DIAGNOSTIC_EVENT.WS_CONNECT_FAILED, { reason: errorMessage });
@@ -998,7 +998,7 @@ export class ServerLink {
       clearConnectTimeout();
       logger.info({ code: event.code, reason: event.reason }, 'ServerLink: closed');
       clearServerLinkSecurity('socket_close');
-      cleanupPreviewRelaysForLink(this);
+      cleanupTcpTunnelsForLink(this);
       void cleanupStagedTempFilesForLink(this).catch(() => {});
       this.recordRuntimeLinkStatus({
         state: 'disconnected',
@@ -1778,7 +1778,7 @@ export class ServerLink {
 
   disconnect(): void {
     clearServerLinkSecurity('explicit_disconnect');
-    cleanupPreviewRelaysForLink(this);
+    cleanupTcpTunnelsForLink(this);
     void cleanupStagedTempFilesForLink(this).catch(() => {});
     this.stopping = true;
     this.stopHeartbeat();
@@ -2015,7 +2015,7 @@ export class ServerLink {
     this.inForceReconnect = true;
     try {
       clearServerLinkSecurity(reason);
-      cleanupPreviewRelaysForLink(this);
+      cleanupTcpTunnelsForLink(this);
       void cleanupStagedTempFilesForLink(this).catch(() => {});
       this.stopHeartbeat();
       this.stopWatchdog();

@@ -3302,7 +3302,7 @@
     "refresh": "새로고침",
     "openInNewTab": "새 탭에서 열기",
     "closePreview": "미리보기 닫기",
-    "sandboxNote": "미리보기는 sandbox가 적용된 iframe에서 실행됩니다. 일부 앱은 새 탭에서 더 잘 동작합니다.",
+    "sandboxNote": "로컬 루프백 TCP 터널(127.0.0.1)을 통해 연결됩니다.",
     "invalidPort": "1에서 65535 사이의 포트를 입력하세요.",
     "openFailed": "로컬 미리보기를 열지 못했습니다.",
     "opening": "미리보기를 여는 중…",
@@ -3311,7 +3311,10 @@
     "previewing": "미리보기 중：",
     "initialPathNote": "이 경로는 처음 여는 페이지만 지정합니다. 로드 후 탐색 범위는 이 경로가 아니라 포트 기준입니다.",
     "portHistoryLabel": "최근 포트",
-    "pathHistoryLabel": "최근 경로"
+    "pathHistoryLabel": "최근 경로",
+    "appRequiredTitle": "IM.codes 앱이 필요합니다",
+    "appRequiredDesc": "로컬 웹 미리보기는 IM.codes 데스크톱 및 모바일 앱의 로컬 루프백 TCP 터널(127.0.0.1)을 통해 작동합니다.",
+    "downloadApp": "IM.codes 앱 다운로드"
   },
   "cron": {
     "send_only_when_idle_help": "대상이 사용 중이면 이번 실행 건너뛰기 (모든 주기에서 기본 켜짐)",

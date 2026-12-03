@@ -350,10 +350,6 @@ describe('auth nonce exchange API', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
         sessionName: 'deck_proj_brain',
         epoch: 11,
@@ -373,16 +369,14 @@ describe('auth nonce exchange API', () => {
       }));
 
     const {
-      createLocalWebPreview,
-      closeLocalWebPreview,
+      requestLocalTcpTunnelTicket,
       sendSessionViaHttp,
       cancelSessionViaHttp,
       fetchTimelineHistoryHttp,
       fetchTimelineTextTailHttp,
     } = await import('../src/api.js');
 
-    await createLocalWebPreview('srv id/1', 5173, 'app');
-    await closeLocalWebPreview('srv id/1', 'preview id/2');
+    await requestLocalTcpTunnelTicket('srv id/1', 5173);
     await sendSessionViaHttp('srv id/1', { sessionName: 'deck_proj_brain', text: 'hello' });
     await cancelSessionViaHttp('srv id/1', { sessionName: 'deck_proj_brain' });
     await expect(fetchTimelineHistoryHttp('srv id/1', 'deck_proj_brain', { limit: 25 }))
@@ -398,24 +392,23 @@ describe('auth nonce exchange API', () => {
       });
 
     const urls = fetchMock.mock.calls.map(([url]) => String(url));
-    expect(urls[0]).toBe('/api/server/srv%20id%2F1/local-web-preview');
-    expect(urls[1]).toBe('/api/server/srv%20id%2F1/local-web-preview/preview%20id%2F2');
-    expect(urls[2]).toBe('/api/server/srv%20id%2F1/session/send');
-    expect(urls[3]).toBe('/api/server/srv%20id%2F1/session/cancel');
-    expect(urls[4]).toBe('/api/server/srv%20id%2F1/timeline/history/full?sessionName=deck_proj_brain&limit=25');
-    expect(urls[5]).toBe('/api/server/srv%20id%2F1/timeline/text-tail?sessionName=deck_proj_brain');
+    expect(urls[0]).toBe('/api/server/srv%20id%2F1/tcp-tunnel/ticket');
+    expect(urls[1]).toBe('/api/server/srv%20id%2F1/session/send');
+    expect(urls[2]).toBe('/api/server/srv%20id%2F1/session/cancel');
+    expect(urls[3]).toBe('/api/server/srv%20id%2F1/timeline/history/full?sessionName=deck_proj_brain&limit=25');
+    expect(urls[4]).toBe('/api/server/srv%20id%2F1/timeline/text-tail?sessionName=deck_proj_brain');
   });
 
-  it('builds encoded local web preview proxy URLs with optional access tokens', async () => {
+  it('builds encoded local TCP tunnel WebSocket URLs with ticket', async () => {
     const {
-      buildLocalWebPreviewProxyUrlWithToken,
+      buildLocalTcpTunnelWsUrl,
       configure,
     } = await import('../src/api.js');
 
     configure('https://server.example/');
 
-    expect(buildLocalWebPreviewProxyUrlWithToken('srv id/1', 'preview id/2', 'app?tab=one#top', 'token+value')).toBe(
-      'https://server.example/api/server/srv%20id%2F1/local-web/preview%20id%2F2/app?tab=one&preview_access_token=token%2Bvalue#top',
+    expect(buildLocalTcpTunnelWsUrl('/api/server/srv%20id%2F1/tcp-tunnel', 'ticket+value')).toBe(
+      'wss://server.example/api/server/srv%20id%2F1/tcp-tunnel?ticket=ticket%2Bvalue',
     );
   });
 

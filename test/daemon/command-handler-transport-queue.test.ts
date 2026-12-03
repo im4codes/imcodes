@@ -280,9 +280,6 @@ vi.mock('../../src/daemon/file-transfer-handler.js', () => ({
   lookupAttachment: lookupAttachmentMock,
 }));
 
-vi.mock('../../src/daemon/preview-relay.js', () => ({
-  handlePreviewCommand: vi.fn(),
-}));
 
 vi.mock('../../src/daemon/provider-sessions.js', () => ({
   listProviderSessions: vi.fn(() => []),

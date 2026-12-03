@@ -3302,7 +3302,7 @@
     "refresh": "重新整理",
     "openInNewTab": "在新分頁開啟",
     "closePreview": "關閉預覽",
-    "sandboxNote": "預覽會在受 sandbox 限制的 iframe 中執行。某些應用在新分頁中效果更好。",
+    "sandboxNote": "透過本機迴環 TCP 隧道 (127.0.0.1) 直接連線預覽。",
     "invalidPort": "請輸入 1 到 65535 之間的連接埠。",
     "openFailed": "開啟本機預覽失敗。",
     "opening": "正在開啟預覽…",
@@ -3311,7 +3311,10 @@
     "previewing": "預覽中：",
     "initialPathNote": "這個路徑只決定初始開啟頁面；載入後，後續導覽是依埠範圍處理，而不是依這個路徑限制。",
     "portHistoryLabel": "最近使用的埠",
-    "pathHistoryLabel": "最近使用的路徑"
+    "pathHistoryLabel": "最近使用的路徑",
+    "appRequiredTitle": "需要使用 IM.codes 用戶端",
+    "appRequiredDesc": "本機網頁預覽透過用戶端內建的本機迴環 TCP 隧道 (127.0.0.1) 直接轉發流量，瀏覽器網頁版不支援。請使用 IM.codes 桌面版或行動版 App。",
+    "downloadApp": "下載 IM.codes 用戶端"
   },
   "cron": {
     "send_only_when_idle_help": "目標忙碌時略過本次執行（所有頻率預設開啟）",
