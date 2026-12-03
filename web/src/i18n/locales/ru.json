@@ -308,6 +308,7 @@
     "customPlaceholder": "Дополнение / свой ответ (необязательно)",
     "answerPlaceholder": "Ваш ответ",
     "dismiss": "Закрыть",
+    "clearSelection": "Сбросить выбор",
     "answer": "Ответить",
     "answered": "Отвечено",
     "interrupt": "Прервать этим ответом",

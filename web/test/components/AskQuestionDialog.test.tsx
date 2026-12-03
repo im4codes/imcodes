@@ -15,6 +15,7 @@ const translations: Record<string, string> = {
   'askQuestion.customPlaceholder': '自定义/补充（可选）',
   'askQuestion.answerPlaceholder': '输入你的回答',
   'askQuestion.dismiss': '关闭',
+  'askQuestion.clearSelection': '清除选择',
   'askQuestion.answer': '回答',
   'askQuestion.interrupt': '用此回答打断',
   'openspec.auto.ask.header': 'OpenSpec 自动交付',
@@ -319,6 +320,109 @@ describe('AskQuestionDialog', () => {
         isComposing: false,
       });
       expect(onSubmit).toHaveBeenLastCalledWith('[Cleanup] 继续（推荐）');
+
+      // P0 #1: Single-select recommended option can be cleared via keyboard-accessible Clear button so custom text submits alone
+      const clearBtn = screen.getByRole('button', { name: '清除选择' });
+      fireEvent.click(clearBtn);
+      const clearedRadios = Array.from(container.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+      expect(clearedRadios.every((r) => !r.checked)).toBe(true);
+      expect(screen.queryByRole('button', { name: '清除选择' })).toBeNull();
+      const customInput = screen.getByPlaceholderText('自定义/补充（可选）') as HTMLInputElement;
+      fireEvent.input(customInput, { target: { value: '自定义部署步骤' } });
+      fireEvent.click(screen.getByRole('button', { name: '回答' }));
+      expect(onSubmit).toHaveBeenLastCalledWith('[Cleanup] 自定义部署步骤');
+
+      // P0 #2: Same toolUseId and same question count with moved/added recommended options resets selection cleanly
+      rerender(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_sub_1',
+            toolUseId: 'tu-same-id',
+            waitMs: 60_000,
+            questions: [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: '(Recommended) Fast' }, { label: 'Safe' }],
+              },
+            ],
+          }}
+          onDismiss={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+      );
+      expect(
+        Array.from(container.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
+      ).toEqual([true, false]);
+
+      // Update options under the SAME toolUseId & length moving recommendation to index 1
+      rerender(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_sub_1',
+            toolUseId: 'tu-same-id',
+            waitMs: 60_000,
+            questions: [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: 'Fast' }, { label: '(Recommended) Safe' }],
+              },
+            ],
+          }}
+          onDismiss={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+      );
+      expect(
+        Array.from(container.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
+      ).toEqual([false, true]);
+      fireEvent.click(screen.getByRole('button', { name: '回答' }));
+      expect(onSubmit).toHaveBeenLastCalledWith('[Mode] (Recommended) Safe');
+
+      // Same toolUseId & length transitioning from unrecommended -> recommended preselects new recommendation
+      rerender(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_sub_1',
+            toolUseId: 'tu-add-rec',
+            waitMs: 60_000,
+            questions: [
+              {
+                header: 'Target',
+                question: 'Choose target',
+                options: [{ label: 'A' }, { label: 'B' }],
+              },
+            ],
+          }}
+          onDismiss={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+      );
+      expect(
+        Array.from(container.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
+      ).toEqual([false, false]);
+      rerender(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_sub_1',
+            toolUseId: 'tu-add-rec',
+            waitMs: 60_000,
+            questions: [
+              {
+                header: 'Target',
+                question: 'Choose target',
+                options: [{ label: 'A' }, { label: '（推荐）B' }],
+              },
+            ],
+          }}
+          onDismiss={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+      );
+      expect(
+        Array.from(container.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
+      ).toEqual([false, true]);
     } finally {
       vi.useRealTimers();
     }

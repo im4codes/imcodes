@@ -308,6 +308,7 @@
     "customPlaceholder": "Personalizado / extra (opcional)",
     "answerPlaceholder": "Tu respuesta",
     "dismiss": "Cerrar",
+    "clearSelection": "Borrar selección",
     "answer": "Responder",
     "answered": "Respondido",
     "interrupt": "Interrumpir con esto",

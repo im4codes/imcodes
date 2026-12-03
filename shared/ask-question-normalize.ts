@@ -61,6 +61,27 @@ export function getDefaultAskQuestionSelections(questions: readonly AskQuestionI
   });
 }
 
+/**
+ * Deterministic semantic signature over question text, headers, multiSelect,
+ * and option labels/descriptions/recommended status so UI surfaces reset cleanly
+ * when options or recommendations update under the same toolUseId/eventId
+ * without resetting on object-reference churn or timer ticks.
+ */
+export function getAskQuestionSignature(questions: readonly AskQuestionItem[]): string {
+  return JSON.stringify(
+    questions.map((q) => ({
+      q: q.question,
+      h: q.header ?? '',
+      m: Boolean(q.multiSelect),
+      o: (q.options ?? []).map((opt) => ({
+        l: opt.label,
+        d: opt.description ?? '',
+        r: isRecommendedAskOption(opt),
+      })),
+    })),
+  );
+}
+
 export function canonicalAskQuestionToolName(name: unknown): AskQuestionToolName | null {
   if (typeof name !== 'string') return null;
   let normalized = name.trim();

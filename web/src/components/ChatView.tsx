@@ -105,9 +105,10 @@ import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { AgentTodoList } from './AgentTodoList.js';
 import { DelegationClaimBadge, readDelegationClaimMetadata } from './DelegationClaimBadge.js';
 import { DelegationReplyInstructionCardView, DelegationSenderCardView } from './DelegationProtocolCard.js';
-import { AskQuestionOption, buildAskQuestionAnswer, localizeAskQuestionItem, type AskQuestionItem } from './AskQuestionDialog.js';
+import { AskQuestionClearButton, AskQuestionOption, buildAskQuestionAnswer, localizeAskQuestionItem, type AskQuestionItem } from './AskQuestionDialog.js';
 import {
   extractAskQuestionsFromToolCallPayload,
+  getAskQuestionSignature,
   getDefaultAskQuestionSelections,
   isAskQuestionToolName,
   normalizeAskQuestionsPayload,
@@ -8713,19 +8714,40 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
     () => rawQuestions.map((q) => localizeAskQuestionItem(q, t)),
     [rawQuestions, t],
   );
+  const questionsSignature = useMemo(
+    () => getAskQuestionSignature(displayQuestions),
+    [displayQuestions],
+  );
   const [selections, setSelections] = useState<Array<Set<number>>>(() =>
     getDefaultAskQuestionSelections(displayQuestions),
   );
   const [texts, setTexts] = useState<string[]>(() => displayQuestions.map(() => ''));
   const [submitted, setSubmitted] = useState(false);
   const [submittedAnswer, setSubmittedAnswer] = useState<string | null>(null);
+  const resetKey = `${event.eventId}\0${questionsSignature}`;
+  const lastResetKeyRef = useRef(resetKey);
+  const lastEventIdRef = useRef(event.eventId);
 
   useEffect(() => {
-    setSelections(getDefaultAskQuestionSelections(displayQuestions));
-    setTexts(displayQuestions.map(() => ''));
-    setSubmitted(false);
-    setSubmittedAnswer(null);
-  }, [event.eventId, displayQuestions.length]);
+    if (lastEventIdRef.current !== event.eventId) {
+      lastEventIdRef.current = event.eventId;
+      setSubmitted(false);
+      setSubmittedAnswer(null);
+    }
+    if (lastResetKeyRef.current !== resetKey) {
+      lastResetKeyRef.current = resetKey;
+      setSelections(getDefaultAskQuestionSelections(displayQuestions));
+      setTexts(displayQuestions.map(() => ''));
+    }
+  }, [event.eventId, resetKey, displayQuestions]);
+
+  function clearQuestionSelection(qi: number) {
+    setSelections((prev) => {
+      const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
+      next[qi] = new Set();
+      return next;
+    });
+  }
 
   const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
   const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0 && !submitted;
@@ -8759,31 +8781,38 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
               {q.header && <div class="ask-header ask-question-timeline-header">{q.header}</div>}
               <div class="ask-question ask-question-timeline-question">{q.question}</div>
               {q.options && q.options.length > 0 && (
-                <div class="ask-options ask-question-timeline-options">
-                  {q.options.map((opt, oi) => (
-                    <AskQuestionOption
-                      key={oi}
-                      label={opt.label}
-                      description={opt.description}
-                      multiSelect={q.multiSelect}
-                      name={`ask-inline-${event.eventId}-${qi}`}
-                      selected={Boolean(selections[qi]?.has(oi))}
-                      optionClassName="ask-question-timeline-option"
-                      onChange={() => {
-                        setSelections((prev) => {
-                          const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-                          if (q.multiSelect) {
-                            if (next[qi].has(oi)) next[qi].delete(oi);
-                            else next[qi].add(oi);
-                          } else {
-                            next[qi] = new Set([oi]);
-                          }
-                          return next;
-                        });
-                      }}
-                    />
-                  ))}
-                </div>
+                <>
+                  <div class="ask-options ask-question-timeline-options">
+                    {q.options.map((opt, oi) => (
+                      <AskQuestionOption
+                        key={oi}
+                        label={opt.label}
+                        description={opt.description}
+                        multiSelect={q.multiSelect}
+                        name={`ask-inline-${event.eventId}-${qi}`}
+                        selected={Boolean(selections[qi]?.has(oi))}
+                        optionClassName="ask-question-timeline-option"
+                        onChange={() => {
+                          setSelections((prev) => {
+                            const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
+                            if (q.multiSelect) {
+                              if (next[qi].has(oi)) next[qi].delete(oi);
+                              else next[qi].add(oi);
+                            } else {
+                              next[qi] = new Set([oi]);
+                            }
+                            return next;
+                          });
+                        }}
+                      />
+                    ))}
+                  </div>
+                  <AskQuestionClearButton
+                    visible={!q.multiSelect && (selections[qi]?.size ?? 0) > 0}
+                    label={t('askQuestion.clearSelection', { defaultValue: 'Clear selection' })}
+                    onClear={() => clearQuestionSelection(qi)}
+                  />
+                </>
               )}
               <input
                 class="ask-custom-input ask-question-timeline-input"

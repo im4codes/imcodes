@@ -308,6 +308,7 @@
     "customPlaceholder": "自訂/補充（可選）",
     "answerPlaceholder": "輸入你的回答",
     "dismiss": "關閉",
+    "clearSelection": "清除選擇",
     "answer": "回答",
     "answered": "已回答",
     "interrupt": "用此回答打斷",

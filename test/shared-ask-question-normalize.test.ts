@@ -3,6 +3,7 @@ import {
   canonicalAskQuestionToolName,
   extractAskQuestionsFromToolCallPayload,
   extractAskQuestionsFromToolName,
+  getAskQuestionSignature,
   getDefaultAskQuestionSelections,
   isAskQuestionToolName,
   isRecommendedAskOption,
@@ -224,5 +225,21 @@ describe('shared ask-question normalization', () => {
       [],     // no recommended marker -> unselected
       [],     // free-text -> empty set
     ]);
+
+    const sigBase = getAskQuestionSignature([
+      { header: 'Env', question: 'Pick env', options: [{ label: '(Recommended) Staging' }, { label: 'Prod' }] },
+    ]);
+    const sigClone = getAskQuestionSignature([
+      { header: 'Env', question: 'Pick env', options: [{ label: '(Recommended) Staging' }, { label: 'Prod' }] },
+    ]);
+    const sigMovedRec = getAskQuestionSignature([
+      { header: 'Env', question: 'Pick env', options: [{ label: 'Staging' }, { label: '(Recommended) Prod' }] },
+    ]);
+    const sigBoolRec = getAskQuestionSignature([
+      { header: 'Env', question: 'Pick env', options: [{ label: 'Staging', recommended: true }, { label: 'Prod' }] },
+    ]);
+    expect(sigClone).toBe(sigBase);
+    expect(sigMovedRec).not.toBe(sigBase);
+    expect(sigBoolRec).not.toBe(sigMovedRec);
   });
 });

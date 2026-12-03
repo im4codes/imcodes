@@ -1124,5 +1124,131 @@ describe('ask.question timeline card option clickability & indicators', () => {
 
     fireEvent.click(card2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
     expect(onAskAnswer).toHaveBeenCalledWith('tu-rec-inline-2', '[Restart] Restart now');
+
+    // P0 #1: Single-select recommended option can be cleared so custom text submits alone in AskQuestionTimelineCard
+    const eventsClear = [
+      makeAskEvent('ask-rec-clear', [
+        {
+          header: 'Choice',
+          question: 'Pick or type custom',
+          options: [
+            { label: '(Recommended) Default path' },
+            { label: 'Alt path' },
+          ],
+        },
+      ], 'tu-rec-clear', 1_700_000_004_000),
+    ];
+    rerender(
+      <ChatView
+        events={eventsClear}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const cardClear = container.querySelector('[data-event-id="ask-rec-clear"]')!;
+    const clearBtn = cardClear.querySelector('button.ask-btn-clear') as HTMLButtonElement | null;
+    expect(clearBtn).not.toBeNull();
+    fireEvent.click(clearBtn!);
+    expect(
+      Array.from(cardClear.querySelectorAll('input[type="radio"]')).every((r) => !(r as HTMLInputElement).checked),
+    ).toBe(true);
+    expect(cardClear.querySelector('button.ask-btn-clear')).toBeNull();
+    fireEvent.input(cardClear.querySelector('input.ask-custom-input') as HTMLInputElement, {
+      target: { value: 'Only my custom answer' },
+    });
+    fireEvent.click(cardClear.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-rec-clear', '[Choice] Only my custom answer');
+
+    // P0 #2: Same eventId and question count with updated/moved recommended options resets selection cleanly
+    const eventsSameId1 = [
+      makeAskEvent('ask-same-id', [
+        {
+          header: 'Env',
+          question: 'Choose env',
+          options: [
+            { label: '(Recommended) Dev' },
+            { label: 'Staging' },
+          ],
+        },
+      ], 'tu-same-inline', 1_700_000_005_000),
+    ];
+    rerender(
+      <ChatView
+        events={eventsSameId1}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const sameCard1 = container.querySelector('[data-event-id="ask-same-id"]')!;
+    expect(
+      Array.from(sameCard1.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
+    ).toEqual([true, false]);
+
+    const eventsSameId2 = [
+      makeAskEvent('ask-same-id', [
+        {
+          header: 'Env',
+          question: 'Choose env',
+          options: [
+            { label: 'Dev' },
+            { label: '(Recommended) Staging' },
+          ],
+        },
+      ], 'tu-same-inline', 1_700_000_005_000),
+    ];
+    rerender(
+      <ChatView
+        events={eventsSameId2}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const sameCard2 = container.querySelector('[data-event-id="ask-same-id"]')!;
+    expect(
+      Array.from(sameCard2.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
+    ).toEqual([false, true]);
+    fireEvent.click(sameCard2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-same-inline', '[Env] (Recommended) Staging');
+
+    // Same eventId transitioning from unrecommended -> recommended also applies recommendation cleanly
+    rerender(
+      <ChatView
+        events={[
+          makeAskEvent('ask-same-unrec', [
+            {
+              header: 'Step',
+              question: 'Next step?',
+              options: [{ label: 'Alpha' }, { label: 'Beta' }],
+            },
+          ], 'tu-same-unrec', 1_700_000_006_000),
+        ]}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    expect(
+      Array.from(container.querySelectorAll('[data-event-id="ask-same-unrec"] input[type="radio"]'))
+        .map((r) => (r as HTMLInputElement).checked),
+    ).toEqual([false, false]);
+
+    rerender(
+      <ChatView
+        events={[
+          makeAskEvent('ask-same-unrec', [
+            {
+              header: 'Step',
+              question: 'Next step?',
+              options: [{ label: 'Alpha' }, { label: '（推荐）Beta' }],
+            },
+          ], 'tu-same-unrec', 1_700_000_006_000),
+        ]}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    expect(
+      Array.from(container.querySelectorAll('[data-event-id="ask-same-unrec"] input[type="radio"]'))
+        .map((r) => (r as HTMLInputElement).checked),
+    ).toEqual([false, true]);
   });
 });

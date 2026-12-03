@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { ASK_QUESTION_WAIT_MS, ASK_QUESTION_RETENTION_MS } from '@shared/ask-question-timing.js';
-import { getDefaultAskQuestionSelections, type AskOption, type AskQuestionItem } from '@shared/ask-question-normalize.js';
+import { getAskQuestionSignature, getDefaultAskQuestionSelections, type AskOption, type AskQuestionItem } from '@shared/ask-question-normalize.js';
 import { fallbackReadableSessionDisplay, isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
 import { isSubSessionName } from '../session-list-merge.js';
 
@@ -177,6 +177,24 @@ export function AskQuestionOption({
   );
 }
 
+/** Shared keyboard-accessible clear-selection button for single-select questions. */
+export function AskQuestionClearButton({
+  visible,
+  label,
+  onClear,
+}: {
+  visible: boolean;
+  label: string;
+  onClear: () => void;
+}) {
+  if (!visible) return null;
+  return (
+    <button type="button" class="ask-btn-clear" onClick={onClear}>
+      {label}
+    </button>
+  );
+}
+
 export function AskQuestionDialog({
   pending,
   onSubmit,
@@ -197,6 +215,10 @@ export function AskQuestionDialog({
   const displayQuestions = useMemo(
     () => questions.map((q) => localizeAskQuestionItem(q, t)),
     [questions, t]
+  );
+  const questionsSignature = useMemo(
+    () => getAskQuestionSignature(displayQuestions),
+    [displayQuestions]
   );
 
   // ── Countdown / retention phases ──────────────────────────────────────────
@@ -230,11 +252,23 @@ export function AskQuestionDialog({
     getDefaultAskQuestionSelections(displayQuestions)
   );
   const [texts, setTexts] = useState<string[]>(() => displayQuestions.map(() => ''));
+  const resetKey = `${pending.toolUseId}\0${questionsSignature}`;
+  const lastResetKeyRef = useRef(resetKey);
 
   useEffect(() => {
+    if (lastResetKeyRef.current === resetKey) return;
+    lastResetKeyRef.current = resetKey;
     setSelections(getDefaultAskQuestionSelections(displayQuestions));
     setTexts(displayQuestions.map(() => ''));
-  }, [pending.toolUseId, displayQuestions.length]);
+  }, [resetKey, displayQuestions]);
+
+  function clearQuestionSelection(qi: number) {
+    setSelections((prev) => {
+      const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
+      next[qi] = new Set();
+      return next;
+    });
+  }
 
   function toggleOption(qi: number, oi: number) {
     setSelections((prev) => {
@@ -289,29 +323,36 @@ export function AskQuestionDialog({
             {q.header && <div class="ask-header">{q.header}</div>}
             <div class="ask-question">{q.question}</div>
             {q.options && q.options.length > 0 && (
-              <div class="ask-options">
-                {q.options.map((opt, oi) => (
-                  <AskQuestionOption
-                    key={oi}
-                    label={opt.label}
-                    description={opt.description}
-                    multiSelect={q.multiSelect}
-                    name={`ask-modal-${pending.toolUseId}-${qi}`}
-                    selected={Boolean(selections[qi]?.has(oi))}
-                    onChange={() => {
-                      if (q.multiSelect) {
-                        toggleOption(qi, oi);
-                      } else {
-                        setSelections((prev) => {
-                          const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-                          next[qi] = new Set([oi]);
-                          return next;
-                        });
-                      }
-                    }}
-                  />
-                ))}
-              </div>
+              <>
+                <div class="ask-options">
+                  {q.options.map((opt, oi) => (
+                    <AskQuestionOption
+                      key={oi}
+                      label={opt.label}
+                      description={opt.description}
+                      multiSelect={q.multiSelect}
+                      name={`ask-modal-${pending.toolUseId}-${qi}`}
+                      selected={Boolean(selections[qi]?.has(oi))}
+                      onChange={() => {
+                        if (q.multiSelect) {
+                          toggleOption(qi, oi);
+                        } else {
+                          setSelections((prev) => {
+                            const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
+                            next[qi] = new Set([oi]);
+                            return next;
+                          });
+                        }
+                      }}
+                    />
+                  ))}
+                </div>
+                <AskQuestionClearButton
+                  visible={!q.multiSelect && (selections[qi]?.size ?? 0) > 0}
+                  label={t('askQuestion.clearSelection', { defaultValue: 'Clear selection' })}
+                  onClear={() => clearQuestionSelection(qi)}
+                />
+              </>
             )}
             <input
               class="ask-custom-input"

@@ -308,6 +308,7 @@
     "customPlaceholder": "カスタム / 補足（任意）",
     "answerPlaceholder": "回答を入力",
     "dismiss": "閉じる",
+    "clearSelection": "選択をクリア",
     "answer": "回答",
     "answered": "回答済み",
     "interrupt": "この回答で割り込む",

@@ -308,6 +308,7 @@
     "customPlaceholder": "사용자 지정 / 추가 입력(선택 사항)",
     "answerPlaceholder": "답변 입력",
     "dismiss": "닫기",
+    "clearSelection": "선택 지우기",
     "answer": "답변",
     "answered": "답변 완료",
     "interrupt": "이 답변으로 중단",

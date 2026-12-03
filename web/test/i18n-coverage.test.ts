@@ -1037,7 +1037,7 @@ describe('generic i18n coverage guard', () => {
 
   it('keeps askQuestion source/jump keys present and translated across all 7 locales', () => {
     const enMessages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales/en.json'), 'utf8')) as Record<string, any>;
-    const keys = ['askQuestion.fromTab', 'askQuestion.fromSubSession', 'askQuestion.goToSession'] as const;
+    const keys = ['askQuestion.fromTab', 'askQuestion.fromSubSession', 'askQuestion.goToSession', 'askQuestion.clearSelection'] as const;
     for (const locale of SUPPORTED_LOCALES) {
       const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
       for (const key of keys) {
