@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { verifyAuthenticationResponse as VerifyAuthenticationResponse } from '@simplewebauthn/server';
 import type { Database } from './client.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
-import type { EnterprisePolicyDecision } from '../enterprise-contract.js';
+import type { EffectiveTeamMembership, EnterprisePolicyDecision } from '../enterprise-contract.js';
 import {
   assertEnterpriseSchemaGuardInTx,
   getLoadedEnterpriseServerPlugin,
@@ -442,28 +442,61 @@ export async function listDocumentSharesForServer(
   return rows.map(mapDbRow);
 }
 
+async function resolveMembershipTeamNames(
+  db: Database,
+  memberships: readonly EffectiveTeamMembership[],
+): Promise<Map<string, string>> {
+  const teamNames = new Map<string, string>();
+  const missingNameIds: string[] = [];
+  for (const m of memberships) {
+    if (!m.teamId) continue;
+    if (m.teamName) {
+      teamNames.set(m.teamId, m.teamName);
+    } else if (!teamNames.has(m.teamId)) {
+      teamNames.set(m.teamId, '');
+      missingNameIds.push(m.teamId);
+    }
+  }
+  if (missingNameIds.length > 0) {
+    const teamRows = await db.query<{ id: string; name: string }>(
+      'SELECT id, name FROM teams WHERE id = ANY($1::text[])',
+      [missingNameIds],
+    );
+    for (const row of teamRows) {
+      if (row?.id && row.name) teamNames.set(row.id, row.name);
+    }
+  }
+  return teamNames;
+}
+
 export async function listServerDocumentGroups(
   db: Database,
   serverId: string,
   actorUserId: string,
 ): Promise<ServerDocumentGroup[]> {
-  // Only global teams owned by or having caller as a member are eligible.
-  // machine_groups / legacy servers.team_id only annotate boundToServer for eligible groups.
-  const managedTeams = await db.query<{ id: string; name: string }>(
-    `SELECT t.id, t.name
-       FROM teams t
-      WHERE t.owner_id = $1
-         OR EXISTS (
-           SELECT 1 FROM team_members tm
-            WHERE tm.team_id = t.id AND tm.user_id = $1
-         )`,
-    [actorUserId],
-  );
+  // Only global teams eligible for the caller are listed; machine_groups / legacy
+  // servers.team_id only annotate boundToServer for eligible groups.
+  let teamNames: Map<string, string>;
+  if (isEffectiveTeamMembershipPluginActive()) {
+    const memberships = await resolveEffectiveTeamMemberships(db, actorUserId);
+    teamNames = await resolveMembershipTeamNames(db, memberships);
+  } else {
+    const managedTeams = await db.query<{ id: string; name: string }>(
+      `SELECT t.id, t.name
+         FROM teams t
+        WHERE t.owner_id = $1
+           OR EXISTS (
+             SELECT 1 FROM team_members tm
+              WHERE tm.team_id = t.id AND tm.user_id = $1
+           )`,
+      [actorUserId],
+    );
 
-  const teamNames = new Map<string, string>();
-  for (const row of managedTeams) {
-    if (!row?.id) continue;
-    teamNames.set(row.id, row.name);
+    teamNames = new Map<string, string>();
+    for (const row of managedTeams) {
+      if (!row?.id) continue;
+      teamNames.set(row.id, row.name);
+    }
   }
 
   const teamIds = [...teamNames.keys()];
@@ -519,7 +552,7 @@ export async function listServerDocumentGroups(
   return teamIds
     .map((id) => ({
       id,
-      name: teamNames.get(id) ?? id,
+      name: teamNames.get(id) || id,
       memberCount: memberSets.get(id)?.size ?? 0,
       boundToServer: boundIds.has(id),
     }))
@@ -573,6 +606,7 @@ export async function checkDocumentSharePolicyInTx(
     serverId: string;
     serverOwnerUserId?: string | null;
     targetUserId: string | null;
+    targetTeamId?: string | null;
     shareMode: string;
   },
 ): Promise<EnterprisePolicyDecision> {
@@ -594,6 +628,7 @@ export async function checkDocumentSharePolicyInTx(
     serverId: params.serverId,
     serverOwnerUserId: ownerUserId,
     targetUserId: params.targetUserId,
+    targetTeamId: params.targetTeamId ?? null,
     shareMode: params.shareMode,
   });
 }
@@ -656,30 +691,11 @@ export async function listDocumentsSharedWithUser(
     [now, userId],
   );
   const hasGroupCandidate = rows.some((r) => parseTeamShareTargetUserId(r.target_user_id) !== null);
-  const userTeamNames = new Map<string, string>();
+  let userTeamNames = new Map<string, string>();
   if (hasGroupCandidate) {
     if (isEffectiveTeamMembershipPluginActive()) {
       const memberships = await resolveEffectiveTeamMemberships(db, userId);
-      const missingNameIds: string[] = [];
-      for (const m of memberships) {
-        if (m.teamName) {
-          userTeamNames.set(m.teamId, m.teamName);
-        } else {
-          missingNameIds.push(m.teamId);
-        }
-      }
-      if (missingNameIds.length > 0) {
-        const teamRows = await db.query<{ id: string; name: string }>(
-          'SELECT id, name FROM teams WHERE id = ANY($1::text[])',
-          [missingNameIds],
-        );
-        for (const row of teamRows) {
-          if (row?.id) userTeamNames.set(row.id, row.name);
-        }
-        for (const id of missingNameIds) {
-          if (!userTeamNames.has(id)) userTeamNames.set(id, '');
-        }
-      }
+      userTeamNames = await resolveMembershipTeamNames(db, memberships);
     } else {
       const userTeamRows = await db.query<{ team_id: string; name: string }>(
         `SELECT tm.team_id, t.name
@@ -728,7 +744,8 @@ export async function listDocumentsSharedWithUser(
   if (plugin?.authorizeServerShareInTx && filtered.length > 0) {
     const decisionCache = new Map<string, Promise<boolean>>();
     const checks = await Promise.all(filtered.map(async (r) => {
-      const cacheKey = `${r.server_id}\0${r.share_mode}`;
+      const targetTeamId = r.share_mode === 'team' ? (parseTeamShareTargetUserId(r.target_user_id) ?? null) : null;
+      const cacheKey = `${r.server_id}\0${r.share_mode}\0${targetTeamId ?? ''}`;
       let allowedPromise = decisionCache.get(cacheKey);
       if (!allowedPromise) {
         allowedPromise = checkDocumentSharePolicyInTx(db, {
@@ -737,6 +754,7 @@ export async function listDocumentsSharedWithUser(
           serverId: r.server_id,
           serverOwnerUserId: r.server_owner_user_id ?? null,
           targetUserId: userId,
+          targetTeamId,
           shareMode: r.share_mode,
         }).then((d) => d.allowed);
         decisionCache.set(cacheKey, allowedPromise);
@@ -825,6 +843,7 @@ export async function updateDocumentShare(
         actorUserId: patch.actorUserId,
         serverId,
         targetUserId: existing.share_mode === 'user' ? existing.target_user_id : null,
+        targetTeamId: existing.share_mode === 'team' ? (parseTeamShareTargetUserId(existing.target_user_id) ?? null) : null,
         shareMode: existing.share_mode,
       });
       if (!policy.allowed) {
@@ -982,6 +1001,7 @@ export async function verifyAndBindExternalShareDevice(
       actorUserId: verifyActorUserId,
       serverId: share.serverId,
       targetUserId: verifyActorUserId,
+      targetTeamId: share.targetTeamId ?? null,
       shareMode: share.shareMode,
     });
     if (!policy.allowed) {
@@ -1215,6 +1235,7 @@ export async function redeemMagicInviteShare(
         serverId: share.serverId,
         serverOwnerUserId: serverRow.user_id,
         targetUserId: redeemActorId,
+        targetTeamId: share.targetTeamId ?? null,
         shareMode: 'magic_invite',
       });
       if (!policy.allowed) {
@@ -1506,6 +1527,7 @@ export async function resolveEffectiveDocumentAccess(
         serverId: input.serverId,
         serverOwnerUserId: server.user_id,
         targetUserId: userId,
+        targetTeamId: extRow.share_mode === 'team' ? (parseTeamShareTargetUserId(extRow.target_user_id) ?? null) : null,
         shareMode: extRow.share_mode,
       });
       if (!policy.allowed) {
@@ -1658,8 +1680,11 @@ export async function resolveEffectiveDocumentAccess(
   const plugin = getLoadedEnterpriseServerPlugin();
   let authorizedShares = activeShares;
   if (plugin?.authorizeServerShareInTx) {
-    const allowedByMode = new Map<string, boolean>();
-    for (const mode of new Set(activeShares.map((r) => r.share_mode))) {
+    const allowedByPolicyKey = new Map<string, boolean>();
+    for (const r of activeShares) {
+      const targetTeamId = r.share_mode === 'team' ? (parseTeamShareTargetUserId(r.target_user_id) ?? null) : null;
+      const policyKey = `${r.share_mode}\0${targetTeamId ?? ''}`;
+      if (allowedByPolicyKey.has(policyKey)) continue;
       const decision = await plugin.authorizeServerShareInTx(db, {
         kind: 'daemon_doc_share',
         stage: 'redeem',
@@ -1667,11 +1692,15 @@ export async function resolveEffectiveDocumentAccess(
         serverId: input.serverId,
         serverOwnerUserId: server.user_id,
         targetUserId: userId,
-        shareMode: mode,
+        targetTeamId,
+        shareMode: r.share_mode,
       });
-      allowedByMode.set(mode, decision.allowed);
+      allowedByPolicyKey.set(policyKey, decision.allowed);
     }
-    authorizedShares = activeShares.filter((r) => allowedByMode.get(r.share_mode) === true);
+    authorizedShares = activeShares.filter((r) => {
+      const targetTeamId = r.share_mode === 'team' ? (parseTeamShareTargetUserId(r.target_user_id) ?? null) : null;
+      return allowedByPolicyKey.get(`${r.share_mode}\0${targetTeamId ?? ''}`) === true;
+    });
     if (authorizedShares.length === 0) {
       return denied('enterprise_external_share_forbidden');
     }

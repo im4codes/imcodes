@@ -302,6 +302,7 @@ documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): P
         actorUserId: userId,
         serverId,
         targetUserId: resolvedTargetUserId ?? null,
+        targetTeamId: shareMode === 'team' ? (matchedGroup?.id ?? requestedTeamId ?? null) : null,
         shareMode,
       });
       if (!policy.allowed) {

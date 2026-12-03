@@ -25,8 +25,11 @@ import {
 } from '../src/routes/document-sharing.js';
 import {
   hasVerifiedExternalSharePin,
+  listDocumentsSharedWithUser,
+  listServerDocumentGroups,
   redeemMagicInviteShare,
   resolveEffectiveDocumentAccess,
+  toTeamShareTargetUserId,
   verifyAndBindExternalShareDevice,
 } from '../src/db/document-sharing.js';
 import { sharedContextRoutes } from '../src/routes/shared-context.js';
@@ -106,7 +109,8 @@ class P3TestDb implements Database {
   }>();
   teams = new Map<string, { id: string; name: string; owner_id: string }>();
   teamMembers = new Map<string, { team_id: string; user_id: string; role: string }>();
-  servers = new Map<string, { id: string; user_id: string; name: string; status: string }>();
+  machineGroups = new Set<string>();
+  servers = new Map<string, { id: string; user_id: string; name: string; status: string; team_id?: string | null }>();
   tabShares = new Map<string, Record<string, unknown>>();
   docShares = new Map<string, Record<string, unknown>>();
   projections = new Map<string, {
@@ -449,6 +453,66 @@ class P3TestDb implements Database {
       return (this.rdHosts.has(String(params[0]))
         ? [{ server_id: 'srv-1', host_id: String(params[0]), endpoint_role: 'full', controlled_capabilities: null }]
         : []) as T[];
+    }
+    if (s.includes('from teams t where t.owner_id')) {
+      const uid = String(params[0]);
+      const out: Array<{ id: string; name: string }> = [];
+      for (const t of this.teams.values()) {
+        const isMember = [...this.teamMembers.values()].some((tm) => tm.team_id === t.id && tm.user_id === uid);
+        if (t.owner_id === uid || isMember) out.push({ id: t.id, name: t.name });
+      }
+      return out as T[];
+    }
+    if (s.includes('from teams where id = any')) {
+      const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+      return ids
+        .map((id) => this.teams.get(id))
+        .filter((t): t is { id: string; name: string; owner_id: string } => Boolean(t))
+        .map((t) => ({ id: t.id, name: t.name })) as T[];
+    }
+    if (s.includes('from machine_groups mg join teams t')) {
+      const sid = String(params[0]);
+      const out: Array<{ id: string; name: string }> = [];
+      for (const key of this.machineGroups) {
+        const [mgSid, teamId] = key.split(':');
+        if (mgSid !== sid) continue;
+        const t = this.teams.get(teamId);
+        if (t) out.push({ id: t.id, name: t.name });
+      }
+      return out as T[];
+    }
+    if (s.includes('from servers s join teams t on t.id = s.team_id')) {
+      const srv = this.servers.get(String(params[0]));
+      if (!srv?.team_id) return [] as T[];
+      const t = this.teams.get(srv.team_id);
+      return (t ? [{ id: t.id, name: t.name }] : []) as T[];
+    }
+    if (s.includes('from team_members tm join users u on u.id = tm.user_id')) {
+      const ids = new Set(Array.isArray(params[0]) ? params[0].map(String) : []);
+      const status = String(params[1] ?? 'active');
+      const out: Array<{ team_id: string; user_id: string }> = [];
+      for (const tm of this.teamMembers.values()) {
+        if (!ids.has(tm.team_id)) continue;
+        const u = this.users.get(tm.user_id);
+        if ((u?.status ?? 'active') === status) out.push({ team_id: tm.team_id, user_id: tm.user_id });
+      }
+      return out as T[];
+    }
+    if (s.includes('from team_members tm join teams t on t.id = tm.team_id')) {
+      const uid = String(params[0]);
+      const out: Array<{ team_id: string; team_name: string; role: string }> = [];
+      for (const tm of this.teamMembers.values()) {
+        if (tm.user_id !== uid) continue;
+        const t = this.teams.get(tm.team_id);
+        if (t) out.push({ team_id: t.id, team_name: t.name, role: tm.role });
+      }
+      return out as T[];
+    }
+    if (s.includes('from team_members where user_id = $1')) {
+      const uid = String(params[0]);
+      return [...this.teamMembers.values()]
+        .filter((tm) => tm.user_id === uid)
+        .map((tm) => ({ team_id: tm.team_id })) as T[];
     }
     if (s.includes('from teams t join team_members tm')) {
       const uid = String(params[0]);
@@ -1622,6 +1686,238 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
       ok: false,
       status: 403,
       body: { error: 'forbidden' },
+    });
+  });
+
+  it('document-sharing team contract: listServerDocumentGroups delegates to resolveEffectiveTeamMemberships and authorizeServerShareInTx receives targetTeamId without cache collision', async () => {
+    const db = new P3TestDb();
+    db.users.set('owner-1', { id: 'owner-1', username: 'owner1', status: 'active', sessions_valid_after: 0 });
+    db.users.set('member-1', { id: 'member-1', username: 'member1', status: 'active', sessions_valid_after: 0 });
+    db.servers.set('srv-1', { id: 'srv-1', user_id: 'owner-1', name: 'Srv 1', status: 'online', team_id: 'team-a' });
+    db.teams.set('team-a', { id: 'team-a', name: 'Enterprise Team A', owner_id: 'owner-1' });
+    db.teams.set('team-b', { id: 'team-b', name: 'Enterprise Team B', owner_id: 'other-owner' });
+    db.teams.set('team-personal', { id: 'team-personal', name: 'Out-of-Scope Legacy Team', owner_id: 'owner-1' });
+    db.teamMembers.set('team-a:owner-1', { team_id: 'team-a', user_id: 'owner-1', role: 'owner' });
+    db.teamMembers.set('team-a:member-1', { team_id: 'team-a', user_id: 'member-1', role: 'member' });
+    db.teamMembers.set('team-b:member-1', { team_id: 'team-b', user_id: 'member-1', role: 'member' });
+    db.teamMembers.set('team-personal:owner-1', { team_id: 'team-personal', user_id: 'owner-1', role: 'owner' });
+    db.teamMembers.set('team-personal:member-1', { team_id: 'team-personal', user_id: 'member-1', role: 'member' });
+    db.machineGroups.add('srv-1:team-b');
+
+    // Dual-mode: without effective-team plugin, legacy SQL includes all raw owned/member teams
+    const legacyGroups = await listServerDocumentGroups(db, 'srv-1', 'owner-1');
+    expect(legacyGroups.map((g) => ({ id: g.id, boundToServer: g.boundToServer, memberCount: g.memberCount }))).toEqual([
+      { id: 'team-a', boundToServer: true, memberCount: 2 },
+      { id: 'team-personal', boundToServer: false, memberCount: 2 },
+      { id: 'team-1', boundToServer: false, memberCount: 2 },
+    ]);
+
+    const authCalls: Array<{ stage: string; shareMode: string; targetTeamId: string | null | undefined; targetUserId: string | null | undefined }> = [];
+    let allowTeamB = false;
+    __setLoadedEnterpriseServerPluginForTests({
+      ...makeLegacyPlugin(),
+      resolveEffectiveTeamMemberships: async (_db, userId) => {
+        if (userId === 'owner-1') {
+          return [
+            { teamId: 'team-a', teamName: 'Enterprise Team A', role: 'owner' },
+            { teamId: 'team-b', teamName: 'Enterprise Team B (Scoped)', role: 'admin' },
+          ];
+        }
+        if (userId === 'member-1') {
+          return [
+            { teamId: 'team-a', teamName: 'Enterprise Team A', role: 'member' },
+            { teamId: 'team-b', teamName: 'Enterprise Team B (Scoped)', role: 'member' },
+          ];
+        }
+        return [];
+      },
+      authorizeServerShareInTx: async (_tx, ctx) => {
+        authCalls.push({
+          stage: ctx.stage,
+          shareMode: ctx.shareMode,
+          targetTeamId: ctx.targetTeamId,
+          targetUserId: ctx.targetUserId,
+        });
+        if (ctx.kind === 'daemon_doc_share' && ctx.shareMode === 'team') {
+          if (ctx.targetTeamId === 'team-b' && !allowTeamB) {
+            return { allowed: false, status: 403, error: 'enterprise_team_forbidden' };
+          }
+          if (ctx.targetTeamId === 'team-a' || (ctx.targetTeamId === 'team-b' && allowTeamB)) {
+            return { allowed: true };
+          }
+          return { allowed: false, status: 403, error: 'enterprise_team_forbidden' };
+        }
+        return { allowed: true };
+      },
+    });
+
+    // Active plugin: listServerDocumentGroups delegates to resolveEffectiveTeamMemberships, filtering out team-personal
+    const scopedGroups = await listServerDocumentGroups(db, 'srv-1', 'owner-1');
+    expect(scopedGroups).toEqual([
+      { id: 'team-a', name: 'Enterprise Team A', boundToServer: true, memberCount: 2 },
+      { id: 'team-b', name: 'Enterprise Team B (Scoped)', boundToServer: true, memberCount: 1 },
+    ]);
+
+    const env = makeEnv(db);
+    const app = new Hono<{ Bindings: Env }>();
+    app.route('/api', documentSharingRoutes);
+
+    // Out-of-scope team rejected at group lookup before policy check
+    const outOfScopeGrant = await app.request('/api/server/srv-1/doc-shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetPath: '/docs/a.md', shareMode: 'team', targetTeamId: 'team-personal', role: 'viewer' }),
+    }, env);
+    expect(outOfScopeGrant.status).toBe(403);
+    expect(await outOfScopeGrant.json()).toEqual({ error: 'target_team_forbidden' });
+
+    // POST grant forwards targetTeamId='team-b' (denied) and 'team-a' (allowed)
+    const teamBDenyGrant = await app.request('/api/server/srv-1/doc-shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetPath: '/docs/a.md', shareMode: 'team', targetTeamId: 'team-b', role: 'viewer' }),
+    }, env);
+    expect(teamBDenyGrant.status).toBe(403);
+    expect(authCalls.at(-1)).toEqual({
+      stage: 'grant',
+      shareMode: 'team',
+      targetTeamId: 'team-b',
+      targetUserId: null,
+    });
+
+    const teamAGrant = await app.request('/api/server/srv-1/doc-shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetPath: '/docs/a.md', shareMode: 'team', targetTeamId: 'team-a', role: 'viewer' }),
+    }, env);
+    expect(teamAGrant.status).toBe(201);
+    expect(authCalls.at(-1)).toEqual({
+      stage: 'grant',
+      shareMode: 'team',
+      targetTeamId: 'team-a',
+      targetUserId: null,
+    });
+    const createdTeamAShare = (await teamAGrant.json() as { share: { id: string } }).share;
+
+    // PATCH grant escalation forwards targetTeamId='team-a'
+    const teamAPatch = await app.request(`/api/server/srv-1/doc-shares/${createdTeamAShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: 'editor' }),
+    }, env);
+    expect(teamAPatch.status).toBe(200);
+    expect(authCalls.at(-1)).toEqual({
+      stage: 'grant',
+      shareMode: 'team',
+      targetTeamId: 'team-a',
+      targetUserId: null,
+    });
+
+    // Seed team-b share BEFORE resetting map order so denied team-b is evaluated BEFORE allowed team-a on same srv-1
+    db.docShares.clear();
+    db.docShares.set('share-team-b', {
+      id: 'share-team-b',
+      server_id: 'srv-1',
+      target_kind: 'folder',
+      target_path: '/docs',
+      label: 'Team B Docs',
+      share_mode: 'team',
+      target_user_id: toTeamShareTargetUserId('team-b'),
+      participant_label: null,
+      share_token_hash: null,
+      access_code_hash: null,
+      device_lock_enabled: false,
+      bound_device_hash: null,
+      redeemed_by_user_id: null,
+      redeemed_at: null,
+      role: 'editor',
+      allow_download: true,
+      created_by: 'owner-1',
+      created_at: NOW,
+      updated_at: NOW,
+      expires_at: null,
+      revoked_at: null,
+    });
+    db.docShares.set('share-team-a', {
+      id: 'share-team-a',
+      server_id: 'srv-1',
+      target_kind: 'folder',
+      target_path: '/docs',
+      label: 'Team A Docs',
+      share_mode: 'team',
+      target_user_id: toTeamShareTargetUserId('team-a'),
+      participant_label: null,
+      share_token_hash: null,
+      access_code_hash: null,
+      device_lock_enabled: false,
+      bound_device_hash: null,
+      redeemed_by_user_id: null,
+      redeemed_at: null,
+      role: 'viewer',
+      allow_download: false,
+      created_by: 'owner-1',
+      created_at: NOW,
+      updated_at: NOW,
+      expires_at: null,
+      revoked_at: null,
+    });
+
+    // listDocumentsSharedWithUser caches per (serverId, shareMode, targetTeamId): denied team-b must NOT poison allowed team-a
+    const beforeSharedCalls = authCalls.length;
+    const sharedList = await listDocumentsSharedWithUser(db, 'member-1', NOW);
+    expect(sharedList.map((s) => ({ id: s.id, targetTeamId: s.targetTeamId, targetTeamName: s.targetTeamName }))).toEqual([
+      { id: 'share-team-a', targetTeamId: 'team-a', targetTeamName: 'Enterprise Team A' },
+    ]);
+    expect(authCalls.slice(beforeSharedCalls)).toEqual([
+      { stage: 'redeem', shareMode: 'team', targetTeamId: 'team-b', targetUserId: 'member-1' },
+      { stage: 'redeem', shareMode: 'team', targetTeamId: 'team-a', targetUserId: 'member-1' },
+    ]);
+
+    // resolveEffectiveDocumentAccess caches per (shareMode, targetTeamId): denied team-b must NOT poison allowed team-a
+    const beforeAccessCalls = authCalls.length;
+    const effective = await resolveEffectiveDocumentAccess(db, {
+      serverId: 'srv-1',
+      userId: 'member-1',
+      filePath: '/docs/readme.md',
+      now: NOW,
+    });
+    expect(effective.allowed).toBe(true);
+    expect(effective.role).toBe('viewer');
+    expect(effective.shareId).toBe('share-team-a');
+    expect(effective.sharedTeamId).toBe('team-a');
+    expect(authCalls.slice(beforeAccessCalls)).toEqual([
+      { stage: 'redeem', shareMode: 'team', targetTeamId: 'team-b', targetUserId: 'member-1' },
+      { stage: 'redeem', shareMode: 'team', targetTeamId: 'team-a', targetUserId: 'member-1' },
+    ]);
+
+    // Non-team shares still forward null targetTeamId & preserve route anti-enumeration when user grant is denied
+    allowTeamB = true;
+    __setLoadedEnterpriseServerPluginForTests({
+      ...makeLegacyPlugin(),
+      authorizeServerShareInTx: async (_tx, ctx) => {
+        authCalls.push({
+          stage: ctx.stage,
+          shareMode: ctx.shareMode,
+          targetTeamId: ctx.targetTeamId,
+          targetUserId: ctx.targetUserId,
+        });
+        return ctx.shareMode === 'user'
+          ? { allowed: false, status: 403, error: 'enterprise_user_forbidden', hideTarget: true }
+          : { allowed: true };
+      },
+    });
+    const userShareDeny = await app.request('/api/server/srv-1/doc-shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetPath: '/docs/a.md', shareMode: 'user', targetUser: 'member1', role: 'viewer' }),
+    }, env);
+    expect(userShareDeny.status).toBe(404);
+    expect(await userShareDeny.json()).toEqual({ error: 'target_user_not_found' });
+    expect(authCalls.at(-1)).toEqual({
+      stage: 'grant',
+      shareMode: 'user',
+      targetTeamId: null,
+      targetUserId: 'member-1',
     });
   });
 });

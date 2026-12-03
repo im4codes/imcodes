@@ -138,6 +138,7 @@ export interface EnterpriseServerShareAuthContext {
   hostId?: string | null;
   serverOwnerUserId: string;
   targetUserId?: string | null;
+  targetTeamId?: string | null;
   shareMode?: string | null;
 }
 
