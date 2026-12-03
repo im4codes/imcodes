@@ -5447,12 +5447,30 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         });
         expect(expandedMetrics).toEqual({ width: 30, height: 30, centeredWithMic: true });
 
-        // Close expanded, blur to keep text without keyboard, tap compact Send -> sends and clears back to idle
+        // Close expanded, wait for deferred focusComposerForTyping() timer to settle, blur to keep text without keyboard,
+        // verify compact Send stays enabled, tap compact Send -> sends and clears back to idle
         await page.click('.btn-input-expand-floating');
+        await page.waitForFunction(() => !document.querySelector('.controls-composer-mobile-expanded') && document.activeElement === document.querySelector('.controls-input'));
+        await page.waitForTimeout(30);
         await page.evaluate(() => {
-          (document.querySelector('.controls-input') as HTMLElement).dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+          (document.querySelector('.controls-input') as HTMLElement).blur();
+        });
+        await page.waitForFunction(() => document.activeElement !== document.querySelector('.controls-input'));
+        const blurredCompactSendState = await page.evaluate(() => {
+          const send = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
+          return {
+            activeIsInput: document.activeElement === document.querySelector('.controls-input'),
+            sendExists: !!send,
+            sendDisabled: send ? send.disabled : null,
+          };
+        });
+        expect(blurredCompactSendState).toEqual({
+          activeIsInput: false,
+          sendExists: true,
+          sendDisabled: false,
         });
         await page.click('.btn-send-embedded-compact');
+        await page.waitForFunction(() => !document.querySelector('.btn-send-embedded-compact'));
         const sentState = await page.evaluate(() => ({
           sent: (window as any).__sentCommands,
           sendExists: !!document.querySelector('.btn-send-embedded-compact'),
