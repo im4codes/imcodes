@@ -8557,6 +8557,9 @@ export class WsBridge {
           label: subLabel ?? null,
           parentSession: parentSession ?? null,
           state: 'starting',
+          ...(typeof msg.ccPresetId === 'string'
+            ? { ccPresetId: msg.ccPresetId }
+            : (typeof msg.ccPreset === 'string' ? { ccPresetId: msg.ccPreset } : {})),
           requestedModel: typeof msg.requestedModel === 'string'
             ? msg.requestedModel
             : (typeof msg.model === 'string' ? msg.model : null),
@@ -10725,8 +10728,7 @@ export class WsBridge {
     }
 
     // ── Sub-session sync: daemon creates sub-sessions → persist to DB ────────
-    if ((type === 'subsession.sync' || type === SUBSESSION_SYNC_BATCH_MSG) && this.db) {
-      const db = this.db;
+    if (type === 'subsession.sync' || type === SUBSESSION_SYNC_BATCH_MSG) {
       const isBatch = type === SUBSESSION_SYNC_BATCH_MSG;
       const rawItems = isBatch
         ? (Array.isArray(msg.items) ? msg.items.filter((x): x is Record<string, unknown> => !!x && typeof x === 'object') : [])
@@ -10746,20 +10748,33 @@ export class WsBridge {
       });
       if (eligibleItems.length === 0) return;
 
+      // Handle incognito sync immediately in memory — works even without Postgres
+      // (`this.db`) and never queues a Postgres sub_sessions mutation.
+      const nonIncognitoItems: Array<{ item: Record<string, unknown>; sessionName: string }> = [];
+      for (const entry of eligibleItems) {
+        if (isIncognitoSession(entry.item) || this.incognitoSessions.has(entry.sessionName)) {
+          if (this.isSupersededSubSessionSync(entry.sessionName, entry.item)) {
+            logger.debug({ id: entry.item.id, runtimeEpoch: entry.item.runtimeEpoch }, 'Ignoring superseded incognito subsession sync after restart commit');
+            continue;
+          }
+          this.registerInMemoryIncognitoSubSession(entry.item);
+          if (typeof entry.item.runtimeEpoch === 'string' && entry.item.runtimeEpoch) {
+            this.lastObservedSubSessionRuntimeEpoch.set(entry.sessionName, entry.item.runtimeEpoch);
+          }
+          continue;
+        }
+        nonIncognitoItems.push(entry);
+      }
+      if (nonIncognitoItems.length === 0 || !this.db) return;
+      const db = this.db;
+
       void this.runSerializedMultiSessionDbMutation(
-        eligibleItems.map((entry) => entry.sessionName),
+        nonIncognitoItems.map((entry) => entry.sessionName),
         async () => {
           const acceptedItems: Array<{ item: Record<string, unknown>; sessionName: string }> = [];
-          for (const { item, sessionName } of eligibleItems) {
+          for (const { item, sessionName } of nonIncognitoItems) {
             if (this.isSupersededSubSessionSync(sessionName, item)) {
               logger.debug({ id: item.id, runtimeEpoch: item.runtimeEpoch }, 'Ignoring superseded subsession sync after restart commit');
-              continue;
-            }
-            if (isIncognitoSession(item) || this.incognitoSessions.has(sessionName)) {
-              this.registerInMemoryIncognitoSubSession(item);
-              if (typeof item.runtimeEpoch === 'string' && item.runtimeEpoch) {
-                this.lastObservedSubSessionRuntimeEpoch.set(sessionName, item.runtimeEpoch);
-              }
               continue;
             }
             acceptedItems.push({ item, sessionName });
@@ -11278,15 +11293,28 @@ export class WsBridge {
       sessionType: agentType ?? null,
       runtimeType: runtimeType ?? null,
       providerId: typeof item.providerId === 'string' ? item.providerId : (runtimeType === 'transport' ? (agentType ?? null) : null),
+      ccSessionId: null,
+      geminiSessionId: null,
+      providerSessionId: null,
       cwd: typeof item.cwd === 'string' ? item.cwd : null,
       label: typeof item.label === 'string' ? item.label : null,
       parentSession: typeof item.parentSession === 'string' ? item.parentSession : null,
       state: typeof item.state === 'string' ? item.state : null,
+      ...(item.description !== undefined ? { description: item.description } : {}),
+      ...(item.ccPresetId !== undefined ? { ccPresetId: item.ccPresetId } : {}),
       ...(item.sessionInstanceId !== undefined ? { sessionInstanceId: item.sessionInstanceId } : {}),
       ...(item.runtimeEpoch !== undefined ? { runtimeEpoch: item.runtimeEpoch } : {}),
       ...(item.requestedModel !== undefined ? { requestedModel: item.requestedModel } : {}),
       ...(item.activeModel !== undefined ? { activeModel: item.activeModel } : {}),
       ...(item.modelDisplay !== undefined ? { modelDisplay: item.modelDisplay } : {}),
+      ...(item.codexAvailableModels !== undefined ? { codexAvailableModels: item.codexAvailableModels } : {}),
+      ...(item.qwenModel !== undefined ? { qwenModel: item.qwenModel } : {}),
+      ...(item.qwenAuthType !== undefined ? { qwenAuthType: item.qwenAuthType } : {}),
+      ...(item.qwenAuthLimit !== undefined ? { qwenAuthLimit: item.qwenAuthLimit } : {}),
+      ...(item.qwenAvailableModels !== undefined ? { qwenAvailableModels: item.qwenAvailableModels } : {}),
+      ...(item.codexCreditsBalance !== undefined ? { codexCreditsBalance: item.codexCreditsBalance } : {}),
+      ...(item.codexCreditsHasCredits !== undefined ? { codexCreditsHasCredits: item.codexCreditsHasCredits } : {}),
+      ...(item.codexCreditsUnlimited !== undefined ? { codexCreditsUnlimited: item.codexCreditsUnlimited } : {}),
       ...(item.planLabel !== undefined ? { planLabel: item.planLabel } : {}),
       ...(item.quotaLabel !== undefined ? { quotaLabel: item.quotaLabel } : {}),
       ...(item.quotaUsageLabel !== undefined ? { quotaUsageLabel: item.quotaUsageLabel } : {}),
@@ -12864,6 +12892,18 @@ export class WsBridge {
     if (!msg) return null;
     const filtered = filterShareDaemonMessage(msg, state);
     if (!filtered) return null;
+    if (filtered.type === 'subsession.created' || filtered.type === 'subsession.removed') {
+      const subId = typeof filtered.id === 'string' ? filtered.id.trim() : '';
+      const subName = typeof filtered.sessionName === 'string' && filtered.sessionName.trim()
+        ? filtered.sessionName.trim()
+        : (subId ? `deck_sub_${subId}` : '');
+      if (
+        isIncognitoSession(msg)
+        || (subName && (this.incognitoSessions.has(subName) || this.rejectedIncognitoSubSessions.has(subName)))
+      ) {
+        return null;
+      }
+    }
     if (filtered.type === 'session_list' && Array.isArray(filtered.sessions) && this.incognitoSessions.size > 0) {
       const publicSessions = filtered.sessions.filter((item) => {
         if (!item || typeof item !== 'object') return false;

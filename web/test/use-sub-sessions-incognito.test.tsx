@@ -349,4 +349,85 @@ describe('useSubSessions incognito lifecycle', () => {
     expect(apiRef!.subSessions).toEqual([]);
     expect(isIncognitoTimelineSession('srv1', 'deck_sub_subnocap')).toBe(false);
   });
+
+  it('updates incognito BYOK sub-session model and preset metadata on subsession.created without losing incognito state', async () => {
+    vi.mocked(createSubSession).mockResolvedValue({
+      id: 'subbyok',
+      sessionName: 'deck_sub_subbyok',
+      subSession: {
+        id: 'subbyok',
+        server_id: 'srv1',
+        type: 'codex-sdk',
+        shell_bin: null,
+        cwd: '/tmp/secret-byok',
+        label: 'BYOK Secret',
+        closed_at: null,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_main_brain',
+        incognito: true,
+      },
+    } as any);
+
+    const { ws, emit } = createMockWs();
+    render(<Harness ws={ws} connected={true} />);
+    await waitFor(() => expect(apiRef).toBeTruthy());
+
+    await act(async () => {
+      await apiRef!.create('codex-sdk', undefined, '/tmp/secret-byok', 'BYOK Secret', {
+        parentSession: 'deck_main_brain',
+        ccPresetId: 'byok-preset-1',
+        incognito: true,
+      });
+    });
+
+    act(() => {
+      emit({
+        type: 'subsession.created',
+        id: 'subbyok',
+        sessionName: 'deck_sub_subbyok',
+        sessionType: 'codex-sdk',
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        providerSessionId: 'should-remain-null',
+        ccPresetId: 'byok-preset-1',
+        codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+        requestedModel: 'gpt-6.2-sol',
+        activeModel: 'gpt-6.2-sol',
+        modelDisplay: 'gpt-6.2-sol',
+        state: 'idle',
+        incognito: true,
+      });
+    });
+
+    act(() => {
+      emit({
+        type: 'subsession.created',
+        id: 'subbyok',
+        sessionName: 'deck_sub_subbyok',
+        sessionType: 'codex-sdk',
+        runtimeType: 'transport',
+        ccPresetId: 'byok-preset-1',
+        codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+        requestedModel: 'gpt-6.2-astra',
+        activeModel: 'gpt-6.2-astra',
+        modelDisplay: 'gpt-6.2-astra',
+        state: 'idle',
+        incognito: true,
+      });
+    });
+
+    const updated = apiRef!.subSessions.find((s) => s.id === 'subbyok');
+    expect(updated).toMatchObject({
+      id: 'subbyok',
+      incognito: true,
+      ccPresetId: 'byok-preset-1',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      providerSessionId: null,
+    });
+    expect(buildSubSessionRebuildInputs(apiRef!.subSessions)).toEqual([]);
+  });
 });

@@ -554,4 +554,88 @@ describe('server WsBridge incognito privacy isolation (F3)', () => {
     await flushAsync();
     expect(browserWs3.sent.map((item) => String(item)).join('\n')).not.toContain('restore01');
   });
+
+  it('forwards and replays incognito sub-session model/preset updates strictly in memory even without db', async () => {
+    const { bridge, daemonWs, browserWs, executedSql } = await setupBridge();
+    // Simulate subsession.sync arriving cleanly even when db is null on bridge
+    (bridge as unknown as { db: unknown }).db = null;
+    browserWs.sent.length = 0;
+
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'incmodel1',
+      sessionType: 'codex-sdk',
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      parentSession: 'deck_priv_brain',
+      state: 'idle',
+      ccPresetId: 'byok-codex',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      requestedModel: 'gpt-6.2-sol',
+      activeModel: 'gpt-6.2-sol',
+      modelDisplay: 'gpt-6.2-sol',
+      ccSessionId: 'should-not-leak',
+      geminiSessionId: 'should-not-leak',
+      providerSessionId: 'should-not-leak',
+      incognito: true,
+    }));
+    await flushAsync();
+
+    // Switch model via follow-up incognito subsession.sync
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'incmodel1',
+      sessionType: 'codex-sdk',
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      parentSession: 'deck_priv_brain',
+      state: 'idle',
+      ccPresetId: 'byok-codex',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      ccSessionId: null,
+      geminiSessionId: null,
+      providerSessionId: null,
+      incognito: true,
+    }));
+    await flushAsync();
+
+    expect(executedSql.filter((q) => q.sql.includes('sub_sessions'))).toEqual([]);
+    const frames = browserWs.sent.map((item) => JSON.parse(String(item)) as Record<string, unknown>);
+    expect(frames).toContainEqual(expect.objectContaining({
+      type: 'subsession.created',
+      id: 'incmodel1',
+      sessionName: 'deck_sub_incmodel1',
+      ccPresetId: 'byok-codex',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      ccSessionId: null,
+      geminiSessionId: null,
+      providerSessionId: null,
+      incognito: true,
+    }));
+
+    // Reconnecting owner browser receives the latest switched model & preset metadata
+    const browserWs2 = new MockWs();
+    bridge.handleBrowserConnection(browserWs2 as never, 'u1', {} as never);
+    await flushAsync();
+    const replayed = browserWs2.sent.map((item) => JSON.parse(String(item)) as Record<string, unknown>);
+    expect(replayed).toContainEqual(expect.objectContaining({
+      type: 'subsession.created',
+      id: 'incmodel1',
+      ccPresetId: 'byok-codex',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      ccSessionId: null,
+      geminiSessionId: null,
+      providerSessionId: null,
+      incognito: true,
+    }));
+  });
 });

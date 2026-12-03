@@ -3695,6 +3695,28 @@ describe('WsBridge share-scoped sockets', () => {
     await flushAsync();
     expect(viewer.sentJson.some((m) => m.id === 'other_child')).toBe(false);
 
+    // 4b. Incognito sub-session under covered main session must NEVER leak via created or removed frames
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.sync',
+      id: 'incog_child',
+      parentSession: 'deck_proj_brain',
+      sessionType: 'codex-sdk',
+      runtimeType: 'transport',
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      incognito: true,
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.closed',
+      id: 'incog_child',
+      sessionName: 'deck_sub_incog_child',
+      incognito: true,
+    }));
+    await flushAsync();
+    await flushAsync();
+    expect(viewer.sentJson.some((m) => m.id === 'incog_child' || m.sessionName === 'deck_sub_incog_child')).toBe(false);
+
     // 5. subsession.removed for live_child (no parentSession on wire) reaches viewer because coverage refreshed
     daemon.emit('message', JSON.stringify({
       type: 'subsession.closed',

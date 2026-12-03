@@ -499,6 +499,9 @@ export function useSubSessions(
                       ? { runtimeType: getSessionRuntimeType(m.sessionType) }
                       : {}),
                   ...(m.providerId !== undefined && { providerId: m.providerId }),
+                  ...((isIncog || existing.incognito)
+                    ? { providerSessionId: null }
+                    : (m.providerSessionId !== undefined ? { providerSessionId: m.providerSessionId } : {})),
                   ...(m.state != null && { state: m.state as SubSession['state'] }),
                   ...(m.sessionInstanceId !== undefined && { sessionInstanceId: m.sessionInstanceId }),
                   ...(m.runtimeEpoch !== undefined && { runtimeEpoch: m.runtimeEpoch }),
@@ -547,7 +550,7 @@ export function useSubSessions(
                   sessionName: sessionNameForCreate,
                   runtimeType: m.runtimeType ?? getSessionRuntimeType(m.sessionType || 'shell'),
                   providerId: m.providerId ?? null,
-                  providerSessionId: m.providerSessionId ?? null,
+                  providerSessionId: isIncog ? null : (m.providerSessionId ?? null),
                   cwd: m.cwd || null,
                   label: m.label || null,
                   ccPresetId: m.ccPresetId ?? null,

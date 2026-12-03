@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { buildSubSessionSyncPayload } from '../../src/daemon/subsession-sync.js';
-import { handleWebCommand } from '../../src/daemon/command-handler.js';
+import { announceSubSession, buildSubSessionSyncPayload, sendSubSessionSync } from '../../src/daemon/subsession-sync.js';
+import { handleWebCommand, switchSessionModelNow } from '../../src/daemon/command-handler.js';
 import type { ServerLink } from '../../src/daemon/server-link.js';
 import { SUBSESSION_SYNC_BATCH_MAX_ITEMS, SUBSESSION_SYNC_BATCH_MSG } from '../../shared/scale-limits.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
@@ -198,5 +198,83 @@ describe('subsession-sync transport queue projection', () => {
     });
 
     await expect(buildPromise).resolves.toBeNull();
+  });
+
+  it('syncs incognito model switches with scrubbed identities, gates on supportsIncognitoSessions, and keeps announceSubSession disabled', async () => {
+    upsertSession({
+      name: 'deck_sub_incmodel',
+      projectName: 'demo',
+      role: 'w1',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      providerSessionId: 'secret-provider-session',
+      ccSessionId: 'secret-cc-session',
+      geminiSessionId: 'secret-gem-session',
+      parentSession: 'deck_demo_brain',
+      state: 'idle',
+      incognito: true,
+      requestedModel: 'gpt-6.2-sol',
+      activeModel: 'gpt-6.2-sol',
+      modelDisplay: 'gpt-6.2-sol',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const payload = await buildSubSessionSyncPayload('incmodel');
+    expect(payload).toMatchObject({
+      type: 'subsession.sync',
+      id: 'incmodel',
+      incognito: true,
+      sessionType: 'codex-sdk',
+      requestedModel: 'gpt-6.2-sol',
+      activeModel: 'gpt-6.2-sol',
+      modelDisplay: 'gpt-6.2-sol',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      ccSessionId: null,
+      geminiSessionId: null,
+      providerSessionId: null,
+    });
+
+    // announceSubSession must still fail closed for incognito
+    const announced: unknown[] = [];
+    await expect(announceSubSession({ send: (m) => announced.push(m) }, 'incmodel')).resolves.toBe('failed');
+    expect(announced).toEqual([]);
+
+    // Version skew: older server without incognito support must NOT receive incognito sync
+    const oldFrames: unknown[] = [];
+    await sendSubSessionSync(
+      { send: (m) => oldFrames.push(m), supportsIncognitoSessions: () => false },
+      'incmodel',
+    );
+    expect(oldFrames).toEqual([]);
+
+    // Live model switch updates and syncs updated model on supporting server
+    const newFrames: Array<Record<string, unknown>> = [];
+    const switchResult = await switchSessionModelNow(
+      'deck_sub_incmodel',
+      'gpt-6.2-astra',
+      undefined,
+      { send: (m: Record<string, unknown>) => newFrames.push(m), supportsIncognitoSessions: () => true } as unknown as ServerLink,
+    );
+    expect(switchResult).toMatchObject({ ok: true, model: 'gpt-6.2-astra' });
+    await vi.waitFor(() => {
+      expect(newFrames.some((f) => f.type === 'subsession.sync' && f.activeModel === 'gpt-6.2-astra')).toBe(true);
+    });
+    const synced = newFrames.find((f) => f.type === 'subsession.sync' && f.activeModel === 'gpt-6.2-astra');
+    expect(synced).toMatchObject({
+      type: 'subsession.sync',
+      id: 'incmodel',
+      incognito: true,
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      ccSessionId: null,
+      geminiSessionId: null,
+      providerSessionId: null,
+    });
   });
 });

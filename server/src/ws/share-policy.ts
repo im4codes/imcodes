@@ -1599,7 +1599,7 @@ function redactSubsessionCreated(
   msg: Record<string, unknown>,
   state: ShareScopedSocketState,
 ): Record<string, unknown> | null {
-  if (isExecutionClonePayload(msg)) return null;
+  if (isExecutionClonePayload(msg) || isIncognitoSession(msg)) return null;
   if (state.target.kind !== 'server') {
     const parentSession = typeof msg.parentSession === 'string' ? msg.parentSession.trim() : '';
     const id = typeof msg.id === 'string' ? msg.id : '';
@@ -1624,6 +1624,7 @@ function redactSubsessionRemoved(
   msg: Record<string, unknown>,
   state: ShareScopedSocketState,
 ): Record<string, unknown> | null {
+  if (isIncognitoSession(msg)) return null;
   if (state.target.kind !== 'server') {
     const parentSession = typeof msg.parentSession === 'string' ? msg.parentSession.trim() : '';
     const id = typeof msg.id === 'string' ? msg.id : '';

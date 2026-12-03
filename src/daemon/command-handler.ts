@@ -1547,8 +1547,10 @@ async function finalizeConversationReset(
   }, { source: 'daemon', confidence: 'high' });
   timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
   if (serverLink) {
-    void handleGetSessions(serverLink).catch(() => {});
-    void syncSubSessionIfNeeded(sessionName, serverLink).catch(() => {});
+    await Promise.all([
+      handleGetSessions(serverLink).catch(() => {}),
+      syncSubSessionIfNeeded(sessionName, serverLink),
+    ]);
   }
 }
 
@@ -1810,8 +1812,10 @@ async function applyTransportEffortSwitch(
   upsertSession(nextRecord);
   persistSessionRecord(nextRecord, sessionName);
   if (serverLink) {
-    await handleGetSessions(serverLink);
-    syncSubSessionIfNeeded(sessionName, serverLink);
+    await Promise.all([
+      handleGetSessions(serverLink).catch(() => {}),
+      syncSubSessionIfNeeded(sessionName, serverLink),
+    ]);
   }
   timelineEmitter.emit(sessionName, 'assistant.text', {
     ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.THINKING_LEVEL_SWITCHED, `Switched thinking level to ${requested}`, { level: requested }),
@@ -4271,8 +4275,10 @@ async function applyTransportModelSwitch(
   upsertSession(nextRecord);
   persistSessionRecord(nextRecord, sessionName);
   if (serverLink) {
-    void handleGetSessions(serverLink).catch(() => {});
-    syncSubSessionIfNeeded(sessionName, serverLink);
+    await Promise.all([
+      handleGetSessions(serverLink).catch(() => {}),
+      syncSubSessionIfNeeded(sessionName, serverLink),
+    ]);
   }
   if (requiresConfirmedOwner && !currentOwner()) return modelOwnerChanged(sessionName);
   if (!deferred) timelineEmitter.emit(sessionName, 'usage.update', { model: requestedModel, contextWindow }, { source: 'daemon', confidence: 'high' });
@@ -6525,8 +6531,10 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
         const nextRecord = { ...record, serviceTier: requestedServiceTier, updatedAt: Date.now() };
         upsertSession(nextRecord);
         persistSessionRecord(nextRecord, sessionName);
-        await handleGetSessions(serverLink);
-        syncSubSessionIfNeeded(sessionName, serverLink);
+        await Promise.all([
+          handleGetSessions(serverLink).catch(() => {}),
+          syncSubSessionIfNeeded(sessionName, serverLink),
+        ]);
         emitTransportUserMessage(text);
         timelineEmitter.emit(sessionName, 'assistant.text', {
           ...attachDaemonUserNotice(
@@ -9142,8 +9150,9 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
           userCreated: true,
           parentSession: parentSession || undefined,
         });
-        // Sync to server DB (skipped for incognito sub-sessions)
-        if (!incognito) {
+        // Sync runtime/preset metadata (e.g. codexAvailableModels, activeModel, modelDisplay).
+        // Server WsBridge routes incognito sync strictly to in-memory metadata with zero DB writes.
+        if (!incognito || (typeof serverLink?.supportsIncognitoSessions === 'function' ? serverLink.supportsIncognitoSessions() : false)) {
           try {
             await sendSubSessionSync(serverLink, id, undefined, getSubSessionSyncOptions(sessionName));
           } catch { /* not connected */ }
@@ -9363,7 +9372,9 @@ async function handleSubSessionRebuildAll(cmd: Record<string, unknown>, serverLi
   await Promise.all(Array.from({ length: workerCount }, worker));
 
   const validPayloads = payloads.filter(
-    (p): p is Record<string, unknown> => p !== null && isSubSessionSyncPayloadCurrent(p),
+    (p): p is Record<string, unknown> => p !== null
+      && isSubSessionSyncPayloadCurrent(p)
+      && (p.incognito !== true || (typeof serverLink?.supportsIncognitoSessions === 'function' && serverLink.supportsIncognitoSessions())),
   );
   if (cmd.supportsSyncBatch === true) {
     for (let i = 0; i < validPayloads.length; i += SUBSESSION_SYNC_BATCH_MAX_ITEMS) {

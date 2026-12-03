@@ -266,7 +266,7 @@ describe('daemon sub-session incognito lifecycle', () => {
     expect(getSession('deck_sub_subsh01')).toBeUndefined();
   });
 
-  it('runs incognito sub-session without subsession.sync, disk writes, MCP memory, or restart resurrection', async () => {
+  it('runs incognito sub-session with privacy-scrubbed subsession.sync, model switch sync, and without disk writes, MCP memory, or restart resurrection', async () => {
     const sessionName = 'deck_sub_subpriv1';
     const sent: Array<Record<string, unknown>> = [];
     const emittedEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
@@ -296,7 +296,14 @@ describe('daemon sub-session incognito lifecycle', () => {
       await waitFor(() => Boolean(getTransportRuntime(sessionName)), 4000, () => `sent=${JSON.stringify(sent)}`);
       const rec = getSession(sessionName);
       expect(rec?.incognito).toBe(true);
-      expect(sent.some((m) => m.type === 'subsession.sync')).toBe(false);
+      const startSyncs = sent.filter((m) => m.type === 'subsession.sync' && m.id === 'subpriv1');
+      expect(startSyncs.length).toBeGreaterThanOrEqual(1);
+      for (const syncFrame of startSyncs) {
+        expect(syncFrame.incognito).toBe(true);
+        expect(syncFrame.ccSessionId).toBeNull();
+        expect(syncFrame.geminiSessionId).toBeNull();
+        expect(syncFrame.providerSessionId).toBeNull();
+      }
 
       handleWebCommand({
         type: 'session.send',
@@ -328,7 +335,8 @@ describe('daemon sub-session incognito lifecycle', () => {
       expect(await replayTransportHistory(sessionName)).toEqual([]);
       expect(timelineStore.read(sessionName)).toEqual([]);
 
-      // Setting model or typechange on incognito sub-session is refused
+      // Legacy process-restart subsession.set_model on incognito sub-session stays refused;
+      // live transport session.set_model updates model in memory and syncs privacy-scrubbed metadata.
       sent.length = 0;
       handleWebCommand({
         type: 'subsession.set_model',
@@ -337,6 +345,59 @@ describe('daemon sub-session incognito lifecycle', () => {
       }, link);
       await waitFor(() => sent.some((m) => m.type === 'session.error'));
       expect(sent.find((m) => m.type === 'session.error')?.message).toBe(SESSION_INCOGNITO_UNSUPPORTED);
+
+      sent.length = 0;
+      emittedEvents.length = 0;
+      const traceOrder: string[] = [];
+      const orderOff = timelineEmitter.on((ev) => {
+        if (ev.sessionId === sessionName && ev.type === 'usage.update') {
+          traceOrder.push(`usage.update:${String(ev.payload.model ?? '')}`);
+        }
+      });
+      const orderLink = {
+        send: (msg: Record<string, unknown>) => {
+          sent.push(msg);
+          if (msg.type === 'subsession.sync' && msg.id === 'subpriv1') {
+            traceOrder.push(`subsession.sync:${String(msg.activeModel ?? '')}`);
+          }
+        },
+        supportsIncognitoSessions: () => true,
+        sendTimelineEvent: vi.fn(),
+      } as unknown as ServerLink;
+      try {
+        handleWebCommand({
+          type: 'session.send',
+          sessionName,
+          text: '/model opus',
+          commandId: 'cmd-sub-model-1',
+        }, orderLink);
+        await waitFor(
+          () => sent.some((m) => m.type === 'subsession.sync' && m.activeModel === 'opus[1M]'),
+          4000,
+          () => `sent=${JSON.stringify(sent)} events=${JSON.stringify(emittedEvents)}`,
+        );
+        await waitFor(() => emittedEvents.some((e) => e.type === 'usage.update' && e.payload.model === 'opus[1M]'));
+      } finally {
+        orderOff();
+      }
+      const modelSync = sent.find((m) => m.type === 'subsession.sync' && m.id === 'subpriv1' && m.activeModel === 'opus[1M]');
+      expect(modelSync).toMatchObject({
+        type: 'subsession.sync',
+        id: 'subpriv1',
+        incognito: true,
+        requestedModel: 'opus[1M]',
+        activeModel: 'opus[1M]',
+        modelDisplay: 'opus[1M]',
+        ccSessionId: null,
+        geminiSessionId: null,
+        providerSessionId: null,
+      });
+      const syncIdx = traceOrder.indexOf('subsession.sync:opus[1M]');
+      const usageIdx = traceOrder.indexOf('usage.update:opus[1M]');
+      expect(syncIdx).toBeGreaterThanOrEqual(0);
+      expect(usageIdx).toBeGreaterThan(syncIdx);
+      expect(timelineStore.read(sessionName)).toEqual([]);
+      expect(existsSync(join(process.env.IMCODES_HOME!, 'transport', `${sessionName}.jsonl`))).toBe(false);
 
       // Stop/close clears ephemeral store and emits closed/removed
       sent.length = 0;

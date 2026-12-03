@@ -105,9 +105,7 @@ export async function buildSubSessionSyncPayload(
   const initialRuntimeEpoch = record?.runtimeEpoch ?? null;
   const initialSessionInstanceId = record?.sessionInstanceId ?? null;
   const r = { ...record, ...overrides };
-  if (isIncognitoSessionName(sessionName) || isIncognitoSession(r)) {
-    return null;
-  }
+  const incognito = isIncognitoSessionName(sessionName) || isIncognitoSession(r);
   if (!r?.agentType) {
     logger.warn({ id, sessionName }, 'Skipping subsession.sync without agentType');
     return null;
@@ -250,13 +248,14 @@ export async function buildSubSessionSyncPayload(
     transportQueue = buildTransportQueueSnapshotPayload(sessionName, 'subsession_sync');
   }
 
-  // Execution clones inherit runtime CONFIG but NEVER runtime IDENTITY. Null out
-  // every identity field so stale identity never replicates to Postgres (and
-  // never survives a conflict upsert — see createSubSession's clone-aware CASE).
+  // Execution clones and incognito sessions inherit runtime CONFIG but NEVER
+  // persistent runtime IDENTITY. Null out every identity field so stale/private
+  // identity never replicates to Postgres (and never survives a conflict upsert).
   const cloneMetadata = r.executionCloneMetadata ?? null;
   const isClone = isExecutionClone(cloneMetadata);
+  const scrubIdentity = isClone || incognito;
   const identity = (field: (typeof CLONE_PAYLOAD_IDENTITY_FIELDS)[number]): string | null =>
-    isClone ? null : ((r[field] as string | undefined) ?? null);
+    scrubIdentity ? null : ((r[field] as string | undefined) ?? null);
 
   if (record) {
     const latest = getSession(sessionName);
@@ -279,6 +278,7 @@ export async function buildSubSessionSyncPayload(
   return {
     type: 'subsession.sync',
     id,
+    ...(incognito ? { incognito: true } : {}),
     sessionInstanceId: r.sessionInstanceId ?? null,
     runtimeEpoch: r.runtimeEpoch ?? null,
     state: r.state ?? null,
@@ -329,13 +329,22 @@ export async function buildSubSessionSyncPayload(
 }
 
 export async function sendSubSessionSync(
-  serverLink: Pick<ServerLink, 'send'>,
+  serverLink: Pick<ServerLink, 'send'> & Partial<Pick<ServerLink, 'supportsIncognitoSessions'>>,
   id: string,
   overrides?: Partial<SessionRecord>,
   options?: SubSessionSyncOptions,
 ): Promise<void> {
   const payload = await buildSubSessionSyncPayload(id, overrides, options);
   if (!payload) return;
+  if (
+    payload.incognito === true
+    && typeof serverLink.supportsIncognitoSessions === 'function'
+    && !serverLink.supportsIncognitoSessions()
+  ) {
+    // Fail-closed under server version skew: never send incognito sync to an
+    // older server that would treat it as a normal DB-backed sub-session.
+    return;
+  }
   serverLink.send(payload);
 }
 
@@ -353,6 +362,9 @@ export async function announceSubSession(
   id: string,
 ): Promise<SubSessionAnnounceOutcome> {
   if (!link || (link.isConnected && !link.isConnected())) return 'no_link';
+  const sessionName = `deck_sub_${id}`;
+  const rec = getSession(sessionName);
+  if (isIncognitoSessionName(sessionName) || isIncognitoSession(rec)) return 'failed';
   const payload = await buildSubSessionSyncPayload(id);
   if (!payload) return 'failed';
   try {

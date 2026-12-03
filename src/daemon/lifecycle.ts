@@ -1358,6 +1358,9 @@ export async function startup(): Promise<DaemonContext> {
           }
           const id = session.name.slice('deck_sub_'.length);
           const incognito = isIncognitoSession(session);
+          if (incognito && typeof serverLink.supportsIncognitoSessions === 'function' && !serverLink.supportsIncognitoSessions()) {
+            continue;
+          }
           const transportRuntime = getTransportRuntime(session.name);
           try {
             serverLink.send({

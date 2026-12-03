@@ -511,7 +511,6 @@ import { applyNativePlatformClasses, isNativeMacDesktop, shouldUseIosMacTextScal
 import { useMacInputInset } from './mac-input-inset.js';
 import { boundedVisualViewportHeight, createSettledViewportUpdater } from './visual-viewport.js';
 import { pickReadableSessionDisplay } from '@shared/session-display.js';
-import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { loadLegacyCodexModelPreferenceForModelessSession } from './codex-model-preference.js';
 import { resolveQuickAgentDelegationModel } from './quick-agent-delegation-model.js';
 import { updateMainSessionLabel } from './session-label-api.js';
@@ -541,9 +540,12 @@ import {
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
 } from '@shared/remote-desktop-local-management.js';
 import {
+  collectSwitchedSubSessionModels,
+  isDaemonModelSwitchUsagePayload,
   isSessionSwitchSupersededBySync,
   looselyEqual,
   markSessionRunningIfNeeded,
+  resolveSubUsageUpdateDisplayModel,
   updateSessionIfChanged,
   type SessionSwitchBaseline,
 } from './session-state-updates.js';
@@ -5732,6 +5734,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => (subSessionsScopedToServer ? rawSubSessions : []),
     [rawSubSessions, subSessionsScopedToServer],
   );
+  const prevSubAuthoritativeModelsRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    const { changed, nextTracked } = collectSwitchedSubSessionModels(
+      prevSubAuthoritativeModelsRef.current,
+      subSessions,
+    );
+    prevSubAuthoritativeModelsRef.current = nextTracked;
+    if (changed.size === 0) return;
+    for (const [subSessionName, nextModel] of changed) {
+      if (detectedModelsRef.current.has(subSessionName) && detectedModelsRef.current.get(subSessionName) !== nextModel) {
+        recordDetectedModel(subSessionName, nextModel);
+      }
+      subUsageBatcherRef.current?.push(subSessionName, (current) => (
+        current && current.model !== nextModel ? { ...current, model: nextModel } : null
+      ));
+    }
+    setSubUsages((prev) => {
+      let next: Map<string, SubUsageValue> | null = null;
+      for (const [subSessionName, nextModel] of changed) {
+        const existing = prev.get(subSessionName);
+        if (!existing || existing.model === nextModel) continue;
+        next ??= new Map(prev);
+        next.set(subSessionName, { ...existing, model: nextModel });
+      }
+      return next ?? prev;
+    });
+  }, [recordDetectedModel, subSessions]);
   const visibleSubSessions = useMemo(
     () => (subSessionsScopedToServer && activeScopedSession ? rawVisibleSubSessions : []),
     [activeScopedSession, rawVisibleSubSessions, subSessionsScopedToServer],
@@ -7840,9 +7869,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (liveState) watchProjectionStore.updateSessionState(event.sessionId, liveState);
         }
         if (event.type === 'usage.update') {
+          const payload = event.payload as { inputTokens?: number; cacheTokens?: number; outputTokens?: number; contextWindow?: number; contextWindowSource?: UsageContextWindowSource; model?: string };
           // Model detection
-          if (event.payload.model) {
-            const rawModel = String(event.payload.model);
+          if (payload.model) {
+            const rawModel = String(payload.model);
             const modelStr = rawModel.toLowerCase();
             // Preserve the full Claude id (e.g. "claude-opus-4-8") so the ctx-bar
             // label can surface the version ("opus-4.8"). The model picker still
@@ -7854,18 +7884,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 : null;
             const gptM = modelStr.match(/\b(gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*)\b/);
             const gemM = modelStr.match(/\b(gemini[- ]\d[\w.-]*)\b/);
-            const det = claudeM ?? (gptM ? gptM[1] : null) ?? (gemM ? gemM[1] : null);
+            const det = claudeM
+              ?? (gptM ? gptM[1] : null)
+              ?? (gemM ? gemM[1] : null)
+              ?? (isDaemonModelSwitchUsagePayload(payload) ? rawModel.trim() : null);
             if (det) {
               recordDetectedModel(event.sessionId, det);
             }
           }
           // Track usage data for all sub-sessions (ctx bar in collapsed buttons)
           if (event.sessionId.startsWith('deck_sub_')) {
-            const payload = event.payload as { inputTokens?: number; cacheTokens?: number; contextWindow?: number; contextWindowSource?: UsageContextWindowSource; model?: string };
             const sub = subSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId);
             const detectedModel = detectedModelsRef.current.get(event.sessionId);
             const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(sub, detectedModel, payload.model);
-            const effectiveModel = resolveEffectiveSessionModel(
+            const effectiveModel = resolveSubUsageUpdateDisplayModel(
+              payload,
               sub,
               detectedModel,
               payload.model,

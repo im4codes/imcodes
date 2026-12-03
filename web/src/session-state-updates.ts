@@ -1,4 +1,5 @@
 import type { SessionInfo } from './types.js';
+import { resolveEffectiveSessionModel, type SessionModelMetadata } from '@shared/session-model.js';
 
 export function markSessionRunningIfNeeded(sessions: SessionInfo[], sessionName: string): SessionInfo[] {
   let changed = false;
@@ -140,4 +141,55 @@ export function isSessionSwitchSupersededBySync(
     if (curConfig !== appliedConfig) return true;
   }
   return false;
+}
+
+export interface SubUsagePayloadLike {
+  inputTokens?: number;
+  cacheTokens?: number;
+  outputTokens?: number;
+  contextWindow?: number;
+  model?: string;
+}
+
+export function isDaemonModelSwitchUsagePayload(payload: SubUsagePayloadLike): boolean {
+  return payload.inputTokens === undefined
+    && payload.cacheTokens === undefined
+    && payload.outputTokens === undefined
+    && typeof payload.model === 'string'
+    && payload.model.trim().length > 0;
+}
+
+export function resolveSubUsageUpdateDisplayModel(
+  payload: SubUsagePayloadLike,
+  sub: SessionModelMetadata | null | undefined,
+  ...fallbacks: Array<string | null | undefined>
+): string | undefined {
+  if (isDaemonModelSwitchUsagePayload(payload)) {
+    return payload.model!.trim();
+  }
+  return resolveEffectiveSessionModel(sub, ...fallbacks);
+}
+
+export function collectSwitchedSubSessionModels(
+  prevModels: ReadonlyMap<string, string>,
+  subSessions: ReadonlyArray<{
+    sessionName: string;
+    activeModel?: string | null;
+    requestedModel?: string | null;
+    modelDisplay?: string | null;
+    qwenModel?: string | null;
+  }>,
+): { changed: Map<string, string>; nextTracked: Map<string, string> } {
+  const changed = new Map<string, string>();
+  const nextTracked = new Map<string, string>();
+  for (const sub of subSessions) {
+    const model = resolveEffectiveSessionModel(sub);
+    if (!model) continue;
+    nextTracked.set(sub.sessionName, model);
+    const previous = prevModels.get(sub.sessionName);
+    if (previous && previous !== model) {
+      changed.set(sub.sessionName, model);
+    }
+  }
+  return { changed, nextTracked };
 }

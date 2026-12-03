@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { markSessionRunningIfNeeded, replaceAtIfChanged, updateSessionIfChanged } from '../src/session-state-updates.js';
+import {
+  collectSwitchedSubSessionModels,
+  markSessionRunningIfNeeded,
+  replaceAtIfChanged,
+  resolveSubUsageUpdateDisplayModel,
+  updateSessionIfChanged,
+} from '../src/session-state-updates.js';
 import type { SessionInfo } from '../src/types.js';
 
 function makeSession(name: string, state: SessionInfo['state']): SessionInfo {
@@ -79,5 +85,56 @@ describe('replaceAtIfChanged', () => {
     expect(next).not.toBe(list);
     expect(next[0]!.state).toBe('running');
     expect(next[1]).toBe(list[1]);
+  });
+});
+
+describe('sub-session model switch usage and cache reconciliation', () => {
+  it('prefers daemon model-switch usage.update over stale subSessions metadata in either arrival order', () => {
+    const staleSub = {
+      activeModel: 'gpt-6.2-sol',
+      requestedModel: 'gpt-6.2-sol',
+      modelDisplay: 'gpt-6.2-sol',
+    };
+    // Daemon `/model` switch emits usage.update with `{ model, contextWindow }` and no token counts:
+    expect(
+      resolveSubUsageUpdateDisplayModel(
+        { model: 'gpt-6.2-astra', contextWindow: 258_000 },
+        staleSub,
+        'gpt-6.2-sol',
+      ),
+    ).toBe('gpt-6.2-astra');
+
+    // Custom BYOK model names work equally:
+    expect(
+      resolveSubUsageUpdateDisplayModel(
+        { model: 'deepseek-v3', contextWindow: 128_000 },
+        staleSub,
+        'gpt-6.2-sol',
+      ),
+    ).toBe('deepseek-v3');
+
+    // Normal provider telemetry carrying token counts still respects authoritative sub metadata:
+    expect(
+      resolveSubUsageUpdateDisplayModel(
+        { inputTokens: 1200, cacheTokens: 300, model: 'claude-opus-4-8' },
+        { activeModel: 'opus[1M]', requestedModel: 'opus[1M]' },
+        'claude-opus-4-8',
+      ),
+    ).toBe('opus[1M]');
+  });
+
+  it('detects authoritative sub-session model switches without disturbing unchanged sessions', () => {
+    const first = collectSwitchedSubSessionModels(new Map(), [
+      { sessionName: 'deck_sub_a', activeModel: 'gpt-6.2-sol', requestedModel: 'gpt-6.2-sol' },
+      { sessionName: 'deck_sub_b', activeModel: 'opus[1M]', requestedModel: 'opus[1M]' },
+    ]);
+    expect(first.changed.size).toBe(0);
+
+    const second = collectSwitchedSubSessionModels(first.nextTracked, [
+      { sessionName: 'deck_sub_a', activeModel: 'gpt-6.2-astra', requestedModel: 'gpt-6.2-astra' },
+      { sessionName: 'deck_sub_b', activeModel: 'opus[1M]', requestedModel: 'opus[1M]' },
+    ]);
+    expect([...second.changed.entries()]).toEqual([['deck_sub_a', 'gpt-6.2-astra']]);
+    expect(second.changed.has('deck_sub_b')).toBe(false);
   });
 });
