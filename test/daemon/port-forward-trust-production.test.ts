@@ -27,6 +27,7 @@ import { openPortForward, listPortForwards, closePortForward } from '../../src/d
 import type { ServerLink } from '../../src/daemon/server-link.js';
 import { bootstrapControlledNodeWithDisposition } from '../../src/node/bootstrap.js';
 import { parseInstallSubcommandArgs, parseInstallTrustPeers } from '../../src/node/install-cli.js';
+import { LINUX_DESKTOP_PROVISION_FAILURE } from '../../src/node/linux-desktop-environment.js';
 import { createControlledNodeRuntime } from '../../src/node/runtime.js';
 import { createPortForwardRoutes } from '../../server/src/routes/port-forward.js';
 import { WsBridge } from '../../server/src/ws/bridge.js';
@@ -301,6 +302,15 @@ describe('port-forward production identity & trust enrollment (P0 #1)', () => {
         portForwardStateDir: ctlDir,
         discoverLocalDaemons: async () => [],
         onAuthenticationError: (err) => { ctlAuthError = err; },
+        // Keep background desktop setup from reconnecting the port-forward socket.
+        remoteDesktopAccessPaused: true,
+        installMacosRemoteDesktopComponents: async () => false,
+        macosRemoteDesktopComponentsInstalled: async () => false,
+        linuxDesktop: {
+          displayAvailable: () => true,
+          provisionSupported: () => false,
+          provision: async () => ({ ok: false, reason: LINUX_DESKTOP_PROVISION_FAILURE.UNSUPPORTED_DISTRO }),
+        },
         remoteDesktopWorker: {
           available: () => false,
           handle: async () => false,

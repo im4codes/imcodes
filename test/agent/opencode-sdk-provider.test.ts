@@ -5780,10 +5780,9 @@ describe('OpenCodeSdkProvider', () => {
       h.queue.push({ type: 'session.step.failed', data: { sessionID: 'oc-session-1', assistantMessageID: 'msg-att1', error: { type: 'provider.auth', status: 401, message: 'api_key_expired' } } });
       await vi.waitFor(() => expect(h.client.sessions.prompt).toHaveBeenCalledTimes(2));
 
-      // Late Attempt-1 ID-less execution.failed arrives while Retry left inbox and is quiet (>950ms before first byte)
+      // Wait for the late Attempt-1 failure to reach the active-state probe before Retry emits its first byte.
       h.queue.push({ type: 'session.execution.failed', data: { sessionID: 'oc-session-1', error: { message: 'late attempt 1 noise' } } });
-      await new Promise((res) => setTimeout(res, 1_000));
-      expect(h.client.session.active).toHaveBeenCalled();
+      await vi.waitFor(() => expect(h.client.session.active).toHaveBeenCalled(), { timeout: 5_000 });
       expect(errors).toHaveLength(0);
       expect(completes).toHaveLength(0);
 
