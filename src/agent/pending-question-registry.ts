@@ -29,6 +29,7 @@
 
 /** Outcome of attempting to resolve a pending question in place. */
 export type ResolvedQuestionStatus = 'resolved' | 'no_pending' | 'mismatch';
+export type ResolvedQuestionAsyncStatus = ResolvedQuestionStatus | 'failed';
 
 /** Daemon-facing contract a provider implements to receive AskUserQuestion answers. */
 export interface InteractiveQuestionAnswerer {
@@ -44,6 +45,11 @@ export interface InteractiveQuestionAnswerer {
    * when an explicit `expectedToolUseId` targets a superseded/different prompt.
    */
   resolvePendingQuestion?(sessionId: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus;
+  /**
+   * Async variant for providers whose question reply performs remote I/O that
+   * must confirm acceptance before the daemon acknowledges delivery.
+   */
+  resolvePendingQuestionAsync?(sessionId: string, answer: string, expectedToolUseId?: string): Promise<ResolvedQuestionAsyncStatus>;
 }
 
 interface Entry<R> {

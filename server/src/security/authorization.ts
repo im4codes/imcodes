@@ -456,6 +456,7 @@ export function requireAuth(options: RequireAuthOptions = {}) {
     c.set('userId' as never, auth.userId);
     c.set('role' as never, auth.role);
     if (auth.issuedAt !== undefined) c.set('authIssuedAt' as never, auth.issuedAt);
+    if (auth.sva !== undefined) c.set('authSessionsValidAfter' as never, auth.sva);
     if (auth.scope) c.set('authScope' as never, auth.scope);
     if (auth.keyId) c.set('keyId' as never, auth.keyId);
     if (auth.nodeRole) c.set('nodeRole' as never, auth.nodeRole);
@@ -493,6 +494,7 @@ export function requireRole(minRole: Role, options: RequireAuthOptions = {}) {
     c.set('userId' as never, auth.userId);
     c.set('role' as never, auth.role);
     if (auth.issuedAt !== undefined) c.set('authIssuedAt' as never, auth.issuedAt);
+    if (auth.sva !== undefined) c.set('authSessionsValidAfter' as never, auth.sva);
     if (auth.scope) c.set('authScope' as never, auth.scope);
     if (auth.keyId) c.set('keyId' as never, auth.keyId);
     if (auth.nodeRole) c.set('nodeRole' as never, auth.nodeRole);

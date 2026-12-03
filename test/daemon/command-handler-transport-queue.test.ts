@@ -1540,6 +1540,39 @@ describe('handleWebCommand transport queue behavior', () => {
         }),
       );
     });
+
+    it('rejects ask.answer with DELIVERY_FAILED when async provider reply fails and never falls back to runtime.send', async () => {
+      const send = vi.fn(() => 'sent');
+      const resolvePendingQuestionAsync = vi.fn(async () => 'failed' as const);
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-oc-fail',
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'opencode',
+        resolvePendingQuestionAsync,
+      });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-oc-fail-1',
+        toolUseId: 'toolu_oc_1',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledWith('deck_transport_brain', 'Approve', 'toolu_oc_1');
+      expect(send).not.toHaveBeenCalled();
+      expect(ackCalls('ans-oc-fail-1')).toEqual([expect.objectContaining({
+        commandId: 'ans-oc-fail-1',
+        session: 'deck_transport_brain',
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      })]);
+      expect(userMessageEmits()).toEqual([]);
+    });
   });
 
   it('undo_queued_message deletes a SQLite-only queued orphan when the runtime in-memory queue is empty', async () => {

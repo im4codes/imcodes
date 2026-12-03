@@ -2145,6 +2145,60 @@ describe('OpenCodeSdkProvider', () => {
     await provider.disconnect();
   });
 
+  it('resolvePendingQuestionAsync waits for form.reply and restores pending form on rejection without double-submitting', async () => {
+    const harness = createHarness();
+    openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+      options.signal.addEventListener('abort', harness.queue.close, { once: true });
+      return { client: harness.client as any, server: harness.server };
+    });
+    const provider = new OpenCodeSdkProvider();
+    const tools: Array<{ sessionId: string; tool: any }> = [];
+    provider.onToolCall((sessionId, tool) => tools.push({ sessionId, tool }));
+    await provider.connect({ transport: 'embedded' });
+
+    const routeId = await provider.createSession({
+      sessionKey: 'route-oc-async',
+      sessionName: 'deck_oc_async',
+      cwd: '/repo',
+    });
+    await provider.send(routeId, 'ask me');
+
+    harness.queue.push({
+      type: 'form.created',
+      data: {
+        form: {
+          id: 'form-async-1',
+          sessionID: 'oc-session-1',
+          metadata: { callID: 'call-async-1' },
+          fields: [{ key: 'confirm', type: 'boolean', title: 'Proceed?', options: [{ label: 'true' }, { label: 'false' }] }],
+        },
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(1));
+
+    let rejectFirst!: (err: Error) => void;
+    harness.client.session.form.reply
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectFirst = reject;
+      }))
+      .mockResolvedValueOnce(undefined);
+
+    // Concurrent attempt while first HTTP call is in-flight fails without calling form.reply twice
+    const firstPromise = provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-async-1');
+    const inFlightConcurrent = await provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-async-1');
+    expect(inFlightConcurrent).toBe('failed');
+    expect(harness.client.session.form.reply).toHaveBeenCalledTimes(1);
+
+    // Reject first call -> returns 'failed' and restores pending form for retry
+    rejectFirst(new Error('HTTP 502 upstream error'));
+    await expect(firstPromise).resolves.toBe('failed');
+
+    // Retry with same callId now succeeds and returns 'resolved'
+    await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-async-1')).resolves.toBe('resolved');
+    expect(harness.client.session.form.reply).toHaveBeenCalledTimes(2);
+    await provider.disconnect();
+  });
+
   it('declares reasoningEffort and compact capabilities and parses v2 model capabilities and variants', async () => {
     const harness = createHarness();
     harness.client.provider.list.mockResolvedValue({

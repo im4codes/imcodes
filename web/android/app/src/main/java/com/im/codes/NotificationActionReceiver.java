@@ -66,8 +66,26 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     static final int FLAG_MUTABLE_COMPAT = 1 << 25;   // PendingIntent.FLAG_MUTABLE (API 31+)
 
     private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
+    static final Object AUTH_STATE_LOCK = new Object();
     private static final AtomicLong AUTH_GENERATION = new AtomicLong(1);
-    private static final Set<HttpURLConnection> ACTIVE_CONNECTIONS = Collections.synchronizedSet(new HashSet<>());
+    private static final Set<HttpURLConnection> ACTIVE_CONNECTIONS = new HashSet<>();
+
+    interface ConnectionOpener {
+        HttpURLConnection open(String endpoint) throws IOException;
+    }
+
+    interface CredentialsProvider {
+        @Nullable
+        PushReplyAuthPlugin.Credentials load();
+    }
+
+    static final class InvalidationResult {
+        final HttpURLConnection[] snapshot;
+
+        InvalidationResult(HttpURLConnection[] snapshot) {
+            this.snapshot = snapshot;
+        }
+    }
 
     static final class PostResult {
         final int statusCode;
@@ -192,6 +210,7 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     static boolean isNotificationBindingAllowed(
             @Nullable String notifUserId,
             @Nullable String notifServerOrigin,
+            @Nullable String replyAuth,
             @Nullable PushReplyAuthPlugin.Credentials creds) {
         if (creds == null) {
             return false;
@@ -205,11 +224,15 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             return false;
         }
         String expectedOriginRaw = trimOrEmpty(notifServerOrigin);
-        if (!expectedOriginRaw.isEmpty()) {
-            String normalizedExpectedOrigin = extractOrigin(expectedOriginRaw);
-            if (normalizedExpectedOrigin == null || !normalizedExpectedOrigin.equals(activeOrigin)) {
-                return false;
-            }
+        if (expectedOriginRaw.isEmpty()) {
+            return false;
+        }
+        String normalizedExpectedOrigin = extractOrigin(expectedOriginRaw);
+        if (normalizedExpectedOrigin == null || !normalizedExpectedOrigin.equals(activeOrigin)) {
+            return false;
+        }
+        if (trimOrEmpty(replyAuth).isEmpty()) {
+            return false;
         }
         return true;
     }
@@ -226,14 +249,31 @@ public class NotificationActionReceiver extends BroadcastReceiver {
         }
     }
 
-    static void invalidateActiveAccountState(@Nullable Context context, boolean clearDeliveredNotifications) {
-        AUTH_GENERATION.incrementAndGet();
-        HttpURLConnection[] snapshot;
-        synchronized (ACTIVE_CONNECTIONS) {
-            snapshot = ACTIVE_CONNECTIONS.toArray(new HttpURLConnection[0]);
-            ACTIVE_CONNECTIONS.clear();
+    static long currentAuthGeneration() {
+        synchronized (AUTH_STATE_LOCK) {
+            return AUTH_GENERATION.get();
         }
-        for (HttpURLConnection conn : snapshot) {
+    }
+
+    static int activeConnectionCountForTesting() {
+        synchronized (AUTH_STATE_LOCK) {
+            return ACTIVE_CONNECTIONS.size();
+        }
+    }
+
+    /** Caller must hold {@link #AUTH_STATE_LOCK}. */
+    static InvalidationResult invalidateActiveAccountStateLocked() {
+        AUTH_GENERATION.incrementAndGet();
+        HttpURLConnection[] snapshot = ACTIVE_CONNECTIONS.toArray(new HttpURLConnection[0]);
+        ACTIVE_CONNECTIONS.clear();
+        return new InvalidationResult(snapshot);
+    }
+
+    static void completeInvalidation(
+            @Nullable Context context,
+            InvalidationResult result,
+            boolean clearDeliveredNotifications) {
+        for (HttpURLConnection conn : result.snapshot) {
             try {
                 conn.disconnect();
             } catch (RuntimeException ignored) {
@@ -249,6 +289,51 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                     // ignore
                 }
             }
+        }
+    }
+
+    static void invalidateActiveAccountState(@Nullable Context context, boolean clearDeliveredNotifications) {
+        InvalidationResult result;
+        synchronized (AUTH_STATE_LOCK) {
+            result = invalidateActiveAccountStateLocked();
+        }
+        completeInvalidation(context, result, clearDeliveredNotifications);
+    }
+
+    @Nullable
+    static HttpURLConnection openRegisteredConnectionIfCurrent(
+            long capturedGeneration,
+            @Nullable String notifUserId,
+            @Nullable String notifServerOrigin,
+            @Nullable String replyAuth,
+            @Nullable String endpoint,
+            CredentialsProvider credsProvider,
+            ConnectionOpener opener) throws IOException {
+        if (endpoint == null) {
+            return null;
+        }
+        synchronized (AUTH_STATE_LOCK) {
+            if (AUTH_GENERATION.get() != capturedGeneration) {
+                return null;
+            }
+            PushReplyAuthPlugin.Credentials latestCreds = credsProvider.load();
+            if (!isNotificationBindingAllowed(notifUserId, notifServerOrigin, replyAuth, latestCreds)) {
+                return null;
+            }
+            HttpURLConnection conn = opener.open(endpoint);
+            if (conn != null) {
+                ACTIVE_CONNECTIONS.add(conn);
+            }
+            return conn;
+        }
+    }
+
+    static void unregisterConnection(@Nullable HttpURLConnection conn) {
+        if (conn == null) {
+            return;
+        }
+        synchronized (AUTH_STATE_LOCK) {
+            ACTIVE_CONNECTIONS.remove(conn);
         }
     }
 
@@ -350,7 +435,13 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             answer = rawReply != null ? rawReply.toString().trim() : "";
         }
 
-        if (serverId.isEmpty() || session.isEmpty() || toolUseId.isEmpty() || answer.isEmpty()) {
+        if (serverId.isEmpty()
+                || session.isEmpty()
+                || toolUseId.isEmpty()
+                || notifUserId.isEmpty()
+                || notifServerOrigin.isEmpty()
+                || replyAuth.isEmpty()
+                || answer.isEmpty()) {
             showErrorNotification(context, notificationId, title, serverId, session);
             return;
         }
@@ -359,9 +450,13 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             return;
         }
 
-        final long capturedGeneration = AUTH_GENERATION.get();
-        final PushReplyAuthPlugin.Credentials creds = PushReplyAuthPlugin.loadSavedAuth(context);
-        if (!isNotificationBindingAllowed(notifUserId, notifServerOrigin, creds)) {
+        final long capturedGeneration;
+        final PushReplyAuthPlugin.Credentials creds;
+        synchronized (AUTH_STATE_LOCK) {
+            capturedGeneration = AUTH_GENERATION.get();
+            creds = PushReplyAuthPlugin.loadSavedAuthLocked(context);
+        }
+        if (!isNotificationBindingAllowed(notifUserId, notifServerOrigin, replyAuth, creds)) {
             showErrorNotification(context, notificationId, title, serverId, session);
             return;
         }
@@ -377,9 +472,6 @@ public class NotificationActionReceiver extends BroadcastReceiver {
         final Context appContext = context.getApplicationContext();
         EXECUTOR.execute(() -> {
             try {
-                if (AUTH_GENERATION.get() != capturedGeneration) {
-                    return;
-                }
                 String body = buildAskAnswerRequestBody(
                         session,
                         answer,
@@ -388,8 +480,19 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                         creds.userId,
                         activeOrigin,
                         replyAuth);
-                PostResult result = postAskAnswer(endpoint, creds.apiKey, creds.userId, body);
-                if (AUTH_GENERATION.get() != capturedGeneration) {
+                HttpURLConnection conn = openRegisteredConnectionIfCurrent(
+                        capturedGeneration,
+                        notifUserId,
+                        notifServerOrigin,
+                        replyAuth,
+                        endpoint,
+                        () -> PushReplyAuthPlugin.loadSavedAuthLocked(appContext),
+                        (urlStr) -> (HttpURLConnection) new URL(urlStr).openConnection());
+                if (conn == null) {
+                    return;
+                }
+                PostResult result = postAskAnswer(conn, creds.apiKey, creds.userId, body);
+                if (currentAuthGeneration() != capturedGeneration) {
                     return;
                 }
                 if (result.confirmedOk) {
@@ -404,7 +507,7 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                     showErrorNotification(appContext, notificationId, title, serverId, session);
                 }
             } catch (Exception e) {
-                if (AUTH_GENERATION.get() == capturedGeneration) {
+                if (currentAuthGeneration() == capturedGeneration) {
                     Log.w(TAG, "ask-answer background post failed", e);
                     showErrorNotification(appContext, notificationId, title, serverId, session);
                 }
@@ -414,9 +517,11 @@ public class NotificationActionReceiver extends BroadcastReceiver {
         });
     }
 
-    private static PostResult postAskAnswer(String endpoint, String apiKey, String expectedUserId, String jsonBody) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(endpoint).openConnection();
-        ACTIVE_CONNECTIONS.add(conn);
+    private static PostResult postAskAnswer(
+            HttpURLConnection conn,
+            String apiKey,
+            String expectedUserId,
+            String jsonBody) throws IOException {
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
         conn.setReadTimeout(READ_TIMEOUT_MS);
@@ -434,7 +539,7 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             String body = readBoundedBody(status >= 200 && status < 400 ? conn.getInputStream() : conn.getErrorStream());
             return new PostResult(status, isConfirmedAcceptedResponse(status, body));
         } finally {
-            ACTIVE_CONNECTIONS.remove(conn);
+            unregisterConnection(conn);
             conn.disconnect();
         }
     }

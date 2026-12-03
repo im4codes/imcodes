@@ -57,7 +57,14 @@ import {
   normalizeSharedContextRuntimeBackend,
 } from '../../../shared/shared-context-runtime-config.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
-import { ASK_ANSWER_ACK_ERRORS, ASK_ANSWER_COMMAND, ASK_ANSWER_MAX_BYTES } from '../../../shared/ask-answer.js';
+import {
+  ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_ACK_ERRORS,
+  ASK_ANSWER_COMMAND,
+  ASK_ANSWER_MAX_BYTES,
+  ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
+} from '../../../shared/ask-answer.js';
+import { COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID } from '../../../shared/ack-protocol.js';
 import { normalizeOriginUrl, verifyPushReplyBinding } from './push.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
@@ -1420,44 +1427,52 @@ sessionMgmtRoutes.post('/:id/session/ask-answer', async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('id')!;
   const expectedUserId = typeof expectedUserIdField.value === 'string' ? expectedUserIdField.value.trim() : '';
-  if (expectedUserId && expectedUserId !== userId) {
+  if (!expectedUserId) {
+    return c.json({ error: 'notification_binding_required' }, 403);
+  }
+  if (expectedUserId !== userId) {
     return c.json({ error: 'notification_account_mismatch' }, 403);
   }
 
   const expectedServerOriginRaw = typeof expectedServerOriginField.value === 'string' ? expectedServerOriginField.value.trim() : '';
-  const configuredOrigin = normalizeOriginUrl(c.env.SERVER_URL);
-  if (expectedServerOriginRaw && configuredOrigin) {
-    const normalizedExpectedOrigin = normalizeOriginUrl(expectedServerOriginRaw);
-    if (!normalizedExpectedOrigin || normalizedExpectedOrigin !== configuredOrigin) {
-      return c.json({ error: 'notification_server_mismatch' }, 403);
-    }
+  if (!expectedServerOriginRaw) {
+    return c.json({ error: 'notification_binding_required' }, 403);
+  }
+  const configuredOrigin = normalizeOriginUrl(c.env.SERVER_URL) ?? normalizeOriginUrl(c.req.url);
+  const normalizedExpectedOrigin = normalizeOriginUrl(expectedServerOriginRaw);
+  if (!normalizedExpectedOrigin || !configuredOrigin || normalizedExpectedOrigin !== configuredOrigin) {
+    return c.json({ error: 'notification_server_mismatch' }, 403);
   }
 
   const replyAuth = typeof replyAuthField.value === 'string' ? replyAuthField.value.trim() : '';
   const signingKey = typeof c.env.JWT_SIGNING_KEY === 'string' ? c.env.JWT_SIGNING_KEY.trim() : '';
-  if (replyAuth && signingKey) {
-    const keyId = c.get('keyId' as never) as string | undefined;
-    let apiKeyCreatedAtMs: number | null = null;
-    if (keyId) {
-      const keyRow = await c.env.DB.queryOne<{ created_at?: number }>(
-        'SELECT created_at FROM api_keys WHERE id = $1 AND user_id = $2 LIMIT 1',
-        [keyId, userId],
-      ).catch(() => null);
-      if (typeof keyRow?.created_at === 'number') {
-        apiKeyCreatedAtMs = keyRow.created_at;
-      }
+  if (!replyAuth || !signingKey) {
+    return c.json({ error: 'notification_binding_required' }, 403);
+  }
+  const keyId = c.get('keyId' as never) as string | undefined;
+  const rawSva = c.get('authSessionsValidAfter' as never) as number | undefined;
+  const sessionsValidAfterMs = typeof rawSva === 'number' && Number.isFinite(rawSva) ? rawSva : null;
+  let apiKeyCreatedAtMs: number | null = null;
+  if (keyId) {
+    const keyRow = await c.env.DB.queryOne<{ created_at?: number }>(
+      'SELECT created_at FROM api_keys WHERE id = $1 AND user_id = $2 LIMIT 1',
+      [keyId, userId],
+    ).catch(() => null);
+    if (typeof keyRow?.created_at === 'number') {
+      apiKeyCreatedAtMs = keyRow.created_at;
     }
-    const verified = verifyPushReplyBinding(replyAuth, signingKey, {
-      userId,
-      serverId,
-      session: sessionName,
-      toolUseId,
-      serverOrigin: expectedServerOriginRaw || configuredOrigin || '',
-      apiKeyCreatedAtMs,
-    });
-    if (!verified.ok) {
-      return c.json({ error: verified.error }, 403);
-    }
+  }
+  const verified = verifyPushReplyBinding(replyAuth, signingKey, {
+    userId,
+    serverId,
+    session: sessionName,
+    toolUseId,
+    serverOrigin: normalizedExpectedOrigin,
+    apiKeyCreatedAtMs,
+    sessionsValidAfterMs,
+  });
+  if (!verified.ok) {
+    return c.json({ error: verified.error }, 403);
   }
 
   return relayAuthorizedSessionCommand(c, {
@@ -1621,9 +1636,18 @@ async function relayAskAnswerWithAck(
     daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({ error: 'daemon_offline' }, 503);
   }
+  if (
+    typeof bridge.hasDaemonCapability === 'function'
+    && (
+      !bridge.hasDaemonCapability(ASK_ANSWER_ACK_CAPABILITY_V1)
+      || !bridge.hasDaemonCapability(ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1)
+    )
+  ) {
+    return c.json({ error: ASK_ANSWER_ACK_ERRORS.CAPABILITY_UNSUPPORTED }, 422);
+  }
 
   let ack: {
-    status: 'accepted' | 'accepted_legacy' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+    status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
     error?: string;
     delivery?: string;
   };
@@ -1631,11 +1655,11 @@ async function relayAskAnswerWithAck(
     ack = await bridge.dispatchAskAnswerAndAwaitAck(payload);
   } else {
     const sent = bridge.sendToDaemon(JSON.stringify({ type: ASK_ANSWER_COMMAND, ...payload }));
-    ack = sent === false ? { status: 'offline' } : { status: 'accepted_legacy' };
+    ack = sent === false ? { status: 'offline' } : { status: 'accepted' };
   }
 
   c.header(IMCODES_POD_HEADER, getPodIdentity());
-  if (ack.status === 'accepted' || ack.status === 'accepted_legacy') {
+  if (ack.status === 'accepted') {
     return c.json({
       ok: true,
       status: ack.status,
@@ -1656,6 +1680,8 @@ async function relayAskAnswerWithAck(
   const httpStatus = (
     errCode === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED
     || errCode === ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH
+    || errCode === ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT
+    || errCode === COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID
     || errCode === 'conflict'
   )
     ? 409

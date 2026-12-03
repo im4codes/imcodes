@@ -9731,13 +9731,26 @@ async function deliverAskAnswer(
     // choice. Otherwise (timed out / already self-continued) deliver the answer
     // as an ordinary message — a force-interrupt that re-steers the model.
     const provider = record?.agentType ? getProvider(record.agentType) : undefined;
+    const resolvePendingAsync = (provider as {
+      resolvePendingQuestionAsync?: (
+        s: string,
+        a: string,
+        id?: string,
+      ) => Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed'>;
+    } | undefined)?.resolvePendingQuestionAsync;
     const resolvePending = (provider as {
       resolvePendingQuestion?: (s: string, a: string, id?: string) => 'resolved' | 'no_pending' | 'mismatch';
     } | undefined)?.resolvePendingQuestion;
     const answerPending = (provider as { answerPendingQuestion?: (s: string, a: string) => boolean } | undefined)?.answerPendingQuestion;
 
     let answeredInPlace = false;
-    if (typeof resolvePending === 'function') {
+    if (typeof resolvePendingAsync === 'function') {
+      if (isParticipant && !runtime) return 'delivery_failed';
+      const resolvedStatus = await resolvePendingAsync.call(provider, sessionName, answer, toolUseId);
+      if (resolvedStatus === 'mismatch') return 'question_mismatch';
+      if (resolvedStatus === 'failed') return 'delivery_failed';
+      answeredInPlace = resolvedStatus === 'resolved';
+    } else if (typeof resolvePending === 'function') {
       if (isParticipant && !runtime) return 'delivery_failed';
       const resolvedStatus = resolvePending.call(provider, sessionName, answer, toolUseId);
       if (resolvedStatus === 'mismatch') return 'question_mismatch';

@@ -68,20 +68,36 @@ public class PushReplyAuthPlugin extends Plugin {
         if (normalizedUrl == null || apiKey.isEmpty() || userId.isEmpty()) {
             return false;
         }
-        Credentials existing = loadSavedAuth(context);
-        if (existing != null && (!normalizedUrl.equals(existing.serverUrl) || !userId.equals(existing.userId))) {
-            NotificationActionReceiver.invalidateActiveAccountState(context, true);
+        boolean switched;
+        NotificationActionReceiver.InvalidationResult invalidated = null;
+        synchronized (NotificationActionReceiver.AUTH_STATE_LOCK) {
+            Credentials existing = loadSavedAuthLocked(context);
+            switched = existing != null && (!normalizedUrl.equals(existing.serverUrl) || !userId.equals(existing.userId));
+            if (switched) {
+                invalidated = NotificationActionReceiver.invalidateActiveAccountStateLocked();
+            }
+            prefs(context).edit()
+                    .putString(KEY_SERVER_URL, normalizedUrl)
+                    .putString(KEY_API_KEY, apiKey)
+                    .putString(KEY_USER_ID, userId)
+                    .commit();
         }
-        prefs(context).edit()
-                .putString(KEY_SERVER_URL, normalizedUrl)
-                .putString(KEY_API_KEY, apiKey)
-                .putString(KEY_USER_ID, userId)
-                .commit();
+        if (invalidated != null) {
+            NotificationActionReceiver.completeInvalidation(context, invalidated, true);
+        }
         return true;
     }
 
     @Nullable
     static Credentials loadSavedAuth(@Nullable Context context) {
+        synchronized (NotificationActionReceiver.AUTH_STATE_LOCK) {
+            return loadSavedAuthLocked(context);
+        }
+    }
+
+    /** Caller must hold {@link NotificationActionReceiver#AUTH_STATE_LOCK}. */
+    @Nullable
+    static Credentials loadSavedAuthLocked(@Nullable Context context) {
         if (context == null) {
             return null;
         }
@@ -101,12 +117,16 @@ public class PushReplyAuthPlugin extends Plugin {
         if (context == null) {
             return;
         }
-        prefs(context).edit()
-                .remove(KEY_SERVER_URL)
-                .remove(KEY_API_KEY)
-                .remove(KEY_USER_ID)
-                .commit();
-        NotificationActionReceiver.invalidateActiveAccountState(context, true);
+        NotificationActionReceiver.InvalidationResult invalidated;
+        synchronized (NotificationActionReceiver.AUTH_STATE_LOCK) {
+            prefs(context).edit()
+                    .remove(KEY_SERVER_URL)
+                    .remove(KEY_API_KEY)
+                    .remove(KEY_USER_ID)
+                    .commit();
+            invalidated = NotificationActionReceiver.invalidateActiveAccountStateLocked();
+        }
+        NotificationActionReceiver.completeInvalidation(context, invalidated, true);
     }
 
     private static SharedPreferences prefs(Context context) {

@@ -2893,11 +2893,53 @@ describe('session-mgmt persistence routes', () => {
     expect(await missingToolUseId.json()).toEqual({ error: 'ask_answer_tool_use_id_required' });
     expect(sendToDaemonMock).not.toHaveBeenCalled();
 
+    // Missing provenance binding (expectedUserId / expectedServerOrigin / replyAuth) -> 403 notification_binding_required
+    const missingBinding = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes', toolUseId: 'toolu_1' }),
+    });
+    expect(missingBinding.status).toBe(403);
+    expect(await missingBinding.json()).toEqual({ error: 'notification_binding_required' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Missing replyAuth even with user/origin -> 403 notification_binding_required
+    const missingReplyAuth = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_1',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+      }),
+    });
+    expect(missingReplyAuth.status).toBe(403);
+    expect(await missingReplyAuth.json()).toEqual({ error: 'notification_binding_required' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    const { signPushReplyBinding } = await import('../src/routes/push.js');
+    const signBinding = (toolUseId: string) => signPushReplyBinding('session-mgmt-test-signing-key', {
+      userId: 'user-1',
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId,
+      serverOrigin: 'http://localhost',
+    });
+
     // Cross-account expectedUserId mismatch -> 403 notification_account_mismatch
     const accountMismatch = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes', toolUseId: 'toolu_1', expectedUserId: 'other-user' }),
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_1',
+        expectedUserId: 'other-user',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_1'),
+      }),
     });
     expect(accountMismatch.status).toBe(403);
     expect(await accountMismatch.json()).toEqual({ error: 'notification_account_mismatch' });
@@ -2911,7 +2953,14 @@ describe('session-mgmt persistence routes', () => {
     const forbidden = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes', toolUseId: 'toolu_forbid' }),
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_forbid',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_forbid'),
+      }),
     });
     expect(forbidden.status).toBe(403);
     expect(sendToDaemonMock).not.toHaveBeenCalled();
@@ -2928,7 +2977,14 @@ describe('session-mgmt persistence routes', () => {
     const viewerDenied = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes', toolUseId: 'toolu_view' }),
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_view',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_view'),
+      }),
     });
     expect(viewerDenied.status).toBe(403);
     expect(sendToDaemonMock).not.toHaveBeenCalled();
@@ -2970,7 +3026,15 @@ describe('session-mgmt persistence routes', () => {
     const shareOk = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: '[Env] Staging (Recommended)', toolUseId: 'toolu_s', commandId: 'cmd_s' }),
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: '[Env] Staging (Recommended)',
+        toolUseId: 'toolu_s',
+        commandId: 'cmd_s',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_s'),
+      }),
     });
     expect(shareOk.status).toBe(200);
     expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
@@ -2988,7 +3052,15 @@ describe('session-mgmt persistence routes', () => {
     const okRes = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Ship it', toolUseId: 'toolu_1', commandId: 'cmd_1' }),
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Ship it',
+        toolUseId: 'toolu_1',
+        commandId: 'cmd_1',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_1'),
+      }),
     });
     expect(okRes.status).toBe(200);
     expect(await okRes.json()).toMatchObject({ ok: true });

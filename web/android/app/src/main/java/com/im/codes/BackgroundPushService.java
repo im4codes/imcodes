@@ -602,7 +602,9 @@ public class BackgroundPushService extends Service {
                 && !serverId.trim().isEmpty()
                 && !session.trim().isEmpty()
                 && !toolUseId.trim().isEmpty()
-                && !userId.trim().isEmpty()) {
+                && !userId.trim().isEmpty()
+                && !serverOrigin.trim().isEmpty()
+                && !replyAuth.trim().isEmpty()) {
             if (!recommendedAnswer.trim().isEmpty()) {
                 Intent approveIntent = NotificationActionReceiver.createApproveIntent(
                         this,

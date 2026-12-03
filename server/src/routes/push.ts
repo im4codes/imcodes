@@ -147,6 +147,7 @@ export function verifyPushReplyBinding(
     toolUseId: string;
     serverOrigin?: string;
     apiKeyCreatedAtMs?: number | null;
+    sessionsValidAfterMs?: number | null;
     nowMs?: number;
   },
 ): { ok: true; iatMs: number } | { ok: false; error: string } {
@@ -179,6 +180,9 @@ export function verifyPushReplyBinding(
     return { ok: false, error: 'notification_binding_expired' };
   }
   if (typeof expected.apiKeyCreatedAtMs === 'number' && Number.isFinite(expected.apiKeyCreatedAtMs) && expected.apiKeyCreatedAtMs > iatMs) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  if (typeof expected.sessionsValidAfterMs === 'number' && Number.isFinite(expected.sessionsValidAfterMs) && expected.sessionsValidAfterMs > iatMs) {
     return { ok: false, error: 'notification_binding_expired' };
   }
   return { ok: true, iatMs };
@@ -972,7 +976,7 @@ export async function dispatchPush(
     const sid = targetServerId ?? nextData.serverId ?? '';
     const ses = nextData.session ?? '';
     const tid = nextData.toolUseId ?? '';
-    if (signingKey && sid && ses && tid && !nextData.replyAuth) {
+    if (signingKey && sid && ses && tid && serverOrigin && !nextData.replyAuth) {
       nextData.replyAuth = signPushReplyBinding(signingKey, {
         userId: payload.userId,
         serverId: sid,
@@ -980,6 +984,11 @@ export async function dispatchPush(
         toolUseId: tid,
         serverOrigin,
       });
+    }
+    if (!nextData.userId || !nextData.serverOrigin || !nextData.toolUseId || !nextData.replyAuth) {
+      delete nextData.interactive;
+      delete nextData.recommendedAnswer;
+      delete nextData.recommendedLabel;
     }
     effectivePayload = { ...payload, data: nextData };
   }
@@ -1232,19 +1241,37 @@ export function buildApnsPayload(payload: PushPayload): Record<string, unknown> 
     return candidate;
   }
 
-  // Step 5: Identity/metadata fields alone exceeded 4096 bytes — degrade cleanly to tap-to-open without corrupting toolUseId.
-  delete rawData.interactive;
-  delete rawData.toolUseId;
-  delete rawData.replyAuth;
-  delete rawData.recommendedAnswer;
-  delete rawData.recommendedLabel;
-  body = fitStringFieldToApnsBudget((b) => assemble(title, b, rawData), payload.body, APNS_MAX_PAYLOAD_BYTES);
-  candidate = assemble(title, body, rawData);
-  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
-    return candidate;
+  // Step 5: Identity or extra metadata alone exceeded 4096 bytes — rebuild a fresh minimal
+  // tap-to-open notification preserving only intact routing fields that still fit whole.
+  const fallbackData: Record<string, string> = {};
+  for (const key of ['type', 'serverId', 'session'] as const) {
+    const val = rawData[key];
+    if (typeof val === 'string' && val.length > 0) {
+      const next = { ...fallbackData, [key]: val };
+      if (apnsPayloadSize(assemble('', '', next)) <= APNS_MAX_PAYLOAD_BYTES) {
+        fallbackData[key] = val;
+      }
+    }
   }
-  title = fitStringFieldToApnsBudget((t) => assemble(t, '', rawData), payload.title, APNS_MAX_PAYLOAD_BYTES);
-  return assemble(title, '', rawData);
+  const fallbackTitle = fitStringFieldToApnsBudget(
+    (t) => assemble(t, '', fallbackData),
+    payload.title,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  const fallbackBody = fitStringFieldToApnsBudget(
+    (b) => assemble(fallbackTitle, b, fallbackData),
+    payload.body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  const finalPayload = assemble(fallbackTitle, fallbackBody, fallbackData);
+  if (apnsPayloadSize(finalPayload) <= APNS_MAX_PAYLOAD_BYTES) {
+    return finalPayload;
+  }
+  const minimal = assemble('', '', {});
+  if (apnsPayloadSize(minimal) <= APNS_MAX_PAYLOAD_BYTES) {
+    return minimal;
+  }
+  return { aps: { alert: { title: '', body: '' }, sound: 'default' } };
 }
 
 /** Send APNs push via HTTP/2 (required by Apple). Returns { status, body }. */
@@ -1256,6 +1283,9 @@ async function sendApnsToHost(
   }
   const { connect } = await import('node:http2');
   const jsonBody = JSON.stringify(buildApnsPayload(payload));
+  if (Buffer.byteLength(jsonBody, 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+    throw new PushError('APNs payload exceeds 4096-byte budget', false);
+  }
 
   return new Promise((resolve, reject) => {
     const client = connect(`https://${host}`);

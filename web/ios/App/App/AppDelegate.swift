@@ -999,9 +999,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     static func invalidatePendingInteractiveRepliesAndNotifications(clearDelivered: Bool) {
         replyStateLock.lock()
-        activeReplyAuthGeneration &+= 1
-        let tasks = Array(activeAskAnswerTasks.values)
-        activeAskAnswerTasks.removeAll()
+        let tasks = drainAndAdvanceGenerationLocked()
         replyStateLock.unlock()
 
         for task in tasks {
@@ -1014,10 +1012,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
     }
 
-    private static func registerActiveAskTask(_ task: URLSessionDataTask) {
+    /// Caller must hold `replyStateLock`.
+    fileprivate static func drainAndAdvanceGenerationLocked() -> [URLSessionDataTask] {
+        activeReplyAuthGeneration &+= 1
+        let tasks = Array(activeAskAnswerTasks.values)
+        activeAskAnswerTasks.removeAll()
+        return tasks
+    }
+
+    fileprivate static func withReplyStateLock<T>(_ body: () -> T) -> T {
         replyStateLock.lock()
-        activeAskAnswerTasks[ObjectIdentifier(task)] = task
-        replyStateLock.unlock()
+        defer { replyStateLock.unlock() }
+        return body()
     }
 
     private static func unregisterActiveAskTask(_ task: URLSessionDataTask) {
@@ -1104,29 +1110,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             answer = ""
         }
 
-        let capturedGeneration = currentReplyAuthGeneration()
+        let (capturedGeneration, initialCreds): (UInt64, NotificationReplyCredentials?) = withReplyStateLock {
+            (activeReplyAuthGeneration, NotificationReplyAuthStore.loadLocked())
+        }
         guard !serverId.isEmpty,
               !session.isEmpty,
               !toolUseId.isEmpty,
               !notifUserId.isEmpty,
+              !notifServerOrigin.isEmpty,
+              !replyAuth.isEmpty,
               !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let creds = NotificationReplyAuthStore.load(),
+              let creds = initialCreds,
               creds.userId == notifUserId,
               let baseURL = URL(string: creds.serverUrl),
-              let activeOrigin = originString(for: baseURL) else {
-            postBackgroundAskAnswerErrorNotification(
-                title: response.notification.request.content.title,
-                serverId: serverId,
-                session: session
-            )
-            completionHandler()
-            return
-        }
-
-        if !notifServerOrigin.isEmpty,
-           let notifOriginUrl = URL(string: notifServerOrigin),
-           let normalizedNotifOrigin = originString(for: notifOriginUrl),
-           normalizedNotifOrigin != activeOrigin {
+              let activeOrigin = originString(for: baseURL),
+              let notifOriginUrl = URL(string: notifServerOrigin),
+              let normalizedNotifOrigin = originString(for: notifOriginUrl),
+              normalizedNotifOrigin == activeOrigin else {
             postBackgroundAskAnswerErrorNotification(
                 title: response.notification.request.content.title,
                 serverId: serverId,
@@ -1143,17 +1143,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             .appendingPathComponent("session")
             .appendingPathComponent("ask-answer")
 
-        var payload: [String: Any] = [
+        let payload: [String: Any] = [
             "sessionName": session,
             "answer": answer,
             "toolUseId": toolUseId,
             "commandId": UUID().uuidString,
             "expectedUserId": creds.userId,
             "expectedServerOrigin": activeOrigin,
+            "replyAuth": replyAuth,
         ]
-        if !replyAuth.isEmpty {
-            payload["replyAuth"] = replyAuth
-        }
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
             postBackgroundAskAnswerErrorNotification(
                 title: response.notification.request.content.title,
@@ -1197,12 +1195,27 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
 
         bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "IMCodesAskAnswer") {
-            dataTask?.cancel()
+            let taskToCancel: URLSessionDataTask? = withReplyStateLock { dataTask }
+            taskToCancel?.cancel()
             finishOnce()
         }
 
         let deliveredId = response.notification.request.identifier
         let contentTitle = response.notification.request.content.title
+
+        // Atomically verify generation & credential match + register + start task inside replyStateLock
+        // so logout / account-switch invalidation can never miss a task about to start.
+        replyStateLock.lock()
+        guard activeReplyAuthGeneration == capturedGeneration,
+              let liveCreds = NotificationReplyAuthStore.loadLocked(),
+              liveCreds.userId == notifUserId,
+              let liveBaseURL = URL(string: liveCreds.serverUrl),
+              originString(for: liveBaseURL) == activeOrigin else {
+            replyStateLock.unlock()
+            finishOnce()
+            return
+        }
+
         var createdTask: URLSessionDataTask?
         createdTask = URLSession.shared.dataTask(with: request) { data, httpResp, err in
             if let finishedTask = createdTask {
@@ -1229,11 +1242,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             }
             finishOnce()
         }
-        dataTask = createdTask
         if let createdTask {
-            Self.registerActiveAskTask(createdTask)
+            dataTask = createdTask
+            activeAskAnswerTasks[ObjectIdentifier(createdTask)] = createdTask
             createdTask.resume()
+            replyStateLock.unlock()
         } else {
+            replyStateLock.unlock()
             finishOnce()
         }
     }
@@ -1305,24 +1320,44 @@ enum NotificationReplyAuthStore {
             return false
         }
 
-        if let existing = load(), existing.userId != trimmedUserId || existing.serverUrl != normalizedUrl {
-            AppDelegate.invalidatePendingInteractiveRepliesAndNotifications(clearDelivered: true)
+        var cancelledTasks: [URLSessionDataTask] = []
+        var switchedAccountOrServer = false
+        let saved: Bool = AppDelegate.withReplyStateLock {
+            if let existing = loadLocked(), existing.userId != trimmedUserId || existing.serverUrl != normalizedUrl {
+                switchedAccountOrServer = true
+                cancelledTasks = AppDelegate.drainAndAdvanceGenerationLocked()
+            }
+
+            let baseQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+            ]
+            SecItemDelete(baseQuery as CFDictionary)
+
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
         }
 
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(baseQuery as CFDictionary)
-
-        var addQuery = baseQuery
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        for task in cancelledTasks {
+            task.cancel()
+        }
+        if switchedAccountOrServer {
+            let center = UNUserNotificationCenter.current()
+            center.removeAllDeliveredNotifications()
+            center.removeAllPendingNotificationRequests()
+        }
+        return saved
     }
 
     static func load() -> NotificationReplyCredentials? {
+        return AppDelegate.withReplyStateLock { loadLocked() }
+    }
+
+    /// Caller must hold `AppDelegate.replyStateLock`.
+    fileprivate static func loadLocked() -> NotificationReplyCredentials? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -1348,13 +1383,21 @@ enum NotificationReplyAuthStore {
     }
 
     static func clear() {
-        let query: [String: Any] = [
+        let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
-        AppDelegate.invalidatePendingInteractiveRepliesAndNotifications(clearDelivered: true)
+        let cancelledTasks: [URLSessionDataTask] = AppDelegate.withReplyStateLock {
+            SecItemDelete(baseQuery as CFDictionary)
+            return AppDelegate.drainAndAdvanceGenerationLocked()
+        }
+        for task in cancelledTasks {
+            task.cancel()
+        }
+        let center = UNUserNotificationCenter.current()
+        center.removeAllDeliveredNotifications()
+        center.removeAllPendingNotificationRequests()
     }
 }
 

@@ -9,7 +9,14 @@ import {
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
 } from '../../shared/push-notifications.js';
-import { ASK_ANSWER_ACK_ERRORS, ASK_ANSWER_COMMAND, ASK_ANSWER_DELIVERY } from '../../shared/ask-answer.js';
+import {
+  ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_ACK_ERRORS,
+  ASK_ANSWER_COMMAND,
+  ASK_ANSWER_DELIVERY,
+  ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
+} from '../../shared/ask-answer.js';
+import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 
 const { dispatchPushMock } = vi.hoisted(() => ({
@@ -334,6 +341,34 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     expect(bytes).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
     expect(built.toolUseId).toBe(maxToolUseId);
     expect((built.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+
+    // Step 5 fallback when residual non-interactive metadata exceeds 4096 bytes -> drops excess keys and category
+    const residualOverBudget = buildApnsPayload({
+      userId: 'user-1',
+      title: 'dev-box · claude',
+      body: 'Approve deploy?',
+      type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      data: {
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        type: 'ask.question',
+        toolUseId: 'toolu_fallback_1',
+        userId: 'user-1',
+        serverOrigin: 'https://app.im.codes',
+        replyAuth: '1700000000000.0123456789abcdef0123456789abcdef',
+        recommendedAnswer: 'Yes',
+        interactive: '1',
+        customHugeDisplayMeta: '中'.repeat(1600),
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(residualOverBudget), 'utf8')).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect((residualOverBudget.aps as Record<string, unknown>).category).toBeUndefined();
+    expect(residualOverBudget.interactive).toBeUndefined();
+    expect(residualOverBudget.toolUseId).toBeUndefined();
+    expect(residualOverBudget.customHugeDisplayMeta).toBeUndefined();
+    expect(residualOverBudget.serverId).toBe('srv-1');
+    expect(residualOverBudget.session).toBe('deck_proj_brain');
+    expect(residualOverBudget.type).toBe('ask.question');
   });
 
   it('enforces real Bearer auth, daemon ack/rejection/offline, and cross-account reply binding on POST /session/ask-answer', async () => {
@@ -427,12 +462,70 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     expect(offlineRes.status).toBe(503);
     expect(await offlineRes.json()).toEqual({ error: 'daemon_offline' });
 
-    // Authenticate controllable daemon WS
+    // Authenticate controllable daemon WS (initially without daemon.hello capabilities)
     const bridge = WsBridge.get(serverId);
     const daemonWs = new MockWs();
     bridge.handleDaemonConnection(daemonWs as never, db as never, { DB: db } as never);
     daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: daemonToken }));
     await vi.waitFor(() => expect(bridge.isAuthenticated).toBe(true));
+
+    // Version mismatch 1: Daemon connected without daemon.hello -> rejected without dispatching
+    const noHelloRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserA}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_real_1',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    expect(noHelloRes.status).toBe(422);
+    expect(await noHelloRes.json()).toEqual({ error: ASK_ANSWER_ACK_ERRORS.CAPABILITY_UNSUPPORTED });
+    expect(daemonWs.sent.some((s) => s.includes(ASK_ANSWER_COMMAND))).toBe(false);
+
+    // Version mismatch 2: Baseline daemon with ask-answer-ack:v1 ONLY (missing ask-answer-question-binding:v1)
+    daemonWs.emit('message', JSON.stringify({
+      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      daemonId: serverId,
+      helloEpoch: 1,
+      sentAt: Date.now(),
+      capabilities: [ASK_ANSWER_ACK_CAPABILITY_V1],
+    }));
+    const baselineOnlyRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserA}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_real_1',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    expect(baselineOnlyRes.status).toBe(422);
+    expect(await baselineOnlyRes.json()).toEqual({ error: ASK_ANSWER_ACK_ERRORS.CAPABILITY_UNSUPPORTED });
+    expect(daemonWs.sent.some((s) => s.includes(ASK_ANSWER_COMMAND))).toBe(false);
+
+    // Advertise both ask-answer-ack:v1 and ask-answer-question-binding:v1
+    daemonWs.emit('message', JSON.stringify({
+      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      daemonId: serverId,
+      helloEpoch: 2,
+      sentAt: Date.now(),
+      capabilities: [ASK_ANSWER_ACK_CAPABILITY_V1, ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1],
+    }));
 
     // 2. Switched account UserB attempts to submit UserA's old notification -> 409 / 403 rejected
     const crossAccountRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
@@ -547,7 +640,60 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
     });
 
-    // 6. After logout invalidation, the same notification binding fails 403
+    // 6. Concurrent submissions sharing commandId: conflict vs matching retry
+    const firstConcurrentPromise = bridge.dispatchAskAnswerAndAwaitAck({
+      sessionName: 'deck_proj_brain',
+      answer: 'Same answer',
+      toolUseId: 'toolu_real_1',
+      commandId: 'cmd-concurrent-1',
+    }, { timeoutMs: 50 });
+    await vi.waitFor(() => expect(daemonWs.sent.some((s) => s.includes('cmd-concurrent-1'))).toBe(true));
+
+    // Different answer or target reusing the same in-flight commandId -> 409 conflict without disturbing first waiter
+    const conflictRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserA}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Different answer',
+        toolUseId: 'toolu_real_1',
+        commandId: 'cmd-concurrent-1',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(await conflictRes.json()).toEqual({ error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT });
+
+    // Matching concurrent retry joins existing entry; first request times out (50ms) without cancelling second waiter!
+    const secondConcurrentPromise = bridge.dispatchAskAnswerAndAwaitAck({
+      sessionName: 'deck_proj_brain',
+      answer: 'Same answer',
+      toolUseId: 'toolu_real_1',
+      commandId: 'cmd-concurrent-1',
+    }, { timeoutMs: 2_000 });
+    await expect(firstConcurrentPromise).resolves.toEqual({ status: 'timeout' });
+
+    // Late ack at 80ms still reaches the surviving second concurrent waiter cleanly
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      session: 'deck_proj_brain',
+      commandId: 'cmd-concurrent-1',
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+    }));
+    await expect(secondConcurrentPromise).resolves.toEqual({
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+    });
+
+    // 7. After logout invalidation, the same notification binding fails 403 before reaching daemon
+    const sentBeforeLogout = daemonWs.sent.length;
     invalidatePushReplyBindingsForUser('user-a', issuedAtMs + 10);
     const revokedRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
       method: 'POST',
@@ -567,5 +713,6 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     });
     expect(revokedRes.status).toBe(403);
     expect(await revokedRes.json()).toEqual({ error: 'notification_binding_expired' });
+    expect(daemonWs.sent.length).toBe(sentBeforeLogout);
   });
 });

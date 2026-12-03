@@ -12,6 +12,12 @@ export const ASK_ANSWER_COMMAND = 'ask.answer' as const;
 /** Daemon advertises it acks `ask.answer` commands that carry a `commandId`. */
 export const ASK_ANSWER_ACK_CAPABILITY_V1 = 'ask-answer-ack:v1' as const;
 
+/**
+ * Daemon advertises strict `toolUseId` question-binding enforcement for REST/background
+ * `ask.answer` submissions (including surfaced/active question mismatch rejection).
+ */
+export const ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1 = 'ask-answer-question-binding:v1' as const;
+
 /** `command.ack.error` values for a refused `ask.answer`. */
 export const ASK_ANSWER_ACK_ERRORS = {
   EMPTY_ANSWER: 'ask_answer_empty',
@@ -22,6 +28,10 @@ export const ASK_ANSWER_ACK_ERRORS = {
   QUESTION_MISMATCH: 'ask_answer_question_mismatch',
   /** REST/notification ask.answer requires a non-empty toolUseId binding. */
   TOOL_USE_ID_REQUIRED: 'ask_answer_tool_use_id_required',
+  /** Concurrent in-flight request reused commandId with different target or answer. */
+  COMMAND_ID_CONFLICT: 'ask_answer_command_id_conflict',
+  /** Connected daemon lacks strict question-binding ack support. */
+  CAPABILITY_UNSUPPORTED: 'ask_answer_capability_unsupported',
   DELIVERY_FAILED: 'ask_answer_delivery_failed',
 } as const;
 

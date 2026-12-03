@@ -3,6 +3,10 @@ package com.im.codes;
 import android.app.PendingIntent;
 import org.junit.Test;
 
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.Assert.assertEquals;
@@ -101,11 +105,54 @@ public class BackgroundPushServiceTest {
                 "https://app.im.codes",
                 "api-key-1",
                 "user-1");
-        assertTrue(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", creds));
-        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-2", "https://app.im.codes", creds));
-        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("", "https://app.im.codes", creds));
-        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://other.example.com", creds));
-        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", null));
+        final String validReplyAuth = "1700000000000.0123456789abcdef0123456789abcdef";
+        assertTrue(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", validReplyAuth, creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "", validReplyAuth, creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", "", creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", null, creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-2", "https://app.im.codes", validReplyAuth, creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("", "https://app.im.codes", validReplyAuth, creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://other.example.com", validReplyAuth, creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", validReplyAuth, null));
+
+        // Critical section test: invalidation before connection registration aborts cleanly without opening a socket,
+        // and invalidation after registration disconnects the registered connection.
+        long genBefore = NotificationActionReceiver.currentAuthGeneration();
+        final AtomicInteger openCalls = new AtomicInteger(0);
+        NotificationActionReceiver.invalidateActiveAccountState(null, false);
+        HttpURLConnection blockedConn = NotificationActionReceiver.openRegisteredConnectionIfCurrent(
+                genBefore,
+                "user-1",
+                "https://app.im.codes",
+                validReplyAuth,
+                "https://app.im.codes/api/server/srv-1/session/ask-answer",
+                () -> creds,
+                (u) -> {
+                    openCalls.incrementAndGet();
+                    return null;
+                });
+        assertNull(blockedConn);
+        assertEquals(0, openCalls.get());
+
+        long genCurrent = NotificationActionReceiver.currentAuthGeneration();
+        final AtomicBoolean disconnected = new AtomicBoolean(false);
+        HttpURLConnection registeredConn = NotificationActionReceiver.openRegisteredConnectionIfCurrent(
+                genCurrent,
+                "user-1",
+                "https://app.im.codes",
+                validReplyAuth,
+                "https://app.im.codes/api/server/srv-1/session/ask-answer",
+                () -> creds,
+                (u) -> new HttpURLConnection(new URL(u)) {
+                    @Override public void disconnect() { disconnected.set(true); }
+                    @Override public boolean usingProxy() { return false; }
+                    @Override public void connect() {}
+                });
+        assertTrue(registeredConn != null);
+        assertEquals(1, NotificationActionReceiver.activeConnectionCountForTesting());
+        NotificationActionReceiver.invalidateActiveAccountState(null, false);
+        assertTrue(disconnected.get());
+        assertEquals(0, NotificationActionReceiver.activeConnectionCountForTesting());
 
         assertTrue(NotificationActionReceiver.isConfirmedAcceptedResponse(200, "{\"ok\":true,\"status\":\"accepted\"}"));
         assertFalse(NotificationActionReceiver.isConfirmedAcceptedResponse(200, "{\"ok\":false}"));

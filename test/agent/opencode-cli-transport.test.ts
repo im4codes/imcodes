@@ -3311,4 +3311,82 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     });
     expect(noPkgCliFallback).toMatchObject({ mode: OPENCODE_TRANSPORT_MODES.V2_CLI, cli: { family: 'v2' } });
   });
+
+  it('OpenCodeV1CliProvider.resolvePendingQuestionAsync awaits question.reply and restores question on failure', async () => {
+    const root = mkTemp();
+    const v1Bin = makeFakeExecutable(join(root, 'v1qfail'), 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+    const v1Q = createAsyncQueue<Record<string, any>>();
+    const replyMock = vi.fn();
+    openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+      opts.signal.addEventListener('abort', v1Q.close, { once: true });
+      return {
+        client: {
+          session: {
+            create: vi.fn(async () => ({ data: { id: 'ses-v1-qfail' } })),
+            get: vi.fn(async () => ({ data: { id: 'ses-v1-qfail', time: { created: Date.now() } } })),
+            list: vi.fn(async () => ({ data: [] })),
+            message: vi.fn(async () => ({ data: null })),
+            messages: vi.fn(async () => ({ data: [] })),
+            prompt: vi.fn(async () => ({ data: {} })),
+            promptAsync: vi.fn(async () => ({ data: undefined })),
+            abort: vi.fn(async () => ({ data: true })),
+          },
+          provider: { list: vi.fn(async () => ({ data: { connected: [], all: [], default: {} } })) },
+          event: { subscribe: vi.fn(async () => ({ stream: v1Q.stream })) },
+          postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          question: {
+            reply: replyMock,
+          },
+        } as any,
+        server: { url: 'http://127.0.0.1:42031', close: vi.fn(async () => { v1Q.close(); }) },
+      };
+    });
+
+    const v1 = new OpenCodeV1CliProvider({ binaryPath: v1Bin });
+    const tools: Array<Record<string, any>> = [];
+    v1.onToolCall((_sid, tool) => tools.push(tool as any));
+    await v1.connect({ cwd: root });
+    const routeId = await v1.createSession({
+      sessionKey: 'route-v1-qfail',
+      sessionName: 'deck_v1_qfail',
+      cwd: root,
+    } as any);
+    await v1.send(routeId, 'deploy prompt');
+
+    v1Q.push({
+      type: 'question.asked',
+      properties: {
+        sessionID: 'ses-v1-qfail',
+        id: 'qreq-v1-1',
+        tool: { callID: 'call-v1-1' },
+        questions: [
+          {
+            header: 'Deploy',
+            question: 'Deploy now?',
+            options: [{ label: 'Yes' }, { label: 'No' }],
+          },
+        ],
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(1));
+
+    let rejectReply!: (err: Error) => void;
+    replyMock
+      .mockImplementationOnce(() => new Promise((_res, rej) => { rejectReply = rej; }))
+      .mockResolvedValueOnce({ data: true });
+
+    const first = v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1');
+    // Concurrent same-question call returns 'failed' without invoking question.reply twice
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1')).resolves.toBe('failed');
+    expect(replyMock).toHaveBeenCalledTimes(1);
+
+    rejectReply(new Error('OpenCode daemon rejected reply'));
+    await expect(first).resolves.toBe('failed');
+
+    // Retry succeeds after failure restored pending question
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1')).resolves.toBe('resolved');
+    expect(replyMock).toHaveBeenCalledTimes(2);
+
+    await v1.disconnect();
+  });
 });
