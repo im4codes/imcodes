@@ -901,6 +901,16 @@ function encodeInitialPcmForLocalStart(initialPcm?: Int16Array): string | undefi
   return undefined;
 }
 
+function freezeOwnerPreFallbackBaseline(owner: CaptureOwner): void {
+  if (owner.preFallbackText) return;
+  const baseline = owner.hotwords
+    ? (owner.lastTrustedRealText ?? owner.lastNonEmptyText)
+    : (owner.lastNonEmptyText ?? owner.lastTrustedRealText);
+  if (baseline) {
+    owner.preFallbackText = baseline;
+  }
+}
+
 async function finalizeBufferedSpeechOnOwner(
   owner: CaptureOwner,
   bufferedPcm: Int16Array,
@@ -909,6 +919,7 @@ async function finalizeBufferedSpeechOnOwner(
   if (signal.aborted || !isOwnerCurrent(owner) || bufferedPcm.length === 0 || !canFinalizeBufferedPcm()) {
     return;
   }
+  freezeOwnerPreFallbackBaseline(owner);
   const pcmBase64 = encodeInt16PcmToBase64(bufferedPcm);
   const locale = pickRecognitionLocale();
   const ownerHotwords = owner.hotwords?.asrTerms ?? owner.hotwords?.terms;
@@ -4005,6 +4016,7 @@ export async function startListening(
               if (!isLocalAvailable() || !bufferedPcm || bufferedPcm.length === 0 || !canFinalizeBufferedPcm()) {
                 return false;
               }
+              freezeOwnerPreFallbackBaseline(owner);
               const finalizeCtrl = new AbortController();
               const abortFinalize = () => finalizeCtrl.abort();
               const finalizePromise = trackPendingFinalize(

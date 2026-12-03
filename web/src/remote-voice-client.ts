@@ -66,7 +66,6 @@ const REMOTE_VOICE_CACHE_FRESH_MS = 5_000;
 const PCM_TARGET_CHUNK_SAMPLES = 1_600; // 100ms @ 16kHz = 3200 bytes
 const MAX_PRE_READY_PCM_SAMPLES = REMOTE_VOICE_SAMPLE_RATE * 15; // 15s cap (~480KB)
 const MAX_FALLBACK_PCM_SAMPLES = REMOTE_VOICE_SAMPLE_RATE * 30; // 30s cap = 480k samples (~960KB)
-const FINAL_RESULT_TAIL_RETAIN_SAMPLES = REMOTE_VOICE_SAMPLE_RATE * 5; // 5s rolling overlap tail across async final ACK
 
 function appendBoundedSamples(target: number[], samples: Int16Array, maxSamples: number): void {
   if (samples.length === 0) return;
@@ -1694,28 +1693,54 @@ export async function startRemoteVoiceSession(
     const activeGraphRef = graph;
     const nativeRef = activeNative;
     const directNativeRef = pendingDirectNative;
-    const primeNativePending = Boolean(
-      primeRef && (primeRef.native || (!primeRef.captureReady && !primeRef.captureEnded && primeRef.failedReason === null)),
+
+    if (directNativeRef) {
+      pendingDirectNative = null;
+      directNativeRef.sink.active = false;
+      void teardownNativeCapture(directNativeRef.state, false);
+    }
+
+    const cancelUnstartedPrime = (prime: PrimedRemoteVoiceCapture) => {
+      if (!cancelled && prime.pcmQueue.length > 0) {
+        const primeSamples = Int16Array.from(prime.pcmQueue);
+        appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
+        appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
+      }
+      prime.cancelled = true;
+      prime.sink.active = false;
+      prime.pcmQueue.length = 0;
+      prime.onAdoptedReady = null;
+      prime.onAdoptedError = null;
+      if (prime.graph) {
+        const pg = prime.graph;
+        prime.graph = null;
+        teardownRemoteAudioGraph(pg, !cancelled, enqueueSamples);
+      }
+      if (prime.native) {
+        const pn = prime.native;
+        prime.native = null;
+        void teardownNativeCapture(pn, false);
+      }
+      if (adoptedPrime === prime) {
+        adoptedPrime = null;
+      }
+    };
+
+    const primeUnstartedWeb = Boolean(
+      primeRef && !primeRef.native && !primeRef.captureReady && !primeRef.captureEnded,
+    );
+    if (primeRef && primeUnstartedWeb) {
+      cancelUnstartedPrime(primeRef);
+    }
+
+    const activePrimeRef = primeUnstartedWeb ? null : primeRef;
+    const primeHasNativePending = Boolean(
+      activePrimeRef && (activePrimeRef.native || (!activePrimeRef.captureReady && !activePrimeRef.captureEnded && activePrimeRef.failedReason === null)),
     );
 
-    if (!primeNativePending && !nativeRef && !directNativeRef) {
-      if (primeRef) {
-        if (!cancelled && primeRef.pcmQueue.length > 0) {
-          const primeSamples = Int16Array.from(primeRef.pcmQueue);
-          appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
-          appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
-        }
-        primeRef.cancelled = true;
-        primeRef.sink.active = false;
-        primeRef.pcmQueue.length = 0;
-        primeRef.onAdoptedReady = null;
-        primeRef.onAdoptedError = null;
-        if (primeRef.graph) {
-          const pg = primeRef.graph;
-          primeRef.graph = null;
-          teardownRemoteAudioGraph(pg, !cancelled, enqueueSamples);
-        }
-        adoptedPrime = null;
+    if (!primeHasNativePending && !nativeRef) {
+      if (activePrimeRef) {
+        cancelUnstartedPrime(activePrimeRef);
       }
       if (activeGraphRef) {
         graph = null;
@@ -1730,40 +1755,33 @@ export async function startRemoteVoiceSession(
     }
 
     const drainTask = (async () => {
-      if (primeRef) {
-        if (!primeRef.captureReady && !primeRef.captureEnded && primeRef.failedReason === null) {
-          primeRef.stopOnReady = true;
-          await primeRef.micPromise.catch(() => null);
+      if (activePrimeRef) {
+        if (!activePrimeRef.captureReady && !activePrimeRef.captureEnded && activePrimeRef.failedReason === null) {
+          activePrimeRef.stopOnReady = true;
+          await activePrimeRef.micPromise.catch(() => null);
         }
-        if (primeRef.graph) {
-          const pg = primeRef.graph;
-          primeRef.graph = null;
+        if (activePrimeRef.graph) {
+          const pg = activePrimeRef.graph;
+          activePrimeRef.graph = null;
           teardownRemoteAudioGraph(pg, !cancelled, enqueueSamples);
         }
-        if (primeRef.native) {
-          const pn = primeRef.native;
-          primeRef.native = null;
+        if (activePrimeRef.native) {
+          const pn = activePrimeRef.native;
+          activePrimeRef.native = null;
           await teardownNativeCapture(pn, true);
         }
-        if (!cancelled && primeRef.pcmQueue.length > 0) {
-          const primeSamples = Int16Array.from(primeRef.pcmQueue);
+        if (!cancelled && activePrimeRef.pcmQueue.length > 0) {
+          const primeSamples = Int16Array.from(activePrimeRef.pcmQueue);
           appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
           appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
         }
-        primeRef.cancelled = true;
-        primeRef.sink.active = false;
-        primeRef.pcmQueue.length = 0;
-        primeRef.onAdoptedReady = null;
-        primeRef.onAdoptedError = null;
-        if (adoptedPrime === primeRef) {
+        activePrimeRef.cancelled = true;
+        activePrimeRef.sink.active = false;
+        activePrimeRef.pcmQueue.length = 0;
+        activePrimeRef.onAdoptedReady = null;
+        activePrimeRef.onAdoptedError = null;
+        if (adoptedPrime === activePrimeRef) {
           adoptedPrime = null;
-        }
-      }
-      if (pendingDirectNative) {
-        const pn = pendingDirectNative;
-        await pn.promise.catch(() => null);
-        if (pendingDirectNative === pn) {
-          pendingDirectNative = null;
         }
       }
       if (graph) {
@@ -2242,6 +2260,9 @@ export async function startRemoteVoiceSession(
         candidatePrime.onAdoptedReady = adoptPrimedCapture;
         let nativeFallbackPromise: Promise<MediaStream | null> | null = null;
         candidatePrime.onAdoptedError = (reason) => {
+          if (cancelled || terminated || setupFailed || stoppedByCaller) {
+            return;
+          }
           if (candidatePrime.native === null && !candidatePrime.webAttempted && canWebAudio && !candidatePrime.failedPermission) {
             adoptedPrime = null;
             nativeFallbackPromise = startWebFallbackCapture();
@@ -2279,7 +2300,7 @@ export async function startRemoteVoiceSession(
       )
         .then((started) => {
           if (pendingDirectNative === pendingEntry) pendingDirectNative = null;
-          if (!started || cancelled) {
+          if (!started || cancelled || terminated || setupFailed || stoppedByCaller) {
             directSink.active = false;
             void teardownNativeCapture(nativeState, false);
             return null;
@@ -2346,17 +2367,23 @@ export async function startRemoteVoiceSession(
       });
     }, readyTimeoutMs);
 
-    const ticketPromise = (cancelled || terminated
+    const ticketPromise = cancelled || terminated
       ? Promise.reject(new Error(terminalReason || 'cancelled'))
-      : fetchTicketFn({ signal: ticketAbortCtrl.signal })
-    ).catch((err) => {
-      const reason = err instanceof Error ? err.message : 'ws_ticket_failed';
-      handlePreReadyFailure(reason);
-      throw err;
-    });
+      : fetchTicketFn({ signal: ticketAbortCtrl.signal });
 
     const ticketRace = await Promise.race([
-      ticketPromise.then((res) => ({ ok: true as const, res })),
+      ticketPromise.then(
+        (res) => ({ ok: true as const, res }),
+        (err) => {
+          const reason = cancelled
+            ? 'cancelled'
+            : (terminalReason || (err instanceof Error ? err.message : 'ws_ticket_failed'));
+          if (!cancelled && !terminated) {
+            handlePreReadyFailure(reason);
+          }
+          return readyPromise.then((outcome) => ({ ok: false as const, outcome }));
+        },
+      ),
       readyPromise.then((outcome) => ({ ok: false as const, outcome })),
     ]);
     if (!ticketRace.ok) {
@@ -2479,15 +2506,6 @@ export async function startRemoteVoiceSession(
         }
         if (resolved.text.trim()) {
           hasDeliveredTranscript = true;
-          if (frame.isFinal) {
-            const retainLimit = Math.min(
-              MAX_FALLBACK_PCM_SAMPLES,
-              Math.max(FINAL_RESULT_TAIL_RETAIN_SAMPLES, pcmQueue.length),
-            );
-            if (fallbackPcmQueue.length > retainLimit) {
-              fallbackPcmQueue.splice(0, fallbackPcmQueue.length - retainLimit);
-            }
-          }
         }
         opts.onResult(resolved.text, frame.isFinal);
         return;
@@ -2572,7 +2590,7 @@ export async function startRemoteVoiceSession(
     return {
       ok: false,
       cancelled,
-      reason: err instanceof Error ? err.message : 'remote_start_failed',
+      reason: cancelled ? 'cancelled' : (terminalReason || (err instanceof Error ? err.message : 'remote_start_failed')),
       ...(bufferedPcm && bufferedPcm.length > 0 ? { bufferedPcm } : {}),
     };
   }

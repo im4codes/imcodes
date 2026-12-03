@@ -2532,7 +2532,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(fallbackInfo?.bufferedPcm?.length).toBe(480_000);
     expect(fallbackInfo?.bufferedPcm?.[479_999]).toBe(16384);
 
-    // 4. Transcript delivered: isFinal trims older finalized audio down to bounded recent overlap tail while preserving unfinalized speech; mid-session error invokes onFallback and falls back to onError only if unhandled.
+    // 4. Transcript delivered: late isFinal without server audio offset retains rolling 30s-capped PCM so already-flushed subsequent speech is never trimmed away; mid-session error invokes onFallback and falls back to onError only if unhandled.
     FakeWebSocket.instances.length = 0;
     const onFallbackAfterTx = vi.fn(() => false);
     const onErrorAfterTx = vi.fn();
@@ -2552,7 +2552,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await expect(session2P).resolves.toMatchObject({ ok: true });
     audio.emitSamples(new Float32Array(100_000).fill(0.2));
     ws2.emitMessage({ type: 'voice.session.result', sessionId: s2.sessionId, text: '已出字', isFinal: true });
-    // Subsequent unfinalized speech appends onto bounded overlap tail (5s = 80,000 samples)
+    // Subsequent unfinalized speech appends onto bounded rolling 30s buffer without 5s truncation loss
     audio.emitSamples(new Float32Array(800).fill(0.4));
     ws2.emitMessage({ type: 'voice.session.error', sessionId: s2.sessionId, code: 'provider_offline' });
     expect(onFallbackAfterTx).toHaveBeenCalledTimes(1);
@@ -2560,7 +2560,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       bufferedPcm: expect.any(Int16Array),
       stoppedByCaller: false,
     });
-    expect((onFallbackAfterTx.mock.calls[0]?.[1] as { bufferedPcm?: Int16Array } | undefined)?.bufferedPcm?.length).toBe(80_800);
+    expect((onFallbackAfterTx.mock.calls[0]?.[1] as { bufferedPcm?: Int16Array } | undefined)?.bufferedPcm?.length).toBe(100_800);
     expect(onErrorAfterTx).toHaveBeenCalledWith('provider_offline');
 
     // 5. Explicit abort cancels without invoking onFallback.
@@ -6270,6 +6270,236 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     } finally {
       await VoiceInput.stopListening({ abort: true });
       streamingBridge.addListener.mockImplementation(prevAddListener);
+      vi.useRealTimers();
+    }
+  });
+
+  it('decouples startup failures from unstarted mic/native primes, preserves terminalReason over HTTP AbortError, keeps 30s rolling PCM across late final, and merges post-stop fallback onto prior remote transcript', async () => {
+    vi.useFakeTimers();
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const prevAddListener = streamingBridge.addListener.getMockImplementation();
+    const prevTranscribePcm = (streamingBridge as Record<string, unknown>).transcribePcm;
+    const prevStartRaw = (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+    const prevStopRaw = (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+
+    try {
+      // Counterexample 1a (Round 2 P0 #1): hanging getUserMedia prime + fetch rejecting on AbortSignal settles within readyTimeoutMs with ws_ticket_timeout and stops late stream tracks
+      let resolveLateMic!: (stream: MediaStream) => void;
+      const lateTrackStop = vi.fn();
+      const pendingMicP = new Promise<MediaStream>((res) => {
+        resolveLateMic = res;
+      });
+      audio.getUserMedia.mockImplementationOnce(() => pendingMicP);
+      expect(primeRemoteVoiceCapture({ allowPrompt: true })).toBe(true);
+
+      const ticketSignals: AbortSignal[] = [];
+      const hangWithAbortP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        readyTimeoutMs: 120,
+        onResult: () => {},
+        fetchTicket: (opts?: { signal?: AbortSignal }) => {
+          if (opts?.signal) ticketSignals.push(opts.signal);
+          return new Promise<{ ticket: string }>((_res, rej) => {
+            opts?.signal?.addEventListener('abort', () => {
+              rej(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+            }, { once: true });
+          });
+        },
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(150);
+      const hangWithAbortRes = await hangWithAbortP;
+      expect(ticketSignals).toHaveLength(1);
+      expect(ticketSignals[0]!.aborted).toBe(true);
+      expect(hangWithAbortRes.ok).toBe(false);
+      if (!hangWithAbortRes.ok) {
+        expect(hangWithAbortRes.reason).toBe('ws_ticket_timeout');
+      }
+      // When the browser permission dialog finally resolves late, the acquired mic stream MUST be stopped immediately
+      resolveLateMic({ getTracks: () => [{ stop: lateTrackStop }] } as unknown as MediaStream);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lateTrackStop).toHaveBeenCalledTimes(1);
+
+      // Counterexample 1b (Round 2 P0 #1): offline event during ticket fetch rejects fetch with AbortError -> network_offline wins over AbortError
+      let offlineSignal: AbortSignal | undefined;
+      audio.getUserMedia.mockImplementationOnce(() => new Promise<MediaStream>(() => {}));
+      const offlineAbortP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        readyTimeoutMs: 5_000,
+        onResult: () => {},
+        fetchTicket: (opts?: { signal?: AbortSignal }) => {
+          offlineSignal = opts?.signal;
+          return new Promise<{ ticket: string }>((_res, rej) => {
+            opts?.signal?.addEventListener('abort', () => {
+              rej(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+            }, { once: true });
+          });
+        },
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(0);
+      const offlineAbortRes = await offlineAbortP;
+      expect(offlineSignal?.aborted).toBe(true);
+      expect(offlineAbortRes.ok).toBe(false);
+      if (!offlineAbortRes.ok) {
+        expect(offlineAbortRes.reason).toBe('network_offline');
+      }
+
+      // Counterexample 1c (Round 2 P0 #1): hanging direct native raw PCM start never blocks ws_ticket_timeout settlement
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{
+          name: 'StreamingSpeech',
+          methods: [
+            'available', 'checkPermissions', 'requestPermissions', 'start', 'stop',
+            'startRawPcmCapture', 'stopRawPcmCapture', 'transcribePcm',
+          ].map((name) => ({ name, rtype: 'promise' })),
+        }],
+      });
+      (streamingBridge as Record<string, unknown>).startRawPcmCapture = vi.fn(() => new Promise(() => {}));
+      (streamingBridge as Record<string, unknown>).stopRawPcmCapture = vi.fn(async () => {});
+      streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.addListener.mockResolvedValue({ remove: vi.fn() });
+      const nativeHangP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        readyTimeoutMs: 120,
+        onResult: () => {},
+        fetchTicket: (opts?: { signal?: AbortSignal }) => new Promise<{ ticket: string }>((_res, rej) => {
+          opts?.signal?.addEventListener('abort', () => {
+            rej(Object.assign(new Error('AbortError'), { name: 'AbortError' }));
+          }, { once: true });
+        }),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(150);
+      const nativeHangRes = await nativeHangP;
+      expect(nativeHangRes.ok).toBe(false);
+      if (!nativeHangRes.ok) {
+        expect(nativeHangRes.reason).toBe('ws_ticket_timeout');
+      }
+
+      // Restore web capture for Counterexamples 2 & 3
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{
+          name: 'StreamingSpeech',
+          methods: ['available', 'checkPermissions', 'requestPermissions', 'start', 'stop', 'transcribePcm']
+            .map((name) => ({ name, rtype: 'promise' })),
+        }],
+      });
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+
+      // Counterexample 2 (Round 2 P0 #2): >5s of Sentence 2 is already flushed out of pcmQueue BEFORE late isFinal arrives for Sentence 1 -> all samples within 30s cap survive
+      FakeWebSocket.instances.length = 0;
+      const lateFinalFb = vi.fn();
+      const lateFinalP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        onResult: () => {},
+        onFallback: lateFinalFb,
+        fetchTicket: async () => ({ ticket: 't-late-final' }),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const wsLate = FakeWebSocket.instances[0]!;
+      wsLate.emitOpen();
+      const sLate = JSON.parse(wsLate.sent[0]!) as { sessionId: string };
+      wsLate.emitMessage({ type: 'voice.session.ready', sessionId: sLate.sessionId });
+      await expect(lateFinalP).resolves.toMatchObject({ ok: true });
+      const sentence1Pcm = new Float32Array(32_000).fill(0.1);
+      sentence1Pcm[0] = 0.25;
+      audio.emitSamples(sentence1Pcm);
+      const sentence2FlushedPcm = new Float32Array(120_000).fill(0.3); // 7.5s > 5s, flushed out of pcmQueue immediately over WS
+      sentence2FlushedPcm[0] = 0.75; // earliest sample of Sentence 2 (previously dropped by 5s truncation)
+      sentence2FlushedPcm[119_999] = 0.5;
+      audio.emitSamples(sentence2FlushedPcm);
+      // Late final for Sentence 1 arrives AFTER Sentence 2's 7.5s was already flushed
+      wsLate.emitMessage({ type: 'voice.session.result', sessionId: sLate.sessionId, text: '第一句。', isFinal: true });
+      wsLate.emitMessage({ type: 'voice.session.error', sessionId: sLate.sessionId, code: 'provider_offline' });
+      expect(lateFinalFb).toHaveBeenCalledTimes(1);
+      const retainedPcm = (lateFinalFb.mock.calls[0]?.[1] as { bufferedPcm?: Int16Array } | undefined)?.bufferedPcm;
+      expect(retainedPcm).toBeDefined();
+      expect(retainedPcm!.length).toBe(152_000);
+      expect(retainedPcm![32_000]).toBe(24575); // 0.75 * 32767 preserved intact
+      expect(retainedPcm![151_999]).toBe(16384); // latest sample preserved
+
+      // Counterexample 3 (Round 2 P0 #3): real VoiceInput stopListening({ abort: false }) drain failure -> post-stop local finalize merges tail onto prior remote transcript without overwriting or duplicating it
+      const nativeListeners: Record<string, (ev: any) => void> = {};
+      streamingBridge.available.mockResolvedValue({ available: true });
+      streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.start.mockResolvedValue({});
+      streamingBridge.stop.mockImplementation(async () => {
+        nativeListeners.listeningState?.({ status: 'stopped' });
+      });
+      streamingBridge.addListener.mockImplementation(async (eventName: string, cb: (ev: any) => void) => {
+        nativeListeners[eventName] = cb;
+        return { remove: vi.fn() };
+      });
+      const transcribeTailOnly = vi.fn(async () => ({ text: '第二句。' }));
+      (streamingBridge as Record<string, unknown>).transcribePcm = transcribeTailOnly;
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValue({ ticket: 't-post-stop-merge' });
+      FakeWebSocket.instances.length = 0;
+
+      const mergedResults: Array<{ text: string; isFinal: boolean }> = [];
+      const startPostStopP = VoiceInput.startListening((text, isFinal) => mergedResults.push({ text, isFinal }));
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const wsMerge = FakeWebSocket.instances[0]!;
+      wsMerge.emitOpen();
+      const sMerge = JSON.parse(wsMerge.sent[0]!) as { sessionId: string };
+      wsMerge.emitMessage({ type: 'voice.session.ready', sessionId: sMerge.sessionId });
+      expect(await startPostStopP).toBe(true);
+
+      // Deliver Sentence 1 remotely, speak Sentence 2 tail, then caller stops and network drops mid-drain
+      wsMerge.emitMessage({ type: 'voice.session.result', sessionId: sMerge.sessionId, text: '第一句。', isFinal: true });
+      audio.emitSamples(new Float32Array(2_000).fill(0.2));
+      const stopMergeP = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(10);
+      wsMerge.close(1006, 'drop_during_stop_drain');
+      await stopMergeP;
+
+      expect(transcribeTailOnly).toHaveBeenCalledTimes(1);
+      expect(mergedResults).toEqual([
+        { text: '第一句。', isFinal: true },
+        { text: '第一句。第二句。', isFinal: true },
+      ]);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      await VoiceInput.stopListening({ abort: true });
+      streamingBridge.addListener.mockImplementation(prevAddListener);
+      if (prevTranscribePcm !== undefined) {
+        (streamingBridge as Record<string, unknown>).transcribePcm = prevTranscribePcm;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).transcribePcm;
+      }
+      if (prevStartRaw !== undefined) {
+        (streamingBridge as Record<string, unknown>).startRawPcmCapture = prevStartRaw;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      }
+      if (prevStopRaw !== undefined) {
+        (streamingBridge as Record<string, unknown>).stopRawPcmCapture = prevStopRaw;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+      }
       vi.useRealTimers();
     }
   });
