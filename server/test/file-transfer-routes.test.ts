@@ -2874,6 +2874,70 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
       expect(expiresSec).toBeGreaterThan(R2_RELAY_LIMITS.URL_TTL_SECONDS);
       expect(expiresSec).toBeGreaterThanOrEqual(Math.ceil(fileTransferUploadTimeoutMs(size1GiB) / 1000));
       expect(expiresSec).toBeLessThanOrEqual(R2_RELAY_LIMITS.OBJECT_TTL_MS / 1000);
+
+      // 5) Owner HTTP disconnect during shared CreateMultipartUpload preserves ticket & R2 session for live joined waiter
+      let resolveSharedCreate: ((r: Response) => void) | undefined;
+      let sharedAbortCalls = 0;
+      let sharedCreateCalls = 0;
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+          sharedCreateCalls += 1;
+          return new Promise<Response>((resolve) => { resolveSharedCreate = resolve; });
+        }
+        if (init?.method === 'DELETE' && url.searchParams.has('uploadId')) {
+          sharedAbortCalls += 1;
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+
+      const ownerController = new AbortController();
+      const ownerStageReq = app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        signal: ownerController.signal,
+        body: JSON.stringify({ filename: 'shared-waiter.zip', size: size1GiB, clientUploadId: 'cid-shared-waiter', multipart: true }),
+      });
+      await vi.waitFor(() => expect(resolveSharedCreate).toBeTypeOf('function'));
+
+      const beforeJoinQueryCount = queryOneMock.mock.calls.length;
+      const joinedWaiterReq = app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'shared-waiter.zip', size: size1GiB, clientUploadId: 'cid-shared-waiter', multipart: true }),
+      });
+      // Wait until the joined waiter has cleared auth + body parsing and incremented inFlight.waiters
+      await vi.waitFor(() => expect(queryOneMock.mock.calls.length).toBeGreaterThan(beforeJoinQueryCount));
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Owner HTTP request disconnects while joined waiter remains connected
+      ownerController.abort();
+      resolveSharedCreate!(new Response('<InitiateMultipartUploadResult><UploadId>s3-shared-live</UploadId></InitiateMultipartUploadResult>'));
+
+      expect((await ownerStageReq).status).toBe(409);
+      const joinedWaiterRes = await joinedWaiterReq;
+      expect(joinedWaiterRes.status).toBe(200);
+      const joinedWaiterBody = await joinedWaiterRes.json() as { id: string };
+      expect(sharedCreateCalls).toBe(1);
+      expect(sharedAbortCalls).toBe(0);
+
+      // Joined waiter can still request part URLs from the preserved shared ticket
+      const partsAfterOwnerDrop = await app.request(`/api/server/srv-1/r2-relay/uploads/${joinedWaiterBody.id}/parts?sessionName=deck_project_brain`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ partNumbers: [1] }),
+      });
+      expect(partsAfterOwnerDrop.status).toBe(200);
+      expect(sharedAbortCalls).toBe(0);
+
+      // Explicit DELETE still cleans up the shared session when invoked
+      const explicitDel = await app.request(`/api/server/srv-1/r2-relay/uploads/${joinedWaiterBody.id}?sessionName=deck_project_brain`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(explicitDel.status).toBe(200);
+      expect(sharedAbortCalls).toBe(1);
     } finally {
       vi.unstubAllGlobals();
     }

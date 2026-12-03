@@ -2472,7 +2472,11 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
       reqSignal?.addEventListener('abort', onJoinerAbort, { once: true });
       try {
         const joined = await existingInFlight.promise;
-        if (existingInFlight.aborted || joined.ticket.aborted || reqSignal?.aborted) {
+        if (existingInFlight.aborted || joined.ticket.aborted) {
+          await abortR2Ticket(access.config, joined.id, joined.ticket);
+          return c.json({ error: 'upload_canceled' }, 409);
+        }
+        if (reqSignal?.aborted) {
           return c.json({ error: 'upload_canceled' }, 409);
         }
         return c.json({
@@ -2551,14 +2555,21 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
       };
       r2UploadTickets.set(id, ticket);
       return { id, ticket };
-    })();
+    })().finally(() => {
+      if (stageIdentityKey && r2StagingInFlight.get(stageIdentityKey) === inFlight) {
+        r2StagingInFlight.delete(stageIdentityKey);
+      }
+    });
     inFlight.promise = createPromise;
     if (stageIdentityKey) r2StagingInFlight.set(stageIdentityKey, inFlight);
 
     try {
       const created = await createPromise;
-      if (inFlight.aborted || created.ticket.aborted || reqSignal?.aborted) {
+      if (inFlight.aborted || created.ticket.aborted) {
         await abortR2Ticket(access.config, created.id, created.ticket);
+        return c.json({ error: 'upload_canceled' }, 409);
+      }
+      if (reqSignal?.aborted) {
         return c.json({ error: 'upload_canceled' }, 409);
       }
       return c.json({
@@ -2579,9 +2590,6 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
       if (!ownerDecremented) {
         ownerDecremented = true;
         inFlight.waiters = Math.max(0, inFlight.waiters - 1);
-      }
-      if (stageIdentityKey && r2StagingInFlight.get(stageIdentityKey) === inFlight) {
-        r2StagingInFlight.delete(stageIdentityKey);
       }
     }
   }
