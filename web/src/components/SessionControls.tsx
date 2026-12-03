@@ -5768,7 +5768,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // for the synthesized click can leave a model dropdown in front of the next
   // sub-session tap after the viewport/layout shifts.
   useEffect(() => {
-    if (!menuOpen && !modelOpen && !autoOpen && !p2pOpen && !thinkingOpen && !openSpecOpen) return;
+    if (!menuOpen && !modelOpen && !autoOpen && !p2pOpen && !thinkingOpen && !openSpecOpen && !targetMachineOpen) return;
     const handleOutsidePointer = (target: EventTarget | null) => {
       if (!(target instanceof Node)) return;
       if (menuOpen && menuRef.current && !menuRef.current.contains(target)) {

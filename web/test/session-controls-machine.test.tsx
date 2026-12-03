@@ -1190,4 +1190,74 @@ describe('Target Machine button & pinned entries', () => {
       Object.defineProperty(window, 'innerHeight', { value: prevHeight, configurable: true, writable: true });
     }
   });
+
+  it('dismisses target-machine-menu when clicking or tapping outside while keeping inside taps and button toggle intact', async () => {
+    activeMachines = groupedMachines;
+    const { container } = renderControls({ serverId: 'srv-host-1' });
+    const targetBtn = container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement;
+    expect(targetBtn).not.toBeNull();
+
+    const outsideBlank = document.createElement('div');
+    document.body.appendChild(outsideBlank);
+    try {
+      const openMenu = async () => {
+        fireEvent.click(targetBtn);
+        const menuEl = await waitFor(() => {
+          const el = document.body.querySelector('[data-testid="target-machine-menu"]') as HTMLElement | null;
+          expect(el).not.toBeNull();
+          return el!;
+        });
+        // Wait one frame so Preact's after-paint useEffect attaches document outside-pointer listeners.
+        await new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        return menuEl;
+      };
+
+      // 1. Tapping inside header and group tabs keeps the menu open.
+      let menu = await openMenu();
+      const header = menu.querySelector('.target-machine-menu-header') as HTMLElement;
+      fireEvent(header, new Event('pointerdown', { bubbles: true }));
+      fireEvent.mouseDown(header);
+      fireEvent.touchStart(header);
+      fireEvent.click(header);
+      expect(document.body.querySelector('[data-testid="target-machine-menu"]')).not.toBeNull();
+
+      const opsTab = menu.querySelector('[data-testid="target-machine-group-ops"]') as HTMLButtonElement;
+      expect(opsTab).not.toBeNull();
+      fireEvent(opsTab, new Event('pointerdown', { bubbles: true }));
+      fireEvent.mouseDown(opsTab);
+      fireEvent.click(opsTab);
+      expect(document.body.querySelector('[data-testid="target-machine-menu"]')).not.toBeNull();
+
+      // 2. Outside pointerdown (desktop) closes immediately.
+      fireEvent(outsideBlank, new Event('pointerdown', { bubbles: true }));
+      await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
+
+      // 3. Re-open and verify touchStart on document.body (mobile blank area) closes immediately.
+      await openMenu();
+      fireEvent.touchStart(document.body);
+      await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
+
+      // 4. Re-open and verify mouseDown outside closes immediately.
+      await openMenu();
+      fireEvent.mouseDown(outsideBlank);
+      await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
+
+      // 5. Clicking trigger button while open does NOT close-then-reopen (no flicker); single toggle closes it cleanly.
+      await openMenu();
+      fireEvent(targetBtn, new Event('pointerdown', { bubbles: true }));
+      fireEvent.mouseDown(targetBtn);
+      expect(document.body.querySelector('[data-testid="target-machine-menu"]')).not.toBeNull();
+      fireEvent.click(targetBtn);
+      await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
+
+      // 6. Escape continues to close and return focus to trigger button.
+      menu = await openMenu();
+      expect(menu).not.toBeNull();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      await waitFor(() => expect(document.body.querySelector('[data-testid="target-machine-menu"]')).toBeNull());
+      expect(document.activeElement).toBe(targetBtn);
+    } finally {
+      outsideBlank.remove();
+    }
+  });
 });
