@@ -1,6 +1,5 @@
-import { randomUUID } from 'node:crypto';
 import type { ContextNamespace, ProcessedContextProjection } from '../../shared/context-types.js';
-import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
+import { computeMemoryFingerprint, normalizeSummaryForFingerprint } from '../../shared/memory-fingerprint.js';
 import { attachMemoryMcpSourceProvenance } from '../../shared/memory-mcp-provenance.js';
 import { PREFERENCE_INGEST_OBSERVATION_CLASS, PREFERENCE_INGEST_OBSERVATION_STATE, PREFERENCE_INGEST_ORIGIN, PREFERENCE_INGEST_SCOPE, PREFERENCE_MAX_BYTES } from '../../shared/preference-ingest.js';
 import {
@@ -55,6 +54,7 @@ export interface MemoryWriteToolDeps {
   supersedeTargetNamespace?: ContextNamespace;
   replicateSharedSupersede?: typeof replicateSupersedeProjectionDirect;
   replicateSharedDirect?: typeof replicateProcessedProjectionDirect;
+  findPriorSharedProjection?: (namespace: ContextNamespace, summary: string) => Promise<ProcessedContextProjection | null>;
   now?: () => number;
 }
 
@@ -87,6 +87,51 @@ function observationNamespaceFor(caller: MemoryToolCaller): ContextNamespace {
 
 const EXPLICIT_OBSERVATION_SCOPES = new Set(['user_private', 'personal', 'project_shared', 'workspace_shared', 'org_shared']);
 const SHARED_PROJECTION_WRITE_SCOPES = new Set(['project_shared', 'workspace_shared', 'org_shared']);
+
+function deriveSharedProjectionId(params: {
+  serverId: string;
+  scopeKey: string;
+  fingerprint: string;
+  idempotencyKey?: string;
+  supersedeTargetId?: string;
+}): string {
+  const key = params.supersedeTargetId
+    ? `supersede:v1:${params.serverId}:${params.supersedeTargetId}:${params.fingerprint}`
+    : params.idempotencyKey
+      ? `shared:v1:${params.serverId}:${params.idempotencyKey}:${params.fingerprint}`
+      : `shared:v1:${params.serverId}:${params.fingerprint}`;
+  return `proj:${computeMemoryFingerprint({
+    kind: 'note',
+    content: key,
+    scopeKey: params.scopeKey,
+  })}`;
+}
+
+function isOwnedMatchingLocalSharedProjection(
+  candidate: ProcessedContextProjection,
+  params: {
+    normSummary: string;
+    actorUserId: string;
+    serverId: string;
+  },
+): boolean {
+  if (candidate.status && candidate.status !== 'active') return false;
+  if (normalizeSummaryForFingerprint(candidate.summary) !== params.normSummary) return false;
+  const candidateNamespaceUser = candidate.namespace.userId?.trim() ?? '';
+  if (candidateNamespaceUser !== params.actorUserId) return false;
+  const contentRecord = candidate.content ?? {};
+  const rowCreatedBy = typeof contentRecord.createdByUserId === 'string' ? contentRecord.createdByUserId.trim() : '';
+  const rowOwnerUser = typeof contentRecord.ownerUserId === 'string' ? contentRecord.ownerUserId.trim() : '';
+  if (rowCreatedBy && rowCreatedBy !== params.actorUserId) return false;
+  if (rowOwnerUser && rowOwnerUser !== params.actorUserId) return false;
+  const rowServerId = typeof contentRecord.sourceServerId === 'string'
+    ? contentRecord.sourceServerId.trim()
+    : typeof contentRecord.originServerId === 'string'
+      ? contentRecord.originServerId.trim()
+      : '';
+  if (rowServerId && rowServerId !== params.serverId) return false;
+  return true;
+}
 
 function isSharedAuthorityOrScopeFailure(errText: string): boolean {
   return errText.includes('403')
@@ -206,11 +251,12 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
       // bypasses pendingProjectionIds, fails closed (e.g. 404 on older servers) before any write,
       // uses deterministic ID for safe retry on lost ACK, and updates local SQLite ONLY after confirm.
       const ts = now ?? Date.now();
-      const deterministicSupersedeProjId = `proj:${computeMemoryFingerprint({
-        kind: 'note',
-        content: `supersede:${deps.supersedeTargetId}:${fingerprint}`,
+      const deterministicSupersedeProjId = deriveSharedProjectionId({
+        serverId: effectiveCreds.serverId,
         scopeKey,
-      })}`;
+        fingerprint,
+        supersedeTargetId: deps.supersedeTargetId,
+      });
       const directSupersedeFn = deps.replicateSharedSupersede ?? replicateSupersedeProjectionDirect;
       let directAck: { acceptedIds: string[]; retiredIds: string[] };
       try {
@@ -237,9 +283,16 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
           : MCP_ERROR_REASONS.INTERNAL_ERROR;
         return buildMcpErrorResult(reason, `failed to atomically supersede shared observation: ${errText}`);
       }
+      const confirmedInput: WriteProcessedProjectionInput = {
+        ...projectionInput,
+        id: deterministicSupersedeProjId,
+        createdAt: ts,
+        updatedAt: ts,
+        preserveSummaryFingerprint: true,
+      };
       const confirmedProjection = deps.writeProcessedProjection
-        ? await client.callOrElse('writeProcessedProjection', [{ ...projectionInput, id: deterministicSupersedeProjId, createdAt: ts, updatedAt: ts }], () => deps.writeProcessedProjection!({ ...projectionInput, id: deterministicSupersedeProjId, createdAt: ts, updatedAt: ts }))
-        : await client.run<ProcessedContextProjection>('writeProcessedProjection', [{ ...projectionInput, id: deterministicSupersedeProjId, createdAt: ts, updatedAt: ts }]);
+        ? await client.callOrElse('writeProcessedProjection', [confirmedInput], () => deps.writeProcessedProjection!(confirmedInput))
+        : await client.run<ProcessedContextProjection>('writeProcessedProjection', [confirmedInput]);
       await client.run<number>('retireProcessedProjectionsByIds', [[deps.supersedeTargetId]]).catch(() => {});
       return {
         status: 'ok',
@@ -254,9 +307,39 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
     }
 
     const ts = now ?? Date.now();
-    const candidateProjId = idempotencyKey
-      ? `proj:${computeMemoryFingerprint({ kind: 'note', content: `shared:${idempotencyKey}:${fingerprint}`, scopeKey })}`
-      : randomUUID();
+    const normSummary = normalizeSummaryForFingerprint(content);
+    let priorProjection: ProcessedContextProjection | null = null;
+    if (deps.findPriorSharedProjection) {
+      const candidate = await deps.findPriorSharedProjection(sharedNamespace, content).catch(() => null);
+      if (candidate && isOwnedMatchingLocalSharedProjection(candidate, {
+        normSummary,
+        actorUserId: caller.userId,
+        serverId: effectiveCreds.serverId,
+      })) {
+        priorProjection = candidate;
+      }
+    } else if (!deps.writeProcessedProjection) {
+      const localRows = await client.run<ProcessedContextProjection[]>(
+        'listProcessedProjections',
+        [sharedNamespace, 'durable_memory_candidate', { excludeArchived: true }],
+      ).catch(() => [] as ProcessedContextProjection[]);
+      priorProjection = localRows.find((row) => isOwnedMatchingLocalSharedProjection(row, {
+        normSummary,
+        actorUserId: caller.userId,
+        serverId: effectiveCreds.serverId,
+      })) ?? null;
+    }
+
+    const candidateProjId = priorProjection?.id ?? deriveSharedProjectionId({
+      serverId: effectiveCreds.serverId,
+      scopeKey,
+      fingerprint,
+      idempotencyKey,
+    });
+    const outboundSourceIds = priorProjection
+      ? Array.from(new Set([...priorProjection.sourceEventIds, sourceEventId]))
+      : [sourceEventId];
+    const outboundCreatedAt = priorProjection?.createdAt ?? ts;
     const directReplicateFn = deps.replicateSharedDirect ?? replicateProcessedProjectionDirect;
     let directAck: { acceptedIds: string[]; retiredIds: string[] };
     try {
@@ -266,12 +349,12 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
           id: candidateProjId,
           namespace: sharedNamespace,
           class: 'durable_memory_candidate',
-          sourceEventIds: [sourceEventId],
+          sourceEventIds: outboundSourceIds,
           summary: content,
           content: projectionInput.content,
           contentHash: '',
           origin: 'user_note',
-          createdAt: ts,
+          createdAt: outboundCreatedAt,
           updatedAt: ts,
         },
       });
@@ -292,8 +375,10 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
     const confirmedInput: WriteProcessedProjectionInput = {
       ...projectionInput,
       id: candidateProjId,
-      createdAt: ts,
+      sourceEventIds: outboundSourceIds,
+      createdAt: outboundCreatedAt,
       updatedAt: ts,
+      preserveSummaryFingerprint: true,
     };
     const confirmedProjection = deps.writeProcessedProjection
       ? await client.callOrElse('writeProcessedProjection', [confirmedInput], () => deps.writeProcessedProjection!(confirmedInput))

@@ -3968,6 +3968,15 @@ export function writeProcessedProjectionForDb(
   if (input.id) {
     const prior = database.prepare('SELECT source_event_ids_json, created_at FROM context_processed_local WHERE id = ?')
       .get(input.id) as { source_event_ids_json: string; created_at: number } | undefined;
+    const candidateFingerprint = input.preserveSummaryFingerprint ? projectionFingerprint(summaryForDb) : null;
+    const fingerprintConflict = candidateFingerprint
+      ? Boolean(
+          database.prepare(
+            'SELECT 1 FROM context_processed_local WHERE namespace_key = ? AND class = ? AND summary_fingerprint = ? AND id <> ? LIMIT 1',
+          ).get(namespaceKey, input.class, candidateFingerprint, input.id),
+        )
+      : false;
+    const summaryFingerprintForDb = candidateFingerprint && !fingerprintConflict ? candidateFingerprint : null;
     const sourceEventIds = mergeSourceIds(parseJson<string[]>(prior?.source_event_ids_json, []), input.sourceEventIds);
     const projection: ProcessedContextProjection = {
       id: input.id,
@@ -3985,7 +3994,7 @@ export function writeProcessedProjectionForDb(
       INSERT INTO context_processed_local (
         id, namespace_key, scope, enterprise_id, workspace_id, user_id, project_id,
         class, source_event_ids_json, summary, content_json, content_hash, origin, created_at, updated_at, summary_fingerprint, is_noise
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         namespace_key = excluded.namespace_key,
         scope = excluded.scope,
@@ -4001,7 +4010,7 @@ export function writeProcessedProjectionForDb(
         origin = excluded.origin,
         updated_at = excluded.updated_at,
         is_noise = excluded.is_noise,
-        summary_fingerprint = NULL
+        summary_fingerprint = excluded.summary_fingerprint
     `).run(
       projection.id,
       namespaceKey,
@@ -4014,6 +4023,7 @@ export function writeProcessedProjectionForDb(
       originForDb,
       projection.createdAt,
       projection.updatedAt,
+      summaryFingerprintForDb,
       isMemoryNoiseSummary(projection.summary) ? 1 : 0,
     );
     syncProjectionSourcesForDb(database, projection.id, projection.sourceEventIds);
@@ -4154,7 +4164,9 @@ export function writeProcessedProjection(input: WriteProcessedProjectionInput): 
   throw lastBusyError instanceof Error ? lastBusyError : new Error(String(lastBusyError));
 }
 
-export type WriteProcessedProjectionInput = Omit<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'> & Partial<Pick<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'>>;
+export type WriteProcessedProjectionInput = Omit<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'>
+  & Partial<Pick<ProcessedContextProjection, 'id' | 'createdAt' | 'updatedAt'>>
+  & { preserveSummaryFingerprint?: boolean };
 
 export interface MaterializationCommitInput {
   archiveEvents: LocalContextEvent[];

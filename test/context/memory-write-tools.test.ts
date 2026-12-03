@@ -229,6 +229,138 @@ describe('memory MCP write tools', () => {
     expect(deniedWriteSpy).not.toHaveBeenCalled();
   });
 
+  it('counterexample (Round 3 P0): converges duplicate/lost-ACK shared saves to one projection ID, merges sourceEventIds, and isolates projection IDs across publishing hosts', async () => {
+    const baseNamespace: ContextNamespace = {
+      scope: 'personal',
+      projectId: 'github.com/acme/repo',
+      enterpriseId: 'ent-1',
+      workspaceId: 'ws-1',
+      userId: 'user-1',
+    };
+    const callerHostA = createMemoryToolCaller({
+      userId: 'user-1',
+      sourceSessionName: 'deck_sub_worker',
+      sourceProjectName: 'proj',
+      sourceServerId: 'srv-host-a',
+      namespace: baseNamespace,
+    });
+    const callerHostB = createMemoryToolCaller({
+      userId: 'user-1',
+      sourceSessionName: 'deck_sub_worker',
+      sourceProjectName: 'proj',
+      sourceServerId: 'srv-host-b',
+      namespace: baseNamespace,
+    });
+
+    const localStore = new Map<string, any>();
+    const writeProcessedProjection = vi.fn((input) => {
+      const existing = input.id ? localStore.get(input.id) : undefined;
+      const merged = existing
+        ? Array.from(new Set([...existing.sourceEventIds, ...input.sourceEventIds]))
+        : input.sourceEventIds;
+      const row = {
+        id: input.id,
+        namespace: input.namespace,
+        scope: input.namespace.scope,
+        class: input.class,
+        sourceEventIds: merged,
+        summary: input.summary,
+        content: input.content,
+        createdAt: existing?.createdAt ?? input.createdAt ?? 100,
+        updatedAt: input.updatedAt ?? 100,
+        hitCount: 0,
+      };
+      localStore.set(row.id, row);
+      return row;
+    });
+    const findPriorSharedProjection = vi.fn(async (_ns: ContextNamespace, summary: string) => {
+      for (const row of localStore.values()) {
+        if (row.summary === summary) return row;
+      }
+      return null;
+    });
+
+    // 1. Omitted idempotencyKey + lost ACK -> zero local write; retry converges to identical ID
+    let dropAck = true;
+    const lostAckIds: string[] = [];
+    const replicateLostAck = vi.fn(async (_creds: any, payload: any) => {
+      lostAckIds.push(payload.projection.id);
+      if (dropAck) throw new Error('ECONNRESET');
+      return { acceptedIds: [payload.projection.id], retiredIds: [] };
+    });
+    const lostRes = await saveObservation(
+      { content: 'Duplicate & lost-ACK invariant', targetScope: 'project_shared', turnId: 'turn-1' },
+      callerHostA,
+      {
+        writeProcessedProjection,
+        findPriorSharedProjection,
+        replicateSharedDirect: replicateLostAck,
+        loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-host-a', token: 'tok-a' }),
+      },
+    );
+    expect(lostRes).toMatchObject({ status: 'error' });
+    expect(localStore.size).toBe(0);
+
+    dropAck = false;
+    const retryRes = await saveObservation(
+      { content: 'Duplicate & lost-ACK invariant', targetScope: 'project_shared', turnId: 'turn-1' },
+      callerHostA,
+      {
+        writeProcessedProjection,
+        findPriorSharedProjection,
+        replicateSharedDirect: replicateLostAck,
+        loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-host-a', token: 'tok-a' }),
+      },
+    );
+    expect(retryRes).toMatchObject({ status: 'ok', scope: 'project_shared', state: 'active' });
+    expect(lostAckIds[0]).toBe(lostAckIds[1]);
+
+    // 2. Duplicate content without idempotencyKey reuses the exact same projection ID and merges sourceEventIds
+    const secondSave = await saveObservation(
+      { content: 'Duplicate & lost-ACK invariant', targetScope: 'project_shared', turnId: 'turn-2' },
+      callerHostA,
+      {
+        writeProcessedProjection,
+        findPriorSharedProjection,
+        replicateSharedDirect: vi.fn(async (_creds, payload) => ({ acceptedIds: [payload.projection.id], retiredIds: [] })),
+        loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-host-a', token: 'tok-a' }),
+      },
+    );
+    expect(secondSave).toMatchObject({
+      status: 'ok',
+      projectionId: (retryRes as { projectionId: string }).projectionId,
+      fingerprint: (retryRes as { fingerprint: string }).fingerprint,
+    });
+    expect(localStore.get((retryRes as { projectionId: string }).projectionId)?.sourceEventIds).toEqual(['turn-1', 'turn-2']);
+
+    // 3. Two publishing hosts with identical user, scope, content, AND explicit idempotencyKey produce distinct IDs
+    const hostAExplicit = await saveObservation(
+      { content: 'Cross-host explicit key note', targetScope: 'project_shared', idempotencyKey: 'shared-k1' },
+      callerHostA,
+      {
+        writeProcessedProjection,
+        findPriorSharedProjection: async () => null,
+        replicateSharedDirect: vi.fn(async (_creds, payload) => ({ acceptedIds: [payload.projection.id], retiredIds: [] })),
+        loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-host-a', token: 'tok-a' }),
+      },
+    );
+    const hostBExplicit = await saveObservation(
+      { content: 'Cross-host explicit key note', targetScope: 'project_shared', idempotencyKey: 'shared-k1' },
+      callerHostB,
+      {
+        writeProcessedProjection,
+        findPriorSharedProjection: async () => null,
+        replicateSharedDirect: vi.fn(async (_creds, payload) => ({ acceptedIds: [payload.projection.id], retiredIds: [] })),
+        loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-host-b', token: 'tok-b' }),
+      },
+    );
+    expect(hostAExplicit).toMatchObject({ status: 'ok' });
+    expect(hostBExplicit).toMatchObject({ status: 'ok' });
+    expect((hostAExplicit as { projectionId: string }).projectionId).not.toBe(
+      (hostBExplicit as { projectionId: string }).projectionId,
+    );
+  });
+
   it('saves preferences through explicit observation writes without @pref parsing authority', async () => {
     const ensureContextNamespace = vi.fn(() => namespaceRow());
     const writeContextObservation = vi.fn((input) => observationRow({

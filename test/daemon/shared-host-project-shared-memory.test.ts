@@ -54,12 +54,14 @@ import {
   setCapabilityAuthority,
 } from '../../src/capability/capability-authorization.js';
 import { getSession, removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
+import { saveObservation } from '../../src/context/memory-write-tools.js';
 import {
   ensureContextNamespace,
   getProcessedProjectionById,
   getReplicationState,
   listContextObservations,
   listProcessedProjections,
+  writeProcessedProjection,
 } from '../../src/store/context-store.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 import { registerMemoryShortRef } from '../../src/context/memory-short-ref.js';
@@ -72,6 +74,8 @@ import { NODE_ROLE } from '../../shared/remote-exec.js';
 
 const SERVER_ID = 'srv-shared-e2e';
 const DAEMON_TOKEN = 'tok-shared-e2e-secret';
+const SERVER_ID_PEER = 'srv-shared-e2e-peer';
+const DAEMON_TOKEN_PEER = 'tok-shared-e2e-peer-secret';
 const OWNER_ID = 'usr-owner-e2e';
 const PARTICIPANT_ID = 'usr-participant-e2e';
 const ENTERPRISE_ID = 'ent-e2e-1';
@@ -115,9 +119,13 @@ function createSharedHostTestServer() {
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ').trim();
       if (normalized.includes('from servers where id = $1 and token_hash = $2')) {
-        if (params[0] === SERVER_ID && params[1] === sha256Hex(DAEMON_TOKEN)) {
+        const sid = String(params[0] ?? '');
+        const hash = String(params[1] ?? '');
+        const validA = sid === SERVER_ID && hash === sha256Hex(DAEMON_TOKEN);
+        const validB = sid === SERVER_ID_PEER && hash === sha256Hex(DAEMON_TOKEN_PEER);
+        if (validA || validB) {
           return {
-            id: SERVER_ID,
+            id: sid,
             user_id: OWNER_ID,
             team_id: ENTERPRISE_ID,
             node_role: NODE_ROLE.FULL,
@@ -128,16 +136,18 @@ function createSharedHostTestServer() {
         return null;
       }
       if (normalized.includes('from servers s left join users u')) {
-        if (params[0] === SERVER_ID && params[1] === OWNER_ID) {
+        if ((params[0] === SERVER_ID || params[0] === SERVER_ID_PEER) && params[1] === OWNER_ID) {
           return { user_id: OWNER_ID, user_status: 'active' } as T;
         }
         return null;
       }
       if (normalized.includes('select user_id from servers where id = $1')) {
-        return params[0] === SERVER_ID ? ({ user_id: OWNER_ID } as T) : null;
+        return (params[0] === SERVER_ID || params[0] === SERVER_ID_PEER) ? ({ user_id: OWNER_ID } as T) : null;
       }
       if (normalized.includes('select * from servers where id = $1')) {
-        return params[0] === SERVER_ID ? ({ id: SERVER_ID, user_id: OWNER_ID, team_id: ENTERPRISE_ID } as T) : null;
+        return (params[0] === SERVER_ID || params[0] === SERVER_ID_PEER)
+          ? ({ id: String(params[0]), user_id: OWNER_ID, team_id: ENTERPRISE_ID } as T)
+          : null;
       }
       if (normalized.includes('from users where id = $1')) {
         const uid = String(params[0] ?? '');
@@ -147,10 +157,10 @@ function createSharedHostTestServer() {
         return null;
       }
       if (normalized.includes('exists (select 1 from servers where id = $1)')) {
-        return { exists: params[0] === SERVER_ID } as T;
+        return { exists: params[0] === SERVER_ID || params[0] === SERVER_ID_PEER } as T;
       }
       if (normalized.includes('exists (select 1 from sessions where server_id = $1 and name = $2)')) {
-        const match = params[0] === SERVER_ID && params[1] === BRAIN_SESSION;
+        const match = (params[0] === SERVER_ID || params[0] === SERVER_ID_PEER) && params[1] === BRAIN_SESSION;
         return { exists: match } as T;
       }
       if (normalized.includes('as actor_status')) {
@@ -270,6 +280,9 @@ function createSharedHostTestServer() {
           return { changes: 0 };
         }
         if (existing && existing.user_id !== (params[5] ?? null)) {
+          return { changes: 0 };
+        }
+        if (existing && existing.server_id !== String(params[1])) {
           return { changes: 0 };
         }
         projections.set(id, {
@@ -1038,5 +1051,207 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
     expect(listProcessedProjections(sharedNs).map((p) => p.id)).toEqual([firstProjId]);
     expect(listContextObservations({ namespaceId: nsRowBefore.id }).map((o) => o.projectionId)).toEqual([firstProjId]);
     expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
+  });
+
+  it('counterexample (Round 3 P0): duplicate submissions without idempotencyKey reuse owned projection ID, preserve summary_fingerprint & merge sources, recover lost ACK cleanly, and avoid cross-host ID collisions', async () => {
+    const ownerSession = seedSession({
+      name: BRAIN_SESSION,
+      runtimeType: 'process',
+      agentType: 'claude-code',
+      providerId: 'claude-code',
+      state: 'running',
+      sessionInstanceId: 'inst-r3-ce',
+      runtimeEpoch: 'epoch-r3-ce',
+    });
+
+    const ownerToken = await issueOwnerMachineAuthorityForSession(testServer.db, {
+      actorUserId: OWNER_ID,
+      sourceServerId: SERVER_ID,
+      sessionName: BRAIN_SESSION,
+      projectName: PROJECT_NAME,
+      actionId: 'act-r3-pub',
+    });
+    expect(ownerToken).toBeTruthy();
+    bindProcessSharedMachineActivity(
+      BRAIN_SESSION,
+      { sessionInstanceId: ownerSession.sessionInstanceId!, runtimeEpoch: ownerSession.runtimeEpoch! },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: ownerToken! },
+      { sessionRunning: true },
+    );
+
+    // 1. Pre-existing local projection created earlier via non-explicit writeProcessedProjection (with summary_fingerprint)
+    const legacyNs = {
+      scope: 'project_shared' as const,
+      projectId: PROJECT_REPO,
+      userId: OWNER_ID,
+    };
+    const legacyExisting = writeProcessedProjection({
+      namespace: legacyNs,
+      class: 'durable_memory_candidate',
+      origin: 'user_note',
+      sourceEventIds: ['turn-legacy-0'],
+      summary: 'Reusable owned shared decision',
+      content: {
+        text: 'Reusable owned shared decision',
+        sourceServerId: SERVER_ID,
+        createdByUserId: OWNER_ID,
+      },
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    // Submit identical content WITHOUT idempotencyKey (turn-1 then turn-2): must reuse `legacyExisting.id` & merge sourceEventIds
+    const reuseRes1 = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: 'Reusable owned shared decision', targetScope: 'project_shared', turnId: 'turn-1' },
+    });
+    expect(reuseRes1.status).toBe(200);
+    expect(reuseRes1.body).toMatchObject({
+      ok: true,
+      result: { status: 'ok', projectionId: legacyExisting.id, scope: 'project_shared', state: 'active' },
+    });
+
+    const reuseRes2 = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: 'Reusable owned shared decision', targetScope: 'project_shared', turnId: 'turn-2' },
+    });
+    expect(reuseRes2.status).toBe(200);
+    expect(reuseRes2.body).toMatchObject({
+      ok: true,
+      result: { status: 'ok', projectionId: legacyExisting.id, scope: 'project_shared', state: 'active' },
+    });
+
+    const localMerged = getProcessedProjectionById(legacyExisting.id);
+    expect(localMerged).toBeDefined();
+    expect(localMerged?.createdAt).toBe(1000);
+    expect(localMerged?.sourceEventIds).toEqual(['turn-legacy-0', 'turn-1', 'turn-2']);
+    expect(listProcessedProjections(legacyNs).filter((p) => p.summary === 'Reusable owned shared decision')).toHaveLength(1);
+
+    // 2. First-save duplicate submission WITHOUT idempotencyKey converges to single deterministic ID & merges sources
+    const dupContent = 'First-save converged shared rule';
+    const firstSave = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: dupContent, targetScope: 'project_shared', turnId: 'turn-a' },
+    });
+    const secondSave = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: dupContent, targetScope: 'project_shared', turnId: 'turn-b' },
+    });
+    expect(firstSave.body).toMatchObject({ ok: true, result: { status: 'ok' } });
+    expect(secondSave.body).toMatchObject({ ok: true, result: { status: 'ok' } });
+    const convergedId = String((firstSave.body.result as { projectionId: string }).projectionId);
+    expect((secondSave.body.result as { projectionId: string }).projectionId).toBe(convergedId);
+    expect(getProcessedProjectionById(convergedId)?.sourceEventIds).toEqual(['turn-a', 'turn-b']);
+
+    // Writing again locally without id must also preserve summary_fingerprint & reuse `convergedId`
+    const fpCheck = writeProcessedProjection({
+      namespace: legacyNs,
+      class: 'durable_memory_candidate',
+      origin: 'user_note',
+      sourceEventIds: ['turn-c'],
+      summary: dupContent,
+      content: { text: dupContent, sourceServerId: SERVER_ID, createdByUserId: OWNER_ID },
+    });
+    expect(fpCheck.id).toBe(convergedId);
+    expect(fpCheck.sourceEventIds).toEqual(['turn-a', 'turn-b', 'turn-c']);
+
+    // 3. Lost-ACK retry without idempotencyKey converges to identical ID cleanly with zero orphaned SQLite rows on error
+    const realFetch = globalThis.fetch;
+    const lostAckSentIds: string[] = [];
+    let simulateLostAck = true;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/shared-context/processed')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { projections?: Array<{ id: string }> };
+        const sentId = parsed.projections?.[0]?.id ?? '';
+        lostAckSentIds.push(sentId);
+        const serverResp = await realFetch(input, init);
+        if (simulateLostAck) {
+          throw new Error('ECONNRESET');
+        }
+        return serverResp;
+      }
+      return realFetch(input, init);
+    });
+    try {
+      const lostRes = await postRpc(ownerSession, {
+        tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+        input: { content: 'Lost ACK recovery note', targetScope: 'project_shared', turnId: 'turn-lost-1' },
+      });
+      expect(lostRes.status).toBe(200);
+      expect(lostRes.body).toMatchObject({ ok: true, result: { status: 'error' } });
+      expect(listProcessedProjections(legacyNs).some((p) => p.summary === 'Lost ACK recovery note')).toBe(false);
+
+      simulateLostAck = false;
+      const recoveredRes = await postRpc(ownerSession, {
+        tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+        input: { content: 'Lost ACK recovery note', targetScope: 'project_shared', turnId: 'turn-lost-1' },
+      });
+      expect(recoveredRes.status).toBe(200);
+      expect(recoveredRes.body).toMatchObject({
+        ok: true,
+        result: { status: 'ok', projectionId: lostAckSentIds[0], scope: 'project_shared', state: 'active' },
+      });
+      expect(lostAckSentIds[1]).toBe(lostAckSentIds[0]);
+      expect(getProcessedProjectionById(lostAckSentIds[0]!)?.sourceEventIds).toEqual(['turn-lost-1']);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // 4. Two publishing hosts sharing the same user, project_shared scope, content, AND explicit idempotencyKey do NOT collide
+    const sharedExplicitContent = 'Cross-host shared fact with explicit idempotencyKey';
+    const hostARes = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: {
+        content: sharedExplicitContent,
+        targetScope: 'project_shared',
+        idempotencyKey: 'shared-explicit-key',
+      },
+    });
+    expect(hostARes.status).toBe(200);
+    expect(hostARes.body).toMatchObject({ ok: true, result: { status: 'ok' } });
+    const hostAProjId = String((hostARes.body.result as { projectionId: string }).projectionId);
+
+    // Second host (SERVER_ID_PEER) publishes with the EXACT same user, namespace, content, and explicit key
+    const peerOwnerToken = await issueOwnerMachineAuthorityForSession(testServer.db, {
+      actorUserId: OWNER_ID,
+      sourceServerId: SERVER_ID_PEER,
+      sessionName: BRAIN_SESSION,
+      projectName: PROJECT_NAME,
+      actionId: 'act-r3-peer-pub',
+    });
+    expect(peerOwnerToken).toBeTruthy();
+
+    const hostBCaller = {
+      userId: OWNER_ID,
+      namespace: ownerSession.contextNamespace!,
+      sessionName: BRAIN_SESSION,
+      projectName: PROJECT_NAME,
+      projectRoot: ownerSession.projectDir,
+      serverId: SERVER_ID_PEER,
+      providerId: 'claude-code',
+      transport: 'in_process' as const,
+    };
+    const hostBRes = await saveObservation(
+      {
+        content: sharedExplicitContent,
+        targetScope: 'project_shared',
+        idempotencyKey: 'shared-explicit-key',
+      },
+      hostBCaller,
+      {
+        writeProcessedProjection: (inp) => writeProcessedProjection(inp),
+        findPriorSharedProjection: async () => getProcessedProjectionById(hostAProjId) ?? null,
+        loadCredentials: async () => ({ workerUrl: cloudUrl, serverId: SERVER_ID_PEER, token: DAEMON_TOKEN_PEER }),
+        loadSharedMachineAuthority: async () => peerOwnerToken!,
+      },
+    );
+    expect(hostBRes).toMatchObject({ status: 'ok', scope: 'project_shared', state: 'active' });
+    const hostBProjId = (hostBRes as { projectionId: string }).projectionId;
+    expect(hostBProjId).not.toBe(hostAProjId);
+    expect(testServer.projections.get(hostAProjId)?.server_id).toBe(SERVER_ID);
+    expect(testServer.projections.get(hostBProjId)?.server_id).toBe(SERVER_ID_PEER);
+    expect(testServer.projections.get(hostAProjId)?.status).toBe('active');
+    expect(testServer.projections.get(hostBProjId)?.status).toBe('active');
   });
 });
