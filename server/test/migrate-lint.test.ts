@@ -24,14 +24,14 @@ import {
   sortMigrations,
 } from '../src/db/migrate.js';
 import { buildCliMigrationOptions, parseMigrateCliArgs, runMigrateCli } from '../src/db/migrate-cli.js';
-import { setControlledNodeTargetGroupRolloutState } from '../src/db/queries.js';
+import { isControlledNodeTargetGroupRedeemReady, setControlledNodeTargetGroupRolloutState } from '../src/db/queries.js';
 import {
   PUBLIC_HISTORICAL_FREEZE_NUMBER,
   lintMigrationFiles,
   lintMigrationSql,
 } from '../src/db/migration-lint.js';
 import { findTopLevelTransactionControlStatements, splitSqlStatements } from '../src/db/sql-lexer.js';
-import { isAutoMigrateEnabled } from '../src/env.js';
+import { isAutoMigrateEnabled, loadEnv } from '../src/env.js';
 import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
 import { applyOrVerifyStartupMigrations, buildStartupMigrationOptions } from '../src/index.js';
 
@@ -998,5 +998,71 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     });
     expect(missingRowEnable.targetGroupRedeemReady).toBe(true);
     expect(rolloutRow?.updated_at).toBe(400);
+  });
+
+  it('defaults CONTROLLED_NODE_TARGET_GROUP_ENABLED to true while honoring false/0 overrides and DB rollbacks', async () => {
+    const prevFlag = process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED;
+    const prevDbUrl = process.env.DATABASE_URL;
+    const prevJwtKey = process.env.JWT_SIGNING_KEY;
+    try {
+      process.env.DATABASE_URL = 'postgres://localhost/unused';
+      process.env.JWT_SIGNING_KEY = 'unused-test-key';
+      delete process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED;
+      expect(loadEnv().CONTROLLED_NODE_TARGET_GROUP_ENABLED).toBe('true');
+
+      process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED = '   ';
+      expect(loadEnv().CONTROLLED_NODE_TARGET_GROUP_ENABLED).toBe('true');
+
+      process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED = 'false';
+      expect(loadEnv().CONTROLLED_NODE_TARGET_GROUP_ENABLED).toBe('false');
+
+      process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED = '0';
+      expect(loadEnv().CONTROLLED_NODE_TARGET_GROUP_ENABLED).toBe('0');
+    } finally {
+      if (prevFlag === undefined) delete process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED;
+      else process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED = prevFlag;
+      if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDbUrl;
+      if (prevJwtKey === undefined) delete process.env.JWT_SIGNING_KEY;
+      else process.env.JWT_SIGNING_KEY = prevJwtKey;
+    }
+
+    let currentRow: { target_group_redeem_ready: boolean; updated_at: number } | null = {
+      target_group_redeem_ready: false,
+      updated_at: 0,
+    };
+    const mockDb = {
+      async queryOne<T = unknown>(): Promise<T | null> {
+        return (currentRow ? { ...currentRow } : null) as T | null;
+      },
+    } as unknown as Database;
+
+    // Untouched migration 135 row (updated_at = 0) defaults to true when env is omitted or empty
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb)).toBe(true);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, {})).toBe(true);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: '' })).toBe(true);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: 'true' })).toBe(true);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: '1' })).toBe(true);
+    // Kill-switch values ('false' / '0') still disable cleanly
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: 'false' })).toBe(false);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: ' FALSE ' })).toBe(false);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: '0' })).toBe(false);
+
+    // Missing row also defaults to true unless explicitly disabled
+    currentRow = null;
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb)).toBe(true);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: '0' })).toBe(false);
+
+    // Explicit DB rollback (updated_at > 0, target_group_redeem_ready = false) stays false even when env is unset or 'true'
+    currentRow = { target_group_redeem_ready: false, updated_at: 12345 };
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb)).toBe(false);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, {})).toBe(false);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: 'true' })).toBe(false);
+
+    // Explicitly enabled DB row (target_group_redeem_ready = true) honors false/0 kill-switch and otherwise returns true
+    currentRow = { target_group_redeem_ready: true, updated_at: 12346 };
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb)).toBe(true);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: 'false' })).toBe(false);
+    expect(await isControlledNodeTargetGroupRedeemReady(mockDb, { CONTROLLED_NODE_TARGET_GROUP_ENABLED: '0' })).toBe(false);
   });
 });

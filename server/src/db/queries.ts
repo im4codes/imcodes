@@ -2584,10 +2584,10 @@ export interface SetControlledNodeTargetGroupRolloutResult extends ControlledNod
  * Precedence:
  * 1. Explicit kill-switch `CONTROLLED_NODE_TARGET_GROUP_ENABLED=false|0` -> always false.
  * 2. DB row `target_group_redeem_ready = TRUE` -> true across all upgraded replicas.
- * 3. Untouched migration row (`updated_at = 0`) + explicit single-replica opt-in
- *    `CONTROLLED_NODE_TARGET_GROUP_ENABLED=true|1` -> true out-of-the-box for single-instance deploys.
- * 4. Otherwise (default multi-replica rollout before Stage B, or after an explicit rollback
- *    sets `target_group_redeem_ready = FALSE` with `updated_at > 0`) -> false.
+ * 3. Untouched migration row (`updated_at = 0` or missing row) when `CONTROLLED_NODE_TARGET_GROUP_ENABLED`
+ *    is unset / `'true'` / `'1'` (defaults to `'true'`) -> true out-of-the-box for default deploys.
+ * 4. Explicit rollback (`target_group_redeem_ready = FALSE` with `updated_at > 0`) -> false even when
+ *    `CONTROLLED_NODE_TARGET_GROUP_ENABLED` is unset or `'true'`.
  */
 export async function isControlledNodeTargetGroupRedeemReady(
   db: Database,
@@ -2601,7 +2601,7 @@ export async function isControlledNodeTargetGroupRedeemReady(
     : 'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1';
   const row = await db.queryOne<{ target_group_redeem_ready: boolean; updated_at: number | string }>(sql);
   if (row?.target_group_redeem_ready === true) return true;
-  if (Number(row?.updated_at ?? 0) === 0 && (flag === 'true' || flag === '1')) {
+  if (Number(row?.updated_at ?? 0) === 0) {
     return true;
   }
   return false;

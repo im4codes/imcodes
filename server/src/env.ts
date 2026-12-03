@@ -70,10 +70,11 @@ export interface EnvConfig {
   /** Two-stage legacy lock rollout flag: must be 'true' (with wopi_db_locks_ready=true) before AI /ops writes activate. */
   CLOUD_DOC_AI_WRITES_ENABLED?: string;
   /**
-   * Controlled-node target-group rollout control:
-   * - `'false'` / `'0'`: force-disable grouped minting on this instance.
-   * - `'true'` / `'1'`: single-replica deployment setting; enables grouped minting before DB rollout flip unless explicitly rolled back.
-   * - Unset (multi-replica rolling deploys): follows persistent `controlled_node_rollout_state.target_group_redeem_ready`.
+   * Controlled-node target-group rollout control (defaults to `'true'` when unset):
+   * - Unset / `'true'` / `'1'` (default): single-node and standard deploys allow grouped minting out of the box
+   *   while the migration row is untouched (`updated_at = 0`) or DB `target_group_redeem_ready = TRUE`, unless
+   *   an operator explicitly rolls it back in DB (`target_group_redeem_ready = FALSE`, `updated_at > 0`).
+   * - `'false'` / `'0'`: force-disable grouped minting on this instance (kill-switch or Stage A multi-replica rolling opt-out).
    */
   CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string;
   /** Phase 2 container preflight gate proving Collabora Calc pre-mutation sheet/cell targeting + X-COOL-WOPI-ExtendedData. */
@@ -409,7 +410,7 @@ export function loadEnv(): EnvConfig {
     IMCODES_ENTERPRISE_SERVER_ENTRY: process.env.IMCODES_ENTERPRISE_SERVER_ENTRY,
     IMCODES_ENTERPRISE_MIGRATIONS_DIR: process.env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
     IMCODES_AUTO_MIGRATE: process.env.IMCODES_AUTO_MIGRATE,
-    CONTROLLED_NODE_TARGET_GROUP_ENABLED: process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED,
+    CONTROLLED_NODE_TARGET_GROUP_ENABLED: process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED?.trim() || 'true',
     SSH_ALIAS_ENDPOINTS_JSON: process.env.SSH_ALIAS_ENDPOINTS_JSON,
     NODE_ENV: process.env.NODE_ENV,
     ENVIRONMENT: process.env.ENVIRONMENT,

@@ -5254,11 +5254,17 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     );
 
     const oldReplica = buildLegacyReplicaApp(db);
+    // Stage A multi-replica rolling opt-out: new replicas during Stage A set CONTROLLED_NODE_TARGET_GROUP_ENABLED=false
+    // while pre-135 replicas still handle redeem traffic.
+    const stageAReplicaA = buildApp({
+      serverUrl: 'https://enroll.example.test',
+      controlledNodeTargetGroupEnabled: 'false',
+    });
     const newReplicaA = buildApp({ serverUrl: 'https://enroll.example.test' });
     const newReplicaB = buildApp({ serverUrl: 'https://enroll.example.test' });
     expect(initialTargetGroupReadyOnMigration).toBe(false);
 
-    let activePool: Hono[] = [oldReplica, newReplicaA];
+    let activePool: Hono[] = [oldReplica, stageAReplicaA];
     let rr = 0;
     const singleEntryFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -5274,15 +5280,15 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       return res;
     };
 
-    // Stage A (default after migration 135): target_group_redeem_ready = false across mixed [oldReplica, newReplicaA]
-    const stageAAvailNew = await newReplicaA.request('/api/enroll/v2/availability', {
+    // Stage A (multi-replica opt-out with CONTROLLED_NODE_TARGET_GROUP_ENABLED=false across mixed [oldReplica, stageAReplicaA]):
+    const stageAAvailNew = await stageAReplicaA.request('/api/enroll/v2/availability', {
       headers: { authorization: `Bearer ${o.accountToken}` },
     });
     expect(stageAAvailNew.status).toBe(200);
     expect((await stageAAvailNew.json() as { targetGroupReady: boolean }).targetGroupReady).toBe(false);
 
     // Every replica behind single ingress refuses grouped minting during Stage A (zero chance of 500 on redeem!)
-    const blockedNew = await newReplicaA.request('/api/enroll/v2/ticket', {
+    const blockedNew = await stageAReplicaA.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
       body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
@@ -5298,7 +5304,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     expect(blockedOld.status).toBe(400);
     expect(await db.queryOne('SELECT id FROM controlled_node_enrollments_v2 WHERE owner_user_id = $1 AND target_team_id IS NOT NULL', [userId])).toBeNull();
 
-    // Ungrouped installs work seamlessly across round-robin mixed ingress [oldReplica, newReplicaA]:
+    // Ungrouped installs work seamlessly across round-robin mixed ingress [oldReplica, stageAReplicaA]:
     // 1. Mint on oldReplica (legacy max_consumes=500) -> trigger normalizes max_consumes=NULL; redeem on BOTH replicas via redeemEnrollmentV2!
     const oldCmdMint = await oldReplica.request('/api/enroll/v2/ticket', {
       method: 'POST',
@@ -5309,14 +5315,14 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const { ticket: cmdTicket, ticketId: cmdTicketId } = await oldCmdMint.json() as { ticket: string; ticketId: string };
     expect(await db.queryOne('SELECT max_consumes FROM controlled_node_enrollments_v2 WHERE id = $1', [cmdTicketId])).toEqual({ max_consumes: null });
 
-    const cmdDl = await newReplicaA.request('/api/enroll/v2/download', {
+    const cmdDl = await stageAReplicaA.request('/api/enroll/v2/download', {
       headers: { authorization: `Bearer ${cmdTicket}` },
     });
     expect(cmdDl.status).toBe(200);
     const cmdBlob = decodeEnrollmentTrailer(Buffer.from(await cmdDl.arrayBuffer()))!;
     const stageABlob = { ...cmdBlob, serverUrl: 'https://enroll.example.test' };
 
-    // Drive 4 round-robin redemptions through singleEntryFetch hitting alternating oldReplica & newReplicaA!
+    // Drive 4 round-robin redemptions through singleEntryFetch hitting alternating oldReplica & stageAReplicaA!
     rr = 0;
     for (let i = 0; i < 4; i++) {
       const nodeToken = hex(32);
@@ -5329,14 +5335,17 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1', [cred.serverId])).toBeNull();
     }
 
-    // Single-replica explicit deployment configuration (CONTROLLED_NODE_TARGET_GROUP_ENABLED=true while
-    // migration 135 row is still untouched updated_at=0) works out of the box without manual DB flipping.
+    // Default single-node / standard deployment (CONTROLLED_NODE_TARGET_GROUP_ENABLED unset while
+    // migration 135 row is still untouched updated_at=0) works out of the box without setting any env or flipping DB.
     const adminUserId = `adm_${hex(4)}`;
     await createUser(db, adminUserId);
     await db.execute('UPDATE users SET is_admin = TRUE WHERE id = $1', [adminUserId]);
     const adminAuth = await owner(adminUserId);
 
-    const singleReplicaApp = buildApp({
+    const defaultSingleReplicaApp = buildApp({
+      serverUrl: 'https://enroll.example.test',
+    });
+    const explicitSingleReplicaApp = buildApp({
       serverUrl: 'https://enroll.example.test',
       controlledNodeTargetGroupEnabled: 'true',
     });
@@ -5349,16 +5358,16 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
       [singleReplicaTeam, userId, now],
     );
-    expect((await (await singleReplicaApp.request('/api/enroll/v2/availability', {
+    expect((await (await defaultSingleReplicaApp.request('/api/enroll/v2/availability', {
       headers: { authorization: `Bearer ${o.accountToken}` },
     })).json() as { targetGroupReady: boolean }).targetGroupReady).toBe(true);
-    const singleMint = await singleReplicaApp.request('/api/enroll/v2/ticket', {
+    const singleMint = await defaultSingleReplicaApp.request('/api/enroll/v2/ticket', {
       method: 'POST',
       headers: ticketHeaders(userId, o),
       body: JSON.stringify({ version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
     });
     expect(singleMint.status).toBe(200);
-    // Clean up single-replica test row before mixed-replica Stage A begins.
+    // Clean up single-replica test row before Stage B promotion test begins.
     await db.execute('DELETE FROM controlled_node_enrollments_v2 WHERE owner_user_id = $1', [userId]);
 
     // Stage B: All replicas upgraded [newReplicaA, newReplicaB], promoted through the real HTTP admin rollout endpoint
@@ -5421,21 +5430,23 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
         .toEqual({ team_id: teamId });
     }
 
-    // Kill-switch env flag disables grouped minting cleanly even while DB rollout flag stays true
-    const killSwitchApp = buildApp({
-      serverUrl: 'https://enroll.example.test',
-      controlledNodeTargetGroupEnabled: 'false',
-    });
-    expect((await (await killSwitchApp.request('/api/enroll/v2/availability', {
-      headers: { authorization: `Bearer ${o.accountToken}` },
-    })).json() as { targetGroupReady: boolean }).targetGroupReady).toBe(false);
-    const killMint = await killSwitchApp.request('/api/enroll/v2/ticket', {
-      method: 'POST',
-      headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
-    });
-    expect(killMint.status).toBe(503);
-    expect(await killMint.json()).toEqual({ error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING });
+    // Kill-switch env flag ('false' and '0') disables grouped minting cleanly even while DB rollout flag stays true
+    for (const disabledVal of ['false', '0']) {
+      const killSwitchApp = buildApp({
+        serverUrl: 'https://enroll.example.test',
+        controlledNodeTargetGroupEnabled: disabledVal,
+      });
+      expect((await (await killSwitchApp.request('/api/enroll/v2/availability', {
+        headers: { authorization: `Bearer ${o.accountToken}` },
+      })).json() as { targetGroupReady: boolean }).targetGroupReady).toBe(false);
+      const killMint = await killSwitchApp.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+      });
+      expect(killMint.status).toBe(503);
+      expect(await killMint.json()).toEqual({ error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING });
+    }
 
     // Pre-rollback: disable rollout AND revoke already-issued grouped tickets before re-introducing oldReplica.
     const rollbackRes = await singleEntryFetch('https://enroll.example.test/api/admin/rollout/controlled-node-target-group', {
@@ -5451,13 +5462,18 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       activeGroupedTickets: 0,
       revokedGroupedTickets: 1,
     });
-    // Explicit rollback persists updated_at > 0 so even a single-replica env=true instance stays closed.
-    const postRollbackSingle = await singleReplicaApp.request('/api/enroll/v2/ticket', {
-      method: 'POST',
-      headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
-    });
-    expect(postRollbackSingle.status).toBe(503);
+    // Explicit rollback persists updated_at > 0 so BOTH unset-env and env='true' instances stay closed.
+    for (const appAfterRollback of [defaultSingleReplicaApp, explicitSingleReplicaApp]) {
+      expect((await (await appAfterRollback.request('/api/enroll/v2/availability', {
+        headers: { authorization: `Bearer ${o.accountToken}` },
+      })).json() as { targetGroupReady: boolean }).targetGroupReady).toBe(false);
+      const postRollbackMint = await appAfterRollback.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({ version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
+      });
+      expect(postRollbackMint.status).toBe(503);
+    }
     // Previously issued grouped ticket now cleanly fails closed with 401 on oldReplica instead of 500 trigger crash.
     const oldPostRollbackRedeem = await oldReplica.request('/api/enroll/v2/redeem', {
       method: 'POST',
