@@ -5760,7 +5760,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     }
   });
 
-  it('rescues baseText + remote prefix in real SessionControls when remote fails over to Web Speech and local stops with zero new words', async () => {
+  it('rescues baseText + remote prefix in real SessionControls when remote fails over to started Web Speech across pre-release onend and post-release timeout, while still sending when local continues', async () => {
     vi.useFakeTimers();
     const audio = setupFakeWebAudio({ sampleRate: 16_000 });
     const webInstances: Array<{
@@ -5768,6 +5768,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       onaudiostart: (() => void) | null;
       onresult: ((e: unknown) => void) | null;
       onend: (() => void) | null;
+      start: ReturnType<typeof vi.fn>;
       stop: ReturnType<typeof vi.fn>;
       abort: ReturnType<typeof vi.fn>;
     }> = [];
@@ -5781,6 +5782,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       onresult: ((e: unknown) => void) | null = null;
       onerror: ((e: unknown) => void) | null = null;
       onend: (() => void) | null = null;
+      start = vi.fn();
       stop = vi.fn();
       abort = vi.fn();
       constructor() {
@@ -5793,14 +5795,6 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
 
     try {
-      resetRemoteVoiceClientForTesting({
-        primaryDeviceId: 'pc-1',
-        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-        fetchedAt: 0,
-      });
-      await probeRemoteMicPermission({ forceRefresh: true });
-      FakeWebSocket.instances.length = 0;
-
       const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
       render(
         <SessionControls
@@ -5833,44 +5827,87 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         />,
       );
 
-      const input = document.querySelector('.controls-input') as HTMLElement;
-      input.textContent = 'Remote base:';
-      fireEvent.input(input);
-      input.blur();
-      fireEvent.blur(input);
+      const driveRemoteToStartedWebFallback = async (pointerId: number, baseText: string, remotePrefix: string) => {
+        resetRemoteVoiceClientForTesting({
+          primaryDeviceId: 'pc-1',
+          providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+          fetchedAt: 0,
+        });
+        await probeRemoteMicPermission({ forceRefresh: true });
+        FakeWebSocket.instances.length = 0;
+
+        const input = document.querySelector('.controls-input') as HTMLElement;
+        input.textContent = baseText;
+        fireEvent.input(input);
+        input.blur();
+        fireEvent.blur(input);
+        await vi.advanceTimersByTimeAsync(0);
+
+        fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+          clientX: 180, clientY: 500, pointerId, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+        }));
+        await vi.advanceTimersByTimeAsync(240);
+        for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
+          await vi.advanceTimersByTimeAsync(5);
+        }
+        expect(FakeWebSocket.instances).toHaveLength(1);
+        const clientWs = FakeWebSocket.instances[0]!;
+        clientWs.emitOpen();
+        const startFrame = JSON.parse(clientWs.sent[0]!) as { sessionId: string };
+        clientWs.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
+        await vi.advanceTimersByTimeAsync(20);
+        audio.emitSamples(new Float32Array(800).fill(0.25));
+
+        const prevCount = webInstances.length;
+        clientWs.emitMessage({ type: 'voice.session.result', sessionId: startFrame.sessionId, text: remotePrefix, isFinal: false });
+        clientWs.emitMessage({ type: 'voice.session.error', sessionId: startFrame.sessionId, code: 'provider_offline' });
+        for (let i = 0; i < 10 && webInstances.length === prevCount; i++) {
+          await vi.advanceTimersByTimeAsync(10);
+        }
+        expect(webInstances).toHaveLength(prevCount + 1);
+        const rec = webInstances[webInstances.length - 1]!;
+        expect(rec.start).toHaveBeenCalledTimes(1);
+        rec.onstart?.();
+        return { input, rec };
+      };
+
+      // 1. Pre-release natural browser onend (captureStarted=true, zero local words) -> rescues once, zero send even after pointerup
+      const c1 = await driveRemoteToStartedWebFallback(101, 'Remote base:', 'remote partial prefix');
+      c1.rec.onend?.();
       await vi.advanceTimersByTimeAsync(0);
-
-      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
-        clientX: 180, clientY: 500, pointerId: 101, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
-      }));
-      await vi.advanceTimersByTimeAsync(240);
-      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
-        await vi.advanceTimersByTimeAsync(5);
-      }
-      expect(FakeWebSocket.instances).toHaveLength(1);
-      const clientWs = FakeWebSocket.instances[0]!;
-      clientWs.emitOpen();
-      const startFrame = JSON.parse(clientWs.sent[0]!) as { sessionId: string };
-      clientWs.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
-      await vi.advanceTimersByTimeAsync(20);
-      audio.emitSamples(new Float32Array(800).fill(0.25));
-
-      // Remote emits partial text, then crashes -> live handoff to Web Speech; user releases before Web Speech produces text
-      clientWs.emitMessage({ type: 'voice.session.result', sessionId: startFrame.sessionId, text: 'remote partial prefix', isFinal: false });
-      clientWs.emitMessage({ type: 'voice.session.error', sessionId: startFrame.sessionId, code: 'provider_offline' });
-      for (let i = 0; i < 10 && webInstances.length === 0; i++) {
-        await vi.advanceTimersByTimeAsync(10);
-      }
-      expect(webInstances).toHaveLength(1);
-
-      fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      fireEvent(c1.input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
         clientX: 180, clientY: 500, pointerId: 101, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
       }));
-      await vi.advanceTimersByTimeAsync(VoiceInput.WEB_FINAL_DRAIN_MS + 100);
-
+      await vi.advanceTimersByTimeAsync(300);
       expect(ws.sendSessionCommand).not.toHaveBeenCalled();
-      expect(input.textContent).toBe('Remote base: remote partial prefix');
+      expect(c1.input.textContent).toBe('Remote base: remote partial prefix');
       expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+      // 2. Post-release WEB_FINAL_DRAIN_MS timeout after started Web Speech with zero local words -> rescues once, zero send
+      const c2 = await driveRemoteToStartedWebFallback(102, 'Drain base:', 'remote prefix before drain');
+      fireEvent(c2.input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 102, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(VoiceInput.WEB_FINAL_DRAIN_MS + 100);
+      expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+      expect(c2.input.textContent).toBe('Drain base: remote prefix before drain');
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+      // 3. Normal continuation with local words + natural onend -> sends combined text cleanly
+      const c3 = await driveRemoteToStartedWebFallback(103, 'Send base:', 'remote hello');
+      c3.rec.onresult?.({
+        results: { length: 1, 0: { 0: { transcript: 'local world' }, isFinal: true } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent(c3.input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 103, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      c3.rec.onend?.();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: 'Send base: remote hello local world',
+      }));
     } finally {
       await VoiceInput.stopListening({ abort: true });
       vi.useRealTimers();

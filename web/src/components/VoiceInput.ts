@@ -1296,6 +1296,65 @@ function isRecognitionDownloading(
   return Boolean(status?.downloading);
 }
 
+function reportMissingFallbackContinuationIfNeeded(
+  owner: CaptureOwner | null,
+  explicitError?: string | null,
+): boolean {
+  if (!owner || !isOwnerCurrent(owner)) return false;
+  if (owner.preFallbackText && !owner.localResultReceived) {
+    emitOwnerResult(owner, '', true);
+    reportOwnerError(owner, explicitError || owner.fallbackReason || 'provider_offline');
+    return true;
+  }
+  if (explicitError) {
+    reportOwnerError(owner, explicitError);
+    return true;
+  }
+  return false;
+}
+
+function finalizeWebSessionOutcome(
+  session: WebSession,
+  reason: 'onend' | 'timeout' | 'stop_error' | 'abort',
+  abort: boolean,
+): void {
+  const rec = session.rec;
+  const currentOwner = session.owner;
+  const ownerActive = !abort && reason !== 'abort' && isOwnerCurrent(currentOwner);
+  const hasDeliveredLocalSpeech = Boolean(session.lastText.trim() || currentOwner.localResultReceived);
+  const preservedPriorText = session.lastText || currentOwner.lastNonEmptyText || currentOwner.preFallbackText || '';
+  const hasAnySpeech = Boolean(preservedPriorText.trim());
+  const wasAlreadyFinalized = session.emittedFinal && hasDeliveredLocalSpeech;
+
+  // Clear session state BEFORE caller callbacks to avoid re-entrant stop/abort loops.
+  session.ended = true;
+  session.retired = true;
+  clearWebRecHandlers(rec);
+  if (_webSession === session) _webSession = null;
+  _generation++;
+  stopWebLevelMeter();
+
+  if (ownerActive && hasAnySpeech && !session.emittedFinal) {
+    session.emittedFinal = true;
+    emitOwnerResult(currentOwner, session.lastText || '', true);
+  }
+
+  if (ownerActive) {
+    const explicitErr = reason === 'stop_error'
+      ? 'Speech recognition stop failed'
+      : reason === 'timeout' && hasAnySpeech && !wasAlreadyFinalized
+        ? 'stop_drain_timeout'
+        : null;
+    reportMissingFallbackContinuationIfNeeded(currentOwner, explicitErr);
+  }
+
+  setOwnerListening(currentOwner, false);
+  if (isOwnerCurrent(currentOwner)) {
+    retireOwner(currentOwner);
+  }
+  syncTtsVoiceSuppression();
+}
+
 function reportOwnerError(owner: CaptureOwner | null, error: string): void {
   if (!isOwnerCurrent(owner)) return;
   setModelLoadingState(false);
@@ -2749,21 +2808,21 @@ function startWebListening(
           stopWebLevelMeter();
           return;
         }
-        reportOwnerError(session.owner, err);
+        reportMissingFallbackContinuationIfNeeded(session.owner, err);
         retireOwner(session.owner);
         stopWebLevelMeter();
         return;
       }
-      if (session.lastText && !session.emittedFinal) {
-        session.emittedFinal = true;
-        emitOwnerResult(session.owner, session.lastText, true);
-      }
-      session.ended = true;
-      session.retired = true;
-      clearWebRecHandlers(rec);
-      if (_webSession === session) _webSession = null;
-      _generation++;
       if (session.primed) {
+        if (session.lastText && !session.emittedFinal) {
+          session.emittedFinal = true;
+          emitOwnerResult(session.owner, session.lastText, true);
+        }
+        session.ended = true;
+        session.retired = true;
+        clearWebRecHandlers(rec);
+        if (_webSession === session) _webSession = null;
+        _generation++;
         recordPrimedOutcome({
           generation: _generation,
           error: null,
@@ -2777,10 +2836,8 @@ function startWebListening(
         stopWebLevelMeter();
         return;
       }
-      // Browser auto-ends on silence; reflect not-listening and retire so stopListening resolves immediately.
-      setOwnerListening(session.owner, false);
-      retireOwner(session.owner);
-      stopWebLevelMeter();
+      // Browser auto-ends cleanly or on silence; resolve final fallback continuation & retire without re-entrancy.
+      finalizeWebSessionOutcome(session, 'onend', false);
     };
     _webSession = session;
     syncTtsVoiceSuppression();
@@ -3401,38 +3458,7 @@ function stopWebListening(abort = false): Promise<void> {
       finished = true;
       clearTimeout(timer);
       if (_webDrainCancel === cancelDrain) _webDrainCancel = null;
-      const currentOwner = session.owner;
-      const ownerActive = !abort && reason !== 'abort' && isOwnerCurrent(currentOwner);
-      const hasDeliveredLocalSpeech = Boolean(session.lastText.trim() || currentOwner.localResultReceived);
-      const preservedPriorText = session.lastText || currentOwner.lastNonEmptyText || currentOwner.preFallbackText || '';
-      const hasAnySpeech = Boolean(preservedPriorText.trim());
-      const wasAlreadyFinalized = session.emittedFinal && hasDeliveredLocalSpeech;
-
-      if (ownerActive && hasAnySpeech && !session.emittedFinal) {
-        session.emittedFinal = true;
-        emitOwnerResult(currentOwner, session.lastText || '', true);
-      }
-
-      if (ownerActive) {
-        if (reason === 'stop_error') {
-          reportOwnerError(currentOwner, 'Speech recognition stop failed');
-        } else if (reason === 'timeout' && hasAnySpeech && !wasAlreadyFinalized) {
-          reportOwnerError(currentOwner, 'stop_drain_timeout');
-        } else if (currentOwner.preFallbackText && !currentOwner.localResultReceived) {
-          reportOwnerError(currentOwner, currentOwner.fallbackReason || 'provider_offline');
-        }
-      }
-
-      session.ended = true;
-      session.retired = true;
-      stopWebLevelMeter();
-      clearWebRecHandlers(rec);
-      if (_webSession === session) _webSession = null;
-      _generation++;
-      if (isOwnerCurrent(currentOwner)) {
-        retireOwner(currentOwner);
-      }
-      syncTtsVoiceSuppression();
+      finalizeWebSessionOutcome(session, reason, abort);
       resolve();
     };
     _webDrainCancel = cancelDrain;
@@ -4689,6 +4715,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     if (session) session.retired = true;
     await cleanupSessionListeners(session);
     if (_nativeSession === session) _nativeSession = null;
+    reportMissingFallbackContinuationIfNeeded(owner, null);
     retireOwner(owner);
     return;
   }
@@ -4765,15 +4792,9 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
 
     const stillCurrentOwner = !!owner
       && isOwnerCurrent(owner)
-      && (!session || (!session.retired && !session.aborted && _nativeSession === session));
-    if (stillCurrentOwner && owner.preFallbackText && !owner.localResultReceived) {
-      emitOwnerResult(owner, '', true);
-      if (!stopFailure) {
-        stopFailure = owner.fallbackReason || 'provider_offline';
-      }
-    }
-    if (stopFailure && stillCurrentOwner) {
-      reportOwnerError(owner, stopFailure);
+      && (!session || (!session.aborted && (_nativeSession === session || !hadCaptureStarted)));
+    if (stillCurrentOwner) {
+      reportMissingFallbackContinuationIfNeeded(owner, stopFailure);
     }
 
     await cleanupSessionListeners(session);
