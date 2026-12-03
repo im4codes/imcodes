@@ -26,6 +26,8 @@ import { createUser as createUserRow, createServer, setControlledNodeTargetGroup
 import { signJwt, encryptBotConfig, decryptBotConfig } from '../src/security/crypto.js';
 import { redeemEnrollmentV2 } from '../../src/node/enrollment.js';
 import { createEnrollRoutes, runEnrollmentRetention } from '../src/routes/enroll.js';
+import { adminRoutes } from '../src/routes/admin.js';
+import { runMigrateCli } from '../src/db/migrate-cli.js';
 import {
   createArtifactCatalog,
   makeSafeCloseOnce,
@@ -370,6 +372,7 @@ function buildApp(options: {
   app.route('/api/enroll', createEnrollRoutes(options.artifactCatalog ?? artifactCatalog, {
     controlledNodeIdRandomBytes: options.controlledNodeIdRandomBytes,
   }));
+  app.route('/api/admin', adminRoutes);
   return app;
 }
 
@@ -5102,11 +5105,15 @@ describe('Unlimited install_command migration & auto-assign target group (real P
 
 describe('Controlled-node grouped rollout readiness & single-entry mixed-replica gate (real PostgreSQL)', () => {
   beforeEach(async () => {
-    await setControlledNodeTargetGroupRedeemReady(db, false);
+    await db.execute(
+      'UPDATE controlled_node_rollout_state SET target_group_redeem_ready = FALSE, updated_at = 0 WHERE id = 1',
+    );
   });
 
   afterEach(async () => {
-    await setControlledNodeTargetGroupRedeemReady(db, false);
+    await db.execute(
+      'UPDATE controlled_node_rollout_state SET target_group_redeem_ready = FALSE, updated_at = 0 WHERE id = 1',
+    );
   });
 
   function buildLegacyReplicaApp(database: Database): Hono {
@@ -5321,9 +5328,60 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
       expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1', [cred.serverId])).toBeNull();
     }
 
-    // Stage B: All replicas upgraded [newReplicaA, newReplicaB] and DB rollout flipped to TRUE
+    // Single-replica explicit deployment configuration (CONTROLLED_NODE_TARGET_GROUP_ENABLED=true while
+    // migration 135 row is still untouched updated_at=0) works out of the box without manual DB flipping.
+    const adminUserId = `adm_${hex(4)}`;
+    await createUser(db, adminUserId);
+    await db.execute('UPDATE users SET is_admin = TRUE WHERE id = $1', [adminUserId]);
+    const adminAuth = await owner(adminUserId);
+
+    const singleReplicaApp = buildApp({
+      serverUrl: 'https://enroll.example.test',
+      controlledNodeTargetGroupEnabled: 'true',
+    });
+    const singleReplicaTeam = `grp_single_${hex(4)}`;
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)`,
+      [singleReplicaTeam, 'Single Replica Team', userId, now],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
+      [singleReplicaTeam, userId, now],
+    );
+    expect((await (await singleReplicaApp.request('/api/enroll/v2/availability', {
+      headers: { authorization: `Bearer ${o.accountToken}` },
+    })).json() as { targetGroupReady: boolean }).targetGroupReady).toBe(true);
+    const singleMint = await singleReplicaApp.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({ version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
+    });
+    expect(singleMint.status).toBe(200);
+    // Clean up single-replica test row before mixed-replica Stage A begins.
+    await db.execute('DELETE FROM controlled_node_enrollments_v2 WHERE owner_user_id = $1', [userId]);
+
+    // Stage B: All replicas upgraded [newReplicaA, newReplicaB], promoted through the real HTTP admin rollout endpoint
+    // (never via a direct test setter). Non-admin users are rejected with 403.
     activePool = [newReplicaA, newReplicaB];
-    await setControlledNodeTargetGroupRedeemReady(db, true);
+    const nonAdminPromote = await singleEntryFetch('https://enroll.example.test/api/admin/rollout/controlled-node-target-group', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${o.accountToken}` },
+      body: JSON.stringify({ ready: true }),
+    });
+    expect(nonAdminPromote.status).toBe(403);
+
+    const adminPromote = await singleEntryFetch('https://enroll.example.test/api/admin/rollout/controlled-node-target-group', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${adminAuth.accountToken}` },
+      body: JSON.stringify({ ready: true }),
+    });
+    expect(adminPromote.status).toBe(200);
+    expect(await adminPromote.json()).toMatchObject({
+      ok: true,
+      targetGroupRedeemReady: true,
+      effectiveReady: true,
+      revokedGroupedTickets: 0,
+    });
 
     const stageBAvail = await singleEntryFetch('https://enroll.example.test/api/enroll/v2/availability', {
       headers: { authorization: `Bearer ${o.accountToken}` },
@@ -5377,5 +5435,205 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     });
     expect(killMint.status).toBe(503);
     expect(await killMint.json()).toEqual({ error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING });
+
+    // Pre-rollback: disable rollout AND revoke already-issued grouped tickets before re-introducing oldReplica.
+    const rollbackRes = await singleEntryFetch('https://enroll.example.test/api/admin/rollout/controlled-node-target-group', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${adminAuth.accountToken}` },
+      body: JSON.stringify({ ready: false, revokeGroupedTickets: true }),
+    });
+    expect(rollbackRes.status).toBe(200);
+    expect(await rollbackRes.json()).toMatchObject({
+      ok: true,
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 1,
+    });
+    // Explicit rollback persists updated_at > 0 so even a single-replica env=true instance stays closed.
+    const postRollbackSingle = await singleReplicaApp.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({ version: 2, teamId: singleReplicaTeam, os: 'linux', arch: 'x64' }),
+    });
+    expect(postRollbackSingle.status).toBe(503);
+    // Previously issued grouped ticket now cleanly fails closed with 401 on oldReplica instead of 500 trigger crash.
+    const oldPostRollbackRedeem = await oldReplica.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        version: 2,
+        enrollToken: groupedBlob.enrollToken,
+        installId: `post-rollback-${hex(4)}`,
+        nodeTokenHash: sha256(hex(32)),
+        hostname: 'rollback-host',
+        os: 'linux',
+        arch: 'x64',
+      }),
+    });
+    expect(oldPostRollbackRedeem.status).toBe(401);
+
+    // Ops CLI parity: migrate-cli target-group-rollout enable restores Stage B cleanly.
+    const cliExit = await runMigrateCli(['target-group-rollout', 'enable', '--json'], {
+      ...process.env,
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+    });
+    expect(cliExit).toBe(0);
+    const cliCheck = await singleEntryFetch('https://enroll.example.test/api/admin/rollout/controlled-node-target-group', {
+      headers: { authorization: `Bearer ${adminAuth.accountToken}` },
+    });
+    expect(cliCheck.status).toBe(200);
+    expect(await cliCheck.json()).toMatchObject({ targetGroupRedeemReady: true, effectiveReady: true });
+  });
+
+  it('recovers INVALID concurrent indexes from an interrupted migration 135 retry so grouped remote_link ON CONFLICT succeeds', async () => {
+    const app = buildApp({ controlledNodeTargetGroupEnabled: 'true' });
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+    const teamId = `grp_idx_recover_${hex(4)}`;
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)`,
+      [teamId, 'Idx Recovery Team', userId, Date.now()],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
+      [teamId, userId, Date.now()],
+    );
+
+    // Drop target indexes and leave idx_enrollments_v2_stable_remote_group_binding genuinely INVALID (indisvalid=false)
+    // via a failed CREATE UNIQUE INDEX CONCURRENTLY over two colliding rows, then delete the colliding duplicate.
+    await db.exec('DROP INDEX IF EXISTS idx_enrollments_v2_stable_remote_group_binding');
+    await db.exec('DROP INDEX IF EXISTS idx_enrollments_v2_target_team_id');
+
+    const dupIds: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const r = await db.queryOne<{ id: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+            encrypted_code, encrypted_ticket, encrypted_group_ticket, delivery,
+            consumed_count, max_consumes, ticket_expires_at, expires_at, reusable,
+            created_at, abi_profile, abi_variants, target_team_id, stable_remote_binding_team_key)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, 'enc', NULL, 'grp-enc', 'remote_link',
+                 0, NULL, NULL, NULL, TRUE, $5, 'modern', '{}'::jsonb, $6, $7)
+         RETURNING id`,
+        [sha256(hex(16)), sha256(hex(16)), userId, sha256(FAKE_BINARY), Date.now(), teamId, teamId],
+      );
+      dupIds.push(r!.id);
+    }
+    await expect(db.exec(
+      `CREATE UNIQUE INDEX CONCURRENTLY idx_enrollments_v2_stable_remote_group_binding
+         ON controlled_node_enrollments_v2
+           (owner_user_id, os, arch, (COALESCE(host_server_id, '')), stable_remote_binding_team_key)
+         WHERE delivery = 'remote_link'
+           AND revoked_at IS NULL
+           AND encrypted_group_ticket IS NOT NULL`,
+    )).rejects.toThrow();
+    await db.execute('DELETE FROM controlled_node_enrollments_v2 WHERE id = ANY($1::uuid[])', [dupIds]);
+
+    const invalidBeforeRetry = await db.queryOne<{ indisvalid: boolean }>(
+      `SELECT i.indisvalid
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname = 'idx_enrollments_v2_stable_remote_group_binding'`,
+    );
+    expect(invalidBeforeRetry).toEqual({ indisvalid: false });
+
+    // Counterexample: plain `IF NOT EXISTS` without invalid-index cleanup leaves ON CONFLICT broken!
+    await expect(db.exec(
+      `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_enrollments_v2_stable_remote_group_binding
+         ON controlled_node_enrollments_v2
+           (owner_user_id, os, arch, (COALESCE(host_server_id, '')), stable_remote_binding_team_key)
+         WHERE delivery = 'remote_link'
+           AND revoked_at IS NULL
+           AND encrypted_group_ticket IS NOT NULL`,
+    )).resolves.toBeUndefined();
+    const brokenMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        teamId,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(brokenMint.status).toBe(500);
+
+    // Retry migration 135 cleanly outside an implicit TX: invalid index is replaced, healthy index keeps intact.
+    const migration135 = await readFile(
+      new URL('../src/db/migrations/135_controlled_node_unlimited_install_cmd_and_target_group.sql', import.meta.url),
+      'utf8',
+    );
+    for (const stmt of splitSqlStatements(migration135)) {
+      await db.exec(stmt.raw);
+    }
+
+    const recovered = await db.query<{ relname: string; indisvalid: boolean }>(
+      `SELECT c.relname, i.indisvalid
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname IN ('idx_enrollments_v2_stable_remote_group_binding', 'idx_enrollments_v2_target_team_id')
+        ORDER BY c.relname`,
+    );
+    expect(recovered).toEqual([
+      { relname: 'idx_enrollments_v2_stable_remote_group_binding', indisvalid: true },
+      { relname: 'idx_enrollments_v2_target_team_id', indisvalid: true },
+    ]);
+
+    const healthyOidBefore = await db.queryOne<{ oid: string }>(
+      `SELECT c.oid::text AS oid
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname = 'idx_enrollments_v2_stable_remote_group_binding'`,
+    );
+    // Rerun a second time when healthy -> existing healthy index OID stays untouched!
+    for (const stmt of splitSqlStatements(migration135)) {
+      await db.exec(stmt.raw);
+    }
+    const healthyOidAfter = await db.queryOne<{ oid: string }>(
+      `SELECT c.oid::text AS oid
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname = 'idx_enrollments_v2_stable_remote_group_binding'`,
+    );
+    expect(healthyOidAfter).toEqual(healthyOidBefore);
+
+    // Real grouped remote_link ON CONFLICT now succeeds and conflict-reuses identically!
+    const mint1 = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        teamId,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(mint1.status).toBe(200);
+    const body1 = await mint1.json() as { ticketId: string; ticket: string };
+
+    const mint2 = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        teamId,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(mint2.status).toBe(200);
+    const body2 = await mint2.json() as { ticketId: string; ticket: string };
+    expect(body2).toEqual(body1);
   });
 });

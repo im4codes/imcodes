@@ -51,6 +51,30 @@ ALTER TABLE controlled_node_enrollments_v2
 ALTER TABLE controlled_node_enrollments_v2
   VALIDATE CONSTRAINT controlled_node_enrollments_v2_stable_ticket_shape;
 
+-- If a prior interrupted `CREATE INDEX CONCURRENTLY` left either index INVALID in
+-- pg_index, `CREATE INDEX CONCURRENTLY IF NOT EXISTS` would skip by name and leave
+-- ON CONFLICT / queries broken on retry. Drop only INVALID indexes here so healthy
+-- indexes stay intact while interrupted retries recover cleanly.
+DO $$
+DECLARE
+  idx RECORD;
+BEGIN
+  FOR idx IN
+    SELECT n.nspname, c.relname
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = current_schema()
+       AND c.relname IN (
+         'idx_enrollments_v2_stable_remote_group_binding',
+         'idx_enrollments_v2_target_team_id'
+       )
+       AND NOT i.indisvalid
+  LOOP
+    EXECUTE format('DROP INDEX IF EXISTS %I.%I', idx.nspname, idx.relname);
+  END LOOP;
+END $$;
+
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_enrollments_v2_stable_remote_group_binding
   ON controlled_node_enrollments_v2
     (owner_user_id, os, arch, (COALESCE(host_server_id, '')), stable_remote_binding_team_key)

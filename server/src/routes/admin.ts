@@ -16,6 +16,8 @@ import {
   countActiveAdmins,
   getAllSettings,
   setSetting,
+  getControlledNodeTargetGroupRolloutStatus,
+  setControlledNodeTargetGroupRolloutState,
 } from '../db/queries.js';
 import { logAudit } from '../security/audit.js';
 import { requireAuth } from '../security/authorization.js';
@@ -363,4 +365,45 @@ adminRoutes.post('/email/test', async (c) => {
     }
     return c.json({ error: 'email_send_failed', message: 'Failed to send test email' }, 502);
   }
+});
+
+// ── Controlled-node grouped enrollment rollout control ─────────────────────
+
+const controlledNodeRolloutSchema = z.object({
+  ready: z.boolean(),
+  revokeGroupedTickets: z.boolean().optional(),
+}).strict();
+
+adminRoutes.get('/rollout/controlled-node-target-group', async (c) => {
+  const status = await getControlledNodeTargetGroupRolloutStatus(c.env.DB, c.env);
+  return c.json(status);
+});
+
+adminRoutes.put('/rollout/controlled-node-target-group', async (c) => {
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = controlledNodeRolloutSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+  const result = await setControlledNodeTargetGroupRolloutState(c.env.DB, {
+    ready: parsed.data.ready,
+    revokeGroupedTickets: parsed.data.revokeGroupedTickets === true,
+    env: c.env,
+  });
+  const ip = c.get('clientIp' as never) as string ?? 'unknown';
+  await logAudit(
+    {
+      userId: c.get('adminUserId' as never) as string,
+      action: 'admin.rollout.controlled_node_target_group',
+      ip,
+      details: {
+        ready: result.targetGroupRedeemReady,
+        effectiveReady: result.effectiveReady,
+        revokedGroupedTickets: result.revokedGroupedTickets,
+        activeGroupedTickets: result.activeGroupedTickets,
+      },
+    },
+    c.env.DB,
+  );
+  return c.json({ ok: true, ...result });
 });

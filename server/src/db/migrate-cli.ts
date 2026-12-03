@@ -7,11 +7,16 @@
  *   migrate up [--json] [--applied-by=<actor>]
  *   migrate verify [--json]
  *   migrate mark-resolved <name> [--json] [--applied-by=<actor>]
+ *   migrate target-group-rollout <status|enable|disable> [--revoke-grouped-tickets] [--json]
  */
 
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDatabase } from './client.js';
+import {
+  getControlledNodeTargetGroupRolloutStatus,
+  setControlledNodeTargetGroupRolloutState,
+} from './queries.js';
 import {
   dedupeMigrationDirs,
   inspectMigrations,
@@ -30,6 +35,7 @@ interface ParsedCliArgs {
   extraDirs: string[];
   requireEnterpriseMigrations?: boolean;
   appliedBy?: string;
+  revokeGroupedTickets?: boolean;
 }
 
 export function parseMigrateCliArgs(argv: string[]): ParsedCliArgs {
@@ -40,6 +46,7 @@ export function parseMigrateCliArgs(argv: string[]): ParsedCliArgs {
   const extraDirs: string[] = [];
   let requireEnterpriseMigrations: boolean | undefined;
   let appliedBy: string | undefined;
+  let revokeGroupedTickets: boolean | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -47,6 +54,8 @@ export function parseMigrateCliArgs(argv: string[]): ParsedCliArgs {
       json = true;
     } else if (arg === '--require-enterprise') {
       requireEnterpriseMigrations = true;
+    } else if (arg === '--revoke-grouped-tickets') {
+      revokeGroupedTickets = true;
     } else if (arg.startsWith('--public-dir=')) {
       publicDir = arg.slice('--public-dir='.length);
     } else if (arg.startsWith('--enterprise-dir=')) {
@@ -70,6 +79,7 @@ export function parseMigrateCliArgs(argv: string[]): ParsedCliArgs {
     extraDirs,
     requireEnterpriseMigrations,
     appliedBy,
+    ...(revokeGroupedTickets ? { revokeGroupedTickets } : {}),
   };
 }
 
@@ -112,9 +122,9 @@ export async function runMigrateCli(
 ): Promise<number> {
   const parsed = parseMigrateCliArgs(argv);
   const command = parsed.command;
-  if (!command || !['status', 'plan', 'up', 'verify', 'mark-resolved'].includes(command)) {
+  if (!command || !['status', 'plan', 'up', 'verify', 'mark-resolved', 'target-group-rollout'].includes(command)) {
     process.stderr.write(
-      'Usage: migrate <status|plan|up|verify|mark-resolved <name>> [--json] [--public-dir=...] [--enterprise-dir=...] [--require-enterprise] [--applied-by=...]\n',
+      'Usage: migrate <status|plan|up|verify|mark-resolved <name>|target-group-rollout <status|enable|disable>> [--revoke-grouped-tickets] [--json] [--public-dir=...] [--enterprise-dir=...] [--require-enterprise] [--applied-by=...]\n',
     );
     return 1;
   }
@@ -174,6 +184,33 @@ export async function runMigrateCli(
       const result = await verifyMigrationsUpToDate(db, options);
       writeOutput(parsed.json, { ok: true, ...result }, [
         `OK: ${result.appliedCount} migration(s) applied, 0 pending, 0 dirty, 0 drifted`,
+      ]);
+      return 0;
+    }
+
+    if (command === 'target-group-rollout') {
+      const action = parsed.positional[0];
+      if (!action || !['status', 'enable', 'disable'].includes(action)) {
+        process.stderr.write(
+          'Usage: migrate target-group-rollout <status|enable|disable> [--revoke-grouped-tickets] [--json]\n',
+        );
+        return 1;
+      }
+      if (action === 'status') {
+        const status = await getControlledNodeTargetGroupRolloutStatus(db, env);
+        writeOutput(parsed.json, status, [
+          `targetGroupRedeemReady=${status.targetGroupRedeemReady} effectiveReady=${status.effectiveReady} activeGroupedTickets=${status.activeGroupedTickets} updatedAt=${status.updatedAt}`,
+        ]);
+        return 0;
+      }
+      const ready = action === 'enable';
+      const result = await setControlledNodeTargetGroupRolloutState(db, {
+        ready,
+        revokeGroupedTickets: !ready && parsed.revokeGroupedTickets === true,
+        env,
+      });
+      writeOutput(parsed.json, { ok: true, ...result }, [
+        `targetGroupRedeemReady=${result.targetGroupRedeemReady} effectiveReady=${result.effectiveReady} revokedGroupedTickets=${result.revokedGroupedTickets} activeGroupedTickets=${result.activeGroupedTickets}`,
       ]);
       return 0;
     }

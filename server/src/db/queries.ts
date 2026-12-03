@@ -2566,10 +2566,27 @@ export async function withTransaction<T>(db: Database, fn: (tx: Database) => Pro
     : fn(db);
 }
 
+export interface ControlledNodeTargetGroupRolloutStatus {
+  targetGroupRedeemReady: boolean;
+  effectiveReady: boolean;
+  updatedAt: number;
+  activeGroupedTickets: number;
+}
+
+export interface SetControlledNodeTargetGroupRolloutResult extends ControlledNodeTargetGroupRolloutStatus {
+  revokedGroupedTickets: number;
+}
+
 /**
  * Shared rollout gate for grouped controlled-node enrollment tickets (`target_team_id`).
- * Remains false until all redeem replicas support `target_team_id` (`target_group_redeem_ready = TRUE`),
- * keeping ungrouped installs compatible across mixed-version rolling deploys.
+ *
+ * Precedence:
+ * 1. Explicit kill-switch `CONTROLLED_NODE_TARGET_GROUP_ENABLED=false|0` -> always false.
+ * 2. DB row `target_group_redeem_ready = TRUE` -> true across all upgraded replicas.
+ * 3. Untouched migration row (`updated_at = 0`) + explicit single-replica opt-in
+ *    `CONTROLLED_NODE_TARGET_GROUP_ENABLED=true|1` -> true out-of-the-box for single-instance deploys.
+ * 4. Otherwise (default multi-replica rollout before Stage B, or after an explicit rollback
+ *    sets `target_group_redeem_ready = FALSE` with `updated_at > 0`) -> false.
  */
 export async function isControlledNodeTargetGroupRedeemReady(
   db: Database,
@@ -2577,10 +2594,77 @@ export async function isControlledNodeTargetGroupRedeemReady(
 ): Promise<boolean> {
   const flag = env?.CONTROLLED_NODE_TARGET_GROUP_ENABLED?.trim().toLowerCase();
   if (flag === 'false' || flag === '0') return false;
-  const row = await db.queryOne<{ target_group_redeem_ready: boolean }>(
-    'SELECT target_group_redeem_ready FROM controlled_node_rollout_state WHERE id = 1',
+  const row = await db.queryOne<{ target_group_redeem_ready: boolean; updated_at: number | string }>(
+    'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1',
   );
-  return row?.target_group_redeem_ready === true;
+  if (row?.target_group_redeem_ready === true) return true;
+  if (Number(row?.updated_at ?? 0) === 0 && (flag === 'true' || flag === '1')) {
+    return true;
+  }
+  return false;
+}
+
+export async function getControlledNodeTargetGroupRolloutStatus(
+  db: Database,
+  env?: { CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string },
+): Promise<ControlledNodeTargetGroupRolloutStatus> {
+  const row = await db.queryOne<{ target_group_redeem_ready: boolean; updated_at: number | string }>(
+    'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1',
+  );
+  const countRow = await db.queryOne<{ count: number | string }>(
+    `SELECT COUNT(*)::int AS count
+       FROM controlled_node_enrollments_v2
+      WHERE target_team_id IS NOT NULL
+        AND revoked_at IS NULL`,
+  );
+  const effectiveReady = await isControlledNodeTargetGroupRedeemReady(db, env);
+  return {
+    targetGroupRedeemReady: row?.target_group_redeem_ready === true,
+    effectiveReady,
+    updatedAt: Number(row?.updated_at ?? 0),
+    activeGroupedTickets: Number(countRow?.count ?? 0),
+  };
+}
+
+export async function setControlledNodeTargetGroupRolloutState(
+  db: Database,
+  params: {
+    ready: boolean;
+    revokeGroupedTickets?: boolean;
+    now?: number;
+    env?: { CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string };
+  },
+): Promise<SetControlledNodeTargetGroupRolloutResult> {
+  // Always record updated_at >= 1 so an explicit enable/rollback distinguishes operator
+  // intent from the untouched migration 135 default row (updated_at = 0).
+  const now = Math.max(1, params.now ?? Date.now());
+  return withTransaction(db, async (tx) => {
+    await tx.execute(
+      `INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
+       VALUES (1, $1, $2)
+       ON CONFLICT (id) DO UPDATE
+         SET target_group_redeem_ready = EXCLUDED.target_group_redeem_ready,
+             updated_at = EXCLUDED.updated_at`,
+      [params.ready, now],
+    );
+    let revokedGroupedTickets = 0;
+    if (!params.ready && params.revokeGroupedTickets) {
+      const revoked = await tx.query<{ id: string }>(
+        `UPDATE controlled_node_enrollments_v2
+            SET revoked_at = $1
+          WHERE target_team_id IS NOT NULL
+            AND revoked_at IS NULL
+          RETURNING id`,
+        [now],
+      );
+      revokedGroupedTickets = revoked.length;
+    }
+    const status = await getControlledNodeTargetGroupRolloutStatus(tx, params.env);
+    return {
+      ...status,
+      revokedGroupedTickets,
+    };
+  });
 }
 
 export async function setControlledNodeTargetGroupRedeemReady(
@@ -2588,12 +2672,5 @@ export async function setControlledNodeTargetGroupRedeemReady(
   ready: boolean,
   now = Date.now(),
 ): Promise<void> {
-  await db.execute(
-    `INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
-     VALUES (1, $1, $2)
-     ON CONFLICT (id) DO UPDATE
-       SET target_group_redeem_ready = EXCLUDED.target_group_redeem_ready,
-           updated_at = EXCLUDED.updated_at`,
-    [ready, now],
-  );
+  await setControlledNodeTargetGroupRolloutState(db, { ready, now });
 }

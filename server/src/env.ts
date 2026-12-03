@@ -69,7 +69,12 @@ export interface EnvConfig {
   S3_ADDRESSING_STYLE?: string;
   /** Two-stage legacy lock rollout flag: must be 'true' (with wopi_db_locks_ready=true) before AI /ops writes activate. */
   CLOUD_DOC_AI_WRITES_ENABLED?: string;
-  /** Optional kill-switch ('false' / '0') for controlled-node target-group ticket minting once DB rollout state is ready. */
+  /**
+   * Controlled-node target-group rollout control:
+   * - `'false'` / `'0'`: force-disable grouped minting on this instance.
+   * - `'true'` / `'1'`: single-replica deployment setting; enables grouped minting before DB rollout flip unless explicitly rolled back.
+   * - Unset (multi-replica rolling deploys): follows persistent `controlled_node_rollout_state.target_group_redeem_ready`.
+   */
   CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string;
   /** Phase 2 container preflight gate proving Collabora Calc pre-mutation sheet/cell targeting + X-COOL-WOPI-ExtendedData. */
   COLLABORA_CALC_L2_VERIFIED?: string;

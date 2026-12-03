@@ -631,6 +631,24 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       requireEnterpriseMigrations: undefined,
       appliedBy: 'ops@deploy',
     });
+
+    expect(
+      parseMigrateCliArgs([
+        'target-group-rollout',
+        'disable',
+        '--revoke-grouped-tickets',
+        '--json',
+      ]),
+    ).toEqual({
+      command: 'target-group-rollout',
+      positional: ['disable'],
+      json: true,
+      publicDir: undefined,
+      extraDirs: [],
+      requireEnterpriseMigrations: undefined,
+      appliedBy: undefined,
+      revokeGroupedTickets: true,
+    });
   });
 
   it('deduplicates equivalent enterprise migration dirs while still failing closed on distinct collisions and invalid dirs', async () => {

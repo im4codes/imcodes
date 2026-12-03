@@ -48,6 +48,9 @@ services:
       # every image replacement.
       IMCODES_NODE_EXE_VERSION_DIR: /var/lib/imcodes/node-exe-versions
       IMCODES_CLOUD_DOCS_DIR: /var/lib/imcodes/cloud-docs
+      # Single-instance Compose default enables controlled-node group auto-assignment once migrated.
+      # Multi-replica deployments should leave this unset during rolling updates and activate via admin/CLI after old replicas exit.
+      CONTROLLED_NODE_TARGET_GROUP_ENABLED: "${CONTROLLED_NODE_TARGET_GROUP_ENABLED:-true}"
       # Other public https origins of THIS deployment (a proxy domain next to DOMAIN), comma separated. Controlled nodes
       # learn them from their authenticated connection and fall back to them when the address they were enrolled with is
       # blocked. A node sends its credential to every listed origin it connects to, so every listed origin MUST reach this
