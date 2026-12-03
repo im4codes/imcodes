@@ -718,6 +718,58 @@ describe('auth nonce exchange API', () => {
       transport_config: { supervision: { enabled: false } },
     });
     expect(JSON.parse(String(requests[4].body))).toEqual({ ids: ['sub-2', 'sub-1'] });
+    expect(JSON.parse(String(requests[1].body))).not.toHaveProperty('auto_bootstrap');
+    expect(JSON.parse(String(requests[1].body))).not.toHaveProperty('autoBootstrap');
+  });
+
+  it('maps autoBootstrap to auto_bootstrap on createSubSession and preserves reused responses', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      id: 'sub-existing',
+      sessionName: 'deck_sub_sub-existing',
+      reused: true,
+      subSession: {
+        id: 'sub-existing',
+        server_id: 'srv-1',
+        type: 'codex-sdk',
+        runtime_type: 'transport',
+        provider_id: 'codex-sdk',
+        provider_session_id: null,
+        shell_bin: null,
+        cwd: null,
+        label: 'Existing',
+        closed_at: null,
+        created_at: 1,
+        updated_at: 2,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_proj_brain',
+        description: null,
+        cc_preset_id: null,
+        requested_model: null,
+        active_model: null,
+        effort: null,
+        transport_config: null,
+      },
+    }));
+
+    const { createSubSession } = await import('../src/api.js');
+    const result = await createSubSession('srv-1', {
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+      autoBootstrap: true,
+    });
+
+    const payload = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit | undefined)?.body));
+    expect(payload.auto_bootstrap).toBe(true);
+    expect(payload).not.toHaveProperty('autoBootstrap');
+    expect(result).toMatchObject({
+      id: 'sub-existing',
+      sessionName: 'deck_sub_sub-existing',
+      reused: true,
+      subSession: { id: 'sub-existing', type: 'codex-sdk' },
+    });
   });
 
   it('distinguishes failed preference reads from missing values for strict reconciliation', async () => {

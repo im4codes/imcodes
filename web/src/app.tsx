@@ -5717,6 +5717,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     subSessions: rawSubSessions,
     visibleSubSessions: rawVisibleSubSessions,
     loadedServerId,
+    authoritativeLoadedServerId,
     create: createSubSession,
     close: closeSubSession,
     restart: restartSubSession,
@@ -5741,6 +5742,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const subSessionsScopedToServer = Boolean(selectedServerId)
     && loadedServerId === selectedServerId
     && rawSubSessions !== staleSubSessionsSnapshotRef.current;
+  const subSessionsAuthoritativelyLoaded = Boolean(selectedServerId)
+    && (authoritativeLoadedServerId === undefined
+      ? loadedServerId === selectedServerId
+      : authoritativeLoadedServerId === selectedServerId);
   const rawScopedSubSessions = useMemo(
     () => (subSessionsScopedToServer ? rawSubSessions : []),
     [rawSubSessions, subSessionsScopedToServer],
@@ -6793,22 +6798,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const unreadCounts = useUnreadCounts(sessionNames, activeSession, wsRef.current, selectedServerId);
 
   // Auto-create a shell sub-session when switching to a session with none.
-  // Only update the ref after we've acted (created or confirmed existing) —
-  // otherwise a race between activeSession changing and loadedServerId syncing
-  // causes the ref to advance before conditions are met, skipping auto-creation.
+  // Require both server-scoped state and an authoritative fresh sub-session load
+  // (never cached/stale/unhydrated state), and track per-(serverId, activeSession)
+  // handled + in-flight keys to prevent duplicate bootstrap creation.
   const prevActiveSessionRef = useRef<string | null>(null);
+  const inFlightAutoShellKeysRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    const prev = prevActiveSessionRef.current;
     if (selectedShareTarget) return;
-    if (!activeSession || activeSession === prev) return;
-    if (!connected || loadedServerId !== selectedServerId) return;
+    if (!selectedServerId || !activeSession) return;
+    if (!connected || !subSessionsScopedToServer || !subSessionsAuthoritativelyLoaded) return;
     if (!defaultShellPref.loaded) return;
-    // Conditions met — mark this session as handled
-    prevActiveSessionRef.current = activeSession;
+    const autoShellKey = `${selectedServerId}\0${activeSession}`;
+    if (prevActiveSessionRef.current === autoShellKey || inFlightAutoShellKeysRef.current.has(autoShellKey)) return;
+    // Conditions met — mark this (serverId, session) as handled
+    prevActiveSessionRef.current = autoShellKey;
     if (visibleSubSessions.length > 0) return;
+    inFlightAutoShellKeysRef.current.add(autoShellKey);
     const shell = defaultShellPref.value || '/bin/bash';
-    void createSubSession('shell', shell);
-  }, [activeSession, connected, loadedServerId, selectedServerId, selectedShareTarget, visibleSubSessions.length, createSubSession, defaultShellPref.loaded, defaultShellPref.value]);
+    void Promise.resolve(
+      createSubSession('shell', shell, undefined, undefined, { autoBootstrap: true }),
+    ).finally(() => {
+      inFlightAutoShellKeysRef.current.delete(autoShellKey);
+    });
+  }, [activeSession, connected, subSessionsScopedToServer, subSessionsAuthoritativelyLoaded, selectedServerId, selectedShareTarget, visibleSubSessions.length, createSubSession, defaultShellPref.loaded, defaultShellPref.value]);
 
   // Load P2P config — determine which sessions are enabled for P2P tagging
   useEffect(() => {

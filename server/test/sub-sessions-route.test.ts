@@ -473,4 +473,155 @@ describe('sub-session routes', () => {
     expect(await res.json()).toEqual({ error: SESSION_INCOGNITO_UNSUPPORTED });
     expect(createSubSessionMock).not.toHaveBeenCalled();
   });
+
+  it('POST /sub-sessions with auto_bootstrap=true deduplicates concurrent requests per (serverId, parent_session)', async () => {
+    const { getSubSessionsByServer } = await import('../src/db/queries.js');
+    const dbRows: any[] = [];
+    vi.mocked(getSubSessionsByServer).mockImplementation(async () => [...dbRows]);
+    createSubSessionMock.mockImplementation(async (_db, id, serverId, type, shellBin, cwd, label, ccId, gemId, parentSession) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const row = {
+        id,
+        server_id: serverId,
+        type,
+        shell_bin: shellBin ?? null,
+        cwd: cwd ?? null,
+        label: label ?? null,
+        closed_at: null,
+        cc_session_id: ccId ?? null,
+        gemini_session_id: gemId ?? null,
+        parent_session: parentSession ?? null,
+        sort_order: null,
+        runtime_type: 'process',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+        cc_preset_id: null,
+        requested_model: null,
+        active_model: null,
+        effort: null,
+        transport_config: {},
+      };
+      dbRows.push(row);
+      return row;
+    });
+
+    const requests = Array.from({ length: 5 }, (_, idx) => app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: `Sh${idx + 1}`,
+        parent_session: 'deck_prod_brain',
+        auto_bootstrap: true,
+      }),
+    }));
+
+    const responses = await Promise.all(requests);
+    const statuses = responses.map((r) => r.status).sort();
+    const bodies = await Promise.all(responses.map((r) => r.json() as Promise<any>));
+
+    expect(createSubSessionMock).toHaveBeenCalledTimes(1);
+    expect(statuses).toEqual([200, 200, 200, 200, 201]);
+    expect(new Set(bodies.map((b) => b.id)).size).toBe(1);
+    expect(bodies.filter((b) => b.reused === true)).toHaveLength(4);
+    expect(dbRows).toHaveLength(1);
+  });
+
+  it('POST /sub-sessions with auto_bootstrap=true returns existing open non-shell or nested sub-session without creating a shell, while closed rows do not block', async () => {
+    const { getSubSessionsByServer } = await import('../src/db/queries.js');
+    vi.mocked(getSubSessionsByServer).mockResolvedValueOnce([
+      {
+        id: 'closed11',
+        server_id: 'srv1',
+        type: 'shell',
+        parent_session: 'deck_prod_brain',
+        closed_at: Date.now() - 1000,
+      } as any,
+      {
+        id: 'worker22',
+        server_id: 'srv1',
+        type: 'codex-sdk',
+        parent_session: 'deck_prod_brain',
+        closed_at: null,
+      } as any,
+    ]);
+
+    const res = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_prod_brain',
+        auto_bootstrap: true,
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      id: 'worker22',
+      sessionName: 'deck_sub_worker22',
+      reused: true,
+      subSession: { id: 'worker22', type: 'codex-sdk' },
+    });
+    expect(createSubSessionMock).not.toHaveBeenCalled();
+
+    // Closed-only history allows bootstrap creation
+    vi.mocked(getSubSessionsByServer).mockResolvedValueOnce([
+      {
+        id: 'closed11',
+        server_id: 'srv1',
+        type: 'shell',
+        parent_session: 'deck_prod_brain',
+        closed_at: Date.now() - 1000,
+      } as any,
+    ]);
+    const resAfterClose = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_prod_brain',
+        auto_bootstrap: true,
+      }),
+    });
+    expect(resAfterClose.status).toBe(201);
+    expect(createSubSessionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('POST /sub-sessions without auto_bootstrap=true still creates Sh2/Sh3 normally alongside existing sub-sessions', async () => {
+    const { getSubSessionsByServer } = await import('../src/db/queries.js');
+    vi.mocked(getSubSessionsByServer).mockResolvedValue([
+      {
+        id: 'sh1exist',
+        server_id: 'srv1',
+        type: 'shell',
+        parent_session: 'deck_prod_brain',
+        closed_at: null,
+      } as any,
+    ]);
+
+    const res = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh2',
+        parent_session: 'deck_prod_brain',
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    const body = await res.json() as any;
+    expect(body.reused).toBeUndefined();
+    expect(createSubSessionMock).toHaveBeenCalledTimes(1);
+  });
 });

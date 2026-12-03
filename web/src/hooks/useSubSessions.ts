@@ -166,6 +166,7 @@ export function useSubSessions(
 ) {
   const [subSessions, setSubSessionsRaw] = useState<SubSession[]>([]);
   const [loadedServerId, setLoadedServerId] = useState<string | null>(null);
+  const [authoritativeLoadedServerId, setAuthoritativeLoadedServerId] = useState<string | null>(null);
   const loadedServerIdRef = useRef<string | null>(loadedServerId);
   loadedServerIdRef.current = loadedServerId;
   const rebuiltRef = useRef(false);
@@ -236,6 +237,7 @@ export function useSubSessions(
       loadedServerIdRef.current = null;
       setSubSessionsRaw([]);
       setLoadedServerId(null);
+      setAuthoritativeLoadedServerId(null);
       return;
     }
     if (disableHttpLoad) {
@@ -257,11 +259,13 @@ export function useSubSessions(
       loadedGenRef.current = gen;
       loadedServerIdRef.current = serverId;
       setLoadedServerId(serverId);
+      setAuthoritativeLoadedServerId(shared ? serverId : null);
       rebuiltRef.current = false;
       return;
     }
     const savedIncognito = incognitoByServerRef.current.get(serverId) ?? [];
     if (serverChanged) {
+      setAuthoritativeLoadedServerId(null);
       const cached = cachedByServerRef.current.get(serverId);
       if (cached) {
         const nonIncognito = cached.filter((s) => !s.incognito);
@@ -279,9 +283,11 @@ export function useSubSessions(
       }
     }
     if (!connected) {
+      setAuthoritativeLoadedServerId(null);
       rebuiltRef.current = false;
       return;
     }
+    setAuthoritativeLoadedServerId(null);
     rebuiltRef.current = false;
     const gen = ++loadGenRef.current;
     let attempt = 0;
@@ -306,6 +312,7 @@ export function useSubSessions(
           }, serverId, true);
           loadedServerIdRef.current = serverId;
           setLoadedServerId(serverId);
+          setAuthoritativeLoadedServerId(serverId);
         })
         .catch((err) => {
           if (gen !== loadGenRef.current) return;
@@ -366,6 +373,7 @@ export function useSubSessions(
     setSubSessionsRaw(items);
     loadedServerIdRef.current = serverIdForShare;
     setLoadedServerId(serverIdForShare);
+    setAuthoritativeLoadedServerId(serverIdForShare);
   }, []);
 
   // Rebuild all when daemon connects (once per connection)
@@ -930,6 +938,10 @@ export function useSubSessions(
       const requestedModel = (extra?.requestedModel as string | undefined) ?? (extra?.model as string | undefined);
       const transportConfig = extra?.transportConfig as Record<string, unknown> | undefined;
       const incognito = extra?.incognito === true;
+      const autoBootstrap = extra?.autoBootstrap === true;
+      const wsExtras = extra
+        ? Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'autoBootstrap'))
+        : undefined;
       const res = await apiCreate(serverId, {
         type,
         shellBin,
@@ -944,7 +956,22 @@ export function useSubSessions(
         effort: (extra?.thinking as SubSession['effort'] | undefined) ?? null,
         transportConfig: transportConfig ?? null,
         ...(incognito ? { incognito: true } : {}),
+        ...(autoBootstrap ? { autoBootstrap: true } : {}),
       });
+      if (res.reused === true) {
+        const reusedType = res.subSession.type || type;
+        const reusedSub: SubSession = {
+          ...res.subSession,
+          sessionName: res.sessionName,
+          runtimeType: res.subSession.runtimeType ?? getSessionRuntimeType(reusedType),
+          providerId: res.subSession.providerId ?? (getSessionRuntimeType(reusedType) === 'transport' ? reusedType : null),
+          state: 'unknown',
+          ...(res.subSession.incognito === true ? { incognito: true } : {}),
+        };
+        const existingSnapshot = rawSubSessionsSnapshotRef.current.find((s) => s.id === res.id);
+        setSubSessions((prev) => (prev.some((s) => s.id === res.id) ? prev : [...prev, reusedSub]));
+        return existingSnapshot ?? reusedSub;
+      }
       const isPrivate = incognito || res.subSession.incognito === true;
       if (isPrivate && (!ws || !connected)) {
         return null;
@@ -965,7 +992,7 @@ export function useSubSessions(
         transportConfig: res.subSession.transportConfig ?? transportConfig ?? null,
         ...(isPrivate ? { incognito: true } : {}),
       };
-      setSubSessions((prev) => [...prev, sub]);
+      setSubSessions((prev) => (prev.some((s) => s.id === sub.id) ? prev : [...prev, sub]));
       // Ask daemon to start it — transport providers may need extra fields
       // ALL transport agent types (qwen/openclaw/copilot-sdk/cursor-headless/
       // claude-code-sdk/codex-sdk) need the full subsession.start message so the
@@ -983,7 +1010,7 @@ export function useSubSessions(
           cwd,
           ccSessionId,
           parentSession: effectiveParentSession,
-          ...(extra ?? {}),
+          ...(wsExtras ?? {}),
         });
       } else if (extra?.ccPreset || extra?.ccInitPrompt) {
         // Plain claude-code with preset — no transport provider but has CC extras
@@ -994,7 +1021,7 @@ export function useSubSessions(
           cwd,
           ccSessionId,
           parentSession: effectiveParentSession,
-          ...extra,
+          ...(wsExtras ?? {}),
         });
       } else {
         ws?.subSessionStart(sub.id, type, shellBin, cwd, ccSessionId, effectiveParentSession ?? undefined);
@@ -1120,5 +1147,5 @@ export function useSubSessions(
     [],
   );
 
-  return { subSessions, visibleSubSessions, loadedServerId, create, close, restart, rename, updateLocal, hydrateShared, getSnapshotById };
+  return { subSessions, visibleSubSessions, loadedServerId, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, getSnapshotById };
 }

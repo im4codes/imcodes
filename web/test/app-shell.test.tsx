@@ -132,6 +132,8 @@ const {
     subSessions: [] as any[],
     visibleSubSessions: [] as any[],
     loadedServerId: null as string | null,
+    authoritativeLoadedServerId: undefined as string | null | undefined,
+    createMock: null as ((...args: any[]) => Promise<any>) | null,
     enableReactiveHydrateShared: false,
   },
   updateSubLocalMock: vi.fn(),
@@ -381,7 +383,9 @@ vi.mock('../src/hooks/useSubSessions.js', () => ({
     }
     return {
       ...useSubSessionsState,
-      create: vi.fn(async () => null),
+      create: (...args: any[]) => (
+        useSubSessionsState.createMock ? useSubSessionsState.createMock(...args) : Promise.resolve(null)
+      ),
       close: vi.fn(),
       hydrateShared,
       restart: vi.fn(),
@@ -1488,6 +1492,8 @@ beforeEach(() => {
   useSubSessionsState.subSessions = [];
   useSubSessionsState.visibleSubSessions = [];
   useSubSessionsState.loadedServerId = 'srv-1';
+  useSubSessionsState.authoritativeLoadedServerId = undefined;
+  useSubSessionsState.createMock = null;
   useSubSessionsState.enableReactiveHydrateShared = false;
   updateSubLocalMock.mockReset();
   authExpiredState.handler = null;
@@ -4400,6 +4406,96 @@ describe('App shell', () => {
       await expectActive('deck_gamma_brain');
       expect(screen.queryByTestId('subsession-vertical-rail-host')).toBeNull();
       expect(screen.queryByTestId('app-shell-subsession-vertical-rail')).toBeNull();
+    }, 30_000);
+
+    it('gates auto-shell bootstrap on authoritativeLoadedServerId, passes autoBootstrap, and avoids duplicate creates across rerenders and server roundtrips', async () => {
+      seedLogin('srv-1');
+      let resolveCreate!: (val: any) => void;
+      const pendingCreate = new Promise<any>((resolve) => { resolveCreate = resolve; });
+      const createMock = vi.fn().mockReturnValueOnce(pendingCreate);
+      useSubSessionsState.createMock = createMock;
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = null;
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      installApi();
+
+      const { App } = await importApp();
+      const view = render(<App />);
+
+      await expectActive('deck_alpha_brain');
+      const ws1 = await getActiveWsClient();
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      // Optimistic cache hit (loadedServerId === 'srv-1', authoritativeLoadedServerId === null) must NOT auto-create Sh1
+      expect(createMock).not.toHaveBeenCalled();
+
+      // Once authoritative load confirms empty visibleSubSessions on srv-1, auto-bootstrap fires once with autoBootstrap: true
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      view.rerender(<App />);
+      await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+      expect(createMock).toHaveBeenCalledWith('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+
+      // While first auto-create is still in-flight, rerendering App must not duplicate createSubSession
+      view.rerender(<App />);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      resolveCreate(null);
+      await act(async () => { await Promise.resolve(); });
+
+      // Switch to srv-2 (already has an existing worker sub-session -> no auto-create)
+      useSubSessionsState.loadedServerId = 'srv-2';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-2';
+      useSubSessionsState.subSessions = [{
+        id: 'gamma-sub-1',
+        sessionName: 'deck_sub_gamma_1',
+        parentSession: 'deck_gamma_brain',
+        label: 'Cx1',
+        type: 'codex-sdk',
+        state: 'running',
+      }];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+      fireEvent.click(screen.getByText('server-select-srv-2'));
+      await expectActive('deck_gamma_brain');
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(2));
+      const ws2 = await getActiveWsClient();
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      // Switch back to srv-1 with initially stale empty cache (authoritativeLoadedServerId: null), then resolve existing sub-session:
+      // must NOT create a duplicate shell while waiting or after resolving!
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = null;
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      await expectActive('deck_alpha_brain');
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(3));
+      const ws3 = await getActiveWsClient();
+      await act(async () => {
+        ws3.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      useSubSessionsState.subSessions = [{
+        id: 'alpha-sub-1',
+        sessionName: 'deck_sub_alpha_1',
+        parentSession: 'deck_alpha_brain',
+        label: 'Sh1',
+        type: 'shell',
+        state: 'running',
+      }];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+      view.rerender(<App />);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createMock).toHaveBeenCalledTimes(1);
     }, 30_000);
 
     it('closes mobile sidebar and mobile server menu immediately when switching servers on mobile', async () => {

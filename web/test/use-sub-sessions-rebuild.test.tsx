@@ -6,10 +6,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useSubSessions } from '../src/hooks/useSubSessions.js';
 
 const listSubSessions = vi.fn();
+const createSubSessionMock = vi.fn();
 
 vi.mock('../src/api.js', () => ({
   listSubSessions: (...args: any[]) => listSubSessions(...args),
-  createSubSession: vi.fn(),
+  createSubSession: (...args: any[]) => createSubSessionMock(...args),
   patchSubSession: vi.fn(),
 }));
 
@@ -416,7 +417,156 @@ describe('useSubSessions rebuild gating', () => {
       coldView.rerender(<ColdHarness serverId="srv-cold-shared" activeSession="deck_cold_main" disableHttpLoad={true} />);
     });
     expect(coldState.loadedServerId).toBe('srv-cold-shared');
+    expect(coldState.authoritativeLoadedServerId).toBe('srv-cold-shared');
     expect(coldState.subSessions.map((s) => s.id)).toEqual(['cold-1', 'cold-2']);
     expect(coldState.visibleSubSessions.map((s) => s.id)).toEqual(['cold-1', 'cold-2']);
+  });
+
+  it('keeps authoritativeLoadedServerId null across cache hits and unhydrated disableHttpLoad until authoritative load or hydrateShared completes', async () => {
+    const ws = { subSessionRebuildAll: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const srv1Sub = {
+      id: 's1',
+      serverId: 'srv1',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      cwd: null,
+      label: 'Sh1',
+      parentSession: 'deck_srv1_brain',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const srv2Sub = { ...srv1Sub, id: 's2', serverId: 'srv2', parentSession: 'deck_srv2_brain' };
+    listSubSessions
+      .mockResolvedValueOnce([srv1Sub])
+      .mockResolvedValueOnce([srv2Sub]);
+
+    let state!: ReturnType<typeof useSubSessions>;
+    function Harness(props: { serverId: string | null; activeSession: string | null; disableHttpLoad?: boolean }) {
+      state = useSubSessions(props.serverId, ws, true, props.activeSession, props.disableHttpLoad ?? false);
+      return null;
+    }
+
+    const view = render(<Harness serverId="srv1" activeSession="deck_srv1_brain" />);
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srv1'));
+
+    // Switching to srv2 clears authoritativeLoadedServerId until srv2 resolves
+    view.rerender(<Harness serverId="srv2" activeSession="deck_srv2_brain" />);
+    expect(state.authoritativeLoadedServerId).toBeNull();
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srv2'));
+
+    // Switching back to cached srv1 restores loadedServerId optimistically,
+    // while authoritativeLoadedServerId stays null until fresh listSubSessions('srv1') resolves
+    const pendingRefresh = deferred<any[]>();
+    listSubSessions.mockReturnValueOnce(pendingRefresh.promise);
+    view.rerender(<Harness serverId="srv1" activeSession="deck_srv1_brain" />);
+    expect(state.loadedServerId).toBe('srv1');
+    expect(state.authoritativeLoadedServerId).toBeNull();
+
+    pendingRefresh.resolve([srv1Sub]);
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srv1'));
+
+    // Entering unhydrated shared mode (disableHttpLoad=true) leaves authoritativeLoadedServerId null until hydrateShared runs
+    view.rerender(<Harness serverId="srv-share-unhydrated" activeSession="deck_shared_main" disableHttpLoad={true} />);
+    expect(state.loadedServerId).toBe('srv-share-unhydrated');
+    expect(state.authoritativeLoadedServerId).toBeNull();
+
+    act(() => {
+      state.hydrateShared('srv-share-unhydrated', []);
+    });
+    expect(state.authoritativeLoadedServerId).toBe('srv-share-unhydrated');
+  });
+
+  it('reconciles reused auto-bootstrap responses without duplicate state or subsession.start, while passing autoBootstrap cleanly', async () => {
+    const ws = {
+      subSessionRebuildAll: vi.fn(),
+      subSessionStart: vi.fn(),
+      send: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    const existingWorker = {
+      id: 'wk1',
+      serverId: 'srv1',
+      type: 'codex-sdk',
+      runtimeType: 'transport' as const,
+      providerId: 'codex-sdk',
+      providerSessionId: null,
+      shellBin: null,
+      cwd: '/tmp/proj',
+      label: 'Cx1',
+      closedAt: null,
+      parentSession: 'deck_srv1_brain',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    listSubSessions.mockResolvedValueOnce([existingWorker]);
+
+    let state!: ReturnType<typeof useSubSessions>;
+    function Harness() {
+      state = useSubSessions('srv1', ws, true, 'deck_srv1_brain', false);
+      return null;
+    }
+
+    render(<Harness />);
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srv1'));
+
+    // Case 1: server returns reused=true for an already-known sub-session -> no duplicate row, no subsession.start
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'wk1',
+      sessionName: 'deck_sub_wk1',
+      reused: true,
+      subSession: existingWorker,
+    });
+    let resExisting: Awaited<ReturnType<typeof state.create>> = null;
+    await act(async () => {
+      resExisting = await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+    });
+    expect(createSubSessionMock).toHaveBeenLastCalledWith('srv1', expect.objectContaining({
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_srv1_brain',
+      autoBootstrap: true,
+    }));
+    expect(resExisting?.id).toBe('wk1');
+    expect(state.subSessions.map((s) => s.id)).toEqual(['wk1']);
+    expect(ws.subSessionStart).not.toHaveBeenCalled();
+    expect(ws.send).not.toHaveBeenCalled();
+
+    // Case 2: server returns reused=true for an existing row not yet in client state -> inserts once without starting
+    const remoteShell = {
+      id: 'sh9',
+      serverId: 'srv1',
+      type: 'shell',
+      runtimeType: 'process' as const,
+      providerId: null,
+      providerSessionId: null,
+      shellBin: '/bin/bash',
+      cwd: null,
+      label: 'Sh1',
+      closedAt: null,
+      parentSession: 'deck_srv1_brain',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'sh9',
+      sessionName: 'deck_sub_sh9',
+      reused: true,
+      subSession: remoteShell,
+    });
+    await act(async () => state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true }));
+    expect(state.subSessions.map((s) => s.id)).toEqual(['wk1', 'sh9']);
+    expect(ws.subSessionStart).not.toHaveBeenCalled();
+    expect(ws.send).not.toHaveBeenCalled();
+
+    // Case 3: manual create (no autoBootstrap) calls ws.subSessionStart normally
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'sh10',
+      sessionName: 'deck_sub_sh10',
+      subSession: { ...remoteShell, id: 'sh10', label: 'Sh2' },
+    });
+    await act(async () => state.create('shell', '/bin/bash'));
+    expect(createSubSessionMock).toHaveBeenLastCalledWith('srv1', expect.not.objectContaining({ autoBootstrap: true }));
+    expect(ws.subSessionStart).toHaveBeenCalledTimes(1);
+    expect(ws.subSessionStart).toHaveBeenCalledWith('sh10', 'shell', '/bin/bash', undefined, undefined, 'deck_srv1_brain');
   });
 });

@@ -2361,9 +2361,11 @@ export async function createSubSession(
     effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null;
     transportConfig?: Record<string, unknown> | null;
     incognito?: boolean;
+    autoBootstrap?: boolean;
   },
-): Promise<{ id: string; sessionName: string; subSession: SubSessionData }> {
-  const res = await apiFetch<{ id: string; sessionName: string; subSession: {
+): Promise<{ id: string; sessionName: string; subSession: SubSessionData; reused?: boolean }> {
+  const { autoBootstrap, ...wireBody } = body;
+  const res = await apiFetch<{ id: string; sessionName: string; reused?: boolean; subSession: {
     id: string; server_id: string; type: string; shell_bin: string | null;
     runtime_type: 'process' | 'transport' | null; provider_id: string | null; provider_session_id: string | null;
     cwd: string | null; label: string | null; closed_at: number | null;
@@ -2375,20 +2377,22 @@ export async function createSubSession(
   } }>(`/api/server/${serverId}/sub-sessions`, {
     method: 'POST',
     body: JSON.stringify({
-      ...body,
-      cc_session_id: body.ccSessionId ?? null,
-      parent_session: body.parentSession ?? null,
-      cc_preset_id: body.ccPresetId ?? null,
-      requested_model: body.requestedModel ?? null,
-      active_model: body.activeModel ?? null,
-      effort: body.effort ?? null,
-      transport_config: body.transportConfig ?? null,
+      ...wireBody,
+      cc_session_id: wireBody.ccSessionId ?? null,
+      parent_session: wireBody.parentSession ?? null,
+      cc_preset_id: wireBody.ccPresetId ?? null,
+      requested_model: wireBody.requestedModel ?? null,
+      active_model: wireBody.activeModel ?? null,
+      effort: wireBody.effort ?? null,
+      transport_config: wireBody.transportConfig ?? null,
+      ...(autoBootstrap === true ? { auto_bootstrap: true } : {}),
     }),
   });
   const s = res.subSession;
   return {
     id: res.id,
     sessionName: res.sessionName,
+    ...(res.reused === true ? { reused: true } : {}),
     subSession: {
       id: s.id, serverId: s.server_id, type: s.type,
       runtimeType: s.runtime_type, providerId: s.provider_id, providerSessionId: s.provider_session_id,

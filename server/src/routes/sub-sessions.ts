@@ -33,6 +33,58 @@ import {
 
 export const subSessionRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 type SubSessionRouteContext = Context<{ Bindings: Env; Variables: { userId: string; role: string } }>;
+type SubSessionRow = Awaited<ReturnType<typeof getSubSessionsByServer>>[number];
+
+const autoBootstrapLocks = new Map<string, Promise<unknown>>();
+
+async function withAutoBootstrapLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = autoBootstrapLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.catch(() => undefined).then(() => current);
+  autoBootstrapLocks.set(lockKey, tail);
+  try {
+    await prev.catch(() => undefined);
+    return await fn();
+  } finally {
+    release();
+    if (autoBootstrapLocks.get(lockKey) === tail) {
+      autoBootstrapLocks.delete(lockKey);
+    }
+  }
+}
+
+function findExistingOpenSubSessionForParent(
+  subSessions: SubSessionRow[],
+  parentSession: string,
+): SubSessionRow | null {
+  const bySessionName = new Map<string, SubSessionRow>();
+  const byId = new Map<string, SubSessionRow>();
+  for (const sub of subSessions) {
+    bySessionName.set(`deck_sub_${sub.id}`, sub);
+    byId.set(sub.id, sub);
+  }
+  const isUnderParent = (sub: SubSessionRow): boolean => {
+    if (sub.parent_session === parentSession) return true;
+    if (!sub.parent_session) return false;
+    const visited = new Set<string>();
+    let cur: SubSessionRow | undefined = sub;
+    while (cur) {
+      const parent: string | null | undefined = cur.parent_session;
+      if (!parent) return false;
+      if (parent === parentSession) return true;
+      if (visited.has(cur.id)) return false;
+      visited.add(cur.id);
+      cur = bySessionName.get(parent) ?? byId.get(parent);
+    }
+    return false;
+  };
+  const matching = subSessions.filter((sub) => !sub.closed_at && isUnderParent(sub));
+  if (matching.length === 0) return null;
+  return matching.find((sub) => sub.type === 'shell') ?? matching[0]!;
+}
 
 subSessionRoutes.use('/*', requireAuth());
 subSessionRoutes.use('/:id/*', async (c, next) => {
@@ -97,6 +149,7 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
     effort?: string | null;
     transport_config?: Record<string, unknown> | null;
     incognito?: boolean;
+    auto_bootstrap?: boolean;
   };
   try {
     body = await c.req.json() as typeof body;
@@ -240,28 +293,49 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
     return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
   }
 
-  const sub = await createSubSession(
-    c.env.DB,
-    id,
-    serverId,
-    body.type,
-    body.shellBin ?? null,
-    body.cwd ?? null,
-    body.label ?? null,
-    body.cc_session_id ?? null,
-    body.gemini_session_id ?? null,
-    effectiveParentSession || null,
-    null, null, null,
-    body.description ?? null,
-    body.cc_preset_id ?? null,
-    body.requested_model ?? null,
-    body.active_model ?? null,
-    body.effort ?? null,
-    body.transport_config ?? null,
-  );
-  WsBridge.get(serverId).invalidateSessionAgentTypeCache?.(sessionName);
+  const createAndRespond = async () => {
+    const sub = await createSubSession(
+      c.env.DB,
+      id,
+      serverId,
+      body.type!,
+      body.shellBin ?? null,
+      body.cwd ?? null,
+      body.label ?? null,
+      body.cc_session_id ?? null,
+      body.gemini_session_id ?? null,
+      effectiveParentSession || null,
+      null, null, null,
+      body.description ?? null,
+      body.cc_preset_id ?? null,
+      body.requested_model ?? null,
+      body.active_model ?? null,
+      body.effort ?? null,
+      body.transport_config ?? null,
+    );
+    WsBridge.get(serverId).invalidateSessionAgentTypeCache?.(sessionName);
 
-  return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
+    return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
+  };
+
+  if (body.auto_bootstrap === true && body.type === 'shell' && effectiveParentSession) {
+    const lockKey = `${serverId}\0${effectiveParentSession}`;
+    return withAutoBootstrapLock(lockKey, async () => {
+      const existingList = (await getSubSessionsByServer(c.env.DB, serverId, { includeExecutionClones: false })) ?? [];
+      const existing = findExistingOpenSubSessionForParent(existingList, effectiveParentSession);
+      if (existing) {
+        return c.json({
+          id: existing.id,
+          sessionName: `deck_sub_${existing.id}`,
+          subSession: existing,
+          reused: true,
+        }, 200);
+      }
+      return createAndRespond();
+    });
+  }
+
+  return createAndRespond();
 });
 
 /** PATCH /api/server/:id/sub-sessions/reorder — set sort_order for all sub-sessions (must be before :subId route) */
