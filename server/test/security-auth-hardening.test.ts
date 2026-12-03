@@ -300,6 +300,16 @@ function createHardeningDb() {
         const member = teamMembers.get(String(params[0]))?.get(String(params[1]));
         return member ? ({ role: member.role } as T) : null;
       }
+      if (s.includes('from teams where id = $1')) {
+        const t = teams.get(String(params[0]));
+        return (t ? { ...t } : null) as T | null;
+      }
+      if (s.includes('select team_id from team_invites where token = $1')) {
+        const now = Number(params[1]);
+        const inv = [...teamInvites.values()].find((i) => i.token === params[0]);
+        if (!inv || inv.used_at !== null || inv.expires_at <= now) return null;
+        return { team_id: inv.team_id } as T;
+      }
       if (s.includes('update team_invites set used_at = $1 where token = $2 and used_at is null and expires_at > $1 returning')) {
         const now = Number(params[0]);
         const inv = [...teamInvites.values()].find((i) => i.token === params[1]);

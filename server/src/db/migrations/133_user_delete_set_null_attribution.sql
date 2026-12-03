@@ -57,7 +57,7 @@ BEGIN
          AND c.confdeltype = 'n'
     ) THEN
       EXECUTE format(
-        'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I(id) ON DELETE SET NULL',
+        'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I(id) ON DELETE SET NULL NOT VALID',
         spec.tbl,
         spec.target_fk_name,
         spec.col,
@@ -87,6 +87,7 @@ BEGIN
   ) THEN
     ALTER TABLE share_audit_events
       ADD CONSTRAINT share_audit_events_actor_check
-      CHECK ((actor_kind = 'system' AND actor_user_id IS NULL) OR actor_kind = 'user');
+      CHECK ((actor_kind = 'system' AND actor_user_id IS NULL) OR actor_kind = 'user')
+      NOT VALID;
   END IF;
 END $$;

@@ -110,8 +110,17 @@ function makeMockDb() {
         const member = teamMembers.get(params[0] as string)?.get(params[1] as string);
         return member ? ({ role: member.role } as T) : null;
       }
-      if (s.includes('select * from teams where id = $1')) {
+      if (s.includes('from users where id = $1')) {
+        return { id: String(params[0]) } as T;
+      }
+      if (s.includes('from teams where id = $1') && !s.startsWith('update')) {
         return (teams.get(params[0] as string) ?? null) as T | null;
+      }
+      if (s.includes('select team_id from team_invites where token = $1')) {
+        const now = Number(params[1]);
+        const invite = [...invites.values()].find((entry) => entry.token === params[0]);
+        if (!invite || invite.used_at != null || invite.expires_at <= now) return null;
+        return { team_id: invite.team_id } as T;
       }
       if (s.includes('update team_invites set used_at = $1 where token = $2 and used_at is null and expires_at > $1 returning')) {
         const now = Number(params[0]);

@@ -377,8 +377,70 @@ export async function disableUserEndingSessions(db: Database, userId: string, no
   return db.transaction((tx) => disableUserEndingSessionsTx(tx, userId, now));
 }
 
+export class UserDeleteConflictError extends Error {
+  readonly code = 'team_ownership_transfer_required';
+  constructor(public readonly teamId: string) {
+    super(`Cannot delete user while team ${teamId} has remaining non-active members and no active owner candidate`);
+    this.name = 'UserDeleteConflictError';
+  }
+}
+
+async function revokeControlledNodeEnrollmentsForServersTx(
+  tx: Database,
+  serverIds: string[],
+  now = Date.now(),
+): Promise<void> {
+  if (serverIds.length === 0) return;
+  // ON DELETE SET NULL alone violates the legacy redemption check. Revoke
+  // that consumed identity as well: clearing used_at must not rearm its code.
+  // Reusable installers and other installations are not removed.
+  if (serverIds.length === 1) {
+    await tx.execute(
+      `UPDATE controlled_node_enrollments_v2
+          SET used_at = NULL, redeemed_server_id = NULL, install_id = NULL, node_token_hash = NULL,
+              revoked_at = COALESCE(revoked_at, $2)
+        WHERE redeemed_server_id = $1`,
+      [serverIds[0], now],
+    );
+    return;
+  }
+  await tx.execute(
+    `UPDATE controlled_node_enrollments_v2
+        SET used_at = NULL, redeemed_server_id = NULL, install_id = NULL, node_token_hash = NULL,
+            revoked_at = COALESCE(revoked_at, $2)
+      WHERE redeemed_server_id = ANY($1::text[])`,
+    [serverIds, now],
+  );
+}
+
 export async function deleteUser(db: Database, userId: string): Promise<void> {
   await withTransaction(db, async (tx) => {
+    // 0. Lock root user row and owned/member parent rows in strict deterministic global order
+    //    (users -> servers -> platform_bots -> capability_items -> teams) so concurrent FK writers
+    //    serialize cleanly and cannot insert orphaned children mid-cleanup or create AB-BA deadlocks.
+    await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    const serverRows = await tx.query<{ id: string }>(
+      'SELECT id FROM servers WHERE user_id = $1 ORDER BY id ASC FOR UPDATE',
+      [userId],
+    );
+    await tx.query<{ id: string }>(
+      'SELECT id FROM platform_bots WHERE user_id = $1 ORDER BY id ASC FOR UPDATE',
+      [userId],
+    );
+    await tx.query<{ id: string }>(
+      'SELECT id FROM capability_items WHERE owner_user_id = $1 ORDER BY id ASC FOR UPDATE',
+      [userId],
+    );
+    const lockedTeams = await tx.query<{ id: string; owner_id: string }>(
+      `SELECT id, owner_id
+         FROM teams
+        WHERE owner_id = $1
+           OR id IN (SELECT team_id FROM team_members WHERE user_id = $1)
+        ORDER BY id ASC
+        FOR UPDATE`,
+      [userId],
+    );
+
     // 1. Clear server key-binding back-references (both owned servers and external servers bound with deleted user's API keys)
     await tx.execute(
       'UPDATE servers SET bound_with_key_id = NULL WHERE user_id = $1 OR bound_with_key_id IN (SELECT id FROM api_keys WHERE user_id = $1)',
@@ -386,7 +448,6 @@ export async function deleteUser(db: Database, userId: string): Promise<void> {
     );
 
     // 2. Delete server-scoped children in topological order for servers owned by this user
-    const serverRows = await tx.query<{ id: string }>('SELECT id FROM servers WHERE user_id = $1', [userId]);
     const serverIds = serverRows.map((r) => r.id);
     if (serverIds.length > 0) {
       await tx.execute('DELETE FROM discussion_rounds WHERE server_id = ANY($1::text[])', [serverIds]);
@@ -408,6 +469,8 @@ export async function deleteUser(db: Database, userId: string): Promise<void> {
       for (const sid of serverIds) {
         await deleteTokenUsageFactsForServer(tx, sid);
       }
+      await revokeControlledNodeEnrollmentsForServersTx(tx, serverIds);
+      await tx.execute('UPDATE servers SET host_server_id = NULL WHERE host_server_id = ANY($1::text[])', [serverIds]);
     }
 
     // 3. Delete cron jobs & bots owned by this user (including channel bindings referencing owned bots on other servers)
@@ -440,32 +503,38 @@ export async function deleteUser(db: Database, userId: string): Promise<void> {
     await tx.execute('DELETE FROM server_shares WHERE target_user_id = $1 OR created_by = $1', [userId]);
     await tx.execute('DELETE FROM discussion_comments WHERE created_by_user_id = $1', [userId]);
 
-    // 7. Transfer owned teams to another member (preferring active owner/admin) or delete solo teams cleanly
-    const ownedTeams = await tx.query<{ id: string }>(
-      'SELECT id FROM teams WHERE owner_id = $1 ORDER BY created_at ASC',
-      [userId],
-    );
+    // 7. Transfer owned teams to an active member (preferring owner/admin) or delete solo teams cleanly;
+    //    refuse when only non-active members remain so ownership is never handed to a disabled/pending account.
+    const ownedTeams = lockedTeams.filter((t) => t.owner_id === userId);
     for (const team of ownedTeams) {
-      const successor = await tx.queryOne<{ user_id: string }>(
-        `SELECT tm.user_id
+      const otherMembers = await tx.query<{ user_id: string; status: string | null }>(
+        `SELECT tm.user_id, u.status
            FROM team_members tm
            LEFT JOIN users u ON u.id = tm.user_id
           WHERE tm.team_id = $1
             AND tm.user_id <> $2
           ORDER BY
-            CASE WHEN u.status = 'active' THEN 0 ELSE 1 END ASC,
             CASE tm.role
               WHEN 'owner' THEN 0
               WHEN 'admin' THEN 1
               ELSE 2
             END ASC,
             tm.joined_at ASC
-          LIMIT 1`,
+          FOR UPDATE OF tm`,
         [team.id, userId],
       );
-      if (successor) {
-        await tx.execute('UPDATE teams SET owner_id = $1 WHERE id = $2', [successor.user_id, team.id]);
-        await tx.execute("UPDATE team_members SET role = 'owner' WHERE team_id = $1 AND user_id = $2", [team.id, successor.user_id]);
+      const activeSuccessor = otherMembers.find((m) => m.status === USER_STATUS.ACTIVE);
+      if (activeSuccessor) {
+        await tx.execute('UPDATE teams SET owner_id = $1 WHERE id = $2', [activeSuccessor.user_id, team.id]);
+        const promoted = await tx.execute(
+          "UPDATE team_members SET role = 'owner' WHERE team_id = $1 AND user_id = $2",
+          [team.id, activeSuccessor.user_id],
+        );
+        if ((promoted.changes ?? 0) !== 1) {
+          throw new Error(`Expected 1 team_members row promoted to owner for team ${team.id}, got ${promoted.changes ?? 0}`);
+        }
+      } else if (otherMembers.length > 0) {
+        throw new UserDeleteConflictError(team.id);
       } else {
         await tx.execute('UPDATE servers SET team_id = NULL WHERE team_id = $1', [team.id]);
         await tx.execute('DELETE FROM team_invites WHERE team_id = $1', [team.id]);
@@ -830,16 +899,7 @@ export async function deleteServer(db: Database, id: string, userId: string): Pr
     await tx.execute('DELETE FROM cron_jobs WHERE server_id = $1', [id]);
     await tx.execute('DELETE FROM channel_bindings WHERE server_id = $1', [id]);
     await tx.execute('DELETE FROM sessions WHERE server_id = $1', [id]);
-    // ON DELETE SET NULL alone violates the legacy redemption check. Revoke
-    // that consumed identity as well: clearing used_at must not rearm its code.
-    // Reusable installers and other installations are not removed.
-    await tx.execute(
-      `UPDATE controlled_node_enrollments_v2
-          SET used_at = NULL, redeemed_server_id = NULL, install_id = NULL, node_token_hash = NULL,
-              revoked_at = COALESCE(revoked_at, $2)
-        WHERE redeemed_server_id = $1`,
-      [id, Date.now()],
-    );
+    await revokeControlledNodeEnrollmentsForServersTx(tx, [id]);
     await tx.execute('UPDATE servers SET host_server_id = NULL WHERE host_server_id = $1', [id]);
     const result = await tx.execute('DELETE FROM servers WHERE id = $1 AND user_id = $2', [id, userId]);
     return result.changes > 0;

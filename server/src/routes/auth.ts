@@ -6,6 +6,7 @@ import type { Database } from '../db/client.js';
 import {
   createUser,
   deleteUser,
+  UserDeleteConflictError,
   getUserByEmail,
   getUserById,
   getUserByUsername,
@@ -799,7 +800,14 @@ authRoutes.delete('/user/me', async (c) => {
   }
 
   const db = c.env.DB;
-  await deleteUser(db, userId);
+  try {
+    await deleteUser(db, userId);
+  } catch (err) {
+    if (err instanceof UserDeleteConflictError) {
+      return c.json({ error: err.code }, 409);
+    }
+    throw err;
+  }
 
   await revokeAccountEverywhere(db, userId, { kind: 'delete' });
 

@@ -783,4 +783,138 @@ describe('migration engine PG18 hardening integration', () => {
       await db.close();
     }
   });
+
+  it('installs 133 attribution constraints NOT VALID and validates them in 134 without blocking concurrent RowExclusiveLock writers and stays idempotent on retry', async () => {
+    const { db, dbUrl } = await createIsolatedDatabase('133_134_lockfree');
+    const writerDb = createDatabase(dbUrl);
+    const migDir = makeTempDir('imcodes-mig-133-134-');
+    const allPublic = sortMigrations((await readdir(PUBLIC_MIGRATIONS_DIR)).filter(isMigrationFile));
+    const idx133 = allPublic.indexOf('133_user_delete_set_null_attribution.sql');
+    const idx134 = allPublic.indexOf('134_user_delete_validate_attribution_constraints.sql');
+    expect(idx133).toBeGreaterThan(0);
+    expect(idx134).toBe(idx133 + 1);
+
+    for (const file of allPublic.slice(0, idx133)) {
+      writeFileSync(join(migDir, file), await readFile(join(PUBLIC_MIGRATIONS_DIR, file), 'utf8'));
+    }
+
+    let releaseWriter: (() => void) | null = null;
+    let writerDone: Promise<void> | null = null;
+    try {
+      await runMigrationsDetailed(db, { publicDir: migDir });
+
+      // Seed existing attribution rows across pre-133 tables
+      const now = Date.now();
+      await db.execute('INSERT INTO users (id, username, status, created_at) VALUES ($1, $2, $3, $4)', ['u-attr-1', 'u_attr_1', 'active', now]);
+      await db.execute('INSERT INTO users (id, username, status, created_at) VALUES ($1, $2, $3, $4)', ['u-attr-2', 'u_attr_2', 'active', now]);
+      await db.execute('INSERT INTO teams (id, name, owner_id, created_at) VALUES ($1, $2, $3, $4)', ['t-attr-1', 'TAttr', 'u-attr-1', now]);
+      await db.execute('INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)', ['k-attr-1', 'u-attr-1', 'kh-attr-1', 'lbl', now]);
+      await db.execute('INSERT INTO servers (id, user_id, name, token_hash, bound_with_key_id, created_at) VALUES ($1, $2, $3, $4, $5, $6)', ['s-attr-1', 'u-attr-1', 'SAttr', 'th-attr-1', 'k-attr-1', now]);
+      await db.execute('INSERT INTO team_invites (id, team_id, token, role, invited_by, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)', ['inv-attr-1', 't-attr-1', 'tok-attr-1', 'member', 'u-attr-1', now + 60_000, now]);
+      await db.execute('INSERT INTO shared_context_workspaces (id, enterprise_id, name, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)', ['ws-attr-1', 't-attr-1', 'WS', 'u-attr-1', now, now]);
+      await db.execute('INSERT INTO shared_context_documents (id, enterprise_id, kind, title, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)', ['doc-attr-1', 't-attr-1', 'runbook', 'Doc', 'u-attr-1', now, now]);
+      await db.execute(
+        `INSERT INTO share_audit_events (
+           id, server_id, actor_kind, actor_user_id, target_user_id, effective_actor_role,
+           target_kind, target_ref, action_type, decision, snapshot, idempotency_key, created_at
+         ) VALUES ($1, $2, 'user', $3, $4, 'participant', 'server', $2, 'session.send', 'accepted', '{}'::jsonb, 'idem-sae-1', $5)`,
+        ['sae-attr-user', 's-attr-1', 'u-attr-1', 'u-attr-2', now],
+      );
+
+      // Apply 133: installs all 14 constraints as NOT VALID (metadata swap, zero full-table scan)
+      const sql133 = await readFile(join(PUBLIC_MIGRATIONS_DIR, allPublic[idx133]!), 'utf8');
+      writeFileSync(join(migDir, allPublic[idx133]!), sql133);
+      await runMigrationsDetailed(db, { publicDir: migDir });
+
+      const post133States = await db.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname IN (
+            'servers_bound_with_key_id_fkey',
+            'team_invites_invited_by_fkey',
+            'shared_context_workspaces_created_by_fkey',
+            'shared_context_documents_created_by_fkey',
+            'share_audit_events_actor_user_id_fkey',
+            'share_audit_events_target_user_id_fkey',
+            'share_audit_events_actor_check'
+          )
+          ORDER BY conname ASC`,
+      );
+      expect(post133States).toHaveLength(7);
+      expect(post133States.every((r) => r.convalidated === false)).toBe(true);
+
+      // Even before 134 validates existing rows, NOT VALID enforces new writes immediately
+      await expect(
+        db.execute(
+          `INSERT INTO share_audit_events (
+             id, server_id, actor_kind, actor_user_id, target_user_id, effective_actor_role,
+             target_kind, target_ref, action_type, decision, snapshot, idempotency_key, created_at
+           ) VALUES ('sae-bad', 's-attr-1', 'system', 'u-attr-1', 'u-attr-2', 'participant', 'server', 's-attr-1', 'session.send', 'accepted', '{}'::jsonb, 'idem-bad', $1)`,
+          [now],
+        ),
+      ).rejects.toThrow();
+
+      // Hold a RowExclusiveLock via an open INSERT on share_audit_events while 134 validates all constraints
+      let markWriterLocked!: () => void;
+      const writerLocked = new Promise<void>((r) => { markWriterLocked = r; });
+      writerDone = writerDb.transaction(async (tx) => {
+        await tx.execute(
+          `INSERT INTO share_audit_events (
+             id, server_id, actor_kind, actor_user_id, target_user_id, effective_actor_role,
+             target_kind, target_ref, action_type, decision, snapshot, idempotency_key, created_at
+           ) VALUES ('sae-concurrent', 's-attr-1', 'user', 'u-attr-1', 'u-attr-2', 'participant', 'server', 's-attr-1', 'session.send', 'accepted', '{}'::jsonb, 'idem-conc', $1)`,
+          [now],
+        );
+        markWriterLocked();
+        await new Promise<void>((r) => { releaseWriter = r; });
+      });
+      await writerLocked;
+
+      const sql134 = await readFile(join(PUBLIC_MIGRATIONS_DIR, allPublic[idx134]!), 'utf8');
+      writeFileSync(join(migDir, allPublic[idx134]!), sql134);
+      const res134 = await Promise.race([
+        runMigrationsDetailed(db, { publicDir: migDir }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('134 blocked behind RowExclusiveLock writer')), 5000)),
+      ]);
+      expect(res134.applied).toEqual([allPublic[idx134]]);
+
+      releaseWriter?.();
+      await writerDone;
+      releaseWriter = null;
+      writerDone = null;
+
+      // Verify all 14 constraints are now validated and idempotent on re-run
+      const post134Validated = await db.query<{ conname: string; convalidated: boolean }>(
+        `SELECT conname, convalidated
+           FROM pg_constraint
+          WHERE conname IN (
+            'servers_bound_with_key_id_fkey',
+            'team_invites_invited_by_fkey',
+            'shared_context_workspaces_created_by_fkey',
+            'shared_context_repository_aliases_created_by_fkey',
+            'shared_project_enrollments_created_by_fkey',
+            'shared_project_members_added_by_fkey',
+            'shared_scope_policy_overrides_created_by_fkey',
+            'shared_context_documents_created_by_fkey',
+            'shared_context_document_versions_created_by_fkey',
+            'shared_context_document_bindings_created_by_fkey',
+            'share_audit_events_actor_user_id_fkey',
+            'share_audit_events_target_user_id_fkey',
+            'discussion_orchestration_runs_created_by_user_id_fkey',
+            'share_audit_events_actor_check'
+          )
+          ORDER BY conname ASC`,
+      );
+      expect(post134Validated).toHaveLength(14);
+      expect(post134Validated.every((r) => r.convalidated === true)).toBe(true);
+
+      // Re-run 134 SQL directly to verify retry idempotency after partial/complete run
+      await db.exec(sql134);
+    } finally {
+      releaseWriter?.();
+      await writerDone?.catch(() => {});
+      await writerDb.close();
+      await db.close();
+    }
+  });
 });

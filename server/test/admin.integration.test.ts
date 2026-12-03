@@ -8,6 +8,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
+import { upsertDbSession } from '../src/db/queries.js';
 import { buildApp } from '../src/index.js';
 import { hashPassword, signJwt, randomHex, sha256Hex } from '../src/security/crypto.js';
 import type { Env } from '../src/env.js';
@@ -744,5 +745,320 @@ describe('Registration Control', () => {
     const app = makeApp();
     const res = await app.request('/api/auth/register', { method: 'POST' });
     expect([200, 201]).toContain(res.status);
+  });
+});
+
+function withTxExecuteBarrier(
+  inner: Database,
+  predicate: (sql: string) => boolean,
+): {
+  db: Database;
+  reached: Promise<void>;
+  release: () => void;
+} {
+  let markReached!: () => void;
+  let release!: () => void;
+  const reached = new Promise<void>((r) => { markReached = r; });
+  const gate = new Promise<void>((r) => { release = r; });
+  let fired = false;
+
+  const wrapTx = (tx: Database): Database => {
+    const wrappedTx = Object.create(Object.getPrototypeOf(tx)) as Database;
+    Object.assign(wrappedTx, tx, {
+      query: tx.query.bind(tx),
+      queryOne: tx.queryOne.bind(tx),
+      exec: tx.exec.bind(tx),
+      close: tx.close.bind(tx),
+      hasPool: tx.hasPool.bind(tx),
+      isDedicatedConnection: tx.isDedicatedConnection.bind(tx),
+      withConnection: tx.withConnection.bind(tx),
+      transaction: async <T>(fn: (nested: Database) => Promise<T>) => fn(wrapTx(tx)),
+      execute: async (sql: string, params?: unknown[]) => {
+        const res = await tx.execute(sql, params);
+        if (!fired && predicate(sql)) {
+          fired = true;
+          markReached();
+          await gate;
+        }
+        return res;
+      },
+    });
+    return wrappedTx;
+  };
+
+  const wrapped = Object.create(Object.getPrototypeOf(inner)) as Database;
+  Object.assign(wrapped, inner, {
+    query: inner.query.bind(inner),
+    queryOne: inner.queryOne.bind(inner),
+    execute: inner.execute.bind(inner),
+    exec: inner.exec.bind(inner),
+    close: inner.close.bind(inner),
+    hasPool: inner.hasPool.bind(inner),
+    isDedicatedConnection: inner.isDedicatedConnection.bind(inner),
+    withConnection: <T>(fn: (conn: Database) => Promise<T>, options?: Parameters<Database['withConnection']>[1]) =>
+      inner.withConnection((conn) => fn(wrapTx(conn)), options),
+    transaction: async <T>(fn: (tx: Database) => Promise<T>) =>
+      inner.transaction(async (tx) => fn(wrapTx(tx))),
+  });
+  return { db: wrapped, reached, release };
+}
+
+describe('User Deletion Concurrency, Enrollment Cleanup & Ownership Safety', () => {
+  beforeEach(async () => {
+    await cleanUsers();
+  });
+
+  function makeAppWithDb(customDb: Database) {
+    const env: Env = {
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+      JWT_SIGNING_KEY: JWT_KEY,
+      BOT_ENCRYPTION_KEY: randomHex(32),
+      DB: customDb,
+      NODE_ENV: 'test',
+      ALLOWED_ORIGINS: 'http://localhost',
+    } as Env;
+    return buildApp(env);
+  }
+
+  it('revokes legacy redeemed controlled_node_enrollments_v2 and clears host_server_id without breaking unrelated enrollments', async () => {
+    const adm = await createTestUser({ username: 'adm_enr', password: 'pass1234', isAdmin: true });
+    const targetId = await createTestUser({ username: 'target_enr', password: 'pass1234' });
+    const otherId = await createTestUser({ username: 'other_enr', password: 'pass1234' });
+    const now = Date.now();
+    const targetSrv = randomHex(8);
+    const otherSrv = randomHex(8);
+
+    await db.execute('INSERT INTO servers (id, user_id, name, token_hash, created_at) VALUES ($1, $2, $3, $4, $5)', [targetSrv, targetId, 'T-Srv', sha256Hex('tsrv'), now]);
+    await db.execute('INSERT INTO servers (id, user_id, name, token_hash, host_server_id, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [otherSrv, otherId, 'O-Srv', sha256Hex('osrv'), targetSrv, now]);
+    await db.execute(
+      `INSERT INTO controlled_node_enrollments_v2 (
+         ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256, encrypted_code,
+         ticket_expires_at, expires_at, created_at, used_at, redeemed_server_id, install_id, node_token_hash
+       ) VALUES ($1, $2, $3, 'linux', 'x64', $4, 'enc1', $5, $5, $6, $6, $7, 'inst-t', 'tok-t')`,
+      [sha256Hex('t-enr-1'), sha256Hex('c-enr-1'), targetId, 'a'.repeat(64), now + 60_000, now, targetSrv],
+    );
+    await db.execute(
+      `INSERT INTO controlled_node_enrollments_v2 (
+         ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256, encrypted_code,
+         ticket_expires_at, expires_at, created_at, used_at, redeemed_server_id, install_id, node_token_hash
+       ) VALUES ($1, $2, $3, 'linux', 'x64', $4, 'enc3', $5, $5, $6, $6, $7, 'inst-cross', 'tok-cross')`,
+      [sha256Hex('t-enr-cross'), sha256Hex('c-enr-cross'), otherId, 'c'.repeat(64), now + 60_000, now, targetSrv],
+    );
+    await db.execute(
+      `INSERT INTO controlled_node_enrollments_v2 (
+         ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256, encrypted_code,
+         ticket_expires_at, expires_at, created_at, used_at, redeemed_server_id, install_id, node_token_hash
+       ) VALUES ($1, $2, $3, 'linux', 'x64', $4, 'enc2', $5, $5, $6, $6, $7, 'inst-o', 'tok-o')`,
+      [sha256Hex('t-enr-2'), sha256Hex('c-enr-2'), otherId, 'b'.repeat(64), now + 60_000, now, otherSrv],
+    );
+
+    const res = await makeApp().request(`/api/admin/users/${targetId}`, {
+      method: 'DELETE',
+      headers: csrfHeaders(makeToken(adm)),
+    });
+    expect(res.status).toBe(200);
+    expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [targetId])).toBeNull();
+    expect(await db.queryOne('SELECT id FROM servers WHERE id = $1', [targetSrv])).toBeNull();
+    expect(await db.queryOne<{ host_server_id: string | null }>('SELECT host_server_id FROM servers WHERE id = $1', [otherSrv])).toEqual({ host_server_id: null });
+
+    expect(
+      await db.queryOne('SELECT code_hash FROM controlled_node_enrollments_v2 WHERE code_hash = $1', [sha256Hex('c-enr-1')]),
+    ).toBeNull();
+
+    const crossEnr = await db.queryOne<{ used_at: number | null; redeemed_server_id: string | null; install_id: string | null; node_token_hash: string | null; revoked_at: number | null }>(
+      'SELECT used_at, redeemed_server_id, install_id, node_token_hash, revoked_at FROM controlled_node_enrollments_v2 WHERE code_hash = $1',
+      [sha256Hex('c-enr-cross')],
+    );
+    expect(crossEnr).toMatchObject({
+      used_at: null,
+      redeemed_server_id: null,
+      install_id: null,
+      node_token_hash: null,
+    });
+    expect(crossEnr?.revoked_at).not.toBeNull();
+
+    const otherEnr = await db.queryOne<{ used_at: number | null; redeemed_server_id: string | null; revoked_at: number | null }>(
+      'SELECT used_at, redeemed_server_id, revoked_at FROM controlled_node_enrollments_v2 WHERE code_hash = $1',
+      [sha256Hex('c-enr-2')],
+    );
+    expect(otherEnr?.redeemed_server_id).toBe(otherSrv);
+    expect(otherEnr?.used_at).not.toBeNull();
+    expect(otherEnr?.revoked_at).toBeNull();
+  });
+
+  it('serializes concurrent API key and session inserts behind parent FOR UPDATE locks without 23503', async () => {
+    const adm = await createTestUser({ username: 'adm_race', password: 'pass1234', isAdmin: true });
+    const targetId = await createTestUser({ username: 'target_race', password: 'pass1234' });
+    const srvId = randomHex(8);
+    const now = Date.now();
+    await db.execute('INSERT INTO servers (id, user_id, name, token_hash, created_at) VALUES ($1, $2, $3, $4, $5)', [srvId, targetId, 'RaceSrv', sha256Hex('rsrv'), now]);
+
+    const conn1 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const conn2 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const barrier = withTxExecuteBarrier(conn1, (sql) => sql.includes('DELETE FROM sessions WHERE server_id = ANY($1::text[])'));
+    let delPromise: Promise<Response> | null = null;
+    try {
+      delPromise = makeAppWithDb(barrier.db).request(`/api/admin/users/${targetId}`, {
+        method: 'DELETE',
+        headers: csrfHeaders(makeToken(adm)),
+      });
+      await barrier.reached;
+
+      let keySettled = false;
+      let sessSettled = false;
+      const keyPromise = makeAppWithDb(conn2).request('/api/auth/user/me/keys', {
+        method: 'POST',
+        headers: csrfHeaders(makeToken(targetId)),
+        body: JSON.stringify({ label: 'concurrent-key' }),
+      }).then(
+        (r) => { keySettled = true; return { ok: true as const, status: r.status }; },
+        (err) => { keySettled = true; return { ok: false as const, err }; },
+      );
+
+      const sessPromise = upsertDbSession(
+        conn2, randomHex(8), srvId, 'deck_p_brain', 'p', 'brain', 'claude-code', '/tmp/p', 'idle',
+      ).then(
+        () => { sessSettled = true; return { ok: true as const }; },
+        (err) => { sessSettled = true; return { ok: false as const, err }; },
+      );
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(keySettled).toBe(false);
+      expect(sessSettled).toBe(false);
+
+      barrier.release();
+      const [delRes, keyResult, sessResult] = await Promise.all([delPromise, keyPromise, sessPromise]);
+
+      expect(delRes.status).toBe(200);
+      expect(keyResult.ok === false || keyResult.status >= 400).toBe(true);
+      expect(sessResult.ok).toBe(false);
+      expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [targetId])).toBeNull();
+      expect(await db.query('SELECT id FROM api_keys WHERE user_id = $1', [targetId])).toEqual([]);
+      expect(await db.query('SELECT id FROM sessions WHERE server_id = $1', [srvId])).toEqual([]);
+    } finally {
+      barrier.release();
+      await delPromise?.catch(() => undefined);
+      await conn1.close();
+      await conn2.close();
+    }
+  });
+
+  it('refuses owner deletion with 409 when only disabled/pending members remain and preserves team + user across both routes', async () => {
+    const adm = await createTestUser({ username: 'adm_refuse', password: 'pass1234', isAdmin: true });
+    const ownerId = await createTestUser({ username: 'owner_refuse', password: 'pass1234', status: 'active' });
+    const disabledId = await createTestUser({ username: 'dis_member', password: 'pass1234', status: 'disabled' });
+    const pendingId = await createTestUser({ username: 'pend_member', password: 'pass1234', status: 'pending' });
+    const teamId = randomHex(8);
+    const srvId = randomHex(8);
+    const now = Date.now();
+
+    await db.execute('INSERT INTO teams (id, name, owner_id, created_at) VALUES ($1, $2, $3, $4)', [teamId, 'InactiveOnlyTeam', ownerId, now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [teamId, ownerId, 'owner', now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [teamId, disabledId, 'admin', now + 1]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [teamId, pendingId, 'member', now + 2]);
+    await db.execute('INSERT INTO servers (id, user_id, name, token_hash, created_at) VALUES ($1, $2, $3, $4, $5)', [srvId, ownerId, 'OwnerSrv', sha256Hex('osrv2'), now]);
+
+    const app = makeApp();
+    const adminRes = await app.request(`/api/admin/users/${ownerId}`, {
+      method: 'DELETE',
+      headers: csrfHeaders(makeToken(adm)),
+    });
+    expect(adminRes.status).toBe(409);
+    expect(await adminRes.json()).toEqual({ error: 'team_ownership_transfer_required' });
+
+    const selfRes = await app.request('/api/auth/user/me', {
+      method: 'DELETE',
+      headers: csrfHeaders(makeToken(ownerId)),
+    });
+    expect(selfRes.status).toBe(409);
+    expect(await selfRes.json()).toEqual({ error: 'team_ownership_transfer_required' });
+
+    expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [ownerId])).not.toBeNull();
+    expect(await db.queryOne('SELECT id FROM servers WHERE id = $1', [srvId])).not.toBeNull();
+    expect(await db.queryOne<{ owner_id: string }>('SELECT owner_id FROM teams WHERE id = $1', [teamId])).toEqual({ owner_id: ownerId });
+  });
+
+  it('serializes owner deletion with concurrent remove_member and solo-team join/:token without 500 or dangling team', async () => {
+    const adm = await createTestUser({ username: 'adm_team_race', password: 'pass1234', isAdmin: true });
+    const owner1 = await createTestUser({ username: 'owner_rm_race', password: 'pass1234' });
+    const candidate1 = await createTestUser({ username: 'cand_rm_race', password: 'pass1234' });
+    const owner2 = await createTestUser({ username: 'owner_join_race', password: 'pass1234' });
+    const joiner2 = await createTestUser({ username: 'joiner_race', password: 'pass1234' });
+    const team1 = randomHex(8);
+    const team2 = randomHex(8);
+    const now = Date.now();
+
+    await db.execute('INSERT INTO teams (id, name, owner_id, created_at) VALUES ($1, $2, $3, $4)', [team1, 'RemoveRaceTeam', owner1, now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [team1, owner1, 'owner', now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [team1, candidate1, 'admin', now + 1]);
+
+    await db.execute('INSERT INTO teams (id, name, owner_id, created_at) VALUES ($1, $2, $3, $4)', [team2, 'JoinRaceTeam', owner2, now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [team2, owner2, 'owner', now]);
+    await db.execute(
+      'INSERT INTO team_invites (id, team_id, token, role, invited_by, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+      [randomHex(8), team2, 'join-race-tok-1', 'member', owner2, now + 60_000, now],
+    );
+
+    const conn1 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const conn2 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const rmBarrier = withTxExecuteBarrier(conn2, (sql) => sql.includes('DELETE FROM team_members WHERE team_id = $1 AND user_id = $2'));
+    const joinBarrier = withTxExecuteBarrier(conn2, (sql) => sql.includes('INSERT INTO team_members (team_id, user_id, role, joined_at)'));
+    let rmPromise: Promise<Response> | null = null;
+    let joinPromise: Promise<Response> | null = null;
+    try {
+      // Case A: remove_member locks teams FOR SHARE & deletes candidate; deleteUser waits and then deletes solo team cleanly.
+      rmPromise = makeAppWithDb(rmBarrier.db).request(`/api/team/${team1}/member/${candidate1}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${makeToken(owner1)}` },
+      });
+      await rmBarrier.reached;
+
+      let del1Done = false;
+      const del1Promise = makeAppWithDb(conn1).request(`/api/admin/users/${owner1}`, {
+        method: 'DELETE',
+        headers: csrfHeaders(makeToken(adm)),
+      }).then((r) => { del1Done = true; return r; });
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(del1Done).toBe(false);
+
+      rmBarrier.release();
+      const [rmRes, del1Res] = await Promise.all([rmPromise, del1Promise]);
+      expect(rmRes.status).toBe(200);
+      expect(del1Res.status).toBe(200);
+      expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [owner1])).toBeNull();
+      expect(await db.queryOne('SELECT id FROM teams WHERE id = $1', [team1])).toBeNull();
+
+      // Case B: join/:token locks users -> teams FOR SHARE; deleteUser waits and promotes the newly joined user instead of deleting the team.
+      joinPromise = makeAppWithDb(joinBarrier.db).request('/api/team/join/join-race-tok-1', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${makeToken(joiner2)}` },
+      });
+      await joinBarrier.reached;
+
+      let del2Done = false;
+      const del2Promise = makeAppWithDb(conn1).request(`/api/admin/users/${owner2}`, {
+        method: 'DELETE',
+        headers: csrfHeaders(makeToken(adm)),
+      }).then((r) => { del2Done = true; return r; });
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(del2Done).toBe(false);
+
+      joinBarrier.release();
+      const [joinRes, del2Res] = await Promise.all([joinPromise, del2Promise]);
+      expect(joinRes.status).toBe(200);
+      expect(del2Res.status).toBe(200);
+      expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [owner2])).toBeNull();
+      expect(await db.queryOne<{ owner_id: string }>('SELECT owner_id FROM teams WHERE id = $1', [team2])).toEqual({ owner_id: joiner2 });
+      expect(await db.queryOne<{ role: string }>('SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2', [team2, joiner2])).toEqual({ role: 'owner' });
+    } finally {
+      rmBarrier.release();
+      joinBarrier.release();
+      await rmPromise?.catch(() => undefined);
+      await joinPromise?.catch(() => undefined);
+      await conn1.close();
+      await conn2.close();
+    }
   });
 });

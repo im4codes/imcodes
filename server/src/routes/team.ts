@@ -139,6 +139,9 @@ teamRoutes.post('/:id/invite', requireAuth(), async (c) => {
         throw new TeamRouteAbortError(dispatch.status, dispatch.error);
       }
 
+      const userLock = await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR SHARE', [userId]);
+      const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [teamId]);
+      if (!userLock || !teamLock) return { kind: 'forbidden' as const };
       const member = await tx.queryOne<{ role: string }>(
         "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
         [teamId, userId],
@@ -204,6 +207,14 @@ teamRoutes.post('/join/:token', requireAuth(), async (c) => {
       if (dispatch.outcome === 'deny') {
         throw new TeamRouteAbortError(dispatch.status, dispatch.error);
       }
+      const inviteMeta = await tx.queryOne<{ team_id: string }>(
+        'SELECT team_id FROM team_invites WHERE token = $1 AND used_at IS NULL AND expires_at > $2',
+        [token, now],
+      );
+      if (!inviteMeta) return { kind: 'invalid' as const };
+      const userLock = await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR SHARE', [userId]);
+      const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [inviteMeta.team_id]);
+      if (!userLock || !teamLock) return { kind: 'invalid' as const };
       const row = await tx.queryOne<{ id: string; team_id: string; role: string }>(
         'UPDATE team_invites SET used_at = $1 WHERE token = $2 AND used_at IS NULL AND expires_at > $1 RETURNING id, team_id, role',
         [now, token],
@@ -265,6 +276,9 @@ teamRoutes.post('/:id/join', requireAuth(), async (c) => {
       if (dispatch.outcome === 'deny') {
         throw new TeamRouteAbortError(dispatch.status, dispatch.error);
       }
+      const userLock = await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR SHARE', [userId]);
+      const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [teamId]);
+      if (!userLock || !teamLock) return { kind: 'invalid' as const };
       const row = await tx.queryOne<{ id: string; role: string }>(
         'UPDATE team_invites SET used_at = $1 WHERE token = $2 AND team_id = $3 AND used_at IS NULL AND expires_at > $1 RETURNING id, role',
         [now, body.token, teamId],
@@ -387,6 +401,8 @@ teamRoutes.delete('/:id', requireAuth(), async (c) => {
       if (dispatch.outcome === 'deny') {
         throw new TeamRouteAbortError(dispatch.status, dispatch.error);
       }
+      const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+      if (!teamLock) return { kind: 'owner_required' as const };
       // Owner only. An admin manages who is in a group; destroying the group is not
       // the same act, and it cannot be undone by the person it was taken from.
       const owner = await tx.queryOne<{ role: string }>(
@@ -474,6 +490,15 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
         return { kind: 'self_add_denied' as const };
       }
 
+      const userLock = await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR SHARE', [target.id]);
+      if (!userLock) {
+        return { kind: 'user_not_found' as const };
+      }
+      const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [teamId]);
+      if (!teamLock) {
+        return { kind: 'forbidden' as const };
+      }
+
       const dispatch = await runTeamPluginInTx(tx, {
         teamId,
         actorUserId: userId,
@@ -550,11 +575,12 @@ teamRoutes.put('/:id/member/:memberId/role', requireAuth(), async (c) => {
   try {
     await mutateAndRevalidateMachineGroupAccess(c.env.DB, { teamId: teamId!, actorId: memberId! }, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, getLoadedEnterpriseServerPlugin());
+      const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [teamId]);
       const me = await tx.queryOne<{ role: string }>(
         "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
         [teamId, userId],
       );
-      if (!me) throw new TeamRouteAbortError(403, 'forbidden');
+      if (!teamLock || !me) throw new TeamRouteAbortError(403, 'forbidden');
       if (body?.role === 'admin' && me.role !== 'owner') {
         throw new TeamRouteAbortError(403, 'forbidden', 'owner_required_for_admin_role');
       }
@@ -619,11 +645,12 @@ teamRoutes.delete('/:id/member/:memberId', requireAuth(), async (c) => {
   try {
     await mutateAndRevalidateMachineGroupAccess(c.env.DB, { teamId: teamId!, actorId: memberId! }, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, getLoadedEnterpriseServerPlugin());
+      const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [teamId]);
       const me = await tx.queryOne<{ role: string }>(
         "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
         [teamId, userId],
       );
-      if (!me) throw new TeamRouteAbortError(403, 'forbidden');
+      if (!teamLock || !me) throw new TeamRouteAbortError(403, 'forbidden');
 
       const target = await tx.queryOne<{ role: string }>(
         'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',

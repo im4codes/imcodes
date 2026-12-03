@@ -11,6 +11,7 @@ import {
   updateUserStatus,
   disableUserEndingSessionsTx,
   deleteUser,
+  UserDeleteConflictError,
   countActiveAdmins,
   getAllSettings,
   setSetting,
@@ -95,6 +96,9 @@ adminRoutes.post('/users/:id/approve', async (c) => {
       return { kind: 'ok' as const, previousStatus: target.status };
     });
   } catch (err) {
+    if (err instanceof UserDeleteConflictError) {
+      return c.json({ error: err.code }, 409);
+    }
     const guardErr = isEnterpriseSchemaGuardHttpError(err);
     if (guardErr) {
       return c.json({ error: guardErr.code }, guardErr.status);
@@ -152,6 +156,9 @@ adminRoutes.post('/users/:id/disable', async (c) => {
       return { kind: 'ok' as const, previousStatus: target.status, ended };
     });
   } catch (err) {
+    if (err instanceof UserDeleteConflictError) {
+      return c.json({ error: err.code }, 409);
+    }
     const guardErr = isEnterpriseSchemaGuardHttpError(err);
     if (guardErr) {
       return c.json({ error: guardErr.code }, guardErr.status);
@@ -223,6 +230,9 @@ adminRoutes.delete('/users/:id', async (c) => {
       return { kind: 'ok' as const };
     });
   } catch (err) {
+    if (err instanceof UserDeleteConflictError) {
+      return c.json({ error: err.code }, 409);
+    }
     const guardErr = isEnterpriseSchemaGuardHttpError(err);
     if (guardErr) {
       return c.json({ error: guardErr.code }, guardErr.status);
