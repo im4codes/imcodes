@@ -134,6 +134,14 @@ import type { ExecutionCloneParentStage, DedicatedExecutionRoutingGlobalPreferen
  */
 const TEAM_FINAL_EXECUTION_STAGE: ExecutionCloneParentStage = 'team_final_execution';
 
+/**
+ * Shared guard appended to analysis-only P2P hops (initial kickoff, participant hops,
+ * and non-final round summaries). Keeps edits/fixes and mutating commands forbidden while
+ * explicitly allowing read-only inspection commands needed by CLI/SDK agents such as Codex.
+ */
+export const P2P_ANALYSIS_ONLY_GUARD =
+  'IMPORTANT: This is ANALYSIS ONLY. Do NOT implement fixes, do NOT edit code files or any files other than this discussion file, and do NOT run mutating or side-effect commands (e.g., builds, tests, installs, git writes, deleting/modifying files, or starting/stopping services). Read-only inspection commands (e.g., cat, rg, grep, ls, find, git diff, git show, git log) ARE allowed to read this discussion file and inspect the codebase. Only write your analysis into this discussion file.';
+
 // ── Types ──────────────────────────────────────────────────────────────────
 
 export type { P2pRunStatus } from '../../shared/p2p-status.js';
@@ -2383,7 +2391,7 @@ async function executeChain(run: P2pRun, modeConfig: P2pMode | undefined, server
       sectionHeader: initialHeader,
       instruction: [
         previousCycleAuditScope,
-        `${initialInstruction}\nIMPORTANT: This is ANALYSIS ONLY. Do NOT implement fixes, do NOT edit code files, do NOT run commands. Only write your analysis into this discussion file.`,
+        `${initialInstruction}\n${P2P_ANALYSIS_ONLY_GUARD}`,
       ].filter(Boolean).join('\n\n'),
       isInitial: true,
     }, rp);
@@ -2405,7 +2413,7 @@ async function executeChain(run: P2pRun, modeConfig: P2pMode | undefined, server
         const hopModeConfig = combo ? roundModeConfig : (getP2pMode(target.mode) ?? modeConfig);
         const hopInstruction = [
           previousCycleAuditScope,
-          `Read the discussion file and provide your ${hopMode} analysis. Append your output to the file.\nIMPORTANT: This is ANALYSIS ONLY. Do NOT implement fixes, do NOT edit code files, do NOT run commands. Only write your analysis into this discussion file.`,
+          `Read the discussion file and provide your ${hopMode} analysis. Append your output to the file.\n${P2P_ANALYSIS_ONLY_GUARD}`,
         ].filter(Boolean).join('\n\n');
         const hopPrompt = buildHopPrompt(run, hopModeConfig, {
           session: target.session,
@@ -2469,7 +2477,7 @@ async function executeChain(run: P2pRun, modeConfig: P2pMode | undefined, server
         : '';
       const nonFinalSummaryGuard = inlineExecutionSpec
         ? 'For the summary/kickoff portion, write analysis only into the discussion file first. After that section is written, follow the execution block below in the same turn.'
-        : 'IMPORTANT: This is ANALYSIS ONLY. Do NOT implement fixes, do NOT edit code files, do NOT run commands. Only write your analysis into this discussion file.';
+        : P2P_ANALYSIS_ONLY_GUARD;
       const finalSummaryExtra = isLastRound && run.finalSummaryExtraInstruction?.trim()
         ? `\n${run.finalSummaryExtraInstruction.trim()}`
         : '';
@@ -4562,7 +4570,7 @@ export function buildHopPrompt(run: P2pRun, mode: P2pMode | undefined, opts: Hop
     if (allowsExecution) {
       parts.push(`Write the required discussion section into this file first. After that section is written, continue with the execution instructions in this same prompt.`);
     } else {
-      parts.push(`All output MUST go into this file. Do NOT modify any other files or run any commands.`);
+      parts.push(`All output MUST go into this file. Do NOT modify any other files or run mutating/side-effect commands; read-only inspection commands (e.g., cat, rg, grep, ls, find, git diff, git show, git log) are allowed to read this file and inspect the codebase.`);
     }
     parts.push(`Your identity for this discussion run is "${discussionParticipantName(opts.session)}". When later rounds refer to this code name, they mean you.`);
     parts.push(``);

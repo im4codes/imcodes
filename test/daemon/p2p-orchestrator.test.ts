@@ -65,7 +65,9 @@ vi.mock('../../src/util/logger.js', () => ({
 }));
 
 import { getTransportRuntime } from '../../src/agent/session-manager.js';
+import { getP2pMode } from '../../shared/p2p-modes.js';
 import {
+  buildHopPrompt,
   startP2pRun,
   cancelP2pRun,
   getP2pRun,
@@ -3608,4 +3610,88 @@ describe('P2P orchestrator — parallel rounds', () => {
     expect(ownerDone.status).toBe('completed');
     expect(processSessionSendMock.mock.calls.some(([sess]) => sess === 'deck_sub_sh1')).toBe(true);
   }, 25_000);
+
+  it('allows read-only inspection commands in analysis-only hops and forbids blanket command bans while preserving execution/final-summary paths', async () => {
+    const prompts: Array<{ session: string; prompt: string }> = [];
+
+    sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+      prompts.push({ session, prompt });
+      if (prompt.includes('[P2P Discussion Task')) {
+        const filePath = pathFromPrompt(prompt);
+        const heading = headingFromPrompt(prompt);
+        await appendFile(filePath, `\n## ${heading}\n\nAnalysis from ${session}.\n`, 'utf8');
+        await writeExecutionMarkerFromPrompt(prompt);
+        setTimeout(() => notifySessionIdle(session), 20);
+        return;
+      }
+      if (await writeExecutionMarkerFromPrompt(prompt)) {
+        setTimeout(() => notifySessionIdle(session), 20);
+        return;
+      }
+      setTimeout(() => notifySessionIdle(session), 20);
+    });
+
+    const run = await startP2pRun({
+      initiatorSession: 'deck_proj_brain',
+      targets: [{ session: 'deck_proj_w1', mode: 'review>audit' }],
+      userText: 'audit read-only command allowance',
+      fileContents: [],
+      serverLink: serverLinkMock as any,
+      rounds: 1,
+      modeOverride: 'review>audit',
+    });
+    await waitForStatus(run.id, ['completed']);
+
+    const initialPrompts = prompts.filter((p) => /Add a new heading "## [^"]+ — Initial Analysis/.test(p.prompt));
+    const participantHops = prompts.filter((p) => p.session === 'deck_proj_w1' && p.prompt.includes('[P2P Discussion Task'));
+    const nonFinalSummaryPrompts = prompts.filter((p) => /Add a new heading "## [^"]+ — Round 1\/2 Summary"/.test(p.prompt));
+    const finalSummaryPrompts = prompts.filter((p) => p.prompt.includes('This is the FINAL round of a multi-agent discussion.'));
+
+    expect(initialPrompts).toHaveLength(2);
+    expect(participantHops).toHaveLength(2);
+    expect(nonFinalSummaryPrompts).toHaveLength(1);
+    expect(finalSummaryPrompts).toHaveLength(1);
+
+    for (const entry of [...initialPrompts, ...participantHops, ...nonFinalSummaryPrompts]) {
+      expect(entry.prompt).toContain('IMPORTANT: This is ANALYSIS ONLY. Do NOT implement fixes, do NOT edit code files or any files other than this discussion file, and do NOT run mutating or side-effect commands');
+      expect(entry.prompt).toContain('Read-only inspection commands');
+      expect(entry.prompt).toContain('read-only inspection commands');
+      expect(entry.prompt).toContain('Do NOT modify any other files or run mutating/side-effect commands');
+      expect(entry.prompt).not.toMatch(/do not run commands/i);
+      expect(entry.prompt).not.toMatch(/run any commands/i);
+      const targetFilePath = pathFromPrompt(entry.prompt);
+      expect(entry.prompt.split(targetFilePath).length - 1).toBe(1);
+    }
+
+    // Final Summary and allowsExecution=true preserve their existing contracts
+    expect(finalSummaryPrompts[0].prompt).toContain('This is the FINAL round of a multi-agent discussion.');
+    expect(finalSummaryPrompts[0].prompt).toContain('Execution proof required');
+    expect(finalSummaryPrompts[0].prompt).not.toContain('All output MUST go into this file.');
+
+    // Direct buildHopPrompt checks across modes + allowsExecution=true
+    for (const modeKey of ['audit', 'review', 'plan', 'brainstorm', 'discuss'] as const) {
+      const mode = getP2pMode(modeKey);
+      const analysisPrompt = buildHopPrompt(run, mode, {
+        session: 'deck_proj_w1',
+        sectionHeader: `w1 — ${modeKey} (hop 1/1)`,
+        instruction: `Read the discussion file and provide your ${modeKey} analysis.`,
+        isInitial: false,
+      });
+      expect(analysisPrompt).toContain('read-only inspection commands');
+      expect(analysisPrompt).not.toMatch(/do not run commands/i);
+      expect(analysisPrompt).not.toMatch(/run any commands/i);
+      expect(analysisPrompt.split(run.contextFilePath).length - 1).toBe(1);
+    }
+
+    const execPrompt = buildHopPrompt(run, getP2pMode('audit'), {
+      session: 'deck_proj_brain',
+      sectionHeader: 'brain — Round 1/1 Summary',
+      instruction: 'Synthesize and execute.',
+      isInitial: false,
+      allowsExecution: true,
+    });
+    expect(execPrompt).toContain('Write the required discussion section into this file first.');
+    expect(execPrompt).not.toContain('All output MUST go into this file.');
+    expect(execPrompt).toContain('print a brief response summary of what you did, then say: Done');
+  });
 });
