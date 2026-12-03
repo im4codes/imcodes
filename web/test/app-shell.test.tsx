@@ -7318,30 +7318,110 @@ describe('App shell', () => {
       expect(screen.queryByText('Beta canon question?')).toBeNull();
       expect(screen.getByText('Sub prompt?')).toBeTruthy();
 
-      // Empty toolUseId across Beta (empty) alongside Sub also stays distinct
+      // Empty toolUseId with distinct eventIds: dismissing event A keeps A dismissed,
+      // does NOT block a subsequent independent empty-toolUseId prompt B, and answering B
+      // forwards raw empty toolUseId while leaving subsequent event C unblocked.
       await act(async () => {
         ws.emit({
           type: 'timeline.event',
           event: {
-            id: 'evt-beta-empty',
+            eventId: 'evt-beta-empty-a',
             ts: Date.now(),
             sessionId: 'deck_beta_brain',
             type: 'ask.question',
             payload: {
+              toolUseId: '',
               waitMs: 60_000,
-              questions: [{ question: 'Beta empty id?' }],
+              questions: [{ question: 'Beta empty A?' }],
             },
           },
         });
       });
-      expect(await screen.findByText('Beta empty id?')).toBeTruthy();
+      expect(await screen.findByText('Beta empty A?')).toBeTruthy();
       expect(screen.getByText('Sub prompt?')).toBeTruthy();
 
-      // Dismiss remaining cards -> jump closes Sub card cleanly
+      const betaEmptyACard = screen
+        .getAllByTestId('ask-question-dialog')
+        .find((el) => el.textContent?.includes('Beta empty A?'))!;
+      fireEvent.click(betaEmptyACard.querySelector('button:last-child')!);
+      await waitFor(() => expect(screen.queryByText('Beta empty A?')).toBeNull());
+
+      // Replay of dismissed evt-beta-empty-a must NOT reopen
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-beta-empty-a',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: '',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta empty A?' }],
+            },
+          },
+        });
+      });
+      expect(screen.queryByText('Beta empty A?')).toBeNull();
+
+      // New independent empty-toolUseId event B DOES surface while Sub card remains visible
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-beta-empty-b',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: '',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta empty B?' }],
+            },
+          },
+        });
+      });
+      expect(await screen.findByText('Beta empty B?')).toBeTruthy();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Answering empty-toolUseId card B sends raw { toolUseId: '' } and closes only B
+      ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-beta-empty-b' });
+      const betaEmptyBCard = screen
+        .getAllByTestId('ask-question-dialog')
+        .find((el) => el.textContent?.includes('Beta empty B?'))!;
+      const betaEmptyBSubmit = Array.from(betaEmptyBCard.querySelectorAll('button')).find((b) => b.textContent === 'ask-submit')!;
+      fireEvent.click(betaEmptyBSubmit);
+      await waitFor(() => {
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_beta_brain', 'answer', { toolUseId: '' });
+        expect(screen.queryByText('Beta empty B?')).toBeNull();
+      });
+
+      // Third independent empty-toolUseId event C still surfaces cleanly
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-beta-empty-c',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: '',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta empty C?' }],
+            },
+          },
+        });
+      });
+      expect(await screen.findByText('Beta empty C?')).toBeTruthy();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Jump closes Sub card cleanly while Beta empty C stays open
       const subCard = screen.getAllByTestId('ask-question-dialog').find((el) => el.textContent?.includes('Sub prompt?'))!;
       fireEvent.click(subCard.querySelector('button:first-of-type')!);
       await waitFor(() => expect(screen.queryByText('Sub prompt?')).toBeNull());
-      expect(screen.getByText('Beta empty id?')).toBeTruthy();
+      expect(screen.getByText('Beta empty C?')).toBeTruthy();
     }, 20_000);
   });
 

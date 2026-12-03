@@ -12,6 +12,8 @@ export { getPendingQuestionKey };
 export interface PendingQuestion {
   sessionName: string;
   toolUseId: string;
+  /** Timeline event ID fallback used when toolUseId is empty (e.g. codex-watcher without a call id). */
+  eventId?: string;
   questions: AskQuestionItem[];
   /** ms the model pauses for an answer before self-continuing (drives the countdown). */
   waitMs?: number;
@@ -495,7 +497,7 @@ function AskQuestionCard({
   // After that, the card auto-dismisses.
   const waitMs = typeof pending.waitMs === 'number' && pending.waitMs > 0 ? pending.waitMs : ASK_QUESTION_WAIT_MS;
   const totalMs = waitMs + ASK_QUESTION_RETENTION_MS;
-  const cardKey = getPendingQuestionKey(pending.sessionName, pending.toolUseId);
+  const cardKey = getPendingQuestionKey(pending.sessionName, pending.toolUseId, pending.eventId);
   const startedAtRef = useRef(Date.now());
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -548,7 +550,7 @@ function AskQuestionCard({
                   label={opt.label}
                   description={opt.description}
                   multiSelect={q.multiSelect}
-                  name={`ask-modal-${pending.sessionName}-${pending.toolUseId}-${qi}`}
+                  name={`ask-modal-${pending.sessionName}-${pending.toolUseId || pending.eventId || '0'}-${qi}`}
                   selected={Boolean(selections[qi]?.has(oi))}
                   onChange={() => {
                     if (q.multiSelect) toggleMultiOption(qi, oi);
@@ -682,7 +684,7 @@ export function AskQuestionDialog(props: Props) {
     }];
   const isMultiCards = items.length > 1;
   const deckItemKeys = useMemo(
-    () => items.map((i) => getPendingQuestionKey(i.pending.sessionName, i.pending.toolUseId)),
+    () => items.map((i) => getPendingQuestionKey(i.pending.sessionName, i.pending.toolUseId, i.pending.eventId)),
     [items],
   );
   const deckPager = useHorizontalPager(deckItemKeys, 'deck');
@@ -719,7 +721,7 @@ export function AskQuestionDialog(props: Props) {
           onClick={isMultiCards ? ((e) => { if (e.target === e.currentTarget) dismissActive(); }) : undefined}
         >
           {items.map((item) => {
-            const cardKey = getPendingQuestionKey(item.pending.sessionName, item.pending.toolUseId);
+            const cardKey = getPendingQuestionKey(item.pending.sessionName, item.pending.toolUseId, item.pending.eventId);
             return (
               <AskQuestionCard key={cardKey} item={item} isDeckMulti={isMultiCards} />
             );

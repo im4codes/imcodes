@@ -249,7 +249,7 @@ import { SessionSettingsDialog, type PeerAuditSettingsSession } from './componen
 import type { SessionSettingsOpenIntent } from './session-settings-open-intent.js';
 import { StartDiscussionDialog, type DiscussionPrefs, type SubSessionOption } from './components/StartDiscussionDialog.js';
 import { AskQuestionDialog, resolveAskQuestionSource, type AskQuestionDeckItem, type PendingQuestion } from './components/AskQuestionDialog.js';
-import { getPendingQuestionKey, shouldDismissPendingQuestion } from './ask-question-dismiss.js';
+import { getPendingQuestionKey, hasPendingQuestionIdentity, shouldDismissPendingQuestion } from './ask-question-dismiss.js';
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
 import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
@@ -6935,7 +6935,40 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // bringSubToFront so the callback can close over it). Just sync each render.
   subSessionsRef.current = subSessions;
 
-  const submitAskQuestionAnswer = useCallback((sessionName: string, toolUseId: string, answer: string): boolean => {
+  const dismissPendingQuestionCard = useCallback((sessionName: string, toolUseId: string, eventId?: string) => {
+    if (hasPendingQuestionIdentity(toolUseId, eventId)) {
+      const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
+      dismissedQuestionsRef.current.add(cardKey);
+      pendingQuestionAtMapRef.current.delete(cardKey);
+      setPendingQuestions((prev) => {
+        const next = prev.filter((p) => getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) !== cardKey);
+        return next.length === prev.length ? prev : next;
+      });
+      return;
+    }
+    // Empty toolUseId without an eventId (e.g. inline answer / cross-device echo):
+    // close open empty-ID cards for this session and dismiss each card by its own eventId
+    // so subsequent empty-toolUseId prompts with new eventIds remain allowed.
+    setPendingQuestions((prev) => {
+      let changed = false;
+      const next: PendingQuestion[] = [];
+      for (const pq of prev) {
+        if (pq.sessionName === sessionName && pq.toolUseId.trim().length === 0) {
+          changed = true;
+          const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
+          if (hasPendingQuestionIdentity(pq.toolUseId, pq.eventId)) {
+            dismissedQuestionsRef.current.add(pqKey);
+          }
+          pendingQuestionAtMapRef.current.delete(pqKey);
+        } else {
+          next.push(pq);
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const submitAskQuestionAnswer = useCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string): boolean => {
     const ws = wsRef.current;
     const sent = ws?.askAnswer(
       sessionName,
@@ -6962,15 +6995,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         answer,
       });
     }
-    const cardKey = getPendingQuestionKey(sessionName, toolUseId);
-    dismissedQuestionsRef.current.add(cardKey);
-    pendingQuestionAtMapRef.current.delete(cardKey);
-    setPendingQuestions((prev) => {
-      const next = prev.filter((p) => getPendingQuestionKey(p.sessionName, p.toolUseId) !== cardKey);
-      return next.length === prev.length ? prev : next;
-    });
+    dismissPendingQuestionCard(sessionName, toolUseId, eventId);
     return true;
-  }, []);
+  }, [dismissPendingQuestionCard]);
 
   // Re-surface still-pending questions in the DEDICATED dialog from timeline
   // history — `pendingQuestions` is otherwise only set from live WS events, so a
@@ -6980,11 +7007,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // answered/dismissed, and isn't already visible inline in the active session's chat timeline.
   const surfaceAskQuestionFromHistory = useCallback((sessionName: string, q: TrailingAskQuestion | null) => {
     if (!q || typeof q.toolUseId !== 'string') return;
-    const cardKey = getPendingQuestionKey(sessionName, q.toolUseId);
-    if (dismissedQuestionsRef.current.has(cardKey)) return;
+    const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
+    const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, eventId);
+    if (hasPendingQuestionIdentity(q.toolUseId, eventId) && dismissedQuestionsRef.current.has(cardKey)) return;
     if (isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return;
     setPendingQuestions((prev) => {
-      if (prev.some((p) => p.sessionName === sessionName || getPendingQuestionKey(p.sessionName, p.toolUseId) === cardKey)) {
+      if (prev.some((p) => p.sessionName === sessionName || getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) === cardKey)) {
         return prev; // this session already has an active question showing — don't override
       }
       pendingQuestionAtMapRef.current.set(cardKey, Date.now());
@@ -6993,6 +7021,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         {
           sessionName,
           toolUseId: q.toolUseId,
+          ...(eventId ? { eventId } : {}),
           questions: normalizeAskQuestionsPayload(q.questions),
           ...(typeof q.waitMs === 'number' ? { waitMs: q.waitMs } : {}),
         },
@@ -7467,13 +7496,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // device's copy of the card (answered from another tab/device).
         const answeredId = msg.event.payload.askToolUseId;
         if (typeof answeredId === 'string' && msg.event.sessionId) {
-          const cardKey = getPendingQuestionKey(msg.event.sessionId, answeredId);
-          dismissedQuestionsRef.current.add(cardKey);
-          pendingQuestionAtMapRef.current.delete(cardKey);
-          setPendingQuestions((prev) => {
-            const next = prev.filter((pq) => getPendingQuestionKey(pq.sessionName, pq.toolUseId) !== cardKey);
-            return next.length === prev.length ? prev : next;
-          });
+          dismissPendingQuestionCard(msg.event.sessionId, answeredId);
         }
       }
       if (msg.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS
@@ -7861,9 +7884,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (event.type === 'ask.question' || (isAskToolCall && liveAskQuestions && liveAskQuestions.length > 0)) {
           const normalizedQuestions = liveAskQuestions ?? [];
           const toolUseId = resolveAskQuestionEventToolUseId(event);
-          const cardKey = getPendingQuestionKey(event.sessionId, toolUseId);
+          const eventId = typeof event.eventId === 'string' && event.eventId.trim().length > 0
+            ? event.eventId.trim()
+            : undefined;
+          const cardKey = getPendingQuestionKey(event.sessionId, toolUseId, eventId);
+          const isDismissed = hasPendingQuestionIdentity(toolUseId, eventId)
+            && dismissedQuestionsRef.current.has(cardKey);
           if (
-            !dismissedQuestionsRef.current.has(cardKey)
+            !isDismissed
             && !isAskQuestionSessionVisible(event.sessionId, askQuestionUiStateRef.current)
           ) {
             setPendingQuestions((prev) => {
@@ -7871,7 +7899,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               const next: PendingQuestion[] = [];
               let updatedExisting = false;
               for (const existing of prev) {
-                const existingKey = getPendingQuestionKey(existing.sessionName, existing.toolUseId);
+                const existingKey = getPendingQuestionKey(existing.sessionName, existing.toolUseId, existing.eventId);
                 if (existingKey === cardKey) {
                   if (!pendingQuestionAtMapRef.current.has(cardKey)) {
                     pendingQuestionAtMapRef.current.set(cardKey, now);
@@ -7879,6 +7907,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   next.push({
                     sessionName: event.sessionId,
                     toolUseId,
+                    ...(eventId ? { eventId } : {}),
                     questions: normalizedQuestions,
                     ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
                   });
@@ -7894,6 +7923,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 next.push({
                   sessionName: event.sessionId,
                   toolUseId,
+                  ...(eventId ? { eventId } : {}),
                   questions: normalizedQuestions,
                   ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
                 });
@@ -7938,7 +7968,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const now = Date.now();
           setPendingQuestions((prev) => {
             const next = prev.filter((pq) => {
-              const cardKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId);
+              const cardKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
               const dismiss = shouldDismissPendingQuestion(
                 { sessionName: pq.sessionName, askedAt: pendingQuestionAtMapRef.current.get(cardKey) ?? 0 },
                 { sessionId: event.sessionId, sessionIdle: true },
@@ -15131,13 +15161,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             sourceKind: source.kind,
             onJumpToSession: () => jumpToAskQuestionSession(pq.sessionName),
             onSubmit: (answer) => {
-              submitAskQuestionAnswer(pq.sessionName, pq.toolUseId, answer);
+              submitAskQuestionAnswer(pq.sessionName, pq.toolUseId, answer, pq.eventId);
             },
             onDismiss: () => {
-              const cardKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId);
-              dismissedQuestionsRef.current.add(cardKey);
-              pendingQuestionAtMapRef.current.delete(cardKey);
-              setPendingQuestions((prev) => prev.filter((p) => getPendingQuestionKey(p.sessionName, p.toolUseId) !== cardKey));
+              dismissPendingQuestionCard(pq.sessionName, pq.toolUseId, pq.eventId);
             },
           };
         });

@@ -71,6 +71,7 @@ describe('findTrailingAskQuestion', () => {
     ]);
     expect(q).toEqual({
       toolUseId: 'tc-99',
+      eventId: 'ev-call-1',
       questions: [{ question: 'Proceed?', multiSelect: true, options: [{ label: 'Yes' }, { label: 'No' }] }],
     });
   });
@@ -106,6 +107,7 @@ describe('findTrailingAskQuestion', () => {
     };
     expect(findTrailingAskQuestion([user(), runCall])).toEqual({
       toolUseId: 'tc-run-1',
+      eventId: 'ev-run-1',
       questions: [{ question: 'Proceed?', multiSelect: false, options: [{ label: 'Yes' }, { label: 'No' }] }],
     });
 
@@ -119,6 +121,7 @@ describe('findTrailingAskQuestion', () => {
     };
     expect(findTrailingAskQuestion([inlineCall])).toEqual({
       toolUseId: 'tc-run-inline',
+      eventId: 'ev-run-inline',
       questions: [{ question: 'Pick inline?', multiSelect: false, options: [{ label: 'A' }, { label: 'B' }] }],
     });
 
@@ -147,6 +150,22 @@ describe('findTrailingAskQuestion', () => {
       waitMs: 5000,
     });
     expect(findTrailingAskQuestion([ask(), { type: 'tool.result', payload: { toolCallId: 't1', output: 'A' } }])).toBeNull();
+  });
+
+  it('preserves eventId when canonical ask.question carries empty toolUseId', () => {
+    const q = findTrailingAskQuestion([{
+      eventId: 'evt-empty-1',
+      type: 'ask.question',
+      payload: {
+        toolUseId: '',
+        questions: [{ question: 'No call id?', options: ['A', 'B'] }],
+      },
+    }]);
+    expect(q).toEqual({
+      toolUseId: '',
+      eventId: 'evt-empty-1',
+      questions: [{ question: 'No call id?', options: [{ label: 'A' }, { label: 'B' }] }],
+    });
   });
 
   it('tolerates legacy daemon pre-ask assistant.text flushed within 2000ms after ask.question (and raw ask_question tool.call)', () => {

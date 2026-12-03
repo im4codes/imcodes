@@ -10,6 +10,7 @@ export const PRE_ASK_FLUSH_REORDER_WINDOW_MS = 2000;
 
 export interface TrailingAskQuestion {
   toolUseId: string;
+  eventId?: string;
   questions: unknown[];
   waitMs?: number;
 }
@@ -82,6 +83,7 @@ export function findTrailingAskQuestionWithBoundary(
       return {
         question: {
           toolUseId,
+          ...(typeof event.eventId === 'string' && event.eventId ? { eventId: event.eventId } : {}),
           questions,
           ...(typeof event.payload?.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
         },
@@ -103,6 +105,7 @@ export function findTrailingAskQuestionWithBoundary(
     return {
       question: {
         toolUseId,
+        ...(typeof event.eventId === 'string' && event.eventId ? { eventId: event.eventId } : {}),
         questions,
         ...(typeof event.payload?.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
       },

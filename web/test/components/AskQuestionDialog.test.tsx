@@ -748,4 +748,39 @@ describe('AskQuestionDialog', () => {
     expect(container.querySelector('.ask-deck-pager .ask-pager-counter')?.textContent).toBe('1 / 2');
     expect(container.querySelector('.ask-deck-track')?.getAttribute('data-active-index')).toBe('0');
   });
+
+  it('keys concurrent empty-toolUseId cards by eventId without radio-name or React-key collision', () => {
+    const mkEmpty = (eventId: string, header: string): AskQuestionDeckItem => ({
+      pending: {
+        sessionName: 'deck_beta_brain',
+        toolUseId: '',
+        eventId,
+        waitMs: 60_000,
+        questions: [{
+          header,
+          question: `Question ${header}`,
+          options: [{ label: 'Yes' }, { label: 'No' }],
+        }],
+      },
+      sourceLabel: 'Beta',
+      onSubmit: vi.fn(),
+      onDismiss: vi.fn(),
+    });
+
+    const first = mkEmpty('evt-e1', 'E1');
+    const second = mkEmpty('evt-e2', 'E2');
+    const { container } = render(<AskQuestionDialogDeck items={[first, second]} />);
+    const dialogs = container.querySelectorAll('.ask-dialog');
+    expect(dialogs.length).toBe(2);
+    expect(dialogs[0]!.getAttribute('data-card-key')).toBe('deck_beta_brain\0event:evt-e1');
+    expect(dialogs[1]!.getAttribute('data-card-key')).toBe('deck_beta_brain\0event:evt-e2');
+
+    const r1 = dialogs[0]!.querySelector('input[type="radio"]') as HTMLInputElement;
+    const r2 = dialogs[1]!.querySelector('input[type="radio"]') as HTMLInputElement;
+    expect(r1.name).not.toBe(r2.name);
+    fireEvent.click(r1);
+    fireEvent.click(r2);
+    expect(r1.checked).toBe(true);
+    expect(r2.checked).toBe(true);
+  });
 });
