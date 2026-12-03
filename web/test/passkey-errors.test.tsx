@@ -215,10 +215,19 @@ describe('PasskeyManager error reporting', () => {
     const addBtn = screen.getByRole('button', { name: 'passkey.add' }) as HTMLButtonElement;
     expect(addBtn.disabled).toBe(false);
 
+    // Start Attempt B while Attempt A resolves late -> Attempt B keeps its 7s slow-prompt notice and cancel button
+    passkeyRegisterBeginMock.mockResolvedValueOnce({ challengeId: 'c-mgr-2', challenge: 'def' });
+    startRegistrationMock.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.click(addBtn);
+    await vi.waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(2));
+
     resolveStale({ id: 'stale-cred' });
     await Promise.resolve();
     await Promise.resolve();
     expect(passkeyRegisterCompleteMock).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(7000);
+    expect(await screen.findByTestId('passkey-manager-cancel-pending')).toBeDefined();
     view.unmount();
   });
 });

@@ -949,4 +949,80 @@ describe('LoginPage completionMode', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     regView.unmount();
   });
+
+  it('isolates a cancelled Passkey attempt from clearing a subsequent retry attempt slow-prompt timer and cancel action (login and register)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.stubGlobal('isSecureContext', true);
+    passkeyLoginCompleteMock.mockClear();
+    passkeyRegisterCompleteMock.mockClear();
+    passkeyLoginBeginMock.mockClear();
+    passkeyRegisterBeginMock.mockClear();
+    startAuthenticationMock.mockReset();
+    startRegistrationMock.mockReset();
+
+    // 1. Login: cancel Attempt A -> start Attempt B -> A resolves late while B is pending -> B still gets 7s notice + cancel button
+    let resolveLoginA!: (v: unknown) => void;
+    passkeyLoginBeginMock
+      .mockResolvedValueOnce({ challengeId: 'c-login-a', challenge: 'abc' })
+      .mockResolvedValueOnce({ challengeId: 'c-login-b', challenge: 'def' });
+    startAuthenticationMock
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveLoginA = resolve; }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+
+    const loginView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    await waitFor(() => expect(startAuthenticationMock).toHaveBeenCalledTimes(1));
+    vi.advanceTimersByTime(7000);
+    fireEvent.click(await screen.findByTestId('passkey-cancel-pending'));
+
+    // Back from password view and retry Passkey login (Attempt B)
+    const cancelPasswordButtons = screen.getAllByRole('button', { name: 'common.cancel' });
+    fireEvent.click(cancelPasswordButtons[cancelPasswordButtons.length - 1]!);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    await waitFor(() => expect(startAuthenticationMock).toHaveBeenCalledTimes(2));
+
+    // Late resolution of cancelled Attempt A must NOT cancel B's watchdog or invoke complete
+    resolveLoginA({ id: 'stale-login-A' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passkeyLoginCompleteMock).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(7000);
+    expect(await screen.findByTestId('passkey-slow-prompt-notice')).toBeDefined();
+    expect(screen.getByTestId('passkey-cancel-pending')).toBeDefined();
+    loginView.unmount();
+
+    // 2. Register: cancel Attempt A -> start Attempt B -> A resolves late while B is pending -> B still gets 7s notice + cancel button
+    let resolveRegA!: (v: unknown) => void;
+    passkeyRegisterBeginMock
+      .mockResolvedValueOnce({ challengeId: 'c-reg-a', challenge: 'abc' })
+      .mockResolvedValueOnce({ challengeId: 'c-reg-b', challenge: 'def' });
+    startRegistrationMock
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRegA = resolve; }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+
+    const regView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    await waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(1));
+    vi.advanceTimersByTime(7000);
+    fireEvent.click(await screen.findByTestId('passkey-cancel-pending'));
+
+    // Retry Passkey registration (Attempt B)
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    await waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(2));
+
+    resolveRegA({ id: 'stale-reg-A' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passkeyRegisterCompleteMock).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(7000);
+    expect(await screen.findByTestId('passkey-slow-prompt-notice')).toBeDefined();
+    expect(screen.getByTestId('passkey-cancel-pending')).toBeDefined();
+    regView.unmount();
+  });
 });

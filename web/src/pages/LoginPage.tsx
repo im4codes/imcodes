@@ -257,17 +257,24 @@ export function LoginPage({
   const [passkeySlowNotice, setPasskeySlowNotice] = useState<string | null>(null);
   const [passkeyPromptPending, setPasskeyPromptPending] = useState(false);
   const passkeySlowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const passkeySlowTimerOwnerRef = useRef<object | null>(null);
   const pendingPasskeyRef = useRef<{ attempt: LoginAuthAttempt & { cancel: () => void } } | null>(null);
-  const clearPasskeySlowWatchdog = (clearNotice = true) => {
+  const clearPasskeySlowWatchdog = (clearNotice = true, ownerAttempt?: object) => {
+    if (ownerAttempt && passkeySlowTimerOwnerRef.current !== ownerAttempt) {
+      return;
+    }
+    passkeySlowTimerOwnerRef.current = null;
     if (passkeySlowTimerRef.current !== null) {
       clearTimeout(passkeySlowTimerRef.current);
       passkeySlowTimerRef.current = null;
     }
     if (clearNotice) setPasskeySlowNotice(null);
   };
-  const startPasskeySlowWatchdog = (attempt: { isCurrent: () => boolean }) => {
+  const startPasskeySlowWatchdog = (attempt: LoginAuthAttempt) => {
     clearPasskeySlowWatchdog(true);
+    passkeySlowTimerOwnerRef.current = attempt;
     passkeySlowTimerRef.current = setTimeout(() => {
+      if (passkeySlowTimerOwnerRef.current !== attempt) return;
       passkeySlowTimerRef.current = null;
       if (attempt.isCurrent()) {
         setPasskeySlowNotice(t('login.passkey_slow_prompt'));
@@ -604,10 +611,10 @@ export function LoginPage({
       setPasskeyPromptPending(true);
       startPasskeySlowWatchdog(attempt);
       const authResponse = await startAuthentication(options as never);
-      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
-      clearPasskeySlowWatchdog(true);
-      if (attempt.isCurrent()) setPasskeyPromptPending(false);
       if (!attempt.isCurrent()) return;
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
+      clearPasskeySlowWatchdog(true, attempt);
+      setPasskeyPromptPending(false);
       await passkeyLoginComplete(challengeId, authResponse);
       if (!attempt.isCurrent()) return;
       completeWebLogin();
@@ -626,7 +633,7 @@ export function LoginPage({
       if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
       attempt.finish();
       if (stillCurrent) {
-        clearPasskeySlowWatchdog(true);
+        clearPasskeySlowWatchdog(true, attempt);
         setPasskeyPromptPending(false);
         setLoading(false);
       }
@@ -656,10 +663,10 @@ export function LoginPage({
       setPasskeyPromptPending(true);
       startPasskeySlowWatchdog(attempt);
       const regResponse = await startRegistration(options as never);
-      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
-      clearPasskeySlowWatchdog(true);
-      if (attempt.isCurrent()) setPasskeyPromptPending(false);
       if (!attempt.isCurrent()) return;
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
+      clearPasskeySlowWatchdog(true, attempt);
+      setPasskeyPromptPending(false);
       await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
       if (!attempt.isCurrent()) return;
       completeWebLogin();
@@ -671,7 +678,7 @@ export function LoginPage({
       if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
       attempt.finish();
       if (stillCurrent) {
-        clearPasskeySlowWatchdog(true);
+        clearPasskeySlowWatchdog(true, attempt);
         setPasskeyPromptPending(false);
         setLoading(false);
       }

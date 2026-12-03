@@ -21,10 +21,15 @@ export function PasskeyManager() {
   const [promptPending, setPromptPending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const slowTimerOwnerIdRef = useRef<number | null>(null);
   const activeCeremonyIdRef = useRef(0);
   const mountedRef = useRef(true);
 
-  const clearSlowWatchdog = (clearNotice = true) => {
+  const clearSlowWatchdog = (clearNotice = true, ownerId?: number) => {
+    if (ownerId !== undefined && slowTimerOwnerIdRef.current !== ownerId) {
+      return;
+    }
+    slowTimerOwnerIdRef.current = null;
     if (slowTimerRef.current !== null) {
       clearTimeout(slowTimerRef.current);
       slowTimerRef.current = null;
@@ -80,13 +85,15 @@ export function PasskeyManager() {
       const { challengeId, ...options } = beginRes;
       if (!isActive()) return;
       setPromptPending(true);
+      slowTimerOwnerIdRef.current = ceremonyId;
       slowTimerRef.current = setTimeout(() => {
+        if (slowTimerOwnerIdRef.current !== ceremonyId) return;
         slowTimerRef.current = null;
         if (isActive()) setSlowNotice(t('login.passkey_slow_prompt'));
       }, PASSKEY_SLOW_PROMPT_MS);
       const regResponse = await startRegistration(options as never);
       if (!isActive()) return;
-      clearSlowWatchdog(true);
+      clearSlowWatchdog(true, ceremonyId);
       setPromptPending(false);
       await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
       if (!isActive()) return;
@@ -97,7 +104,7 @@ export function PasskeyManager() {
       setError(t(classifyPasskeyError(err, 'passkey.add_error')));
     } finally {
       if (isActive()) {
-        clearSlowWatchdog(true);
+        clearSlowWatchdog(true, ceremonyId);
         setPromptPending(false);
         setAdding(false);
       }
