@@ -10312,5 +10312,55 @@ ${PREFERENCE_CONTEXT_END}`;
         await localRuntime.kill().catch(() => {});
       }
     });
+
+    it('settles abandoned queued entries as failed across pre-acceptance Promise rejection while preserving CONNECTION_LOST recovery', async () => {
+      const store = getTransportQueueStore();
+      (mock.provider.send as ReturnType<typeof vi.fn>)
+        .mockImplementationOnce(() => undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('session closed'), { code: 'SESSION_NOT_FOUND', recoverable: false }))
+        .mockImplementationOnce(() => undefined)
+        .mockRejectedValueOnce(Object.assign(new Error('connection lost'), { code: PROVIDER_ERROR_CODES.CONNECTION_LOST, recoverable: false }));
+
+      expect(runtime.send('turn 1', 'msg-ab-t1')).toBe('sent');
+      await waitForProviderSendCount(mock.provider, 1);
+      expect(runtime.send('queued snf', 'msg-ab-snf')).toBe('queued');
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 2);
+      await flushDispatch();
+
+      expect(timelineEmitterEmitMock).toHaveBeenCalledWith(
+        'deck_test_brain',
+        'transport.queue.failure',
+        expect.objectContaining({
+          clientMessageId: 'msg-ab-snf',
+          dropReason: 'expired',
+          failureReason: 'provider_error:SESSION_NOT_FOUND',
+        }),
+        expect.any(Object),
+      );
+      expect(runtime.activeDispatchEntries).toEqual([]);
+      expect(runtime.pendingEntries).toEqual([]);
+      expect(store.readSnapshot('deck_test_brain', 'ab-snf').failedMessageEntries.map((e) => e.clientMessageId))
+        .toContain('msg-ab-snf');
+      expect(runtime.rehydratePendingFromStore()).toBe(0);
+
+      // Control: pre-acceptance CONNECTION_LOST returns the SQLite handoff to queued (no failure event) so recovery can replay it
+      timelineEmitterEmitMock.mockClear();
+      expect(runtime.send('turn 3', 'msg-ab-t3')).toBe('sent');
+      await waitForProviderSendCount(mock.provider, 3);
+      expect(runtime.send('queued conn lost', 'msg-ab-conn')).toBe('queued');
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 4);
+      await flushDispatch();
+
+      expect(timelineEmitterEmitMock).not.toHaveBeenCalledWith(
+        'deck_test_brain',
+        'transport.queue.failure',
+        expect.objectContaining({ clientMessageId: 'msg-ab-conn' }),
+        expect.anything(),
+      );
+      expect(store.readSnapshot('deck_test_brain', 'ab-conn').pendingMessageEntries.map((e) => e.clientMessageId))
+        .toContain('msg-ab-conn');
+    });
   });
 });

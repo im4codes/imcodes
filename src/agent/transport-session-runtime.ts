@@ -1361,12 +1361,17 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._activeTurn = null;
         this.clearStalePendingCancelFallbackTimer();
         const activeEntries = this._activeDispatchEntries;
-        this.settleActiveDispatchHandoffs(activeEntries, {
-          providerStarted: this._activeDispatchProviderStarted,
-          providerAccepted: this._activeDispatchProviderAccepted,
-          sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
-          reason: `provider_error:${error.code}`,
-        });
+        const hasProviderBoundaryEvidence = this._activeDispatchProviderStarted
+          || this._activeDispatchProviderAccepted
+          || this._activeDispatchHasSideEffectEvidence;
+        if (hasProviderBoundaryEvidence) {
+          this.settleActiveDispatchHandoffs(activeEntries, {
+            providerStarted: this._activeDispatchProviderStarted,
+            providerAccepted: this._activeDispatchProviderAccepted,
+            sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+            reason: `provider_error:${error.code}`,
+          });
+        }
         this._activeDispatchProviderStarted = false;
         this.closeOpenTools(error.code === 'CANCELLED' ? 'cancelled' : 'errored', error.code === 'CANCELLED' ? 'user_cancelled' : 'provider_error');
         if (this._activeDispatchId !== null) {
@@ -1380,6 +1385,12 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._activeDispatchCancelled = false;
         if (canDrain) {
           this._activeDispatchEntries = [];
+          if (!hasProviderBoundaryEvidence) {
+            this.settleAbandonedActiveDispatchEntries(activeEntries, `provider_error:${error.code}`, {
+              preserveForRecovery: this.isPreservablePreAcceptanceError(error),
+              dropReason: error.code === 'CANCELLED' ? 'user_cleared' : 'expired',
+            });
+          }
           if (this._drainPending()) return;
         }
         // A provider onError means the turn was ACCEPTED and then failed/produced
@@ -1391,10 +1402,15 @@ export class TransportSessionRuntime implements SessionRuntime {
         this.setStatus(canDrain ? 'idle' : 'error');
         if (!canDrain) {
           // Let synchronous status listeners preserve the active payload first
-          // (CONNECTION_LOST recovery needs it), then clear local active state
-          // so non-relaunch errors cannot wedge future sends behind a phantom
-          // dispatch.
+          // (CONNECTION_LOST / already-busy recovery needs it), then settle any
+          // unowned pre-acceptance entries and clear local active state so
+          // non-relaunch errors cannot wedge future sends or strand cron waits.
           this._activeDispatchEntries = [];
+          if (!hasProviderBoundaryEvidence) {
+            this.settleAbandonedActiveDispatchEntries(activeEntries, `provider_error:${error.code}`, {
+              preserveForRecovery: this.isPreservablePreAcceptanceError(error),
+            });
+          }
           // The session-level queue is not tied to this one turn: a genuinely
           // unrecoverable provider error (crash, auth failure, restart) must
           // not leave anything queued behind it waiting forever for a turn
@@ -2744,6 +2760,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       providerStarted,
       providerAccepted: this._activeDispatchProviderAccepted,
       sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+      abandonIfUnaccepted: true,
       reason,
     });
     this._activeDispatchEntries = [];
@@ -2999,6 +3016,65 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
 
+  private isPreservablePreAcceptanceError(providerError: ProviderError): boolean {
+    if (providerError.code === PROVIDER_ERROR_CODES.CONNECTION_LOST) return true;
+    if (
+      providerError.code === PROVIDER_ERROR_CODES.PROVIDER_ERROR
+      && /already busy|session is busy|provider is busy/i.test(providerError.message)
+    ) {
+      return true;
+    }
+    return Boolean(
+      providerError.details
+      && typeof providerError.details === 'object'
+      && (providerError.details as Record<string, unknown>)[AGY_NATIVE_START_NOT_ATTEMPTED] === true,
+    );
+  }
+
+  /**
+   * Settle pre-acceptance active entries when the runtime permanently abandons
+   * them without a retry timer, FIFO requeue, or CONNECTION_LOST/busy relaunch.
+   * Transitions SQLite handoffs to `'failed'` (never back to `'queued'`, so a
+   * restart cannot replay dead pre-send work) and emits `transport.queue.failure`
+   * for any entry that came through the queue so cron/waiters settle immediately.
+   */
+  private settleAbandonedActiveDispatchEntries(
+    entries: PendingTransportMessage[],
+    reason: string,
+    options: { preserveForRecovery?: boolean; dropReason?: QueueDropReason } = {},
+  ): void {
+    if (entries.length === 0) return;
+    if (options.preserveForRecovery === true) {
+      this.releaseDispatchHandoffs(entries);
+      return;
+    }
+    const store = getTransportQueueStore();
+    for (const entry of entries) {
+      if (this._pendingMessages.some((pending) => pending.clientMessageId === entry.clientMessageId)) {
+        continue;
+      }
+      let failedSnapshot: QueueSnapshot | undefined;
+      if (entry.queueHandoff) {
+        try {
+          failedSnapshot = store.markFailed(this.sessionKey, entry.clientMessageId, 'dispatch_failed');
+        } catch (err) {
+          logger.warn(
+            { err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId, reason },
+            'runtime: failed to mark abandoned pre-acceptance handoff failed',
+          );
+        }
+      }
+      if (entry.queueHandoff || this._queuedViaRuntimeIds.has(entry.clientMessageId)) {
+        this.emitQueueFailureEvent(
+          entry.clientMessageId,
+          options.dropReason ?? 'expired',
+          reason,
+          failedSnapshot,
+        );
+      }
+    }
+  }
+
   /**
    * Settle the durable handoffs owned by an active dispatch before its local
    * state is discarded.  A handoff may be returned to the queue only when we
@@ -3016,6 +3092,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       providerAccepted?: boolean;
       sideEffectEvidence?: boolean;
       forceTerminal?: boolean;
+      abandonIfUnaccepted?: boolean;
+      dropReason?: QueueDropReason;
       reason?: string;
     } = {},
   ): void {
@@ -3025,7 +3103,13 @@ export class TransportSessionRuntime implements SessionRuntime {
       || options.providerAccepted === true
       || options.sideEffectEvidence === true;
     if (!terminal) {
-      this.releaseDispatchHandoffs(entries);
+      if (options.abandonIfUnaccepted === true) {
+        this.settleAbandonedActiveDispatchEntries(entries, options.reason ?? 'dispatch_failed', {
+          dropReason: options.dropReason,
+        });
+      } else {
+        this.releaseDispatchHandoffs(entries);
+      }
       return;
     }
     const store = getTransportQueueStore();
@@ -3086,6 +3170,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         providerStarted: this._activeDispatchProviderStarted,
         providerAccepted: this._activeDispatchProviderAccepted,
         sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        abandonIfUnaccepted: true,
         reason: `stale_dispatch:${reason}`,
       });
       this._activeDispatchEntries = [];
@@ -3984,6 +4069,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         providerStarted: this._activeDispatchProviderStarted,
         providerAccepted: this._activeDispatchProviderAccepted,
         sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        abandonIfUnaccepted: true,
         reason: 'sync_dispatch_prologue_failure',
       });
       this._activeDispatchEntries = [];
@@ -6770,8 +6856,12 @@ export class TransportSessionRuntime implements SessionRuntime {
             this.setStatus('error');
             return;
           }
-          this.releaseDispatchHandoffs(this._activeDispatchEntries);
+          const abandonedEntries = this._activeDispatchEntries;
           this._activeDispatchEntries = [];
+          this.settleAbandonedActiveDispatchEntries(abandonedEntries, `provider_error:${providerError.code}`, {
+            preserveForRecovery: this.isPreservablePreAcceptanceError(providerError),
+            dropReason: providerError.code === PROVIDER_ERROR_CODES.CANCELLED ? 'user_cleared' : 'expired',
+          });
           if (this._drainPending()) return;
           // Cancellation → idle (the user stopped). Recoverable budget exhausted
           // → error (we tried and could not deliver).
@@ -6780,11 +6870,14 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         this.setStatus('error');
         // Preserve the in-flight payload through the synchronous status
-        // listener above so a genuine CONNECTION_LOST can be copied to the
-        // resend queue, then clear runtime-local active state. Ordinary
-        // dispatch failures must not leave `hasActiveTurnWork()` true forever.
-        this.releaseDispatchHandoffs(this._activeDispatchEntries);
+        // listener above so a genuine CONNECTION_LOST / stuck-busy can be
+        // copied to the resend queue, then fail any remaining unowned entries
+        // and clear runtime-local active state so callers/cron cannot hang.
+        const abandonedEntries = this._activeDispatchEntries;
         this._activeDispatchEntries = [];
+        this.settleAbandonedActiveDispatchEntries(abandonedEntries, `provider_error:${providerError.code}`, {
+          preserveForRecovery: this.isPreservablePreAcceptanceError(providerError),
+        });
         // The failed message itself is not retried here — the provider is
         // likely broken for this specific turn — but the queue is
         // SESSION-level, not bound to this one turn: anything queued behind
@@ -7233,6 +7326,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         providerStarted: this._activeDispatchProviderStarted,
         providerAccepted: this._activeDispatchProviderAccepted,
         sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        abandonIfUnaccepted: true,
         reason: 'sync_dispatch_prologue_failure',
       });
       this._sending = false;
@@ -7356,6 +7450,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         providerStarted: this._activeDispatchProviderStarted,
         providerAccepted: this._activeDispatchProviderAccepted,
         sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        abandonIfUnaccepted: true,
+        dropReason: 'user_cleared',
         reason: 'user_cancelled_stale',
       });
       this._activeDispatchEntries = [];
@@ -7374,6 +7470,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       providerStarted: this._activeDispatchProviderStarted,
       providerAccepted: this._activeDispatchProviderAccepted,
       sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+      abandonIfUnaccepted: true,
+      dropReason: 'user_cleared',
       reason: 'user_cancelled',
     });
     this._sending = false;

@@ -49,6 +49,7 @@ import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
 import { createSendDispatchId, createSendMessageId } from '../../shared/send-message-id.js';
 import { normalizeCronSendActionForInterval } from '../../shared/cron-types.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
+import { getResendEntries } from './transport-resend-queue.js';
 
 /** Default retry budget when daemon admission returns `daemon_busy`. */
 const CRON_DAEMON_BUSY_DEFAULT_ATTEMPTS = 3;
@@ -986,7 +987,11 @@ interface CronCommandResultCollectorOptions {
   retryDelayMs?: number;
   maxAttempts?: number;
   maxWaitMs?: number;
-  runtime?: { pendingEntries?: readonly { clientMessageId: string }[]; providerSessionId?: string | null };
+  runtime?: {
+    pendingEntries?: readonly { clientMessageId: string }[];
+    activeDispatchEntries?: readonly { clientMessageId: string }[];
+    providerSessionId?: string | null;
+  };
 }
 
 /** Collect assistant output after a cron command until session goes idle, then send result to server. */
@@ -1017,6 +1022,7 @@ function collectCommandResult(
   const seenQueueDeliveryIds = new Set<string>();
   const seenQueueFailures = new Map<string, string>();
   let seenQueueResetReason: string | null = null;
+  let seenQueueStopped = false;
   let attemptTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let unsub = () => {};
@@ -1109,6 +1115,11 @@ function collectCommandResult(
     attemptTimer.unref?.();
   };
 
+  const formatQueueFailedDetail = (reason: unknown): string => {
+    const trimmed = typeof reason === 'string' && reason.trim() ? ` (${reason.trim()})` : '';
+    return `Cron queued command failed${trimmed} before delivery to ${sessionId}`;
+  };
+
   const handler = (e: TimelineEvent) => {
     if (finished || retryScheduled || e.sessionId !== sessionId) return;
     if (e.type === 'transport.queue.delivery' && typeof e.payload.clientMessageId === 'string') {
@@ -1122,7 +1133,7 @@ function collectCommandResult(
       return;
     }
     if (e.type === 'transport.queue.failure' && typeof e.payload.clientMessageId === 'string') {
-      const detail = `Cron queued command failed (${String(e.payload.failureReason ?? e.payload.dropReason ?? 'dispatch_failed')}) before delivery to ${sessionId}`;
+      const detail = formatQueueFailedDetail(e.payload.failureReason ?? e.payload.dropReason ?? 'dispatch_failed');
       seenQueueFailures.set(e.payload.clientMessageId, detail);
       if (waitingForQueueDeliveryId === e.payload.clientMessageId) {
         finish('error', detail);
@@ -1137,6 +1148,16 @@ function collectCommandResult(
       }
       return;
     }
+    if (e.type === 'session.state' && e.payload.state === 'stopped') {
+      seenQueueStopped = true;
+      if (waitingForQueueDeliveryId) {
+        finish('error', `Cron queued command stopped before delivery to ${sessionId}`);
+      }
+      return;
+    }
+    if (e.type === 'session.state' && typeof e.payload.state === 'string' && e.payload.state !== 'stopped') {
+      seenQueueStopped = false;
+    }
     if (waitingForQueueDeliveryId) {
       const waitId = waitingForQueueDeliveryId;
       const matchedPayloadFailed = Array.isArray(e.payload.failedMessageEntries)
@@ -1147,10 +1168,7 @@ function collectCommandResult(
         )
         : undefined;
       if (matchedPayloadFailed) {
-        const failureReason = typeof matchedPayloadFailed.failureReason === 'string' && matchedPayloadFailed.failureReason.trim()
-          ? ` (${matchedPayloadFailed.failureReason.trim()})`
-          : '';
-        finish('error', `Cron queued command failed${failureReason} before delivery to ${sessionId}`);
+        finish('error', formatQueueFailedDetail(matchedPayloadFailed.failureReason));
         return;
       }
       if ((e.type === 'session.state' || e.type === 'transport.queue.snapshot')
@@ -1168,26 +1186,22 @@ function collectCommandResult(
       }
       if (e.type === 'session.state') {
         const state = typeof e.payload.state === 'string' ? e.payload.state : '';
-        if (state === 'stopped') {
-          finish('error', `Cron queued command stopped before delivery to ${sessionId}`);
-          return;
-        }
         const storeSnapshot = getTransportQueueStore().readSnapshotSafely(sessionId, 'cron_queue_wait_probe');
         const matchedStoreFailed = storeSnapshot.failedMessageEntries.find((entry) => entry.clientMessageId === waitId);
         if (matchedStoreFailed) {
-          const failureReason = typeof matchedStoreFailed.failureReason === 'string' && matchedStoreFailed.failureReason.trim()
-            ? ` (${matchedStoreFailed.failureReason.trim()})`
-            : '';
-          finish('error', `Cron queued command failed${failureReason} before delivery to ${sessionId}`);
+          finish('error', formatQueueFailedDetail(matchedStoreFailed.failureReason));
           return;
         }
-        if (state === 'idle') {
+        if (state === 'idle' || state === 'error') {
           const hasTombstone = getTransportQueueStore().hasDeliveryTombstone(sessionId, waitId);
           const inStore = storeSnapshot.pendingMessageEntries.some((entry) => entry.clientMessageId === waitId);
           const inRuntime = Array.isArray(options.runtime?.pendingEntries)
             && options.runtime.pendingEntries.some((entry) => entry.clientMessageId === waitId);
-          if (!hasTombstone && !inStore && !inRuntime) {
-            finish('error', `Cron queued command dropped before delivery to ${sessionId}`);
+          const inActiveDispatch = Array.isArray(options.runtime?.activeDispatchEntries)
+            && options.runtime.activeDispatchEntries.some((entry) => entry.clientMessageId === waitId);
+          const inResend = getResendEntries(sessionId).some((entry) => entry.clientMessageId === waitId);
+          if (!hasTombstone && !inStore && !inRuntime && !inActiveDispatch && !inResend) {
+            finish('error', `Cron queued command ${state === 'error' ? 'failed' : 'dropped'} before delivery to ${sessionId}`);
             return;
           }
         }
@@ -1234,6 +1248,16 @@ function collectCommandResult(
       }
       if (seenQueueResetReason) {
         finish('error', `Cron queued command reset (${seenQueueResetReason}) before delivery to ${sessionId}`);
+        return;
+      }
+      if (seenQueueStopped) {
+        finish('error', `Cron queued command stopped before delivery to ${sessionId}`);
+        return;
+      }
+      const storeSnapshot = getTransportQueueStore().readSnapshotSafely(sessionId, 'cron_queue_wait_enter');
+      const matchedStoreFailed = storeSnapshot.failedMessageEntries.find((entry) => entry.clientMessageId === clientMessageId);
+      if (matchedStoreFailed) {
+        finish('error', formatQueueFailedDetail(matchedStoreFailed.failureReason));
         return;
       }
       waitingForQueueDeliveryId = clientMessageId;
