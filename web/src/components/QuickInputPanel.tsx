@@ -323,6 +323,8 @@ let _inFlightSaves = 0;
 let _inFlightFetches = 0;
 let _fetchEpoch = 0;
 let _lastFetchFailed = false;
+let _pendingRetryOnFetchFailure = false;
+let _fetchSawLocalMutation = false;
 let _pendingBlindInvalidation = false;
 const _pendingRemoteVersions = new Set<string>();
 const _knownOwnPutVersionSet = new Set<string>();
@@ -1086,6 +1088,8 @@ function resetInMemoryQuickDataForAuthChange(revalidateSubscribers: boolean): vo
   _inFlightFetches = 0;
   _fetchEpoch += 1;
   _lastFetchFailed = false;
+  _pendingRetryOnFetchFailure = false;
+  _fetchSawLocalMutation = false;
   resetPendingInvalidations();
   _knownOwnPutVersionSet.clear();
   _knownOwnPutVersionOrder.length = 0;
@@ -1874,6 +1878,123 @@ function rebasePendingDebounceTupleOntoServer(
   return rebasedView;
 }
 
+function applyFetchedQuickDataSnapshot(
+  server: QuickData,
+  serverVersion: string | null,
+  fetchBinding: AuthBinding,
+): QuickData {
+  const hadPriorHydration = _hasHydratedFromServer;
+  _hasHydratedFromServer = true;
+  _boundBinding = fetchBinding;
+  const rebasedView = hadPriorHydration
+    ? rebasePendingDebounceTupleOntoServer(server, serverVersion, fetchBinding)
+    : null;
+  if (rebasedView !== null) {
+    _fetchSawLocalMutation = false;
+    return rebasedView;
+  }
+  if (hadPriorHydration && _inFlightSaves > 0) {
+    if (serverVersion && !isKnownOwnEchoVersion(serverVersion)) {
+      recordPendingRemoteVersion(serverVersion);
+    } else if (!serverVersion) {
+      _pendingBlindInvalidation = true;
+    }
+    const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
+    return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
+  }
+  _serverVersion = serverVersion;
+  const syncedServer = sanitizeQuickDataForSync(server);
+  const shouldReplayPending = _debounceTimer === null && _inFlightSaves === 0;
+  const pendingSlots = shouldReplayPending ? readPendingSnapshots(fetchBinding.scope) : [];
+  if (_mutatedBeforeHydration || pendingSlots.length > 0) {
+    const preOps = _preHydrationOps.splice(0);
+    _mutatedBeforeHydration = false;
+    const consolidated = pendingSlots.length > 0
+      ? consolidatePendingSlots(syncedServer, pendingSlots, fetchBinding.scope)
+      : { merged: syncedServer, removedAllTexts: [] as string[], hasUnconfirmedSync: false };
+    let mergedSync = consolidated.merged;
+    const syncPreOps = preOps.filter(isSyncHistoryClearOrSyncOp);
+    if (syncPreOps.length > 0) {
+      mergedSync = sanitizeQuickDataForSync(applyPreHydrationOps(mergedSync, syncPreOps));
+    }
+    const localOnly = replayPendingLocalOnlySlots(
+      fetchBinding.scope,
+      pendingSlots,
+      filterLocalOnlyOps(preOps),
+    );
+    _baseline = syncedServer;
+    _syncedData = mergedSync;
+    if (consolidated.removedAllTexts.length > 0) {
+      const mergedGlobal = new Set(mergedSync.history);
+      for (const item of consolidated.removedAllTexts) {
+        if (!mergedGlobal.has(item)) _pendingRemovedAllTexts.add(item);
+      }
+    }
+    const composedView = composeQuickDataView(applyPendingAdds(mergedSync), localOnly);
+    _fetchSawLocalMutation = false;
+    quickDataResource.mutate(composedView);
+    if (pendingSlots.length > 0 && fetchBinding.scope) {
+      if (consolidated.hasUnconfirmedSync) {
+        const rev = ++_saveRevision;
+        const clientId = _clientInstanceId;
+        const entryId = makePendingEntryId(clientId, rev);
+        const ownKey = getQuickDataPendingStorageKey(fetchBinding.scope, clientId);
+        const diskAppliedIds = new Set(readDiskLocalOnlyStoreRecord(fetchBinding.scope).appliedPendingEntryIds);
+        const ownKeyProtected = Boolean(
+          ownKey && pendingSlots.some((s) => s.storageKey === ownKey && slotHasLocalOnlyPayload(s) && !diskAppliedIds.has(s.entryId)),
+        );
+        if (!ownKeyProtected) {
+          writePendingSnapshot(
+            fetchBinding.scope,
+            buildPendingSnapshotRecord(fetchBinding.scope, rev, mergedSync, consolidated.removedAllTexts, clientId, syncedServer),
+          );
+        }
+        runSave(mergedSync, {
+          revision: rev,
+          entryId,
+          clientId,
+          binding: fetchBinding,
+          baselineSnapshot: syncedServer,
+          expectedVersion: serverVersion,
+          removedAllTexts: consolidated.removedAllTexts,
+          consolidatedSlots: pendingSlots,
+        });
+      } else {
+        // All slots already had their sync delta confirmed; clean up any whose local-only
+        // payload is now confirmed persisted on disk without firing a redundant PUT.
+        settleConsolidatedPendingSlotsAfterSync(fetchBinding.scope, pendingSlots);
+      }
+    }
+    return composedView;
+  }
+  _baseline = syncedServer;
+  _syncedData = syncedServer;
+  const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
+  const result = composeQuickDataView(applyPendingAdds(syncedServer), latestLocalOnly);
+  if (_fetchSawLocalMutation) {
+    _fetchSawLocalMutation = false;
+    quickDataResource.mutate(result);
+  }
+  return result;
+}
+
+function buildOfflineFallbackQuickDataView(fetchBinding: AuthBinding): QuickData {
+  const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
+  if (_hasHydratedFromServer) {
+    return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
+  }
+  const slots = readPendingSnapshots(fetchBinding.scope);
+  const consolidatedSync = slots.length > 0
+    ? consolidatePendingSlots(EMPTY_QUICK_DATA, slots, fetchBinding.scope).merged
+    : EMPTY_QUICK_DATA;
+  const syncPreOps = _preHydrationOps.filter(isSyncHistoryClearOrSyncOp);
+  const offlineSync = syncPreOps.length > 0
+    ? sanitizeQuickDataForSync(applyPreHydrationOps(consolidatedSync, syncPreOps))
+    : consolidatedSync;
+  const offlineLocal = applyLocalOnlyOpsList(latestLocalOnly, filterLocalOnlyOps(_preHydrationOps));
+  return composeQuickDataView(offlineSync, offlineLocal);
+}
+
 // Explicit annotation: the fetcher closure references `quickDataResource`
 // (in both the merge-on-hydrate path and the keep-current-on-error path),
 // so TS needs the type up front to avoid `implicitly any` in the cycle.
@@ -1883,110 +2004,57 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
     const fetchBinding = captureCurrentBinding();
     const ctrl = fetchBinding.controller;
     const localFetchEpoch = _fetchEpoch;
+    _fetchSawLocalMutation = false;
     _inFlightControllers.add(ctrl);
     _inFlightFetches += 1;
+    let lastFetchedSnapshot: { server: QuickData; serverVersion: string | null } | null = null;
     try {
       for (let pass = 0; pass < MAX_COALESCED_FETCH_PASSES; pass += 1) {
         resetPendingInvalidations();
-        const res = await apiFetch<{ data: QuickData; version?: string }>('/api/quick-data', { signal: ctrl.signal });
+        _pendingRetryOnFetchFailure = false;
+        let res: { data: QuickData; version?: string };
+        try {
+          res = await apiFetch<{ data: QuickData; version?: string }>('/api/quick-data', { signal: ctrl.signal });
+        } catch {
+          if (!isBindingCurrent(fetchBinding)) {
+            return EMPTY_QUICK_DATA;
+          }
+          _lastFetchFailed = true;
+          const shouldRetry = (_pendingRetryOnFetchFailure || hasPendingInvalidation())
+            && _inFlightSaves === 0
+            && quickDataResource.hasSubscribers()
+            && pass + 1 < MAX_COALESCED_FETCH_PASSES;
+          if (shouldRetry) {
+            _pendingRetryOnFetchFailure = false;
+            continue;
+          }
+          if (_pendingRetryOnFetchFailure) {
+            _pendingRetryOnFetchFailure = false;
+            _pendingBlindInvalidation = true;
+          }
+          if (lastFetchedSnapshot !== null) {
+            return applyFetchedQuickDataSnapshot(
+              lastFetchedSnapshot.server,
+              lastFetchedSnapshot.serverVersion,
+              fetchBinding,
+            );
+          }
+          return buildOfflineFallbackQuickDataView(fetchBinding);
+        }
+
         if (!isBindingCurrent(fetchBinding)) {
           abortBindingAndInFlightRequests(fetchBinding);
           return normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA);
         }
         _lastFetchFailed = false;
+        _pendingRetryOnFetchFailure = false;
         const server = normalizeQuickData(res.data);
         const serverVersion = typeof res.version === 'string' && res.version ? res.version : null;
         if (serverVersion) {
           _pendingRemoteVersions.delete(serverVersion);
         }
-        const hadPriorHydration = _hasHydratedFromServer;
-        _hasHydratedFromServer = true;
-        _boundBinding = fetchBinding;
-        const rebasedView = hadPriorHydration
-          ? rebasePendingDebounceTupleOntoServer(server, serverVersion, fetchBinding)
-          : null;
-        let result: QuickData;
-        if (rebasedView !== null) {
-          result = rebasedView;
-        } else if (hadPriorHydration && _inFlightSaves > 0) {
-          if (serverVersion && !isKnownOwnEchoVersion(serverVersion)) {
-            recordPendingRemoteVersion(serverVersion);
-          } else if (!serverVersion) {
-            _pendingBlindInvalidation = true;
-          }
-          const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
-          return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
-        } else {
-          _serverVersion = serverVersion;
-          const syncedServer = sanitizeQuickDataForSync(server);
-          const shouldReplayPending = _debounceTimer === null && _inFlightSaves === 0;
-          const pendingSlots = shouldReplayPending ? readPendingSnapshots(fetchBinding.scope) : [];
-          if (_mutatedBeforeHydration || pendingSlots.length > 0) {
-            const preOps = _preHydrationOps.splice(0);
-            _mutatedBeforeHydration = false;
-            const consolidated = pendingSlots.length > 0
-              ? consolidatePendingSlots(syncedServer, pendingSlots, fetchBinding.scope)
-              : { merged: syncedServer, removedAllTexts: [] as string[], hasUnconfirmedSync: false };
-            let mergedSync = consolidated.merged;
-            const syncPreOps = preOps.filter(isSyncHistoryClearOrSyncOp);
-            if (syncPreOps.length > 0) {
-              mergedSync = sanitizeQuickDataForSync(applyPreHydrationOps(mergedSync, syncPreOps));
-            }
-            const localOnly = replayPendingLocalOnlySlots(
-              fetchBinding.scope,
-              pendingSlots,
-              filterLocalOnlyOps(preOps),
-            );
-            _baseline = syncedServer;
-            _syncedData = mergedSync;
-            if (consolidated.removedAllTexts.length > 0) {
-              const mergedGlobal = new Set(mergedSync.history);
-              for (const item of consolidated.removedAllTexts) {
-                if (!mergedGlobal.has(item)) _pendingRemovedAllTexts.add(item);
-              }
-            }
-            const composedView = composeQuickDataView(applyPendingAdds(mergedSync), localOnly);
-            quickDataResource.mutate(composedView);
-            if (pendingSlots.length > 0 && fetchBinding.scope) {
-              if (consolidated.hasUnconfirmedSync) {
-                const rev = ++_saveRevision;
-                const clientId = _clientInstanceId;
-                const entryId = makePendingEntryId(clientId, rev);
-                const ownKey = getQuickDataPendingStorageKey(fetchBinding.scope, clientId);
-                const diskAppliedIds = new Set(readDiskLocalOnlyStoreRecord(fetchBinding.scope).appliedPendingEntryIds);
-                const ownKeyProtected = Boolean(
-                  ownKey && pendingSlots.some((s) => s.storageKey === ownKey && slotHasLocalOnlyPayload(s) && !diskAppliedIds.has(s.entryId)),
-                );
-                if (!ownKeyProtected) {
-                  writePendingSnapshot(
-                    fetchBinding.scope,
-                    buildPendingSnapshotRecord(fetchBinding.scope, rev, mergedSync, consolidated.removedAllTexts, clientId, syncedServer),
-                  );
-                }
-                runSave(mergedSync, {
-                  revision: rev,
-                  entryId,
-                  clientId,
-                  binding: fetchBinding,
-                  baselineSnapshot: syncedServer,
-                  expectedVersion: serverVersion,
-                  removedAllTexts: consolidated.removedAllTexts,
-                  consolidatedSlots: pendingSlots,
-                });
-              } else {
-                // All slots already had their sync delta confirmed; clean up any whose local-only
-                // payload is now confirmed persisted on disk without firing a redundant PUT.
-                settleConsolidatedPendingSlotsAfterSync(fetchBinding.scope, pendingSlots);
-              }
-            }
-            result = composedView;
-          } else {
-            _baseline = syncedServer;
-            _syncedData = syncedServer;
-            const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
-            result = composeQuickDataView(applyPendingAdds(syncedServer), latestLocalOnly);
-          }
-        }
+        lastFetchedSnapshot = { server, serverVersion };
+
         if (
           _inFlightSaves === 0
           && hasPendingInvalidation()
@@ -1995,30 +2063,16 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
         ) {
           continue;
         }
-        return result;
+        return applyFetchedQuickDataSnapshot(server, serverVersion, fetchBinding);
       }
-      const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
-      return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
-    } catch {
-      if (!isBindingCurrent(fetchBinding)) {
-        return EMPTY_QUICK_DATA;
+      if (lastFetchedSnapshot !== null) {
+        return applyFetchedQuickDataSnapshot(
+          lastFetchedSnapshot.server,
+          lastFetchedSnapshot.serverVersion,
+          fetchBinding,
+        );
       }
-      _lastFetchFailed = true;
-      resetPendingInvalidations();
-      const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
-      if (_hasHydratedFromServer) {
-        return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
-      }
-      const slots = readPendingSnapshots(fetchBinding.scope);
-      const consolidatedSync = slots.length > 0
-        ? consolidatePendingSlots(EMPTY_QUICK_DATA, slots, fetchBinding.scope).merged
-        : EMPTY_QUICK_DATA;
-      const syncPreOps = _preHydrationOps.filter(isSyncHistoryClearOrSyncOp);
-      const offlineSync = syncPreOps.length > 0
-        ? sanitizeQuickDataForSync(applyPreHydrationOps(consolidatedSync, syncPreOps))
-        : consolidatedSync;
-      const offlineLocal = applyLocalOnlyOpsList(latestLocalOnly, filterLocalOnlyOps(_preHydrationOps));
-      return composeQuickDataView(offlineSync, offlineLocal);
+      return buildOfflineFallbackQuickDataView(fetchBinding);
     } finally {
       _inFlightControllers.delete(ctrl);
       if (_fetchEpoch === localFetchEpoch) {
@@ -2055,8 +2109,13 @@ function handleQuickDataUpdatedFromServer(version?: string | null): void {
 }
 
 function handleQuickDataReconnect(opts?: QuickDataReconnectOptions): void {
+  if (!quickDataResource.hasSubscribers()) return;
   if (_lastFetchFailed || opts?.isReconnect !== false) {
     invalidateQuickData();
+    return;
+  }
+  if (_inFlightFetches > 0 || _inFlightSaves > 0) {
+    _pendingRetryOnFetchFailure = true;
   }
 }
 
@@ -2143,6 +2202,7 @@ function updateQuickData(syncUpdater: (prevSync: QuickData) => QuickData, op?: P
     _syncedData = nextSync;
   }
 
+  if (_inFlightFetches > 0) _fetchSawLocalMutation = true;
   quickDataResource.set(composeQuickDataView(applyPendingAdds(nextSync), nextLocalOnly));
   if (_hasHydratedFromServer && syncChanged) {
     scheduleSave(nextSync, true);
@@ -2307,6 +2367,8 @@ export function __simulateReloadForTests(opts?: { clientId?: string }): void {
   _inFlightFetches = 0;
   _fetchEpoch += 1;
   _lastFetchFailed = false;
+  _pendingRetryOnFetchFailure = false;
+  _fetchSawLocalMutation = false;
   resetPendingInvalidations();
   _knownOwnPutVersionSet.clear();
   _knownOwnPutVersionOrder.length = 0;

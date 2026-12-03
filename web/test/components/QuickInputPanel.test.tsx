@@ -4235,4 +4235,227 @@ describe('QuickInputPanel cross-device & shared-session sync revalidation', () =
     expect(screen.getByText('remote-during-outage')).toBeTruthy();
     expect(screen.getByText('offline-local-prompt')).toBeTruthy();
   });
+
+  it('retries after older GET fails when initial open, reconnect, or remote update arrived mid-fetch without adding GETs on clean boot', async () => {
+    // Part A: clean boot — initial WS open (isReconnect: false) during succeeding GET #1 triggers 0 extra GETs
+    let getCalls = 0;
+    let releaseGet: ((res: { data: QuickData; version: string }) => void) | null = null;
+    let rejectGet: ((err: Error) => void) | null = null;
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return new Promise<{ data: QuickData; version: string }>((resolve) => {
+            releaseGet = resolve;
+          });
+        }
+        if (getCalls === 2) {
+          return new Promise<{ data: QuickData; version: string }>((_, reject) => {
+            rejectGet = reject;
+          });
+        }
+        return Promise.resolve({
+          data: {
+            history: [`recovered-get-${getCalls}`],
+            sessionHistory: { deck_main: [`recovered-get-${getCalls}`] },
+            historyTimestamps: { [`recovered-get-${getCalls}`]: 5000 },
+            sessionHistoryTimestamps: { deck_main: { [`recovered-get-${getCalls}`]: 5000 } },
+            commands: [],
+            phrases: [],
+          },
+          version: `v1:rec-${getCalls}`,
+        });
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    function BootHarness() {
+      const quick = useQuickData();
+      return (
+        <QuickInputPanel
+          open={true}
+          onClose={vi.fn()}
+          onSelect={vi.fn()}
+          onSend={vi.fn()}
+          agentType="claude-code-sdk"
+          sessionName="deck_main"
+          data={quick.data}
+          loaded={quick.loaded}
+          onAddCommand={quick.addCommand}
+          onAddPhrase={quick.addPhrase}
+          onRemoveCommand={quick.removeCommand}
+          onRemovePhrase={quick.removePhrase}
+          onRemoveHistory={quick.removeHistory}
+          onRemoveSessionHistory={quick.removeSessionHistory}
+          onClearHistory={quick.clearHistory}
+          onClearSessionHistory={quick.clearSessionHistory}
+        />
+      );
+    }
+
+    const view1 = render(<BootHarness />);
+    await flushMicrotasks();
+    expect(getCalls).toBe(1);
+    act(() => { notifyQuickDataReconnect({ isReconnect: false }); });
+    await act(async () => {
+      releaseGet!({
+        data: { history: ['clean-boot'], sessionHistory: { deck_main: ['clean-boot'] }, commands: [], phrases: [] },
+        version: 'v1:clean',
+      });
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(getCalls).toBe(1);
+    expect(screen.getByText('clean-boot')).toBeTruthy();
+    view1.unmount();
+
+    // Part B: GET in flight -> mid-fetch initial open (isReconnect: false), reconnect (true), or WS remote update -> older GET FAILS -> retries immediately
+    const scenarios: Array<() => void> = [
+      () => notifyQuickDataReconnect({ isReconnect: false }),
+      () => notifyQuickDataReconnect({ isReconnect: true }),
+      () => notifyQuickDataUpdatedFromServer('v1:remote-mid-fail'),
+    ];
+    for (const [idx, triggerMidFetch] of scenarios.entries()) {
+      __resetQuickDataForTests();
+      let scenarioGets = 0;
+      let rejectFirst!: (err: Error) => void;
+      apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+          scenarioGets += 1;
+          if (scenarioGets === 1) {
+            return new Promise((_, reject) => { rejectFirst = reject; });
+          }
+          return Promise.resolve({
+            data: {
+              history: [`recovered-scenario-${idx}`],
+              sessionHistory: { deck_main: [`recovered-scenario-${idx}`] },
+              historyTimestamps: { [`recovered-scenario-${idx}`]: 6000 },
+              sessionHistoryTimestamps: { deck_main: { [`recovered-scenario-${idx}`]: 6000 } },
+              commands: [],
+              phrases: [],
+            },
+            version: `v1:scenario-${idx}`,
+          });
+        }
+        return Promise.resolve({ aliases: [] });
+      });
+
+      const v = render(<BootHarness />);
+      await flushMicrotasks();
+      expect(scenarioGets).toBe(1);
+      act(() => { triggerMidFetch(); });
+      await act(async () => {
+        rejectFirst(new Error('transient_older_get_failure'));
+        for (let i = 0; i < 8; i += 1) await Promise.resolve();
+      });
+      expect(scenarioGets).toBe(2);
+      expect(screen.getByText(`recovered-scenario-${idx}`)).toBeTruthy();
+      v.unmount();
+    }
+  });
+
+  it('preserves pre-hydration local short edits across two-pass coalesced GET hydration and includes both in UI and next PUT', async () => {
+    let getCount = 0;
+    let releaseFirstGet: ((res: { data: QuickData; version: string }) => void) | null = null;
+    const putBodies: QuickData[] = [];
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Promise<{ data: QuickData; version: string }>((resolve) => {
+            releaseFirstGet = resolve;
+          });
+        }
+        return Promise.resolve({
+          data: {
+            history: ['remote-v2-entry'],
+            sessionHistory: { deck_main: ['remote-v2-entry'] },
+            historyTimestamps: { 'remote-v2-entry': 2000 },
+            sessionHistoryTimestamps: { deck_main: { 'remote-v2-entry': 2000 } },
+            commands: [],
+            phrases: [],
+          },
+          version: 'v1:two-pass-2',
+        });
+      }
+      if (url === '/api/quick-data' && init?.method === 'PUT') {
+        const parsed = JSON.parse(String(init.body)) as { data: QuickData };
+        putBodies.push(parsed.data);
+        return Promise.resolve({ ok: true, version: 'v1:after-two-pass-put' });
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    let quick!: ReturnType<typeof useQuickData>;
+    function PreHydrationTwoPassHarness() {
+      quick = useQuickData();
+      return (
+        <QuickInputPanel
+          open={true}
+          onClose={vi.fn()}
+          onSelect={vi.fn()}
+          onSend={vi.fn()}
+          agentType="claude-code-sdk"
+          sessionName="deck_main"
+          data={quick.data}
+          loaded={quick.loaded}
+          onAddCommand={quick.addCommand}
+          onAddPhrase={quick.addPhrase}
+          onRemoveCommand={quick.removeCommand}
+          onRemovePhrase={quick.removePhrase}
+          onRemoveHistory={quick.removeHistory}
+          onRemoveSessionHistory={quick.removeSessionHistory}
+          onClearHistory={quick.clearHistory}
+          onClearSessionHistory={quick.clearSessionHistory}
+        />
+      );
+    }
+
+    render(<PreHydrationTwoPassHarness />);
+    await flushMicrotasks();
+    expect(getCount).toBe(1);
+    expect(typeof releaseFirstGet).toBe('function');
+
+    // Before GET #1 resolves, record a short local message AND receive remote WS version
+    vi.setSystemTime(1500);
+    act(() => {
+      quick.recordHistory('local-pre-hydrate-short', 'deck_main');
+      notifyQuickDataUpdatedFromServer('v1:two-pass-2');
+    });
+
+    await act(async () => {
+      releaseFirstGet!({
+        data: {
+          history: ['stale-v1-entry'],
+          sessionHistory: { deck_main: ['stale-v1-entry'] },
+          historyTimestamps: { 'stale-v1-entry': 1000 },
+          sessionHistoryTimestamps: { deck_main: { 'stale-v1-entry': 1000 } },
+          commands: [],
+          phrases: [],
+        },
+        version: 'v1:two-pass-1',
+      });
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+
+    expect(getCount).toBe(2);
+    expect(screen.getByText('remote-v2-entry')).toBeTruthy();
+    expect(screen.getByText('local-pre-hydrate-short')).toBeTruthy();
+
+    // Subsequent edit triggers PUT containing both remote-v2-entry and local-pre-hydrate-short
+    vi.setSystemTime(3000);
+    act(() => { quick.recordHistory('next-post-hydrate', 'deck_main'); });
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    expect(putBodies).toHaveLength(1);
+    expect(putBodies[0]!.sessionHistory['deck_main']).toEqual([
+      'next-post-hydrate',
+      'local-pre-hydrate-short',
+      'remote-v2-entry',
+    ]);
+  });
 });
