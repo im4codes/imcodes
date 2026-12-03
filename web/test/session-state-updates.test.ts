@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyPendingDaemonModelSwitches,
   collectSwitchedSubSessionModels,
   markSessionRunningIfNeeded,
+  reconcilePendingDaemonModelSwitches,
+  recordPendingDaemonModelSwitch,
   replaceAtIfChanged,
   resolveSubUsageUpdateDisplayModel,
   updateSessionIfChanged,
@@ -136,5 +139,51 @@ describe('sub-session model switch usage and cache reconciliation', () => {
     ]);
     expect([...second.changed.entries()]).toEqual([['deck_sub_a', 'gpt-6.2-astra']]);
     expect(second.changed.has('deck_sub_b')).toBe(false);
+  });
+
+  it('tracks pending daemon model switch overrides until authoritative metadata catches up or instance changes', () => {
+    const sub = {
+      sessionName: 'deck_sub_byok1',
+      sessionInstanceId: 'inst-1',
+      runtimeEpoch: 1,
+      type: 'codex-sdk',
+      activeModel: 'gpt-6.2-sol',
+      requestedModel: 'gpt-6.2-sol',
+      modelDisplay: 'gpt-6.2-sol',
+    };
+
+    const recorded = recordPendingDaemonModelSwitch(new Map(), 'deck_sub_byok1', 'gpt-6.2-astra', sub);
+    expect(recorded.get('deck_sub_byok1')).toEqual({
+      model: 'gpt-6.2-astra',
+      sessionInstanceId: 'inst-1',
+      runtimeEpoch: 1,
+    });
+
+    const overlaid = applyPendingDaemonModelSwitches([sub], recorded);
+    expect(overlaid[0]).toMatchObject({
+      activeModel: 'gpt-6.2-astra',
+      requestedModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+    });
+
+    // Stale frame on the same instance must NOT clear pending override
+    const stillPending = reconcilePendingDaemonModelSwitches(recorded, [], [sub]);
+    expect(stillPending.get('deck_sub_byok1')?.model).toBe('gpt-6.2-astra');
+
+    // Converges cleanly once authoritative metadata arrives
+    const converged = reconcilePendingDaemonModelSwitches(
+      stillPending,
+      [],
+      [{ ...sub, activeModel: 'gpt-6.2-astra', requestedModel: 'gpt-6.2-astra', modelDisplay: 'gpt-6.2-astra' }],
+    );
+    expect(converged.size).toBe(0);
+
+    // Instance replacement also clears stale pending override
+    const replaced = reconcilePendingDaemonModelSwitches(
+      stillPending,
+      [],
+      [{ ...sub, sessionInstanceId: 'inst-2' }],
+    );
+    expect(replaced.size).toBe(0);
   });
 });

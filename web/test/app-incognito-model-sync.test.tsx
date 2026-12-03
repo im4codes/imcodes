@@ -315,6 +315,8 @@ describe('App incognito sub-session model sync UI', () => {
       type: 'subsession.created',
       id: 'incByokSub',
       sessionName: 'deck_sub_incByokSub',
+      sessionInstanceId: 'inst-byok-1',
+      runtimeEpoch: 1,
       sessionType: 'codex-sdk',
       runtimeType: 'transport',
       providerId: 'codex-sdk',
@@ -355,7 +357,8 @@ describe('App incognito sub-session model sync UI', () => {
       expect(footerModel?.textContent ?? '').toContain('6.2-sol');
     });
 
-    // Ordering race: usage.update arrives BEFORE subsession.created updates activeModel
+    // Ordering race: ONLY usage.update arrives FIRST (before subsession.created updates activeModel).
+    // BOTH SessionControls pill and UsageFooter must immediately display the new model.
     ws1.emit({
       type: 'timeline.event',
       event: {
@@ -370,10 +373,23 @@ describe('App incognito sub-session model sync UI', () => {
         payload: { contextWindow: 258_000, model: 'gpt-6.2-astra', incognito: true },
       },
     });
+
+    await waitFor(() => {
+      const trigger = screen.getByTestId('session-model-trigger');
+      const footerModel = document.querySelector('.session-usage-model');
+      expect(trigger.textContent ?? '').toContain('6.2-astra');
+      expect(trigger.getAttribute('title') ?? '').toBe('Model: gpt-6.2-astra');
+      expect(footerModel?.textContent ?? '').toContain('6.2-astra');
+      expect(footerModel?.getAttribute('title') ?? '').toBe('gpt-6.2-astra');
+    });
+
+    // Second frame arrives: subsession.created catches up with gpt-6.2-astra cleanly.
     ws1.emit({
       type: 'subsession.created',
       id: 'incByokSub',
       sessionName: 'deck_sub_incByokSub',
+      sessionInstanceId: 'inst-byok-1',
+      runtimeEpoch: 1,
       sessionType: 'codex-sdk',
       runtimeType: 'transport',
       providerId: 'codex-sdk',
@@ -392,16 +408,19 @@ describe('App incognito sub-session model sync UI', () => {
       const trigger = screen.getByTestId('session-model-trigger');
       const footerModel = document.querySelector('.session-usage-model');
       expect(trigger.textContent ?? '').toContain('6.2-astra');
-      expect(trigger.getAttribute('title') ?? '').toContain('gpt-6.2-astra');
+      expect(trigger.getAttribute('title') ?? '').toBe('Model: gpt-6.2-astra');
       expect(footerModel?.textContent ?? '').toContain('6.2-astra');
-      expect(footerModel?.getAttribute('title') ?? '').toContain('gpt-6.2-astra');
+      expect(footerModel?.getAttribute('title') ?? '').toBe('gpt-6.2-astra');
     });
 
-    // Normal order switch back: subsession.created first, then usage.update
+    // Reverse order switch back: ONLY subsession.created arrives first (before usage.update).
+    // Both controls must immediately update to gpt-6.2-sol without sticking on the prior usage.update.
     ws1.emit({
       type: 'subsession.created',
       id: 'incByokSub',
       sessionName: 'deck_sub_incByokSub',
+      sessionInstanceId: 'inst-byok-1',
+      runtimeEpoch: 1,
       sessionType: 'codex-sdk',
       runtimeType: 'transport',
       providerId: 'codex-sdk',
@@ -415,6 +434,15 @@ describe('App incognito sub-session model sync UI', () => {
       state: 'idle',
       incognito: true,
     });
+
+    await waitFor(() => {
+      const trigger = screen.getByTestId('session-model-trigger');
+      const footerModel = document.querySelector('.session-usage-model');
+      expect(trigger.textContent ?? '').toContain('6.2-sol');
+      expect(trigger.getAttribute('title') ?? '').toBe('Model: gpt-6.2-sol');
+      expect(footerModel?.textContent ?? '').toContain('6.2-sol');
+    });
+
     ws1.emit({
       type: 'timeline.event',
       event: {
@@ -434,9 +462,9 @@ describe('App incognito sub-session model sync UI', () => {
       const trigger = screen.getByTestId('session-model-trigger');
       const footerModel = document.querySelector('.session-usage-model');
       expect(trigger.textContent ?? '').toContain('6.2-sol');
-      expect(trigger.getAttribute('title') ?? '').toContain('gpt-6.2-sol');
+      expect(trigger.getAttribute('title') ?? '').toBe('Model: gpt-6.2-sol');
       expect(footerModel?.textContent ?? '').toContain('6.2-sol');
-      expect(footerModel?.getAttribute('title') ?? '').toContain('gpt-6.2-sol');
+      expect(footerModel?.getAttribute('title') ?? '').toBe('gpt-6.2-sol');
     });
   }, 20_000);
 });

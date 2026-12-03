@@ -193,3 +193,121 @@ export function collectSwitchedSubSessionModels(
   }
   return { changed, nextTracked };
 }
+
+export interface PendingDaemonModelSwitch {
+  model: string;
+  sessionInstanceId: string | null;
+  runtimeEpoch: number | string | null;
+}
+
+export type PendingDaemonModelTarget = SessionModelMetadata & {
+  name?: string;
+  sessionName?: string;
+  sessionInstanceId?: string | null;
+  runtimeEpoch?: number | string | null;
+  agentType?: string | null;
+  type?: string | null;
+};
+
+function targetSessionKey(session: PendingDaemonModelTarget): string {
+  return session.sessionName ?? session.name ?? '';
+}
+
+function samePendingSwitchInstance(
+  session: Pick<PendingDaemonModelTarget, 'sessionInstanceId' | 'runtimeEpoch'> | null | undefined,
+  pending: PendingDaemonModelSwitch,
+): boolean {
+  return (session?.sessionInstanceId ?? null) === pending.sessionInstanceId
+    && (session?.runtimeEpoch ?? null) === pending.runtimeEpoch;
+}
+
+export function recordPendingDaemonModelSwitch(
+  prev: ReadonlyMap<string, PendingDaemonModelSwitch>,
+  sessionName: string,
+  model: string,
+  currentSession: PendingDaemonModelTarget | null | undefined,
+): Map<string, PendingDaemonModelSwitch> {
+  const nextModel = model.trim();
+  if (!sessionName || !nextModel) return prev instanceof Map ? prev : new Map(prev);
+  const existing = prev.get(sessionName);
+  if (currentSession && resolveEffectiveSessionModel(currentSession) === nextModel) {
+    if (!existing) return prev instanceof Map ? prev : new Map(prev);
+    const next = new Map(prev);
+    next.delete(sessionName);
+    return next;
+  }
+  const sessionInstanceId = currentSession?.sessionInstanceId ?? null;
+  const runtimeEpoch = currentSession?.runtimeEpoch ?? null;
+  if (
+    existing
+    && existing.model === nextModel
+    && existing.sessionInstanceId === sessionInstanceId
+    && existing.runtimeEpoch === runtimeEpoch
+  ) {
+    return prev instanceof Map ? prev : new Map(prev);
+  }
+  const next = new Map(prev);
+  next.set(sessionName, { model: nextModel, sessionInstanceId, runtimeEpoch });
+  return next;
+}
+
+export function reconcilePendingDaemonModelSwitches(
+  prev: ReadonlyMap<string, PendingDaemonModelSwitch>,
+  rawSessions: ReadonlyArray<PendingDaemonModelTarget>,
+  rawSubSessions: ReadonlyArray<PendingDaemonModelTarget>,
+): Map<string, PendingDaemonModelSwitch> {
+  if (prev.size === 0) return prev instanceof Map ? prev : new Map(prev);
+  const byName = new Map<string, PendingDaemonModelTarget>();
+  for (const s of rawSessions) {
+    const key = targetSessionKey(s);
+    if (key) byName.set(key, s);
+  }
+  for (const sub of rawSubSessions) {
+    const key = targetSessionKey(sub);
+    if (key) byName.set(key, sub);
+  }
+  let next: Map<string, PendingDaemonModelSwitch> | null = null;
+  for (const [sessionName, entry] of prev) {
+    const current = byName.get(sessionName);
+    const convergedOrReplaced = !current
+      || !samePendingSwitchInstance(current, entry)
+      || resolveEffectiveSessionModel(current) === entry.model;
+    if (convergedOrReplaced) {
+      next ??= new Map(prev);
+      next.delete(sessionName);
+    }
+  }
+  return next ?? (prev instanceof Map ? prev : new Map(prev));
+}
+
+export function applyPendingDaemonModelSwitch<T extends PendingDaemonModelTarget>(
+  session: T,
+  pending: PendingDaemonModelSwitch | undefined,
+): T {
+  if (!pending) return session;
+  if (!samePendingSwitchInstance(session, pending)) return session;
+  if (resolveEffectiveSessionModel(session) === pending.model) return session;
+  const isQwen = session.agentType === 'qwen' || session.type === 'qwen';
+  return {
+    ...session,
+    requestedModel: pending.model,
+    activeModel: pending.model,
+    modelDisplay: pending.model,
+    ...(isQwen ? { qwenModel: pending.model } : {}),
+  };
+}
+
+export function applyPendingDaemonModelSwitches<T extends PendingDaemonModelTarget>(
+  list: T[],
+  pendingMap: ReadonlyMap<string, PendingDaemonModelSwitch>,
+): T[] {
+  if (pendingMap.size === 0 || list.length === 0) return list;
+  let changed = false;
+  const next = list.map((item) => {
+    const key = targetSessionKey(item);
+    const updated = applyPendingDaemonModelSwitch(item, key ? pendingMap.get(key) : undefined);
+    if (updated !== item) changed = true;
+    return updated;
+  });
+  return changed ? next : list;
+}

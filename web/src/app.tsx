@@ -540,13 +540,17 @@ import {
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
 } from '@shared/remote-desktop-local-management.js';
 import {
+  applyPendingDaemonModelSwitches,
   collectSwitchedSubSessionModels,
   isDaemonModelSwitchUsagePayload,
   isSessionSwitchSupersededBySync,
   looselyEqual,
   markSessionRunningIfNeeded,
+  reconcilePendingDaemonModelSwitches,
+  recordPendingDaemonModelSwitch,
   resolveSubUsageUpdateDisplayModel,
   updateSessionIfChanged,
+  type PendingDaemonModelSwitch,
   type SessionSwitchBaseline,
 } from './session-state-updates.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
@@ -3212,6 +3216,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     writeHashState(serverId, safeSession, sharedEntryId);
   }, [isIncognitoMainSessionName]);
   const [sharedActiveDispatchIds, setSharedActiveDispatchIds] = useState<Map<string, string>>(() => new Map());
+  const [pendingDaemonModelSwitches, setPendingDaemonModelSwitches] = useState<Map<string, PendingDaemonModelSwitch>>(() => new Map());
+  const effectiveMainSessions = useMemo(
+    () => applyPendingDaemonModelSwitches(sessions, pendingDaemonModelSwitches),
+    [pendingDaemonModelSwitches, sessions],
+  );
   const mergedMainSessions = useMemo(
     () => mergeSharedServerSessions({
       serverId: selectedServerId,
@@ -3222,10 +3231,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       activeEntryRevoked: activeSharedEntryConfirmedRevoked,
       excludedEntryIds: deniedSharedEntryIds,
       revokedSessionNames: revokedSharedTargetsForServer.revokedSessionNames,
-      liveSessions: sessions,
+      liveSessions: effectiveMainSessions,
       cachedSessions: selectedServerId ? visitedSharedSessionsByServerRef.current.get(selectedServerId) : undefined,
     }),
-    [activeSharedEntryConfirmedRevoked, deniedSharedEntryIds, revokedSharedTargetsForServer, selectedServerId, selectedShareCoverageRole, selectedShareTarget, sessions, sharedEntries],
+    [activeSharedEntryConfirmedRevoked, deniedSharedEntryIds, effectiveMainSessions, revokedSharedTargetsForServer, selectedServerId, selectedShareCoverageRole, selectedShareTarget, sharedEntries],
   );
   const navigableMainSessions = useMemo(
     () => mergedMainSessions.filter(isNavigableMainSession),
@@ -5730,10 +5739,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const subSessionsScopedToServer = Boolean(selectedServerId)
     && loadedServerId === selectedServerId
     && rawSubSessions !== staleSubSessionsSnapshotRef.current;
-  const subSessions = useMemo(
+  const rawScopedSubSessions = useMemo(
     () => (subSessionsScopedToServer ? rawSubSessions : []),
     [rawSubSessions, subSessionsScopedToServer],
   );
+  const subSessions = useMemo(
+    () => applyPendingDaemonModelSwitches(rawScopedSubSessions, pendingDaemonModelSwitches),
+    [pendingDaemonModelSwitches, rawScopedSubSessions],
+  );
+  useEffect(() => {
+    setPendingDaemonModelSwitches((prev) =>
+      reconcilePendingDaemonModelSwitches(prev, sessions, rawScopedSubSessions),
+    );
+  }, [rawScopedSubSessions, sessions]);
   const prevSubAuthoritativeModelsRef = useRef<Map<string, string>>(new Map());
   useEffect(() => {
     const { changed, nextTracked } = collectSwitchedSubSessionModels(
@@ -5761,9 +5779,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return next ?? prev;
     });
   }, [recordDetectedModel, subSessions]);
-  const visibleSubSessions = useMemo(
+  const scopedVisibleSubSessions = useMemo(
     () => (subSessionsScopedToServer && activeScopedSession ? rawVisibleSubSessions : []),
     [activeScopedSession, rawVisibleSubSessions, subSessionsScopedToServer],
+  );
+  const visibleSubSessions = useMemo(
+    () => applyPendingDaemonModelSwitches(scopedVisibleSubSessions, pendingDaemonModelSwitches),
+    [pendingDaemonModelSwitches, scopedVisibleSubSessions],
   );
   useEffect(() => {
     if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId)) return;
@@ -7890,6 +7912,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ?? (isDaemonModelSwitchUsagePayload(payload) ? rawModel.trim() : null);
             if (det) {
               recordDetectedModel(event.sessionId, det);
+            }
+            if (isDaemonModelSwitchUsagePayload(payload)) {
+              const currentTarget = event.sessionId.startsWith('deck_sub_')
+                ? rawSubSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId)
+                : sessionsRef.current.find((candidate) => candidate.name === event.sessionId);
+              setPendingDaemonModelSwitches((prev) =>
+                recordPendingDaemonModelSwitch(prev, event.sessionId, rawModel, currentTarget),
+              );
             }
           }
           // Track usage data for all sub-sessions (ctx bar in collapsed buttons)
@@ -12178,7 +12208,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // Memoized sub-session mappings — avoids creating new arrays on every render,
   // which would defeat memo() on child components (SessionPane, SessionTree, pinned panels).
-  const quickDelegationSessions = useStructuralIdentity(useMemo(() => sessions.map((session) => {
+  const quickDelegationSessions = useStructuralIdentity(useMemo(() => effectiveMainSessions.map((session) => {
     const effectiveModel = resolveQuickAgentDelegationModel(
       session,
       detectedModels.get(session.name),
@@ -12186,7 +12216,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return effectiveModel && effectiveModel !== session.activeModel
       ? { ...session, activeModel: effectiveModel }
       : session;
-  }), [detectedModels, sessions]));
+  }), [detectedModels, effectiveMainSessions]));
   const subSessionsSlim = useStructuralIdentity(useMemo(() => subSessions.map((session) => ({
     sessionName: session.sessionName,
     type: session.type,
@@ -13531,6 +13561,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onSessionSaved={(fields) => {
                   const switchGuard = pendingQuickSwitchCommitsRef.current.get(s.name) ?? null;
                   if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(s.name);
+                  setPendingDaemonModelSwitches((prev) => {
+                    if (!prev.has(s.name)) return prev;
+                    const next = new Map(prev);
+                    next.delete(s.name);
+                    return next;
+                  });
                   setSessions((prev) => prev.map((session) => {
                     if (session.name !== s.name) return session;
                     if (switchGuard && isSessionSwitchSupersededBySync(session, switchGuard.baseline, switchGuard.applied)) {
@@ -14797,6 +14833,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onSessionSaved={(fields) => {
                 const switchGuard = pendingQuickSwitchCommitsRef.current.get(sub.sessionName) ?? null;
                 if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(sub.sessionName);
+                setPendingDaemonModelSwitches((prev) => {
+                  if (!prev.has(sub.sessionName)) return prev;
+                  const next = new Map(prev);
+                  next.delete(sub.sessionName);
+                  return next;
+                });
                 updateSubLocal(
                   sub.id,
                   {

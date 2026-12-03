@@ -14,6 +14,7 @@ import { ChatView } from './ChatView.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
 import { UsageFooter } from './UsageFooter.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
+import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitch.js';
 import { findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
@@ -401,10 +402,11 @@ export function SessionPane({
   const effectiveRuntimeType = resolveSessionInfoRuntimeType(session);
   const isTransportSession = effectiveRuntimeType === 'transport';
   const effectiveViewMode: ViewMode = isTransportSession ? 'chat' : viewMode;
+  const effectiveSession = usePendingDaemonModelSwitch(session, timelineEvents);
   const controlsSession = useMemo<SessionInfo>(() => {
-    if (!isTransportSession || !liveSessionState || liveSessionState === session.state) return session;
-    return { ...session, state: liveSessionState as SessionInfo['state'] };
-  }, [isTransportSession, liveSessionState, session]);
+    if (!isTransportSession || !liveSessionState || liveSessionState === effectiveSession.state) return effectiveSession;
+    return { ...effectiveSession, state: liveSessionState as SessionInfo['state'] };
+  }, [effectiveSession, isTransportSession, liveSessionState]);
 
   // ── Chat scroll + input ref ─────────────────────────────────────────────────
   const chatScrollFnRef = useRef<((opts?: { passive?: boolean }) => boolean | void) | null>(null);
@@ -499,7 +501,7 @@ export function SessionPane({
   const isShareScopedSession = isShareScopedState(session.sharedState);
   const terminalReadOnly = isShareScopedSession
     && session.sharedState?.effectiveRole !== 'participant';
-  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(session, detectedModel, lastUsage?.model);
+  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSession, detectedModel, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? legacyCodexModel ?? undefined;
 
   useEffect(() => {
@@ -582,7 +584,7 @@ export function SessionPane({
           agentType={session.agentType}
           wsClient={ws}
           connected={connected}
-          modelOverride={resolveEffectiveSessionModel(session, effectiveDetectedModel, lastUsage?.model)}
+          modelOverride={resolveEffectiveSessionModel(effectiveSession, effectiveDetectedModel, lastUsage?.model)}
           planLabel={session.planLabel}
           quotaLabel={session.quotaLabel}
           quotaUsageLabel={session.quotaUsageLabel}

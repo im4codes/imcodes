@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { announceSubSession, buildSubSessionSyncPayload, sendSubSessionSync } from '../../src/daemon/subsession-sync.js';
+import { savePresets } from '../../src/daemon/cc-presets.js';
 import { handleWebCommand, switchSessionModelNow } from '../../src/daemon/command-handler.js';
 import type { ServerLink } from '../../src/daemon/server-link.js';
 import { SUBSESSION_SYNC_BATCH_MAX_ITEMS, SUBSESSION_SYNC_BATCH_MSG } from '../../shared/scale-limits.js';
@@ -276,5 +280,104 @@ describe('subsession-sync transport queue projection', () => {
       geminiSessionId: null,
       providerSessionId: null,
     });
+  });
+
+  it('validates and syncs incognito BYOK codex-sdk (ccPreset) model switches with preset catalog and scrubbed identities', async () => {
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const tempHome = mkdtempSync(join(tmpdir(), 'subsession-sync-byok-'));
+    process.env.IMCODES_HOME = tempHome;
+    try {
+      await savePresets([
+        {
+          name: 'byok-codex',
+          authType: 'openai',
+          env: {
+            OPENAI_BASE_URL: 'https://byok.example.invalid/v1',
+            OPENAI_API_KEY: 'sk-byok-test',
+          },
+          defaultModel: 'gpt-6.2-sol',
+          availableModels: ['gpt-6.2-sol', 'gpt-6.2-astra', 'custom-astra-pro'],
+          contextWindow: 258_000,
+        },
+      ]);
+
+      upsertSession({
+        name: 'deck_sub_incbyok',
+        projectName: 'demo',
+        role: 'w1',
+        agentType: 'codex-sdk',
+        runtimeType: 'transport',
+        providerId: 'codex-sdk',
+        providerSessionId: 'secret-byok-provider-sid',
+        ccSessionId: 'secret-byok-cc-sid',
+        geminiSessionId: 'secret-byok-gem-sid',
+        ccPreset: 'byok-codex',
+        parentSession: 'deck_demo_brain',
+        state: 'idle',
+        incognito: true,
+        requestedModel: 'gpt-6.2-sol',
+        activeModel: 'gpt-6.2-sol',
+        modelDisplay: 'gpt-6.2-sol',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const initialPayload = await buildSubSessionSyncPayload('incbyok');
+      expect(initialPayload).toMatchObject({
+        type: 'subsession.sync',
+        id: 'incbyok',
+        incognito: true,
+        ccPresetId: 'byok-codex',
+        codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra', 'custom-astra-pro'],
+        requestedModel: 'gpt-6.2-sol',
+        activeModel: 'gpt-6.2-sol',
+        modelDisplay: 'gpt-6.2-sol',
+        ccSessionId: null,
+        geminiSessionId: null,
+        providerSessionId: null,
+      });
+
+      const sentFrames: Array<Record<string, unknown>> = [];
+      const link = {
+        send: (m: Record<string, unknown>) => sentFrames.push(m),
+        supportsIncognitoSessions: () => true,
+      } as unknown as ServerLink;
+
+      // Rejects models absent from BYOK preset catalog (proving ccPreset validation runs)
+      const rejected = await switchSessionModelNow('deck_sub_incbyok', 'not-in-byok-preset', undefined, link);
+      expect(rejected).toMatchObject({
+        ok: false,
+        availableModels: ['gpt-6.2-sol', 'gpt-6.2-astra', 'custom-astra-pro'],
+      });
+      expect(sentFrames.some((f) => f.type === 'subsession.sync')).toBe(false);
+
+      // Switches to a non-default BYOK preset model and emits one scrubbed incognito subsession.sync
+      const switched = await switchSessionModelNow('deck_sub_incbyok', 'custom-astra-pro', undefined, link);
+      expect(switched).toMatchObject({ ok: true, model: 'custom-astra-pro' });
+      await vi.waitFor(() => {
+        expect(sentFrames.some((f) => f.type === 'subsession.sync' && f.activeModel === 'custom-astra-pro')).toBe(true);
+      });
+      const synced = sentFrames.find((f) => f.type === 'subsession.sync' && f.activeModel === 'custom-astra-pro');
+      expect(synced).toMatchObject({
+        type: 'subsession.sync',
+        id: 'incbyok',
+        incognito: true,
+        ccPresetId: 'byok-codex',
+        codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra', 'custom-astra-pro'],
+        requestedModel: 'custom-astra-pro',
+        activeModel: 'custom-astra-pro',
+        modelDisplay: 'custom-astra-pro',
+        ccSessionId: null,
+        geminiSessionId: null,
+        providerSessionId: null,
+      });
+    } finally {
+      await savePresets([]).catch(() => {});
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      rmSync(tempHome, { recursive: true, force: true });
+    }
   });
 });

@@ -22,6 +22,7 @@ import { DesktopWindowMaximizeButton } from './DesktopWindowMaximizeButton.js';
 import { DaemonRemoteDesktopControl } from './DaemonRemoteDesktopControl.js';
 import type { MachineListItem } from '../api/machines.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
+import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitch.js';
 import { useTerminalRawHold } from '../hooks/useTerminalRawHold.js';
 import { findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
@@ -618,52 +619,54 @@ export function SubSessionWindow({
     return undefined;
   }, [visible, active, viewMode]);
 
+  const effectiveSub = usePendingDaemonModelSwitch(sub, events);
+
   // SessionInfo shape for SessionControls — read metadata from sub-session object directly
   const sessionInfo: SessionInfo = {
-    name: sub.sessionName,
-    project: sub.label ?? sub.type,
+    name: effectiveSub.sessionName,
+    project: effectiveSub.label ?? effectiveSub.type,
     role: 'w1',
-    agentType: sub.type,
+    agentType: effectiveSub.type,
     state:
-      sub.state === 'queued'
+      effectiveSub.state === 'queued'
         ? 'queued'
-        : sub.state === 'running'
+        : effectiveSub.state === 'running'
           ? 'running'
-        : sub.state === 'stopped'
+        : effectiveSub.state === 'stopped'
           ? 'stopped'
-          : sub.state === 'stopping'
+          : effectiveSub.state === 'stopping'
             ? 'stopping'
-            : sub.state === 'error'
+            : effectiveSub.state === 'error'
               ? 'error'
               : 'idle',
-    projectDir: sub.cwd ?? undefined,
-    ccPreset: sub.ccPresetId ?? undefined,
-    qwenModel: sub.qwenModel ?? undefined,
-    qwenAuthType: sub.qwenAuthType ?? undefined,
-    qwenAvailableModels: sub.qwenAvailableModels ?? undefined,
-    codexAvailableModels: sub.codexAvailableModels ?? undefined,
-    requestedModel: sub.requestedModel ?? undefined,
-    activeModel: sub.activeModel ?? undefined,
-    modelDisplay: sub.modelDisplay ?? undefined,
-    planLabel: sub.planLabel ?? undefined,
-    quotaLabel: sub.quotaLabel ?? undefined,
-    quotaUsageLabel: sub.quotaUsageLabel ?? undefined,
-    quotaMeta: sub.quotaMeta ?? undefined,
-    codexCreditsBalance: sub.codexCreditsBalance ?? undefined,
-    codexCreditsUnlimited: sub.codexCreditsUnlimited ?? undefined,
-    effort: sub.effort ?? undefined,
+    projectDir: effectiveSub.cwd ?? undefined,
+    ccPreset: effectiveSub.ccPresetId ?? undefined,
+    qwenModel: effectiveSub.qwenModel ?? undefined,
+    qwenAuthType: effectiveSub.qwenAuthType ?? undefined,
+    qwenAvailableModels: effectiveSub.qwenAvailableModels ?? undefined,
+    codexAvailableModels: effectiveSub.codexAvailableModels ?? undefined,
+    requestedModel: effectiveSub.requestedModel ?? undefined,
+    activeModel: effectiveSub.activeModel ?? undefined,
+    modelDisplay: effectiveSub.modelDisplay ?? undefined,
+    planLabel: effectiveSub.planLabel ?? undefined,
+    quotaLabel: effectiveSub.quotaLabel ?? undefined,
+    quotaUsageLabel: effectiveSub.quotaUsageLabel ?? undefined,
+    quotaMeta: effectiveSub.quotaMeta ?? undefined,
+    codexCreditsBalance: effectiveSub.codexCreditsBalance ?? undefined,
+    codexCreditsUnlimited: effectiveSub.codexCreditsUnlimited ?? undefined,
+    effort: effectiveSub.effort ?? undefined,
     runtimeType: effectiveRuntimeType,
-    sessionInstanceId: sub.sessionInstanceId ?? undefined,
-    runtimeEpoch: sub.runtimeEpoch ?? undefined,
-    providerId: sub.providerId ?? undefined,
-    transportConfig: sub.transportConfig ?? undefined,
-    supervisionMode: sub.supervisionMode ?? undefined,
-    supervisionHeartbeat: sub.supervisionHeartbeat ?? undefined,
-    transportPendingMessages: sub.transportPendingMessages ?? undefined,
-    transportPendingMessageEntries: sub.transportPendingMessageEntries ?? undefined,
-    transportPendingMessageVersion: sub.transportPendingMessageVersion ?? undefined,
+    sessionInstanceId: effectiveSub.sessionInstanceId ?? undefined,
+    runtimeEpoch: effectiveSub.runtimeEpoch ?? undefined,
+    providerId: effectiveSub.providerId ?? undefined,
+    transportConfig: effectiveSub.transportConfig ?? undefined,
+    supervisionMode: effectiveSub.supervisionMode ?? undefined,
+    supervisionHeartbeat: effectiveSub.supervisionHeartbeat ?? undefined,
+    transportPendingMessages: effectiveSub.transportPendingMessages ?? undefined,
+    transportPendingMessageEntries: effectiveSub.transportPendingMessageEntries ?? undefined,
+    transportPendingMessageVersion: effectiveSub.transportPendingMessageVersion ?? undefined,
     sharedState,
-    incognito: sub.incognito,
+    incognito: effectiveSub.incognito,
   };
   // Keep the controls' working sweep on the same reconciled live state as the
   // footer. Transport sub-session metadata can lag the authoritative timeline
@@ -955,7 +958,7 @@ export function SubSessionWindow({
     }
     return undefined;
   }, [events]);
-  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(sub, detectedModel, detectedModelHint, lastUsage?.model);
+  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSub, detectedModel, detectedModelHint, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? detectedModelHint ?? legacyCodexModel ?? undefined;
 
   const lastCostEvent = useMemo(() => {
