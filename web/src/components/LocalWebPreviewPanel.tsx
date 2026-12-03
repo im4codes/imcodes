@@ -191,6 +191,8 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
   const requestSeqRef = useRef(0);
   const currentPreviewRef = useRef<ActivePreview | null>(null);
   const inFlightPortRef = useRef<number | null>(null);
+  const pendingOpenSeqsRef = useRef<Set<number>>(new Set());
+  const earlyClosedTunnelsRef = useRef<Set<string>>(new Set());
   const autoOpenAttemptedRef = useRef(false);
   const mountedRef = useRef(true);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -301,7 +303,17 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       }
 
       const wsUrl = buildLocalTcpTunnelWsUrl(ticketRes.wsPath, ticketRes.ticket);
+      pendingOpenSeqsRef.current.add(seq);
       const opened = await openLocalTcpTunnel({ wsUrl });
+      const closedBeforeDelivery = earlyClosedTunnelsRef.current.delete(opened.tunnelId);
+      if (closedBeforeDelivery) {
+        void closeLocalTcpTunnel(opened).catch(() => {});
+        if (seq === requestSeqRef.current && mountedRef.current) {
+          inFlightPortRef.current = null;
+          setError(tRef.current('localWebPreview.openFailed'));
+        }
+        return null;
+      }
       if (seq !== requestSeqRef.current || !mountedRef.current) {
         void closeLocalTcpTunnel(opened).catch(() => {});
         return null;
@@ -336,6 +348,10 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       }
       return null;
     } finally {
+      pendingOpenSeqsRef.current.delete(seq);
+      if (pendingOpenSeqsRef.current.size === 0) {
+        earlyClosedTunnelsRef.current.clear();
+      }
       if (seq === requestSeqRef.current && mountedRef.current) {
         inFlightPortRef.current = null;
         setLoading(false);
@@ -386,8 +402,14 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
   useEffect(() => {
     if (!tunnelSupported) return;
     return subscribeLocalTcpTunnelClosed((ev) => {
+      if (!mountedRef.current) return;
       const active = currentPreviewRef.current;
-      if (!active || active.tunnelId !== ev.tunnelId || !mountedRef.current) return;
+      if (!active || active.tunnelId !== ev.tunnelId) {
+        if (pendingOpenSeqsRef.current.size > 0 && ev.tunnelId) {
+          earlyClosedTunnelsRef.current.add(ev.tunnelId);
+        }
+        return;
+      }
       requestSeqRef.current += 1;
       inFlightPortRef.current = null;
       currentPreviewRef.current = null;

@@ -30,6 +30,7 @@ import okio.ByteString;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -307,6 +308,257 @@ public class LocalTcpTunnelTest {
         }
     }
 
+    @Test
+    public void closeConcurrentlyWithOpenCleansBoundServerSocketAndWebSocket() throws Exception {
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build();
+        try (EmbeddedWsTunnelServer wsServer = new EmbeddedWsTunnelServer()) {
+            wsServer.start();
+
+            // Interleaving 1: close() runs after ServerSocket.bind() and before lifecycleLock publication
+            AtomicReference<ServerSocket> capturedSs = new AtomicReference<>();
+            LocalTcpTunnelSession session1 = new LocalTcpTunnelSession(
+                    "tun-race-ss",
+                    wsServer.getWsUrl(),
+                    client,
+                    (id, reason) -> {}
+            );
+            session1.setTestHooks(new LocalTcpTunnelSession.TestHooks() {
+                @Override
+                public void beforePublishServerSocket(ServerSocket ss) {
+                    capturedSs.set(ss);
+                    session1.close("plugin_destroyed", false);
+                }
+            });
+            try {
+                session1.open(5000);
+                fail("Expected open() to fail when closed concurrently before ServerSocket publication");
+            } catch (IOException expected) {
+            }
+            assertNotNull(capturedSs.get());
+            assertTrue("Bound ServerSocket must be closed on concurrent close()", capturedSs.get().isClosed());
+            assertTrue(session1.isClosed());
+
+            // Interleaving 2: close() runs after ServerSocket & WebSocket created, before WebSocket publication
+            AtomicReference<ServerSocket> capturedSs2 = new AtomicReference<>();
+            LocalTcpTunnelSession session2 = new LocalTcpTunnelSession(
+                    "tun-race-ws",
+                    wsServer.getWsUrl(),
+                    client,
+                    (id, reason) -> {}
+            );
+            session2.setTestHooks(new LocalTcpTunnelSession.TestHooks() {
+                @Override
+                public void beforePublishServerSocket(ServerSocket ss) {
+                    capturedSs2.set(ss);
+                }
+
+                @Override
+                public void beforePublishWebSocket(okhttp3.WebSocket ws) {
+                    session2.close("plugin_destroyed", false);
+                }
+            });
+            try {
+                session2.open(5000);
+                fail("Expected open() to fail when closed concurrently before WebSocket publication");
+            } catch (IOException expected) {
+            }
+            assertNotNull(capturedSs2.get());
+            assertTrue("Published ServerSocket must be closed on concurrent close()", capturedSs2.get().isClosed());
+            assertTrue(session2.isClosed());
+        } finally {
+            client.dispatcher().executorService().shutdownNow();
+        }
+    }
+
+    @Test
+    public void writerHandoffPreservesStrictOrderUnderConcurrentEnqueue() throws Exception {
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build();
+        try (EmbeddedWsTunnelServer wsServer = new EmbeddedWsTunnelServer()) {
+            wsServer.start();
+            LocalTcpTunnelSession session = new LocalTcpTunnelSession(
+                    "tun-writer-race",
+                    wsServer.getWsUrl(),
+                    client,
+                    (id, reason) -> {}
+            );
+
+            CountDownLatch worker1ReachedFinally = new CountDownLatch(1);
+            CountDownLatch allowWorker1FinallyToProceed = new CountDownLatch(1);
+            CountDownLatch worker2StartedWrite = new CountDownLatch(1);
+            CountDownLatch allowWorker2ToFinish = new CountDownLatch(1);
+            AtomicInteger hookTriggers = new AtomicInteger(0);
+            AtomicInteger activeWriters = new AtomicInteger(0);
+            AtomicInteger maxConcurrentWriters = new AtomicInteger(0);
+            session.setTestHooks(new LocalTcpTunnelSession.TestHooks() {
+                @Override
+                public void onWriterStart(long connId, long workerGen) {
+                    int curr = activeWriters.incrementAndGet();
+                    maxConcurrentWriters.accumulateAndGet(curr, Math::max);
+                }
+
+                @Override
+                public void onBeforeSocketWrite(long connId, long workerGen) {
+                    if (workerGen == 2L) {
+                        worker2StartedWrite.countDown();
+                        try {
+                            allowWorker2ToFinish.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+
+                @Override
+                public void beforeWriterFinally(long connId, long workerGen) {
+                    if (workerGen == 1L && hookTriggers.compareAndSet(0, 1)) {
+                        worker1ReachedFinally.countDown();
+                        try {
+                            allowWorker1FinallyToProceed.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+
+                @Override
+                public void onWriterEnd(long connId, long workerGen) {
+                    activeWriters.decrementAndGet();
+                }
+            });
+
+            int localPort = session.open(5000);
+            wsServer.awaitClientConnected(5, TimeUnit.SECONDS);
+
+            Socket s1 = new Socket();
+            s1.connect(new InetSocketAddress(InetAddress.getByAddress("127.0.0.1", new byte[] { 127, 0, 0, 1 }), localPort), 3000);
+            LocalTcpTunnelSession.ParsedFrame open1 = wsServer.awaitFrame(LocalTcpTunnelSession.OP_OPEN, 5, TimeUnit.SECONDS);
+            long connId = open1.connId;
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId, LocalTcpTunnelSession.OP_OPENED).toByteArray());
+
+            byte[] chunk1 = "CHUNK-ONE-".getBytes(StandardCharsets.UTF_8);
+            byte[] chunk2 = "CHUNK-TWO-".getBytes(StandardCharsets.UTF_8);
+            byte[] chunk3 = "CHUNK-THREE".getBytes(StandardCharsets.UTF_8);
+
+            // Worker 1 writes chunk1, drains queue, clears writerRunning=false, then pauses in finally BEFORE gen check
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId, LocalTcpTunnelSession.OP_DATA, chunk1, 0, chunk1.length).toByteArray());
+            assertTrue("Worker 1 should reach finally hook", worker1ReachedFinally.await(5, TimeUnit.SECONDS));
+
+            // While Worker 1 is suspended in finally, enqueue chunk2 -> launches Worker 2 and holds Worker 2 in write
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId, LocalTcpTunnelSession.OP_DATA, chunk2, 0, chunk2.length).toByteArray());
+            assertTrue("Worker 2 should start writing chunk2", worker2StartedWrite.await(5, TimeUnit.SECONDS));
+
+            // Release Worker 1 finally while Worker 2 is actively writing; gen guard MUST NOT clobber Worker 2's flag
+            allowWorker1FinallyToProceed.countDown();
+            Thread.sleep(30);
+
+            // Enqueue chunk3 + orderly FIN while Worker 2 is still running; no Worker 3 may launch concurrently
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId, LocalTcpTunnelSession.OP_DATA, chunk3, 0, chunk3.length).toByteArray());
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId, LocalTcpTunnelSession.OP_CLOSE).toByteArray());
+            Thread.sleep(30);
+            allowWorker2ToFinish.countDown();
+
+            byte[] received = readAllWithTimeout(s1.getInputStream(), 5000);
+            assertEquals("CHUNK-ONE-CHUNK-TWO-CHUNK-THREE", new String(received, StandardCharsets.UTF_8));
+            assertEquals("Only one writer may execute at a time", 1, maxConcurrentWriters.get());
+            s1.close();
+            session.close("client_closed", false);
+        } finally {
+            client.dispatcher().executorService().shutdownNow();
+        }
+    }
+
+    @Test
+    public void dualFinWithStalledDownstreamWriteTriggersDrainTimeoutAndFreesSlot() throws Exception {
+        OkHttpClient client = new OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build();
+        try (EmbeddedWsTunnelServer wsServer = new EmbeddedWsTunnelServer()) {
+            wsServer.start();
+            CountDownLatch releaseStalledWrite = new CountDownLatch(1);
+            CountDownLatch writeStalled = new CountDownLatch(1);
+            LocalTcpTunnelSession session = new LocalTcpTunnelSession(
+                    "tun-drain-timeout",
+                    wsServer.getWsUrl(),
+                    client,
+                    (id, reason) -> {},
+                    1,     // maxStreams = 1 so any leaked slot blocks stream 2
+                    250L   // 250ms half-close drain timeout for deterministic test
+            );
+            session.setTestHooks(new LocalTcpTunnelSession.TestHooks() {
+                @Override
+                public void onBeforeSocketWrite(long connId, long workerGen) {
+                    if (connId == 1L) {
+                        writeStalled.countDown();
+                        try {
+                            releaseStalledWrite.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            });
+
+            int localPort = session.open(5000);
+            wsServer.awaitClientConnected(5, TimeUnit.SECONDS);
+
+            InetSocketAddress addr = new InetSocketAddress(InetAddress.getByAddress("127.0.0.1", new byte[] { 127, 0, 0, 1 }), localPort);
+            Socket s1 = new Socket();
+            s1.connect(addr, 3000);
+            LocalTcpTunnelSession.ParsedFrame open1 = wsServer.awaitFrame(LocalTcpTunnelSession.OP_OPEN, 5, TimeUnit.SECONDS);
+            long connId1 = open1.connId;
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId1, LocalTcpTunnelSession.OP_OPENED).toByteArray());
+
+            // Client sends local FIN (localReadEnded = true) and never reads from s1
+            s1.shutdownOutput();
+            LocalTcpTunnelSession.ParsedFrame localClose1 = wsServer.awaitFrame(LocalTcpTunnelSession.OP_CLOSE, 5, TimeUnit.SECONDS);
+            assertEquals(connId1, localClose1.connId);
+
+            // Server sends DATA (stalls in downstream write) + remote FIN (remoteFinReceived = true)
+            byte[] block = new byte[1024];
+            Arrays.fill(block, (byte) 0x5A);
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId1, LocalTcpTunnelSession.OP_DATA, block, 0, block.length).toByteArray());
+            assertTrue("Downstream write should stall on connId1", writeStalled.await(5, TimeUnit.SECONDS));
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId1, LocalTcpTunnelSession.OP_CLOSE).toByteArray());
+
+            // Wait for 250ms half-close drain deadline to abort the stalled stream & release slot BEFORE write returns
+            LocalTcpTunnelSession.ParsedFrame abortFrame = wsServer.awaitFrameForConn(connId1, LocalTcpTunnelSession.OP_CLOSE, 5, TimeUnit.SECONDS);
+            assertNotNull(abortFrame);
+            assertEquals(1, abortFrame.payload.length);
+            assertEquals(LocalTcpTunnelSession.CLOSE_ABORT, abortFrame.payload[0] & 0xFF);
+            releaseStalledWrite.countDown();
+
+            long waitDeadline = System.currentTimeMillis() + 2000;
+            while (session.getActiveStreamCount() > 0 && System.currentTimeMillis() < waitDeadline) {
+                Thread.sleep(20);
+            }
+            assertEquals(0, session.getActiveStreamCount());
+            s1.close();
+
+            // Verify freed slot allows a brand-new stream s2 to open and communicate normally
+            Socket s2 = new Socket();
+            s2.connect(addr, 3000);
+            LocalTcpTunnelSession.ParsedFrame open2 = wsServer.awaitFrame(LocalTcpTunnelSession.OP_OPEN, 5, TimeUnit.SECONDS);
+            assertNotNull(open2);
+            long connId2 = open2.connId;
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId2, LocalTcpTunnelSession.OP_OPENED).toByteArray());
+            byte[] hello = "OK-2".getBytes(StandardCharsets.UTF_8);
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId2, LocalTcpTunnelSession.OP_DATA, hello, 0, hello.length).toByteArray());
+            wsServer.sendFrame(LocalTcpTunnelSession.packFrame(connId2, LocalTcpTunnelSession.OP_CLOSE).toByteArray());
+            assertEquals("OK-2", new String(readAllWithTimeout(s2.getInputStream(), 5000), StandardCharsets.UTF_8));
+            s2.close();
+            session.close("client_closed", false);
+        } finally {
+            client.dispatcher().executorService().shutdownNow();
+        }
+    }
+
     private static byte[] readAllWithTimeout(InputStream in, long timeoutMs) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
@@ -436,6 +688,29 @@ public class LocalTcpTunnelTest {
                     deferredFrames.add(next);
                 }
             }
+            return null;
+        }
+
+        LocalTcpTunnelSession.ParsedFrame awaitFrameForConn(long connId, int expectedOp, long timeout, TimeUnit unit) throws InterruptedException {
+            long deadlineNs = System.nanoTime() + unit.toNanos(timeout);
+            while (System.nanoTime() < deadlineNs) {
+                synchronized (deferredFrames) {
+                    for (int i = 0; i < deferredFrames.size(); i++) {
+                        LocalTcpTunnelSession.ParsedFrame f = deferredFrames.get(i);
+                        if (f.connId == connId && f.op == expectedOp) {
+                            deferredFrames.remove(i);
+                            return f;
+                        }
+                    }
+                }
+                long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
+                LocalTcpTunnelSession.ParsedFrame next = receivedFrames.poll(Math.min(25L, remMs), TimeUnit.MILLISECONDS);
+                if (next != null) {
+                    if (next.connId == connId && next.op == expectedOp) return next;
+                    deferredFrames.add(next);
+                }
+            }
+            fail("Expected frame op=" + expectedOp + " for connId=" + connId);
             return null;
         }
 

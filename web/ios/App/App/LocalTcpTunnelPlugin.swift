@@ -24,6 +24,7 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
     private var tunnels: [String: LocalTcpTunnelSession] = [:]
     private var destroyed = false
     private var terminateObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
 
     public override func load() {
         super.load()
@@ -32,7 +33,14 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.closeAllInternal(reason: "app_terminating")
+            self?.closeAllInternal(reason: "app_terminating", notifyUnexpected: false)
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.closeAllInternal(reason: "app_backgrounded", notifyUnexpected: true)
         }
     }
 
@@ -40,10 +48,13 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
         if let observer = terminateObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = backgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         lock.lock()
         destroyed = true
         lock.unlock()
-        closeAllInternal(reason: "plugin_deinit")
+        closeAllInternal(reason: "plugin_deinit", notifyUnexpected: false)
     }
 
     @objc func open(_ call: CAPPluginCall) {
@@ -126,23 +137,41 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
         let session = tunnels.removeValue(forKey: tunnelId)
         lock.unlock()
 
-        session?.close(reason: "client_closed", notifyUnexpected: false)
-        call.resolve(["closed": session != nil])
+        guard let session = session else {
+            call.resolve(["closed": false])
+            return
+        }
+        session.close(reason: "client_closed", notifyUnexpected: false) {
+            call.resolve(["closed": true])
+        }
     }
 
     @objc func closeAll(_ call: CAPPluginCall) {
-        closeAllInternal(reason: "close_all")
-        call.resolve(["closed": true])
+        closeAllInternal(reason: "close_all", notifyUnexpected: false) {
+            call.resolve(["closed": true])
+        }
     }
 
-    private func closeAllInternal(reason: String) {
+    private func closeAllInternal(reason: String, notifyUnexpected: Bool, completion: (() -> Void)? = nil) {
         lock.lock()
         let snapshot = Array(tunnels.values)
         tunnels.removeAll()
         lock.unlock()
 
+        if snapshot.isEmpty {
+            completion?()
+            return
+        }
+
+        let group = DispatchGroup()
         for session in snapshot {
-            session.close(reason: reason, notifyUnexpected: false)
+            group.enter()
+            session.close(reason: reason, notifyUnexpected: notifyUnexpected) {
+                group.leave()
+            }
+        }
+        if let completion = completion {
+            group.notify(queue: DispatchQueue.global(qos: .userInitiated), execute: completion)
         }
     }
 
@@ -215,6 +244,7 @@ private final class LocalTcpTunnelSession: NSObject {
         let connection: NWConnection
         var opened = false
         var localReadEnded = false
+        var remoteFinReceived = false
         var remoteWriteEnded = false
         var remoteEofQueued = false
         var closed = false
@@ -272,6 +302,7 @@ private final class LocalTcpTunnelSession: NSObject {
 
     private var listener: NWListener?
     private var urlSession: URLSession?
+    private var wsDelegateProxy: WsDelegateProxy?
     private var wsTask: URLSessionWebSocketTask?
     private var pingTimer: DispatchSourceTimer?
     private var openTimeoutItem: DispatchWorkItem?
@@ -310,6 +341,17 @@ private final class LocalTcpTunnelSession: NSObject {
         self.onUnexpectedClosed = onUnexpectedClosed
         self.queue = DispatchQueue(label: "com.im.codes.LocalTcpTunnel.\(tunnelId)")
         super.init()
+    }
+
+    deinit {
+        openTimeoutItem?.cancel()
+        pingTimer?.cancel()
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
+        listener?.cancel()
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsDelegateProxy?.owner = nil
+        urlSession?.invalidateAndCancel()
     }
 
     static func validateWsUrl(_ raw: String) -> URL? {
@@ -403,11 +445,11 @@ private final class LocalTcpTunnelSession: NSObject {
             self.listener = listener
             self.openCompletion = completion
 
-            listener.stateUpdateHandler = { [weak self] state in
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self = self else { return }
                 switch state {
                 case .ready:
-                    if let port = listener.port?.rawValue, port > 0 {
+                    if let port = listener?.port?.rawValue, port > 0 {
                         self.boundPort = port
                         self.listenerReady = true
                         self.completePendingOpenIfReady()
@@ -443,6 +485,7 @@ private final class LocalTcpTunnelSession: NSObject {
             let session = URLSession(configuration: .ephemeral, delegate: proxy, delegateQueue: nil)
             let wsTask = session.webSocketTask(with: self.wsUrl)
             wsTask.maximumMessageSize = 1024 * 1024
+            self.wsDelegateProxy = proxy
             self.urlSession = session
             self.wsTask = wsTask
 
@@ -452,9 +495,13 @@ private final class LocalTcpTunnelSession: NSObject {
         }
     }
 
-    func close(reason: String, notifyUnexpected: Bool) {
-        queue.async { [weak self] in
-            self?.closeOnQueue(reason: reason, notifyUnexpected: notifyUnexpected)
+    func close(reason: String, notifyUnexpected: Bool, completion: (() -> Void)? = nil) {
+        // Capture self strongly so teardown on `queue` always finishes even after the plugin drops its map reference.
+        queue.async {
+            self.closeOnQueue(reason: reason, notifyUnexpected: notifyUnexpected)
+            if let completion = completion {
+                DispatchQueue.global(qos: .userInitiated).async(execute: completion)
+            }
         }
     }
 
@@ -640,7 +687,7 @@ private final class LocalTcpTunnelSession: NSObject {
                 receiveNextFromConnection(entry)
             }
         case .data:
-            guard !entry.remoteWriteEnded, !entry.remoteEofQueued else { return }
+            guard !entry.remoteFinReceived, !entry.remoteWriteEnded, !entry.remoteEofQueued else { return }
             if entry.writeQueueBytes + parsed.payload.count > Self.maxSocketWriteQueueBytes {
                 abortStream(entry, sendRemoteAbort: true)
                 return
@@ -655,10 +702,12 @@ private final class LocalTcpTunnelSession: NSObject {
                 abortStream(entry, sendRemoteAbort: false)
                 return
             }
-            guard !entry.remoteWriteEnded, !entry.remoteEofQueued else { return }
+            guard !entry.remoteFinReceived, !entry.remoteWriteEnded, !entry.remoteEofQueued else { return }
+            entry.remoteFinReceived = true
             entry.remoteEofQueued = true
             entry.writeQueue.append(.eof)
-            if !entry.writerRunning {
+            enterDrainingStateIfHalfClosed(entry)
+            if !entry.closed && !entry.writerRunning {
                 pumpWriteQueue(entry)
             }
         case .open, .ping, .pong:
@@ -771,10 +820,10 @@ private final class LocalTcpTunnelSession: NSObject {
     }
 
     private func enterDrainingStateIfHalfClosed(_ entry: StreamEntry) {
-        guard !entry.closed, entry.localReadEnded, entry.remoteWriteEnded else {
+        guard !entry.closed, entry.localReadEnded, entry.remoteFinReceived else {
             return
         }
-        if entry.writeQueue.isEmpty {
+        if entry.remoteWriteEnded && entry.writeQueue.isEmpty {
             completeCleanStreamClose(entry)
             return
         }
@@ -854,6 +903,8 @@ private final class LocalTcpTunnelSession: NSObject {
         wsTask = nil
         task?.cancel(with: .normalClosure, reason: nil)
 
+        wsDelegateProxy?.owner = nil
+        wsDelegateProxy = nil
         let session = urlSession
         urlSession = nil
         session?.invalidateAndCancel()

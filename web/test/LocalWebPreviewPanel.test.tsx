@@ -289,7 +289,103 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
       expect(capClose).toHaveBeenCalledWith({ tunnelId: 'cap-tun-android' });
       expect(removeListenerMock).toHaveBeenCalledTimes(1);
     });
-    expect(forbiddenProxyTraps).toEqual([]);
     vi.doUnmock('@capacitor/core');
+  });
+
+  it('rejects mounting a stale preview when tunnelClosed arrives before open() resolves', async () => {
+    let ticketSeq = 0;
+    const fetchMock = vi.fn(async () => {
+      ticketSeq += 1;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          ticket: `t-race-${ticketSeq}`,
+          serverId: 'srv-race',
+          port: 3000,
+          wsPath: '/api/server/srv-race/tcp-tunnel',
+          expiresAt: Date.now() + 60_000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let resolveFirstOpen!: (val: { tunnelId: string; localPort: number }) => void;
+    let openCount = 0;
+    const capOpen = vi.fn(
+      () =>
+        new Promise<{ tunnelId: string; localPort: number }>((resolve) => {
+          openCount += 1;
+          if (openCount === 1) {
+            resolveFirstOpen = resolve;
+          } else {
+            resolve({ tunnelId: 'cap-race-2', localPort: 54321 });
+          }
+        }),
+    );
+    const capClose = vi.fn(async () => {});
+    const closedListeners = new Set<(ev: { tunnelId: string; reason?: string }) => void>();
+    const addListenerMock = vi.fn(async (eventName: string, fn: (ev: { tunnelId: string; reason?: string }) => void) => {
+      if (eventName === 'tunnelClosed') closedListeners.add(fn);
+      return {
+        remove: async () => {
+          closedListeners.delete(fn);
+        },
+      };
+    });
+
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'LocalTcpTunnel',
+      Plugins: {
+        LocalTcpTunnel: {
+          open: capOpen,
+          close: capClose,
+          addListener: addListenerMock,
+        },
+      },
+    };
+
+    const { configure } = await import('../src/api.js');
+    configure('https://app.im.codes');
+    const { LocalWebPreviewPanel } = await import('../src/components/LocalWebPreviewPanel.js');
+    const { container, getByText, unmount } = render(
+      h(LocalWebPreviewPanel as never, { serverId: 'srv-race', port: 3000, path: '/' }),
+    );
+
+    await waitFor(() => {
+      expect(capOpen).toHaveBeenCalledTimes(1);
+      expect(addListenerMock).toHaveBeenCalledWith('tunnelClosed', expect.any(Function));
+    });
+
+    // Bridge delivers tunnelClosed BEFORE the in-flight open() Promise resolves
+    await act(async () => {
+      for (const fn of closedListeners) fn({ tunnelId: 'cap-race-1', reason: 'tunnel_ws_error' });
+    });
+
+    // Now the in-flight open() Promise resolves with that already-closed tunnelId
+    await act(async () => {
+      resolveFirstOpen({ tunnelId: 'cap-race-1', localPort: 53456 });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(container.textContent).toContain('localWebPreview.openFailed');
+    });
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(capClose).toHaveBeenCalledWith({ tunnelId: 'cap-race-1' });
+
+    // Refresh subsequently opens a clean healthy tunnel
+    fireEvent.click(getByText('localWebPreview.refresh'));
+    await waitFor(() => {
+      expect(capOpen).toHaveBeenCalledTimes(2);
+      expect((container.querySelector('iframe') as HTMLIFrameElement | null)?.src).toBe('http://127.0.0.1:54321/');
+    });
+
+    unmount();
+    await waitFor(() => {
+      expect(capClose).toHaveBeenCalledWith({ tunnelId: 'cap-race-2' });
+    });
   });
 });

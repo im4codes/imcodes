@@ -75,16 +75,28 @@ public final class LocalTcpTunnelSession {
         }
     }
 
+    public interface TestHooks {
+        default void beforePublishServerSocket(ServerSocket ss) {}
+        default void beforePublishWebSocket(okhttp3.WebSocket ws) {}
+        default void onWriterStart(long connId, long workerGen) {}
+        default void onBeforeSocketWrite(long connId, long workerGen) {}
+        default void beforeWriterFinally(long connId, long workerGen) {}
+        default void onWriterEnd(long connId, long workerGen) {}
+    }
+
     private static final class StreamEntry {
         final long connId;
         final Socket socket;
         final Object writeLock = new Object();
+        final Object drainTimerLock = new Object();
         final ArrayDeque<byte[]> writeQueue = new ArrayDeque<>();
         int writeQueueBytes = 0;
         boolean writerRunning = false;
+        long activeWriterGen = 0L;
         boolean remoteEofQueued = false;
         volatile boolean opened = false;
         volatile boolean localReadEnded = false;
+        volatile boolean remoteFinReceived = false;
         volatile boolean remoteWriteEnded = false;
         final AtomicBoolean closed = new AtomicBoolean(false);
         volatile ScheduledFuture<?> connectTimer;
@@ -101,6 +113,8 @@ public final class LocalTcpTunnelSession {
     private final OkHttpClient httpClient;
     private final ClosedListener closedListener;
     private final int maxStreams;
+    private final long halfCloseDrainTimeoutMs;
+    private final Object lifecycleLock = new Object();
 
     private final ConcurrentHashMap<Long, StreamEntry> streams = new ConcurrentHashMap<>();
     private final AtomicLong nextConnId = new AtomicLong(1L);
@@ -108,6 +122,7 @@ public final class LocalTcpTunnelSession {
     private final AtomicBoolean wsReady = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean unexpectedNotified = new AtomicBoolean(false);
+    private volatile TestHooks testHooks = null;
 
     private final CountDownLatch openLatch = new CountDownLatch(1);
     private final AtomicReference<Throwable> openFailure = new AtomicReference<>(null);
@@ -124,7 +139,7 @@ public final class LocalTcpTunnelSession {
             String wsUrl,
             OkHttpClient httpClient,
             ClosedListener closedListener) {
-        this(tunnelId, wsUrl, httpClient, closedListener, MAX_STREAMS_PER_SESSION);
+        this(tunnelId, wsUrl, httpClient, closedListener, MAX_STREAMS_PER_SESSION, HALF_CLOSE_DRAIN_TIMEOUT_MS);
     }
 
     LocalTcpTunnelSession(
@@ -133,11 +148,22 @@ public final class LocalTcpTunnelSession {
             OkHttpClient httpClient,
             ClosedListener closedListener,
             int maxStreams) {
+        this(tunnelId, wsUrl, httpClient, closedListener, maxStreams, HALF_CLOSE_DRAIN_TIMEOUT_MS);
+    }
+
+    LocalTcpTunnelSession(
+            String tunnelId,
+            String wsUrl,
+            OkHttpClient httpClient,
+            ClosedListener closedListener,
+            int maxStreams,
+            long halfCloseDrainTimeoutMs) {
         this.tunnelId = tunnelId;
         this.wsUrl = wsUrl;
         this.httpClient = httpClient;
         this.closedListener = closedListener;
         this.maxStreams = Math.max(1, maxStreams);
+        this.halfCloseDrainTimeoutMs = Math.max(10L, halfCloseDrainTimeoutMs);
         this.ioExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "LocalTcpTunnel-" + tunnelId);
             t.setDaemon(true);
@@ -307,6 +333,10 @@ public final class LocalTcpTunnelSession {
         return closed.get();
     }
 
+    void setTestHooks(TestHooks hooks) {
+        this.testHooks = hooks;
+    }
+
     /**
      * Binds strictly to 127.0.0.1:0, connects the tunnel WebSocket, and waits up to
      * {@code timeoutMs} for WebSocket handshake completion.
@@ -331,21 +361,29 @@ public final class LocalTcpTunnelSession {
             throw e;
         }
 
-        this.serverSocket = ss;
-        this.localPort = ss.getLocalPort();
+        TestHooks hooks = this.testHooks;
+        if (hooks != null) {
+            hooks.beforePublishServerSocket(ss);
+        }
+
+        synchronized (lifecycleLock) {
+            if (closed.get()) {
+                closeQuietly(ss);
+                throw new IOException("tunnel_closed");
+            }
+            this.serverSocket = ss;
+            this.localPort = ss.getLocalPort();
+        }
 
         Request request = new Request.Builder()
                 .url(validated.toString())
                 .build();
 
-        this.webSocket = httpClient.newWebSocket(request, new WebSocketListener() {
+        WebSocket ws = httpClient.newWebSocket(request, new WebSocketListener() {
             @Override
             public void onOpen(WebSocket ws, Response response) {
                 if (closed.get()) {
-                    try {
-                        ws.close(1000, "tunnel_closed");
-                    } catch (Throwable ignored) {
-                    }
+                    closeWebSocketQuietly(ws, "tunnel_closed");
                     return;
                 }
                 wsReady.set(true);
@@ -401,7 +439,24 @@ public final class LocalTcpTunnelSession {
             }
         });
 
-        ioExecutor.execute(() -> acceptLoop(ss));
+        if (hooks != null) {
+            hooks.beforePublishWebSocket(ws);
+        }
+
+        synchronized (lifecycleLock) {
+            if (closed.get()) {
+                closeWebSocketQuietly(ws, "tunnel_closed");
+                closeQuietly(ss);
+                throw new IOException("tunnel_closed");
+            }
+            this.webSocket = ws;
+            try {
+                ioExecutor.execute(() -> acceptLoop(ss));
+            } catch (Throwable rejected) {
+                close("tunnel_open_rejected", false);
+                throw new IOException("tunnel_open_rejected", rejected);
+            }
+        }
 
         boolean signaled;
         try {
@@ -535,8 +590,9 @@ public final class LocalTcpTunnelSession {
         if (parsed.op == OP_DATA) {
             boolean needStartWriter = false;
             boolean overflow = false;
+            long workerGen = 0L;
             synchronized (entry.writeLock) {
-                if (entry.closed.get() || entry.remoteWriteEnded || entry.remoteEofQueued) {
+                if (entry.closed.get() || entry.remoteFinReceived || entry.remoteWriteEnded || entry.remoteEofQueued) {
                     return;
                 }
                 if (entry.writeQueueBytes + parsed.payload.length > MAX_SOCKET_WRITE_QUEUE_BYTES) {
@@ -546,6 +602,8 @@ public final class LocalTcpTunnelSession {
                     entry.writeQueueBytes += parsed.payload.length;
                     if (!entry.writerRunning) {
                         entry.writerRunning = true;
+                        entry.activeWriterGen++;
+                        workerGen = entry.activeWriterGen;
                         needStartWriter = true;
                     }
                 }
@@ -555,11 +613,7 @@ public final class LocalTcpTunnelSession {
                 return;
             }
             if (needStartWriter) {
-                try {
-                    ioExecutor.execute(() -> writeLoop(entry));
-                } catch (Throwable ignored) {
-                    abortStream(entry, true);
-                }
+                startWriter(entry, workerGen, true);
             }
             return;
         }
@@ -570,24 +624,38 @@ public final class LocalTcpTunnelSession {
                 return;
             }
             boolean needStartWriter = false;
+            long workerGen = 0L;
             synchronized (entry.writeLock) {
-                if (entry.closed.get() || entry.remoteWriteEnded || entry.remoteEofQueued) {
+                if (entry.closed.get() || entry.remoteFinReceived || entry.remoteWriteEnded || entry.remoteEofQueued) {
                     return;
                 }
+                entry.remoteFinReceived = true;
                 entry.remoteEofQueued = true;
                 entry.writeQueue.addLast(EOF_SENTINEL);
                 if (!entry.writerRunning) {
                     entry.writerRunning = true;
+                    entry.activeWriterGen++;
+                    workerGen = entry.activeWriterGen;
                     needStartWriter = true;
                 }
             }
-            if (needStartWriter) {
-                try {
-                    ioExecutor.execute(() -> writeLoop(entry));
-                } catch (Throwable ignored) {
-                    abortStream(entry, false);
+            enterDrainingStateIfHalfClosed(entry);
+            if (needStartWriter && !entry.closed.get()) {
+                startWriter(entry, workerGen, false);
+            }
+        }
+    }
+
+    private void startWriter(StreamEntry entry, long workerGen, boolean sendRemoteAbortOnReject) {
+        try {
+            ioExecutor.execute(() -> writeLoop(entry, workerGen));
+        } catch (Throwable ignored) {
+            synchronized (entry.writeLock) {
+                if (entry.activeWriterGen == workerGen) {
+                    entry.writerRunning = false;
                 }
             }
+            abortStream(entry, sendRemoteAbortOnReject);
         }
     }
 
@@ -656,15 +724,27 @@ public final class LocalTcpTunnelSession {
         }
     }
 
-    private void writeLoop(StreamEntry entry) {
+    private void writeLoop(StreamEntry entry, long workerGen) {
+        TestHooks hooks = this.testHooks;
+        if (hooks != null) {
+            hooks.onWriterStart(entry.connId, workerGen);
+        }
+        boolean activeEndedNotified = false;
         try {
             OutputStream out = entry.socket.getOutputStream();
             while (!closed.get() && !entry.closed.get()) {
                 byte[] next;
                 synchronized (entry.writeLock) {
+                    if (entry.activeWriterGen != workerGen) {
+                        return;
+                    }
                     next = entry.writeQueue.pollFirst();
                     if (next == null) {
                         entry.writerRunning = false;
+                        if (hooks != null && !activeEndedNotified) {
+                            activeEndedNotified = true;
+                            hooks.onWriterEnd(entry.connId, workerGen);
+                        }
                         return;
                     }
                     if (next != EOF_SENTINEL) {
@@ -680,12 +760,21 @@ public final class LocalTcpTunnelSession {
                     }
                     entry.remoteWriteEnded = true;
                     synchronized (entry.writeLock) {
-                        entry.writerRunning = false;
+                        if (entry.activeWriterGen == workerGen) {
+                            entry.writerRunning = false;
+                        }
+                    }
+                    if (hooks != null && !activeEndedNotified) {
+                        activeEndedNotified = true;
+                        hooks.onWriterEnd(entry.connId, workerGen);
                     }
                     enterDrainingStateIfHalfClosed(entry);
                     return;
                 }
 
+                if (hooks != null) {
+                    hooks.onBeforeSocketWrite(entry.connId, workerGen);
+                }
                 out.write(next);
                 boolean queueNowEmpty;
                 synchronized (entry.writeLock) {
@@ -700,32 +789,43 @@ public final class LocalTcpTunnelSession {
                 abortStream(entry, true);
             }
         } finally {
+            if (hooks != null && !activeEndedNotified) {
+                activeEndedNotified = true;
+                hooks.onWriterEnd(entry.connId, workerGen);
+            }
+            if (hooks != null) {
+                hooks.beforeWriterFinally(entry.connId, workerGen);
+            }
             synchronized (entry.writeLock) {
-                entry.writerRunning = false;
+                if (entry.activeWriterGen == workerGen) {
+                    entry.writerRunning = false;
+                }
             }
         }
     }
 
     private void enterDrainingStateIfHalfClosed(StreamEntry entry) {
-        if (entry.closed.get() || !entry.localReadEnded || !entry.remoteWriteEnded) {
+        if (entry.closed.get() || !entry.localReadEnded || !entry.remoteFinReceived) {
             return;
         }
         boolean writeQueueEmpty;
         synchronized (entry.writeLock) {
             writeQueueEmpty = entry.writeQueue.isEmpty();
         }
-        if (writeQueueEmpty) {
+        if (entry.remoteWriteEnded && writeQueueEmpty) {
             completeCleanStreamClose(entry);
             return;
         }
-        if (entry.drainDeadlineTimer == null) {
-            try {
-                entry.drainDeadlineTimer = timerExecutor.schedule(() -> {
-                    if (!entry.closed.get()) {
-                        abortStream(entry, true);
-                    }
-                }, HALF_CLOSE_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            } catch (Throwable ignored) {
+        synchronized (entry.drainTimerLock) {
+            if (!entry.closed.get() && entry.drainDeadlineTimer == null) {
+                try {
+                    entry.drainDeadlineTimer = timerExecutor.schedule(() -> {
+                        if (!entry.closed.get()) {
+                            abortStream(entry, true);
+                        }
+                    }, halfCloseDrainTimeoutMs, TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -768,9 +868,20 @@ public final class LocalTcpTunnelSession {
     }
 
     public void close(String reason, boolean notifyUnexpected) {
-        if (!closed.compareAndSet(false, true)) {
-            return;
+        ServerSocket ss;
+        WebSocket ws;
+        synchronized (lifecycleLock) {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            ss = this.serverSocket;
+            this.serverSocket = null;
+            ws = this.webSocket;
+            this.webSocket = null;
+            timerExecutor.shutdownNow();
+            ioExecutor.shutdownNow();
         }
+
         failPendingOpen(new IOException(reason != null ? reason : "tunnel_closed"));
 
         for (StreamEntry entry : streams.values()) {
@@ -778,12 +889,19 @@ public final class LocalTcpTunnelSession {
         }
         streams.clear();
 
-        ServerSocket ss = this.serverSocket;
-        this.serverSocket = null;
         closeQuietly(ss);
+        closeWebSocketQuietly(ws, reason != null ? reason : "tunnel_closed");
 
-        WebSocket ws = this.webSocket;
-        this.webSocket = null;
+        if (notifyUnexpected && openedSuccessfully.get() && closedListener != null
+                && unexpectedNotified.compareAndSet(false, true)) {
+            try {
+                closedListener.onTunnelClosed(tunnelId, reason != null ? reason : "tunnel_closed");
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void closeWebSocketQuietly(WebSocket ws, String reason) {
         if (ws != null) {
             try {
                 if (!ws.close(1000, reason != null ? reason : "tunnel_closed")) {
@@ -794,17 +912,6 @@ public final class LocalTcpTunnelSession {
                     ws.cancel();
                 } catch (Throwable ignored2) {
                 }
-            }
-        }
-
-        timerExecutor.shutdownNow();
-        ioExecutor.shutdownNow();
-
-        if (notifyUnexpected && openedSuccessfully.get() && closedListener != null
-                && unexpectedNotified.compareAndSet(false, true)) {
-            try {
-                closedListener.onTunnelClosed(tunnelId, reason != null ? reason : "tunnel_closed");
-            } catch (Throwable ignored) {
             }
         }
     }

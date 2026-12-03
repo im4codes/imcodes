@@ -75,15 +75,22 @@ public class LocalTcpTunnelPlugin extends Plugin {
                     this::handleUnexpectedTunnelClosed
             );
             tunnels.put(tunnelId, session);
-        }
-
-        openExecutor.execute(() -> {
             try {
-                int localPort = session.open(LocalTcpTunnelSession.CONNECT_TIMEOUT_MS);
-                if (destroyed || session.isClosed()) {
-                    synchronized (tunnelsLock) {
-                        tunnels.remove(tunnelId, session);
-                    }
+                openExecutor.execute(() -> runOpenSession(tunnelId, session, call));
+            } catch (RuntimeException rejected) {
+                tunnels.remove(tunnelId, session);
+                session.close("open_rejected", false);
+                call.reject("Plugin destroyed", "plugin_destroyed");
+            }
+        }
+    }
+
+    private void runOpenSession(String tunnelId, LocalTcpTunnelSession session, PluginCall call) {
+        try {
+            int localPort = session.open(LocalTcpTunnelSession.CONNECT_TIMEOUT_MS);
+            synchronized (tunnelsLock) {
+                if (destroyed || session.isClosed() || tunnels.get(tunnelId) != session) {
+                    tunnels.remove(tunnelId, session);
                     session.close("tunnel_aborted", false);
                     call.reject("Tunnel aborted", "tunnel_aborted");
                     return;
@@ -93,15 +100,15 @@ public class LocalTcpTunnelPlugin extends Plugin {
                 result.put("localPort", localPort);
                 result.put("localUrl", "http://127.0.0.1:" + localPort);
                 call.resolve(result);
-            } catch (Exception e) {
-                synchronized (tunnelsLock) {
-                    tunnels.remove(tunnelId, session);
-                }
-                session.close("open_failed", false);
-                String msg = e.getMessage() != null ? e.getMessage() : "tunnel_open_failed";
-                call.reject(msg, "tunnel_open_failed");
             }
-        });
+        } catch (Exception e) {
+            synchronized (tunnelsLock) {
+                tunnels.remove(tunnelId, session);
+            }
+            session.close("open_failed", false);
+            String msg = e.getMessage() != null ? e.getMessage() : "tunnel_open_failed";
+            call.reject(msg, "tunnel_open_failed");
+        }
     }
 
     @PluginMethod
@@ -135,9 +142,16 @@ public class LocalTcpTunnelPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        destroyed = true;
-        closeAllInternal("plugin_destroyed");
-        openExecutor.shutdownNow();
+        List<LocalTcpTunnelSession> snapshot;
+        synchronized (tunnelsLock) {
+            destroyed = true;
+            snapshot = new ArrayList<>(tunnels.values());
+            tunnels.clear();
+            openExecutor.shutdownNow();
+        }
+        for (LocalTcpTunnelSession session : snapshot) {
+            session.close("plugin_destroyed", false);
+        }
         try {
             httpClient.dispatcher().executorService().shutdownNow();
             httpClient.connectionPool().evictAll();
