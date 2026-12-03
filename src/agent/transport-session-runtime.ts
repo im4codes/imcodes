@@ -385,6 +385,8 @@ export interface TransportSendMetadata {
   historyCommitted?: boolean;
   /** @internal: provider-native delivery requested before the live query exists. */
   deliveryMode?: MemoryMcpSendDeliveryMode;
+  /** @internal: preserved append fallback reason across resend handoff. */
+  appendFallbackReason?: TransportAppendFallbackReason;
   /** @internal: exact provider notification kind for a native active-turn append. */
   activeTurnDeliveryKind?: ProviderActiveTurnDeliveryKind;
   /** @internal: marks a persisted queued row as an ephemeral peer-audit brief. */
@@ -3920,12 +3922,15 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.historyCommitted ? { historyCommitted: true } : {}),
       ...(nativeAppendRequested ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND } : {}),
       ...(!deferForPendingAskQuestion && metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND && !nativeAppendRequested
-        ? { appendFallbackReason: this.hasUnsupportedAppendAttachments(attachments)
-          ? TRANSPORT_APPEND_FALLBACK_REASONS.ATTACHMENTS_UNSUPPORTED
-          : isDelegationUnsupportedControlText(message)
-            ? TRANSPORT_APPEND_FALLBACK_REASONS.CONTROL_UNSUPPORTED
-            : TRANSPORT_APPEND_FALLBACK_REASONS.UNSUPPORTED }
-        : {}),
+        ? { appendFallbackReason: metadata.appendFallbackReason
+          ?? (this.hasUnsupportedAppendAttachments(attachments)
+            ? TRANSPORT_APPEND_FALLBACK_REASONS.ATTACHMENTS_UNSUPPORTED
+            : isDelegationUnsupportedControlText(message)
+              ? TRANSPORT_APPEND_FALLBACK_REASONS.CONTROL_UNSUPPORTED
+              : TRANSPORT_APPEND_FALLBACK_REASONS.UNSUPPORTED) }
+        : metadata?.appendFallbackReason && !deferForPendingAskQuestion
+          ? { appendFallbackReason: metadata.appendFallbackReason }
+          : {}),
       ...(nativeAppendRequested && metadata?.activeTurnDeliveryKind
         ? { activeTurnDeliveryKind: metadata.activeTurnDeliveryKind }
         : {}),
@@ -3963,6 +3968,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       const existing = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
       if (existing) {
         this._queuedViaRuntimeIds.add(entry.clientMessageId);
+        if (queueHandoff && !existing.queueHandoff) {
+          existing.queueHandoff = { ...queueHandoff };
+        }
         if (deferForPendingAskQuestion && !existing.askAnswer) {
           this.demoteAskQuestionBlockedEntriesToFifo([existing]);
         }

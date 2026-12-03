@@ -10362,5 +10362,83 @@ ${PREFERENCE_CONTEXT_END}`;
       expect(store.readSnapshot('deck_test_brain', 'ab-conn').pendingMessageEntries.map((e) => e.clientMessageId))
         .toContain('msg-ab-conn');
     });
+
+    it('preserves pending notice during runtime replacement while ask_question is open without idempotency conflict or queue loss', async () => {
+      const store = getTransportQueueStore();
+      let localPendingQ = false;
+      const localMock = makeMockProvider();
+      localMock.provider.capabilities = {
+        ...localMock.provider.capabilities,
+        activeNotificationMode: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.LIVE_ACTIVE_TURN,
+      };
+      localMock.provider.hasPendingQuestion = vi.fn(() => localPendingQ);
+      localMock.provider.send = vi.fn().mockResolvedValue(undefined);
+
+      const sessionName = 'deck_test_ask_replace';
+      const localRuntime = new TransportSessionRuntime(localMock.provider, sessionName);
+      await localRuntime.initialize({ sessionKey: sessionName });
+
+      expect(localRuntime.send('turn 1', 'msg-repl-t1')).toBe('sent');
+      await waitForProviderSendCount(localMock.provider, 1);
+
+      // Open interactive ask_question, then enqueue an ask-question-blocked notice and an ask.answer front-queue reply
+      localPendingQ = true;
+      localMock.fireTool('sess-1', { id: 'ask-repl', name: 'ask_question', status: 'running' });
+
+      expect(localRuntime.send('deferred notice 1', 'msg-repl-q1', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      expect(localRuntime.send('deferred notice 2', 'msg-repl-q2')).toBe('queued');
+      expect(localRuntime.send('answer choice', 'msg-repl-ans', undefined, undefined, { queuePlacement: 'front', askAnswer: true })).toBe('queued');
+
+      expect(localRuntime.pendingEntriesForResend.map((e) => ({
+        id: e.clientMessageId,
+        askQuestionBlocked: e.askQuestionBlocked,
+        askAnswer: e.askAnswer,
+      }))).toEqual([
+        { id: 'msg-repl-ans', askQuestionBlocked: undefined, askAnswer: true },
+        { id: 'msg-repl-q1', askQuestionBlocked: true, askAnswer: undefined },
+        { id: 'msg-repl-q2', askQuestionBlocked: true, askAnswer: undefined },
+      ]);
+
+      // Simulate session-manager recovery preservation + kill({ preserveTransportQueue: preservedCount > 0 })
+      const preservation = preserveTransportRuntimeQueuesToResend(sessionName, localRuntime);
+      expect(preservation).toMatchObject({ preservedCount: 3, rejectedCount: 0 });
+
+      await localRuntime.kill({ preserveTransportQueue: preservation.preservedCount > 0 });
+      const persistedAfterKill = store.readSnapshot(sessionName, 'after-preserve-kill').pendingMessageEntries;
+      expect(persistedAfterKill.map((e) => e.clientMessageId)).toEqual(['msg-repl-ans', 'msg-repl-q1', 'msg-repl-q2']);
+
+      // Replacement runtime drains resend queue cleanly, preserving original clientMessageIds and FIFO order
+      const replacementMock = makeMockProvider();
+      replacementMock.provider.send = vi.fn().mockResolvedValue(undefined);
+      const replacement = new TransportSessionRuntime(replacementMock.provider, sessionName);
+      await replacement.initialize({ sessionKey: sessionName });
+      try {
+        await drainResend(sessionName, (entry, ownership) => deliverTransportResendEntry(replacement, entry, ownership));
+
+        // First drained turn is msg-repl-ans (single isolated turn since askAnswer is isolated)
+        await waitForProviderSendCount(replacementMock.provider, 1);
+        expect(JSON.stringify((replacementMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[0])).toContain('answer choice');
+
+        // Completing Turn 1 drains the deferred notices in exact FIFO order without duplication
+        replacementMock.fireComplete('sess-1');
+        await waitForProviderSendCount(replacementMock.provider, 2);
+        const secondCallJson = JSON.stringify((replacementMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1]);
+        expect(secondCallJson).toContain('deferred notice 1');
+        expect(secondCallJson).toContain('deferred notice 2');
+        expect(secondCallJson.indexOf('deferred notice 1')).toBeLessThan(secondCallJson.indexOf('deferred notice 2'));
+
+        replacementMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        for (const id of ['msg-repl-ans', 'msg-repl-q1', 'msg-repl-q2']) {
+          expect(store.hasDeliveryTombstone(sessionName, id)).toBe(true);
+        }
+        expect(store.readSnapshot(sessionName, 'after-replacement-drain').pendingMessageEntries).toEqual([]);
+        expect(replacementMock.provider.send).toHaveBeenCalledTimes(2);
+      } finally {
+        clearAllResend();
+        await replacement.kill().catch(() => {});
+      }
+    });
   });
 });

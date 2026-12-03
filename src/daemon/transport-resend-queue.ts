@@ -24,6 +24,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AliasSendAudit } from '../../shared/alias-types.js';
 import type { MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
+import type { TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import logger from '../util/logger.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
@@ -96,6 +97,11 @@ export interface ResendEntry {
   authorityIssueSeq?: number;
   /** Preserve the trusted MCP delivery policy across runtime restore windows. */
   deliveryMode?: MemoryMcpSendDeliveryMode;
+  appendFallbackReason?: TransportAppendFallbackReason;
+  /** @internal: explicit human ask.answer reply preserved across runtime replacement. */
+  askAnswer?: true;
+  /** @internal: ask-question deferral policy preserved across runtime replacement. */
+  askQuestionBlocked?: true;
   /** @internal: this logical user event has already been written to the timeline. */
   timelineCommitted?: boolean;
   /** @internal: this logical user event has already been written to runtime history. */
@@ -233,12 +239,17 @@ function enqueueResendInternal(
     ...(normalizedEntry.sharedMachineAuthority ? { sharedMachineAuthority: normalizedEntry.sharedMachineAuthority } : {}),
     ...(normalizedEntry.ownerMachineAuthority ? { ownerMachineAuthority: normalizedEntry.ownerMachineAuthority } : {}),
     ...(normalizedEntry.deliveryMode ? { deliveryMode: normalizedEntry.deliveryMode } : {}),
+    ...(normalizedEntry.appendFallbackReason
+      ? { appendFallbackReason: normalizedEntry.appendFallbackReason }
+      : {}),
     ...(normalizedEntry.activeTurnDeliveryKind
       ? { activeTurnDeliveryKind: normalizedEntry.activeTurnDeliveryKind }
       : {}),
     ...(normalizedEntry.peerAudit ? { peerAudit: normalizedEntry.peerAudit } : {}),
     ...(normalizedEntry.delegationReply ? { delegationReply: normalizedEntry.delegationReply } : {}),
     ...(normalizedEntry.commandMode ? { commandMode: true } : {}),
+    ...(normalizedEntry.askAnswer ? { askAnswer: true } : {}),
+    ...(normalizedEntry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
     ...(normalizedEntry.timelineCommitted ? { timelineCommitted: true } : {}),
     ...(normalizedEntry.historyCommitted ? { historyCommitted: true } : {}),
     ...(normalizedEntry.supervisionReference

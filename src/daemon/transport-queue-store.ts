@@ -1399,9 +1399,6 @@ export class TransportQueueStore {
         parsed.askQuestionBlocked = true;
         delete parsed.deliveryMode;
         delete parsed.activeTurnDeliveryKind;
-        delete parsed[OWNER_MACHINE_AUTHORITY_FIELD];
-        delete parsed[SHARED_MACHINE_AUTHORITY_FIELD];
-        delete parsed[AUTHORITY_ISSUE_SEQ_FIELD];
         this.db.prepare(`UPDATE queue_private_material SET material_json = ? WHERE session_name = ? AND client_message_id = ? AND ${gate.sql}`)
           .run(JSON.stringify(parsed), sessionName, clientMessageId, ...gate.params);
         this.bumpVersion(sessionName);
