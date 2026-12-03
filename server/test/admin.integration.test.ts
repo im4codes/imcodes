@@ -1061,4 +1061,133 @@ describe('User Deletion Concurrency, Enrollment Cleanup & Ownership Safety', () 
       await conn2.close();
     }
   });
+
+  it('serializes concurrent deletions of team owner + successor candidate and cross-bound users without 40P01 deadlocks', async () => {
+    const adm = await createTestUser({ username: 'adm_dual_del', password: 'pass1234', isAdmin: true });
+    const ownerA = await createTestUser({ username: 'owner_dual_a', password: 'pass1234' });
+    const successorB = await createTestUser({ username: 'succ_dual_b', password: 'pass1234' });
+    const crossA = await createTestUser({ username: 'cross_user_a', password: 'pass1234' });
+    const crossB = await createTestUser({ username: 'cross_user_b', password: 'pass1234' });
+    const teamId = randomHex(8);
+    const keyA = randomHex(8);
+    const keyB = randomHex(8);
+    const srvA = randomHex(8);
+    const srvB = randomHex(8);
+    const now = Date.now();
+
+    await db.execute('INSERT INTO teams (id, name, owner_id, created_at) VALUES ($1, $2, $3, $4)', [teamId, 'DualDelTeam', ownerA, now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [teamId, ownerA, 'owner', now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [teamId, successorB, 'admin', now + 1]);
+
+    await db.execute('INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)', [keyA, crossA, sha256Hex('ck-a'), 'kA', now]);
+    await db.execute('INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)', [keyB, crossB, sha256Hex('ck-b'), 'kB', now]);
+    await db.execute('INSERT INTO servers (id, user_id, name, token_hash, bound_with_key_id, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [srvA, crossA, 'CrossSrvA', sha256Hex('csrv-a'), keyB, now]);
+    await db.execute('INSERT INTO servers (id, user_id, name, token_hash, bound_with_key_id, created_at) VALUES ($1, $2, $3, $4, $5, $6)', [srvB, crossB, 'CrossSrvB', sha256Hex('csrv-b'), keyA, now]);
+
+    const conn1 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const conn2 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const delBarrier = withTxExecuteBarrier(conn1, (sql) => sql.includes('UPDATE teams SET owner_id = $1 WHERE id = $2'));
+    let delAPromise: Promise<Response> | null = null;
+    try {
+      delAPromise = makeAppWithDb(delBarrier.db).request(`/api/admin/users/${ownerA}`, {
+        method: 'DELETE',
+        headers: csrfHeaders(makeToken(adm)),
+      });
+      await delBarrier.reached;
+
+      let delBSettled = false;
+      const delBPromise = makeAppWithDb(conn2).request('/api/auth/user/me', {
+        method: 'DELETE',
+        headers: csrfHeaders(makeToken(successorB)),
+      }).then((r) => { delBSettled = true; return r; });
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(delBSettled).toBe(false);
+
+      delBarrier.release();
+      const [resA, resB] = await Promise.all([delAPromise, delBPromise]);
+      expect([resA.status, resB.status]).toEqual([200, 200]);
+      expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [ownerA])).toBeNull();
+      expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [successorB])).toBeNull();
+      expect(await db.queryOne('SELECT id FROM teams WHERE id = $1', [teamId])).toBeNull();
+
+      // Concurrent cross-account bound_with_key_id deletion
+      const [crossResA, crossResB] = await Promise.all([
+        makeAppWithDb(conn1).request(`/api/admin/users/${crossA}`, {
+          method: 'DELETE',
+          headers: csrfHeaders(makeToken(adm)),
+        }),
+        makeAppWithDb(conn2).request(`/api/admin/users/${crossB}`, {
+          method: 'DELETE',
+          headers: csrfHeaders(makeToken(adm)),
+        }),
+      ]);
+      expect([crossResA.status, crossResB.status]).toEqual([200, 200]);
+      expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [crossA])).toBeNull();
+      expect(await db.queryOne('SELECT id FROM users WHERE id = $1', [crossB])).toBeNull();
+      expect(await db.queryOne('SELECT id FROM servers WHERE id = $1', [srvA])).toBeNull();
+      expect(await db.queryOne('SELECT id FROM servers WHERE id = $1', [srvB])).toBeNull();
+    } finally {
+      delBarrier.release();
+      await delAPromise?.catch(() => undefined);
+      await conn1.close();
+      await conn2.close();
+    }
+  });
+
+  it('rejects stale pre-lock owner authorization in POST /api/team/:id/member after concurrent owner handoff while allowing the new owner', async () => {
+    const adm = await createTestUser({ username: 'adm_stale_mgr', password: 'pass1234', isAdmin: true });
+    const oldOwner = await createTestUser({ username: 'old_owner_mgr', password: 'pass1234' });
+    const newOwner = await createTestUser({ username: 'new_owner_mgr', password: 'pass1234' });
+    const newHire = await createTestUser({ username: 'newhire_mgr', password: 'pass1234' });
+    const teamId = randomHex(8);
+    const now = Date.now();
+
+    await db.execute('INSERT INTO teams (id, name, owner_id, created_at) VALUES ($1, $2, $3, $4)', [teamId, 'StaleAuthTeam', oldOwner, now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [teamId, oldOwner, 'owner', now]);
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [teamId, newOwner, 'admin', now + 1]);
+
+    const conn1 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const conn2 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const delBarrier = withTxExecuteBarrier(conn1, (sql) => sql.includes('UPDATE teams SET owner_id = $1 WHERE id = $2'));
+    let delPromise: Promise<Response> | null = null;
+    try {
+      delPromise = makeAppWithDb(delBarrier.db).request(`/api/admin/users/${oldOwner}`, {
+        method: 'DELETE',
+        headers: csrfHeaders(makeToken(adm)),
+      });
+      await delBarrier.reached;
+
+      // oldOwner passes pre-lock MVCC check & username lookup, then blocks on teams(id) FOR SHARE
+      let staleSettled = false;
+      const staleAddPromise = makeAppWithDb(conn2).request(`/api/team/${teamId}/member`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${makeToken(oldOwner)}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user: 'newhire_mgr', role: 'admin' }),
+      }).then((r) => { staleSettled = true; return r; });
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(staleSettled).toBe(false);
+
+      delBarrier.release();
+      const [delRes, staleAddRes] = await Promise.all([delPromise, staleAddPromise]);
+      expect(delRes.status).toBe(200);
+      expect(staleAddRes.status).toBe(403);
+      expect(await db.queryOne('SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2', [teamId, newHire])).toBeNull();
+
+      // Promoted newOwner can add members normally
+      const newOwnerRes = await makeApp().request(`/api/team/${teamId}/member`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${makeToken(newOwner)}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user: 'newhire_mgr', role: 'admin' }),
+      });
+      expect(newOwnerRes.status).toBe(201);
+      expect(await db.queryOne<{ role: string }>('SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2', [teamId, newHire])).toEqual({ role: 'admin' });
+    } finally {
+      delBarrier.release();
+      await delPromise?.catch(() => undefined);
+      await conn1.close();
+      await conn2.close();
+    }
+  });
 });

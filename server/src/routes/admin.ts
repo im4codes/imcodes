@@ -11,6 +11,7 @@ import {
   updateUserStatus,
   disableUserEndingSessionsTx,
   deleteUser,
+  acquireAccountDeleteLockTx,
   UserDeleteConflictError,
   countActiveAdmins,
   getAllSettings,
@@ -74,6 +75,7 @@ adminRoutes.post('/users/:id/approve', async (c) => {
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      await acquireAccountDeleteLockTx(tx);
       const target = await getUserById(tx, targetId);
       if (!target) return { kind: 'not_found' as const };
       if (plugin?.handleAdminUserAction) {
@@ -131,6 +133,7 @@ adminRoutes.post('/users/:id/disable', async (c) => {
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      await acquireAccountDeleteLockTx(tx);
       const target = await getUserById(tx, targetId);
       if (!target) return { kind: 'not_found' as const };
       if (target.username === 'admin') return { kind: 'cannot_disable_admin' as const };
@@ -205,6 +208,7 @@ adminRoutes.delete('/users/:id', async (c) => {
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      await acquireAccountDeleteLockTx(tx);
       const target = await getUserById(tx, targetId);
       if (!target) return { kind: 'not_found' as const };
       if (target.username === 'admin') return { kind: 'cannot_delete_admin' as const };

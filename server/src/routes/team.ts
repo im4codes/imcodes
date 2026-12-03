@@ -326,6 +326,8 @@ teamRoutes.patch('/:id', requireAuth(), async (c) => {
     | { kind: 'ok' };
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR UPDATE', [teamId]);
+      if (!teamLock) return { kind: 'denied' as const };
       const dispatch = await runTeamPluginInTx(tx, {
         teamId,
         actorUserId: userId,
@@ -497,6 +499,19 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
       const teamLock = await tx.queryOne<{ id: string }>('SELECT id FROM teams WHERE id = $1 FOR SHARE', [teamId]);
       if (!teamLock) {
         return { kind: 'forbidden' as const };
+      }
+
+      // Re-verify caller's effective role under the team lock so concurrent
+      // owner deletion / handoff / demotion invalidates pre-lock MVCC checks.
+      const activeManager = await tx.queryOne<{ role: string }>(
+        "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
+        [teamId, userId],
+      );
+      if (!activeManager) {
+        return { kind: 'forbidden' as const };
+      }
+      if (role === 'admin' && activeManager.role !== 'owner') {
+        return { kind: 'forbidden' as const, reason: 'owner_required_for_admin_role' };
       }
 
       const dispatch = await runTeamPluginInTx(tx, {

@@ -413,11 +413,24 @@ async function revokeControlledNodeEnrollmentsForServersTx(
   );
 }
 
+/**
+ * Serialize account-deletion transactions so concurrent deletions sharing teams
+ * or cross-account API-key bindings cannot interleave `users`/`teams`/`servers`
+ * locks or FK checks into AB-BA deadlocks (40P01). Must run before any
+ * business row locks in both `admin` and self-delete flows.
+ */
+export async function acquireAccountDeleteLockTx(tx: Database): Promise<void> {
+  await tx.queryOne("SELECT pg_advisory_xact_lock(hashtextextended('imcodes:account-delete:v1', 0))");
+}
+
 export async function deleteUser(db: Database, userId: string): Promise<void> {
   await withTransaction(db, async (tx) => {
-    // 0. Lock root user row and owned/member parent rows in strict deterministic global order
-    //    (users -> servers -> platform_bots -> capability_items -> teams) so concurrent FK writers
-    //    serialize cleanly and cannot insert orphaned children mid-cleanup or create AB-BA deadlocks.
+    // 0a. Acquire account-delete serializer before ANY business row lock.
+    await acquireAccountDeleteLockTx(tx);
+
+    // 0b. Lock root user row and owned/member parent rows in strict deterministic global order
+    //     (users -> servers -> platform_bots -> capability_items -> teams) so concurrent FK writers
+    //     serialize cleanly and cannot insert orphaned children mid-cleanup or create AB-BA deadlocks.
     await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
     const serverRows = await tx.query<{ id: string }>(
       'SELECT id FROM servers WHERE user_id = $1 ORDER BY id ASC FOR UPDATE',
