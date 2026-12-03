@@ -439,6 +439,42 @@ async function waitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Prom
   });
 }
 
+async function isCleanTwoParentMerge(
+  repoPath: string,
+  hash: string,
+  tree: string,
+  parents: readonly string[],
+  signal?: AbortSignal,
+): Promise<'clean' | 'not_clean' | 'git_failed' | 'aborted'> {
+  if (parents.length !== 2) return 'not_clean';
+  if (signal?.aborted) return 'aborted';
+  const mergeTreeOut = await git(
+    repoPath,
+    ['merge-tree', '--write-tree', parents[0]!, parents[1]!],
+    GIT_TIMEOUT_MS,
+    { maxBuffer: RANGE_MAX_BUFFER },
+  );
+  if (signal?.aborted) return 'aborted';
+  if (mergeTreeOut.ok) {
+    const autoTree = mergeTreeOut.stdout.split(/\r?\n/u)[0]?.trim();
+    return autoTree && autoTree === tree ? 'clean' : 'not_clean';
+  }
+  if (mergeTreeOut.exitCode === 1) {
+    // Merge had conflicts, so any conflict resolution inside `hash` must have explicit target integration proof.
+    return 'not_clean';
+  }
+  // Fallback for older Git (< 2.38) where `merge-tree --write-tree` is unsupported.
+  const remergeOut = await git(
+    repoPath,
+    ['show', '--remerge-diff', '--no-color', '--no-ext-diff', '--format=', hash],
+    GIT_TIMEOUT_MS,
+    { maxBuffer: RANGE_MAX_BUFFER },
+  );
+  if (signal?.aborted) return 'aborted';
+  if (!remergeOut.ok) return 'git_failed';
+  return remergeOut.stdout.trim() === '' ? 'clean' : 'not_clean';
+}
+
 async function verifyUnreachableMergePatches(
   repoPath: string,
   mergeHashes: readonly string[],
@@ -448,7 +484,7 @@ async function verifyUnreachableMergePatches(
 ): Promise<'verified' | 'unintegrated' | 'git_failed' | 'aborted'> {
   if (!branchPoint) return 'unintegrated';
 
-  const mergeInfos: Array<{ hash: string; tree: string; parents: string[]; allParentsIdenticalTree: boolean }> = [];
+  const pendingPatchChecks: Array<{ hash: string; tree: string; parents: string[] }> = [];
   for (const hash of mergeHashes) {
     if (signal?.aborted) return 'aborted';
     const metaOut = await git(repoPath, ['show', '-s', '--format=%T %P', hash]);
@@ -462,12 +498,18 @@ async function verifyUnreachableMergePatches(
     if (!parentTreesOut.ok) return 'git_failed';
     const parentTrees = parentTreesOut.stdout.trim().split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
     if (parentTrees.length !== parents.length) return 'git_failed';
-    const allParentsIdenticalTree = parentTrees.every((parentTree) => parentTree === tree);
-    mergeInfos.push({ hash, tree, parents, allParentsIdenticalTree });
+    if (parentTrees.every((parentTree) => parentTree === tree)) continue;
+
+    // A clean 2-parent merge adds zero merge-unique edits beyond its parents, whose
+    // own commits (`from..head`) have already passed target-branch checks.
+    const clean = await isCleanTwoParentMerge(repoPath, hash, tree, parents, signal);
+    if (clean === 'aborted' || clean === 'git_failed') return clean;
+    if (clean === 'clean') continue;
+
+    pendingPatchChecks.push({ hash, tree, parents });
   }
 
-  const nonTrivialMerges = mergeInfos.filter((entry) => !entry.allParentsIdenticalTree);
-  if (nonTrivialMerges.length === 0) return 'verified';
+  if (pendingPatchChecks.length === 0) return 'verified';
 
   if (signal?.aborted) return 'aborted';
   const rangeOut = await git(
@@ -486,7 +528,7 @@ async function verifyUnreachableMergePatches(
   }
   if (measurePatchDigests.size === 0) return 'unintegrated';
 
-  for (const entry of nonTrivialMerges) {
+  for (const entry of pendingPatchChecks) {
     let matched = false;
     for (const parent of entry.parents) {
       if (signal?.aborted) return 'aborted';
@@ -563,6 +605,19 @@ export async function verifyPairTargetBranchIntegration(
     return value;
   }
   if (ancestor.exitCode !== 1) return { integrated: false, ref, reason: 'git_failed' };
+
+  const [headTreeOut, measureTreeOut] = await Promise.all([
+    git(repoPath, ['rev-parse', '--verify', '--quiet', `${head}^{tree}`]),
+    git(repoPath, ['rev-parse', '--verify', '--quiet', `${measure}^{tree}`]),
+  ]);
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
+  const headTree = headTreeOut.ok ? headTreeOut.stdout.trim() : '';
+  const measureTree = measureTreeOut.ok ? measureTreeOut.stdout.trim() : '';
+  if (headTree && headTree === measureTree) {
+    const value: PairTargetIntegration = { integrated: true, ref, reason: 'tree_equivalent' };
+    remember(targetResults, cacheKey, { value, at: now() });
+    return value;
+  }
 
   const branchPointOut = await git(repoPath, ['merge-base', head, measure]);
   if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };

@@ -19,6 +19,7 @@ import {
   TASK_PAIR_INTEGRATION_DIGEST_ID,
   TASK_PAIR_INTEGRATION_DIGEST_REASON,
   checkStaleBaseNotice,
+  resetIntegrationDriftCachesForTests,
   runIntegrationDriftPass,
   setIntegrationDriftDepsForTests,
   verifyPairTargetBranchIntegration,
@@ -1088,7 +1089,63 @@ describe('integration drift', () => {
 
       const integrated = await verifyPairTargetBranchIntegration(wt, mergeHead, base);
       expect(integrated.integrated).toBe(true);
-      expect(integrated.reason).toBe('merge_patch');
+      expect(integrated.reason).toBe('tree_equivalent');
+
+      // Also verify after dev advances further (trees differ) -> verified via merge_patch.
+      resetIntegrationDriftCachesForTests();
+      commit(main, 'unrelated.txt', 'u\n', 'chore: extra dev commit');
+      run(main, 'push', '-q', 'origin', 'dev');
+      const integratedAfterAdvance = await verifyPairTargetBranchIntegration(wt, mergeHead, base);
+      expect(integratedAfterAdvance.integrated).toBe(true);
+      expect(integratedAfterAdvance.reason).toBe('merge_patch');
+    });
+
+    it('recognizes a clean upstream merge followed by cherry-picking each pair commit onto dev (tree match and advanced dev) while rejecting evil merges', async () => {
+      const { base } = setUpRepos();
+      const wt = addWorktree('mc2', base);
+      const c1 = commit(wt, 'f1.txt', 'fix1\n', 'feat: fix f1');
+      const c2 = commit(wt, 'f2.txt', 'fix2\n', 'feat: fix f2');
+
+      // Upstream dev moves forward cleanly; pair merges origin/dev cleanly before audit.
+      const u1 = commit(main, 'upstream.txt', 'upstream-v1\n', 'chore: upstream');
+      run(main, 'push', '-q', 'origin', 'dev');
+      run(wt, 'fetch', '-q', 'origin', 'dev');
+      run(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '--no-ff', '-q', '-m', 'merge upstream dev cleanly', u1);
+      const cleanMergeHead = run(wt, 'rev-parse', 'HEAD');
+
+      // Brain cherry-picks c1 and c2 individually onto dev -> origin/dev matches full tree of cleanMergeHead.
+      run(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', c1, c2);
+      run(main, 'push', '-q', 'origin', 'dev');
+      expect(run(main, 'rev-parse', 'dev^{tree}')).toBe(run(wt, 'rev-parse', `${cleanMergeHead}^{tree}`));
+
+      const treeMatch = await verifyPairTargetBranchIntegration(wt, cleanMergeHead, base);
+      expect(treeMatch.integrated).toBe(true);
+      expect(treeMatch.reason).toBe('tree_equivalent');
+
+      // Even after dev moves ahead further (different tree SHA), clean merge + all non-merge commits verified still integrates.
+      resetIntegrationDriftCachesForTests();
+      commit(main, 'upstream2.txt', 'upstream-v2\n', 'chore: upstream moves ahead');
+      run(main, 'push', '-q', 'origin', 'dev');
+      expect(run(main, 'rev-parse', 'dev^{tree}')).not.toBe(run(wt, 'rev-parse', `${cleanMergeHead}^{tree}`));
+
+      const cleanMoved = await verifyPairTargetBranchIntegration(wt, cleanMergeHead, base);
+      expect(cleanMoved.integrated).toBe(true);
+      expect(cleanMoved.reason).toBe('merge_patch');
+
+      // Negative control: an evil merge commit carrying an unintegrated manual edit on top of clean parents must stay unintegrated.
+      const wtEvil = addWorktree('mc3', base);
+      const e1 = commit(wtEvil, 'e1.txt', 'evil-c1\n', 'feat: e1');
+      run(wtEvil, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '--no-ff', '--no-commit', u1);
+      writeFileSync(join(wtEvil, 'upstream.txt'), 'upstream-v1-hacked-in-merge\n', 'utf8');
+      run(wtEvil, 'add', 'upstream.txt');
+      run(wtEvil, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'evil merge edit');
+      const evilHead = run(wtEvil, 'rev-parse', 'HEAD');
+      run(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', e1);
+      run(main, 'push', '-q', 'origin', 'dev');
+
+      const evilRes = await verifyPairTargetBranchIntegration(wtEvil, evilHead, base);
+      expect(evilRes.integrated).toBe(false);
+      expect(evilRes.reason).toBe('unintegrated');
     });
   });
 });

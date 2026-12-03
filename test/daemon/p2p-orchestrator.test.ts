@@ -4783,5 +4783,88 @@ describe('P2P orchestrator — parallel rounds', () => {
       const failed = await waitForStatus(run.id, ['failed'], 5000);
       expect(failed.error).toContain('template_outside_project:deck_other_w2');
     });
+
+    it('advances cycle 2 after a clean upstream merge when Brain cherry-picks each pair commit onto moved dev', async () => {
+      const repoDir = join(tempProjectDir, 'clean-merge-repo');
+      const wtDir = join(tempProjectDir, 'clean-merge-wt');
+      await mkdir(repoDir, { recursive: true });
+      gitExec(repoDir, ['init', '-b', 'dev']);
+      gitExec(repoDir, ['config', 'user.email', 'test@example.com']);
+      gitExec(repoDir, ['config', 'user.name', 'Test']);
+      await writeFile(join(repoDir, 'base.txt'), 'base\n', 'utf8');
+      gitExec(repoDir, ['add', 'base.txt']);
+      gitExec(repoDir, ['commit', '-m', 'base']);
+      const baseSha = gitExec(repoDir, ['rev-parse', 'HEAD']);
+
+      // Pair creates 2 commits on independent files, then cleanly merges upstream dev.
+      gitExec(repoDir, ['worktree', 'add', '-b', 'pair/tsk_wt_clean_merge', wtDir, baseSha]);
+      await writeFile(join(wtDir, 'f1.txt'), 'fix1\n', 'utf8');
+      gitExec(wtDir, ['add', 'f1.txt']);
+      gitExec(wtDir, ['commit', '-m', 'feat: f1']);
+      const c1Sha = gitExec(wtDir, ['rev-parse', 'HEAD']);
+      await writeFile(join(wtDir, 'f2.txt'), 'fix2\n', 'utf8');
+      gitExec(wtDir, ['add', 'f2.txt']);
+      gitExec(wtDir, ['commit', '-m', 'feat: f2']);
+      const c2Sha = gitExec(wtDir, ['rev-parse', 'HEAD']);
+
+      await writeFile(join(repoDir, 'upstream.txt'), 'u1\n', 'utf8');
+      gitExec(repoDir, ['add', 'upstream.txt']);
+      gitExec(repoDir, ['commit', '-m', 'chore: upstream 1']);
+      const u1Sha = gitExec(repoDir, ['rev-parse', 'HEAD']);
+
+      gitExec(wtDir, ['merge', '--no-ff', '-m', 'merge upstream dev cleanly', u1Sha]);
+      const cleanMergeHeadSha = gitExec(wtDir, ['rev-parse', 'HEAD']);
+
+      // Brain cherry-picks c1 and c2 individually onto dev (and another upstream commit lands later).
+      gitExec(repoDir, ['cherry-pick', c1Sha, c2Sha]);
+      await writeFile(join(repoDir, 'upstream2.txt'), 'u2\n', 'utf8');
+      gitExec(repoDir, ['add', 'upstream2.txt']);
+      gitExec(repoDir, ['commit', '-m', 'chore: upstream 2']);
+
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 5_000, pollMs: 40 });
+      seedPair(store, 'proj', 'tsk_wt_clean_merge', {
+        status: 'done',
+        title: 'Clean upstream merge fix',
+        structuredSummary: 'Merged upstream dev cleanly with f1 + f2 fixes',
+        brainAcceptedAt: Date.now(),
+        workspace: { kind: 'worktree', path: wtDir, base: baseSha, lastHead: cleanMergeHeadSha, status: 'active' },
+        material: { worktree: wtDir, head: cleanMergeHeadSha, base: baseSha },
+      });
+
+      let cycle2Started = false;
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('Previous cycle audit scope')) cycle2Started = true;
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = template.cycleIndex === 1 ? ['tsk_wt_clean_merge'] : ['tsk_wt_clean_merge_c2'];
+            if (template.cycleIndex === 2) {
+              seedPair(store, 'proj', 'tsk_wt_clean_merge_c2', 'working', 'Cycle 2 audit follow-up');
+            }
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'clean upstream merge individual cherry-pick cycle 2 check',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+
+      const done = await waitForStatus(run.id, ['completed'], 5000);
+      expect(done.status).toBe('completed');
+      expect(cycle2Started).toBe(true);
+    });
   });
 });
