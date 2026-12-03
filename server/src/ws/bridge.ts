@@ -7315,18 +7315,27 @@ export class WsBridge {
         return;
       }
 
-      if (msg.type === 'session.error') {
-        this.rollbackIncognitoSubSessionsOnDaemonError(msg);
-      }
+      const rolledBackIncognito = msg.type === 'session.error'
+        ? this.rollbackIncognitoSubSessionsOnDaemonError(msg)
+        : false;
 
       this.relayToBrowsers(msg);
 
       // Push notifications for key events
       const eventForPrivacy = msg.event as { sessionId?: unknown; payload?: unknown } | undefined;
-      const sessionHint = eventForPrivacy?.sessionId ?? msg.session ?? msg.sessionName
+      const sessionHint = eventForPrivacy?.sessionId ?? msg.sessionName ?? msg.session
         ?? (typeof msg.id === 'string' && msg.id ? `deck_sub_${msg.id}` : undefined);
-      const privateSession = isIncognitoSession(eventForPrivacy?.payload)
-        || (sessionHint ? this.incognitoSessions.has(String(sessionHint)) : false);
+      const projectHint = typeof msg.project === 'string' && msg.project ? msg.project : undefined;
+      const sessionHintStr = sessionHint ? String(sessionHint) : undefined;
+      const privateSession = rolledBackIncognito
+        || isIncognitoSession(msg)
+        || isIncognitoSession(eventForPrivacy?.payload)
+        || (sessionHintStr
+          ? (this.incognitoSessions.has(sessionHintStr)
+            || this.pendingIncognitoSubSessionStarts.has(sessionHintStr)
+            || this.rejectedIncognitoSubSessions.has(sessionHintStr))
+          : false)
+        || (projectHint ? this.incognitoSessions.has(projectHint) : false);
       if (db && !privateSession) {
         void this.ingestGlobalTaskFrame(db, msg).catch((err) =>
           logger.warn({ err, serverId: this.serverId }, 'Global task frame ingest failed'),
@@ -8523,6 +8532,7 @@ export class WsBridge {
             session: subSessionName,
             sessionName: subSessionName,
             ...(parentSession ? { project: parentSession } : {}),
+            incognito: true,
             message: SESSION_INCOGNITO_UNSUPPORTED,
           });
           this.broadcastToBrowsers(errorFrame);
@@ -11363,21 +11373,27 @@ export class WsBridge {
     }
   }
 
-  private rollbackIncognitoSubSessionsOnDaemonError(msg: Record<string, unknown>): void {
+  private rollbackIncognitoSubSessionsOnDaemonError(msg: Record<string, unknown>): boolean {
     const errorId = typeof msg.id === 'string' && msg.id ? msg.id : '';
     const rawSession = typeof msg.sessionName === 'string' && msg.sessionName
       ? msg.sessionName
       : (typeof msg.session === 'string' && msg.session ? msg.session : '');
     const targetSession = rawSession || (errorId ? `deck_sub_${errorId}` : '');
+    const projectSession = typeof msg.project === 'string' && msg.project ? msg.project : '';
     const messageText = typeof msg.message === 'string' ? msg.message : '';
     if (targetSession) {
+      const wasIncognito = isIncognitoSession(msg)
+        || this.pendingIncognitoSubSessionStarts.has(targetSession)
+        || this.incognitoSessions.has(targetSession)
+        || this.rejectedIncognitoSubSessions.has(targetSession)
+        || (projectSession ? this.incognitoSessions.has(projectSession) : false);
       if (
         this.pendingIncognitoSubSessionStarts.has(targetSession)
         || (this.incognitoSessions.has(targetSession) && messageText === SESSION_INCOGNITO_UNSUPPORTED)
       ) {
         this.cleanupIncognitoSubSession(targetSession, errorId || undefined);
       }
-      return;
+      return wasIncognito;
     }
     if (
       this.pendingIncognitoSubSessionStarts.size > 0
@@ -11386,7 +11402,9 @@ export class WsBridge {
       for (const [subName, pending] of [...this.pendingIncognitoSubSessionStarts]) {
         this.cleanupIncognitoSubSession(subName, pending.id);
       }
+      return true;
     }
+    return isIncognitoSession(msg) || (projectSession ? this.incognitoSessions.has(projectSession) : false);
   }
 
   private routeBinaryFrame(data: Buffer): void {

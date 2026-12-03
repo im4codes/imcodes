@@ -21,6 +21,8 @@ import {
 import { TIMELINE_REQUEST_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
+import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '../../shared/cc-presets.js';
+import { dispatchPush } from '../src/routes/push.js';
 
 class MockWs extends EventEmitter {
   sent: Array<string | Buffer> = [];
@@ -637,5 +639,124 @@ describe('server WsBridge incognito privacy isolation (F3)', () => {
       providerSessionId: null,
       incognito: true,
     }));
+  });
+
+  it('keeps an incognito BYOK start rejection ephemeral after rollback while allowing normal session.error push dispatch', async () => {
+    const { bridge, daemonWs, browserWs, executedSql } = await setupBridge();
+    const dispatchEventPushSpy = vi.spyOn(
+      bridge as unknown as { dispatchEventPush: (...args: unknown[]) => Promise<void> },
+      'dispatchEventPush',
+    );
+    const ingestGlobalTaskFrameSpy = vi.spyOn(
+      bridge as unknown as { ingestGlobalTaskFrame: (...args: unknown[]) => Promise<void> },
+      'ingestGlobalTaskFrame',
+    );
+
+    // 1. Browser launches an incognito codex-sdk sub-session -> forwarded to daemon, pending state tracked
+    browserWs.emit('message', JSON.stringify({
+      type: 'subsession.start',
+      id: 'byokrej1',
+      sessionType: 'codex-sdk',
+      cwd: '/tmp/secret-sub',
+      label: 'Ghost Codex',
+      parentSession: 'deck_priv_brain',
+      ccPreset: 'ChatOnly',
+      incognito: true,
+    }));
+    await flushAsync();
+    expect(daemonWs.sent.some((raw) => JSON.parse(String(raw)).id === 'byokrej1')).toBe(true);
+    browserWs.sent.length = 0;
+    dispatchEventPushSpy.mockClear();
+    ingestGlobalTaskFrameSpy.mockClear();
+    vi.mocked(dispatchPush).mockClear();
+
+    // 2. Daemon rejects the start with CODEX_UNSUPPORTED_PRESET_PROTOCOL + incognito: true, then subsession.closed
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session.error',
+      id: 'byokrej1',
+      session: 'deck_sub_byokrej1',
+      sessionName: 'deck_sub_byokrej1',
+      project: 'deck_priv_brain',
+      incognito: true,
+      errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+      message: 'Preset "ChatOnly" uses OpenAI Compatible (/chat/completions), which is not supported by Codex.',
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'subsession.closed',
+      id: 'byokrej1',
+      sessionName: 'deck_sub_byokrej1',
+      incognito: true,
+    }));
+    await flushAsync();
+
+    // Browser receives both localized-code error and removal, pending/incognito state is cleared, zero DB/push/global-task leak
+    const browserMsgs = browserWs.sent.map((item) => JSON.parse(String(item)) as Record<string, unknown>);
+    expect(browserMsgs).toContainEqual(expect.objectContaining({
+      type: 'session.error',
+      id: 'byokrej1',
+      sessionName: 'deck_sub_byokrej1',
+      errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+      incognito: true,
+    }));
+    expect(browserMsgs).toContainEqual({
+      type: 'subsession.removed',
+      id: 'byokrej1',
+      sessionName: 'deck_sub_byokrej1',
+    });
+    expect((bridge as unknown as { incognitoSessions: Set<string> }).incognitoSessions.has('deck_sub_byokrej1')).toBe(false);
+    expect((bridge as unknown as { pendingIncognitoSubSessionStarts: Map<string, unknown> }).pendingIncognitoSubSessionStarts.has('deck_sub_byokrej1')).toBe(false);
+    expect(executedSql.filter((q) => q.sql.includes('sub_sessions'))).toEqual([]);
+    expect(dispatchEventPushSpy).not.toHaveBeenCalled();
+    expect(vi.mocked(dispatchPush)).not.toHaveBeenCalled();
+    expect(ingestGlobalTaskFrameSpy).not.toHaveBeenCalled();
+
+    // Even if a legacy daemon omits incognito: true on a follow-up/untargeted rejection, rollback & push suppression still hold
+    browserWs.emit('message', JSON.stringify({
+      type: 'subsession.start',
+      id: 'byokrej2',
+      sessionType: 'codex-sdk',
+      cwd: '/tmp/secret-sub',
+      label: 'Ghost Codex Legacy',
+      parentSession: 'deck_priv_brain',
+      incognito: true,
+    }));
+    await flushAsync();
+    browserWs.sent.length = 0;
+    dispatchEventPushSpy.mockClear();
+    ingestGlobalTaskFrameSpy.mockClear();
+    vi.mocked(dispatchPush).mockClear();
+
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session.error',
+      id: 'byokrej2',
+      session: 'deck_sub_byokrej2',
+      sessionName: 'deck_sub_byokrej2',
+      project: 'deck_priv_brain',
+      errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+      message: 'Legacy daemon rejection without top-level incognito flag',
+    }));
+    await flushAsync();
+    expect(dispatchEventPushSpy).not.toHaveBeenCalled();
+    expect(vi.mocked(dispatchPush)).not.toHaveBeenCalled();
+    expect(ingestGlobalTaskFrameSpy).not.toHaveBeenCalled();
+
+    // 3. Control: a normal (non-incognito) session.error still ingests and dispatches push normally
+    dispatchEventPushSpy.mockClear();
+    ingestGlobalTaskFrameSpy.mockClear();
+    vi.mocked(dispatchPush).mockClear();
+    daemonWs.emit('message', JSON.stringify({
+      type: 'session.error',
+      id: 'normalerr1',
+      session: 'deck_sub_normalerr1',
+      sessionName: 'deck_sub_normalerr1',
+      project: 'deck_priv_brain',
+      errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+      error: 'Normal non-incognito rejection',
+      message: 'Normal non-incognito rejection',
+    }));
+    await flushAsync();
+    expect(ingestGlobalTaskFrameSpy).toHaveBeenCalledTimes(1);
+    expect(dispatchEventPushSpy).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(dispatchPush)).toHaveBeenCalledTimes(1);
   });
 });

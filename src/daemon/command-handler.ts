@@ -9121,6 +9121,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
       session: sessionName,
       sessionName,
       ...(parentSession ? { project: parentSession } : {}),
+      ...(incognito ? { incognito: true } : {}),
     });
     if (incognito) {
       serverLink.send({ type: 'subsession.closed', id, sessionName, incognito: true });
