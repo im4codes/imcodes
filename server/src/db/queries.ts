@@ -10,7 +10,7 @@ import type {
 } from '../../../shared/tab-sharing.js';
 import { EXECUTION_CLONE_KIND } from '../../../shared/execution-clone.js';
 import { NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
-import { deleteTokenUsageFactsForServer } from './token-usage-queries.js';
+import { deleteTokenUsageFactsForServer, deleteTokenUsageFactsForUser } from './token-usage-queries.js';
 import { insertControlledServerWithNodeId } from '../services/controlled-node-identity.js';
 import { revokeAllGuestLinksForOwnerTx } from '../services/remote-desktop-guest-links.js';
 import { nextSessionValidAfter } from '../security/user-status.js';
@@ -378,11 +378,135 @@ export async function disableUserEndingSessions(db: Database, userId: string, no
 }
 
 export async function deleteUser(db: Database, userId: string): Promise<void> {
-  await db.transaction(async (tx) => {
-    // Cascade: revoke all auth artifacts atomically before deleting user
+  await withTransaction(db, async (tx) => {
+    // 1. Clear server key-binding back-references (both owned servers and external servers bound with deleted user's API keys)
+    await tx.execute(
+      'UPDATE servers SET bound_with_key_id = NULL WHERE user_id = $1 OR bound_with_key_id IN (SELECT id FROM api_keys WHERE user_id = $1)',
+      [userId],
+    );
+
+    // 2. Delete server-scoped children in topological order for servers owned by this user
+    const serverRows = await tx.query<{ id: string }>('SELECT id FROM servers WHERE user_id = $1', [userId]);
+    const serverIds = serverRows.map((r) => r.id);
+    if (serverIds.length > 0) {
+      await tx.execute('DELETE FROM discussion_rounds WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM discussion_orchestration_runs WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM discussion_comments WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM discussions WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM sub_session_shares WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM session_shares WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM server_shares WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM share_audit_events WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM sub_sessions WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM channel_bindings WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute('DELETE FROM sessions WHERE server_id = ANY($1::text[])', [serverIds]);
+      await tx.execute(
+        'DELETE FROM cron_executions WHERE job_id IN (SELECT id FROM cron_jobs WHERE server_id = ANY($1::text[]))',
+        [serverIds],
+      );
+      await tx.execute('DELETE FROM cron_jobs WHERE server_id = ANY($1::text[])', [serverIds]);
+      for (const sid of serverIds) {
+        await deleteTokenUsageFactsForServer(tx, sid);
+      }
+    }
+
+    // 3. Delete cron jobs & bots owned by this user (including channel bindings referencing owned bots on other servers)
+    await tx.execute('DELETE FROM cron_executions WHERE job_id IN (SELECT id FROM cron_jobs WHERE user_id = $1)', [userId]);
+    await tx.execute('DELETE FROM cron_jobs WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM channel_bindings WHERE bot_id IN (SELECT id FROM platform_bots WHERE user_id = $1)', [userId]);
+    await tx.execute('DELETE FROM platform_bots WHERE user_id = $1', [userId]);
+
+    // 4. Delete owned servers (ON DELETE CASCADE cleans up controlled_nodes, machine_groups, RD, document shares, pins, etc.)
+    await tx.execute('DELETE FROM servers WHERE user_id = $1', [userId]);
+
+    // 5. Delete capability tables in topological child-to-parent order (avoids non-cascading FKs to versions/items/operations)
+    await tx.execute('DELETE FROM capability_audit_events WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_confirmations WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_evidence WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_operations WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_bindings WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_blob_tokens WHERE owner_user_id = $1', [userId]);
+    await tx.execute('UPDATE capability_items SET active_version_id = NULL WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_versions WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_tombstones WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_machine_readiness WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_blobs WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_account_revisions WHERE owner_user_id = $1', [userId]);
+    await tx.execute('DELETE FROM capability_items WHERE owner_user_id = $1', [userId]);
+
+    // 6. Delete user-scoped shares and comments created by or targeting this user on surviving servers
+    await tx.execute('DELETE FROM sub_session_shares WHERE target_user_id = $1 OR created_by = $1', [userId]);
+    await tx.execute('DELETE FROM session_shares WHERE target_user_id = $1 OR created_by = $1', [userId]);
+    await tx.execute('DELETE FROM server_shares WHERE target_user_id = $1 OR created_by = $1', [userId]);
+    await tx.execute('DELETE FROM discussion_comments WHERE created_by_user_id = $1', [userId]);
+
+    // 7. Transfer owned teams to another member (preferring active owner/admin) or delete solo teams cleanly
+    const ownedTeams = await tx.query<{ id: string }>(
+      'SELECT id FROM teams WHERE owner_id = $1 ORDER BY created_at ASC',
+      [userId],
+    );
+    for (const team of ownedTeams) {
+      const successor = await tx.queryOne<{ user_id: string }>(
+        `SELECT tm.user_id
+           FROM team_members tm
+           LEFT JOIN users u ON u.id = tm.user_id
+          WHERE tm.team_id = $1
+            AND tm.user_id <> $2
+          ORDER BY
+            CASE WHEN u.status = 'active' THEN 0 ELSE 1 END ASC,
+            CASE tm.role
+              WHEN 'owner' THEN 0
+              WHEN 'admin' THEN 1
+              ELSE 2
+            END ASC,
+            tm.joined_at ASC
+          LIMIT 1`,
+        [team.id, userId],
+      );
+      if (successor) {
+        await tx.execute('UPDATE teams SET owner_id = $1 WHERE id = $2', [successor.user_id, team.id]);
+        await tx.execute("UPDATE team_members SET role = 'owner' WHERE team_id = $1 AND user_id = $2", [team.id, successor.user_id]);
+      } else {
+        await tx.execute('UPDATE servers SET team_id = NULL WHERE team_id = $1', [team.id]);
+        await tx.execute('DELETE FROM team_invites WHERE team_id = $1', [team.id]);
+        await tx.execute('DELETE FROM team_members WHERE team_id = $1', [team.id]);
+        await tx.execute('DELETE FROM teams WHERE id = $1', [team.id]);
+      }
+    }
+    await tx.execute('DELETE FROM team_members WHERE user_id = $1', [userId]);
+
+    // 8. Preserve shared/team/audit records by nulling attribution columns explicitly before deleting user
+    await tx.execute('UPDATE share_audit_events SET actor_user_id = NULL WHERE actor_user_id = $1', [userId]);
+    await tx.execute('UPDATE share_audit_events SET target_user_id = NULL WHERE target_user_id = $1', [userId]);
+    await tx.execute('UPDATE discussion_orchestration_runs SET created_by_user_id = NULL WHERE created_by_user_id = $1', [userId]);
+    await tx.execute('UPDATE team_invites SET invited_by = NULL WHERE invited_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_workspaces SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_repository_aliases SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_project_enrollments SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_project_members SET added_by = NULL WHERE added_by = $1', [userId]);
+    await tx.execute('UPDATE shared_scope_policy_overrides SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_documents SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_document_versions SET created_by = NULL WHERE created_by = $1', [userId]);
+    await tx.execute('UPDATE shared_context_document_bindings SET created_by = NULL WHERE created_by = $1', [userId]);
+
+    // 9. Delete direct user credentials, bindings, preferences, usage facts, and audit rows
+    await tx.execute('DELETE FROM pending_binds WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM platform_identities WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM api_keys WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM refresh_tokens WHERE user_id = $1', [userId]);
-    await tx.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [Date.now(), userId]);
     await tx.execute('DELETE FROM passkey_credentials WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM passkey_challenges WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM email_verification_codes WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM push_tokens WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM push_subscriptions WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM user_preferences WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM user_quick_data WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM idempotency_records WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM port_forward_tunnels WHERE user_id = $1', [userId]);
+    await deleteTokenUsageFactsForUser(tx, userId);
+    await tx.execute('DELETE FROM audit_log WHERE user_id = $1', [userId]);
+
+    // 10. Delete user row & notify replicas inside the same transaction
     await tx.execute('DELETE FROM users WHERE id = $1', [userId]);
     await publishAccountRevocationTx(tx, userId, 'delete');
   });

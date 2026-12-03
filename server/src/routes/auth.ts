@@ -5,6 +5,7 @@ import { isEmailAuthEnabled } from '../env.js';
 import type { Database } from '../db/client.js';
 import {
   createUser,
+  deleteUser,
   getUserByEmail,
   getUserById,
   getUserByUsername,
@@ -51,7 +52,6 @@ import {
   normalizeEmail,
   resolveEmailLanguage,
 } from '../services/email-auth.js';
-import { deleteTokenUsageFactsForUser } from '../db/token-usage-queries.js';
 import { z } from 'zod';
 import logger from '../util/logger.js';
 import { CLIENT_CAPABILITIES_HEADER, CLIENT_TIMEZONE_HEADER, DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY } from '../../../shared/http-header-names.js';
@@ -799,64 +799,7 @@ authRoutes.delete('/user/me', async (c) => {
   }
 
   const db = c.env.DB;
-
-  // 1. Passkey credentials
-  await db.execute('DELETE FROM passkey_credentials WHERE user_id = $1', [userId]);
-  // 2. Passkey challenges
-  await db.execute('DELETE FROM passkey_challenges WHERE user_id = $1', [userId]);
-  // 3. API keys
-  await db.execute('DELETE FROM api_keys WHERE user_id = $1', [userId]);
-  // 4. Refresh tokens
-  await db.execute('DELETE FROM refresh_tokens WHERE user_id = $1', [userId]);
-  // 5. Push tokens
-  await db.execute('DELETE FROM push_tokens WHERE user_id = $1', [userId]);
-  // 6. Push subscriptions
-  await db.execute('DELETE FROM push_subscriptions WHERE user_id = $1', [userId]);
-  // 7. Server-side usage analytics facts
-  await deleteTokenUsageFactsForUser(db, userId);
-
-  // 8. Get server IDs for cascade deleting server-scoped data
-  const serverRows = await db.query<{ id: string }>('SELECT id FROM servers WHERE user_id = $1', [userId]);
-  const serverIds = serverRows.map((r) => r.id);
-
-  if (serverIds.length > 0) {
-    for (const sid of serverIds) {
-      // Discussion rounds → discussions (CASCADE should handle rounds, but be explicit)
-      await db.execute('DELETE FROM discussion_rounds WHERE discussion_id IN (SELECT id FROM discussions WHERE server_id = $1)', [sid]);
-      await db.execute('DELETE FROM discussions WHERE server_id = $1', [sid]);
-      // Sub-sessions
-      await db.execute('DELETE FROM sub_sessions WHERE server_id = $1', [sid]);
-      // Channel bindings
-      await db.execute('DELETE FROM channel_bindings WHERE server_id = $1', [sid]);
-      // Sessions
-      await db.execute('DELETE FROM sessions WHERE server_id = $1', [sid]);
-      // Cron jobs
-      await db.execute('DELETE FROM cron_jobs WHERE server_id = $1', [sid]);
-    }
-  }
-
-  // 9. Platform bots
-  await db.execute('DELETE FROM platform_bots WHERE user_id = $1', [userId]);
-  // 10. Servers
-  await db.execute('DELETE FROM servers WHERE user_id = $1', [userId]);
-  // 11. Pending binds
-  await db.execute('DELETE FROM pending_binds WHERE user_id = $1', [userId]);
-  // 12. Platform identities
-  await db.execute('DELETE FROM platform_identities WHERE user_id = $1', [userId]);
-  // 12. User preferences
-  await db.execute('DELETE FROM user_preferences WHERE user_id = $1', [userId]);
-  // 13. User quick data
-  await db.execute('DELETE FROM user_quick_data WHERE user_id = $1', [userId]);
-  // 14. Idempotency records
-  await db.execute('DELETE FROM idempotency_records WHERE user_id = $1', [userId]);
-  // 15. Team memberships (not owned teams — those are separate)
-  await db.execute('DELETE FROM team_members WHERE user_id = $1', [userId]);
-  // 16. Email verification codes
-  await db.execute('DELETE FROM email_verification_codes WHERE user_id = $1', [userId]);
-  // 17. Audit log entries (keep? delete for GDPR compliance)
-  await db.execute('DELETE FROM audit_log WHERE user_id = $1', [userId]);
-  // 18. Delete user
-  await db.execute('DELETE FROM users WHERE id = $1', [userId]);
+  await deleteUser(db, userId);
 
   await revokeAccountEverywhere(db, userId, { kind: 'delete' });
 
