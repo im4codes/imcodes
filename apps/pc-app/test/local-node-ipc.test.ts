@@ -468,4 +468,61 @@ describe('PC App local controlled-node IPC', () => {
     const resDuring = await ctrlDuring.installThisComputer();
     expect(resDuring).toEqual({ ok: false, errorCode: 'untrusted_origin' });
   });
+
+  it('aborts darwin and linux elevation immediately after an in-flight sudo -n true probe if origin switches', async () => {
+    const baseTmp = makeTempDir('pc-app-sudo-probe-');
+    const scriptBody = '#!/bin/sh\necho ok\n';
+    const expectedSha = createHash('sha256').update(Buffer.from(scriptBody, 'utf8')).digest('hex');
+
+    for (const plat of ['darwin', 'linux'] as const) {
+      for (const probeSucceeds of [true, false]) {
+        let currentOrigin: string | null = 'https://im.example';
+        let releaseProbe!: () => void;
+        const probeStarted = new Promise<void>((resolve) => {
+          // resolved inside runCommand when sudo -n true begins
+          void resolve;
+        });
+        let signalProbeStarted!: () => void;
+        const waitProbeStarted = new Promise<void>((resolve) => { signalProbeStarted = resolve; });
+        const elevatedCalls: Array<{ file: string; args: readonly string[] }> = [];
+
+        const ctrl = createPcAppLocalNodeController(makeDeps({
+          platform: plat,
+          arch: 'x64',
+          tempRoot: baseTmp,
+          isRoot: () => false,
+          getCurrentTrustedOrigin: () => currentOrigin,
+          fetchImpl: (async (input: RequestInfo | URL) => {
+            const url = String(input);
+            if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'u-1' }), { status: 200 });
+            if (url.endsWith('/api/enroll/v2/ticket')) {
+              return new Response(JSON.stringify({ installCode: '01ABCD2345EF', installScriptSha256: expectedSha }), { status: 200 });
+            }
+            if (url.endsWith('/i/01ABCD2345EF')) return new Response(scriptBody, { status: 200 });
+            throw new Error(`unexpected fetch: ${url}`);
+          }) as unknown as typeof fetch,
+          runCommand: vi.fn(async (file, args) => {
+            if (file.endsWith('sudo') && args[0] === '-n' && args[1] === 'true') {
+              signalProbeStarted();
+              await new Promise<void>((resolve) => { releaseProbe = resolve; });
+              if (!probeSucceeds) throw new Error('sudo required password');
+              return;
+            }
+            elevatedCalls.push({ file, args });
+          }),
+        }));
+
+        const pendingInstall = ctrl.installThisComputer();
+        await waitProbeStarted;
+        currentOrigin = 'https://other.example.com';
+        ctrl.invalidateOriginContext();
+        releaseProbe();
+
+        const outcome = await pendingInstall;
+        expect(outcome).toEqual({ ok: false, errorCode: 'untrusted_origin' });
+        expect(elevatedCalls).toEqual([]);
+        void probeStarted;
+      }
+    }
+  });
 });

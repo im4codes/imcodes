@@ -1,4 +1,10 @@
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
+import {
+  buildTargetMachinePreamble,
+  extractTargetMachineNodeIdFromPreamble,
+  extractTargetMachinePreamble,
+} from '../../shared/machine-reference.js';
+import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import { matchTaskPairNudgeTarget, TASK_PAIR_NUDGE_ID_PREFIX } from '../../shared/task-pair.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
@@ -1144,7 +1150,7 @@ export class TransportQueueStore {
      * Freshly computed dispatch material for the NEW text. Absent ⇒ the edit
      * references no alias and the entry is delivered verbatim.
      */
-    replacement?: { providerText?: string; aliasAudit?: unknown },
+    replacement?: { providerText?: string; aliasAudit?: unknown; targetMachineNodeId?: string; messagePreamble?: string },
   ): QueueSnapshot {
     const sessionName = normalizeSessionName(sessionNameInput);
     const clientMessageId = requireNonEmpty(clientMessageIdInput.trim(), 'clientMessageId');
@@ -1182,7 +1188,7 @@ export class TransportQueueStore {
     clientMessageId: string,
     text: string,
     now: number,
-    replacement?: { providerText?: string; aliasAudit?: unknown },
+    replacement?: { providerText?: string; aliasAudit?: unknown; targetMachineNodeId?: string; messagePreamble?: string },
   ): void {
     const row = this.db.prepare(`
       SELECT material_json AS materialJson
@@ -1200,16 +1206,29 @@ export class TransportQueueStore {
       this.db.prepare('DELETE FROM queue_private_material WHERE session_name = ? AND client_message_id = ?').run(sessionName, clientMessageId);
       return;
     }
+    const existingPreamble = typeof parsed.messagePreamble === 'string' ? parsed.messagePreamble : undefined;
+    const existingRawNodeId = typeof parsed.targetMachineNodeId === 'string' ? parsed.targetMachineNodeId.trim() : '';
+    const existingTargetNodeId = (isControlledNodeId(existingRawNodeId) ? existingRawNodeId : undefined)
+      ?? extractTargetMachineNodeIdFromPreamble(existingPreamble);
+    const existingTargetPreamble = extractTargetMachinePreamble(existingPreamble);
+
     // Always drop the previous expansion first: it belongs to the old text, and
     // a restart before re-delivery must never rehydrate that secret. Anything
-    // written back below was computed from the NEW text.
+    // written back below was computed from the NEW text or preserved target.
     delete parsed.providerText;
     delete parsed.messagePreamble;
     delete parsed.aliasAudit;
+    delete parsed.targetMachineNodeId;
     this.stripRamAuthorityFields(parsed);
     parsed.text = text;
     if (replacement?.providerText != null) parsed.providerText = replacement.providerText;
     if (replacement?.aliasAudit) parsed.aliasAudit = replacement.aliasAudit;
+    const nextTargetNodeId = replacement?.targetMachineNodeId ?? existingTargetNodeId;
+    const nextTargetPreamble = extractTargetMachinePreamble(replacement?.messagePreamble)
+      ?? existingTargetPreamble
+      ?? (nextTargetNodeId ? buildTargetMachinePreamble({ nodeId: nextTargetNodeId }) : undefined);
+    if (nextTargetNodeId) parsed.targetMachineNodeId = nextTargetNodeId;
+    if (nextTargetPreamble) parsed.messagePreamble = nextTargetPreamble;
     // This row was selected above, so update it in place. SQLite REPLACE is a
     // delete+insert and would reset its recipient columns to NULL, splitting an
     // otherwise owner-bound queue and making the fail-closed projection hide

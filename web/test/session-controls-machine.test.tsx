@@ -333,11 +333,12 @@ describe('Target Machine button & pinned entries', () => {
     await waitFor(() => expect(ws.sendSessionCommandUrgent).toHaveBeenCalled());
     expect(ws.sendSessionCommandUrgent.mock.calls[0]![1]).not.toHaveProperty('targetMachine');
 
-    // Shell session never attaches targetMachine even if rendered cleanly.
+    // Shell session also renders Stop + Target Machine adjacent, while sending raw stays free of targetMachine/resolvedMachines.
     rerender(
       <SessionControls
         ws={ws}
-        activeSession={{ name: 'deck_sub_sh1', project: 'app', role: 'w1', agentType: 'shell', state: 'idle', projectDir: '/work/app' } as any}
+        connected={true}
+        activeSession={{ name: 'deck_sub_sh1', project: 'app', role: 'w1', agentType: 'shell', runtimeType: 'process', state: 'idle', projectDir: '/work/app' } as any}
         quickData={quickData}
         serverId="srv-host-1"
         sessions={[]}
@@ -345,7 +346,20 @@ describe('Target Machine button & pinned entries', () => {
         onSend={vi.fn()}
       />,
     );
-    expect(container.querySelector('[data-testid="target-machine-btn"]')).toBeNull();
+    const shStop = container.querySelector('.shortcut-btn-stop') as HTMLButtonElement;
+    const shTargetWrap = container.querySelector('.shortcuts-target-machine')!;
+    expect(shStop).toBeTruthy();
+    expect(shStop.nextElementSibling).toBe(shTargetWrap);
+
+    ws.sendSessionCommandUrgent.mockClear();
+    editor.textContent = 'echo ^^([1000000001])';
+    fireEvent.input(editor);
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    await waitFor(() => expect(ws.sendSessionCommandUrgent).toHaveBeenCalled());
+    const shPayload = ws.sendSessionCommandUrgent.mock.calls[0]![1];
+    expect(shPayload.text).toBe('echo ^^([1000000001])');
+    expect(shPayload).not.toHaveProperty('targetMachine');
+    expect(shPayload).not.toHaveProperty('resolvedMachines');
   });
 
   it('auto-resets locked targetMachine when that machine disappears after list loads', async () => {
@@ -437,31 +451,67 @@ describe('Target Machine button & pinned entries', () => {
     expect(execCommandMock).toHaveBeenCalledWith('insertText', false, 'target_machine.agent_host_insert');
   });
 
-  it('exposes Target Machine selector on full and compact terminal agent sessions while hiding it on shell/script', () => {
+  it('renders Target Machine directly right of Stop across transport, terminal full, terminal compact, shell, and script, while keeping raw sends clean', async () => {
+    activeMachines = groupedMachines;
+
+    // 1. Transport
+    const tr = renderControls({
+      activeSession: { name: 'deck_app_tr', runtimeType: 'transport', agentType: 'claude-code' },
+    });
+    const trStop = tr.container.querySelector('.shortcuts-transport .shortcut-btn-stop')!;
+    const trTarget = tr.container.querySelector('.shortcuts-transport .shortcuts-target-machine')!;
+    expect(trStop).toBeTruthy();
+    expect(trStop.nextElementSibling).toBe(trTarget);
+    cleanup();
+
+    // 2. Terminal full (process claude-code -> Esc on Stop)
     const fullTerm = renderControls({
       activeSession: { name: 'deck_app_term', runtimeType: 'process', agentType: 'claude-code' },
     });
-    expect(fullTerm.container.querySelector('[data-testid="target-machine-btn"]')).toBeTruthy();
+    const fullStop = fullTerm.container.querySelector('.shortcuts .shortcut-btn-stop') as HTMLButtonElement;
+    const fullTarget = fullTerm.container.querySelector('.shortcuts .shortcuts-target-machine')!;
+    expect(fullStop).toBeTruthy();
+    expect(fullStop.nextElementSibling).toBe(fullTarget);
+    fireEvent.click(fullStop);
+    expect(fullTerm.ws.sendInput).toHaveBeenCalledWith('deck_app_term', '\x1b');
     cleanup();
 
+    // 3. Terminal compact (no .shortcuts bar, Stop + Target Machine adjacent in .shortcuts-terminal-stop-group)
     const compactTerm = renderControls({
       compact: true,
-      activeSession: { name: 'deck_app_term_compact', runtimeType: 'process', agentType: 'claude-code' },
+      activeSession: { name: 'deck_app_term_compact', runtimeType: 'process', agentType: 'codex' },
     });
     expect(compactTerm.container.querySelector('.shortcuts')).toBeNull();
-    expect(compactTerm.container.querySelector('[data-testid="target-machine-btn"]')).toBeTruthy();
+    const compactStop = compactTerm.container.querySelector('.shortcuts-terminal-stop-group .shortcut-btn-stop') as HTMLButtonElement;
+    const compactTarget = compactTerm.container.querySelector('.shortcuts-terminal-stop-group .shortcuts-target-machine')!;
+    expect(compactStop).toBeTruthy();
+    expect(compactStop.nextElementSibling).toBe(compactTarget);
+    fireEvent.click(compactStop);
+    expect(compactTerm.ws.sendInput).toHaveBeenCalledWith('deck_app_term_compact', '\x03');
     cleanup();
 
-    const shellTerm = renderControls({
-      activeSession: { name: 'deck_app_shell', runtimeType: 'process', agentType: 'shell' },
-    });
-    expect(shellTerm.container.querySelector('[data-testid="target-machine-btn"]')).toBeNull();
-    cleanup();
+    // 4. Raw shell & script: Stop + Target Machine visible & adjacent, Ctrl+C on Stop, sends stay raw without targetMachine.
+    for (const agentType of ['shell', 'script'] as const) {
+      const rawView = renderControls({
+        activeSession: { name: `deck_app_${agentType}`, runtimeType: 'process', agentType },
+      });
+      const rawStop = rawView.container.querySelector('.shortcuts .shortcut-btn-stop') as HTMLButtonElement;
+      const rawTarget = rawView.container.querySelector('.shortcuts .shortcuts-target-machine')!;
+      expect(rawStop).toBeTruthy();
+      expect(rawStop.nextElementSibling).toBe(rawTarget);
+      fireEvent.click(rawStop);
+      expect(rawView.ws.sendInput).toHaveBeenCalledWith(`deck_app_${agentType}`, '\x03');
 
-    const scriptTerm = renderControls({
-      activeSession: { name: 'deck_app_script', runtimeType: 'process', agentType: 'script' },
-    });
-    expect(scriptTerm.container.querySelector('[data-testid="target-machine-btn"]')).toBeNull();
+      rawView.editor.textContent = `raw cmd ^^(${groupedMachines[0].nodeId})`;
+      fireEvent.input(rawView.editor);
+      fireEvent.keyDown(rawView.editor, { key: 'Enter' });
+      await waitFor(() => expect(rawView.ws.sendSessionCommandUrgent).toHaveBeenCalled());
+      const payload = rawView.ws.sendSessionCommandUrgent.mock.calls[0]![1];
+      expect(payload.text).toBe(`raw cmd ^^(${groupedMachines[0].nodeId})`);
+      expect(payload).not.toHaveProperty('targetMachine');
+      expect(payload).not.toHaveProperty('resolvedMachines');
+      cleanup();
+    }
   });
 
   it('traverses pinned ^ rows via ArrowDown/ArrowUp/Enter and preserves both Agent Host insert and Enable Control on merged row', async () => {
@@ -639,5 +689,108 @@ describe('Target Machine button & pinned entries', () => {
     await waitFor(() => {
       expect(document.querySelector('[role="alert"]')?.textContent).toContain('target_machine.error.online_timeout');
     });
+  });
+
+  it('does not overwrite manual target selection when an in-flight installThisComputer or refetchMachines resolves late in the same session', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let resolveInstall!: (v: { ok: true; nodeId: string; localBoundServerId: string }) => void;
+    const installThisComputer = vi.fn(() => new Promise<{ ok: true; nodeId: string; localBoundServerId: string }>((resolve) => {
+      resolveInstall = resolve;
+    }));
+    const selfOnlineMachine: MachineListItem = {
+      serverId: 'srv-self',
+      nodeId: '1000000099',
+      refName: 'this-pc',
+      displayName: 'Late Local PC',
+      os: 'darwin',
+      online: true,
+      execEnabled: true,
+    };
+    activeMachines = [...groupedMachines, selfOnlineMachine];
+    refetchMachinesSpy = vi.fn(async () => activeMachines);
+
+    (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localNode: {
+        getStatus: vi.fn(async () => ({
+          currentOrigin: 'https://im.example',
+          nodeId: null,
+          identityServerOrigin: null,
+          boundToDifferentServer: false,
+          localBoundServerId: 'srv-agent-other',
+          canInstallThisComputer: true,
+          installing: false,
+        })),
+        installThisComputer,
+        onChanged: () => () => {},
+      },
+    };
+
+    const { container } = renderControls({
+      activeSession: { name: 'deck_race', runtimeType: 'transport', agentType: 'claude-code' },
+      serverId: 'srv-1',
+      serverName: 'Remote Agent',
+    });
+
+    // Case A: Install is in-flight -> user manually picks Mine Box -> install resolves late -> Mine Box stays locked.
+    fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]')!);
+    fireEvent.click(await waitFor(() => {
+      const btn = document.querySelector('[data-testid="target-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    }));
+    expect(installThisComputer).toHaveBeenCalledTimes(1);
+
+    const mineRow = Array.from(document.querySelectorAll('.target-machine-row')).find((el) => el.textContent?.includes('Mine Box')) as HTMLButtonElement;
+    expect(mineRow).toBeTruthy();
+    fireEvent.click(mineRow);
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).toContain('Mine Box');
+
+    resolveInstall({ ok: true, nodeId: '1000000099', localBoundServerId: 'srv-self' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).toContain('Mine Box');
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).not.toContain('Late Local PC');
+    expect(document.querySelector('[data-testid="target-machine-waiting-online"]')).toBeNull();
+
+    // Case B: Online poll has an in-flight refetchMachines -> user manually resets to Agent (or selects another node) -> late online result is ignored.
+    const offlineSelf: MachineListItem = { ...selfOnlineMachine, online: false };
+    activeMachines = [...groupedMachines, offlineSelf];
+    let resolveLatePoll!: (list: MachineListItem[]) => void;
+    let pollCount = 0;
+    refetchMachinesSpy = vi.fn(() => {
+      pollCount += 1;
+      if (pollCount <= 2) return Promise.resolve(activeMachines);
+      return new Promise<MachineListItem[]>((resolve) => {
+        resolveLatePoll = resolve;
+      });
+    });
+
+    installThisComputer.mockImplementationOnce(async () => ({ ok: true as const, nodeId: '1000000099', localBoundServerId: 'srv-self' }));
+    fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]')!);
+    fireEvent.click(await waitFor(() => {
+      const btn = document.querySelector('[data-testid="target-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="target-machine-waiting-online"]')).toBeTruthy();
+    });
+
+    // Advance 1200ms so the interval dispatches an in-flight refetchMachines (poll #3).
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(pollCount).toBeGreaterThanOrEqual(3);
+
+    // User manually picks Mine Box while poll #3 is still in flight.
+    const mineRow2 = Array.from(document.querySelectorAll('.target-machine-row')).find((el) => el.textContent?.includes('Mine Box')) as HTMLButtonElement;
+    fireEvent.click(mineRow2);
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).toContain('Mine Box');
+
+    // Late poll resolves with Late Local PC online -> must NOT overwrite Mine Box.
+    resolveLatePoll([...groupedMachines, selfOnlineMachine]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).toContain('Mine Box');
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).not.toContain('Late Local PC');
   });
 });

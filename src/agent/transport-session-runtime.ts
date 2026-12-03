@@ -20,7 +20,9 @@ import { TRANSPORT_STOP_QUEUE_OUTCOMES, TRANSPORT_STOP_QUEUE_TIMEOUT_MS } from '
 import { TRANSPORT_APPEND_FALLBACK_REASONS, readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import { isChatMessageOrigin, type ChatMessageOrigin } from '../../shared/chat-message-origin.js';
 import {
+  buildTargetMachinePreamble,
   extractTargetMachineNodeIdFromPreamble,
+  extractTargetMachinePreamble,
   stripTargetMachinePreambles,
 } from '../../shared/machine-reference.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
@@ -657,7 +659,10 @@ function pendingTargetMachineKey(
 function takeDrainBatch(
   entries: PendingTransportMessage[],
   isolate: (entry: PendingTransportMessage) => boolean = (entry) => (
-    entry.commandMode === true || entry.emergency === true || entry.askAnswer === true
+    entry.commandMode === true
+    || entry.emergency === true
+    || entry.askAnswer === true
+    || isSlashControlCommandText(entry.text.trim())
   ),
 ): PendingTransportMessage[] {
   if (entries.length === 0) return [];
@@ -4682,6 +4687,14 @@ export class TransportSessionRuntime implements SessionRuntime {
     const preAdmissionAskSeq = this._askQuestionOpenedSeq;
     const inFlightAppendId = ++this._nextInFlightActiveAppendId;
     this._inFlightActiveAppends.set(inFlightAppendId, selected);
+    const appendTargetPreamble = selected
+      .map((entry) => extractTargetMachinePreamble(entry.messagePreamble)
+        ?? (entry.targetMachineNodeId ? buildTargetMachinePreamble({ nodeId: entry.targetMachineNodeId }) : undefined))
+      .find(Boolean);
+    const appendBodyText = selected.map((entry) => entry.providerText ?? entry.text).join('\n\n');
+    const appendText = appendTargetPreamble
+      ? `${appendTargetPreamble}\n\n${appendBodyText}`
+      : appendBodyText;
     let admission: AgentDelegationNotificationResult;
     try {
       admission = await this.provider.notifyActiveDelegation(providerSessionId, {
@@ -4690,7 +4703,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           ? `mcp-append:${notificationId}`
           : `queue-append:${notificationId}`,
         sourceSessionName: this.sessionKey,
-        text: selected.map((entry) => entry.providerText ?? entry.text).join('\n\n'),
+        text: appendText,
         deliveryKind,
       });
     } catch (error) {
@@ -4804,12 +4817,17 @@ export class TransportSessionRuntime implements SessionRuntime {
 
     const historyEntries = selected.filter((entry) => !entry.historyCommitted);
     if (historyEntries.length > 0) {
+      const historyBody = historyEntries.map((entry) => entry.providerText ?? entry.text).join('\n\n');
+      const historyTargetPreamble = historyEntries
+        .map((entry) => extractTargetMachinePreamble(entry.messagePreamble)
+          ?? (entry.targetMachineNodeId ? buildTargetMachinePreamble({ nodeId: entry.targetMachineNodeId }) : undefined))
+        .find(Boolean);
       this._history.push({
         id: randomUUID(),
         sessionId: providerSessionId,
         kind: 'text',
         role: 'user',
-        content: historyEntries.map((entry) => entry.providerText ?? entry.text).join('\n\n'),
+        content: historyTargetPreamble ? `${historyTargetPreamble}\n\n${historyBody}` : historyBody,
         timestamp: Date.now(),
         status: 'complete',
       });
@@ -4913,19 +4931,26 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (!clientMessageId || nextText.length === 0) return false;
     const entry = this._pendingMessages.find((item) => item.clientMessageId === clientMessageId);
     if (!entry) return false;
+    const preservedTargetMachineNodeId = entry.targetMachineNodeId
+      ?? extractTargetMachineNodeIdFromPreamble(entry.messagePreamble);
+    const preservedTargetPreamble = extractTargetMachinePreamble(entry.messagePreamble)
+      ?? (preservedTargetMachineNodeId ? buildTargetMachinePreamble({ nodeId: preservedTargetMachineNodeId }) : undefined);
     entry.text = nextText;
     // Any expansion from the PREVIOUS text is stale; only a freshly computed one
-    // may survive this edit.
+    // may survive this edit. Keep ONLY the row's initial target-machine binding
+    // across text edits (and drop any old alias/memory preamble).
     entry.providerText = expansion?.providerText != null && expansion.providerText !== nextText
       ? expansion.providerText
       : undefined;
     entry.aliasAudit = expansion?.aliasAudit;
-    entry.messagePreamble = undefined;
-    entry.targetMachineNodeId = undefined;
+    entry.messagePreamble = preservedTargetPreamble;
+    entry.targetMachineNodeId = preservedTargetMachineNodeId;
     try {
       getTransportQueueStore().edit(this.sessionKey, clientMessageId, nextText, undefined, {
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
+        ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
+        ...(entry.messagePreamble ? { messagePreamble: entry.messagePreamble } : {}),
       });
     } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey, clientMessageId }, 'transport queue sqlite edit failed; preserving runtime-local edit');
@@ -7795,11 +7820,20 @@ export class TransportSessionRuntime implements SessionRuntime {
     return checkActorState(liveActorKey, liveOrigin.state === 'participant');
   }
 
+  private activeTurnTargetMachineKey(): string | null {
+    if (this._activeDispatchEntries.length === 0) return null;
+    return pendingTargetMachineKey(this._activeDispatchEntries[0]);
+  }
+
   private canAppendEntriesToCurrentThread(entries: readonly PendingTransportMessage[]): boolean {
     if (this.hasPendingAskQuestion() && !entries.every((entry) => entry.askAnswer === true)) {
       return false;
     }
     if (entries.some((entry) => entry.askQuestionBlocked === true)) {
+      return false;
+    }
+    const activeTarget = this.activeTurnTargetMachineKey();
+    if (entries.some((entry) => entry.askAnswer !== true && pendingTargetMachineKey(entry) !== activeTarget)) {
       return false;
     }
     return this.evaluateActiveThreadCloudDocsHistoryValidity(entries).valid;

@@ -4464,16 +4464,17 @@ afterEach(() => {
       render(<SessionControls ws={ws as any} activeSession={makeSession({ name: 'my-session', project: 'my-project' })} quickData={makeQuickData() as any} />);
       // Open the ⋯ menu
       fireEvent.click(screen.getByTitle('actions'));
+      const actionsMenu = document.querySelector('.session-actions-menu') as HTMLElement;
       // Click 1: triggers level 1 (warn)
-      const stopBtn = screen.getByRole('button', { name: /stop/i });
+      const stopBtn = within(actionsMenu).getByRole('button', { name: /stop/i });
       fireEvent.click(stopBtn);
       expect(ws.sendSessionCommand).not.toHaveBeenCalled();
       // Click 2: triggers level 2 (danger)
-      const warnBtn = screen.getByRole('button', { name: /stop/i });
+      const warnBtn = within(actionsMenu).getByRole('button', { name: /stop/i });
       fireEvent.click(warnBtn);
       expect(ws.sendSessionCommand).not.toHaveBeenCalled();
       // Click 3: triggers window.confirm dialog → executes stop
-      const dangerBtn = screen.getByRole('button', { name: /stop/i });
+      const dangerBtn = within(actionsMenu).getByRole('button', { name: /stop/i });
       fireEvent.click(dangerBtn);
       expect(ws.sendSessionCommand).toHaveBeenCalledWith('stop', { project: 'my-project' });
     } finally {

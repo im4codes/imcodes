@@ -887,6 +887,7 @@ html.native-ios-mac .chat-dl-btn {
 .shortcuts-meta-scroll { display: contents; }
 .shortcuts-model { padding: 4px 8px 4px 0; flex-shrink: 0; position: relative; }
 .shortcuts-target-machine { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; position: relative; }
+.shortcuts-terminal-stop-group { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .shortcut-btn-target-machine { display: inline-flex; align-items: center; gap: 4px; max-width: 150px; padding: 0 7px; font-size: 11px; color: #cbd5e1; }
 .shortcut-btn-target-machine.is-locked { border-color: rgba(56, 189, 248, 0.72); background: rgba(14, 116, 144, 0.28); color: #e0f2fe; font-weight: 600; }
 .shortcut-btn-target-machine-icon { flex-shrink: 0; line-height: 1; }

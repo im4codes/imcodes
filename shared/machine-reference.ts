@@ -271,6 +271,14 @@ export function extractTargetMachineNodeIdFromPreamble(preamble: string | undefi
   return match?.[1] && isControlledNodeId(match[1]) ? match[1] : undefined;
 }
 
+/** Extract only the `<imcodes-target-machine ...>` XML element from a composite preamble, if present. */
+export function extractTargetMachinePreamble(preamble: string | undefined | null): string | undefined {
+  if (typeof preamble !== 'string' || !preamble) return undefined;
+  const match = TARGET_MACHINE_SINGLE_RE.exec(preamble);
+  if (!match?.[0] || !match[1] || !isControlledNodeId(match[1])) return undefined;
+  return match[0].trim();
+}
+
 /** Remove any `<imcodes-target-machine>` blocks from a preamble (used when keeping control commands raw). */
 export function stripTargetMachinePreambles(preamble: string | undefined | null): string {
   if (typeof preamble !== 'string' || !preamble) return '';

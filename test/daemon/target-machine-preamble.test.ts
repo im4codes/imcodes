@@ -12,7 +12,11 @@ import {
   enqueueResend,
   getFreshResendEntries,
 } from '../../src/daemon/transport-resend-queue.js';
-import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
+import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
+import {
+  AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
+  AGENT_DELEGATION_NOTIFICATION_RESULTS,
+} from '../../shared/agent-delegation.js';
 
 const {
   sendKeysMock,
@@ -475,5 +479,93 @@ describe('Target Machine queue splitting & durable resend isolation', () => {
     expect(runtimeSend.mock.calls[0]?.[4]).toMatchObject({ targetMachineNodeId: '1000000001' });
     expect(runtimeSend.mock.calls[1]?.[4]).toMatchObject({ targetMachineNodeId: '1000000002' });
     expect(runtimeSend.mock.calls[2]?.[4]?.targetMachineNodeId).toBeUndefined();
+  });
+
+  it('preserves a locked target through an ordinary queued message edit across SQLite edit and restart rehydration', async () => {
+    const { provider, sentPayloads, finishTurn } = makeQueuedProvider();
+    const runtime1 = new TransportSessionRuntime(provider, 'deck_tm_edit');
+    await runtime1.initialize({ sessionName: 'deck_tm_edit', agentType: 'claude-code' } as any);
+
+    expect(runtime1.send('initial turn', 'e0')).toBe('sent');
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(1));
+
+    const p1 = '<imcodes-target-machine nodeId="1000000001" name="Win Box">route node 1</imcodes-target-machine>';
+    expect(runtime1.send('run win check', 'e1', undefined, `alias legend\n\n${p1}`, { targetMachineNodeId: '1000000001' })).toBe('queued');
+
+    // Mirror command-handler edit flow: runtime edit + store.edit without passing target fields.
+    expect(runtime1.editPendingMessage('e1', 'edited win check')).toBe(true);
+    getTransportQueueStore().edit('deck_tm_edit', 'e1', 'edited win check', undefined, { providerText: 'edited win check' });
+
+    // Edit must survive runtime drain cleanly AND preserve target across restart/rehydrate.
+    await finishTurn();
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(2));
+    expect(sentPayloads[1].assembledMessage).toContain('nodeId="1000000001"');
+    expect(sentPayloads[1].assembledMessage).toContain('edited win check');
+    expect(sentPayloads[1].assembledMessage).not.toContain('alias legend');
+
+    // Also verify edit -> restart/rehydrate -> drain before draining e2 from SQLite.
+    await finishTurn();
+    expect(runtime1.send('busy turn', 'e_busy')).toBe('sent');
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(3));
+    expect(runtime1.send('second win check', 'e2', undefined, p1, { targetMachineNodeId: '1000000001' })).toBe('queued');
+    expect(runtime1.editPendingMessage('e2', 'edited after restart')).toBe(true);
+    getTransportQueueStore().edit('deck_tm_edit', 'e2', 'edited after restart', undefined, {});
+    await runtime1.kill({ preserveTransportQueue: true });
+
+    const { provider: provider2, sentPayloads: sent2, finishTurn: finish2 } = makeQueuedProvider();
+    const runtime2 = new TransportSessionRuntime(provider2, 'deck_tm_edit');
+    await runtime2.initialize({ sessionName: 'deck_tm_edit', agentType: 'claude-code' } as any);
+    runtime2.rehydratePendingFromStore('restart');
+    expect(runtime2.drainPendingIfNoActiveTurn('restart')).toBe(true);
+    await vi.waitFor(() => expect(sent2).toHaveLength(1));
+    expect(sent2[0].assembledMessage).toContain('nodeId="1000000001"');
+    expect(sent2[0].assembledMessage).toContain('edited after restart');
+    await finish2();
+    await runtime2.kill();
+  });
+
+  it('admits active-turn appends only for matching target with target preamble, and defers mismatched targets A->B/default to FIFO', async () => {
+    const { provider, sentPayloads, finishTurn } = makeQueuedProvider();
+    const activeDelegations: Array<{ text: string }> = [];
+    provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    provider.notifyActiveDelegation = vi.fn(async (_sid: string, notification: { text: string }) => {
+      activeDelegations.push({ text: notification.text });
+      return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+    });
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_tm_append');
+    await runtime.initialize({ sessionName: 'deck_tm_append', agentType: 'claude-code' } as any);
+
+    const pA = '<imcodes-target-machine nodeId="1000000001" name="Win A">route A</imcodes-target-machine>';
+    const pB = '<imcodes-target-machine nodeId="1000000002" name="Mac B">route B</imcodes-target-machine>';
+
+    // Active turn targets node A (1000000001).
+    expect(runtime.send('turn A', 'a0', undefined, pA, { targetMachineNodeId: '1000000001' })).toBe('sent');
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(1));
+
+    // Queue same-target (A), mismatched target (B), and default Agent host.
+    expect(runtime.send('same A followup', 'a1', undefined, pA, { targetMachineNodeId: '1000000001' })).toBe('queued');
+    expect(runtime.send('other B task', 'b1', undefined, pB, { targetMachineNodeId: '1000000002' })).toBe('queued');
+    expect(runtime.send('default host task', 'd1')).toBe('queued');
+
+    // Append [a1, b1, d1]: a1 appends to active turn A with <imcodes-target-machine nodeId="1000000001">; b1 and d1 defer cleanly!
+    const appendRes = await runtime.appendPendingMessagesToActiveTurn(['a1', 'b1', 'd1'], 'notif-1');
+    expect(appendRes.status).toBe('deferred');
+    expect(activeDelegations).toHaveLength(1);
+    expect(activeDelegations[0]!.text).toContain('<imcodes-target-machine nodeId="1000000001" name="Win A">');
+    expect(activeDelegations[0]!.text).toContain('same A followup');
+
+    // Mismatched entries b1 and d1 stay in FIFO and drain in separate turns after A finishes.
+    await finishTurn();
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(2));
+    expect(sentPayloads[1].assembledMessage).toContain('nodeId="1000000002"');
+    expect(sentPayloads[1].assembledMessage).toContain('other B task');
+
+    await finishTurn();
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(3));
+    expect(sentPayloads[2].assembledMessage).not.toContain('<imcodes-target-machine');
+    expect(sentPayloads[2].assembledMessage).toContain('default host task');
+    await finishTurn();
+    await runtime.kill();
   });
 });

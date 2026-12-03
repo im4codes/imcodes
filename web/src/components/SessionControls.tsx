@@ -3538,6 +3538,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [localNodeStatus, setLocalNodeStatus] = useState<PcAppLocalNodeStatus | null>(null);
   const [localNodeInstallError, setLocalNodeInstallError] = useState<string | null>(null);
   const [pendingLocalNodeActivation, setPendingLocalNodeActivation] = useState<{
+    epoch: number;
     mode: 'target' | 'inline';
     sessionKey: string | null;
     origin: string;
@@ -3546,6 +3547,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     localBoundServerId: string | null;
     deadlineAt: number;
   } | null>(null);
+  const localNodeActivationEpochRef = useRef(0);
   const currentTaskPairReferences = () => {
     const snapshot = (window as Window & { __imcodesTaskPairSnapshot?: { serverId?: string } }).__imcodesTaskPairSnapshot;
     return snapshot?.serverId && snapshot.serverId !== serverId ? [] : openTaskPairReferences(snapshot);
@@ -4188,11 +4190,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return copy;
     });
   }, [targetMachineSessionKey]);
-  const setCurrentTargetMachine = useCallback((next: { nodeId: string; displayName: string } | null) => {
+  const invalidatePendingLocalNodeActivation = useCallback(() => {
+    localNodeActivationEpochRef.current += 1;
     setPendingLocalNodeActivation(null);
+  }, []);
+  const setCurrentTargetMachine = useCallback((next: { nodeId: string; displayName: string } | null) => {
+    invalidatePendingLocalNodeActivation();
     setLocalNodeInstallError(null);
     applyTargetMachineSelection(next);
-  }, [applyTargetMachineSelection]);
+  }, [applyTargetMachineSelection, invalidatePendingLocalNodeActivation]);
   const currentWindowOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const latestTargetContextRef = useRef({
     sessionKey: targetMachineSessionKey,
@@ -4204,6 +4210,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     origin: currentWindowOrigin,
     serverId: serverId ?? null,
   };
+  useEffect(() => {
+    invalidatePendingLocalNodeActivation();
+  }, [targetMachineSessionKey, currentWindowOrigin, serverId, invalidatePendingLocalNodeActivation]);
 
   const resolvedAgentServerName = useMemo(() => {
     const direct = serverName?.trim();
@@ -6135,7 +6144,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
    * stray `^dep` before the inserted marker. Used by both the inline picker and
    * the `@machine` category.
    */
-  const insertMachineMarker = useCallback((nodeId: string, displayName: string) => {
+  const applyComposerMachineInsert = useCallback((nodeId: string, displayName: string) => {
     const el = divRef.current;
     if (el) {
       const current = readComposerElementText(el);
@@ -6146,13 +6155,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
-    setPendingLocalNodeActivation(null);
     insertMachineMarkerAtCaret(nodeId, displayName);
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
   }, [focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+
+  const insertMachineMarker = useCallback((nodeId: string, displayName: string) => {
+    invalidatePendingLocalNodeActivation();
+    applyComposerMachineInsert(nodeId, displayName);
+  }, [applyComposerMachineInsert, invalidatePendingLocalNodeActivation]);
 
   const insertAgentHostLabel = useCallback((agentHostName: string) => {
     const el = divRef.current;
@@ -6162,13 +6175,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
-    setPendingLocalNodeActivation(null);
+    invalidatePendingLocalNodeActivation();
     insertPlainTextAtCaret(t('target_machine.agent_host_insert', { name: agentHostName }));
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [focusComposerForTyping, publishComposerText, syncMobileComposerMetrics, t]);
+  }, [focusComposerForTyping, invalidatePendingLocalNodeActivation, publishComposerText, syncMobileComposerMetrics, t]);
 
   const handleOpenMachineRemoteDesktop = useCallback((machine: MachineListItem) => {
     if (!canOpenRemoteDesktopMachine(machine)) return;
@@ -6179,6 +6192,38 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, [onOpenRemoteDesktop]);
 
+  const isLocalNodeActivationContextValid = useCallback((
+    attemptEpoch: number,
+    initiated: { sessionKey: string | null; origin: string; serverId: string | null },
+  ): boolean => {
+    if (localNodeActivationEpochRef.current !== attemptEpoch) return false;
+    const ctx = latestTargetContextRef.current;
+    return (
+      ctx.sessionKey === initiated.sessionKey
+      && ctx.origin === initiated.origin
+      && ctx.serverId === initiated.serverId
+    );
+  }, []);
+
+  const completeLocalNodeActivation = useCallback((
+    attemptEpoch: number,
+    initiated: { sessionKey: string | null; origin: string; serverId: string | null },
+    mode: 'target' | 'inline',
+    matched: { nodeId: string; displayName: string },
+  ): boolean => {
+    if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) return false;
+    invalidatePendingLocalNodeActivation();
+    if (mode === 'target') {
+      applyTargetMachineSelection({ nodeId: matched.nodeId, displayName: matched.displayName });
+      setTargetMachineOpen(false);
+    } else {
+      setMachinePickerOpen(false);
+      setMachineQuery('');
+      applyComposerMachineInsert(matched.nodeId, matched.displayName);
+    }
+    return true;
+  }, [applyComposerMachineInsert, applyTargetMachineSelection, invalidatePendingLocalNodeActivation, isLocalNodeActivationContextValid]);
+
   const handleEnableThisComputer = useCallback(async (mode: 'target' | 'inline') => {
     if (!pcAppLocalNodeBridge?.installThisComputer) return;
     const initiated = {
@@ -6186,16 +6231,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       origin: typeof window !== 'undefined' ? window.location.origin : '',
       serverId: serverId ?? null,
     };
+    const attemptEpoch = localNodeActivationEpochRef.current + 1;
+    localNodeActivationEpochRef.current = attemptEpoch;
     setPendingLocalNodeActivation(null);
     setLocalNodeInstallError(null);
     try {
       const res = await pcAppLocalNodeBridge.installThisComputer();
-      const afterInstall = latestTargetContextRef.current;
-      if (
-        afterInstall.sessionKey !== initiated.sessionKey
-        || afterInstall.origin !== initiated.origin
-        || afterInstall.serverId !== initiated.serverId
-      ) {
+      if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
         return;
       }
       if (!res.ok) {
@@ -6205,29 +6247,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       refreshLocalNodeStatus();
       const refreshed = await refetchMachines();
-      const afterRefetch = latestTargetContextRef.current;
-      if (
-        afterRefetch.sessionKey !== initiated.sessionKey
-        || afterRefetch.origin !== initiated.origin
-        || afterRefetch.serverId !== initiated.serverId
-      ) {
+      if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
         return;
       }
       const list = refreshed ?? machineAll;
       const matched = (res.nodeId ? list.find((m) => m.nodeId === res.nodeId) : undefined)
         ?? (res.localBoundServerId ? list.find((m) => m.hostServerId === res.localBoundServerId) : undefined);
       if (matched?.nodeId && matched.online === true) {
-        if (mode === 'target') {
-          applyTargetMachineSelection({ nodeId: matched.nodeId, displayName: matched.displayName });
-          setTargetMachineOpen(false);
-        } else {
-          setMachinePickerOpen(false);
-          setMachineQuery('');
-          insertMachineMarker(matched.nodeId, matched.displayName);
-        }
+        completeLocalNodeActivation(attemptEpoch, initiated, mode, {
+          nodeId: matched.nodeId,
+          displayName: matched.displayName,
+        });
         return;
       }
       setPendingLocalNodeActivation({
+        epoch: attemptEpoch,
         mode,
         sessionKey: initiated.sessionKey,
         origin: initiated.origin,
@@ -6237,17 +6271,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         deadlineAt: Date.now() + 45_000,
       });
     } catch {
-      setLocalNodeInstallError(t('target_machine.error.install_failed'));
+      if (isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
+        setLocalNodeInstallError(t('target_machine.error.install_failed'));
+      }
     }
-  }, [applyTargetMachineSelection, insertMachineMarker, machineAll, pcAppLocalNodeBridge, refetchMachines, refreshLocalNodeStatus, serverId, t, targetMachineSessionKey]);
+  }, [
+    completeLocalNodeActivation,
+    isLocalNodeActivationContextValid,
+    machineAll,
+    pcAppLocalNodeBridge,
+    refetchMachines,
+    refreshLocalNodeStatus,
+    serverId,
+    t,
+    targetMachineSessionKey,
+  ]);
 
   useEffect(() => {
     if (!pendingLocalNodeActivation) return;
-    if (
-      pendingLocalNodeActivation.sessionKey !== targetMachineSessionKey
-      || pendingLocalNodeActivation.origin !== currentWindowOrigin
-      || pendingLocalNodeActivation.serverId !== (serverId ?? null)
-    ) {
+    if (!isLocalNodeActivationContextValid(pendingLocalNodeActivation.epoch, pendingLocalNodeActivation)) {
       setPendingLocalNodeActivation(null);
       return;
     }
@@ -6256,40 +6298,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const matched = (targetNodeId ? machineAll.find((m) => m.nodeId === targetNodeId) : undefined)
       ?? (targetBoundServerId ? machineAll.find((m) => m.hostServerId === targetBoundServerId) : undefined);
     if (matched?.nodeId && matched.online === true) {
-      const completedMode = pendingLocalNodeActivation.mode;
-      setPendingLocalNodeActivation(null);
-      if (completedMode === 'target') {
-        applyTargetMachineSelection({ nodeId: matched.nodeId, displayName: matched.displayName });
-        setTargetMachineOpen(false);
-      } else {
-        setMachinePickerOpen(false);
-        setMachineQuery('');
-        insertMachineMarker(matched.nodeId, matched.displayName);
-      }
+      completeLocalNodeActivation(
+        pendingLocalNodeActivation.epoch,
+        pendingLocalNodeActivation,
+        pendingLocalNodeActivation.mode,
+        { nodeId: matched.nodeId, displayName: matched.displayName },
+      );
       return;
     }
     if (Date.now() >= pendingLocalNodeActivation.deadlineAt) {
-      setPendingLocalNodeActivation(null);
+      invalidatePendingLocalNodeActivation();
       setLocalNodeInstallError(t('target_machine.error.online_timeout'));
       return;
     }
     const pendingSnapshot = pendingLocalNodeActivation;
     const timer = window.setInterval(() => {
-      if (Date.now() >= pendingSnapshot.deadlineAt) {
+      if (!isLocalNodeActivationContextValid(pendingSnapshot.epoch, pendingSnapshot)) {
         setPendingLocalNodeActivation(null);
+        return;
+      }
+      if (Date.now() >= pendingSnapshot.deadlineAt) {
+        invalidatePendingLocalNodeActivation();
         setLocalNodeInstallError(t('target_machine.error.online_timeout'));
         return;
       }
       refreshLocalNodeStatus();
       void refetchMachines().then((nextList) => {
         if (!nextList) return;
-        const ctx = latestTargetContextRef.current;
-        if (
-          ctx.sessionKey !== pendingSnapshot.sessionKey
-          || ctx.origin !== pendingSnapshot.origin
-          || ctx.serverId !== pendingSnapshot.serverId
-        ) {
-          setPendingLocalNodeActivation(null);
+        if (!isLocalNodeActivationContextValid(pendingSnapshot.epoch, pendingSnapshot)) {
           return;
         }
         const pollNodeId = pendingSnapshot.nodeId ?? localNodeStatus?.nodeId ?? null;
@@ -6297,32 +6333,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const onlineMatch = (pollNodeId ? nextList.find((m) => m.nodeId === pollNodeId) : undefined)
           ?? (pollBoundServerId ? nextList.find((m) => m.hostServerId === pollBoundServerId) : undefined);
         if (onlineMatch?.nodeId && onlineMatch.online === true) {
-          setPendingLocalNodeActivation(null);
-          if (pendingSnapshot.mode === 'target') {
-            applyTargetMachineSelection({ nodeId: onlineMatch.nodeId, displayName: onlineMatch.displayName });
-            setTargetMachineOpen(false);
-          } else {
-            setMachinePickerOpen(false);
-            setMachineQuery('');
-            insertMachineMarker(onlineMatch.nodeId, onlineMatch.displayName);
-          }
+          completeLocalNodeActivation(
+            pendingSnapshot.epoch,
+            pendingSnapshot,
+            pendingSnapshot.mode,
+            { nodeId: onlineMatch.nodeId, displayName: onlineMatch.displayName },
+          );
         }
       }).catch(() => {});
     }, 1200);
     return () => window.clearInterval(timer);
   }, [
-    applyTargetMachineSelection,
-    currentWindowOrigin,
-    insertMachineMarker,
+    completeLocalNodeActivation,
+    invalidatePendingLocalNodeActivation,
+    isLocalNodeActivationContextValid,
     localNodeStatus?.localBoundServerId,
     localNodeStatus?.nodeId,
     machineAll,
     pendingLocalNodeActivation,
     refetchMachines,
     refreshLocalNodeStatus,
-    serverId,
     t,
-    targetMachineSessionKey,
   ]);
 
   const activateInlinePinnedEntry = useCallback((entry: PinnedMachineEntry): boolean => {
@@ -7306,7 +7337,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Resolved against the user's own composed body only (parity with aliases).
     // No fail-closed gate: an unresolved `^^(name)` marker stays literal/visible
     // and is simply not resolved — the server re-validates every serverId.
-    Object.assign(extra, buildMachineSendExtra(composerBody, machineAll, isShellLike ? null : liveSelectedTargetMachine));
+    if (!isShellLike) {
+      Object.assign(extra, buildMachineSendExtra(composerBody, machineAll, liveSelectedTargetMachine));
+    }
     return { text, extra, ...(delegation ? { delegation } : {}) };
   }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
 
@@ -7343,7 +7376,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     Object.assign(extra, buildAliasSendExtra(cleanText, aliasAll));
     // Compose-time machine resolution — same contract as buildSendPayload, no
     // fail-closed gate (unresolved markers stay literal).
-    Object.assign(extra, buildMachineSendExtra(cleanText, machineAll, isShellLike ? null : liveSelectedTargetMachine));
+    if (!isShellLike) {
+      Object.assign(extra, buildMachineSendExtra(cleanText, machineAll, liveSelectedTargetMachine));
+    }
     return { text: cleanText, extra };
   }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, i18n?.language, p2pExcludeSameType, p2pMode, p2pSavedConfig, refetchAliases, sessions, showSendWarning, subSessions, t]);
 
@@ -7796,6 +7831,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [activeSession, incomingQueuedTransportEntries, isEditableQueuedEntry, onSend, queuedTransportEntries, sendQueuedMessageMutation, showSendWarning, transportQueueAppendFailedLabel]);
 
   const handleStopButtonPress = useCallback((options?: { haptic?: boolean }) => {
+    if (!isTransport) {
+      if (!ws || !activeSession || inputDisabled || activeSession.state === 'stopped') return;
+      const now = Date.now();
+      if (now - stopPressGuardRef.current < 600) return;
+      if (options?.haptic) triggerHaptic('medium', 20);
+      showStopFeedback();
+      const interruptKey = (activeSession.agentType === 'codex' || isShellLike)
+        ? '\x03'
+        : '\x1b';
+      ws.sendInput(activeSession.name, interruptKey);
+      onAfterAction?.();
+      return;
+    }
     const queued = queuedTransportEntries.filter((entry) => entry.status !== 'failed');
     if (queued.length > 0) {
       if (pendingStopQueueRef.current) return;
@@ -7823,7 +7871,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     handleStopPress(options);
-  }, [queuedTransportEntries, cancelActiveTransportTurn, handleStopPress, makeCommandId, showAppendSuccessNotice, showSendWarning, t]);
+  }, [activeSession, cancelActiveTransportTurn, handleStopPress, inputDisabled, isShellLike, isTransport, makeCommandId, onAfterAction, queuedTransportEntries, showAppendSuccessNotice, showSendWarning, showStopFeedback, t, ws]);
 
   // Escape and the visible Stop button must share the same queue-first policy.
   // Keeping a separate direct-cancel path here would let one Escape press skip
@@ -11868,10 +11916,46 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onContinue={() => { openSpecAutoDeliver.continueRun(); }}
         />
       )}
-      {/* Header control row — compact mode keeps meta controls and the
-          queue-aware transport Stop, but hides terminal shortcuts. */}
-      {!hideShortcuts && (!compact || showCompactMetaControls || isTransport) && (() => {
-        const targetMachineControl = !isShellLike ? (
+      {/* Header control row — compact mode keeps meta controls and Stop + Target Machine
+          adjacent, while hiding terminal shortcut keys cleanly. */}
+      {!hideShortcuts && (!compact || showCompactMetaControls || isTransport || isShellLike) && (() => {
+        const stopControl = (
+          <button
+            type="button"
+            class={`shortcut-btn shortcut-btn-icon shortcut-btn-stop${stopRequested ? ' shortcut-btn-stop-pending' : ''}`}
+            title={isTransport && appendableQueuedTransportEntries.length > 0
+              ? `${t('session.stop_plain')} · ${t('session.transport_send_queued_count', { count: appendableQueuedTransportEntries.length })}`
+              : isTransport
+                ? `${t('session.stop_plain')} (/stop)`
+                : `${t('session.stop_plain')} (${(activeSession?.agentType === 'codex' || isShellLike) ? 'Ctrl+C' : 'Esc'})`}
+            aria-label={t('session.stop_plain')}
+            disabled={disabled || (!isTransport && inputDisabled) || activeSession?.state === 'stopped'}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              stopPointerActivationRef.current = true;
+              handleStopButtonPress({ haptic: true });
+            }}
+            onClick={(e) => {
+              // Pointer-origin clicks have detail > 0. Keyboard/programmatic
+              // clicks have detail 0 and still need to activate the button.
+              if (stopPointerActivationRef.current && e.detail > 0) {
+                stopPointerActivationRef.current = false;
+                return;
+              }
+              stopPointerActivationRef.current = false;
+              handleStopButtonPress({ haptic: true });
+            }}
+            style={activeSessionLiveStatus.sweep ? { color: '#f87171' } : undefined}
+          >
+            <span aria-hidden="true">■</span>
+            {isTransport && appendableQueuedTransportEntries.length > 0 && (
+              <span class="shortcut-btn-stop-queue-count" aria-hidden="true">
+                {appendableQueuedTransportEntries.length > 99 ? '99+' : appendableQueuedTransportEntries.length}
+              </span>
+            )}
+          </button>
+        );
+        const targetMachineControl = (
           <>
             <div class="shortcuts-target-machine" ref={targetMachineRef}>
               <button
@@ -12117,7 +12201,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 : document.body,
             )}
           </>
-        ) : null;
+        );
         return (<div class="shortcuts-row">
         {(!compact || isTransport) && <div class={`shortcuts${isTransport ? ' shortcuts-transport' : ''}`}>
           {/* Quick input trigger — shown here (before Esc) when shell terminal hides input row */}
@@ -12128,71 +12212,48 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               onClick={() => setQuickOpen((o) => !o)}
             >⚡</button>
           )}
-          {/* Transport sessions: single Stop button instead of terminal shortcuts */}
+          {/* Transport sessions: Stop + Target Machine; full terminal sessions: shortcuts + Stop + Target Machine */}
           {isTransport ? (
-            <button
-              class={`shortcut-btn shortcut-btn-icon shortcut-btn-stop${stopRequested ? ' shortcut-btn-stop-pending' : ''}`}
-              title={appendableQueuedTransportEntries.length > 0
-                ? `${t('session.stop_plain')} · ${t('session.transport_send_queued_count', { count: appendableQueuedTransportEntries.length })}`
-                : `${t('session.stop_plain')} (/stop)`}
-              aria-label={t('session.stop_plain')}
-              disabled={disabled || activeSession?.state === 'stopped'}
-              onPointerDown={(e) => {
-                e.preventDefault();
-                stopPointerActivationRef.current = true;
-                handleStopButtonPress({ haptic: true });
-              }}
-              onClick={(e) => {
-                // Pointer-origin clicks have detail > 0. Keyboard/programmatic
-                // clicks have detail 0 and still need to activate the button.
-                if (stopPointerActivationRef.current && e.detail > 0) {
-                  stopPointerActivationRef.current = false;
-                  return;
+            <>
+              {stopControl}
+              {targetMachineControl}
+            </>
+          ) : (
+            <>
+              {SHORTCUTS.map((s) => {
+                // Mobile: collapse the separate ↑/↓ buttons into one drag D-pad
+                // (rendered once at the ↑ slot; ↓ is folded in). It sends the
+                // same standard arrow sequences down the same handleShortcut path,
+                // so ncdu/vim/less TUI handling is inherited unchanged, and adds
+                // left/right. Desktop keeps the discrete buttons.
+                if (isMobileLayout && s.data === DPAD_ARROW_SEQUENCES.down) return null;
+                if (isMobileLayout && s.data === DPAD_ARROW_SEQUENCES.up) {
+                  return (
+                    <MobileDpad
+                      key="dpad"
+                      disabled={disabled}
+                      title={t('chat.dpad.title')}
+                      ariaLabel={t('chat.dpad.title')}
+                      onDirection={(seq) => handleShortcut(seq)}
+                    />
+                  );
                 }
-                stopPointerActivationRef.current = false;
-                handleStopButtonPress({ haptic: true });
-              }}
-              style={activeSessionLiveStatus.sweep ? { color: '#f87171' } : undefined}
-            >
-              <span aria-hidden="true">■</span>
-              {appendableQueuedTransportEntries.length > 0 && (
-                <span class="shortcut-btn-stop-queue-count" aria-hidden="true">
-                  {appendableQueuedTransportEntries.length > 99 ? '99+' : appendableQueuedTransportEntries.length}
-                </span>
-              )}
-            </button>
-          ) : SHORTCUTS.map((s) => {
-            // Mobile: collapse the separate ↑/↓ buttons into one drag D-pad
-            // (rendered once at the ↑ slot; ↓ is folded in). It sends the
-            // same standard arrow sequences down the same handleShortcut path,
-            // so ncdu/vim/less TUI handling is inherited unchanged, and adds
-            // left/right. Desktop keeps the discrete buttons.
-            if (isMobileLayout && s.data === DPAD_ARROW_SEQUENCES.down) return null;
-            if (isMobileLayout && s.data === DPAD_ARROW_SEQUENCES.up) {
-              return (
-                <MobileDpad
-                  key="dpad"
-                  disabled={disabled}
-                  title={t('chat.dpad.title')}
-                  ariaLabel={t('chat.dpad.title')}
-                  onDirection={(seq) => handleShortcut(seq)}
-                />
-              );
-            }
-            return (
-              <button
-                key={s.label}
-                class={`shortcut-btn${s.wide ? ' shortcut-btn-wide' : ''}`}
-                title={s.title}
-                disabled={disabled}
-                onClick={() => handleShortcut(s.data)}
-              >
-                {s.label}
-              </button>
-            );
-          })}
-          {/* Transport sessions keep Target Machine directly right of Stop inside .shortcuts-transport */}
-          {isTransport && targetMachineControl}
+                return (
+                  <button
+                    key={s.label}
+                    class={`shortcut-btn${s.wide ? ' shortcut-btn-wide' : ''}`}
+                    title={s.title}
+                    disabled={disabled}
+                    onClick={() => handleShortcut(s.data)}
+                  >
+                    {s.label}
+                  </button>
+                );
+              })}
+              {stopControl}
+              {targetMachineControl}
+            </>
+          )}
           <ComposerTargetBubble
             visibleBase={showComposerTargetBase}
             composerFocusedRef={composerFocusedRef}
@@ -12202,8 +12263,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             composerTargetName={composerTargetName}
           />
         </div>}
-        {/* Terminal agent sessions (full & compact, non-shell) place Target Machine directly in .shortcuts-row */}
-        {!isTransport && targetMachineControl}
+        {/* Compact terminal sessions omit .shortcuts keys while keeping Stop + Target Machine adjacent */}
+        {!isTransport && compact && (
+          <div class="shortcuts-terminal-stop-group">
+            {stopControl}
+            {targetMachineControl}
+          </div>
+        )}
 
         {!isShellLike && (
         <div class={`shortcuts-meta-scroll${autoOpen || modelOpen || thinkingOpen ? ' has-open-menu' : ''}`}>

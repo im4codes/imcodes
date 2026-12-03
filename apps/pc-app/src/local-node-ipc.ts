@@ -207,7 +207,11 @@ async function runElevatedInstallScript(
   run: PcAppLocalNodeCommandRunner,
   isRoot: boolean,
   env: NodeJS.ProcessEnv,
-): Promise<'ok' | 'admin_required' | 'declined' | 'failed'> {
+  canProceed: () => boolean,
+): Promise<'ok' | 'admin_required' | 'declined' | 'failed' | 'untrusted_origin'> {
+  if (!canProceed()) {
+    return 'untrusted_origin';
+  }
   if (platform === 'win32') {
     if (scriptPath.includes('"') || scriptPath.includes('\r') || scriptPath.includes('\n')) {
       return 'failed';
@@ -241,13 +245,18 @@ async function runElevatedInstallScript(
   }
 
   if (isRoot) {
+    if (!canProceed()) return 'untrusted_origin';
     return run('/bin/sh', [scriptPath], INSTALL_TIMEOUT_MS).then(() => 'ok' as const, () => 'failed' as const);
   }
   const passwordless = await run(SUDO, ['-n', 'true'], SUDO_PROBE_TIMEOUT_MS).then(() => true, () => false);
+  if (!canProceed()) {
+    return 'untrusted_origin';
+  }
   if (passwordless) {
     return run(SUDO, ['-n', '/bin/sh', scriptPath], INSTALL_TIMEOUT_MS).then(() => 'ok' as const, () => 'failed' as const);
   }
   if (platform === 'darwin') {
+    if (!canProceed()) return 'untrusted_origin';
     return run(OSASCRIPT, [
       '-e', 'on run argv',
       '-e', 'do shell script "/bin/sh " & quoted form of (item 1 of argv) with administrator privileges',
@@ -263,6 +272,7 @@ async function runElevatedInstallScript(
     );
   }
   if (platform === 'linux') {
+    if (!canProceed()) return 'untrusted_origin';
     try {
       await run(PKEXEC, ['/bin/sh', scriptPath], INSTALL_TIMEOUT_MS);
       return 'ok';
@@ -508,7 +518,15 @@ export function createPcAppLocalNodeController(
         if (!isSameTrustedContext()) {
           return { ok: false, errorCode: 'untrusted_origin' };
         }
-        const outcome = await runElevatedInstallScript(platform, scriptPath, runCmd, checkIsRoot(), env);
+        const outcome = await runElevatedInstallScript(
+          platform,
+          scriptPath,
+          runCmd,
+          checkIsRoot(),
+          env,
+          isSameTrustedContext,
+        );
+        if (outcome === 'untrusted_origin') return { ok: false, errorCode: 'untrusted_origin' };
         if (outcome === 'admin_required') return { ok: false, errorCode: 'admin_required' };
         if (outcome === 'declined') return { ok: false, errorCode: 'elevation_declined' };
         if (outcome !== 'ok') return { ok: false, errorCode: 'install_failed' };
