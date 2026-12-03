@@ -5,6 +5,7 @@ import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
 import {
   exchangeNonceWithRetry,
+  passkeyDesktopExchange,
   passkeyLoginBegin,
   passkeyLoginComplete,
   passkeyRegisterBegin,
@@ -21,6 +22,7 @@ import {
   sendEmailVerificationCode,
 } from '../api/email-auth.js';
 import { isNative } from '../native.js';
+import { getPcAppBridge, type PcAppAuthBridge } from '../native-platform.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import {
@@ -128,6 +130,12 @@ function clearSharedRememberedCredentials(): void {
   } catch { /* ignore */ }
 }
 
+function getPcAppAuthBridge(): PcAppAuthBridge | null {
+  const pcApp = getPcAppBridge();
+  if (!pcApp?.isElectron || typeof pcApp.auth?.startPasskeyAuth !== 'function') return null;
+  return pcApp.auth;
+}
+
 export function LoginPage({
   onLogin,
   serverUrl,
@@ -233,8 +241,15 @@ export function LoginPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionNotStuck]);
   const [passkeySupported] = useState(
-    () => isNative() || (typeof window !== 'undefined' && !!window.PublicKeyCredential),
+    () => isNative() || !!getPcAppAuthBridge() || (typeof window !== 'undefined' && !!window.PublicKeyCredential),
   );
+  const desktopPasskeyInFlightRef = useRef(false);
+  useEffect(() => () => {
+    if (desktopPasskeyInFlightRef.current) {
+      desktopPasskeyInFlightRef.current = false;
+      void getPcAppAuthBridge()?.cancelPasskeyAuth?.().catch(() => {});
+    }
+  }, []);
   const [rememberPassword, setRememberPassword] = useState(readRememberPreference);
   const authErrorMessage = (err: unknown, options?: { mapOldPasswordError?: boolean }): string => {
     const { code, retryAfterMs, apiError } = extractAuthErrorDetails(err);
@@ -427,8 +442,75 @@ export function LoginPage({
     }
   };
 
+  const handleDesktopPasskeyAuth = async (
+    pcAuth: PcAppAuthBridge,
+    action: 'login' | 'register',
+  ) => {
+    if (!pcAuth.startPasskeyAuth) return;
+    const attempt = startAuthAttempt();
+    if (!attempt) return;
+    desktopPasskeyInFlightRef.current = true;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await pcAuth.startPasskeyAuth(
+        action === 'register'
+          ? {
+              action: 'register',
+              displayName: displayName.trim(),
+              ...(deviceName.trim() ? { deviceName: deviceName.trim() } : {}),
+            }
+          : { action: 'login' },
+      );
+      if (!attempt.isCurrent()) return;
+      if (!res?.ok || !res.nonce) {
+        const errCode = typeof res?.error === 'string' ? res.error : '';
+        if (errCode === 'cancelled' || errCode.toLowerCase().includes('cancel')) {
+          return;
+        }
+        if (errCode === AUTH_ERROR_CODES.ACCOUNT_PENDING) {
+          setError(t('login.account_pending'));
+        } else if (errCode === AUTH_ERROR_CODES.ACCOUNT_DISABLED) {
+          setError(t('login.account_disabled'));
+        } else if (errCode === 'wrong_passkey') {
+          setError(t('login.passkey_not_found'));
+        } else {
+          setError(t('login.passkey_error'));
+        }
+        return;
+      }
+      await passkeyDesktopExchange(res.nonce);
+      if (!attempt.isCurrent()) return;
+      completeWebLogin();
+    } catch (err: unknown) {
+      if (!attempt.isCurrent()) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('cancel')) return;
+      const { code, apiError } = extractAuthErrorDetails(err);
+      if (
+        code === AUTH_ERROR_CODES.ACCOUNT_PENDING
+        || code === AUTH_ERROR_CODES.ACCOUNT_DISABLED
+        || code === AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH
+        || code === AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS
+        || (apiError && (apiError.status >= 500 || apiError.status === 0))
+      ) {
+        setError(authErrorMessage(err));
+      } else if (code === 'invalid_or_expired_nonce') {
+        setError(t('login.nonce_exchange_failed'));
+      } else {
+        setError(t('login.passkey_error'));
+      }
+    } finally {
+      desktopPasskeyInFlightRef.current = false;
+      attempt.finish();
+      if (attempt.isCurrent()) setLoading(false);
+    }
+  };
+
   const handlePasskeyLogin = async () => {
     if (isNative()) return handleNativeAuth();
+    const pcAuth = getPcAppAuthBridge();
+    if (pcAuth) return handleDesktopPasskeyAuth(pcAuth, 'login');
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);
@@ -457,6 +539,8 @@ export function LoginPage({
   const handlePasskeyRegister = async () => {
     if (isNative()) return handleNativeAuth('register');
     if (!displayName.trim()) return;
+    const pcAuth = getPcAppAuthBridge();
+    if (pcAuth) return handleDesktopPasskeyAuth(pcAuth, 'register');
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);

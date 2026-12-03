@@ -1262,6 +1262,7 @@ const NON_SESSION_AUTH_PATHS = new Set([
   '/api/auth/logout',
   '/api/auth/switch-account',
   '/api/auth/passkey/native',
+  '/api/auth/passkey/desktop/exchange',
 ]);
 
 const NON_SESSION_AUTH_PREFIXES = [
@@ -1395,6 +1396,7 @@ const COOKIE_MUTATING_AUTH_PATHS = new Set([
   '/api/auth/password/change',
   '/api/auth/passkey/login/complete',
   '/api/auth/passkey/register/complete',
+  '/api/auth/passkey/desktop/exchange',
   '/api/auth/passkey/password/setup',
 ]);
 
@@ -3014,6 +3016,17 @@ export async function passkeyLoginCompleteNative(
   return apiFetch('/api/auth/passkey/login/complete?native=1', {
     method: 'POST',
     body: JSON.stringify({ challengeId, response }),
+  });
+}
+
+/** Electron PC App: exchange single-use external-browser passkey nonce for web session cookies. */
+export async function passkeyDesktopExchange(
+  nonce: string,
+): Promise<{ ok: boolean; userId: string }> {
+  return apiFetch('/api/auth/passkey/desktop/exchange', {
+    method: 'POST',
+    expectedUserId: null,
+    body: JSON.stringify({ nonce }),
   });
 }
 

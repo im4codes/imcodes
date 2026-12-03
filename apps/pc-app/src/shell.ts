@@ -39,6 +39,10 @@ import { WIN32_GPU_MIN_VRAM_MB } from './speech-models.js';
 import { TrustedOriginController, type TrustedWindowLike } from './trust.js';
 import type { PcAppAutoUpdaterController } from './auto-updater.js';
 import {
+  createPcAppAuthController,
+  type PcAppAuthController,
+} from './auth-ipc.js';
+import {
   createPcAppClipboardController,
   type PcAppClipboardController,
 } from './clipboard-ipc.js';
@@ -174,6 +178,7 @@ export interface PcAppShellInstance {
   voice: ReturnType<typeof createPcAppVoiceController>;
   downloads: PcAppDownloadController;
   clipboard: PcAppClipboardController;
+  auth: PcAppAuthController;
   getLocale: () => PcAppLocale;
   getWindow: () => ShellWindowLike | null;
   getMainWindow: () => ShellWindowLike | null;
@@ -579,11 +584,27 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     isTrustedSender: isTrustedMainWindowTopFrameSender,
     writeText: deps.writeClipboardText,
   });
+  const authController = createPcAppAuthController({
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
+    openExternal: openExternalSafely,
+    focusWindow: async () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized?.()) {
+        mainWindow.restore?.();
+      }
+      mainWindow.show?.();
+      mainWindow.focus?.();
+      deps.focusApp?.();
+    },
+    getLocale: () => activeLocale,
+  });
   if (deps.ipcMain) {
     voice.registerIpc(deps.ipcMain);
     downloads.registerIpc(deps.ipcMain);
     deps.autoUpdater?.registerIpc(deps.ipcMain, isTrustedMainWindowSender);
     clipboardController.registerIpc(deps.ipcMain);
+    authController.registerIpc(deps.ipcMain);
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -761,6 +782,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void downloads.cleanupOriginMismatch(null);
+      void authController.dispose();
       allowedDownloadWebContents.clear();
       if (mainWindow === win) {
         mainWindow = null;
@@ -795,12 +817,14 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         micTest.dispose(),
         voice.dispose(),
         downloads.dispose(),
+        authController.dispose(),
       ]);
       if (deps.ipcMain) {
         voice.unregisterIpc(deps.ipcMain);
         downloads.unregisterIpc(deps.ipcMain);
         deps.autoUpdater?.unregisterIpc(deps.ipcMain);
         clipboardController.unregisterIpc(deps.ipcMain);
+        authController.unregisterIpc(deps.ipcMain);
       }
     })();
     return disposePromise;
@@ -813,6 +837,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     voice,
     downloads,
     clipboard: clipboardController,
+    auth: authController,
     getLocale: () => activeLocale,
     getWindow: () => mainWindow,
     getMainWindow: () => mainWindow,

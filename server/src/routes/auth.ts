@@ -72,6 +72,7 @@ export const authRoutes = new Hono<{ Bindings: Env; Variables: { userId: string;
 const AUTH_NONCE_TTL_MS = 60_000;
 const AUTH_NONCE_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const OAUTH_RELAY_KEY_ID = 'oauth-relay';
+export const DESKTOP_PASSKEY_NONCE_KEY_ID = 'desktop-passkey';
 export const DOC_RELAY_TICKET_PURPOSE = 'doc-relay-ticket';
 export const DOC_RELAY_TICKET_ID_PREFIX = `${DOC_RELAY_TICKET_PURPOSE}:`;
 
@@ -206,6 +207,17 @@ export async function issueAuthNonce(
     [nonce, params.apiKey, params.userId, params.keyId, now + AUTH_NONCE_TTL_MS, now],
   );
   return nonce;
+}
+
+export async function issueDesktopPasskeyNonce(
+  db: Database,
+  userId: string,
+): Promise<string> {
+  return issueAuthNonce(db, {
+    apiKey: '',
+    userId,
+    keyId: DESKTOP_PASSKEY_NONCE_KEY_ID,
+  });
 }
 
 export async function cleanupExpiredAuthNonces(db: Database): Promise<number> {
@@ -557,13 +569,13 @@ authRoutes.post('/token-exchange', async (c) => {
 
   const now = Date.now();
   const nonceRow = await c.env.DB.queryOne<{ api_key: string; user_id: string; key_id: string }>(
-    'DELETE FROM auth_nonces WHERE nonce = $1 AND expires_at > $2 AND key_id != $3 RETURNING api_key, user_id, key_id',
+    `DELETE FROM auth_nonces WHERE nonce = $1 AND expires_at > $2 AND key_id != $3 AND key_id != '${DESKTOP_PASSKEY_NONCE_KEY_ID}' RETURNING api_key, user_id, key_id`,
     [parsed.data.nonce, now, OAUTH_RELAY_KEY_ID],
   );
 
   if (!nonceRow) {
     const existing = await c.env.DB.queryOne<{ user_id: string; expires_at: number }>(
-      'SELECT user_id, expires_at FROM auth_nonces WHERE nonce = $1 AND key_id != $2',
+      `SELECT user_id, expires_at FROM auth_nonces WHERE nonce = $1 AND key_id != $2 AND key_id != '${DESKTOP_PASSKEY_NONCE_KEY_ID}'`,
       [parsed.data.nonce, OAUTH_RELAY_KEY_ID],
     );
     await logAuthAudit(c, {

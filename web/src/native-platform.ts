@@ -143,6 +143,22 @@ export interface PcAppClipboardBridge {
   writeText?: (text: string) => Promise<boolean>;
 }
 
+export interface PcAppPasskeyAuthResult {
+  ok: boolean;
+  nonce?: string;
+  userId?: string;
+  error?: string;
+}
+
+export interface PcAppAuthBridge {
+  startPasskeyAuth?: (options?: {
+    action?: 'login' | 'register';
+    displayName?: string;
+    deviceName?: string;
+  }) => Promise<PcAppPasskeyAuthResult>;
+  cancelPasskeyAuth?: () => Promise<boolean>;
+}
+
 export interface PcAppBridge {
   platform?: string;
   isElectron?: boolean;
@@ -150,6 +166,7 @@ export interface PcAppBridge {
   downloads?: PcAppDownloadsBridge;
   updater?: PcAppUpdaterBridge;
   clipboard?: PcAppClipboardBridge;
+  auth?: PcAppAuthBridge;
   voice?: {
     isNativeSpeechSupported?: () => boolean;
     getPermissions?: () => Promise<PcAppVoicePermissions>;

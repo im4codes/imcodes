@@ -45,6 +45,11 @@ const CLIPBOARD_CHANNELS = {
   writeText: 'imcodes:pc-clipboard:write-text',
 } as const;
 
+const AUTH_CHANNELS = {
+  startPasskey: 'imcodes:pc-auth:start-passkey',
+  cancelPasskey: 'imcodes:pc-auth:cancel-passkey',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -146,6 +151,13 @@ if (isHttpContext) {
     },
   });
 
+  const authBridge = Object.freeze({
+    startPasskeyAuth: (options?: { action?: 'login' | 'register'; displayName?: string; deviceName?: string }) =>
+      ipcRenderer.invoke(AUTH_CHANNELS.startPasskey, options ?? {}),
+    cancelPasskeyAuth: () =>
+      ipcRenderer.invoke(AUTH_CHANNELS.cancelPasskey),
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -158,5 +170,6 @@ if (isHttpContext) {
     downloads: downloadsBridge,
     updater: updaterBridge,
     clipboard: clipboardBridge,
+    auth: authBridge,
   }));
 }
