@@ -1,4 +1,4 @@
-import type { CcPresetAuthType } from './cc-presets.js';
+import type { CcPresetAuthType, CcPresetWireApi } from './cc-presets.js';
 
 /**
  * Wire protocol between the IM.codes daemon and the DeepSeek Harness bridge
@@ -270,6 +270,8 @@ export interface DshLlmConfig {
   apiKey?: string;
   /** Wire protocol family of the preset endpoint ('anthropic' | 'openai'). */
   authType?: CcPresetAuthType;
+  /** Optional OpenAI wire protocol variant ('chat' | 'responses'). */
+  wireApi?: CcPresetWireApi;
   /** Full preset model catalogue registered under `provider` for runtime switching. */
   availableModels?: string[];
   /** Context capacity advertised for the selected model. */

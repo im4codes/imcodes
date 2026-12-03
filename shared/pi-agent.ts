@@ -1,4 +1,4 @@
-import type { CcPresetAuthType } from './cc-presets.js';
+import type { CcPresetAuthType, CcPresetWireApi } from './cc-presets.js';
 
 /** Shared vocabulary for the Pi coding-agent RPC adapter. */
 
@@ -62,6 +62,7 @@ export interface PiLlmConfig {
   baseUrl?: string;
   apiKey?: string;
   authType?: CcPresetAuthType;
+  wireApi?: CcPresetWireApi;
   availableModels?: string[];
   contextWindow?: number;
   maxTokens?: number;

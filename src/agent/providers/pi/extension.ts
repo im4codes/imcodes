@@ -156,7 +156,7 @@ export default async function imcodesPiExtension(pi: PiExtensionApi): Promise<vo
       name: provider.provider,
       ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
       apiKey: `$${PI_PROVIDER_API_KEY_ENV}`,
-      api: piAiApiForCcPresetAuthType(provider.authType),
+      api: piAiApiForCcPresetAuthType(provider.authType, provider.wireApi),
       models: modelIds.map((id) => ({
         id,
         name: id,

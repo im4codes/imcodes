@@ -199,7 +199,7 @@ export function buildDshOverlay(
       return entry;
     });
     const providerConfig: Record<string, unknown> = {
-      api: piAiApiForCcPresetAuthType(options.llm.authType),
+      api: piAiApiForCcPresetAuthType(options.llm.authType, options.llm.wireApi),
       ...(options.llm.baseUrl ? { baseURL: options.llm.baseUrl } : {}),
       ...(options.llm.apiKey ? { apiKeyEnv: DSH_PROVIDER_API_KEY_ENV } : {}),
       models,

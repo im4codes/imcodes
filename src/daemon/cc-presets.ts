@@ -17,12 +17,15 @@ import {
   inferCcPresetAuthType,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
+  normalizeCcPresetModelCatalogUrl,
   normalizeCcPresetName,
   normalizeCodexBaseUrl,
   normalizeCodexProviderId,
+  sanitizeCcPresetHttpHeaders,
   type CcPreset,
   type CcPresetAuthType,
   type CcPresetModelInfo,
+  type CcPresetWireApi,
   type KimiLlmConfig,
   type CcPresetTransportMode,
 } from '../../shared/cc-presets.js';
@@ -66,8 +69,11 @@ function runUnderPresetSaveMutex<T>(fn: () => Promise<T>): Promise<T> {
 function getDiscoveryConnectionFields(preset: CcPreset): {
   transportMode: CcPresetTransportMode;
   authType: CcPresetAuthType;
+  wireApi?: CcPresetWireApi;
   baseUrl: string;
+  modelCatalogUrl?: string;
   apiKey: string;
+  httpHeaders?: Record<string, string>;
 } {
   const env = preset.env ?? {};
   const transportMode: CcPresetTransportMode = preset.transportMode ?? 'qwen-compatible-api';
@@ -80,7 +86,18 @@ function getDiscoveryConnectionFields(preset: CcPreset): {
   const apiKey = authType === 'openai'
     ? (env['OPENAI_API_KEY']?.trim() || env['ANTHROPIC_API_KEY']?.trim() || env['ANTHROPIC_AUTH_TOKEN']?.trim() || '')
     : (env['ANTHROPIC_API_KEY']?.trim() || env['ANTHROPIC_AUTH_TOKEN']?.trim() || env['OPENAI_API_KEY']?.trim() || '');
-  return { transportMode, authType, baseUrl, apiKey };
+  const wireApi = preset.wireApi === 'chat' || preset.wireApi === 'responses' ? preset.wireApi : undefined;
+  const httpHeaders = sanitizeCcPresetHttpHeaders(preset.httpHeaders);
+  const modelCatalogUrl = normalizeCcPresetModelCatalogUrl(preset.modelCatalogUrl);
+  return {
+    transportMode,
+    authType,
+    ...(wireApi ? { wireApi } : {}),
+    baseUrl,
+    ...(modelCatalogUrl ? { modelCatalogUrl } : {}),
+    apiKey,
+    ...(httpHeaders ? { httpHeaders } : {}),
+  };
 }
 
 function presetSourceFingerprint(preset: CcPreset): string {
@@ -147,6 +164,11 @@ function normalizePreset(raw: unknown): CcPreset | null {
   const initMessage = normalizeCcPresetInitMessage(
     typeof record.initMessage === 'string' ? record.initMessage : undefined,
   );
+  const wireApi: CcPresetWireApi | undefined = record.wireApi === 'chat' || record.wireApi === 'responses'
+    ? record.wireApi
+    : undefined;
+  const httpHeaders = sanitizeCcPresetHttpHeaders(record.httpHeaders);
+  const modelCatalogUrl = normalizeCcPresetModelCatalogUrl(record.modelCatalogUrl);
   return {
     name,
     env: envRecord,
@@ -156,6 +178,9 @@ function normalizePreset(raw: unknown): CcPreset | null {
       ? { transportMode: record.transportMode }
       : {}),
     ...(record.authType === 'anthropic' || record.authType === 'openai' ? { authType: record.authType } : {}),
+    ...(wireApi ? { wireApi } : {}),
+    ...(httpHeaders ? { httpHeaders } : {}),
+    ...(modelCatalogUrl ? { modelCatalogUrl } : {}),
     ...(availableModels?.length ? { availableModels } : {}),
     ...(defaultModel ? { defaultModel } : {}),
     ...(typeof record.lastDiscoveredAt === 'number' ? { lastDiscoveredAt: record.lastDiscoveredAt } : {}),
@@ -474,8 +499,9 @@ export interface CodexModelProviderConfig {
   providerId: string;
   baseUrl: string;
   apiKey?: string;
-  wireApi?: 'responses';
+  wireApi?: 'responses' | 'chat';
   httpHeaders?: Record<string, string>;
+  modelCatalogUrl?: string;
 }
 
 export async function getCodexPresetTransportConfig(presetName: string, requestedModel?: string): Promise<{
@@ -528,11 +554,17 @@ export async function getCodexPresetTransportConfig(presetName: string, requeste
   }
   env['IMCODES_CC_PRESET'] = preset.name;
 
+  const sanitizedHttpHeaders = sanitizeCcPresetHttpHeaders(preset.httpHeaders);
+  const modelCatalogUrl = normalizeCcPresetModelCatalogUrl(preset.modelCatalogUrl);
+  const codexWireApi: 'responses' | 'chat' = preset.wireApi === 'chat' ? 'chat' : 'responses';
+
   const codexModelProvider: CodexModelProviderConfig | undefined = normalizedBaseUrl ? {
     providerId,
     baseUrl: normalizedBaseUrl,
     ...(apiKey ? { apiKey } : {}),
-    wireApi: 'responses',
+    wireApi: codexWireApi,
+    ...(sanitizedHttpHeaders ? { httpHeaders: sanitizedHttpHeaders } : {}),
+    ...(modelCatalogUrl ? { modelCatalogUrl } : {}),
   } : undefined;
 
   const runtimeFacts = (model || normalizedBaseUrl || rawBaseUrl) ? [
@@ -587,11 +619,13 @@ async function resolvePiAiPresetBase(
   }
 
   const routeModel = model ?? availableModels[0];
+  const wireApi = preset.wireApi === 'chat' || preset.wireApi === 'responses' ? preset.wireApi : undefined;
   const route = (routeModel || baseUrl)
     ? {
         provider: normalizeCcPresetName(preset.name),
         model: routeModel,
         authType,
+        ...(wireApi ? { wireApi } : {}),
         ...(availableModels.length ? { availableModels } : {}),
         ...(baseUrl ? { baseUrl } : {}),
         ...(apiKey ? { apiKey } : {}),
@@ -797,10 +831,14 @@ export async function getHermesPresetTransportConfig(presetName: string, request
   };
 }
 
-function getDiscoveryCandidates(baseUrl: string): string[] {
-  const trimmed = baseUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) return [];
+function getDiscoveryCandidates(baseUrl: string, modelCatalogUrl?: string): string[] {
   const candidates = new Set<string>();
+  const normalizedCatalog = normalizeCcPresetModelCatalogUrl(modelCatalogUrl);
+  if (normalizedCatalog) {
+    candidates.add(normalizedCatalog);
+  }
+  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return [...candidates];
   if (trimmed.endsWith('/models')) {
     candidates.add(trimmed);
   } else if (/\/v\d+(?:$|\/)/.test(trimmed)) {
@@ -813,6 +851,37 @@ function getDiscoveryCandidates(baseUrl: string): string[] {
     candidates.add(`${trimmed}/models`);
   }
   return [...candidates];
+}
+
+function buildDiscoveryHeaders(
+  authHeaders: Record<string, string>,
+  customHeaders?: Record<string, string>,
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (customHeaders) {
+    for (const [key, value] of Object.entries(customHeaders)) {
+      merged[key] = value;
+    }
+  }
+  const existingKeysLower = new Set(Object.keys(merged).map((k) => k.toLowerCase()));
+  for (const [key, value] of Object.entries(authHeaders)) {
+    // Preserve custom headers, and set Authorization/auth headers when missing
+    // or explicitly provided by preset credentials.
+    if (key.toLowerCase() === 'authorization') {
+      if (existingKeysLower.has('authorization')) {
+        for (const existing of Object.keys(merged)) {
+          if (existing.toLowerCase() === 'authorization') delete merged[existing];
+        }
+      }
+      merged[key] = value;
+    } else if (!existingKeysLower.has(key.toLowerCase())) {
+      merged[key] = value;
+    }
+  }
+  if (!Object.keys(merged).some((k) => k.toLowerCase() === 'accept')) {
+    merged['accept'] = 'application/json';
+  }
+  return merged;
 }
 
 function parseDiscoveredModels(payload: unknown): CcPresetModelInfo[] {
@@ -847,30 +916,36 @@ export async function discoverPresetModels(preset: CcPreset): Promise<{
   defaultModel?: string;
   endpoint: string;
 }> {
-  const { authType, baseUrl, apiKey } = getDiscoveryConnectionFields(preset);
+  const { authType, baseUrl, modelCatalogUrl, apiKey, httpHeaders } = getDiscoveryConnectionFields(preset);
+  const candidates = getDiscoveryCandidates(baseUrl, modelCatalogUrl);
 
-  if (!baseUrl) {
+  if (candidates.length === 0) {
     throw new Error(authType === 'openai' ? 'Preset is missing OPENAI_BASE_URL' : 'Preset is missing ANTHROPIC_BASE_URL');
   }
-  if (!apiKey) {
+  const hasHeaderAuth = Boolean(
+    httpHeaders && Object.keys(httpHeaders).some((k) => k.toLowerCase() === 'authorization' || k.toLowerCase() === 'x-api-key'),
+  );
+  if (!apiKey && !hasHeaderAuth) {
     throw new Error(authType === 'openai' ? 'Preset is missing OPENAI_API_KEY' : 'Preset is missing ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN');
   }
 
   let lastError: Error | null = null;
-  for (const endpoint of getDiscoveryCandidates(baseUrl)) {
+  for (const endpoint of candidates) {
     try {
       const availableModels: CcPresetModelInfo[] = [];
       const seen = new Set<string>();
 
       if (authType === 'openai') {
         const url = new URL(endpoint);
-        const bearerToken = apiKey.startsWith('Bearer ') ? apiKey : `Bearer ${apiKey}`;
-        const response = await fetch(url, {
-          headers: {
-            Authorization: bearerToken,
+        const bearerToken = apiKey ? (apiKey.startsWith('Bearer ') ? apiKey : `Bearer ${apiKey}`) : '';
+        const headers = buildDiscoveryHeaders(
+          {
+            ...(bearerToken ? { Authorization: bearerToken } : {}),
             accept: 'application/json',
           },
-        });
+          httpHeaders,
+        );
+        const response = await fetch(url, { headers });
         if (!response.ok) {
           const message = `HTTP ${response.status} ${response.statusText}`.trim();
           if (response.status === 404 || response.status === 405) {
@@ -892,13 +967,15 @@ export async function discoverPresetModels(preset: CcPreset): Promise<{
           const url = new URL(endpoint);
           url.searchParams.set('limit', '1000');
           if (afterId) url.searchParams.set('after_id', afterId);
-          const response = await fetch(url, {
-            headers: {
-              'x-api-key': apiKey,
+          const headers = buildDiscoveryHeaders(
+            {
+              ...(apiKey ? { 'x-api-key': apiKey } : {}),
               'anthropic-version': '2023-06-01',
               accept: 'application/json',
             },
-          });
+            httpHeaders,
+          );
+          const response = await fetch(url, { headers });
           if (!response.ok) {
             const message = `HTTP ${response.status} ${response.statusText}`.trim();
             if (response.status === 404 || response.status === 405) {

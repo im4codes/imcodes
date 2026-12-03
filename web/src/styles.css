@@ -30679,12 +30679,19 @@ html.native-ios-mac .global-task-mode-entry-btn {
   background: rgba(8, 145, 178, 0.28);
   box-shadow: 0 0 12px rgba(34, 211, 238, 0.16);
 }
-.cc-preset-env-list {
+.cc-preset-env-list,
+.cc-preset-header-list {
   display: flex;
   flex-direction: column;
   gap: 5px;
 }
 .cc-preset-env-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cc-preset-header-row {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -30696,13 +30703,26 @@ html.native-ios-mac .global-task-mode-entry-btn {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
 }
+.cc-preset-header-key-input {
+  flex: 1.35 1 0;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+}
 .cc-preset-env-val-input {
   flex: 1.65 1 0;
   min-width: 0;
   font-size: 11px;
 }
+.cc-preset-header-val-input {
+  flex: 1.65 1 0;
+  min-width: 0;
+  font-size: 11px;
+}
 .cc-preset-editor.is-compact .cc-preset-env-key-input,
-.cc-preset-editor.is-compact .cc-preset-env-val-input {
+.cc-preset-editor.is-compact .cc-preset-env-val-input,
+.cc-preset-editor.is-compact .cc-preset-header-key-input,
+.cc-preset-editor.is-compact .cc-preset-header-val-input {
   font-size: 10px;
 }
 .cc-preset-env-remove-btn {
@@ -30786,6 +30806,26 @@ html.native-ios-mac .global-task-mode-entry-btn {
 .cc-preset-btn-ghost:not(:disabled):hover {
   border-color: rgba(34, 211, 238, 0.44);
   color: #f0f9ff;
+}
+
+.cc-preset-import-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  background: rgba(8, 13, 22, 0.78);
+}
+.cc-preset-import-textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+}
+.cc-preset-import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .cc-preset-saved-section {
@@ -30964,7 +31004,8 @@ html.native-ios-mac .global-task-mode-entry-btn {
     grid-template-columns: 1fr;
     gap: 6px;
   }
-  .cc-preset-env-list {
+  .cc-preset-env-list,
+  .cc-preset-header-list {
     gap: 8px;
   }
   .cc-preset-env-row {
@@ -30973,7 +31014,14 @@ html.native-ios-mac .global-task-mode-entry-btn {
     align-items: center;
     gap: 5px 6px;
   }
-  .cc-preset-env-row:not(:last-child) {
+  .cc-preset-header-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 5px 6px;
+  }
+  .cc-preset-env-row:not(:last-child),
+  .cc-preset-header-row:not(:last-child) {
     padding-bottom: 7px;
     border-bottom: 1px solid rgba(125, 211, 252, 0.10);
   }
@@ -30982,7 +31030,16 @@ html.native-ios-mac .global-task-mode-entry-btn {
     width: 100%;
     min-width: 0;
   }
+  .cc-preset-header-key-input {
+    grid-column: 1 / -1;
+    width: 100%;
+    min-width: 0;
+  }
   .cc-preset-env-val-input {
+    width: 100%;
+    min-width: 0;
+  }
+  .cc-preset-header-val-input {
     width: 100%;
     min-width: 0;
   }

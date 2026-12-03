@@ -5361,6 +5361,38 @@ describe('CodexSdkProvider', () => {
     });
   });
 
+  it('forwards custom wireApi, httpHeaders, and modelCatalogUrl into model_providers config on thread/start', async () => {
+    const provider = createCodexProvider();
+    await provider.connect({ binaryPath: 'codex' });
+    await provider.createSession({
+      sessionKey: 'route-custom-headers',
+      cwd: '/tmp/project',
+      agentId: 'gpt-5.4',
+      settings: {
+        codexModelProvider: {
+          providerId: 'my_relay',
+          baseUrl: 'https://relay.example.com/v1',
+          apiKey: 'sk-relay',
+          wireApi: 'chat',
+          httpHeaders: { 'X-Custom-Relay': 'enabled' },
+          modelCatalogUrl: 'https://relay.example.com/models',
+        },
+      },
+    });
+    await provider.send('route-custom-headers', 'hello');
+    const child = childProcessMock.children[0];
+    const threadStartReq = child.requests.find((req) => req.method === 'thread/start');
+    expect(threadStartReq?.params?.modelProvider).toBe('my_relay');
+    expect(threadStartReq?.params?.config?.model_providers?.my_relay).toEqual({
+      name: 'my_relay',
+      base_url: 'https://relay.example.com/v1',
+      experimental_bearer_token: 'sk-relay',
+      wire_api: 'chat',
+      http_headers: { 'X-Custom-Relay': 'enabled' },
+      model_catalog_url: 'https://relay.example.com/models',
+    });
+  });
+
   it('updates model and sends thread/resume on next turn when setSessionAgentId is called', async () => {
     const provider = createCodexProvider();
     await provider.connect({ binaryPath: 'codex' });

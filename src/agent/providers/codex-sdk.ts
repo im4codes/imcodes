@@ -1129,8 +1129,9 @@ export interface CodexModelProviderConfig {
   providerId: string;
   baseUrl: string;
   apiKey?: string;
-  wireApi?: 'responses';
+  wireApi?: 'responses' | 'chat';
   httpHeaders?: Record<string, string>;
+  modelCatalogUrl?: string;
 }
 
 interface CodexSdkSessionState {
@@ -5097,6 +5098,7 @@ export class CodexSdkProvider implements TransportProvider {
           wire_api: provider.wireApi ?? 'responses',
           ...(provider.apiKey ? { experimental_bearer_token: provider.apiKey } : {}),
           ...(provider.httpHeaders ? { http_headers: provider.httpHeaders } : {}),
+          ...(provider.modelCatalogUrl ? { model_catalog_url: provider.modelCatalogUrl } : {}),
         },
       },
     };

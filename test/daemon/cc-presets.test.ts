@@ -1140,4 +1140,148 @@ describe('cc presets', () => {
       expect(JSON.stringify(result.env)).not.toContain('sk-legacy-openai');
     });
   });
+
+  describe('wireApi, custom httpHeaders, and modelCatalogUrl forwarding & sanitization', () => {
+    it('persists wireApi, sanitized httpHeaders, and modelCatalogUrl while stripping forbidden/CRLF headers', async () => {
+      const { savePresetsVersioned, getPreset, invalidateCache } = await import('../../src/daemon/cc-presets.js');
+
+      const saved = await savePresetsVersioned([
+        {
+          name: 'responses-relay',
+          authType: 'openai',
+          wireApi: 'responses',
+          modelCatalogUrl: 'https://relay.example.com/catalog/models',
+          httpHeaders: {
+            'X-Custom-Client': 'imcodes',
+            Host: 'spoof.example.com',
+            'Content-Length': '123',
+            'X-Bad-Value': 'a\r\nb',
+            'Bad Header': 'nope',
+          },
+          env: {
+            OPENAI_BASE_URL: 'https://relay.example.com/v1',
+            OPENAI_API_KEY: 'sk-relay-secret',
+            OPENAI_MODEL: 'gpt-5.4',
+          },
+        },
+      ]);
+
+      expect(saved.presets[0]).toMatchObject({
+        name: 'responses-relay',
+        authType: 'openai',
+        wireApi: 'responses',
+        modelCatalogUrl: 'https://relay.example.com/catalog/models',
+        httpHeaders: {
+          'X-Custom-Client': 'imcodes',
+        },
+      });
+      invalidateCache();
+      const loaded = await getPreset('responses-relay');
+      expect(loaded?.httpHeaders).toEqual({ 'X-Custom-Client': 'imcodes' });
+      expect(loaded?.wireApi).toBe('responses');
+      expect(loaded?.modelCatalogUrl).toBe('https://relay.example.com/catalog/models');
+    });
+
+    it('forwards wireApi, httpHeaders, and modelCatalogUrl to Codex transport and Pi/DSH routes without leaking secrets', async () => {
+      const {
+        savePresets,
+        getCodexPresetTransportConfig,
+        getDshPresetTransportConfig,
+        getPiPresetTransportConfig,
+      } = await import('../../src/daemon/cc-presets.js');
+
+      await savePresets([
+        {
+          name: 'codex-chat-relay',
+          authType: 'openai',
+          wireApi: 'chat',
+          modelCatalogUrl: 'https://chat.example.com/catalog/models',
+          httpHeaders: { 'X-Relay-Header': 'secret-hdr-val' },
+          env: {
+            OPENAI_BASE_URL: 'https://chat.example.com/v1',
+            OPENAI_API_KEY: 'sk-chat-secret',
+            OPENAI_MODEL: 'gpt-chat-1',
+          },
+        },
+        {
+          name: 'codex-responses-relay',
+          authType: 'openai',
+          wireApi: 'responses',
+          httpHeaders: { 'X-Resp-Header': 'resp-val' },
+          env: {
+            OPENAI_BASE_URL: 'https://resp.example.com/v1',
+            OPENAI_API_KEY: 'sk-resp-secret',
+            OPENAI_MODEL: 'gpt-5.4',
+          },
+        },
+      ]);
+
+      const chatCodex = await getCodexPresetTransportConfig('codex-chat-relay');
+      expect(chatCodex.codexModelProvider).toEqual({
+        providerId: 'codex-chat-relay',
+        baseUrl: 'https://chat.example.com/v1',
+        apiKey: 'sk-chat-secret',
+        wireApi: 'chat',
+        httpHeaders: { 'X-Relay-Header': 'secret-hdr-val' },
+        modelCatalogUrl: 'https://chat.example.com/catalog/models',
+      });
+      expect(chatCodex.systemPrompt).not.toContain('secret-hdr-val');
+      expect(chatCodex.systemPrompt).not.toContain('sk-chat-secret');
+
+      const respCodex = await getCodexPresetTransportConfig('codex-responses-relay');
+      expect(respCodex.codexModelProvider).toEqual({
+        providerId: 'codex-responses-relay',
+        baseUrl: 'https://resp.example.com/v1',
+        apiKey: 'sk-resp-secret',
+        wireApi: 'responses',
+        httpHeaders: { 'X-Resp-Header': 'resp-val' },
+      });
+
+      const dshResp = await getDshPresetTransportConfig('codex-responses-relay');
+      expect(dshResp.llm?.wireApi).toBe('responses');
+      const piResp = await getPiPresetTransportConfig('codex-responses-relay');
+      expect(piResp.piLlm?.wireApi).toBe('responses');
+    });
+
+    it('prioritizes modelCatalogUrl and attaches custom httpHeaders during discoverPresetModels without clobbering Authorization', async () => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          data: [{ id: 'gpt-5.4' }],
+        }),
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { savePresets, discoverPresetModels, getPreset } = await import('../../src/daemon/cc-presets.js');
+      await savePresets([
+        {
+          name: 'catalog-relay',
+          authType: 'openai',
+          wireApi: 'responses',
+          modelCatalogUrl: 'https://catalog.example.com/custom-models',
+          httpHeaders: {
+            'X-Relay-Tag': 'alpha',
+            Authorization: 'Bearer stale-should-not-overwrite',
+          },
+          env: {
+            OPENAI_BASE_URL: 'https://api.example.com/v1',
+            OPENAI_API_KEY: 'sk-authoritative-key',
+          },
+        },
+      ]);
+
+      const preset = await getPreset('catalog-relay');
+      const discovered = await discoverPresetModels(preset!);
+      expect(discovered.endpoint).toBe('https://catalog.example.com/custom-models');
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(String(fetchMock.mock.calls[0][0])).toBe('https://catalog.example.com/custom-models');
+      expect(fetchMock.mock.calls[0][1]).toMatchObject({
+        headers: {
+          'X-Relay-Tag': 'alpha',
+          Authorization: 'Bearer sk-authoritative-key',
+          accept: 'application/json',
+        },
+      });
+    });
+  });
 });

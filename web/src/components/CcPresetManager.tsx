@@ -4,8 +4,9 @@ import {
   getCcPresetEffectiveModel,
   normalizeCcPresetName,
   type CcPreset,
-  type CcPresetAuthType,
+  type CcPresetProtocol,
 } from '@shared/cc-presets.js';
+import { parseProviderConfigImport } from '@shared/provider-config-import.js';
 import {
   CC_PRESET_ERR_CONFLICT,
   CC_PRESET_ERR_DISCOVER_FAILED,
@@ -23,12 +24,14 @@ import {
 import type { WsClient } from '../ws-client.js';
 import {
   buildCcPresetFromDraft,
+  createCcPresetDraftFromImport,
   createCcPresetDraftFromPreset,
   createDefaultCcPresetDraft,
   DEFAULT_CC_PRESET_BASE_URL,
   DEFAULT_CC_PRESET_MODEL,
   DEFAULT_OPENAI_PRESET_BASE_URL,
   DEFAULT_OPENAI_PRESET_MODEL,
+  validateDraftHttpHeaders,
   type CcPresetDraft,
 } from './cc-preset-form.js';
 
@@ -99,6 +102,9 @@ export function CcPresetEditorPanel({
 }: CcPresetEditorPanelProps) {
   const { t } = useTranslation();
   const [draft, setDraftState] = useState<CcPresetDraft>(() => createDefaultCcPresetDraft());
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const importTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftNameRef = useRef(draft.name);
   draftNameRef.current = draft.name;
   const draftVersionRef = useRef(0);
@@ -128,12 +134,14 @@ export function CcPresetEditorPanel({
     updateDraft((prev) => ({ ...prev, [key]: value }));
   };
 
-  const handleProtocolChange = (authType: CcPresetAuthType) => {
+  const handleProtocolChange = (protocol: CcPresetProtocol) => {
     updateDraft((prev) => {
-      if (authType === 'openai') {
+      if (protocol === 'openai_compatible' || protocol === 'openai_responses') {
+        const wireApi = protocol === 'openai_responses' ? 'responses' : 'chat';
         return {
           ...prev,
           authType: 'openai',
+          wireApi,
           baseUrl: !prev.baseUrl || prev.baseUrl === DEFAULT_CC_PRESET_BASE_URL
             ? DEFAULT_OPENAI_PRESET_BASE_URL
             : prev.baseUrl,
@@ -145,6 +153,7 @@ export function CcPresetEditorPanel({
       return {
         ...prev,
         authType: 'anthropic',
+        wireApi: undefined,
         baseUrl: !prev.baseUrl || prev.baseUrl === DEFAULT_OPENAI_PRESET_BASE_URL
           ? DEFAULT_CC_PRESET_BASE_URL
           : prev.baseUrl,
@@ -156,6 +165,11 @@ export function CcPresetEditorPanel({
   };
 
   const handleSave = async () => {
+    const headerErr = validateDraftHttpHeaders(draft.httpHeaders);
+    if (headerErr) {
+      onError(headerErr);
+      return;
+    }
     const saveDraftVersion = draftVersionRef.current;
     const saveSelectionEpoch = selectionEpochRef.current;
     const preset = buildCcPresetFromDraft(draft);
@@ -170,18 +184,45 @@ export function CcPresetEditorPanel({
     }
   };
 
-  const handleImport = async () => {
+  const applyImportedText = (rawText: string): boolean => {
     try {
-      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
-      const parsed = JSON.parse(await navigator.clipboard.readText()) as CcPreset;
-      if (!parsed || typeof parsed.name !== 'string' || !parsed.env || typeof parsed.env !== 'object') {
-        throw new Error('Invalid preset JSON');
+      const imported = parseProviderConfigImport(rawText);
+      const nextDraft = createCcPresetDraftFromImport(imported);
+      updateDraft(nextDraft);
+      if (imported.sourceFormat === 'json' && imported.name) {
+        onSelectPresetName?.(imported.name);
       }
-      updateDraft(createCcPresetDraftFromPreset(parsed));
-      onSelectPresetName?.(parsed.name);
+      setImportOpen(false);
+      setImportText('');
       onClearError();
+      return true;
+    } catch (err) {
+      onError(err instanceof Error && err.message ? err.message : t('new_session.api_provider_import_error'));
+      return false;
+    }
+  };
+
+  const handleToggleImport = () => {
+    setImportOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setTimeout(() => importTextareaRef.current?.focus(), 0);
+      }
+      return next;
+    });
+  };
+
+  const handleImportFromClipboard = async () => {
+    try {
+      if (!navigator.clipboard?.readText) throw new Error('Clipboard unavailable');
+      const clipText = await navigator.clipboard.readText();
+      if (!clipText.trim()) throw new Error('Clipboard is empty');
+      setImportText(clipText);
+      applyImportedText(clipText);
     } catch {
+      setImportOpen(true);
       onError(t('new_session.api_provider_import_error'));
+      setTimeout(() => importTextareaRef.current?.focus(), 0);
     }
   };
 
@@ -229,6 +270,10 @@ export function CcPresetEditorPanel({
 
   const displayError = formatPresetError(t, error);
   const isOpenAi = draft.authType === 'openai';
+  const activeProtocol: CcPresetProtocol = isOpenAi
+    ? (draft.wireApi === 'responses' ? 'openai_responses' : 'openai_compatible')
+    : 'anthropic';
+  const headerRows = draft.httpHeaders ?? [];
   const normalizedDraftName = draft.name.trim() ? normalizeCcPresetName(draft.name) : '';
 
   const textFields = [
@@ -288,25 +333,35 @@ export function CcPresetEditorPanel({
           {t('ccPreset.protocolLabel')}
         </div>
         <div class="cc-preset-protocol-group">
-          <label class={`cc-preset-protocol-pill${draft.authType === 'anthropic' ? ' is-active' : ''}`}>
+          <label class={`cc-preset-protocol-pill${activeProtocol === 'anthropic' ? ' is-active' : ''}`}>
             <input
               type="radio"
               name={radioName}
               value="anthropic"
-              checked={draft.authType === 'anthropic'}
+              checked={activeProtocol === 'anthropic'}
               onChange={() => handleProtocolChange('anthropic')}
             />
             {t('ccPreset.protocolAnthropic')}
           </label>
-          <label class={`cc-preset-protocol-pill${draft.authType === 'openai' ? ' is-active' : ''}`}>
+          <label class={`cc-preset-protocol-pill${activeProtocol === 'openai_compatible' ? ' is-active' : ''}`}>
             <input
               type="radio"
               name={radioName}
-              value="openai"
-              checked={draft.authType === 'openai'}
-              onChange={() => handleProtocolChange('openai')}
+              value="openai_compatible"
+              checked={activeProtocol === 'openai_compatible'}
+              onChange={() => handleProtocolChange('openai_compatible')}
             />
             {t('ccPreset.protocolOpenAi')}
+          </label>
+          <label class={`cc-preset-protocol-pill${activeProtocol === 'openai_responses' ? ' is-active' : ''}`}>
+            <input
+              type="radio"
+              name={radioName}
+              value="openai_responses"
+              checked={activeProtocol === 'openai_responses'}
+              onChange={() => handleProtocolChange('openai_responses')}
+            />
+            {t('ccPreset.protocolResponses')}
           </label>
         </div>
       </div>
@@ -326,6 +381,19 @@ export function CcPresetEditorPanel({
           />
         </div>
       ))}
+
+      <div class="cc-preset-field">
+        <div class="cc-preset-field-label">
+          <span>{t('ccPreset.modelCatalogUrlLabel')}</span>
+        </div>
+        <input
+          class="cc-preset-input"
+          type="text"
+          placeholder={t('ccPreset.modelCatalogUrlPlaceholder')}
+          value={draft.modelCatalogUrl ?? ''}
+          onInput={(e) => setField('modelCatalogUrl', (e.target as HTMLInputElement).value)}
+        />
+      </div>
 
       {draft.availableModels.length > 0 && (
         <div class="cc-preset-field">
@@ -376,6 +444,60 @@ export function CcPresetEditorPanel({
             onInput={(e) => setField('contextWindow', (e.target as HTMLInputElement).value)}
           />
         </div>
+      </div>
+
+      <div class="cc-preset-env-section">
+        <div class="cc-preset-env-header">
+          <span class="cc-preset-field-label">
+            {t('ccPreset.httpHeadersLabel')}
+          </span>
+          <button
+            type="button"
+            class="cc-preset-add-env-btn"
+            onClick={() => setField('httpHeaders', [...headerRows, { key: '', value: '' }])}
+          >
+            {t('ccPreset.addHttpHeader')}
+          </button>
+        </div>
+        {headerRows.length > 0 && (
+          <div class="cc-preset-header-list">
+            {headerRows.map((item, idx) => (
+              <div key={idx} class="cc-preset-header-row">
+                <input
+                  class="cc-preset-input cc-preset-header-key-input"
+                  type="text"
+                  placeholder={t('ccPreset.httpHeaderKeyPlaceholder')}
+                  value={item.key}
+                  onInput={(e) => {
+                    const updated = [...headerRows];
+                    updated[idx] = { ...updated[idx]!, key: (e.target as HTMLInputElement).value };
+                    setField('httpHeaders', updated);
+                  }}
+                />
+                <input
+                  class="cc-preset-input cc-preset-header-val-input"
+                  type="text"
+                  autocomplete="off"
+                  placeholder={t('ccPreset.httpHeaderValuePlaceholder')}
+                  value={item.value}
+                  onInput={(e) => {
+                    const updated = [...headerRows];
+                    updated[idx] = { ...updated[idx]!, value: (e.target as HTMLInputElement).value };
+                    setField('httpHeaders', updated);
+                  }}
+                />
+                <button
+                  type="button"
+                  class="cc-preset-env-remove-btn"
+                  aria-label="Remove HTTP header"
+                  onClick={() => setField('httpHeaders', headerRows.filter((_, j) => j !== idx))}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div class="cc-preset-env-section">
@@ -461,7 +583,7 @@ export function CcPresetEditorPanel({
         <button
           type="button"
           class="cc-preset-btn cc-preset-btn-secondary"
-          onClick={() => { void handleImport(); }}
+          onClick={handleToggleImport}
         >
           {t('new_session.api_provider_import_json')}
         </button>
@@ -487,6 +609,50 @@ export function CcPresetEditorPanel({
         )}
       </div>
 
+      {importOpen && (
+        <div data-testid="cc-preset-import-panel" class="cc-preset-import-panel">
+          <div class="cc-preset-field-label">
+            {t('ccPreset.importLabel')}
+          </div>
+          <textarea
+            ref={importTextareaRef}
+            data-testid="cc-preset-import-textarea"
+            class="cc-preset-textarea cc-preset-import-textarea"
+            rows={5}
+            placeholder={t('ccPreset.importPlaceholder')}
+            value={importText}
+            onInput={(e) => setImportText((e.target as HTMLTextAreaElement).value)}
+          />
+          <div class="cc-preset-import-actions">
+            <button
+              type="button"
+              class="cc-preset-btn cc-preset-btn-primary"
+              disabled={!importText.trim()}
+              onClick={() => { applyImportedText(importText); }}
+            >
+              {t('ccPreset.importParseButton')}
+            </button>
+            <button
+              type="button"
+              class="cc-preset-btn cc-preset-btn-secondary"
+              onClick={() => { void handleImportFromClipboard(); }}
+            >
+              {t('ccPreset.importClipboardButton')}
+            </button>
+            <button
+              type="button"
+              class="cc-preset-btn cc-preset-btn-ghost"
+              onClick={() => {
+                setImportOpen(false);
+                setImportText('');
+              }}
+            >
+              {t('common.cancel')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {presets.length > 0 ? (
         <div class="cc-preset-saved-section">
           {!compact && (
@@ -508,7 +674,9 @@ export function CcPresetEditorPanel({
                   <div class="cc-preset-row-main">
                     <span class="cc-preset-row-name">{preset.name}</span>
                     <span class="cc-preset-row-proto">
-                      {preset.authType === 'openai' ? 'OpenAI' : 'Anthropic'}
+                      {preset.authType === 'openai'
+                        ? (preset.wireApi === 'responses' ? 'OpenAI Responses' : 'OpenAI')
+                        : 'Anthropic'}
                     </span>
                     {effectiveModel && (
                       <span class="cc-preset-row-model">{effectiveModel}</span>

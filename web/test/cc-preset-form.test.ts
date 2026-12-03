@@ -118,4 +118,49 @@ describe('CC preset form', () => {
       }).initMessage,
     ).toBe('Custom boot instruction');
   });
+
+  it('round-trips OpenAI Responses wireApi, custom httpHeaders, modelCatalogUrl, and Codex TOML imports cleanly', async () => {
+    const {
+      buildCcPresetFromDraft,
+      createCcPresetDraftFromImport,
+      createCcPresetDraftFromPreset,
+      validateDraftHttpHeaders,
+    } = await import('../src/components/cc-preset-form.js');
+    const { parseProviderConfigImport } = await import('../../shared/provider-config-import.js');
+
+    const imported = parseProviderConfigImport(`
+model_provider = "Relay"
+model = "gpt-5.4"
+
+[model_providers.Relay]
+name = "Relay"
+base_url = "https://relay.example.com/v1"
+model_catalog_url = "https://relay.example.com/custom/models"
+wire_api = "responses"
+experimental_bearer_token = "sk-relay-toml"
+http_headers = { "X-Client" = "imcodes" }
+`);
+
+    const draft = createCcPresetDraftFromImport(imported);
+    expect(draft.authType).toBe('openai');
+    expect(draft.wireApi).toBe('responses');
+    expect(draft.baseUrl).toBe('https://relay.example.com/v1');
+    expect(draft.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(draft.token).toBe('sk-relay-toml');
+    expect(draft.model).toBe('gpt-5.4');
+    expect(draft.httpHeaders).toEqual([{ key: 'X-Client', value: 'imcodes' }]);
+
+    const preset = buildCcPresetFromDraft(draft);
+    expect(preset.wireApi).toBe('responses');
+    expect(preset.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(preset.httpHeaders).toEqual({ 'X-Client': 'imcodes' });
+
+    const reloadedDraft = createCcPresetDraftFromPreset(preset);
+    expect(reloadedDraft.wireApi).toBe('responses');
+    expect(reloadedDraft.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(reloadedDraft.httpHeaders).toEqual([{ key: 'X-Client', value: 'imcodes' }]);
+
+    expect(validateDraftHttpHeaders([{ key: 'Host', value: 'evil.com' }])).toMatch(/Forbidden HTTP header/i);
+    expect(validateDraftHttpHeaders([{ key: 'X-Ok', value: 'val' }])).toBeNull();
+  });
 });

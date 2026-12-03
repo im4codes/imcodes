@@ -63,6 +63,8 @@ export type CcPresetTransportMode =
   | 'claude-cli-preset';
 
 export type CcPresetAuthType = 'anthropic' | 'openai';
+export type CcPresetWireApi = 'chat' | 'responses';
+export type CcPresetProtocol = 'anthropic' | 'openai_compatible' | 'openai_responses';
 
 export interface CcPresetModelInfo {
   id: string;
@@ -76,10 +78,76 @@ export interface CcPreset {
   initMessage?: string;
   transportMode?: CcPresetTransportMode;
   authType?: CcPresetAuthType;
+  wireApi?: CcPresetWireApi;
+  httpHeaders?: Record<string, string>;
+  modelCatalogUrl?: string;
   availableModels?: CcPresetModelInfo[];
   defaultModel?: string;
   lastDiscoveredAt?: number;
   modelDiscoveryError?: string;
+}
+
+const FORBIDDEN_CC_PRESET_HEADERS = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'upgrade',
+]);
+
+const VALID_HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const UNSAFE_HTTP_HEADER_VALUE_RE = /[\r\n\0]/;
+
+export function validateHttpHeaderEntry(name: string, value: string): string | null {
+  const trimmedName = name.trim();
+  if (!trimmedName) return 'HTTP header name cannot be empty';
+  if (!VALID_HTTP_HEADER_NAME_RE.test(trimmedName)) {
+    return `Invalid HTTP header name "${trimmedName}"`;
+  }
+  if (FORBIDDEN_CC_PRESET_HEADERS.has(trimmedName.toLowerCase())) {
+    return `Forbidden HTTP header "${trimmedName.toLowerCase()}"`;
+  }
+  if (UNSAFE_HTTP_HEADER_VALUE_RE.test(value)) {
+    return `HTTP header "${trimmedName}" value contains forbidden control characters`;
+  }
+  return null;
+}
+
+export function sanitizeCcPresetHttpHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  const seenLower = new Set<string>();
+  for (const [rawKey, rawVal] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof rawVal !== 'string') continue;
+    const key = rawKey.trim();
+    if (!key || validateHttpHeaderEntry(key, rawVal) !== null) continue;
+    const lower = key.toLowerCase();
+    if (seenLower.has(lower)) {
+      for (const existingKey of Object.keys(out)) {
+        if (existingKey.toLowerCase() === lower) delete out[existingKey];
+      }
+    }
+    seenLower.add(lower);
+    out[key] = rawVal.trim();
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function normalizeCcPresetModelCatalogUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return trimmed;
+  } catch {
+    return undefined;
+  }
 }
 
 export const DEFAULT_CC_PRESET_CONTEXT_WINDOW = 1_000_000;
@@ -127,8 +195,21 @@ export function inferCcPresetAuthType(
   return preset.authType ?? (preset.env['OPENAI_BASE_URL'] && !preset.env['ANTHROPIC_BASE_URL'] ? 'openai' : 'anthropic');
 }
 
-export function piAiApiForCcPresetAuthType(authType?: CcPresetAuthType): 'anthropic-messages' | 'openai-completions' {
-  return authType === 'openai' ? 'openai-completions' : 'anthropic-messages';
+export function inferCcPresetProtocol(
+  preset: Pick<CcPreset, 'env'> & Partial<Pick<CcPreset, 'authType' | 'wireApi'>>,
+): CcPresetProtocol {
+  if (inferCcPresetAuthType(preset) === 'anthropic') return 'anthropic';
+  return preset.wireApi === 'responses' ? 'openai_responses' : 'openai_compatible';
+}
+
+export function piAiApiForCcPresetAuthType(
+  authType?: CcPresetAuthType,
+  wireApi?: CcPresetWireApi,
+): 'anthropic-messages' | 'openai-completions' | 'openai-responses' {
+  if (authType === 'openai') {
+    return wireApi === 'responses' ? 'openai-responses' : 'openai-completions';
+  }
+  return 'anthropic-messages';
 }
 
 export function mergeCcPresetModelIds(primaryModel?: string, availableModels?: readonly string[]): string[] {

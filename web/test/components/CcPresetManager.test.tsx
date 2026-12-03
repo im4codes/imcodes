@@ -414,26 +414,31 @@ describe('CcPresetManagerDialog', () => {
     expect(container.querySelector('.cc-preset-editor.cc-preset-editor-standalone')).not.toBeNull();
     expect(container.querySelector('.cc-preset-field-row-2col')).not.toBeNull();
 
-    // Default Anthropic protocol pill is active and shows ANTHROPIC_* env key chips
+    // Default Anthropic protocol pill is active among 3 options and shows ANTHROPIC_* env key chips
     const pills = Array.from(container.querySelectorAll('.cc-preset-protocol-pill'));
-    expect(pills).toHaveLength(2);
+    expect(pills).toHaveLength(3);
     expect(pills[0].classList.contains('is-active')).toBe(true);
     expect(pills[1].classList.contains('is-active')).toBe(false);
+    expect(pills[2].classList.contains('is-active')).toBe(false);
     expect(Array.from(container.querySelectorAll('.cc-preset-env-key')).map((el) => el.textContent)).toEqual([
       'ANTHROPIC_BASE_URL',
       'ANTHROPIC_API_KEY',
       'ANTHROPIC_MODEL',
     ]);
 
-    // Switching to OpenAI updates active pill and env key chips
+    // Switching to OpenAI Compatible and OpenAI Responses updates active pill cleanly
     fireEvent.click(screen.getByLabelText('ccPreset.protocolOpenAi'));
     expect(pills[0].classList.contains('is-active')).toBe(false);
     expect(pills[1].classList.contains('is-active')).toBe(true);
+    expect(pills[2].classList.contains('is-active')).toBe(false);
     expect(Array.from(container.querySelectorAll('.cc-preset-env-key')).map((el) => el.textContent)).toEqual([
       'OPENAI_BASE_URL',
       'OPENAI_API_KEY',
       'OPENAI_MODEL',
     ]);
+    fireEvent.click(screen.getByLabelText('ccPreset.protocolResponses'));
+    expect(pills[1].classList.contains('is-active')).toBe(false);
+    expect(pills[2].classList.contains('is-active')).toBe(true);
 
     // Context window badge renders formatted size (e.g. 200K)
     fireEvent.input(screen.getByPlaceholderText('1000000'), { target: { value: '200000' } });
@@ -492,5 +497,81 @@ describe('CcPresetManagerDialog', () => {
       'ANTHROPIC_AUTH_TOKEN',
       'ANTHROPIC_MODEL',
     ]);
+  });
+
+  it('supports inline Codex config.toml paste import, custom HTTP headers, OpenAI Responses protocol, and clipboard fallback', async () => {
+    const ws = makeWs(true);
+    const { container } = render(<CcPresetManagerDialog ws={ws} onClose={() => {}} />);
+    const listCall = ws.send.mock.calls.find((call: any[]) => call[0]?.type === CC_PRESET_MSG.LIST)![0];
+    act(() => {
+      ws.emit({ type: CC_PRESET_MSG.LIST_RESPONSE, requestId: listCall.requestId, presets: [], version: 'v1' });
+    });
+
+    // Open inline import panel
+    fireEvent.click(screen.getByRole('button', { name: 'new_session.api_provider_import_json' }));
+    const importTextarea = screen.getByTestId('cc-preset-import-textarea') as HTMLTextAreaElement;
+
+    // Paste Codex config.toml directly
+    fireEvent.input(importTextarea, {
+      target: {
+        value: `
+model_provider = "OpenAI"
+model = "gpt-5.4"
+
+[model_providers.OpenAI]
+name = "MyResponses"
+base_url = "https://relay.example.com/v1"
+model_catalog_url = "https://relay.example.com/models"
+wire_api = "responses"
+experimental_bearer_token = "sk-toml-secret"
+http_headers = { "X-Relay-Client" = "imcodes" }
+`,
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'ccPreset.importParseButton' }));
+
+    // Import panel closes and all fields + OpenAI Responses + HTTP headers are populated
+    expect(screen.queryByTestId('cc-preset-import-panel')).toBeNull();
+    expect((screen.getByPlaceholderText('ccPreset.namePlaceholder') as HTMLInputElement).value).toBe('MyResponses');
+    expect((screen.getByPlaceholderText('ccPreset.modelCatalogUrlPlaceholder') as HTMLInputElement).value).toBe('https://relay.example.com/models');
+    expect((screen.getByPlaceholderText('ccPreset.apiKeyPlaceholder') as HTMLInputElement).value).toBe('sk-toml-secret');
+    expect((screen.getByPlaceholderText('ccPreset.httpHeaderKeyPlaceholder') as HTMLInputElement).value).toBe('X-Relay-Client');
+    expect((screen.getByPlaceholderText('ccPreset.httpHeaderValuePlaceholder') as HTMLInputElement).value).toBe('imcodes');
+    const pills = Array.from(container.querySelectorAll('.cc-preset-protocol-pill'));
+    expect(pills[2].classList.contains('is-active')).toBe(true);
+
+    // Save and verify wireApi, httpHeaders, and modelCatalogUrl are persisted
+    fireEvent.click(screen.getByRole('button', { name: 'ccPreset.savePresetButton' }));
+    const saveCall = ws.send.mock.calls.find((call: any[]) => call[0]?.type === CC_PRESET_MSG.SAVE)![0];
+    expect(saveCall.presets[0]).toMatchObject({
+      name: 'MyResponses',
+      authType: 'openai',
+      wireApi: 'responses',
+      modelCatalogUrl: 'https://relay.example.com/models',
+      httpHeaders: { 'X-Relay-Client': 'imcodes' },
+      env: expect.objectContaining({
+        OPENAI_BASE_URL: 'https://relay.example.com/v1',
+        OPENAI_API_KEY: 'sk-toml-secret',
+        OPENAI_MODEL: 'gpt-5.4',
+      }),
+    });
+
+    ws.emit({ type: CC_PRESET_MSG.SAVE_RESPONSE, requestId: saveCall.requestId, ok: true, presets: saveCall.presets, version: 'v2' });
+    await waitFor(() => {
+      const row = container.querySelector('[data-cc-preset-row="MyResponses"]');
+      expect(row?.querySelector('.cc-preset-row-proto')?.textContent).toBe('OpenAI Responses');
+    });
+
+    // Clipboard error keeps inline import box available and surfaces error cleanly
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText: vi.fn().mockRejectedValue(new Error('Permission denied')) },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'new_session.api_provider_import_json' }));
+    fireEvent.click(screen.getByRole('button', { name: 'ccPreset.importClipboardButton' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('new_session.api_provider_import_error');
+    });
+    expect(screen.getByTestId('cc-preset-import-panel')).toBeDefined();
   });
 });
