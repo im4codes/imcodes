@@ -56,10 +56,10 @@ async function withAutoBootstrapLock<T>(lockKey: string, fn: () => Promise<T>): 
   }
 }
 
-function findExistingOpenSubSessionForParent(
+function listOpenSubSessionsForParent(
   subSessions: SubSessionRow[],
   parentSession: string,
-): SubSessionRow | null {
+): SubSessionRow[] {
   const bySessionName = new Map<string, SubSessionRow>();
   const byId = new Map<string, SubSessionRow>();
   for (const sub of subSessions) {
@@ -81,9 +81,7 @@ function findExistingOpenSubSessionForParent(
     }
     return false;
   };
-  const matching = subSessions.filter((sub) => !sub.closed_at && isUnderParent(sub));
-  if (matching.length === 0) return null;
-  return matching.find((sub) => sub.type === 'shell') ?? matching[0]!;
+  return subSessions.filter((sub) => !sub.closed_at && isUnderParent(sub));
 }
 
 subSessionRoutes.use('/*', requireAuth());
@@ -396,9 +394,10 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
     return withAutoBootstrapLock(lockKey, async () => {
       const existingList = (await getSubSessionsByServer(c.env.DB, serverId, { includeExecutionClones: false })) ?? [];
       const bridge = WsBridge.get(serverId);
+      const matchingForParent = listOpenSubSessionsForParent(existingList, effectiveParentSession);
       const cleanedIds = new Set<string>();
-      for (const candidate of existingList) {
-        if (candidate.closed_at == null && bridge.isPendingExpiredAutoBootstrapCleanup?.(candidate.id)) {
+      for (const candidate of matchingForParent) {
+        if (bridge.isPendingExpiredAutoBootstrapCleanup?.(candidate.id)) {
           try {
             await deleteSubSession(c.env.DB, candidate.id, serverId);
             bridge.clearPendingExpiredAutoBootstrapCleanup?.(candidate.id);
@@ -409,10 +408,10 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
           }
         }
       }
-      const remainingList = cleanedIds.size > 0
-        ? existingList.filter((row) => !cleanedIds.has(row.id))
-        : existingList;
-      const existing = findExistingOpenSubSessionForParent(remainingList, effectiveParentSession);
+      const remainingForParent = cleanedIds.size > 0
+        ? matchingForParent.filter((row) => !cleanedIds.has(row.id))
+        : matchingForParent;
+      const existing = remainingForParent.find((sub) => sub.type === 'shell') ?? remainingForParent[0] ?? null;
       if (existing) {
         if (bridge.hasQueuedAutoBootstrapStart?.(existing.id)) {
           return c.json({

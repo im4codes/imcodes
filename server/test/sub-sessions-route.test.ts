@@ -878,4 +878,68 @@ describe('sub-session routes', () => {
     expect(clearPendingExpiredCleanupMock).toHaveBeenCalledWith('expstale1');
     expect(createSubSessionMock).toHaveBeenCalledTimes(1);
   });
+
+  it('isolates pending expired cleanup failures between two parent sessions on the same server', async () => {
+    const { getSubSessionsByServer, deleteSubSession } = await import('../src/db/queries.js');
+    const staleB = {
+      id: 'exp_parent_b',
+      server_id: 'srv1',
+      type: 'shell',
+      shell_bin: '/bin/bash',
+      parent_session: 'deck_parent_B',
+      closed_at: null,
+    } as any;
+    const reusableA = {
+      id: 'open_parent_a',
+      server_id: 'srv1',
+      type: 'shell',
+      shell_bin: '/bin/bash',
+      parent_session: 'deck_parent_A',
+      closed_at: null,
+    } as any;
+    const dbRows: any[] = [staleB];
+    vi.mocked(getSubSessionsByServer).mockImplementation(async () => [...dbRows]);
+    isPendingExpiredCleanupMock.mockImplementation((id: string) => id === 'exp_parent_b');
+    vi.mocked(deleteSubSession).mockRejectedValue(new Error('delete_B_failed'));
+    sendToDaemonMock.mockReturnValue(true);
+
+    // 1. Parent A has no open sub-session: creates fresh Sh1 even though Parent B has a failing expired placeholder
+    const createResA = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_parent_A',
+        auto_bootstrap: true,
+      }),
+    });
+    expect(createResA.status).toBe(201);
+    const createBodyA = await createResA.json() as any;
+    expect(createBodyA.startDisposition).toBe('dispatched');
+    expect(deleteSubSession).not.toHaveBeenCalled();
+
+    // 2. Parent A already has an open sub-session: reuses it cleanly while Parent B's placeholder still fails delete
+    dbRows.push(reusableA);
+    const reuseResA = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_parent_A',
+        auto_bootstrap: true,
+      }),
+    });
+    expect(reuseResA.status).toBe(200);
+    const reuseBodyA = await reuseResA.json() as any;
+    expect(reuseBodyA).toMatchObject({
+      id: 'open_parent_a',
+      reused: true,
+      startDisposition: 'reused',
+    });
+    expect(deleteSubSession).not.toHaveBeenCalled();
+  });
 });

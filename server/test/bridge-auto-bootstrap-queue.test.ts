@@ -515,4 +515,59 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
     expect(crossRows.has('subcross')).toBe(false);
     expect(crossBridge.isPendingExpiredAutoBootstrapCleanup('subcross')).toBe(false);
   });
+
+  it('delivers queued auto-bootstrap start once on replacement connection when daemon socket is replaced during row lookup', async () => {
+    const subRows = new Map<string, { id: string; closed_at: number | null } | null>([
+      ['subhandoff', { id: 'subhandoff', closed_at: null }],
+    ]);
+    let resolveSlowLookup!: (row: { id: string; closed_at: number | null } | null) => void;
+    let slowLookupCount = 0;
+    const db = createDb(subRows, async (id) => {
+      if (id === 'subhandoff') {
+        slowLookupCount += 1;
+        if (slowLookupCount === 1) {
+          return await new Promise<{ id: string; closed_at: number | null } | null>((resolve) => {
+            resolveSlowLookup = resolve;
+          });
+        }
+      }
+      return undefined;
+    });
+    const bridge = WsBridge.get(serverId);
+    expect(bridge.dispatchAutoBootstrapSubSessionStart({
+      id: 'subhandoff',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+    }, { db: db as never })).toBe('queued');
+
+    // Old daemon connection pops queued start and blocks on slow DB lookup
+    const daemonWs1 = new MockWs();
+    bridge.handleDaemonConnection(daemonWs1 as never, db as never, {} as never);
+    daemonWs1.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'secret-token' }));
+    await flushAsync();
+    expect(slowLookupCount).toBe(1);
+
+    // Rapid replacement daemon connection authenticates and finishes empty replay BEFORE slow lookup finishes
+    const daemonWs2 = new MockWs();
+    bridge.handleDaemonConnection(daemonWs2 as never, db as never, {} as never);
+    daemonWs2.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'secret-token' }));
+    await flushAsync();
+    expect(daemonWs2.sent.map((raw) => JSON.parse(String(raw))).filter((m) => m.type === 'subsession.start')).toHaveLength(0);
+
+    // Old connection's slow DB lookup now resolves after daemonWs2 already authenticated -> hands off and wakes daemonWs2
+    resolveSlowLookup({ id: 'subhandoff', closed_at: null });
+    await flushAsync();
+    expect(daemonWs1.sent.map((raw) => JSON.parse(String(raw))).filter((m) => m.type === 'subsession.start')).toHaveLength(0);
+
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    await flushAsync();
+
+    expect(slowLookupCount).toBe(2);
+    const startFrames2 = daemonWs2.sent
+      .map((raw) => JSON.parse(String(raw)))
+      .filter((m) => m.type === 'subsession.start' && m.id === 'subhandoff');
+    expect(startFrames2).toHaveLength(1);
+    expect(bridge.hasQueuedAutoBootstrapStart('subhandoff')).toBe(false);
+  });
 });

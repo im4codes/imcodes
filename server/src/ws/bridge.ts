@@ -6672,6 +6672,7 @@ export class WsBridge {
             : null;
         }
         this.resetLegacyUpgradeRescueForGeneration(connectionGeneration);
+        this.clearAutoBootstrapVerifyRetryTimer();
         this.authenticated = true;
         this.daemonAuthenticatedAt = Date.now();
         defaultPortForwardRouter.onDaemonConnected(this.serverId, connectionGeneration);
@@ -6858,6 +6859,7 @@ export class WsBridge {
           queuedAt: entry.queuedAt,
         }));
         this.deferredAutoBootstrapStarts.clear();
+        this.clearAutoBootstrapVerifyRetryTimer();
         const replayNow = Date.now();
         let staleDropped = 0;
         const replayedSubSessionStartIds = new Set<string>();
@@ -15181,6 +15183,35 @@ export class WsBridge {
     }
   }
 
+  private enqueueDeferredAutoBootstrapStartAndWake(subId: string, message: string, queuedAt: number): void {
+    if (
+      this.cancelledAutoBootstrapIds.has(subId)
+      || this.hasRecentDeliveredAutoBootstrapStart(subId)
+    ) {
+      return;
+    }
+    if (Date.now() - queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+      this.pendingExpiredAutoBootstrapCleanupIds.add(subId);
+      return;
+    }
+    if (!this.deferredAutoBootstrapStarts.has(subId)) {
+      this.deferredAutoBootstrapStarts.set(subId, { message, queuedAt });
+    }
+    this.wakeDeferredAutoBootstrapVerification();
+  }
+
+  private wakeDeferredAutoBootstrapVerification(): void {
+    if (
+      this.deferredAutoBootstrapStarts.size > 0
+      && this.daemonWs
+      && this.authenticated
+      && this.daemonWs.readyState === WebSocket.OPEN
+      && this.db
+    ) {
+      this.scheduleAutoBootstrapVerifyRetry(this.daemonWs, this.db);
+    }
+  }
+
   private scheduleAutoBootstrapVerifyRetry(ws: WebSocket, db: Database): void {
     if (this.autoBootstrapVerifyRetryTimer || this.deferredAutoBootstrapStarts.size === 0) return;
     if (this.daemonWs !== ws || !this.authenticated || ws.readyState !== WebSocket.OPEN) return;
@@ -15315,12 +15346,12 @@ export class WsBridge {
       for (let j = startIndex; j < entries.length; j += 1) {
         const rem = entries[j]!;
         settleVerifyingEntry(j);
-        if (this.cancelledAutoBootstrapIds.has(rem.subId)) continue;
+        if (this.cancelledAutoBootstrapIds.has(rem.subId) || this.hasRecentDeliveredAutoBootstrapStart(rem.subId)) continue;
         if (Date.now() - rem.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
           this.pendingExpiredAutoBootstrapCleanupIds.add(rem.subId);
           expiredRemainder.push(rem.subId);
-        } else if (!this.deferredAutoBootstrapStarts.has(rem.subId)) {
-          this.deferredAutoBootstrapStarts.set(rem.subId, { message: rem.message, queuedAt: rem.queuedAt });
+        } else {
+          this.enqueueDeferredAutoBootstrapStartAndWake(rem.subId, rem.message, rem.queuedAt);
         }
       }
       for (const subId of expiredRemainder) {
@@ -15358,7 +15389,7 @@ export class WsBridge {
             if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
               await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
             } else {
-              this.deferredAutoBootstrapStarts.set(entry.subId, { message: entry.message, queuedAt: entry.queuedAt });
+              this.enqueueDeferredAutoBootstrapStartAndWake(entry.subId, entry.message, entry.queuedAt);
             }
           }
           continue;
@@ -15397,7 +15428,7 @@ export class WsBridge {
             if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
               await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
             } else {
-              this.deferredAutoBootstrapStarts.set(entry.subId, { message: entry.message, queuedAt: entry.queuedAt });
+              this.enqueueDeferredAutoBootstrapStartAndWake(entry.subId, entry.message, entry.queuedAt);
             }
           }
         }
@@ -15410,6 +15441,7 @@ export class WsBridge {
       for (const index of [...unsettledIndexes]) {
         settleVerifyingEntry(index);
       }
+      this.wakeDeferredAutoBootstrapVerification();
       this.maybeCleanup();
     }
   }
@@ -15493,10 +15525,9 @@ export class WsBridge {
       ...(sub.parentSession ? { parentSession: sub.parentSession } : {}),
     });
     if (!this.hasQueuedAutoBootstrapStart(sub.id) && !this.hasRecentDeliveredAutoBootstrapStart(sub.id)) {
-      this.deferredAutoBootstrapStarts.set(sub.id, { message: payload, queuedAt: Date.now() });
-    }
-    if (this.daemonWs && this.authenticated && this.daemonWs.readyState === WebSocket.OPEN && this.db) {
-      this.scheduleAutoBootstrapVerifyRetry(this.daemonWs, this.db);
+      this.enqueueDeferredAutoBootstrapStartAndWake(sub.id, payload, Date.now());
+    } else {
+      this.wakeDeferredAutoBootstrapVerification();
     }
   }
 
