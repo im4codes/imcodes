@@ -42,7 +42,7 @@ import { runExclusive } from '../util/keyed-mutex.js';
 import logger from '../util/logger.js';
 import { randomUUID } from 'node:crypto';
 import { hasAuditedPairChecklistItem, parseTaskPairChecklist, taskPairChecklistCounts, updateTaskPairChecklist } from '../../shared/task-pair-checklist.js';
-import { isTerminalTaskPairStatus, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
+import { isTerminalTaskPairStatus, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
 import { TASK_PAIR_WORKSPACE_PICK_GUIDANCE, taskPairWorkspaceCreateNote } from '../../shared/task-pair-workspace.js';
 import { Cron } from 'croner';
 import { z } from 'zod';
@@ -2373,10 +2373,55 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     verb: 'DONE' | 'CANCEL' | 'REASSIGN' | 'NEXT_ROUND' | 'PASS' | 'REWORK',
     attrs: Record<string, string>,
     idempotencyKey?: string,
+    pair?: StoredTaskPair,
   ): string => {
+    const explicitKey = idempotencyKey?.trim();
+    if (explicitKey) {
+      return `mcp:pair-${verb.toLowerCase()}:${project}:${taskId}:${explicitKey}`;
+    }
     const stableAttrs = Object.entries(attrs).sort(([left], [right]) => left.localeCompare(right));
-    const key = idempotencyKey?.trim() || JSON.stringify(stableAttrs);
-    return `mcp:pair-${verb.toLowerCase()}:${project}:${taskId}:${key}`;
+    const state = pair?.state;
+    const deliveryRound = state ? taskPairDeliveryRound(state) : 1;
+    const round = state?.round ?? 0;
+    if (verb === 'PASS' || verb === 'REWORK') {
+      const material = state?.material;
+      const materialScope = material
+        ? {
+            ...(material.worktree ? { worktree: material.worktree } : {}),
+            ...(material.head ? { head: material.head } : {}),
+            ...(material.base ? { base: material.base } : {}),
+            ...(material.path ? { path: material.path } : {}),
+            ...(material.files ? { files: material.files } : {}),
+            ...(material.report ? { report: true } : {}),
+          }
+        : null;
+      return `mcp:pair-${verb.toLowerCase()}:${project}:${taskId}:${JSON.stringify({
+        deliveryRound,
+        round,
+        material: materialScope,
+        attrs: stableAttrs,
+      })}`;
+    }
+    if (verb === 'NEXT_ROUND') {
+      // NEXT_ROUND increments deliveryRound and clears material/passRound while keeping round unchanged until the next READY_FOR_AUDIT.
+      const effectiveDeliveryRound = state && state.status !== 'passed'
+        && deliveryRound > 1 && !state.material && state.passRound === undefined
+        ? deliveryRound - 1
+        : deliveryRound;
+      return `mcp:pair-${verb.toLowerCase()}:${project}:${taskId}:${JSON.stringify({
+        deliveryRound: effectiveDeliveryRound,
+        round,
+        attrs: stableAttrs,
+      })}`;
+    }
+    if (verb === 'REASSIGN') {
+      return `mcp:pair-${verb.toLowerCase()}:${project}:${taskId}:${JSON.stringify({
+        deliveryRound,
+        round,
+        attrs: stableAttrs,
+      })}`;
+    }
+    return `mcp:pair-${verb.toLowerCase()}:${project}:${taskId}:${JSON.stringify(stableAttrs)}`;
   };
   const applyStructuredPairLifecycle = async (input: {
     project: string;
@@ -2393,7 +2438,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     if (!stored) return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'task pair not found');
     const authorization = input.authorize(stored);
     if (authorization) return authorization;
-    const eventId = structuredPairLifecycleEventId(input.project, input.taskId, input.verb, input.attrs, input.idempotencyKey);
+    const eventId = structuredPairLifecycleEventId(input.project, input.taskId, input.verb, input.attrs, input.idempotencyKey, stored);
     const replay = store.hasEvent(eventId);
     captureTaskPairCallerAuthority(input.project, input.taskId, caller.sessionName, { caller });
     const transition = taskPairService.applyMarker({
@@ -4506,13 +4551,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (dest) attrs.dest = dest;
       if (integration) attrs.integration = integration;
       const verb = action === MEMORY_MCP_PAIR_CLOSE_ACTIONS[0] ? 'DONE' as const : 'CANCEL' as const;
-      const eventKey = idempotencyKey?.trim() || JSON.stringify(Object.entries(attrs).sort());
       const dismissesDoneIntegration = stored.state.status === 'done' && integration === 'dismiss';
       if (stored.state.status === 'done' && action === MEMORY_MCP_PAIR_CLOSE_ACTIONS[0] && !integration && !output && !dest) {
         if (stored.state.brain !== caller.sessionName) return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_close requires the pair Brain');
         return { status: 'ok', taskId, state: stored.state.status, effect: 'noop', idempotentReplay: true };
       }
-      if (isTerminalTaskPairStatus(stored.state.status) && !dismissesDoneIntegration && !getTaskPairStore().hasEvent(`mcp:pair-${verb.toLowerCase()}:${context.project}:${taskId}:${eventKey}`)) {
+      const closeEventId = structuredPairLifecycleEventId(context.project, taskId, verb, attrs, idempotencyKey, stored);
+      if (isTerminalTaskPairStatus(stored.state.status) && !dismissesDoneIntegration && !getTaskPairStore().hasEvent(closeEventId)) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `cannot ${action} terminal pair (${stored.state.status})`);
       }
       return applyStructuredPairLifecycle({
@@ -4537,7 +4582,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (Object.keys(attrs).length === 0) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'at least one role, model, or executionPool change is required');
       const stored = getTaskPairStore().getPair(context.project, taskId);
       const idempotencyKey = stringArg(args, 'idempotencyKey');
-      const replay = getTaskPairStore().hasEvent(structuredPairLifecycleEventId(context.project, taskId, 'REASSIGN', attrs, idempotencyKey));
+      const replay = getTaskPairStore().hasEvent(structuredPairLifecycleEventId(context.project, taskId, 'REASSIGN', attrs, idempotencyKey, stored));
       if (stored && isTerminalTaskPairStatus(stored.state.status) && !replay) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `cannot reassign terminal pair (${stored.state.status})`);
       // A named session must exist now and must not participate in another concurrent open pair.
       const namedProblems: ReturnType<typeof pairParticipantsNotLive> = [];
@@ -4578,7 +4623,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (note) attrs.note = note;
       const idempotencyKey = stringArg(args, 'idempotencyKey');
       const stored = getTaskPairStore().getPair(context.project, taskId);
-      const replay = getTaskPairStore().hasEvent(structuredPairLifecycleEventId(context.project, taskId, 'NEXT_ROUND', attrs, idempotencyKey));
+      const replay = getTaskPairStore().hasEvent(structuredPairLifecycleEventId(context.project, taskId, 'NEXT_ROUND', attrs, idempotencyKey, stored));
       if (stored && isTerminalTaskPairStatus(stored.state.status) && !replay) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `cannot open a round on terminal pair (${stored.state.status})`);
       return applyStructuredPairLifecycle({
         project: context.project, taskId, verb: 'NEXT_ROUND', attrs, idempotencyKey,
@@ -4644,13 +4689,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(reason ? { reason } : {}),
             }
           : undefined;
-      const verdictKey = stringArg(args, 'idempotencyKey')?.trim() || JSON.stringify(Object.entries(attrs).sort());
-      const verdictEventId = `mcp:pair-${verdict.toLowerCase()}:${context.project}:${taskId}:${verdictKey}`;
+      const idempotencyKey = stringArg(args, 'idempotencyKey');
+      const verdictEventId = structuredPairLifecycleEventId(context.project, taskId, verdict, attrs, idempotencyKey, stored);
       if ((stored.state.status !== 'in_audit' || !stored.state.material) && !getTaskPairStore().hasEvent(verdictEventId)) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'pair_verdict requires a material-backed in_audit round');
       }
       return applyStructuredPairLifecycle({
-        project: context.project, taskId, verb: verdict, attrs, idempotencyKey: stringArg(args, 'idempotencyKey'),
+        project: context.project, taskId, verb: verdict, attrs, idempotencyKey,
         ...(turnText ? { turnText } : {}),
         ...(structuredAuditDetails ? { structuredAuditDetails } : {}),
         authorize: (pair) => pair.state.auditor === caller.sessionName ? undefined : error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_verdict requires the assigned auditor'),
