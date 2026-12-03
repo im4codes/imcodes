@@ -1918,11 +1918,7 @@ export interface DbSubSession {
   parentRunId?: string;
 }
 
-/**
- * Coerce the `execution_clone_metadata` JSONB column (which the driver may hand
- * back as a parsed object OR a raw JSON string) into a plain record, or null.
- */
-function coerceExecutionCloneMetadata(
+function coerceJsonRecord(
   raw: Record<string, unknown> | string | null | undefined,
 ): Record<string, unknown> | null {
   if (raw == null) return null;
@@ -1938,6 +1934,22 @@ function coerceExecutionCloneMetadata(
   }
   if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
   return null;
+}
+
+/**
+ * Coerce the `execution_clone_metadata` JSONB column (which the driver may hand
+ * back as a parsed object OR a raw JSON string) into a plain record, or null.
+ */
+function coerceExecutionCloneMetadata(
+  raw: Record<string, unknown> | string | null | undefined,
+): Record<string, unknown> | null {
+  return coerceJsonRecord(raw);
+}
+
+export function coerceSubSessionTransportConfig(
+  raw: Record<string, unknown> | string | null | undefined,
+): Record<string, unknown> {
+  return coerceJsonRecord(raw) ?? {};
 }
 
 /**
@@ -2012,6 +2024,20 @@ export async function getSubSessionById(db: Database, id: string, serverId: stri
   );
 }
 
+export async function getSubSessionsByIds(
+  db: Database,
+  serverId: string,
+  ids: readonly string[],
+): Promise<DbSubSession[]> {
+  if (ids.length === 0) return [];
+  const uniqueIds = Array.from(new Set(ids));
+  const placeholders = uniqueIds.map((_, i) => `$${i + 2}`).join(', ');
+  return db.query<DbSubSession>(
+    `SELECT * FROM sub_sessions WHERE server_id = $1 AND id IN (${placeholders})`,
+    [serverId, ...uniqueIds],
+  );
+}
+
 export async function createSubSession(
   db: Database,
   id: string,
@@ -2033,41 +2059,68 @@ export async function createSubSession(
   effort: string | null = null,
   transportConfig: Record<string, unknown> | null = null,
   executionCloneMetadata: Record<string, unknown> | null = null,
+  opts?: { transportConfigVersion?: number | null },
 ): Promise<DbSubSession> {
   const now = Date.now();
+  const incomingVersion = typeof opts?.transportConfigVersion === 'number' && Number.isFinite(opts.transportConfigVersion)
+    ? opts.transportConfigVersion
+    : undefined;
   // Clone-aware identity upsert: when the INCOMING row is an execution clone
   // (its execution_clone_metadata.kind === 'execution_clone'), the runtime
   // identity columns are written from EXCLUDED (expected NULL) WITHOUT the
   // COALESCE fallback to the prior row — so stale identity never survives a
   // conflict for a clone. Non-clone rows keep the existing COALESCE behavior.
+  // Transport config authority: INSERT fills initial rows, while ON CONFLICT
+  // metadata syncs preserve existing `sub_sessions.transport_config` unless a
+  // strictly newer authoritative version is explicitly supplied.
+  const baseParams: unknown[] = [
+    id,
+    serverId,
+    type,
+    shellBin,
+    cwd,
+    label,
+    ccSessionId,
+    geminiSessionId,
+    parentSession,
+    runtimeType,
+    providerId,
+    providerSessionId,
+    description,
+    now,
+    now,
+    ccPresetId,
+    requestedModel,
+    activeModel,
+    effort,
+    JSON.stringify(transportConfig ?? {}),
+    executionCloneMetadata == null ? null : JSON.stringify(executionCloneMetadata),
+  ];
+  const updatedAtExpr = incomingVersion !== undefined
+    ? 'GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at, CASE WHEN $22::bigint > COALESCE(sub_sessions.updated_at, 0) THEN $22::bigint ELSE 0 END)'
+    : 'GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at)';
+  const transportConfigExpr = incomingVersion !== undefined
+    ? 'CASE WHEN $22::bigint > COALESCE(sub_sessions.updated_at, 0) THEN EXCLUDED.transport_config ELSE sub_sessions.transport_config END'
+    : 'sub_sessions.transport_config';
+  if (incomingVersion !== undefined) baseParams.push(incomingVersion);
   await db.execute(
     `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
      VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::jsonb, $21::jsonb)
-     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN EXCLUDED.transport_config = '{}'::jsonb THEN sub_sessions.transport_config ELSE EXCLUDED.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
-    [
-      id,
-      serverId,
-      type,
-      shellBin,
-      cwd,
-      label,
-      ccSessionId,
-      geminiSessionId,
-      parentSession,
-      runtimeType,
-      providerId,
-      providerSessionId,
-      description,
-      now,
-      now,
-      ccPresetId,
-      requestedModel,
-      activeModel,
-      effort,
-      JSON.stringify(transportConfig ?? {}),
-      executionCloneMetadata == null ? null : JSON.stringify(executionCloneMetadata),
-    ],
+     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = ${updatedAtExpr}, cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = ${transportConfigExpr}, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
+    baseParams,
   );
+  const committedRaw = typeof db.queryOne === 'function'
+    ? await getSubSessionById(db, id, serverId).catch(() => null)
+    : null;
+  const committed = committedRaw && committedRaw.id === id && committedRaw.updated_at !== undefined
+    ? committedRaw
+    : null;
+  const effectiveTransportConfig = committed
+    ? coerceSubSessionTransportConfig(committed.transport_config)
+    : (transportConfig ?? {});
+  const effectiveUpdatedAt = committed
+    ? (parseCommittedRowVersion(committed.updated_at) ?? now)
+    : now;
   return {
     id,
     server_id: serverId,
@@ -2079,18 +2132,18 @@ export async function createSubSession(
     cc_session_id: ccSessionId,
     gemini_session_id: geminiSessionId,
     parent_session: parentSession,
-    sort_order: null,
+    sort_order: committed?.sort_order ?? null,
     runtime_type: runtimeType,
     provider_id: providerId,
     provider_session_id: providerSessionId,
     description,
-    created_at: now,
-    updated_at: now,
+    created_at: committed?.created_at ?? now,
+    updated_at: effectiveUpdatedAt,
     cc_preset_id: ccPresetId,
     requested_model: requestedModel,
     active_model: activeModel,
     effort,
-    transport_config: transportConfig ?? {},
+    transport_config: effectiveTransportConfig,
     execution_clone_metadata: executionCloneMetadata,
   };
 }
@@ -2114,6 +2167,7 @@ export interface SubSessionBatchUpsertInput {
   activeModel?: string | null;
   effort?: string | null;
   transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number | null;
   executionCloneMetadata?: Record<string, unknown> | null;
 }
 
@@ -2130,13 +2184,59 @@ export async function createSubSessionsBatch(
   }
   const deduped = Array.from(dedupedMap.values());
   const now = Date.now();
+  const hasAnyVersion = deduped.some(
+    (r) => typeof r.transportConfigVersion === 'number' && Number.isFinite(r.transportConfigVersion),
+  );
   const params: unknown[] = [];
   const tuples: string[] = [];
+  if (!hasAnyVersion) {
+    for (let i = 0; i < deduped.length; i += 1) {
+      const r = deduped[i];
+      const base = i * 21;
+      tuples.push(
+        `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, NULL, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}, $${base + 15}, $${base + 16}, $${base + 17}, $${base + 18}, $${base + 19}, $${base + 20}::jsonb, $${base + 21}::jsonb)`,
+      );
+      params.push(
+        r.id,
+        r.serverId,
+        r.type,
+        r.shellBin ?? null,
+        r.cwd ?? null,
+        r.label ?? null,
+        r.ccSessionId ?? null,
+        r.geminiSessionId ?? null,
+        r.parentSession ?? null,
+        r.runtimeType ?? null,
+        r.providerId ?? null,
+        r.providerSessionId ?? null,
+        r.description ?? null,
+        now,
+        now,
+        r.ccPresetId ?? null,
+        r.requestedModel ?? null,
+        r.activeModel ?? null,
+        r.effort ?? null,
+        JSON.stringify(r.transportConfig ?? {}),
+        r.executionCloneMetadata == null ? null : JSON.stringify(r.executionCloneMetadata),
+      );
+    }
+    await db.execute(
+      `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
+       VALUES ${tuples.join(', ')}
+       ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = sub_sessions.transport_config, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
+      params,
+    );
+    return;
+  }
+
   for (let i = 0; i < deduped.length; i += 1) {
     const r = deduped[i];
-    const base = i * 21;
+    const base = i * 22;
+    const incomingVersion = typeof r.transportConfigVersion === 'number' && Number.isFinite(r.transportConfigVersion)
+      ? r.transportConfigVersion
+      : null;
     tuples.push(
-      `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, NULL, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}, $${base + 15}, $${base + 16}, $${base + 17}, $${base + 18}, $${base + 19}, $${base + 20}::jsonb, $${base + 21}::jsonb)`,
+      `($${base + 1}::text, $${base + 2}::text, $${base + 3}::text, $${base + 4}::text, $${base + 5}::text, $${base + 6}::text, $${base + 7}::text, $${base + 8}::text, $${base + 9}::text, $${base + 10}::text, $${base + 11}::text, $${base + 12}::text, $${base + 13}::text, $${base + 14}::bigint, $${base + 15}::bigint, $${base + 16}::text, $${base + 17}::text, $${base + 18}::text, $${base + 19}::text, $${base + 20}::jsonb, $${base + 21}::jsonb, $${base + 22}::bigint)`,
     );
     params.push(
       r.id,
@@ -2160,12 +2260,16 @@ export async function createSubSessionsBatch(
       r.effort ?? null,
       JSON.stringify(r.transportConfig ?? {}),
       r.executionCloneMetadata == null ? null : JSON.stringify(r.executionCloneMetadata),
+      incomingVersion,
     );
   }
   await db.execute(
-    `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
-     VALUES ${tuples.join(', ')}
-     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN EXCLUDED.transport_config = '{}'::jsonb THEN sub_sessions.transport_config ELSE EXCLUDED.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
+    `WITH batch_input (id, server_id, type, shell_bin, cwd, label, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata, incoming_version) AS (
+       VALUES ${tuples.join(', ')}
+     )
+     INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
+     SELECT id, server_id, type, shell_bin, cwd, label, NULL, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata FROM batch_input
+     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at, COALESCE((SELECT bi.incoming_version FROM batch_input bi WHERE bi.id = sub_sessions.id AND bi.server_id = sub_sessions.server_id AND bi.incoming_version > COALESCE(sub_sessions.updated_at, 0)), 0)), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN (SELECT bi.incoming_version FROM batch_input bi WHERE bi.id = sub_sessions.id AND bi.server_id = sub_sessions.server_id) > COALESCE(sub_sessions.updated_at, 0) THEN EXCLUDED.transport_config ELSE sub_sessions.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
     params,
   );
 }

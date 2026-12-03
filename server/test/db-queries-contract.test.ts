@@ -613,4 +613,70 @@ describe('db queries contracts', () => {
       nowSpy.mockRestore();
     }
   });
+
+  it('preserves existing sub_sessions.transport_config on sync conflict unless strictly newer version is supplied', async () => {
+    const db = makeDb();
+
+    await queries.createSubSession(
+      db,
+      'sub-sync-1',
+      'srv-1',
+      'qwen',
+      null,
+      '/proj',
+      'Worker',
+      null,
+      null,
+      'deck_proj_brain',
+      'transport',
+      'qwen',
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      { customFlag: 'stale-A' },
+    );
+    expect(db.execute.mock.calls.at(-1)?.[0]).toContain('transport_config = sub_sessions.transport_config');
+
+    await queries.createSubSession(
+      db,
+      'sub-sync-1',
+      'srv-1',
+      'qwen',
+      null,
+      '/proj',
+      'Worker',
+      null,
+      null,
+      'deck_proj_brain',
+      'transport',
+      'qwen',
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      { customFlag: 'newer-C' },
+      null,
+      { transportConfigVersion: 1_005 },
+    );
+    expect(db.execute.mock.calls.at(-1)?.[0]).toContain('$22::bigint > COALESCE(sub_sessions.updated_at, 0)');
+
+    await queries.createSubSessionsBatch(db, [
+      {
+        id: 'batch-1',
+        serverId: 'srv-1',
+        type: 'qwen',
+        shellBin: null,
+        cwd: '/proj',
+        label: 'Batch 1',
+        ccSessionId: null,
+        transportConfig: { customFlag: 'stale-A' },
+      },
+    ]);
+    expect(db.execute.mock.calls.at(-1)?.[0]).toContain('transport_config = sub_sessions.transport_config');
+  });
 });

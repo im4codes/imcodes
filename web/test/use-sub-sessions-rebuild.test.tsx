@@ -1006,7 +1006,8 @@ describe('useSubSessions rebuild gating', () => {
     });
     expect('transportConfigVersion' in rebuiltArgs[1]!).toBe(false);
 
-    // An older subsession.sync frame must not downgrade the newer versioned transportConfig.
+    // An older subsession.sync frame AND an unversioned subsession.sync/created/batch frame
+    // must NOT downgrade the versioned local transportConfig or borrow its version.
     act(() => {
       fire({
         type: 'subsession.sync',
@@ -1014,9 +1015,26 @@ describe('useSubSessions rebuild gating', () => {
         transportConfig: { customFlag: 'stale-v1001' },
         transportConfigVersion: 1001,
       });
+      fire({
+        type: 'subsession.sync',
+        id: 'ver1',
+        transportConfig: { customFlag: 'stale-unversioned' },
+      });
+      fire({
+        type: 'subsession.created',
+        id: 'ver1',
+        transportConfig: { customFlag: 'stale-created-unversioned' },
+      });
+      fire({
+        type: 'subsession.sync',
+        id: 'unver1',
+        transportConfig: { customFlag: 'initialized-unversioned' },
+      });
     });
     expect(latestState.subSessions.find((s) => s.id === 'ver1')?.transportConfig).toEqual({ customFlag: 'db-v1002' });
     expect(latestState.subSessions.find((s) => s.id === 'ver1')?.transportConfigVersion).toBe(1002);
+    expect(latestState.subSessions.find((s) => s.id === 'unver1')?.transportConfig).toEqual({ customFlag: 'initialized-unversioned' });
+    expect(latestState.subSessions.find((s) => s.id === 'unver1')?.transportConfigVersion).toBeUndefined();
 
     // A newer subsession.sync frame advances both config and version cleanly.
     act(() => {

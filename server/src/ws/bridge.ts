@@ -385,7 +385,7 @@ import {
 import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, createSubSession, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, createSubSession, createSubSessionsBatch, getSubSessionById, getSubSessionsByIds, coerceSubSessionTransportConfig, deleteSubSession, isExecutionCloneRow, updateSubSession, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -10936,9 +10936,14 @@ export class WsBridge {
               resolved.row.effort ?? null,
               resolved.row.transportConfig ?? null,
               resolved.row.executionCloneMetadata ?? null,
+              { transportConfigVersion: resolved.row.transportConfigVersion },
             );
             if (Object.keys(resolved.explicitClearFields).length > 0) {
               await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
+            }
+            const effectiveRow = await getSubSessionById(db, resolved.row.id, this.serverId).catch(() => null);
+            if (effectiveRow) {
+              this.applyEffectiveSubSessionRowToFrame(resolved.frame, effectiveRow);
             }
             if (typeof single.item.runtimeEpoch === 'string' && single.item.runtimeEpoch) {
               this.lastObservedSubSessionRuntimeEpoch.set(single.sessionName, single.item.runtimeEpoch);
@@ -10967,6 +10972,18 @@ export class WsBridge {
                 this.lastObservedSubSessionRuntimeEpoch.set(entry.sessionName, entry.item.runtimeEpoch);
               }
               this.setCachedSessionAgentType(entry.sessionName, entry.resolved.row.type);
+            }
+            const effectiveRows = await getSubSessionsByIds(
+              db,
+              this.serverId,
+              chunk.map((entry) => entry.resolved.row.id),
+            ).catch(() => []);
+            const effectiveById = new Map(effectiveRows.map((row) => [row.id, row] as const));
+            for (const entry of chunk) {
+              const effectiveRow = effectiveById.get(entry.resolved.row.id);
+              if (effectiveRow) {
+                this.applyEffectiveSubSessionRowToFrame(entry.resolved.frame, effectiveRow);
+              }
             }
             await this.refreshAllNonServerShareCoveredSessions();
             this.broadcastSubsessionCreatedBatch(chunk.map((entry) => entry.resolved.frame));
@@ -12852,6 +12869,21 @@ export class WsBridge {
     return true;
   }
 
+  private applyEffectiveSubSessionRowToFrame(
+    frame: Record<string, unknown>,
+    row: { id?: unknown; transport_config?: Record<string, unknown> | string | null; updated_at?: number | string },
+  ): void {
+    if (typeof row.id !== 'string' || row.id !== frame.id) return;
+    const committedVersion = typeof row.updated_at === 'number'
+      ? (Number.isFinite(row.updated_at) ? row.updated_at : undefined)
+      : (typeof row.updated_at === 'string' && row.updated_at.trim() && Number.isFinite(Number(row.updated_at))
+        ? Number(row.updated_at)
+        : undefined);
+    if (committedVersion === undefined) return;
+    frame.transportConfig = coerceSubSessionTransportConfig(row.transport_config);
+    frame.transportConfigVersion = committedVersion;
+  }
+
   private async resolveSubSessionSyncItem(
     db: Database,
     msg: Record<string, unknown>,
@@ -12890,6 +12922,9 @@ export class WsBridge {
     if ('ccPresetId' in msg && msg.ccPresetId == null) explicitClearFields.cc_preset_id = null;
     if ('requestedModel' in msg && msg.requestedModel == null) explicitClearFields.requested_model = null;
     if ('activeModel' in msg && activeModel == null) explicitClearFields.active_model = null;
+    const incomingTransportConfigVersion = typeof msg.transportConfigVersion === 'number' && Number.isFinite(msg.transportConfigVersion)
+      ? msg.transportConfigVersion
+      : (typeof msg.configVersion === 'number' && Number.isFinite(msg.configVersion) ? msg.configVersion : undefined);
     return {
       explicitClearFields,
       row: {
@@ -12911,6 +12946,7 @@ export class WsBridge {
         activeModel,
         effort: (msg.effort as string) || null,
         transportConfig: (msg.transportConfig as Record<string, unknown>) || null,
+        ...(incomingTransportConfigVersion !== undefined ? { transportConfigVersion: incomingTransportConfigVersion } : {}),
         executionCloneMetadata,
       },
       frame: {
@@ -12931,8 +12967,8 @@ export class WsBridge {
         activeModel: msg.activeModel || msg.modelDisplay || null,
         effort: msg.effort || null,
         transportConfig: msg.transportConfig || null,
-        ...(typeof msg.transportConfigVersion === 'number' && Number.isFinite(msg.transportConfigVersion)
-          ? { transportConfigVersion: msg.transportConfigVersion }
+        ...(incomingTransportConfigVersion !== undefined
+          ? { transportConfigVersion: incomingTransportConfigVersion }
           : {}),
         supervisionHeartbeat: msg.supervisionHeartbeat || null,
         ...queueRelay,

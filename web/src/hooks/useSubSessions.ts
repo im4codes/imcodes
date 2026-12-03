@@ -18,7 +18,7 @@ import {
 import type { WsClient } from '../ws-client.js';
 import { isRunningTimelineEvent } from '../timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
-import { mergeTransportConfigPreservingSupervision, normalizeTransportConfigVersion } from '@shared/supervision-config.js';
+import { mergeTransportConfigPreservingSupervision, normalizeTransportConfigVersion, resolveVersionedTransportConfig } from '@shared/supervision-config.js';
 import {
   buildTransportQueueEventPatch,
   buildTransportPendingSyncPatch,
@@ -152,20 +152,24 @@ function mergeWireSubSessionTransportConfig(
 ): { transportConfig?: Record<string, unknown> | null; transportConfigVersion?: number } {
   const existingVersion = normalizeTransportConfigVersion(existing?.transportConfigVersion);
   const incomingVersion = normalizeTransportConfigVersion(incoming.transportConfigVersion ?? incoming.configVersion);
-  if (existingVersion !== undefined && incomingVersion !== undefined && incomingVersion < existingVersion) {
+  if (existingVersion !== undefined) {
+    const resolved = resolveVersionedTransportConfig({
+      existingConfig: existing?.transportConfig ?? undefined,
+      existingVersion,
+      hasIncomingConfig: incoming.transportConfig !== undefined,
+      incomingConfig: incoming.transportConfig,
+      incomingVersion,
+    });
     return {
-      transportConfig: existing?.transportConfig ?? null,
-      transportConfigVersion: existingVersion,
+      transportConfig: resolved.transportConfig ?? null,
+      ...(resolved.transportConfigVersion !== undefined ? { transportConfigVersion: resolved.transportConfigVersion } : {}),
     };
   }
-  const nextVersion = existingVersion !== undefined && incomingVersion !== undefined
-    ? Math.max(existingVersion, incomingVersion)
-    : (incomingVersion ?? existingVersion);
   return {
     ...(incoming.transportConfig !== undefined
       ? { transportConfig: mergeTransportConfigPreservingSupervision(incoming.transportConfig, existing?.transportConfig) }
       : {}),
-    ...(nextVersion !== undefined ? { transportConfigVersion: nextVersion } : {}),
+    ...(incomingVersion !== undefined ? { transportConfigVersion: incomingVersion } : {}),
   };
 }
 
