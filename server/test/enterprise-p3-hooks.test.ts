@@ -15,7 +15,7 @@ import type {
   EnterpriseTeamMutationContext,
   EnterpriseVoiceShareContext,
 } from '../src/enterprise-contract.js';
-import { signJwt } from '../src/security/crypto.js';
+import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 import { teamRoutes } from '../src/routes/team.js';
 import { tabSharingRoutes } from '../src/routes/tab-sharing.js';
@@ -921,6 +921,57 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
       headers: { 'x-doc-device-token': callerDeviceToken },
     }, env);
     expect(browseCachedAfterSuccess.status).toBe(200);
+
+    // Regression: if access_code_hash rotates between the route's initial share lookup
+    // and resolveEffectiveDocumentAccess reading the current share row, inline PIN '5678'
+    // MUST be rejected (no stale boolean bypass) and MUST NOT cache under old or new hash.
+    const staleCallerDeviceToken = 'dev-caller-stale-pin';
+    const rotatedHash = sha256Hex('9999');
+    const origBrowseQueryOne = db.queryOne.bind(db);
+    let rotatedBetweenReads = false;
+    const browseSpy = vi.spyOn(db, 'queryOne').mockImplementation(async (sql, params = []) => {
+      const s = norm(sql);
+      if (
+        !rotatedBetweenReads &&
+        s.includes('from document_shares') &&
+        s.includes('server_id') &&
+        s.includes('share_token_hash')
+      ) {
+        rotatedBetweenReads = true;
+        const row = db.docShares.get(pinShare.id);
+        if (row) row.access_code_hash = rotatedHash;
+      }
+      return origBrowseQueryOne(sql, params);
+    });
+    const browseStalePinRace = await app.request(`/api/doc-shares/external/${pinToken}/browse?accessCode=5678`, {
+      headers: { 'x-doc-device-token': staleCallerDeviceToken },
+    }, env);
+    browseSpy.mockRestore();
+    expect(rotatedBetweenReads).toBe(true);
+    expect(browseStalePinRace.status).toBe(403);
+    expect(await browseStalePinRace.json()).toEqual({ error: 'forbidden', reason: 'access_code_verification_required' });
+    expect(hasVerifiedExternalSharePin(pinShare.id, pinCodeHash, staleCallerDeviceToken)).toBe(false);
+    expect(hasVerifiedExternalSharePin(pinShare.id, rotatedHash, staleCallerDeviceToken)).toBe(false);
+
+    // Direct resolveEffectiveDocumentAccess call with a mismatched verifiedPin hash also denies
+    const directMismatch = await resolveEffectiveDocumentAccess(db, {
+      serverId: 'srv-1',
+      externalShareToken: pinToken,
+      deviceToken: staleCallerDeviceToken,
+      verifiedPin: { shareId: pinShare.id, accessCodeHash: pinCodeHash },
+      filePath: '/docs/pin-inline.md',
+      now: NOW,
+    });
+    expect(directMismatch.allowed).toBe(false);
+    expect(directMismatch.reason).toBe('access_code_verification_required');
+
+    // Supplying the new PIN '9999' succeeds and caches only under the new hash
+    const browseNewPin = await app.request(`/api/doc-shares/external/${pinToken}/browse?accessCode=9999`, {
+      headers: { 'x-doc-device-token': staleCallerDeviceToken },
+    }, env);
+    expect(browseNewPin.status).toBe(200);
+    expect(hasVerifiedExternalSharePin(pinShare.id, rotatedHash, staleCallerDeviceToken)).toBe(true);
+    expect(hasVerifiedExternalSharePin(pinShare.id, pinCodeHash, staleCallerDeviceToken)).toBe(false);
 
     // Allow magic_invite grant, then deny at redeem
     const magicGrant = await app.request('/api/server/srv-1/doc-shares', {

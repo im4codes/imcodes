@@ -551,15 +551,15 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
   const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
   let deviceToken = clientCred.rejected ? rawSuppliedDeviceToken : (clientCred.deviceToken || null);
 
-  // If access code is configured on an external_link, evaluate inline PIN against this request only;
+  // If access code is configured on an external_link, bind inline PIN proof to (share.id, share.accessCodeHash);
   // persist verified PIN state strictly AFTER full document access + plugin redeem authorization succeed.
-  let inlinePinVerified = false;
+  let verifiedPin: { shareId: string; accessCodeHash: string } | null = null;
   let pinTokenToRecord: string | null = null;
   if (share.shareMode !== 'magic_invite' && share.accessCodeHash) {
     const suppliedCode = c.req.query('accessCode')?.trim() || c.req.header('x-doc-access-code')?.trim() || '';
     const codeMatches = Boolean(suppliedCode && sha256Hex(suppliedCode) === share.accessCodeHash);
     if (codeMatches) {
-      inlinePinVerified = true;
+      verifiedPin = { shareId: share.id, accessCodeHash: share.accessCodeHash };
       if (clientCred.migratedLegacyUserCookie && auth?.userId) {
         pinTokenToRecord = `user:${auth.userId}`;
       } else {
@@ -582,7 +582,7 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
     userId: auth?.userId ?? null,
     externalShareToken: rawToken,
     deviceToken,
-    pinVerified: inlinePinVerified,
+    verifiedPin,
     filePath: normPath,
     userSva: auth?.sva ?? null,
     userIssuedAt: auth?.issuedAt ?? null,
@@ -592,8 +592,8 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
     return c.json({ error: 'forbidden', reason: access.reason ?? 'access_denied' }, 403);
   }
 
-  if (inlinePinVerified && pinTokenToRecord && share.accessCodeHash) {
-    recordVerifiedExternalSharePin(share.id, share.accessCodeHash, pinTokenToRecord);
+  if (verifiedPin && pinTokenToRecord && access.shareId === verifiedPin.shareId) {
+    recordVerifiedExternalSharePin(verifiedPin.shareId, verifiedPin.accessCodeHash, pinTokenToRecord);
   }
 
   if (clientCred.migratedLegacyUserCookie && auth?.userId) {

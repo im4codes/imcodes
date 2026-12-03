@@ -1322,8 +1322,15 @@ export interface ResolveDocumentAccessInput {
   userId?: string | null;
   externalShareToken?: string | null;
   deviceToken?: string | null;
-  /** Server-computed proof that the current request supplied a matching inline PIN (not persisted until access succeeds). */
-  pinVerified?: boolean;
+  /**
+   * Server-computed proof binding the current request's inline PIN verification
+   * to the exact `(shareId, accessCodeHash)` version observed on the share row
+   * (not persisted until access succeeds).
+   */
+  verifiedPin?: {
+    shareId: string;
+    accessCodeHash: string;
+  } | null;
   filePath: string;
   userSva?: number | null;
   userIssuedAt?: number | null;
@@ -1477,9 +1484,14 @@ export async function resolveEffectiveDocumentAccess(
 
     // Mandatory PIN check: when access_code_hash is configured on an external_link,
     // the caller MUST have completed verifyAndBindExternalShareDevice for this deviceToken
-    // or supplied a matching inline PIN on the current request.
+    // or supplied a matching inline PIN bound to this exact (shareId, access_code_hash) version.
     if (extRow.share_mode === 'external_link' && extRow.access_code_hash) {
-      if (!input.pinVerified && !hasVerifiedExternalSharePin(extRow.id, extRow.access_code_hash, suppliedDeviceToken, now)) {
+      const inlinePinMatches = Boolean(
+        input.verifiedPin &&
+        input.verifiedPin.shareId === extRow.id &&
+        input.verifiedPin.accessCodeHash === extRow.access_code_hash,
+      );
+      if (!inlinePinMatches && !hasVerifiedExternalSharePin(extRow.id, extRow.access_code_hash, suppliedDeviceToken, now)) {
         return denied('access_code_verification_required');
       }
     }
