@@ -5636,4 +5636,197 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     const body2 = await mint2.json() as { ticketId: string; ticket: string };
     expect(body2).toEqual(body1);
   });
+
+  it('serializes concurrent grouped mints with rollback disable+revoke across two PG connections without touching ungrouped tickets', async () => {
+    const ownerUser = `u_${hex(4)}`;
+    const adminUser = `adm_${hex(4)}`;
+    await createUser(db, ownerUser);
+    await createUser(db, adminUser);
+    await db.execute('UPDATE users SET is_admin = TRUE WHERE id = $1', [adminUser]);
+    const ownerAuth = await owner(ownerUser);
+    const adminAuth = await owner(adminUser);
+
+    const teamId = `grp_rollback_race_${hex(4)}`;
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)`,
+      [teamId, 'Rollback Race Team', ownerUser, Date.now()],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
+      [teamId, ownerUser, Date.now()],
+    );
+
+    const wrapBarrier = (inner: Database, predicate: (sql: string) => boolean) => {
+      let markReached!: () => void;
+      let release!: () => void;
+      const reached = new Promise<void>((r) => { markReached = r; });
+      const gate = new Promise<void>((r) => { release = r; });
+      let fired = false;
+      const wrapTx = (tx: Database): Database => {
+        const wrapped = Object.create(Object.getPrototypeOf(tx)) as Database;
+        Object.assign(wrapped, tx, {
+          query: async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+            if (!fired && predicate(sql)) {
+              fired = true;
+              markReached();
+              await gate;
+            }
+            return tx.query<T>(sql, params);
+          },
+          exec: tx.exec.bind(tx),
+          close: tx.close.bind(tx),
+          hasPool: tx.hasPool.bind(tx),
+          isDedicatedConnection: tx.isDedicatedConnection.bind(tx),
+          withConnection: tx.withConnection.bind(tx),
+          transaction: async <T>(fn: (nested: Database) => Promise<T>) => fn(wrapTx(tx)),
+          queryOne: async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+            if (!fired && predicate(sql)) {
+              fired = true;
+              markReached();
+              await gate;
+            }
+            return tx.queryOne<T>(sql, params);
+          },
+          execute: async (sql: string, params?: unknown[]) => {
+            if (!fired && predicate(sql)) {
+              fired = true;
+              markReached();
+              await gate;
+            }
+            return tx.execute(sql, params);
+          },
+        });
+        return wrapped;
+      };
+      const wrappedDb = Object.create(Object.getPrototypeOf(inner)) as Database;
+      Object.assign(wrappedDb, inner, {
+        query: inner.query.bind(inner),
+        queryOne: inner.queryOne.bind(inner),
+        execute: inner.execute.bind(inner),
+        exec: inner.exec.bind(inner),
+        close: inner.close.bind(inner),
+        hasPool: inner.hasPool.bind(inner),
+        isDedicatedConnection: inner.isDedicatedConnection.bind(inner),
+        withConnection: inner.withConnection.bind(inner),
+        transaction: async <T>(fn: (tx: Database) => Promise<T>) => inner.transaction((tx) => fn(wrapTx(tx))),
+      });
+      return { db: wrappedDb, reached, release };
+    };
+    const appWithDb = (dbOverride: Database) => {
+      const app = new Hono();
+      app.use('*', async (c, next) => {
+        (c as unknown as { env: Record<string, unknown> }).env = {
+          DB: dbOverride,
+          BOT_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+          JWT_SIGNING_KEY: 'unused',
+          SERVER_URL: 'http://localhost',
+          DATABASE_URL: 'unused',
+          NODE_ENV: process.env.NODE_ENV,
+        };
+        await next();
+      });
+      app.route('/api/enroll', createEnrollRoutes(artifactCatalog));
+      app.route('/api/admin', adminRoutes);
+      return app;
+    };
+
+    const conn1 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const conn2 = createDatabase(process.env.TEST_DATABASE_URL!);
+    try {
+      // Enable Stage B via real admin HTTP endpoint + keep one active ungrouped ticket on record.
+      expect((await appWithDb(conn1).request('/api/admin/rollout/controlled-node-target-group', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${adminAuth.accountToken}` },
+        body: JSON.stringify({ ready: true }),
+      })).status).toBe(200);
+
+      const ungroupedMint = await appWithDb(conn1).request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(ownerUser, ownerAuth),
+        body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK }),
+      });
+      expect(ungroupedMint.status).toBe(200);
+      const { ticketId: ungroupedId, ticket: ungroupedTicket } = await ungroupedMint.json() as { ticketId: string; ticket: string };
+
+      // Interleaving 1: Mint reads rollout state (acquiring FOR SHARE) and pauses right BEFORE INSERT INTO controlled_node_enrollments_v2.
+      // Concurrent rollback on conn2 must block on FOR SHARE until mint finishes INSERT + commits, then revoke that newly minted ticket!
+      const mintBarrier = wrapBarrier(conn1, (sql) => sql.includes('INSERT INTO controlled_node_enrollments_v2'));
+      const inflightMintPromise = appWithDb(mintBarrier.db).request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(ownerUser, ownerAuth),
+        body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND }),
+      });
+      await mintBarrier.reached;
+
+      const rollbackPromise = appWithDb(conn2).request('/api/admin/rollout/controlled-node-target-group', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${adminAuth.accountToken}` },
+        body: JSON.stringify({ ready: false, revokeGroupedTickets: true }),
+      });
+      // Confirm rollback does NOT overtake the in-flight mint lock before mint commits.
+      await new Promise((r) => setTimeout(r, 80));
+      mintBarrier.release();
+
+      const [mintRes, rollbackRes] = await Promise.all([inflightMintPromise, rollbackPromise]);
+      expect(mintRes.status).toBe(200);
+      const { ticketId: racingGroupedId } = await mintRes.json() as { ticketId: string };
+      expect(rollbackRes.status).toBe(200);
+      expect(await rollbackRes.json()).toMatchObject({
+        ok: true,
+        targetGroupRedeemReady: false,
+        effectiveReady: false,
+        revokedGroupedTickets: 1,
+        activeGroupedTickets: 0,
+      });
+
+      // After rollback returns, NO active unrevoked grouped ticket exists (including the racing in-flight one).
+      expect(await db.queryOne(
+        'SELECT revoked_at IS NOT NULL AS is_revoked FROM controlled_node_enrollments_v2 WHERE id = $1',
+        [racingGroupedId],
+      )).toEqual({ is_revoked: true });
+      expect(await db.queryOne(
+        'SELECT COUNT(*)::int AS count FROM controlled_node_enrollments_v2 WHERE target_team_id IS NOT NULL AND revoked_at IS NULL',
+      )).toEqual({ count: 0 });
+
+      // Interleaving 2: Rollback acquires exclusive lock on controlled_node_rollout_state first; concurrent grouped mint waits on FOR SHARE -> 503.
+      expect((await appWithDb(conn1).request('/api/admin/rollout/controlled-node-target-group', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${adminAuth.accountToken}` },
+        body: JSON.stringify({ ready: true }),
+      })).status).toBe(200);
+
+      const rollbackBarrier = wrapBarrier(conn1, (sql) => sql.includes('UPDATE controlled_node_enrollments_v2'));
+      const rollbackFirstPromise = appWithDb(rollbackBarrier.db).request('/api/admin/rollout/controlled-node-target-group', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${adminAuth.accountToken}` },
+        body: JSON.stringify({ ready: false, revokeGroupedTickets: true }),
+      });
+      await rollbackBarrier.reached;
+
+      const blockedMintPromise = appWithDb(conn2).request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(ownerUser, ownerAuth),
+        body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      rollbackBarrier.release();
+
+      const [rbFirstRes, blockedMintRes] = await Promise.all([rollbackFirstPromise, blockedMintPromise]);
+      expect(rbFirstRes.status).toBe(200);
+      expect(blockedMintRes.status).toBe(503);
+      expect(await db.queryOne(
+        'SELECT COUNT(*)::int AS count FROM controlled_node_enrollments_v2 WHERE target_team_id IS NOT NULL AND revoked_at IS NULL',
+      )).toEqual({ count: 0 });
+
+      // Existing ungrouped tickets remain completely untouched and downloadable.
+      expect(await db.queryOne('SELECT revoked_at FROM controlled_node_enrollments_v2 WHERE id = $1', [ungroupedId]))
+        .toEqual({ revoked_at: null });
+      expect((await appWithDb(conn1).request('/api/enroll/v2/download', {
+        headers: { authorization: `Bearer ${ungroupedTicket}` },
+      })).status).toBe(200);
+    } finally {
+      await conn1.close();
+      await conn2.close();
+    }
+  });
 });

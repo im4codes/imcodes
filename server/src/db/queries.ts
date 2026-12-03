@@ -2591,12 +2591,14 @@ export interface SetControlledNodeTargetGroupRolloutResult extends ControlledNod
 export async function isControlledNodeTargetGroupRedeemReady(
   db: Database,
   env?: { CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string },
+  options?: { lockForShare?: boolean },
 ): Promise<boolean> {
   const flag = env?.CONTROLLED_NODE_TARGET_GROUP_ENABLED?.trim().toLowerCase();
   if (flag === 'false' || flag === '0') return false;
-  const row = await db.queryOne<{ target_group_redeem_ready: boolean; updated_at: number | string }>(
-    'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1',
-  );
+  const sql = options?.lockForShare
+    ? 'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1 FOR SHARE'
+    : 'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1';
+  const row = await db.queryOne<{ target_group_redeem_ready: boolean; updated_at: number | string }>(sql);
   if (row?.target_group_redeem_ready === true) return true;
   if (Number(row?.updated_at ?? 0) === 0 && (flag === 'true' || flag === '1')) {
     return true;

@@ -516,7 +516,9 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
         if (!authz.allowed) {
           return { kind: 'denied' as const, status: authz.status, error: authz.error };
         }
-        if (!(await isControlledNodeTargetGroupRedeemReady(tx, c.env))) {
+        // Hold FOR SHARE on the singleton rollout row through INSERT commit so a concurrent
+        // disable+revoke rollback serializes with this transaction and never misses in-flight mints.
+        if (!(await isControlledNodeTargetGroupRedeemReady(tx, c.env, { lockForShare: true }))) {
           return { kind: 'denied' as const, status: 503 as const, error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING };
         }
         const row = await insertTicketRow(tx);
