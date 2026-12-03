@@ -45,6 +45,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.DoubleConsumer;
+import java.util.function.LongConsumer;
 
 /** Audio never leaves this device. One serial worker owns all native ONNX decoder state. */
 @CapacitorPlugin(name = "StreamingSpeech", permissions = {
@@ -66,14 +67,14 @@ public class StreamingSpeechPlugin extends Plugin {
     private CaptureSession activeSession;
     private volatile AudioRecord recorder;
     private volatile boolean listening;
+    private final CaptureOwnershipController ownership = new CaptureOwnershipController();
     private final Object rawPcmLock = new Object();
     private final AtomicLong rawPcmGeneration = new AtomicLong();
-    private final RawPcmStartGate rawPcmStartGate = new RawPcmStartGate();
     private volatile boolean rawPcmCapturing = false;
     private AudioRecord rawPcmRecorder;
     private Thread rawPcmThread;
 
-    /** Guards raw PCM start/permission callbacks against stale late resolution after cancel/stop. */
+    /** Guards capture start/permission callbacks against stale late resolution after cancel/stop. */
     static final class RawPcmStartGate {
         private long nextToken = 0L;
         private long validToken = 0L;
@@ -110,16 +111,135 @@ public class StreamingSpeechPlugin extends Plugin {
             pendingPermissionTokens.clear();
         }
 
-        synchronized void invalidateExcept(long preserveToken) {
-            if (validToken != preserveToken) {
-                validToken = 0L;
-                pendingPermissionTokens.clear();
-                return;
+        synchronized boolean invalidateExcept(long preserveToken) {
+            if (preserveToken == 0L || validToken != preserveToken) {
+                return false;
             }
             pendingPermissionTokens.entrySet().removeIf((entry) -> {
                 Long t = entry.getValue();
                 return t == null || t != preserveToken;
             });
+            return true;
+        }
+    }
+
+    /**
+     * Serializes capture ownership transitions (start, permission callback, preemption, stop)
+     * across UI permission callbacks and Capacitor bridge threads so stale permission grants
+     * cannot clear newer tokens or stop/disrupt subsequent recordings.
+     */
+    static final class CaptureOwnershipController {
+        final Object lock = new Object();
+        final RawPcmStartGate speechStartGate = new RawPcmStartGate();
+        final RawPcmStartGate rawPcmStartGate = new RawPcmStartGate();
+
+        boolean beginRawPcm(Object callKey, boolean granted, LongConsumer startGrantedAction) {
+            synchronized (lock) {
+                long token = rawPcmStartGate.beginAttempt();
+                if (!granted) {
+                    rawPcmStartGate.registerPendingPermission(callKey, token);
+                    return false;
+                }
+                startGrantedAction.accept(token);
+                return true;
+            }
+        }
+
+        void handleRawPcmPermission(
+            Object callKey,
+            boolean granted,
+            LongConsumer startGrantedAction,
+            Runnable onStale,
+            Runnable onDenied
+        ) {
+            synchronized (lock) {
+                long token = rawPcmStartGate.consumePermissionCallback(callKey);
+                if (token == 0L) {
+                    onStale.run();
+                    return;
+                }
+                if (!granted) {
+                    onDenied.run();
+                    return;
+                }
+                startGrantedAction.accept(token);
+            }
+        }
+
+        boolean beginSpeech(Object callKey, boolean granted, LongConsumer startGrantedAction) {
+            synchronized (lock) {
+                long token = speechStartGate.beginAttempt();
+                if (!granted) {
+                    speechStartGate.registerPendingPermission(callKey, token);
+                    return false;
+                }
+                startGrantedAction.accept(token);
+                return true;
+            }
+        }
+
+        void handleSpeechPermission(
+            Object callKey,
+            boolean granted,
+            LongConsumer startGrantedAction,
+            Runnable onStale,
+            Runnable onDenied
+        ) {
+            synchronized (lock) {
+                long token = speechStartGate.consumePermissionCallback(callKey);
+                if (token == 0L) {
+                    onStale.run();
+                    return;
+                }
+                if (!granted) {
+                    onDenied.run();
+                    return;
+                }
+                startGrantedAction.accept(token);
+            }
+        }
+
+        boolean validateAndPreemptForRawPcm(long attemptToken, Runnable preemptAction) {
+            synchronized (lock) {
+                if (!rawPcmStartGate.invalidateExcept(attemptToken)) {
+                    return false;
+                }
+                speechStartGate.invalidateAll();
+                preemptAction.run();
+                return rawPcmStartGate.isAttemptValid(attemptToken);
+            }
+        }
+
+        boolean validateAndPreemptForSpeech(long attemptToken, Runnable preemptAction) {
+            synchronized (lock) {
+                if (!speechStartGate.invalidateExcept(attemptToken)) {
+                    return false;
+                }
+                rawPcmStartGate.invalidateAll();
+                preemptAction.run();
+                return speechStartGate.isAttemptValid(attemptToken);
+            }
+        }
+
+        void stopRawPcm(Runnable stopAction) {
+            synchronized (lock) {
+                rawPcmStartGate.invalidateAll();
+                stopAction.run();
+            }
+        }
+
+        void stopAll(Runnable stopAction) {
+            synchronized (lock) {
+                speechStartGate.invalidateAll();
+                rawPcmStartGate.invalidateAll();
+                stopAction.run();
+            }
+        }
+
+        void runPause(Runnable pauseAction) {
+            synchronized (lock) {
+                pauseAction.run();
+            }
         }
     }
 
@@ -219,20 +339,25 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void start(PluginCall call) {
-        if (getPermissionState("speechRecognition") != PermissionState.GRANTED) {
+        final boolean started = ownership.beginSpeech(
+            call,
+            getPermissionState("speechRecognition") == PermissionState.GRANTED,
+            (token) -> beginLocked(call, token)
+        );
+        if (!started) {
             requestPermissionForAlias("speechRecognition", call, "microphonePermission");
-            return;
         }
-        begin(call);
     }
 
     @PermissionCallback
     private void microphonePermission(PluginCall call) {
-        if (getPermissionState("speechRecognition") != PermissionState.GRANTED) {
-            call.reject("Microphone permission denied");
-            return;
-        }
-        begin(call);
+        ownership.handleSpeechPermission(
+            call,
+            getPermissionState("speechRecognition") == PermissionState.GRANTED,
+            (token) -> beginLocked(call, token),
+            () -> call.reject("Offline speech cancelled"),
+            () -> call.reject("Microphone permission denied")
+        );
     }
 
     static boolean isActivityForegroundForSpeech(Lifecycle.State state) {
@@ -252,7 +377,11 @@ public class StreamingSpeechPlugin extends Plugin {
         return Qwen3SpeechWindow.decodePcm16LittleEndian(bytes);
     }
 
-    private void begin(PluginCall call) {
+    private void beginLocked(PluginCall call, long attemptToken) {
+        if (!ownership.speechStartGate.isAttemptValid(attemptToken)) {
+            call.reject("Offline speech cancelled");
+            return;
+        }
         Lifecycle.State lifecycleState = getActivity() != null ? getActivity().getLifecycle().getCurrentState() : null;
         if (worker.isShutdown() || !isActivityForegroundForSpeech(lifecycleState)) {
             call.reject("Speech requires a foreground app");
@@ -273,8 +402,13 @@ public class StreamingSpeechPlugin extends Plugin {
                 initialSamples = decoded;
             }
         }
-        stopTtsInternal(true);
-        stopRawPcmCaptureInternal(false);
+        if (!ownership.validateAndPreemptForSpeech(attemptToken, () -> {
+            stopTtsInternal(true);
+            stopRawPcmRecorderOnlyLocked(false);
+        })) {
+            call.reject("Offline speech cancelled");
+            return;
+        }
         synchronized (captureLock) {
             if (listening) {
                 call.resolve();
@@ -446,31 +580,29 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void startRawPcmCapture(PluginCall call) {
-        final long attemptToken = rawPcmStartGate.beginAttempt();
-        if (getPermissionState("speechRecognition") != PermissionState.GRANTED) {
-            rawPcmStartGate.registerPendingPermission(call, attemptToken);
+        final boolean started = ownership.beginRawPcm(
+            call,
+            getPermissionState("speechRecognition") == PermissionState.GRANTED,
+            (token) -> beginRawPcmCaptureLocked(call, token)
+        );
+        if (!started) {
             requestPermissionForAlias("speechRecognition", call, "rawPcmPermission");
-            return;
         }
-        beginRawPcmCapture(call, attemptToken);
     }
 
     @PermissionCallback
     private void rawPcmPermission(PluginCall call) {
-        final long attemptToken = rawPcmStartGate.consumePermissionCallback(call);
-        if (attemptToken == 0L) {
-            call.reject("Raw PCM capture cancelled");
-            return;
-        }
-        if (getPermissionState("speechRecognition") != PermissionState.GRANTED) {
-            call.reject("Microphone permission denied");
-            return;
-        }
-        beginRawPcmCapture(call, attemptToken);
+        ownership.handleRawPcmPermission(
+            call,
+            getPermissionState("speechRecognition") == PermissionState.GRANTED,
+            (token) -> beginRawPcmCaptureLocked(call, token),
+            () -> call.reject("Raw PCM capture cancelled"),
+            () -> call.reject("Microphone permission denied")
+        );
     }
 
-    private void beginRawPcmCapture(PluginCall call, long attemptToken) {
-        if (!rawPcmStartGate.isAttemptValid(attemptToken)) {
+    private void beginRawPcmCaptureLocked(PluginCall call, long attemptToken) {
+        if (!ownership.rawPcmStartGate.isAttemptValid(attemptToken)) {
             call.reject("Raw PCM capture cancelled");
             return;
         }
@@ -479,10 +611,11 @@ public class StreamingSpeechPlugin extends Plugin {
             call.reject("Speech requires a foreground app");
             return;
         }
-        stopTtsInternal(true);
-        stopCapture(true);
-        stopRawPcmCaptureInternal(false, attemptToken);
-        if (!rawPcmStartGate.isAttemptValid(attemptToken)) {
+        if (!ownership.validateAndPreemptForRawPcm(attemptToken, () -> {
+            stopTtsInternal(true);
+            stopCapture(true);
+            stopRawPcmRecorderOnlyLocked(false);
+        })) {
             call.reject("Raw PCM capture cancelled");
             return;
         }
@@ -520,7 +653,7 @@ public class StreamingSpeechPlugin extends Plugin {
         final long owner;
         final Thread reader;
         synchronized (rawPcmLock) {
-            if (!rawPcmStartGate.isAttemptValid(attemptToken)) {
+            if (!ownership.rawPcmStartGate.isAttemptValid(attemptToken)) {
                 try { audio.stop(); } catch (IllegalStateException ignored) { }
                 audio.release();
                 call.reject("Raw PCM capture cancelled");
@@ -590,23 +723,14 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void stopRawPcmCapture(PluginCall call) {
-        stopRawPcmCaptureInternal(true);
+        ownership.stopRawPcm(() -> stopRawPcmRecorderOnlyLocked(true));
         call.resolve();
     }
 
-    private void stopRawPcmCaptureInternal(boolean flushTail) {
-        stopRawPcmCaptureInternal(flushTail, 0L);
-    }
-
-    private void stopRawPcmCaptureInternal(boolean flushTail, long preserveAttemptToken) {
+    private void stopRawPcmRecorderOnlyLocked(boolean flushTail) {
         AudioRecord toStop;
         Thread toJoin;
         synchronized (rawPcmLock) {
-            if (preserveAttemptToken == 0L) {
-                rawPcmStartGate.invalidateAll();
-            } else {
-                rawPcmStartGate.invalidateExcept(preserveAttemptToken);
-            }
             if (!flushTail) {
                 rawPcmGeneration.incrementAndGet();
             }
@@ -1062,20 +1186,21 @@ public class StreamingSpeechPlugin extends Plugin {
         float rate = clampTtsRate(rawRate == null ? 1.0 : rawRate);
         long sessionId = ttsGeneration.incrementAndGet();
 
-        stopCapture(false);
-        stopRawPcmCaptureInternal(false);
-
         PendingSpeakRequest request = new PendingSpeakRequest(call, sessionId, trimmed, lang, rate);
-        synchronized (ttsLock) {
-            if (ttsReady && tts != null) {
-                executeSpeakLocked(request);
-                return;
+        ownership.stopAll(() -> {
+            stopCapture(false);
+            stopRawPcmRecorderOnlyLocked(false);
+            synchronized (ttsLock) {
+                if (ttsReady && tts != null) {
+                    executeSpeakLocked(request);
+                    return;
+                }
+                pendingTtsRequests.add(request);
+                if (!ttsInitializing) {
+                    startTtsInitLocked();
+                }
             }
-            pendingTtsRequests.add(request);
-            if (!ttsInitializing) {
-                startTtsInitLocked();
-            }
-        }
+        });
     }
 
     @PluginMethod
@@ -1593,21 +1718,29 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
-        stopCapture(false);
-        stopRawPcmCaptureInternal(false);
+        ownership.stopAll(() -> {
+            stopCapture(false);
+            stopRawPcmRecorderOnlyLocked(false);
+        });
         worker.execute(call::resolve); // Capture finally/decoder release precede acknowledgement.
     }
 
     @Override
     protected void handleOnPause() {
-        stopCapture(false);
-        stopRawPcmCaptureInternal(false);
+        // Activity transitions to STARTED/PAUSED while runtime permission dialogs are open;
+        // stop active audio hardware without invalidating pending permission callbacks.
+        ownership.runPause(() -> {
+            stopCapture(false);
+            stopRawPcmRecorderOnlyLocked(false);
+        });
     }
 
     @Override
     protected void handleOnDestroy() {
-        stopCapture(true);
-        stopRawPcmCaptureInternal(false);
+        ownership.stopAll(() -> {
+            stopCapture(true);
+            stopRawPcmRecorderOnlyLocked(false);
+        });
         shutdownTts();
         worker.execute(() -> {
             if (decoder != null) {
