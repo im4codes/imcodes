@@ -335,10 +335,37 @@ const STAPLER_TRANSIENT_FAILURE =
   /HTTPClientError\.(?:connectTimeout|connectionLost|deadlineExceeded)|NSURLErrorDomain|(?:request|operation|connection|network) (?:timed out|was lost)|Could not connect to the server|CloudKit query .* failed|The staple and validate action failed! Error (?:65|73)\b/iu;
 
 const CODESIGN_TIMESTAMP_TRANSIENT_FAILURE =
-  /A timestamp was expected but was not found|timestamp (?:service|server)|Could not resolve.*timestamp|The timestamp authority could not be reached|(?:connection|request).*timed out/iu;
+  /A timestamp was expected but was not found|(?:The )?timestamp (?:service|server|authority) (?:is (?:not |un)available|unavailable|could not be reached|not reachable|failed|returned an error|timed out)|(?:unable to reach|could not connect to|cannot reach|error contacting) (?:the )?timestamp (?:service|server|authority)|(?:could not|unable to|failed to) resolve[^\n]*timestamp|timestamp[^\n]*(?:timed out|time.?out|could not be resolved|unreachable|connection (?:reset|refused|lost|closed))|(?:timed out|time.?out|connection (?:reset|refused|lost|closed))[^\n]*timestamp/iu;
+
+const CODESIGN_PERMANENT_FAILURE =
+  /\bno identity found\b|\bambiguous\b.*\bidentity\b|\bmatches multiple identities\b|\bentitlement(?:s)?\b|\berrSecInternalComponent\b|\b(?:No such file or directory|Operation not permitted|Permission denied|User interaction is not allowed|is already signed|code object is not signed at all|unsealed contents present|bundle format unrecognized|invalid Info\.plist|invalid resource rules|bad option)\b/iu;
 
 function errorText(error) {
   return `${error?.stderr ?? ''}${error?.stdout ?? ''}${error?.message ?? ''}`;
+}
+
+function stripCodesignPathPrefix(line) {
+  return line.replace(/^\s*(?:\/|\.{1,2}\/|[A-Za-z0-9._-]+\/)[^:\n]*:\s+/u, '');
+}
+
+function streamText(value) {
+  if (typeof value === 'string') return value;
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  return undefined;
+}
+
+function codesignDiagnosticText(error) {
+  const stderr = streamText(error?.stderr);
+  const stdout = streamText(error?.stdout);
+  const hasCapturedStreams = stderr !== undefined || stdout !== undefined;
+  const raw = hasCapturedStreams
+    ? `${stderr ?? ''}\n${stdout ?? ''}`
+    : String(error?.message ?? '');
+  return raw
+    .split(/\r?\n/u)
+    .map(stripCodesignPathPrefix)
+    .join('\n')
+    .trim();
 }
 
 export function isTransientStaplerFailure(error) {
@@ -346,7 +373,11 @@ export function isTransientStaplerFailure(error) {
 }
 
 export function isTransientCodesignTimestampFailure(error) {
-  return CODESIGN_TIMESTAMP_TRANSIENT_FAILURE.test(errorText(error));
+  const diagnostic = codesignDiagnosticText(error);
+  if (!diagnostic || CODESIGN_PERMANENT_FAILURE.test(diagnostic)) {
+    return false;
+  }
+  return CODESIGN_TIMESTAMP_TRANSIENT_FAILURE.test(diagnostic);
 }
 
 function defaultSleepSeconds(seconds) {
@@ -388,7 +419,10 @@ function defaultRunCodesign(tool, args, options = {}) {
  */
 export function runCodesignWithTimestampRetry(tool, args, options = {}, dependencies = {}) {
   const argList = Array.isArray(args) ? [...args] : [];
-  const hasTimestamp = argList.includes('--timestamp');
+  const signIndex = argList.indexOf('--sign');
+  const isAdHoc = (signIndex !== -1 && argList[signIndex + 1] === '-') || argList.includes('--sign=-');
+  const isVerify = argList.includes('--verify');
+  const hasTimestamp = argList.includes('--timestamp') && !isAdHoc && !isVerify;
   const delays = hasTimestamp
     ? (dependencies.retryDelaysSeconds ?? MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS)
     : [];

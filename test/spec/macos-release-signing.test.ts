@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
@@ -284,6 +284,49 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
         stderr: 'invalid entitlements plist',
       }),
     ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'timestamp service',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'connection timed out',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/timestamp service/worker: no identity found\n',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/timestamp service/entitlements.plist: cannot read entitlement data\n',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/A timestamp was expected but was not found/missing: No such file or directory\n',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure(
+        Object.assign(
+          new Error('codesign --force --timestamp /tmp/timestamp service/worker failed (1): no identity found'),
+          { stderr: 'BAD_ID: no identity found\n', stdout: '' },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/timestamp service/worker: A timestamp was expected but was not found.\n',
+      }),
+    ).toBe(true);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'timestamp.apple.com: connection timed out\n',
+      }),
+    ).toBe(true);
   });
 
   it('retries transient TSA errors for --timestamp invocations and succeeds when a retry passes', () => {
@@ -344,10 +387,13 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
     expect(sleep).not.toHaveBeenCalled();
   });
 
-  it('never retries when --timestamp is absent (ad-hoc or verify)', () => {
+  it('never retries when --timestamp is absent or invocation is ad-hoc / verify', () => {
     for (const args of [
       ['--force', '--sign', '-', '/tmp/bin'],
       ['--verify', '--deep', '--strict', '/tmp/bin'],
+      ['--force', '--timestamp', '--sign', '-', '/tmp/bin'],
+      ['--force', '--timestamp', '--sign=-', '/tmp/bin'],
+      ['--verify', '--deep', '--strict', '--timestamp', '/tmp/bin'],
     ]) {
       let calls = 0;
       const sleep = vi.fn();
@@ -443,6 +489,78 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
     } finally {
       stdoutSpy.mockRestore();
       stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not retry defaultRunCodesign when argv or stderr path contains timestamp wording alongside permanent errors', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codesign-perm-counterexample-'));
+    const tsaNamedDir = join(dir, 'timestamp service');
+    mkdirSync(tsaNamedDir, { recursive: true });
+    const targetPath = join(tsaNamedDir, 'worker');
+    writeFileSync(targetPath, '', 'utf8');
+
+    try {
+      for (const diagnostic of [
+        `${targetPath}: no identity found`,
+        `${join(tsaNamedDir, 'entitlements.plist')}: cannot read entitlement data`,
+      ]) {
+        const counterFile = join(dir, 'count.txt');
+        const scriptFile = join(dir, 'fake-codesign-perm.cjs');
+        writeFileSync(counterFile, '0', 'utf8');
+        writeFileSync(
+          scriptFile,
+          [
+            'const fs = require("node:fs");',
+            `const p = ${JSON.stringify(counterFile)};`,
+            'const n = Number(fs.readFileSync(p, "utf8")) + 1;',
+            'fs.writeFileSync(p, String(n), "utf8");',
+            `process.stderr.write(${JSON.stringify(`${diagnostic}\n`)});`,
+            'process.exit(1);',
+          ].join('\n'),
+          'utf8',
+        );
+        const sleep = vi.fn();
+        const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+          expect(() =>
+            runCodesignWithTimestampRetry(
+              process.execPath,
+              [scriptFile, '--force', '--timestamp', '--sign', '0'.repeat(40), targetPath],
+              {},
+              { retryDelaysSeconds: [2, 5], sleep },
+            ),
+          ).toThrow();
+          expect(readFileSync(counterFile, 'utf8')).toBe('1');
+          expect(sleep).not.toHaveBeenCalled();
+        } finally {
+          stderrSpy.mockRestore();
+        }
+      }
+
+      if (existsSync('/usr/bin/codesign')) {
+        const sleep = vi.fn();
+        const capturedStderr: string[] = [];
+        const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+          capturedStderr.push(String(chunk));
+          return true;
+        });
+        try {
+          expect(() =>
+            runCodesignWithTimestampRetry(
+              '/usr/bin/codesign',
+              ['--force', '--timestamp', '--options', 'runtime', '--sign', '0'.repeat(40), targetPath],
+              {},
+              { retryDelaysSeconds: [2, 5], sleep },
+            ),
+          ).toThrow(/no identity found/);
+          expect(sleep).not.toHaveBeenCalled();
+          expect(capturedStderr.join('')).not.toContain('transient TSA failure; retry');
+        } finally {
+          stderrSpy.mockRestore();
+        }
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
