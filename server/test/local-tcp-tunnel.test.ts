@@ -318,6 +318,14 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
       node_role: NODE_ROLE.CONTROLLED,
       revoked_at: null,
     });
+    store.servers.set('srv-term', {
+      id: 'srv-term',
+      user_id: 'u-owner',
+      team_id: 'team-1',
+      token_hash: sha256Hex(serverToken),
+      node_role: NODE_ROLE.FULL,
+      revoked_at: null,
+    });
 
     const env = makeEnv(store.db);
     const app = await buildApp(env);
@@ -1465,5 +1473,97 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
       expect(bridge.isDaemonConnected()).toBe(false);
       expect(bridge.getActiveTcpTunnelStreamCount()).toBe(0);
     }
+  });
+
+  it('hard-terminates a real congested loopback daemon WebSocket that pauses reads, without breaking subsequent daemon reconnects', async () => {
+    const echoServer = net.createServer((s) => {
+      s.on('data', (chunk) => s.write(Buffer.concat([Buffer.from('R:'), chunk])));
+    });
+    await new Promise<void>((resolve) => echoServer.listen(0, '127.0.0.1', resolve));
+    const targetPort = (echoServer.address() as net.AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => echoServer.close(() => resolve())));
+
+    const { app, port, serverToken } = await startTestServer();
+    const daemon1 = await connectDaemonWs(port, 'srv-term', serverToken, cleanups);
+    attachRelay(daemon1, cleanups);
+    const bridge = WsBridge.get('srv-term');
+    const serverDaemonWs = (bridge as unknown as { daemonWs: WebSocket }).daemonWs;
+    expect(serverDaemonWs.readyState).toBe(WebSocket.OPEN);
+
+    const t1Res = await app.request('/api/server/srv-term/tcp-tunnel/ticket', {
+      method: 'POST',
+      headers: authHeaders('u-member', 'member'),
+      body: JSON.stringify({ port: targetPort }),
+    });
+    expect(t1Res.status).toBe(200);
+    const { ticket: t1 } = (await t1Res.json()) as { ticket: string };
+    const client1 = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-term/tcp-tunnel?ticket=${t1}`);
+    await new Promise<void>((r) => client1.once('open', () => r()));
+    cleanups.push(() => client1.terminate());
+
+    const opened1 = new Promise<void>((resolve) => {
+      client1.on('message', (d) => {
+        const f = parseClientTcpTunnelFrame(Buffer.from(d as ArrayBuffer));
+        if (f?.op === TCP_TUNNEL_OP.OPENED) resolve();
+      });
+    });
+    client1.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN));
+    await opened1;
+    expect(bridge.getActiveTcpTunnelStreamCount()).toBe(1);
+
+    // Non-cooperative daemon peer stops reading TCP socket and saturates server's real WebSocket send buffer
+    bridge.setTcpTunnelLimitsForTests({
+      bridgeWsHighWaterBytes: 100,
+      bridgeWsHardCapBytes: 256,
+      daemonAbortFlushTimeoutMs: 40,
+    });
+    const peerTcpSock = (daemon1 as unknown as { _socket?: net.Socket })._socket;
+    expect(peerTcpSock).toBeTruthy();
+    peerTcpSock!.pause();
+    serverDaemonWs.send(Buffer.alloc(6 * 1024 * 1024, 0x00));
+    expect(serverDaemonWs.bufferedAmount).toBeGreaterThan(256);
+
+    const client1Closed = new Promise<number>((resolve) => client1.once('close', (code) => resolve(code)));
+    bridge.closeConnectionsOfUsers(new Set(['u-member']), 'user_disabled');
+    expect(await client1Closed).toBe(ACCOUNT_WS_CLOSE_CODE);
+    expect(bridge.getActiveTcpTunnelStreamCount()).toBe(1);
+
+    // Wait past the 40ms retry window WITH peerTcpSock STILL paused: hard terminate() must reach CLOSED (3), not hang in CLOSING (2)
+    await new Promise((r) => setTimeout(r, 120));
+    expect(bridge.isDaemonConnected()).toBe(false);
+    expect(bridge.getActiveTcpTunnelStreamCount()).toBe(0);
+    expect(serverDaemonWs.readyState).toBe(WebSocket.CLOSED);
+
+    // Let daemon1's paused socket finish observing closure cleanly
+    peerTcpSock!.resume();
+
+    // New daemon generation connects and relays a fresh tunnel cleanly
+    bridge.setTcpTunnelLimitsForTests(null);
+    const daemon2 = await connectDaemonWs(port, 'srv-term', serverToken, cleanups);
+    expect(
+      WsBridge.get('srv-term') !== bridge || WsBridge.get('srv-term').daemonConnectionGeneration() >= 2,
+    ).toBe(true);
+    attachRelay(daemon2, cleanups);
+
+    const t2Res = await app.request('/api/server/srv-term/tcp-tunnel/ticket', {
+      method: 'POST',
+      headers: authHeaders('u-owner'),
+      body: JSON.stringify({ port: targetPort }),
+    });
+    expect(t2Res.status).toBe(200);
+    const { ticket: t2 } = (await t2Res.json()) as { ticket: string };
+    const client2 = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-term/tcp-tunnel?ticket=${t2}`);
+    await new Promise<void>((r) => client2.once('open', () => r()));
+    cleanups.push(() => client2.terminate());
+
+    const reply2 = new Promise<string>((resolve) => {
+      client2.on('message', (d) => {
+        const f = parseClientTcpTunnelFrame(Buffer.from(d as ArrayBuffer));
+        if (f?.op === TCP_TUNNEL_OP.DATA) resolve(Buffer.from(f.payload).toString('utf8'));
+      });
+    });
+    client2.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN));
+    client2.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.DATA, Buffer.from('after-terminate')));
+    expect(await reply2).toBe('R:after-terminate');
   });
 });

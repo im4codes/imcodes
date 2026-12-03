@@ -14710,8 +14710,8 @@ export class WsBridge {
     return closed;
   }
 
-  /** Force-close the daemon WebSocket. Use after token rotation to evict the stale connection. */
-  kickDaemon(close: { code: number; reason: string } = { code: 4001, reason: 'token_rotated' }): void {
+  /** Force-close the daemon WebSocket. Use after token rotation to evict the stale connection, or `terminate: true` to hard-drop congested/broken sockets without waiting on close handshakes. */
+  kickDaemon(close: { code: number; reason: string; terminate?: boolean } = { code: 4001, reason: 'token_rotated' }): void {
     if (this.daemonWs) {
       if (this.db) {
         void remoteDesktopConsentCancellation.daemonDisconnected(
@@ -14732,7 +14732,11 @@ export class WsBridge {
       this.authenticated = false;
       this.closeAllTcpTunnels(close.code, close.reason);
       this.clearPendingDaemonTunnelAbortsForGeneration(closingGeneration);
-      try { closingWs.close(close.code, close.reason); } catch { /* ignore */ }
+      if (close.terminate && typeof (closingWs as { terminate?: () => void }).terminate === 'function') {
+        try { (closingWs as { terminate: () => void }).terminate(); } catch { /* ignore */ }
+      } else {
+        try { closingWs.close(close.code, close.reason); } catch { /* ignore */ }
+      }
       this.clearAutoBootstrapVerifyRetryTimer();
       this.authPromise = null;
       this.credentialPromise = null;
@@ -16512,6 +16516,7 @@ export class WsBridge {
         this.kickDaemon({
           code: 1001,
           reason: res === 'send_failed' ? 'tunnel_abort_send_failed' : 'tunnel_abort_backpressure',
+          terminate: true,
         });
         return;
       }
@@ -16549,7 +16554,7 @@ export class WsBridge {
     }
     if (res === 'send_failed') {
       this.tcpTunnelStreams.delete(stream.streamId);
-      this.kickDaemon({ code: 1001, reason: 'tunnel_abort_send_failed' });
+      this.kickDaemon({ code: 1001, reason: 'tunnel_abort_send_failed', terminate: true });
       return;
     }
     // Queue saturated: preserve termination ownership on the exact stream until ABORT sends or daemon generation is closed.
@@ -16786,7 +16791,7 @@ export class WsBridge {
           }
           this.tcpTunnelStreams.delete(streamId);
           if (openSend === 'send_failed') {
-            this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed' });
+            this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
           } else if (!session.closed) {
             this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
           }
@@ -16804,7 +16809,7 @@ export class WsBridge {
         const daemonFrame = packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.DATA, parsed.payload);
         const dataSend = this.trySendDaemonTcpFrameBudgeted(session, daemonFrame, 'normal', session.daemonGeneration);
         if (dataSend === 'send_failed') {
-          this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed' });
+          this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
         }
         return;
       }
@@ -16823,7 +16828,7 @@ export class WsBridge {
           session.daemonGeneration,
         );
         if (finSend === 'send_failed') {
-          this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed' });
+          this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
           return;
         }
         if (finSend === 'saturated') {
@@ -16853,7 +16858,7 @@ export class WsBridge {
     if (parsed.op === TCP_TUNNEL_OP.PING) {
       const pongSend = this.trySendDaemonTcpFrameBudgeted(null, packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG), 'normal', this.daemonGeneration);
       if (pongSend === 'send_failed') {
-        this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed' });
+        this.kickDaemon({ code: 1001, reason: 'tunnel_daemon_send_failed', terminate: true });
       }
       return;
     }
