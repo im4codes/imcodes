@@ -1,4 +1,5 @@
-import type { ContextNamespace, ContextReplicationState, ProcessedContextProjection } from '../../shared/context-types.js';
+import { randomUUID } from 'node:crypto';
+import type { ContextNamespace, ProcessedContextProjection } from '../../shared/context-types.js';
 import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
 import { attachMemoryMcpSourceProvenance } from '../../shared/memory-mcp-provenance.js';
 import { PREFERENCE_INGEST_OBSERVATION_CLASS, PREFERENCE_INGEST_OBSERVATION_STATE, PREFERENCE_INGEST_ORIGIN, PREFERENCE_INGEST_SCOPE, PREFERENCE_MAX_BYTES } from '../../shared/preference-ingest.js';
@@ -17,10 +18,9 @@ import type { ContextNamespaceRow, ContextObservationRow, WriteProcessedProjecti
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import {
-  replicatePendingProcessedContext,
+  replicateProcessedProjectionDirect,
   replicateSupersedeProjectionDirect,
   type ProcessedContextReplicationCredentials,
-  type ProcessedContextReplicationResult,
 } from './processed-context-replication.js';
 
 export interface SaveObservationOk {
@@ -54,11 +54,7 @@ export interface MemoryWriteToolDeps {
   supersedeTargetId?: string;
   supersedeTargetNamespace?: ContextNamespace;
   replicateSharedSupersede?: typeof replicateSupersedeProjectionDirect;
-  replicateSharedProjection?: (
-    creds: ProcessedContextReplicationCredentials,
-    namespaces: ContextNamespace[],
-    options?: { supersedeByProjectionId?: ReadonlyMap<string, string> | Record<string, string> },
-  ) => Promise<ProcessedContextReplicationResult>;
+  replicateSharedDirect?: typeof replicateProcessedProjectionDirect;
   now?: () => number;
 }
 
@@ -257,46 +253,57 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
       };
     }
 
-    const projection = deps.writeProcessedProjection
-      ? await client.callOrElse('writeProcessedProjection', [projectionInput], () => deps.writeProcessedProjection!(projectionInput))
-      : await client.run<ProcessedContextProjection>('writeProcessedProjection', [projectionInput]);
-
-    const prevState = await client.run<ContextReplicationState | undefined>('getReplicationState', [sharedNamespace]).catch(() => undefined);
-    const prevPending = prevState?.pendingProjectionIds ?? [];
-    if (!prevPending.includes(projection.id)) {
-      await client.run<ContextReplicationState>('setReplicationState', [sharedNamespace, {
-        pendingProjectionIds: [...prevPending, projection.id],
-        lastReplicatedAt: prevState?.lastReplicatedAt,
-        lastError: prevState?.lastError,
-      }]);
-    }
-
-    const replFn = deps.replicateSharedProjection ?? replicatePendingProcessedContext;
-    const replResult = await replFn(effectiveCreds, [sharedNamespace]);
-    const confirmedOnServer = replResult.failures.length === 0 && (
-      Array.isArray(replResult.acceptedIds)
-        ? replResult.acceptedIds.includes(projection.id)
-        : replResult.replicatedProjections > 0
-    );
-    if (!confirmedOnServer) {
-      const errText = replResult.failures[0]?.error ?? 'shared_projection_not_confirmed';
-      await client.run<number>('retireProcessedProjectionsByIds', [[projection.id]]).catch(() => {});
-      await client.run<ContextReplicationState>('setReplicationState', [sharedNamespace, {
-        pendingProjectionIds: prevPending,
-        lastReplicatedAt: prevState?.lastReplicatedAt,
-        lastError: errText,
-      }]).catch(() => {});
+    const ts = now ?? Date.now();
+    const candidateProjId = idempotencyKey
+      ? `proj:${computeMemoryFingerprint({ kind: 'note', content: `shared:${idempotencyKey}:${fingerprint}`, scopeKey })}`
+      : randomUUID();
+    const directReplicateFn = deps.replicateSharedDirect ?? replicateProcessedProjectionDirect;
+    let directAck: { acceptedIds: string[]; retiredIds: string[] };
+    try {
+      directAck = await directReplicateFn(effectiveCreds, {
+        namespace: sharedNamespace,
+        projection: {
+          id: candidateProjId,
+          namespace: sharedNamespace,
+          class: 'durable_memory_candidate',
+          sourceEventIds: [sourceEventId],
+          summary: content,
+          content: projectionInput.content,
+          contentHash: '',
+          origin: 'user_note',
+          createdAt: ts,
+          updatedAt: ts,
+        },
+      });
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : String(err);
       const reason = isSharedAuthorityOrScopeFailure(errText)
         ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
         : MCP_ERROR_REASONS.INTERNAL_ERROR;
       return buildMcpErrorResult(reason, `failed to publish shared observation: ${errText}`);
     }
+    if (!directAck.acceptedIds.includes(candidateProjId)) {
+      const errText = directAck.retiredIds.includes(candidateProjId)
+        ? 'shared_projection_retired_on_server'
+        : 'shared_projection_not_confirmed';
+      return buildMcpErrorResult(MCP_ERROR_REASONS.INTERNAL_ERROR, `failed to publish shared observation: ${errText}`);
+    }
+
+    const confirmedInput: WriteProcessedProjectionInput = {
+      ...projectionInput,
+      id: candidateProjId,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    const confirmedProjection = deps.writeProcessedProjection
+      ? await client.callOrElse('writeProcessedProjection', [confirmedInput], () => deps.writeProcessedProjection!(confirmedInput))
+      : await client.run<ProcessedContextProjection>('writeProcessedProjection', [confirmedInput]);
 
     return {
       status: 'ok',
-      observationId: projection.id,
-      projectionId: projection.id,
-      ...(Array.isArray(replResult.retiredIds) ? { retiredIds: replResult.retiredIds } : {}),
+      observationId: confirmedProjection.id,
+      projectionId: confirmedProjection.id,
+      ...(directAck.retiredIds.length > 0 ? { retiredIds: directAck.retiredIds } : {}),
       scope: effectiveScope,
       origin: 'user_note',
       fingerprint,

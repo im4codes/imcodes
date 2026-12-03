@@ -145,34 +145,36 @@ describe('memory MCP write tools', () => {
       },
     });
     const writeProcessedProjection = vi.fn((input) => ({
-      id: 'proj-shared-1',
+      id: input.id ?? 'proj-shared-1',
       namespace: input.namespace,
       scope: input.namespace.scope,
       class: input.class,
       sourceEventIds: input.sourceEventIds,
       summary: input.summary,
       content: input.content,
-      createdAt: 100,
-      updatedAt: 100,
+      createdAt: input.createdAt ?? 100,
+      updatedAt: input.updatedAt ?? 100,
       hitCount: 0,
     }));
-    const replicateSharedProjection = vi.fn(async () => ({
-      replicatedNamespaces: 1,
-      replicatedProjections: 1,
-      acceptedIds: ['proj-shared-1'],
-      failures: [],
+    const replicateSharedDirect = vi.fn(async (_creds, payload) => ({
+      acceptedIds: [payload.projection.id],
+      retiredIds: [],
     }));
     const result = await saveObservation(
       { content: 'Shared architectural decision', targetScope: 'project_shared', tags: ['arch'] },
       sharedCaller,
       {
         writeProcessedProjection,
-        replicateSharedProjection,
+        replicateSharedDirect,
         loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-1', token: 'tok-1' }),
       },
     );
-    expect(result).toMatchObject({ status: 'ok', projectionId: 'proj-shared-1', scope: 'project_shared', state: 'active' });
+    expect(result).toMatchObject({ status: 'ok', scope: 'project_shared', state: 'active' });
+    expect(replicateSharedDirect).toHaveBeenCalledTimes(1);
+    const replicatedProjId = replicateSharedDirect.mock.calls[0]![1].projection.id;
+    expect(result).toMatchObject({ projectionId: replicatedProjId });
     expect(writeProcessedProjection).toHaveBeenCalledWith(expect.objectContaining({
+      id: replicatedProjId,
       namespace: expect.objectContaining({
         scope: 'project_shared',
         projectId: 'github.com/acme/repo',
@@ -180,7 +182,6 @@ describe('memory MCP write tools', () => {
         workspaceId: 'ws-1',
       }),
     }));
-    expect(replicateSharedProjection).toHaveBeenCalledTimes(1);
 
     // Offline / no-credentials shared save MUST fail closed and NEVER write local 'active' projection
     const offlineWriteSpy = vi.fn();
@@ -195,38 +196,37 @@ describe('memory MCP write tools', () => {
     expect(offline).toMatchObject({ status: 'error' });
     expect(offlineWriteSpy).not.toHaveBeenCalled();
 
-    // Unconfirmed replication (acceptedIds omits id even with failures: []) must NOT fake ok/active
+    // Unconfirmed replication (acceptedIds omits id) must fail closed BEFORE any local SQLite write
+    const unconfirmedWriteSpy = vi.fn();
     const unconfirmed = await saveObservation(
       { content: 'Unconfirmed shared write', targetScope: 'project_shared' },
       sharedCaller,
       {
-        writeProcessedProjection,
-        replicateSharedProjection: vi.fn(async () => ({
-          replicatedNamespaces: 1,
-          replicatedProjections: 0,
+        writeProcessedProjection: unconfirmedWriteSpy,
+        replicateSharedDirect: vi.fn(async () => ({
           acceptedIds: [],
-          failures: [],
+          retiredIds: [],
         })),
         loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-1', token: 'tok-1' }),
       },
     );
     expect(unconfirmed).toMatchObject({ status: 'error' });
+    expect(unconfirmedWriteSpy).not.toHaveBeenCalled();
 
+    const deniedWriteSpy = vi.fn();
     const denied = await saveObservation(
       { content: 'Denied shared decision', targetScope: 'workspace_shared' },
       sharedCaller,
       {
-        writeProcessedProjection,
-        replicateSharedProjection: vi.fn(async () => ({
-          replicatedNamespaces: 0,
-          replicatedProjections: 0,
-          acceptedIds: [],
-          failures: [{ namespace: sharedCaller.namespace, error: '403 forbidden' }],
-        })),
+        writeProcessedProjection: deniedWriteSpy,
+        replicateSharedDirect: vi.fn(async () => {
+          throw new Error('processed_remote_replication_failed:403:forbidden');
+        }),
         loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-1', token: 'tok-1' }),
       },
     );
     expect(denied).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+    expect(deniedWriteSpy).not.toHaveBeenCalled();
   });
 
   it('saves preferences through explicit observation writes without @pref parsing authority', async () => {

@@ -106,6 +106,8 @@ export function resolveSessionMcpCallerContext(params: {
       userId: storedUserId,
       namespace: storedNamespace,
       sessionName: session.name,
+      sessionInstanceId: session.sessionInstanceId ?? null,
+      runtimeEpoch: session.runtimeEpoch ?? null,
       projectName: session.projectName,
       projectRoot: session.projectDir,
       serverId: effectiveServerId,

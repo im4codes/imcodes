@@ -255,6 +255,35 @@ async function postProcessedContext(
 }
 
 /**
+ * Send a single shared processed projection directly to `/shared-context/processed`
+ * without enqueueing into `pendingProjectionIds` or writing local SQLite first.
+ * Callers must persist the projection locally only after server confirmation.
+ */
+export async function replicateProcessedProjectionDirect(
+  credentials: ProcessedContextReplicationCredentials,
+  input: {
+    namespace: ContextNamespace;
+    projection: ReplicableProcessedProjection;
+  },
+): Promise<{ acceptedIds: string[]; retiredIds: string[] }> {
+  const sanitized = sanitizeNonPersonalProjection(input.projection);
+  const ack = await postProcessedContext(credentials, {
+    namespace: input.namespace,
+    projections: [sanitized],
+  });
+  const retiredIds = Array.isArray(ack.retiredIds)
+    ? ack.retiredIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  const retiredSet = new Set(retiredIds);
+  const acceptedIds = Array.isArray(ack.acceptedIds)
+    ? ack.acceptedIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : (ack.projectionCount ?? 1) > 0 && !retiredSet.has(sanitized.id)
+      ? [sanitized.id]
+      : [];
+  return { acceptedIds, retiredIds };
+}
+
+/**
  * Send a single atomic shared supersede request directly to the dedicated
  * `/shared-context/supersede` endpoint without enqueueing into `pendingProjectionIds`.
  * Older servers without this endpoint fail closed with 404 before any mutation, and

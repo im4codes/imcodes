@@ -1,4 +1,4 @@
-import { createServer, type Server as HttpServer } from 'node:http';
+import http, { createServer, type Server as HttpServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getRequestListener } from '@hono/node-server';
@@ -54,6 +54,13 @@ import {
   setCapabilityAuthority,
 } from '../../src/capability/capability-authorization.js';
 import { getSession, removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
+import {
+  ensureContextNamespace,
+  getProcessedProjectionById,
+  getReplicationState,
+  listContextObservations,
+  listProcessedProjections,
+} from '../../src/store/context-store.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 import { registerMemoryShortRef } from '../../src/context/memory-short-ref.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
@@ -824,5 +831,212 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
       input: { content: 'Stale runtime', targetScope: 'project_shared' },
     });
     expect(staleRes.status).toBe(409);
+  });
+
+  it('counterexample (P0 #1): restart during RPC readBody or with stale caller runtime binding fails closed without using newer runtime authority', async () => {
+    const preRestartSession = seedSession({
+      name: BRAIN_SESSION,
+      runtimeType: 'process',
+      agentType: 'claude-code',
+      providerId: 'claude-code',
+      state: 'running',
+      sessionInstanceId: 'inst-r2-ce',
+      runtimeEpoch: 'epoch-r2-old',
+    });
+
+    const newEpochToken = await issueOwnerMachineAuthorityForSession(testServer.db, {
+      actorUserId: OWNER_ID,
+      sourceServerId: SERVER_ID,
+      sessionName: BRAIN_SESSION,
+      projectName: PROJECT_NAME,
+      actionId: 'act-r2-new-epoch',
+    });
+    expect(newEpochToken).toBeTruthy();
+
+    // 1. Chunked POST to MEMORY_MCP_DAEMON_RPC_PATH: session restarts during `await readBody(...)`.
+    const rpcPayload = JSON.stringify({
+      sessionInstanceId: preRestartSession.sessionInstanceId,
+      runtimeEpoch: preRestartSession.runtimeEpoch,
+      serverId: SERVER_ID,
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: 'Stale RPC during readBody', targetScope: 'project_shared' },
+    });
+    const splitAt = Math.floor(rpcPayload.length / 2);
+
+    let resolveArrived!: () => void;
+    const reqArrived = new Promise<void>((resolve) => { resolveArrived = resolve; });
+    const onRequest = (incoming: http.IncomingMessage) => {
+      if (incoming.url === MEMORY_MCP_DAEMON_RPC_PATH) resolveArrived();
+    };
+    hookServer.on('request', onRequest);
+
+    const requestCountBefore = testServer.requestLogs.length;
+    try {
+      const chunkedResponse = await new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+        const req = http.request({
+          agent: false,
+          hostname: '127.0.0.1',
+          port: hookPort,
+          path: MEMORY_MCP_DAEMON_RPC_PATH,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': String(Buffer.byteLength(rpcPayload)),
+            'x-imcodes-session': preRestartSession.name,
+            [HOOK_SESSION_CREDENTIAL_HEADER]: preRestartSession.hookCredential!,
+          },
+        }, (res) => {
+          let raw = '';
+          res.on('data', (chunk) => { raw += chunk; });
+          res.on('end', () => {
+            resolve({ status: res.statusCode ?? 0, body: JSON.parse(raw) as Record<string, unknown> });
+          });
+        });
+        req.on('error', reject);
+        req.write(rpcPayload.slice(0, splitAt));
+        void reqArrived.then(() => {
+          // Simulate daemon/session restart mid-readBody with a fresh runtimeEpoch & owner authority.
+          upsertSession({
+            ...preRestartSession,
+            runtimeEpoch: 'epoch-r2-new',
+          });
+          bindProcessSharedMachineActivity(
+            BRAIN_SESSION,
+            { sessionInstanceId: preRestartSession.sessionInstanceId!, runtimeEpoch: 'epoch-r2-new' },
+            { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: newEpochToken! },
+            { sessionRunning: true },
+          );
+          req.end(rpcPayload.slice(splitAt));
+        });
+      });
+
+      expect(chunkedResponse.status).toBe(409);
+      expect(chunkedResponse.body).toMatchObject({ ok: false, error: 'daemon_memory_worker_stale_runtime' });
+      expect(testServer.requestLogs.length).toBe(requestCountBefore);
+      expect(testServer.projections.size).toBe(0);
+    } finally {
+      hookServer.removeListener('request', onRequest);
+    }
+
+    // 2. Direct `invokeDaemonMemoryMcpTool` with caller bound to stale `epoch-r2-old` while live session is `epoch-r2-new`
+    // MUST fail closed and NEVER adopt `epoch-r2-new`'s live turn authority across `await import(...)`.
+    const staleCaller = {
+      userId: OWNER_ID,
+      namespace: preRestartSession.contextNamespace!,
+      sessionName: BRAIN_SESSION,
+      sessionInstanceId: preRestartSession.sessionInstanceId!,
+      runtimeEpoch: 'epoch-r2-old',
+      projectName: PROJECT_NAME,
+      projectRoot: preRestartSession.projectDir,
+      serverId: SERVER_ID,
+      providerId: 'claude-code',
+      transport: 'in_process' as const,
+    };
+    const staleToolRes = await invokeDaemonMemoryMcpTool(staleCaller, MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION, {
+      content: 'Stale caller invocation must not use newer runtime authority',
+      targetScope: 'project_shared',
+    });
+    expect(staleToolRes).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+    expect(String(staleToolRes.message ?? '')).toContain('shared_machine_authority_unavailable');
+    expect(testServer.requestLogs.length).toBe(requestCountBefore);
+    expect(testServer.projections.size).toBe(0);
+
+    // 3. Matching live caller (`epoch-r2-new`) succeeds cleanly.
+    const liveRes = await invokeDaemonMemoryMcpTool(
+      { ...staleCaller, runtimeEpoch: 'epoch-r2-new' },
+      MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      { content: 'Fresh runtime invocation succeeds', targetScope: 'project_shared' },
+    );
+    expect(liveRes).toMatchObject({ status: 'ok', scope: 'project_shared', state: 'active' });
+    expect(testServer.projections.size).toBe(1);
+  });
+
+  it('counterexample (P0 #2): rejected shared write never writes SQLite first and preserves previously published projection and observation on duplicate-content retry', async () => {
+    const ownerSession = seedSession({
+      name: BRAIN_SESSION,
+      runtimeType: 'process',
+      agentType: 'claude-code',
+      providerId: 'claude-code',
+      state: 'running',
+      sessionInstanceId: 'inst-r2-dup',
+      runtimeEpoch: 'epoch-r2-dup',
+    });
+
+    const ownerToken = await issueOwnerMachineAuthorityForSession(testServer.db, {
+      actorUserId: OWNER_ID,
+      sourceServerId: SERVER_ID,
+      sessionName: BRAIN_SESSION,
+      projectName: PROJECT_NAME,
+      actionId: 'act-r2-dup-pub',
+    });
+    expect(ownerToken).toBeTruthy();
+    bindProcessSharedMachineActivity(
+      BRAIN_SESSION,
+      { sessionInstanceId: ownerSession.sessionInstanceId!, runtimeEpoch: ownerSession.runtimeEpoch! },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: ownerToken! },
+      { sessionRunning: true },
+    );
+
+    const duplicateContent = 'Confirmed shared invariant preserved on unauthorized retry';
+    const firstRes = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: duplicateContent, targetScope: 'project_shared' },
+    });
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.body).toMatchObject({
+      ok: true,
+      result: { status: 'ok', scope: 'project_shared', state: 'active' },
+    });
+    const firstProjId = String((firstRes.body.result as { projectionId: string }).projectionId);
+    const localBefore = getProcessedProjectionById(firstProjId);
+    expect(localBefore).toBeDefined();
+    expect(localBefore?.summary).toBe(duplicateContent);
+    const sharedNs = localBefore!.namespace;
+    expect(testServer.projections.get(firstProjId)?.status).toBe('active');
+    const nsRowBefore = ensureContextNamespace(sharedNs);
+    const obsBefore = listContextObservations({ namespaceId: nsRowBefore.id });
+    expect(obsBefore.some((o) => o.projectionId === firstProjId && o.state === 'active')).toBe(true);
+    expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
+
+    // Now clear turn authority (idle session -> server rejects with 403 shared_host_daemon_authority_required).
+    releaseProcessSharedMachineAuthority(BRAIN_SESSION, { forceSettle: true });
+    upsertSession({ ...ownerSession, state: 'idle' });
+    markTreeSessionIdle(BRAIN_SESSION);
+
+    // Retry with IDENTICAL content: must fail closed and NEVER delete/corrupt `firstProjId` locally or remotely!
+    const retryRejected = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: duplicateContent, targetScope: 'project_shared' },
+    });
+    expect(retryRejected.status).toBe(200);
+    expect(retryRejected.body).toMatchObject({
+      ok: true,
+      result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },
+    });
+    expect(String((retryRejected.body.result as { message?: string }).message ?? '')).toContain('shared_host_daemon_authority_required');
+
+    // Prior published record in BOTH server and local SQLite (`context_processed_local` & `context_observations`) MUST remain intact!
+    expect(testServer.projections.get(firstProjId)?.status).toBe('active');
+    const localAfter = getProcessedProjectionById(firstProjId);
+    expect(localAfter).toBeDefined();
+    expect(localAfter?.updatedAt).toBe(localBefore?.updatedAt);
+    expect(localAfter?.summary).toBe(duplicateContent);
+    const obsAfter = listContextObservations({ namespaceId: nsRowBefore.id });
+    expect(obsAfter.some((o) => o.projectionId === firstProjId && o.state === 'active')).toBe(true);
+    expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
+
+    // Brand-new rejected shared write must also leave ZERO local projections or observations behind.
+    const brandNewRejected = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: 'Unpublished rejected shared note', targetScope: 'project_shared' },
+    });
+    expect(brandNewRejected.status).toBe(200);
+    expect(brandNewRejected.body).toMatchObject({
+      ok: true,
+      result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN },
+    });
+    expect(listProcessedProjections(sharedNs).map((p) => p.id)).toEqual([firstProjId]);
+    expect(listContextObservations({ namespaceId: nsRowBefore.id }).map((o) => o.projectionId)).toEqual([firstProjId]);
+    expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
   });
 });

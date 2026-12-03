@@ -11,6 +11,9 @@ export interface McpRuntimeCaller {
   userId: string;
   namespace: ContextNamespace;
   sessionName: string | null;
+  /** Bound daemon runtime instance & epoch captured from the verified SessionRecord (for in_process / streamable_http). */
+  sessionInstanceId?: string | null;
+  runtimeEpoch?: string | null;
   /** Separate write attribution for supervised helpers; authorization stays owner-scoped. */
   sourceSessionName?: string | null;
   projectName: string | null;

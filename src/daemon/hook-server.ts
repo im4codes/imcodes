@@ -1080,7 +1080,11 @@ async function resolveLiveSessionSharedMachineAuthority(params: {
   expectedInstanceId?: string;
   expectedRuntimeEpoch?: string;
 }) {
-  const session = params.sessionName ? getSession(params.sessionName) : null;
+  if (!params.sessionName) {
+    return { ok: false as const };
+  }
+  const { getTransportRuntime } = await import('../agent/session-manager.js');
+  const session = getSession(params.sessionName);
   if (
     !session
     || session.state === 'stopped'
@@ -1093,7 +1097,6 @@ async function resolveLiveSessionSharedMachineAuthority(params: {
   ) {
     return { ok: false as const };
   }
-  const { getTransportRuntime } = await import('../agent/session-manager.js');
   const runtime = getTransportRuntime(session.name);
   const resolved = resolveSessionEffectiveSharedMachineAuthority({
     sessionName: session.name,
@@ -1112,13 +1115,18 @@ function createDaemonSessionSharedMachineAuthorityLoader(
   caller: McpRuntimeCaller,
 ): () => Promise<string | null> {
   const sessionName = caller.sessionName?.trim() ?? '';
-  const initialSession = sessionName ? getSession(sessionName) : null;
-  const boundInstanceId = typeof initialSession?.sessionInstanceId === 'string' && initialSession.sessionInstanceId
-    ? initialSession.sessionInstanceId
-    : '';
-  const boundRuntimeEpoch = typeof initialSession?.runtimeEpoch === 'string' && initialSession.runtimeEpoch
-    ? initialSession.runtimeEpoch
-    : '';
+  const hasCallerRuntimeBinding = caller.sessionInstanceId !== undefined || caller.runtimeEpoch !== undefined;
+  const initialSession = !hasCallerRuntimeBinding && sessionName ? getSession(sessionName) : null;
+  const boundInstanceId = hasCallerRuntimeBinding
+    ? (caller.sessionInstanceId?.trim() ?? '')
+    : (typeof initialSession?.sessionInstanceId === 'string' && initialSession.sessionInstanceId
+        ? initialSession.sessionInstanceId
+        : '');
+  const boundRuntimeEpoch = hasCallerRuntimeBinding
+    ? (caller.runtimeEpoch?.trim() ?? '')
+    : (typeof initialSession?.runtimeEpoch === 'string' && initialSession.runtimeEpoch
+        ? initialSession.runtimeEpoch
+        : '');
   return async () => {
     if (!sessionName || !boundInstanceId || !boundRuntimeEpoch) {
       throw new Error('shared_machine_authority_unavailable');
@@ -1155,11 +1163,11 @@ export async function invokeDaemonMemoryMcpTool(
   tool: MemoryMcpDaemonToolName,
   input?: unknown,
 ): Promise<Record<string, unknown>> {
+  const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller);
   const [{ createMemoryMcpToolHandlers }, { withPairsLegacyTools }] = await Promise.all([
     import('./memory-mcp-tools.js'),
     import('./task-pairs/legacy-tools.js'),
   ]);
-  const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller);
   const handlers = createMemoryMcpToolHandlers(caller, {
     cronOptions: { loadSharedMachineAuthority },
     memorySearchOptions: { loadSharedMachineAuthority },
@@ -1406,14 +1414,20 @@ export async function startHookServer(
     if (url === MEMORY_MCP_DAEMON_RPC_PATH) {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-      const session = senderSessionName ? getSession(senderSessionName) : null;
-      if (!session || session.state === 'stopped') {
+      const initialSession = senderSessionName ? getSession(senderSessionName) : null;
+      if (!initialSession || initialSession.state === 'stopped') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'daemon_memory_worker_identity_unavailable' }));
         return;
       }
       try {
         const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
+        const session = senderSessionName ? getSession(senderSessionName) : null;
+        if (!session || session.state === 'stopped') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'daemon_memory_worker_identity_unavailable' }));
+          return;
+        }
         if (body.sessionInstanceId !== session.sessionInstanceId
           || body.runtimeEpoch !== session.runtimeEpoch) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -1472,14 +1486,20 @@ export async function startHookServer(
     if (url === EXECUTION_POOL_DAEMON_RPC_PATH) {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-      const session = senderSessionName ? getSession(senderSessionName) : null;
-      if (!session || session.state === 'stopped') {
+      const initialSession = senderSessionName ? getSession(senderSessionName) : null;
+      if (!initialSession || initialSession.state === 'stopped') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'daemon_execution_pool_identity_unavailable' }));
         return;
       }
       try {
         const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
+        const session = senderSessionName ? getSession(senderSessionName) : null;
+        if (!session || session.state === 'stopped') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'daemon_execution_pool_identity_unavailable' }));
+          return;
+        }
         if (body.sessionInstanceId !== session.sessionInstanceId
           || body.runtimeEpoch !== session.runtimeEpoch) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -1534,14 +1554,20 @@ export async function startHookServer(
     if (url === P2P_DAEMON_RPC_PATH) {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-      const session = senderSessionName ? getSession(senderSessionName) : null;
-      if (!session || session.state === 'stopped') {
+      const initialSession = senderSessionName ? getSession(senderSessionName) : null;
+      if (!initialSession || initialSession.state === 'stopped') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'daemon_p2p_identity_unavailable' }));
         return;
       }
       try {
         const body = JSON.parse(await readBody(req, MEMORY_MCP_DAEMON_RPC_MAX_BODY_BYTES)) as Record<string, unknown>;
+        const session = senderSessionName ? getSession(senderSessionName) : null;
+        if (!session || session.state === 'stopped') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'daemon_p2p_identity_unavailable' }));
+          return;
+        }
         if (body.sessionInstanceId !== session.sessionInstanceId
           || body.runtimeEpoch !== session.runtimeEpoch) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -1596,14 +1622,20 @@ export async function startHookServer(
     if (url === TASK_ADMISSION_HOOK_PATH) {
       const senderHeader = req.headers['x-imcodes-session'];
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-      const session = senderSessionName ? getSession(senderSessionName) : null;
-      if (!session || session.state === 'stopped') {
+      const initialSession = senderSessionName ? getSession(senderSessionName) : null;
+      if (!initialSession || initialSession.state === 'stopped') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: 'task_admission_identity_unavailable' }));
         return;
       }
       try {
         const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
+        const session = senderSessionName ? getSession(senderSessionName) : null;
+        if (!session || session.state === 'stopped') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'task_admission_identity_unavailable' }));
+          return;
+        }
         if (body.sessionInstanceId !== session.sessionInstanceId
           || body.runtimeEpoch !== session.runtimeEpoch) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
