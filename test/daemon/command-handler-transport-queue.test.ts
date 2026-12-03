@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SESSION_IDENTITY_SESSION_MAX_CHARS } from '../../shared/session-identity.js';
+import { PendingQuestionRegistry } from '../../src/agent/pending-question-registry.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1727,6 +1728,199 @@ describe('handleWebCommand transport queue behavior', () => {
         status: 'accepted',
         delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
       });
+    });
+
+    it('upgrades settled DELIVERY_UNCONFIRMED ledger to accepted on late resolved and preserves DELIVERY_UNCONFIRMED on external_terminal', async () => {
+      let lateSettledCb: ((outcome: 'resolved' | 'failed' | 'external_terminal') => void) | undefined;
+      const beginInPlaceAnswerOrigin = vi.fn(() => ({ commit: vi.fn(), rollback: vi.fn() }));
+      const resolvePendingQuestionAsync = vi.fn(async (
+        _s: string,
+        _a: string,
+        _id?: string,
+        opts?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal') => void },
+      ) => {
+        expect(opts?.onBeforeSubmit?.()).toBe(true);
+        lateSettledCb = opts?.onLateSettled;
+        return 'unconfirmed' as const;
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-oc-late-res',
+        beginInPlaceAnswerOrigin,
+        send: vi.fn(() => 'sent'),
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'opencode',
+        resolvePendingQuestionAsync,
+      });
+
+      const sharedActor = {
+        actorUserId: 'shared-user-late-res',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+      };
+      // 1. Late explicit resolution updates the settled ledger entry to accepted and replays idempotently
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Deploy',
+        commandId: 'ans-late-res-1',
+        toolUseId: 'toolu_late_res_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_res_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-res-1')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+
+      lateSettledCb?.('resolved');
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Deploy',
+        commandId: 'ans-late-res-1',
+        toolUseId: 'toolu_late_res_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_res_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledTimes(1);
+      expect(ackCalls('ans-late-res-1')[1]).toMatchObject({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+      });
+
+      // 2. External terminal SSE settlement preserves DELIVERY_UNCONFIRMED and stops retries without forging accepted
+      lateSettledCb = undefined;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-ext-term-1',
+        toolUseId: 'toolu_ext_term_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_ext_term_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-ext-term-1')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+
+      lateSettledCb?.('external_terminal');
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-ext-term-1',
+        toolUseId: 'toolu_ext_term_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_ext_term_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledTimes(2);
+      expect(ackCalls('ans-ext-term-1')[1]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Approve',
+        commandId: 'ans-ext-term-2',
+        toolUseId: 'toolu_ext_term_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-ext-term-2')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      });
+    });
+
+    it('falls back to queued message on idle runtime when timed-out sync question has no active pending entry, while failing closed if an active entry cannot bind', async () => {
+      const registry = new PendingQuestionRegistry<boolean>();
+      let hasActiveDispatch = false;
+      const beginInPlaceAnswerOrigin = vi.fn(() => (hasActiveDispatch ? { commit: vi.fn(), rollback: vi.fn() } : null));
+      const send = vi.fn(() => 'queued');
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-sync-idle',
+        beginInPlaceAnswerOrigin,
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'claude-code-sdk',
+        resolvePendingQuestion: (
+          sessionId: string,
+          _answer: string,
+          expectedToolUseId?: string,
+          opts?: { onBeforeSubmit?: () => boolean },
+        ) => registry.resolveIfMatches(sessionId, true, expectedToolUseId, opts?.onBeforeSubmit),
+      });
+
+      const sharedActor = {
+        actorUserId: 'shared-user-sync-idle',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+      };
+
+      // Case A: Timed-out question (no pending entry) on idle runtime -> must NOT call beginInPlaceAnswerOrigin and must fall back to runtime.send
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option B',
+        commandId: 'ans-sync-idle-1',
+        toolUseId: 'toolu_sync_idle_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_sync_idle_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(beginInPlaceAnswerOrigin).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledWith(
+        'Option B',
+        undefined,
+        undefined,
+        undefined,
+        expect.objectContaining({
+          sharedActor,
+          sharedMachineAuthority: 'trg_sync_idle_1',
+          queuePlacement: 'front',
+        }),
+      );
+      expect(ackCalls('ans-sync-idle-1')[0]).toMatchObject({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.QUEUED,
+      });
+
+      // Case B: Active pending entry exists, but runtime cannot bind origin (returns null) -> fail closed without settling entry
+      const waitPromise = registry.wait('deck_transport_brain', {
+        timeoutMs: 5_000,
+        fallback: false,
+        toolUseId: 'toolu_sync_active_fail',
+      });
+      hasActiveDispatch = false;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option A',
+        commandId: 'ans-sync-active-1',
+        toolUseId: 'toolu_sync_active_fail',
+        sharedActor,
+        sharedMachineAuthority: 'trg_sync_active_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(beginInPlaceAnswerOrigin).toHaveBeenCalledTimes(1);
+      expect(registry.has('deck_transport_brain')).toBe(true);
+      expect(ackCalls('ans-sync-active-1')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      });
+      registry.release('deck_transport_brain');
+      await expect(waitPromise).resolves.toBe(false);
     });
   });
 

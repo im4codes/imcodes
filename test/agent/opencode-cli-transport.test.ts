@@ -3380,14 +3380,39 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1')).resolves.toBe('unconfirmed');
     expect(replyMock).toHaveBeenCalledTimes(1);
 
-    rejectReply(new Error('OpenCode daemon rejected reply'));
+    rejectReply(Object.assign(new Error('OpenCode daemon rejected reply'), { status: 400 }));
     await expect(first).resolves.toBe('failed');
 
-    // Retry succeeds after failure restored pending question
+    // Retry succeeds after explicit rejection restored pending question
     await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1')).resolves.toBe('resolved');
     expect(replyMock).toHaveBeenCalledTimes(2);
 
-    // Local timeout -> 'unconfirmed' holds until late question.reply + question.replied settles cleanly (never returning 'no_pending')
+    // Ambiguous transport error BEFORE timeout (e.g. ECONNRESET) returns 'unconfirmed',
+    // does NOT restore pending question, holds claim across retry, and invokes 'external_terminal' on SSE
+    v1Q.push({
+      type: 'question.asked',
+      properties: {
+        sessionID: 'ses-v1-qfail',
+        id: 'qreq-v1-ambig',
+        tool: { callID: 'call-v1-ambig' },
+        questions: [{ header: 'DeployAmbig', question: 'Confirm ambig?', options: [{ label: 'Yes' }] }],
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(2));
+    replyMock.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+    const ambigCb = vi.fn();
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-ambig', { onLateSettled: ambigCb })).resolves.toBe('unconfirmed');
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-ambig')).resolves.toBe('unconfirmed');
+    expect(replyMock).toHaveBeenCalledTimes(3);
+    v1Q.push({
+      type: 'question.rejected',
+      properties: { sessionID: 'ses-v1-qfail', requestID: 'qreq-v1-ambig' },
+    });
+    await vi.waitFor(() => expect(ambigCb).toHaveBeenCalledWith('external_terminal'));
+    expect(ambigCb).not.toHaveBeenCalledWith('resolved');
+    expect(ambigCb).not.toHaveBeenCalledWith('failed');
+
+    // Local timeout -> 'unconfirmed' holds until late question.reply resolves cleanly (never returning 'no_pending')
     (v1 as any).questionReplyTimeoutMs = 20;
     v1Q.push({
       type: 'question.asked',
@@ -3398,7 +3423,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
         questions: [{ header: 'Deploy2', question: 'Confirm?', options: [{ label: 'Yes' }] }],
       },
     });
-    await vi.waitFor(() => expect(tools).toHaveLength(2));
+    await vi.waitFor(() => expect(tools).toHaveLength(3));
     let resolveLateV1!: (val: { data: boolean }) => void;
     replyMock.mockImplementationOnce(() => new Promise((resolve) => { resolveLateV1 = resolve; }));
     const lateCb = vi.fn();
@@ -3407,6 +3432,27 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     resolveLateV1({ data: true });
     await vi.waitFor(() => expect(lateCb).toHaveBeenCalledWith('resolved'));
     await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-2')).resolves.toBe('unconfirmed');
+
+    // Local timeout -> external SSE question.replied notifies 'external_terminal', never 'resolved'
+    v1Q.push({
+      type: 'question.asked',
+      properties: {
+        sessionID: 'ses-v1-qfail',
+        id: 'qreq-v1-ext',
+        tool: { callID: 'call-v1-ext' },
+        questions: [{ header: 'DeployExt', question: 'Confirm ext?', options: [{ label: 'Yes' }] }],
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(4));
+    replyMock.mockImplementationOnce(() => new Promise(() => {}));
+    const extCb = vi.fn();
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-ext', { onLateSettled: extCb })).resolves.toBe('unconfirmed');
+    v1Q.push({
+      type: 'question.replied',
+      properties: { sessionID: 'ses-v1-qfail', requestID: 'qreq-v1-ext', answers: [['Yes']] },
+    });
+    await vi.waitFor(() => expect(extCb).toHaveBeenCalledWith('external_terminal'));
+    expect(extCb).not.toHaveBeenCalledWith('resolved');
 
     await v1.disconnect();
   });

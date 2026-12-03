@@ -2189,15 +2189,41 @@ describe('OpenCodeSdkProvider', () => {
     expect(inFlightConcurrent).toBe('unconfirmed');
     expect(harness.client.session.form.reply).toHaveBeenCalledTimes(1);
 
-    // Reject first call -> returns 'failed' and restores pending form for retry
-    rejectFirst(new Error('HTTP 502 upstream error'));
+    // Explicit 400 rejection -> returns 'failed' and restores pending form for retry
+    rejectFirst(Object.assign(new Error('HTTP 400 invalid form reply'), { status: 400 }));
     await expect(firstPromise).resolves.toBe('failed');
 
     // Retry with same callId now succeeds and returns 'resolved'
     await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-async-1')).resolves.toBe('resolved');
     expect(harness.client.session.form.reply).toHaveBeenCalledTimes(2);
 
-    // Local timeout -> 'unconfirmed' keeps hold until late resolution (then returns 'unconfirmed', never 'no_pending')
+    // Ambiguous transport error BEFORE timeout (e.g. ECONNRESET / 502) -> returns 'unconfirmed',
+    // does NOT restore pending form, holds claim across retry, and notifies external_terminal on SSE
+    harness.queue.push({
+      type: 'form.created',
+      data: {
+        form: {
+          id: 'form-async-ambig',
+          sessionID: 'oc-session-1',
+          metadata: { callID: 'call-ambig-1' },
+          fields: [{ key: 'confirm', type: 'boolean', title: 'Ambiguous transport test?', options: [{ label: 'true' }] }],
+        },
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(2));
+    harness.client.session.form.reply.mockRejectedValueOnce(
+      Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+    );
+    const onAmbigSettled = vi.fn();
+    await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-ambig-1', { onLateSettled: onAmbigSettled })).resolves.toBe('unconfirmed');
+    await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-ambig-1')).resolves.toBe('unconfirmed');
+    expect(harness.client.session.form.reply).toHaveBeenCalledTimes(3);
+    harness.queue.push({ type: 'form.replied', data: { sessionID: 'oc-session-1', id: 'form-async-ambig', answer: { confirm: true } } });
+    await vi.waitFor(() => expect(onAmbigSettled).toHaveBeenCalledWith('external_terminal'));
+    expect(onAmbigSettled).not.toHaveBeenCalledWith('resolved');
+    expect(onAmbigSettled).not.toHaveBeenCalledWith('failed');
+
+    // Local timeout -> 'unconfirmed' holds until late response OR external SSE terminal
     (provider as any).questionReplyTimeoutMs = 20;
     harness.queue.push({
       type: 'form.created',
@@ -2210,7 +2236,7 @@ describe('OpenCodeSdkProvider', () => {
         },
       },
     });
-    await vi.waitFor(() => expect(tools).toHaveLength(2));
+    await vi.waitFor(() => expect(tools).toHaveLength(3));
 
     let resolveLate!: () => void;
     harness.client.session.form.reply.mockImplementationOnce(() => new Promise<void>((resolve) => {
@@ -2220,13 +2246,33 @@ describe('OpenCodeSdkProvider', () => {
     await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-timeout-1', { onLateSettled })).resolves.toBe('unconfirmed');
     // Retry while still unconfirmed does not duplicate RPC
     await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-timeout-1')).resolves.toBe('unconfirmed');
-    expect(harness.client.session.form.reply).toHaveBeenCalledTimes(3);
+    expect(harness.client.session.form.reply).toHaveBeenCalledTimes(4);
 
-    // Late provider success + form.replied SSE resolves cleanly without freeing retry fallback to 'no_pending'
+    // Late provider success resolves once with 'resolved' without freeing retry fallback to 'no_pending'
     resolveLate();
-    harness.queue.push({ type: 'form.replied', data: { sessionID: 'oc-session-1', id: 'form-async-timeout', answer: { confirm: true } } });
     await vi.waitFor(() => expect(onLateSettled).toHaveBeenCalledWith('resolved'));
+    harness.queue.push({ type: 'form.replied', data: { sessionID: 'oc-session-1', id: 'form-async-timeout', answer: { confirm: true } } });
     await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-timeout-1')).resolves.toBe('unconfirmed');
+
+    // External SSE settlement on timed-out submission invokes 'external_terminal', never 'resolved'
+    harness.queue.push({
+      type: 'form.created',
+      data: {
+        form: {
+          id: 'form-async-ext',
+          sessionID: 'oc-session-1',
+          metadata: { callID: 'call-ext-1' },
+          fields: [{ key: 'confirm', type: 'boolean', title: 'External SSE test?', options: [{ label: 'true' }] }],
+        },
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(4));
+    harness.client.session.form.reply.mockImplementationOnce(() => new Promise<void>(() => {}));
+    const onExternalSettled = vi.fn();
+    await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-ext-1', { onLateSettled: onExternalSettled })).resolves.toBe('unconfirmed');
+    harness.queue.push({ type: 'form.cancelled', data: { sessionID: 'oc-session-1', id: 'form-async-ext' } });
+    await vi.waitFor(() => expect(onExternalSettled).toHaveBeenCalledWith('external_terminal'));
+    expect(onExternalSettled).not.toHaveBeenCalledWith('resolved');
     await provider.disconnect();
   });
 

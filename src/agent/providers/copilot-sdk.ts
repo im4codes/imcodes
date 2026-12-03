@@ -394,7 +394,12 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
   private approvalCallbacks: Array<(sessionId: string, req: ApprovalRequest) => void> = [];
 
-  resolvePendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus {
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: { onBeforeSubmit?: () => boolean },
+  ): ResolvedQuestionStatus {
     const trimmed = answer.trim();
     for (const [routeId, state] of this.sessions) {
       if ((state.sessionName ?? routeId) !== sessionName) continue;
@@ -403,7 +408,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       return this.questions.resolveIfMatches(routeId, {
         answer: trimmed,
         wasFreeform: !choices.includes(trimmed),
-      }, expectedToolUseId);
+      }, expectedToolUseId, options?.onBeforeSubmit);
     }
     return 'no_pending';
   }

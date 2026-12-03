@@ -9637,15 +9637,17 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
 
   const authority = extractCommandAuthorities(cmd);
   const actorKey = authority.sharedActor?.actorUserId ? `share:${authority.sharedActor.actorUserId}` : 'owner';
+  const fingerprint = commandId
+    ? computeAskAnswerFingerprint({
+        sessionName,
+        toolUseId,
+        actorKey,
+        answer,
+      })
+    : undefined;
 
   logger.info({ sessionName, commandId, toolUseId, answerChars: answer.length }, 'ask.answer received');
-  if (commandId) {
-    const fingerprint = computeAskAnswerFingerprint({
-      sessionName,
-      toolUseId,
-      actorKey,
-      answer,
-    });
+  if (commandId && fingerprint) {
     const begun = askAnswerLedger.begin(commandId, fingerprint);
     if (begun.state === 'conflict') {
       emitCommandAckReliable(serverLink, {
@@ -9690,7 +9692,7 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   }
 
   try {
-    const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, serverLink, authority);
+    const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, fingerprint, serverLink, authority);
     if (delivery === 'empty') {
       fail(ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER);
       return;
@@ -9722,6 +9724,7 @@ async function deliverAskAnswer(
   answer: string,
   toolUseId: string | undefined,
   commandId: string | undefined,
+  fingerprint: string | undefined,
   serverLink: ServerLink,
   authority: ReturnType<typeof extractCommandAuthorities>,
 ): Promise<AskAnswerDelivery | 'empty' | 'question_mismatch' | 'delivery_failed' | 'delivery_unconfirmed'> {
@@ -9767,11 +9770,19 @@ async function deliverAskAnswer(
         s: string,
         a: string,
         id?: string,
-        options?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
+        options?: {
+          onBeforeSubmit?: () => boolean;
+          onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal') => void;
+        },
       ) => Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed' | 'unconfirmed'>;
     } | undefined)?.resolvePendingQuestionAsync;
     const resolvePending = (provider as {
-      resolvePendingQuestion?: (s: string, a: string, id?: string) => 'resolved' | 'no_pending' | 'mismatch';
+      resolvePendingQuestion?: (
+        s: string,
+        a: string,
+        id?: string,
+        options?: { onBeforeSubmit?: () => boolean },
+      ) => 'resolved' | 'no_pending' | 'mismatch' | 'failed';
     } | undefined)?.resolvePendingQuestion;
     const answerPending = (provider as { answerPendingQuestion?: (s: string, a: string) => boolean } | undefined)?.answerPendingQuestion;
 
@@ -9807,14 +9818,30 @@ async function deliverAskAnswer(
       return !isParticipant;
     };
 
+    let lateResolvedOnce = false;
     let answeredInPlace = false;
     if (typeof resolvePendingAsync === 'function') {
       if (isParticipant && !runtime) return 'delivery_failed';
       const resolvedStatus = await resolvePendingAsync.call(provider, sessionName, answer, toolUseId, {
         onBeforeSubmit: bindBeforeProviderSubmit,
         onLateSettled: (outcome) => {
-          if (outcome === 'failed' && commandId && toolUseId) {
+          if (!commandId) return;
+          if (outcome === 'failed' && toolUseId) {
             askAnswerLedger.releaseQuestionClaim(sessionName, toolUseId, commandId);
+            return;
+          }
+          if (outcome === 'resolved' && !lateResolvedOnce) {
+            lateResolvedOnce = true;
+            if (
+              fingerprint
+              && askAnswerLedger.updateSettledOutcomeIfMatches(
+                commandId,
+                fingerprint,
+                { status: 'accepted', extras: { delivery: ASK_ANSWER_DELIVERY.IN_PLACE } },
+              )
+            ) {
+              emitTransportUserMessageEvent(sessionName, answer, echoExtra);
+            }
           }
         },
       });
@@ -9823,7 +9850,7 @@ async function deliverAskAnswer(
         return 'question_mismatch';
       }
       if (resolvedStatus === 'unconfirmed') {
-        // Provider reply was already dispatched and timed out locally; keep bound authority on the original turn.
+        // Provider reply was already dispatched and timed out or failed ambiguously; keep bound authority on the original turn.
         bindingRef.current?.commit();
         return 'delivery_unconfirmed';
       }
@@ -9837,21 +9864,20 @@ async function deliverAskAnswer(
       answeredInPlace = resolvedStatus === 'resolved';
     } else if (typeof resolvePending === 'function') {
       if (isParticipant && !runtime) return 'delivery_failed';
-      const canPreBindSync = Boolean(originEntry && runtime && typeof runtime.beginInPlaceAnswerOrigin === 'function');
-      if (canPreBindSync && !bindBeforeProviderSubmit()) return 'delivery_failed';
-      const resolvedStatus = resolvePending.call(provider, sessionName, answer, toolUseId);
+      const resolvedStatus = resolvePending.call(provider, sessionName, answer, toolUseId, {
+        onBeforeSubmit: originEntry ? bindBeforeProviderSubmit : undefined,
+      });
       if (resolvedStatus !== 'resolved') {
         bindingRef.current?.rollback();
       }
       if (resolvedStatus === 'mismatch') return 'question_mismatch';
+      if (resolvedStatus === 'failed') return 'delivery_failed';
       answeredInPlace = resolvedStatus === 'resolved';
     } else if (typeof answerPending === 'function') {
       if (isParticipant && !runtime) return 'delivery_failed';
-      const canPreBindSync = Boolean(originEntry && runtime && typeof runtime.beginInPlaceAnswerOrigin === 'function');
-      if (canPreBindSync && !bindBeforeProviderSubmit()) return 'delivery_failed';
       answeredInPlace = answerPending.call(provider, sessionName, answer) === true;
-      if (!answeredInPlace) {
-        bindingRef.current?.rollback();
+      if (answeredInPlace && originEntry && !bindBeforeProviderSubmit()) {
+        return 'delivery_failed';
       }
     }
 

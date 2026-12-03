@@ -5249,7 +5249,12 @@ export class CodexSdkProvider implements TransportProvider {
     });
   }
 
-  resolvePendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus {
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: { onBeforeSubmit?: () => boolean },
+  ): ResolvedQuestionStatus {
     for (const [sessionId, input] of this.questionInputs) {
       const state = this.sessions.get(sessionId);
       if ((state?.imcodesSessionName ?? sessionId) !== sessionName) continue;
@@ -5257,6 +5262,7 @@ export class CodexSdkProvider implements TransportProvider {
         sessionId,
         codexUserInputResponse(input.questions, answer),
         expectedToolUseId,
+        options?.onBeforeSubmit,
       );
     }
     return 'no_pending';

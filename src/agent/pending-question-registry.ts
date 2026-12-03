@@ -28,14 +28,45 @@
  */
 
 /** Outcome of attempting to resolve a pending question in place. */
-export type ResolvedQuestionStatus = 'resolved' | 'no_pending' | 'mismatch';
-export type ResolvedQuestionAsyncStatus = ResolvedQuestionStatus | 'failed' | 'unconfirmed';
+export type ResolvedQuestionStatus = 'resolved' | 'no_pending' | 'mismatch' | 'failed';
+export type ResolvedQuestionAsyncStatus = ResolvedQuestionStatus | 'unconfirmed';
+
+export class ExplicitQuestionReplyRejectionError extends Error {
+  readonly httpStatus?: number;
+
+  constructor(message: string, httpStatus?: number) {
+    super(message);
+    this.name = 'ExplicitQuestionReplyRejectionError';
+    if (typeof httpStatus === 'number' && Number.isFinite(httpStatus)) {
+      this.httpStatus = httpStatus;
+    }
+  }
+}
+
+/**
+ * Distinguish an explicit provider/HTTP rejection (safe to restore pending and
+ * retry) from ambiguous transport/proxy failures (`ECONNRESET`, `fetch failed`,
+ * `AbortError`, `408`, `502`, `503`, `504`, etc.) where OpenCode may already
+ * have received and processed the submission.
+ */
+export function isExplicitQuestionReplyRejection(error: unknown, httpStatus?: number): boolean {
+  const effectiveStatus = error instanceof ExplicitQuestionReplyRejectionError
+    ? (error.httpStatus ?? httpStatus)
+    : httpStatus;
+  if (typeof effectiveStatus === 'number' && Number.isFinite(effectiveStatus)) {
+    if (effectiveStatus >= 400 && effectiveStatus < 500) {
+      return effectiveStatus !== 408;
+    }
+    return effectiveStatus === 500 || effectiveStatus === 501;
+  }
+  return error instanceof ExplicitQuestionReplyRejectionError;
+}
 
 export interface ResolvePendingQuestionOptions {
-  /** Called strictly after claiming the question and BEFORE dispatching remote provider I/O; return false to abort submission safely. */
+  /** Called strictly after claiming the question and BEFORE settling/dispatching to the provider; return false to abort safely. */
   onBeforeSubmit?: () => boolean;
-  /** Called later when an unconfirmed (timed-out) provider call finally settles. */
-  onLateSettled?: (outcome: 'resolved' | 'failed') => void;
+  /** Called later when an unconfirmed (timed-out / ambiguous) provider call settles (`external_terminal` stops retries without forging `accepted`). */
+  onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal') => void;
 }
 
 /** Daemon-facing contract a provider implements to receive AskUserQuestion answers. */
@@ -51,7 +82,12 @@ export interface InteractiveQuestionAnswerer {
    * Discriminated variant that distinguishes `no_pending` from `mismatch`
    * when an explicit `expectedToolUseId` targets a superseded/different prompt.
    */
-  resolvePendingQuestion?(sessionId: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus;
+  resolvePendingQuestion?(
+    sessionId: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: Pick<ResolvePendingQuestionOptions, 'onBeforeSubmit'>,
+  ): ResolvedQuestionStatus;
   /**
    * Async variant for providers whose question reply performs remote I/O that
    * must confirm acceptance before the daemon acknowledges delivery.
@@ -125,8 +161,14 @@ export class PendingQuestionRegistry<R> {
   /**
    * Resolve the session's pending question, verifying `expectedToolUseId` when
    * provided so an old notification reply cannot settle a different question.
+   * When `onBeforeSubmit` returns `false`, leaves the entry untouched and returns `'failed'`.
    */
-  resolveIfMatches(sessionId: string, result: R, expectedToolUseId?: string): ResolvedQuestionStatus {
+  resolveIfMatches(
+    sessionId: string,
+    result: R,
+    expectedToolUseId?: string,
+    onBeforeSubmit?: () => boolean,
+  ): ResolvedQuestionStatus {
     const entry = this.pending.get(sessionId);
     if (!entry) return 'no_pending';
     const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
@@ -134,6 +176,9 @@ export class PendingQuestionRegistry<R> {
       : undefined;
     if (trimmedExpected && entry.toolUseId !== trimmedExpected) {
       return 'mismatch';
+    }
+    if (onBeforeSubmit && !onBeforeSubmit()) {
+      return 'failed';
     }
     entry.settle(result);
     return 'resolved';

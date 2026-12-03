@@ -14,6 +14,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { ASK_ANSWER_ACK_ERRORS } from '../../shared/ask-answer.js';
 
 export interface AskAnswerOutcome {
   status: 'accepted' | 'error';
@@ -96,6 +97,26 @@ export class AskAnswerLedger {
     if (this.answered.get(key) === commandId) {
       this.answered.delete(key);
     }
+  }
+
+  /**
+   * Upgrade a settled `DELIVERY_UNCONFIRMED` ledger entry to an authoritative outcome
+   * only if `commandId` and `expectedFingerprint` still match the exact original submission.
+   */
+  updateSettledOutcomeIfMatches(
+    commandId: string,
+    expectedFingerprint: string,
+    outcome: AskAnswerOutcome,
+  ): boolean {
+    const cur = this.outcomes.get(commandId);
+    if (!cur || cur.state !== 'done' || cur.fingerprint !== expectedFingerprint) {
+      return false;
+    }
+    if (cur.outcome?.error !== ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED) {
+      return false;
+    }
+    cur.outcome = outcome;
+    return true;
   }
 
   /** Record the final outcome; release the question claim unless delivery is accepted or held as unconfirmed. */

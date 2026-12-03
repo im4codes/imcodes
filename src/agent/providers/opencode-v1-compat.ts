@@ -57,7 +57,14 @@ import {
   AGENT_DELEGATION_NOTIFICATION_RESULTS,
   type AgentDelegationNotificationResult,
 } from '../../../shared/agent-delegation.js';
-import type { InteractiveQuestionAnswerer } from '../pending-question-registry.js';
+import {
+  ExplicitQuestionReplyRejectionError,
+  isExplicitQuestionReplyRejection,
+  type InteractiveQuestionAnswerer,
+  type ResolvePendingQuestionOptions,
+  type ResolvedQuestionAsyncStatus,
+  type ResolvedQuestionStatus,
+} from '../pending-question-registry.js';
 import {
   normalizeAskQuestionsPayload,
   parseAskQuestionAnswers,
@@ -642,6 +649,9 @@ function positiveNumber(value: unknown): number | undefined {
 }
 
 function errorHttpStatus(error: unknown): number | undefined {
+  if (error instanceof ExplicitQuestionReplyRejectionError && error.httpStatus !== undefined) {
+    return error.httpStatus;
+  }
   const pending: unknown[] = [error];
   const seen = new Set<object>();
   for (let depth = 0; pending.length > 0 && depth < 12; depth++) {
@@ -651,6 +661,7 @@ function errorHttpStatus(error: unknown): number | undefined {
     const record = current as Record<string, unknown>;
     if (typeof record.status === 'number' && Number.isFinite(record.status)) return record.status;
     if (typeof record.statusCode === 'number' && Number.isFinite(record.statusCode)) return record.statusCode;
+    if (record.response !== undefined) pending.push(record.response);
     if (record.error !== undefined) pending.push(record.error);
     if (record.data !== undefined) pending.push(record.data);
     if (record.metadata !== undefined) pending.push(record.metadata);
@@ -1105,7 +1116,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     settledExternally: boolean;
     cancelled: boolean;
     timedOut: boolean;
-    onLateSettled?: (outcome: 'resolved' | 'failed') => void;
+    ambiguousFailure: boolean;
+    lateSettledNotified: boolean;
+    onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal') => void;
   }>();
   private readonly settledQuestionIds = new Map<string, Set<string>>();
   private questionReplyTimeoutMs = 7_500;
@@ -1214,8 +1227,15 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     this.providerSessionLocks.clear();
     for (const state of states) await this.closeSessionState(state);
     this.pendingQuestions.clear();
-    for (const entry of this.inFlightQuestionSubmissions.values()) entry.cancelled = true;
+    const inFlightEntries = [...this.inFlightQuestionSubmissions.values()];
     this.inFlightQuestionSubmissions.clear();
+    for (const entry of inFlightEntries) {
+      entry.cancelled = true;
+      if ((entry.timedOut || entry.ambiguousFailure) && !entry.lateSettledNotified) {
+        entry.lateSettledNotified = true;
+        entry.onLateSettled?.('external_terminal');
+      }
+    }
     this.settledQuestionIds.clear();
     await Promise.resolve(this.server?.close()).catch(() => {});
     this.server = null;
@@ -2106,7 +2126,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           if (trimmedExpected && activeId !== trimmedExpected && inFlight.requestId !== trimmedExpected) {
             return { status: 'mismatch' };
           }
-          return { status: inFlight.timedOut ? 'unconfirmed' : 'in_flight' };
+          return { status: (inFlight.timedOut || inFlight.ambiguousFailure) ? 'unconfirmed' : 'in_flight' };
         }
         if (trimmedExpected && this.settledQuestionIds.get(routeId)?.has(trimmedExpected)) {
           return { status: 'already_settled' };
@@ -2125,6 +2145,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         settledExternally: false,
         cancelled: false,
         timedOut: false,
+        ambiguousFailure: false,
+        lateSettledNotified: false,
       });
       return { status: 'claimed', routeId, state, pending, generation: state.generation };
     }
@@ -2134,8 +2156,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   private async submitClaimedQuestionReply(
     claimed: { routeId: string; state: OpenCodeSessionState; pending: PendingOpenCodeQuestion; generation: number },
     answer: string,
-    options?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
-  ): Promise<'resolved' | 'failed' | 'unconfirmed'> {
+    options?: ResolvePendingQuestionOptions,
+  ): Promise<ResolvedQuestionAsyncStatus> {
     const { routeId, state, pending, generation } = claimed;
     const inFlight = this.inFlightQuestionSubmissions.get(routeId);
     const restoreIfRetryable = (): void => {
@@ -2155,6 +2177,11 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         this.inFlightQuestionSubmissions.delete(routeId);
       }
     };
+    const notifyLateSettled = (outcome: 'resolved' | 'failed' | 'external_terminal'): void => {
+      if (!inFlight || inFlight.lateSettledNotified) return;
+      inFlight.lateSettledNotified = true;
+      inFlight.onLateSettled?.(outcome);
+    };
     if (options?.onBeforeSubmit && !options.onBeforeSubmit()) {
       restoreIfRetryable();
       clearInFlight();
@@ -2168,7 +2195,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     const timeoutSentinel = Symbol('opencode_question_reply_timeout');
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const replyOutcomePromise: Promise<'resolved' | 'failed'> = Promise.resolve()
+    const replyOutcomePromise: Promise<'resolved' | 'failed' | 'unconfirmed'> = Promise.resolve()
       .then(() => state.client.question!.reply({
         requestID: pending.requestId,
         directory: state.cwd,
@@ -2179,28 +2206,52 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         const respStatus = obj?.response && typeof obj.response === 'object'
           ? (obj.response as Record<string, unknown>).status
           : undefined;
+        const normalizedStatus = typeof respStatus === 'number' && Number.isFinite(respStatus) ? respStatus : undefined;
         if (
           obj?.error
           || obj?.data === false
-          || (typeof respStatus === 'number' && respStatus >= 400)
+          || (normalizedStatus !== undefined && normalizedStatus >= 400)
         ) {
-          throw new Error('OpenCode question reply rejected');
+          throw new ExplicitQuestionReplyRejectionError(
+            `OpenCode question reply rejected${normalizedStatus !== undefined ? ` (HTTP ${normalizedStatus})` : ''}`,
+            normalizedStatus,
+          );
         }
         this.recordSettledQuestion(routeId, pending.requestId, pending.callId);
         clearInFlight();
-        if (inFlight?.timedOut) {
-          inFlight.onLateSettled?.('resolved');
+        if (inFlight && (inFlight.timedOut || inFlight.ambiguousFailure)) {
+          notifyLateSettled('resolved');
         }
         return 'resolved' as const;
       })
       .catch((error) => {
         logger.warn({ provider: this.id, sessionId: routeId, requestId: pending.requestId, error }, 'OpenCode question reply failed');
-        restoreIfRetryable();
-        clearInFlight();
-        if (inFlight?.timedOut) {
-          inFlight.onLateSettled?.(inFlight.settledExternally ? 'resolved' : 'failed');
+        if (inFlight?.settledExternally) {
+          clearInFlight();
+          if (inFlight.timedOut || inFlight.ambiguousFailure) {
+            notifyLateSettled('external_terminal');
+          }
+          return 'unconfirmed' as const;
         }
-        return 'failed' as const;
+        if (inFlight?.cancelled) {
+          clearInFlight();
+          if (inFlight.timedOut || inFlight.ambiguousFailure) {
+            notifyLateSettled('external_terminal');
+          }
+          return 'failed' as const;
+        }
+        if (isExplicitQuestionReplyRejection(error, errorHttpStatus(error))) {
+          restoreIfRetryable();
+          clearInFlight();
+          if (inFlight && (inFlight.timedOut || inFlight.ambiguousFailure)) {
+            notifyLateSettled('failed');
+          }
+          return 'failed' as const;
+        }
+        if (inFlight) {
+          inFlight.ambiguousFailure = true;
+        }
+        return 'unconfirmed' as const;
       });
 
     try {
@@ -2225,8 +2276,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     sessionName: string,
     answer: string,
     expectedToolUseId?: string,
-    options?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
-  ): Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed' | 'unconfirmed'> {
+    options?: ResolvePendingQuestionOptions,
+  ): Promise<ResolvedQuestionAsyncStatus> {
     const claimed = this.claimPendingQuestionForReply(sessionName, expectedToolUseId);
     if (claimed.status === 'mismatch') return 'mismatch';
     if (claimed.status === 'no_pending') return 'no_pending';
@@ -2240,10 +2291,16 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     sessionName: string,
     answer: string,
     expectedToolUseId?: string,
-  ): 'resolved' | 'no_pending' | 'mismatch' {
+    options?: Pick<ResolvePendingQuestionOptions, 'onBeforeSubmit'>,
+  ): ResolvedQuestionStatus {
     const claimed = this.claimPendingQuestionForReply(sessionName, expectedToolUseId);
     if (claimed.status === 'mismatch') return 'mismatch';
     if (claimed.status !== 'claimed') return 'no_pending';
+    if (options?.onBeforeSubmit && !options.onBeforeSubmit()) {
+      this.pendingQuestions.set(claimed.routeId, claimed.pending);
+      this.inFlightQuestionSubmissions.delete(claimed.routeId);
+      return 'failed';
+    }
     void this.submitClaimedQuestionReply(claimed, answer);
     return 'resolved';
   }
@@ -2786,9 +2843,12 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         if (inFlight && (!requestId || inFlight.requestId === requestId)) {
           inFlight.settledExternally = true;
           this.recordSettledQuestion(state.routeId, inFlight.requestId, inFlight.callId);
-          if (inFlight.timedOut) {
+          if (inFlight.timedOut || inFlight.ambiguousFailure) {
             this.inFlightQuestionSubmissions.delete(state.routeId);
-            inFlight.onLateSettled?.('resolved');
+            if (!inFlight.lateSettledNotified) {
+              inFlight.lateSettledNotified = true;
+              inFlight.onLateSettled?.('external_terminal');
+            }
           }
         }
         return;
@@ -3052,6 +3112,13 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     const inFlight = this.inFlightQuestionSubmissions.get(state.routeId);
     if (inFlight && inFlight.requestId !== requestId) {
       inFlight.cancelled = true;
+      if (inFlight.timedOut || inFlight.ambiguousFailure) {
+        this.inFlightQuestionSubmissions.delete(state.routeId);
+        if (!inFlight.lateSettledNotified) {
+          inFlight.lateSettledNotified = true;
+          inFlight.onLateSettled?.('external_terminal');
+        }
+      }
     }
     const previous = this.pendingQuestions.get(state.routeId);
     if (previous && previous.requestId !== requestId && state.client.question?.reject) {
@@ -3072,6 +3139,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     if (inFlight) {
       inFlight.cancelled = true;
       this.inFlightQuestionSubmissions.delete(state.routeId);
+      if ((inFlight.timedOut || inFlight.ambiguousFailure) && !inFlight.lateSettledNotified) {
+        inFlight.lateSettledNotified = true;
+        inFlight.onLateSettled?.('external_terminal');
+      }
     }
     const pending = this.pendingQuestions.get(state.routeId);
     if (!pending) return;

@@ -416,11 +416,16 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     this.sessions.delete(sessionId);
   }
 
-  resolvePendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus {
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: { onBeforeSubmit?: () => boolean },
+  ): ResolvedQuestionStatus {
     for (const [routeId, state] of this.sessions) {
       if ((state.sessionName ?? routeId) !== sessionName) continue;
       if (!this.questions.has(routeId)) return 'no_pending';
-      return this.questions.resolveIfMatches(routeId, { cancelled: false, answer }, expectedToolUseId);
+      return this.questions.resolveIfMatches(routeId, { cancelled: false, answer }, expectedToolUseId, options?.onBeforeSubmit);
     }
     return 'no_pending';
   }

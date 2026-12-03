@@ -542,11 +542,17 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
    * SAME turn. Returns false when nothing was pending (timed out / self-
    * continued) — the daemon then delivers the answer as a normal message.
    */
-  resolvePendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus {
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: { onBeforeSubmit?: () => boolean },
+  ): ResolvedQuestionStatus {
     return this.questions.resolveIfMatches(
       sessionName,
       { behavior: 'deny', message: answer, interrupt: false },
       expectedToolUseId,
+      options?.onBeforeSubmit,
     );
   }
 
