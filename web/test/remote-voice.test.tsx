@@ -39,7 +39,7 @@ const { streamingBridge, platformBridge, apiMocks } = vi.hoisted(() => {
 vi.mock('@capacitor/core', () => ({ registerPlugin: () => streamingBridge }));
 vi.mock('@capgo/capacitor-speech-recognition', () => ({ SpeechRecognition: platformBridge }));
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'zh-CN', resolvedLanguage: 'zh-CN' } }),
 }));
 vi.mock('../src/screen-awake.js', () => ({
   holdScreenAwake: () => () => {},
@@ -55,6 +55,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
 import * as VoiceInput from '../src/components/VoiceInput.js';
 import { configure as configureApi, configureExpectedUserId } from '../src/api.js';
 import { VoiceOverlay } from '../src/components/VoiceOverlay.js';
+import { SessionControls } from '../src/components/SessionControls.js';
 import { SharedVoiceSection } from '../src/components/SharedVoiceSection.js';
 import {
   resetVoiceHotwordsScopeForTesting,
@@ -5721,9 +5722,158 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       nativeListeners.recognitionError?.({ message: 'local_decoder_failed' });
       expect(errors).toEqual(['local_decoder_failed']);
       expect(results[results.length - 1]).toEqual({ text: '打开系统设置里的网络选项', isFinal: false });
+
+      // Case 3: English boundary-aware seam merge across FakeWebSocket -> VoiceInput -> local handoff:
+      // keeps short prefixes ('I', 'Go') intact while deduplicating true word-boundary overlap ('we should check the' + 'the auth flow')
+      const assertEnglishSeamMerge = async (remotePrefix: string, localSuffix: string, expectedMerged: string) => {
+        await VoiceInput.stopListening({ abort: true });
+        resetRemoteVoiceClientForTesting({
+          primaryDeviceId: 'pc-1',
+          providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+          fetchedAt: 0,
+        });
+        FakeWebSocket.instances.length = 0;
+        const seamResults: Array<{ text: string; isFinal: boolean }> = [];
+        const seamStartP = VoiceInput.startListening((text, isFinal) => seamResults.push({ text, isFinal }));
+        await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+        const seamWs = FakeWebSocket.instances[0]!;
+        seamWs.emitOpen();
+        const seamStart = JSON.parse(seamWs.sent[0]!) as { sessionId: string };
+        seamWs.emitMessage({ type: 'voice.session.ready', sessionId: seamStart.sessionId });
+        await expect(seamStartP).resolves.toBe(true);
+
+        const prevStarts = streamingBridge.start.mock.calls.length;
+        seamWs.emitMessage({ type: 'voice.session.result', sessionId: seamStart.sessionId, text: remotePrefix, isFinal: false });
+        seamWs.emitMessage({ type: 'voice.session.error', sessionId: seamStart.sessionId, code: 'provider_offline' });
+        await waitFor(() => expect(streamingBridge.start.mock.calls.length).toBeGreaterThan(prevStarts));
+        nativeListeners.listeningState?.({ status: 'started' });
+        nativeListeners.partialResults?.({ matches: [localSuffix], isFinal: false });
+        expect(seamResults[seamResults.length - 1]).toEqual({ text: expectedMerged, isFinal: false });
+      };
+
+      await assertEnglishSeamMerge('I', 'imagine it will work', 'I imagine it will work');
+      await assertEnglishSeamMerge('Go', 'good morning', 'Go good morning');
+      await assertEnglishSeamMerge('we should check the', 'the auth flow', 'we should check the auth flow');
     } finally {
       await VoiceInput.stopListening({ abort: true });
       streamingBridge.addListener.mockImplementation(prevAddListener);
+    }
+  });
+
+  it('rescues baseText + remote prefix in real SessionControls when remote fails over to Web Speech and local stops with zero new words', async () => {
+    vi.useFakeTimers();
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const webInstances: Array<{
+      onstart: (() => void) | null;
+      onaudiostart: (() => void) | null;
+      onresult: ((e: unknown) => void) | null;
+      onend: (() => void) | null;
+      stop: ReturnType<typeof vi.fn>;
+      abort: ReturnType<typeof vi.fn>;
+    }> = [];
+    class MockWebSpeech {
+      lang = '';
+      continuous = false;
+      interimResults = false;
+      maxAlternatives = 1;
+      onstart: (() => void) | null = null;
+      onaudiostart: (() => void) | null = null;
+      onresult: ((e: unknown) => void) | null = null;
+      onerror: ((e: unknown) => void) | null = null;
+      onend: (() => void) | null = null;
+      stop = vi.fn();
+      abort = vi.fn();
+      constructor() {
+        webInstances.push(this);
+      }
+    }
+    vi.stubGlobal('SpeechRecognition', MockWebSpeech);
+    vi.stubGlobal('webkitSpeechRecognition', undefined);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+
+    try {
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: 0,
+      });
+      await probeRemoteMicPermission({ forceRefresh: true });
+      FakeWebSocket.instances.length = 0;
+
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={{
+            name: 'deck_main',
+            project: 'main',
+            role: 'main',
+            agentType: 'claude-code-sdk',
+            state: 'idle',
+            runtimeType: 'transport',
+            projectDir: '/tmp/project',
+          }}
+          quickData={{
+            data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+            loaded: true,
+            recordHistory: vi.fn(),
+            addCommand: vi.fn(),
+            addPhrase: vi.fn(),
+            removeCommand: vi.fn(),
+            removePhrase: vi.fn(),
+            removeHistory: vi.fn(),
+            removeSessionHistory: vi.fn(),
+            clearHistory: vi.fn(),
+            clearSessionHistory: vi.fn(),
+          } as any}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      input.textContent = 'Remote base:';
+      fireEvent.input(input);
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 101, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(240);
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      const clientWs = FakeWebSocket.instances[0]!;
+      clientWs.emitOpen();
+      const startFrame = JSON.parse(clientWs.sent[0]!) as { sessionId: string };
+      clientWs.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
+      await vi.advanceTimersByTimeAsync(20);
+      audio.emitSamples(new Float32Array(800).fill(0.25));
+
+      // Remote emits partial text, then crashes -> live handoff to Web Speech; user releases before Web Speech produces text
+      clientWs.emitMessage({ type: 'voice.session.result', sessionId: startFrame.sessionId, text: 'remote partial prefix', isFinal: false });
+      clientWs.emitMessage({ type: 'voice.session.error', sessionId: startFrame.sessionId, code: 'provider_offline' });
+      for (let i = 0; i < 10 && webInstances.length === 0; i++) {
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(webInstances).toHaveLength(1);
+
+      fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 101, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(VoiceInput.WEB_FINAL_DRAIN_MS + 100);
+
+      expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+      expect(input.textContent).toBe('Remote base: remote partial prefix');
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
     }
   });
 });

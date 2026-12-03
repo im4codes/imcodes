@@ -1649,10 +1649,10 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     expect(document.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
   });
 
-  it('rescues baseText + partial transcript into composer without auto-sending on browser and native local stop drain timeouts', async () => {
+  it('rescues baseText + partial transcript into composer without auto-sending on empty-updated interim timeouts, rec.stop throw, and native stop timeout', async () => {
     const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
 
-    // 1. Browser Web Speech stop drain timeout with baseText + unfinalized interim -> restores once into composer, zero send
+    // 1. Browser Web Speech: interim -> trailing empty '' update -> WEB_FINAL_DRAIN_MS timeout restores once without sending
     const webView = render(
       <SessionControls
         ws={ws}
@@ -1681,6 +1681,10 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     webRec.onresult?.({
       results: { length: 1, 0: { 0: { transcript: 'check browser timeout' }, isFinal: false } },
     });
+    // Trailing empty interim must NOT wipe session.lastText or suppress timeout rescue
+    webRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: '' }, isFinal: false } },
+    });
     await vi.advanceTimersByTimeAsync(0);
     fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
       clientX: 180, clientY: 500, pointerId: 91, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
@@ -1690,7 +1694,85 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     expect(ws.sendSessionCommand).not.toHaveBeenCalled();
     expect(webInput.textContent).toBe('Fix bug: check browser timeout');
     expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    // 1b. Browser Web Speech rec.stop() synchronous throw -> rescues baseText + partial once without sending
+    webInput.textContent = 'Throw base:';
+    fireEvent.input(webInput);
+    webInput.blur();
+    fireEvent.blur(webInput);
+    await vi.advanceTimersByTimeAsync(0);
+
+    inUserGesture = true;
+    fireEvent(webInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 93, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    inUserGesture = false;
+    await vi.advanceTimersByTimeAsync(240);
+    const throwRec = instances[instances.length - 1]!;
+    throwRec.onstart?.();
+    throwRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'before stop throw' }, isFinal: false } },
+    });
+    throwRec.stop = vi.fn(() => {
+      throw new Error('sync_stop_boom');
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 93, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(webInput.textContent).toBe('Throw base: before stop throw');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    // 1c. Explicit cancel still discards spoken text, and normal onend still sends cleanly
+    webInput.textContent = '';
+    fireEvent.input(webInput);
+    webInput.blur();
+    fireEvent.blur(webInput);
+    await vi.advanceTimersByTimeAsync(0);
+
+    inUserGesture = true;
+    fireEvent(webInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 200, clientY: 500, pointerId: 94, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    inUserGesture = false;
+    await vi.advanceTimersByTimeAsync(240);
+    const cancelRec = instances[instances.length - 1]!;
+    cancelRec.onstart?.();
+    cancelRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'discard me' }, isFinal: false } },
+    });
+    fireEvent(webInput, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+      clientX: 130, clientY: 500, pointerId: 94, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 130, clientY: 500, pointerId: 94, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(webInput.textContent).toBe('');
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+
+    inUserGesture = true;
+    fireEvent(webInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 95, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    inUserGesture = false;
+    await vi.advanceTimersByTimeAsync(240);
+    const sendRec = instances[instances.length - 1]!;
+    sendRec.onstart?.();
+    sendRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'normal end send' }, isFinal: true } },
+    });
+    fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 95, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    sendRec.onend?.();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'normal end send' }));
     webView.unmount();
+    ws.sendSessionCommand.mockClear();
 
     // 2. Capacitor native stop timeout (hung recognition.stop()) with baseText + partial -> restores once into composer, zero send
     for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
