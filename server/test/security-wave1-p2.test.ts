@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { serve } from '@hono/node-server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
@@ -114,7 +115,9 @@ function createWave1Db() {
   const passkeyChallenges = new Map<string, { id: string; challenge: string; user_id: string | null; display_name: string; expires_at: number; created_at: number }>();
   const passkeyCreds = new Map<string, { id: string; user_id: string; public_key: string; counter: number; device_name: string | null; transports: string | null; created_at: number; last_used_at: number | null }>();
   const revokedWebSessions = new Set<string>();
+  const nativeSessions = new Map<string, { id: string; user_id: string; session_hash: string; client_id: string; issuer: string; audience: string; revoked_at: number | null; expires_at: number }>();
   const stepUpChallenges = new Map<string, Record<string, unknown>>();
+  const sessionShares = new Map<string, { target_kind: 'server' | 'main'; id: string; server_id: string; session_name: string | null; sub_session_id: string | null; target_user_id: string; role: 'viewer' | 'participant'; created_by: string; created_at: number; updated_at: number; expires_at: number | null; revoked_at: number | null }>();
   const servers = new Map<string, MemServer>();
   const settings = new Map<string, string>();
   const prefs = new Map<string, string>();
@@ -144,7 +147,36 @@ function createWave1Db() {
         return [...settings.entries()].map(([key, value]) => ({ key, value })) as T[];
       }
       if (s.includes('from machine_groups')) return [] as T[];
-      if (s.includes('from session_shares')) return [] as T[];
+      if (s.includes('from session_shares')) {
+        const now = Number(params[0] ?? Date.now());
+        const targetUserId = String(params[1] ?? '');
+        const serverId = String(params[2] ?? '');
+        const sessionName = params[3] !== undefined ? String(params[3]) : null;
+        return [...sessionShares.values()]
+          .filter((sh) => (
+            sh.revoked_at == null
+            && (sh.expires_at == null || sh.expires_at > now)
+            && sh.target_user_id === targetUserId
+            && sh.server_id === serverId
+            && (sessionName !== null
+              ? sh.target_kind === 'main' && sh.session_name === sessionName
+              : sh.target_kind === 'server')
+          )) as T[];
+      }
+      if (s.includes('from server_shares')) {
+        const now = Number(params[0] ?? Date.now());
+        const targetUserId = String(params[1] ?? '');
+        const serverId = String(params[2] ?? '');
+        return [...sessionShares.values()]
+          .filter((sh) => (
+            sh.target_kind === 'server'
+            && sh.revoked_at == null
+            && (sh.expires_at == null || sh.expires_at > now)
+            && sh.target_user_id === targetUserId
+            && sh.server_id === serverId
+          )) as T[];
+      }
+      if (s.includes('from sub_session_shares')) return [] as T[];
       if (s.includes('from servers where user_id = $1')) {
         return [...servers.values()].filter((srv) => srv.user_id === params[0] && srv.revoked_at == null) as T[];
       }
@@ -196,6 +228,18 @@ function createWave1Db() {
         }
         return null;
       }
+      if (s.includes('select exists (select 1 from servers where id = $1)')) {
+        return { exists: servers.has(String(params[0])) } as T;
+      }
+      if (s.includes('select exists (select 1 from sessions where server_id = $1 and name = $2)')) {
+        return { exists: servers.has(String(params[0])) && String(params[1]) === 'deck_project_brain' } as T;
+      }
+      if (s.includes('select (select u.status from users u where u.id = $1) as actor_status')) {
+        const actor = users.get(String(params[0]));
+        const srv = servers.get(String(params[1]));
+        const owner = srv ? users.get(srv.user_id) : undefined;
+        return { actor_status: actor?.status ?? null, owner_status: owner?.status ?? null } as T;
+      }
       if (s.includes('from servers where id = $1')) {
         const srv = servers.get(String(params[0]));
         if (!srv) return null;
@@ -206,6 +250,24 @@ function createWave1Db() {
           owner_status: owner?.status ?? null,
           actor_status: actor?.status ?? null,
         } as T;
+      }
+      if (s.includes('from remote_desktop_native_sessions as session')) {
+        const now = Number(params[4] ?? Date.now());
+        for (const ns of nativeSessions.values()) {
+          if (
+            ns.session_hash === params[0]
+            && ns.client_id === params[1]
+            && ns.issuer === params[2]
+            && ns.audience === params[3]
+            && ns.revoked_at == null
+            && ns.expires_at > now
+          ) {
+            const u = users.get(ns.user_id);
+            if (!u || u.status !== 'active') return null;
+            return { id: ns.id, user_id: ns.user_id, password_must_change: u.password_must_change } as T;
+          }
+        }
+        return null;
       }
       if (s.includes('from users as account')) {
         const u = users.get(String(params[0]));
@@ -404,6 +466,26 @@ function createWave1Db() {
     return raw;
   }
 
+  function seedNativeSession(id: string, userId: string, issuer = 'https://app.im.codes'): string {
+    const raw = `rdsn_${randomHex(24)}`;
+    const sessionHash = createHash('sha256')
+      .update('imcodes.remote-desktop.native-session.v1', 'utf8')
+      .update(Buffer.from([0]))
+      .update(raw, 'utf8')
+      .digest('hex');
+    nativeSessions.set(id, {
+      id,
+      user_id: userId,
+      session_hash: sessionHash,
+      client_id: REMOTE_DESKTOP_NATIVE_CLIENT.clientId,
+      issuer,
+      audience: REMOTE_DESKTOP_NATIVE_CLIENT.audience,
+      revoked_at: null,
+      expires_at: Date.now() + 86_400_000,
+    });
+    return raw;
+  }
+
   return {
     db,
     users,
@@ -412,6 +494,8 @@ function createWave1Db() {
     passkeyChallenges,
     passkeyCreds,
     revokedWebSessions,
+    nativeSessions,
+    sessionShares,
     servers,
     settings,
     docShares,
@@ -420,6 +504,7 @@ function createWave1Db() {
     seedUser,
     seedApiKey,
     seedRefreshToken,
+    seedNativeSession,
   };
 }
 
@@ -1097,5 +1182,223 @@ describe('security audit wave1 P2 remediation', () => {
     const lines3 = (await validRes.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(lines3[0]).toMatchObject({ phase: R2_RELAY_PHASE.READY });
     expect(String(lines3[0].url)).toContain('r2.cloudflarestorage.com');
+
+    // Case 4: privilege narrows mid-staging (direct owner/member -> narrower main-session share only) must fail closed
+    store.users.get('owner-r2')!.sessions_valid_after = 0;
+    const jwt4 = makeSessionJwt('owner-r2');
+    store.servers.get('srv-r2')!.user_id = 'owner-r2';
+    const narrowedStageMock = vi.fn(async () => {
+      store.servers.get('srv-r2')!.user_id = 'other-r2';
+      store.sessionShares.set('share-narrow-1', {
+        target_kind: 'main',
+        id: 'share-narrow-1',
+        server_id: 'srv-r2',
+        session_name: 'deck_project_brain',
+        sub_session_id: null,
+        target_user_id: 'owner-r2',
+        role: 'participant',
+        created_by: 'other-r2',
+        created_at: Date.now() - 10_000,
+        updated_at: Date.now() - 10_000,
+        expires_at: null,
+        revoked_at: null,
+      });
+      return { type: R2_RELAY_MSG.DONE, filename: 'narrowed.txt', size: 12 };
+    });
+    vi.spyOn(WsBridge, 'get').mockReturnValue({
+      hasDaemonCapability: () => true,
+      isDaemonConnected: () => true,
+      sendFileTransferRequest: narrowedStageMock,
+    } as never);
+    fetchMock.mockClear();
+    const narrowedRes = await app.request(`/api/server/srv-r2/r2-relay/downloads/${'d'.repeat(32)}?sessionName=deck_project_brain`, {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwt4}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+      },
+    });
+    expect(narrowedRes.status).toBe(200);
+    expect(narrowedStageMock).toHaveBeenCalledTimes(1);
+    const lines4 = (await narrowedRes.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines4).toEqual([{ phase: R2_RELAY_PHASE.ERROR, error: 'forbidden' }]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fetchMock).toHaveBeenCalled();
+
+    // Case 5: unchanged session-share grant throughout staging preserves authority and emits signed GET URL
+    const sharedStageMock = vi.fn(async () => ({ type: R2_RELAY_MSG.DONE, filename: 'shared-ok.txt', size: 5 }));
+    vi.spyOn(WsBridge, 'get').mockReturnValue({
+      hasDaemonCapability: () => true,
+      isDaemonConnected: () => true,
+      sendFileTransferRequest: sharedStageMock,
+    } as never);
+    const sharedOkRes = await app.request(`/api/server/srv-r2/r2-relay/downloads/${'e'.repeat(32)}?sessionName=deck_project_brain`, {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwt4}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+      },
+    });
+    expect(sharedOkRes.status).toBe(200);
+    expect(sharedStageMock).toHaveBeenCalledTimes(1);
+    const lines5 = (await sharedOkRes.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines5[0]).toMatchObject({ phase: R2_RELAY_PHASE.READY });
+    expect(String(lines5[0].url)).toContain('r2.cloudflarestorage.com');
+  });
+
+  it('rejects existing-account passkey begin/complete after session loss or reset, ordinary Bearer logout against another active Cookie, and mismatched native desktop endpoints', async () => {
+    const store = createWave1Db();
+    store.seedUser('user-a');
+    store.seedUser('user-b');
+    const apiKeyA = store.seedApiKey('key-a', 'user-a');
+    const rtB = store.seedRefreshToken('rt-b-cookie', 'user-b');
+    const jwtA = makeSessionJwt('user-a');
+    const jwtB = makeSessionJwt('user-b');
+    const nativeTokenB = store.seedNativeSession('ns-b', 'user-b');
+    const app = buildApp(makeEnv(store.db));
+
+    // 1a. register/begin with expected user header while logged out / session lost rejects 401 (never issues anonymous challenge)
+    const lostBegin = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: {
+        [EXPECTED_USER_ID_HEADER]: 'user-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(lostBegin.status).toBe(401);
+    expect(store.passkeyChallenges.size).toBe(0);
+
+    // 1b. register/complete after sign-out or session_reset rejects 401 with zero credential writes and zero Set-Cookie
+    const authBeginA = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtA}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        [EXPECTED_USER_ID_HEADER]: 'user-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(authBeginA.status).toBe(200);
+    const { challengeId: chLoggedOut } = await authBeginA.json() as { challengeId: string };
+    const completeSignedOut = await app.request('/api/auth/passkey/register/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: chLoggedOut, response: { id: 'cred-logged-out' } }),
+    });
+    expect(completeSignedOut.status).toBe(401);
+    expect(completeSignedOut.headers.get('set-cookie')).toBeNull();
+    expect(store.passkeyCreds.has('cred-logged-out')).toBe(false);
+
+    const authBeginA2 = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtA}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        [EXPECTED_USER_ID_HEADER]: 'user-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    const { challengeId: chReset } = await authBeginA2.json() as { challengeId: string };
+    store.users.get('user-a')!.sessions_valid_after = Date.now() + 5000;
+    const completeAfterReset = await app.request('/api/auth/passkey/register/complete', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ challengeId: chReset, response: { id: 'cred-after-reset' } }),
+    });
+    expect(completeAfterReset.status).toBe(403);
+    expect(await completeAfterReset.json()).toEqual({ error: 'account_disabled' });
+    expect(completeAfterReset.headers.get('set-cookie')).toBeNull();
+    expect(store.passkeyCreds.has('cred-after-reset')).toBe(false);
+    store.users.get('user-a')!.sessions_valid_after = 0;
+
+    // 2. Ordinary logout with matching Bearer A + expected A while Cookie holds user B rejects 409 without revoking B or setting cookies
+    const mixedLogout = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKeyA}`,
+        Cookie: `${COOKIE_SESSION}=${jwtB}; rcc_refresh=${rtB}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        [EXPECTED_USER_ID_HEADER]: 'user-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(mixedLogout.status).toBe(409);
+    expect(mixedLogout.headers.get('set-cookie')).toBeNull();
+    expect(store.revokedWebSessions.size).toBe(0);
+    expect(store.refreshTokens.get('rt-b-cookie')?.used_at).toBeNull();
+
+    // Pure Bearer logout with no browser cookies leaves cookies untouched (no Set-Cookie)
+    const pureBearerLogout = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKeyA}`,
+        [EXPECTED_USER_ID_HEADER]: 'user-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(pureBearerLogout.status).toBe(200);
+    expect(pureBearerLogout.headers.get('set-cookie')).toBeNull();
+
+    // 3. Native-only remote desktop endpoints enforce X-IMCodes-Expected-User-Id (409) and keep cookie-only callers out
+    const nativeClaimMismatch = await app.request('/api/auth/remote-desktop/step-up/native/claim', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${nativeTokenB}`,
+        [EXPECTED_USER_ID_HEADER]: 'user-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ challengeId: 'ch-missing' }),
+    });
+    expect(nativeClaimMismatch.status).toBe(409);
+    expect(await nativeClaimMismatch.json()).toEqual({ error: AUTH_IDENTITY_ERRORS.CHANGED });
+
+    const nativeClaimCookieOnly = await app.request('/api/auth/remote-desktop/step-up/native/claim', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtB}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ challengeId: 'ch-missing' }),
+    });
+    expect(nativeClaimCookieOnly.status).toBe(400);
+
+    const launchIssueMismatch = await app.request('/api/auth/remote-desktop/shell/launch-context/issue', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${nativeTokenB}`,
+        [EXPECTED_USER_ID_HEADER]: 'user-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ hostId: 'host-1' }),
+    });
+    expect(launchIssueMismatch.status).toBe(409);
+    expect(await launchIssueMismatch.json()).toEqual({ error: AUTH_IDENTITY_ERRORS.CHANGED });
+
+    const launchIssueCookieOnly = await app.request('/api/auth/remote-desktop/shell/launch-context/issue', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtB}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ hostId: 'host-1' }),
+    });
+    expect(launchIssueCookieOnly.status).toBe(401);
   });
 });

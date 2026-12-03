@@ -20,7 +20,6 @@ import {
   loadStepUpChallenge,
   nativeShellIssuer,
   resolveBrowserAccountSession,
-  resolveNativeShellSession,
   revokeNativeShellSession,
   revokeNativeShellSessionsForAccount,
   storeStepUpChallenge,
@@ -31,7 +30,7 @@ import {
   type StepUpChallengeRow,
   issueNativeAuthorizationCode,
 } from '../services/remote-desktop-account-auth.js';
-import { resolveRemoteDesktopAccountSessionOutcome } from './remote-desktop-account-session.js';
+import { resolveNativeOnlyAccountSessionOutcome, resolveRemoteDesktopAccountSessionOutcome } from './remote-desktop-account-session.js';
 import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
 
 type RouteEnv = { Bindings: Env };
@@ -197,18 +196,11 @@ remoteDesktopAccountAuthRoutes.post('/native/exchange', async (c) => {
 });
 
 remoteDesktopAccountAuthRoutes.post('/native/session/revoke', async (c) => {
-  let denied: AuthErrorCode | undefined;
-  const session = await resolveNativeShellSession(
-    c.env.DB,
-    c.req.header('authorization'),
-    nativeShellIssuer(c.env.SERVER_URL),
-    Date.now(),
-    (code) => { denied = code; },
-  );
-  if (denied) return c.json({ error: denied }, 403);
-  if (!session) return c.json({ error: 'unauthorized' }, 401);
-  if (hasChangedClientIdentity(c, session.userId)) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
-  await revokeNativeShellSession(c.env.DB, session);
+  const outcome = await resolveNativeOnlyAccountSessionOutcome(c);
+  if (outcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (outcome.denied) return c.json({ error: outcome.denied }, 403);
+  if (!outcome.session) return c.json({ error: 'unauthorized' }, 401);
+  await revokeNativeShellSession(c.env.DB, outcome.session);
   return c.json({ ok: true });
 });
 
@@ -388,21 +380,15 @@ remoteDesktopAccountAuthRoutes.post('/step-up/complete-native', async (c) => {
 });
 
 remoteDesktopAccountAuthRoutes.post('/step-up/native/claim', async (c) => {
-  let denied: AuthErrorCode | undefined;
-  const accountSession = await resolveNativeShellSession(
-    c.env.DB,
-    c.req.header('authorization'),
-    nativeShellIssuer(c.env.SERVER_URL),
-    Date.now(),
-    (code) => { denied = code; },
-  );
-  if (denied) return c.json({ error: denied }, 403);
+  const outcome = await resolveNativeOnlyAccountSessionOutcome(c);
+  if (outcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  if (outcome.denied) return c.json({ error: outcome.denied }, 403);
   const parsed = nativeStepUpClaimSchema.safeParse(await c.req.json().catch(() => null));
-  if (!accountSession || !parsed.success) {
+  if (!outcome.session || !parsed.success) {
     return c.json({ error: 'invalid_step_up_challenge' }, 400);
   }
   const grant = await claimVerifiedNativeStepUpGrant(c.env.DB, {
-    accountSession,
+    accountSession: outcome.session,
     challengeId: parsed.data.challengeId,
   }).catch(() => null);
   if (!grant) return c.json({ error: 'step_up_pending' }, 409);

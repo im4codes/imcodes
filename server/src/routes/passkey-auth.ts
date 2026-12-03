@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { authFailureResponse, hasChangedClientIdentity, resolveAuthOutcome } from '../security/authorization.js';
+import { authFailureResponse, hasChangedClientIdentity, resolveAuthOutcome, resolveAuthOutcomeFresh } from '../security/authorization.js';
 import { Hono } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import type { Context } from 'hono';
@@ -15,8 +15,9 @@ import { randomHex, sha256Hex, signJwt, verifyJwt, hashPassword } from '../secur
 import { alignedSessionIssuedAt, evaluateUserAccess } from '../security/user-status.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { COOKIE_SESSION } from '../../../shared/cookie-names.js';
-import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
+import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
 import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
+import { EXPECTED_USER_ID_HEADER } from '../../../shared/http-header-names.js';
 import { isAccountSessionJwt } from '../security/account-session-jwt.js';
 import {
   buildDesktopPasskeyCallbackRedirectUrl,
@@ -63,11 +64,17 @@ function getRpInfo(c: Context<HonoEnv>): { rpId: string; origin: string } {
 
 async function resolveAuthedUser(
   c: Context<HonoEnv>,
-): Promise<{ ok: true; userId: string } | { ok: false; identityChanged: boolean; response: Response }> {
+  options?: { fresh?: boolean },
+): Promise<{ ok: true; userId: string } | { ok: false; identityChanged: boolean; denied?: AuthErrorCode; response: Response }> {
   // The ONE credential resolver (security/authorization.ts). It used to accept a login of a DISABLED user here (no status check at all).
-  const resolution = await resolveAuthOutcome(c);
+  const resolution = options?.fresh
+    ? await resolveAuthOutcomeFresh(c)
+    : await resolveAuthOutcome(c);
   if (resolution.identityChanged) {
     return { ok: false, identityChanged: true, response: authFailureResponse(c, resolution) };
+  }
+  if (resolution.denied) {
+    return { ok: false, identityChanged: false, denied: resolution.denied, response: authFailureResponse(c, resolution) };
   }
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) {
@@ -362,11 +369,15 @@ passkeyRoutes.post('/register/begin', async (c) => {
   // an unrelated signed-in web session. `newAccount: true` ensures we create a fresh user
   // instead of silently adding a credential to whatever account happens to be signed in there.
   const forceNewAccount = parsed.data?.newAccount === true;
+  const expectedUserId = c.req.header(EXPECTED_USER_ID_HEADER)?.trim();
+  const hasExplicitBearer = Boolean(c.req.header('Authorization')?.trim());
   let existingUserId: string | null = null;
   if (!forceNewAccount) {
-    const authed = await resolveAuthedUser(c);
+    const authed = await resolveAuthedUser(c, { fresh: true });
     if (!authed.ok) {
-      if (authed.identityChanged) return authed.response;
+      if (authed.identityChanged || authed.denied || expectedUserId || hasExplicitBearer) {
+        return authed.response;
+      }
     } else {
       existingUserId = authed.userId;
     }
@@ -472,7 +483,7 @@ passkeyRoutes.post('/register/complete', async (c) => {
   if (desktopCallback && !codeChallenge) {
     return c.json({ error: 'invalid_code_challenge' }, 400);
   }
-  const failRegister = (status: 400 | 403 | 404 | 409, error: string): Response => {
+  const failRegister = (status: 400 | 401 | 403 | 404 | 409, error: string): Response => {
     if (desktopCallback) {
       return c.redirect(buildDesktopPasskeyCallbackRedirectUrl(desktopCallback, { error }), 302);
     }
@@ -539,16 +550,26 @@ passkeyRoutes.post('/register/complete', async (c) => {
     if (hasChangedClientIdentity(c, userId)) {
       return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
     }
-    const currentOutcome = await resolveAuthOutcome(c);
-    if (currentOutcome.identityChanged || (currentOutcome.auth && currentOutcome.auth.userId !== userId)) {
-      return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
-    }
     const sessionCookie = getCookie(c, COOKIE_SESSION);
     if (sessionCookie && c.env.JWT_SIGNING_KEY) {
       const cookiePayload = verifyJwt(sessionCookie, c.env.JWT_SIGNING_KEY);
       if (isAccountSessionJwt(cookiePayload) && typeof cookiePayload.sub === 'string' && cookiePayload.sub !== userId) {
         return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
       }
+    }
+    const currentOutcome = await resolveAuthOutcomeFresh(c);
+    if (currentOutcome.identityChanged) {
+      return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+    if (currentOutcome.denied) {
+      return failRegister(403, currentOutcome.denied);
+    }
+    const currentUserId = currentOutcome.auth && !currentOutcome.auth.serverId ? currentOutcome.auth.userId : null;
+    if (!currentUserId) {
+      return failRegister(401, 'unauthorized');
+    }
+    if (currentUserId !== userId) {
+      return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
     }
   }
 

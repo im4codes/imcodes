@@ -71,6 +71,30 @@ export async function resolveRemoteDesktopAccountSessionOutcome(
 }
 
 /**
+ * Resolve ONLY a signed native-shell session (never falling back to browser cookies or
+ * ordinary API keys), enforcing `X-IMCodes-Expected-User-Id` by default.
+ */
+export async function resolveNativeOnlyAccountSessionOutcome(
+  c: AccountRouteContext,
+): Promise<AccountSessionResolution> {
+  let denied: AuthErrorCode | undefined;
+  const session = await resolveNativeShellSession(
+    c.env.DB,
+    c.req.header('authorization'),
+    nativeShellIssuer(c.env.SERVER_URL),
+    Date.now(),
+    (code) => { denied = code; },
+  );
+  if (session) {
+    if (hasChangedClientIdentity(c, session.userId)) {
+      return { session: null, identityChanged: true };
+    }
+    return { session };
+  }
+  return denied ? { session: null, denied } : { session: null };
+}
+
+/**
  * Resolve the account session used by remote-desktop Owner operations.
  *
  * A present Authorization header is authoritative: signed-shell sessions are

@@ -93,7 +93,7 @@ import { resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
 import { sanitizeUploadFilename } from '../../../shared/upload-filename.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
-import type { EffectiveCoverage, SharedActorEnvelope } from '../../../shared/tab-sharing.js';
+import { type EffectiveCoverage, type SharedActorEnvelope } from '../../../shared/tab-sharing.js';
 import type {
   AttachmentRef,
   FileDownloadRequest,
@@ -2332,6 +2332,63 @@ function findReusableMultipartTicket(
   return null;
 }
 
+function isR2DownloadTargetPreserved(
+  before: SharedActorEnvelope['snapshot']['target'] | undefined,
+  after: SharedActorEnvelope['snapshot']['target'] | undefined,
+): boolean {
+  if (!before || !after) return false;
+  if (before.serverId !== after.serverId) return false;
+  if (after.kind === 'server') return true;
+  if (before.kind === 'server') return false;
+  if (before.kind === 'main') {
+    return after.kind === 'main' && after.sessionName === before.sessionName;
+  }
+  if (after.kind === 'main') {
+    // Broadening from a sub-session share to its parent main-session share only
+    // matters if they belong to the same server; keeping strict match unless server-wide.
+    return false;
+  }
+  return after.kind === 'subsession' && after.subSessionId === before.subSessionId;
+}
+
+const EFFECTIVE_ACTOR_ROLE_RANK: Record<SharedActorEnvelope['effectiveActorRole'], number> = {
+  viewer: 1,
+  participant: 2,
+  'server-member': 3,
+  'server-manager': 4,
+  system: 5,
+};
+
+function isR2DownloadAuthorityPreserved(
+  before: SharedActorEnvelope | undefined,
+  after: SharedActorEnvelope | undefined,
+): boolean {
+  // Unrestricted owner/member access during staging must never be signed after
+  // narrowing to a share-restricted scope (or a narrower cutoff/target/role).
+  if (!before) return after === undefined;
+  if (!after) return true;
+  if (after.actorUserId !== before.actorUserId) return false;
+  if (EFFECTIVE_ACTOR_ROLE_RANK[after.effectiveActorRole] < EFFECTIVE_ACTOR_ROLE_RANK[before.effectiveActorRole]) {
+    return false;
+  }
+  if (!isR2DownloadTargetPreserved(before.snapshot?.target, after.snapshot?.target)) return false;
+  if (
+    typeof before.snapshot?.historyCutoffAt === 'number'
+    && typeof after.snapshot?.historyCutoffAt === 'number'
+    && after.snapshot.historyCutoffAt > before.snapshot.historyCutoffAt
+  ) {
+    return false;
+  }
+  if (
+    Array.isArray(before.snapshot?.coveringShareIds)
+    && Array.isArray(after.snapshot?.coveringShareIds)
+    && !before.snapshot.coveringShareIds.every((id) => after.snapshot.coveringShareIds.includes(id))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function r2ControlPlaneAccess(c: Context, mode: SharedFileAccessMode) {
   const serverId = c.req.param('id')!;
   const userId = c.get('userId' as never) as string;
@@ -2978,7 +3035,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:at
           return;
         }
         const freshControl = await r2ControlPlaneAccess(c, 'read');
-        if ('response' in freshControl) {
+        if ('response' in freshControl || !isR2DownloadAuthorityPreserved(access.sharedActor, freshControl.sharedActor)) {
           void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
           write({ phase: R2_RELAY_PHASE.ERROR, error: 'forbidden' });
           return;

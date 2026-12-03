@@ -19,6 +19,7 @@ import {
 import { randomHex, sha256Hex, signJwt, verifyJwt, hashPassword, verifyPassword } from '../security/crypto.js';
 import { checkAuthLockout, rateLimiter, recordAuthFailure } from '../security/lockout.js';
 import { authFailureResponse, DOC_COLLABORATOR_SCOPE_REFUSAL, hasChangedClientIdentity, requireAuth, resolveAuthOutcome, resolveServerWebSocketAccess, type ResolveAuthOptions } from '../security/authorization.js';
+import { isAccountSessionJwt } from '../security/account-session-jwt.js';
 import {
   buildDesktopSetupCallbackRedirectUrl,
   DESKTOP_SETUP_CALLBACK_QUERY_PARAM,
@@ -836,11 +837,16 @@ authRoutes.delete('/user/me', async (c) => {
 
   await revokeAccountEverywhere(db, userId, { kind: 'delete' });
 
-  // Clear session cookies
-  deleteCookie(c, COOKIE_SESSION, { path: '/' });
-  deleteCookie(c, 'rcc_refresh', { path: '/' });
-  deleteCookie(c, COOKIE_CSRF, { path: '/' });
-  removeAccountSlotCookie(c, userId, isSecureCookieRequest(c));
+  // Clear session cookies only when not operating on another account's browser cookies via Bearer auth
+  const cookieSessionRaw = getCookie(c, COOKIE_SESSION);
+  const cookiePayload = cookieSessionRaw && c.env.JWT_SIGNING_KEY ? verifyJwt(cookieSessionRaw, c.env.JWT_SIGNING_KEY) : null;
+  const cookieUserId = isAccountSessionJwt(cookiePayload) && typeof cookiePayload.sub === 'string' ? cookiePayload.sub : null;
+  if (!c.req.header('Authorization')?.trim() || cookieUserId === userId) {
+    deleteCookie(c, COOKIE_SESSION, { path: '/' });
+    deleteCookie(c, 'rcc_refresh', { path: '/' });
+    deleteCookie(c, COOKIE_CSRF, { path: '/' });
+    removeAccountSlotCookie(c, userId, isSecureCookieRequest(c));
+  }
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   logger.info({ userId, ip }, '[auth] account deleted');
@@ -1847,6 +1853,10 @@ authRoutes.post('/logout', async (c) => {
     }
   }
 
+  const cookieSessionRaw = getCookie(c, COOKIE_SESSION);
+  const cookiePayload = cookieSessionRaw && c.env.JWT_SIGNING_KEY ? verifyJwt(cookieSessionRaw, c.env.JWT_SIGNING_KEY) : null;
+  const cookieSessionUserId = isAccountSessionJwt(cookiePayload) && typeof cookiePayload.sub === 'string' ? cookiePayload.sub : null;
+
   // Signing out a specific non-active saved slot must preserve the current session
   // and revoke ONLY that verified browser token family.
   if (targetUserId && !logoutAll && targetUserId !== activeUserId) {
@@ -1858,19 +1868,31 @@ authRoutes.post('/logout', async (c) => {
     return c.json({ ok: true, remainingAccounts: remaining.length });
   }
 
-  // Verify ordinary single-account refresh ownership BEFORE revoking or deleting cookies
-  // so a stale-tab logout cannot revoke another active account's browser session.
+  // Ordinary single-account logout: independently inspect EVERY browser credential
+  // (session cookie and refresh cookie) before ANY revocation or Set-Cookie so a
+  // matching Bearer token cannot revoke or clear another switched account's browser cookies.
   let cookieRefreshUserId: string | null = null;
-  if (!logoutAll && !activeUserId && cookieRefresh) {
-    const row = await c.env.DB.queryOne<{ user_id: string }>(
-      'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
-      [sha256Hex(cookieRefresh), Date.now()],
-    );
-    if (row) {
-      if (!allowChangedClientIdentity && hasChangedClientIdentity(c, row.user_id)) {
+  if (!logoutAll && !targetUserId) {
+    if (cookieSessionUserId) {
+      if (hasChangedClientIdentity(c, cookieSessionUserId) || (activeUserId && cookieSessionUserId !== activeUserId)) {
         return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
       }
-      cookieRefreshUserId = row.user_id;
+    }
+    if (cookieRefresh) {
+      const row = await c.env.DB.queryOne<{ user_id: string }>(
+        'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
+        [sha256Hex(cookieRefresh), Date.now()],
+      );
+      if (row) {
+        if (hasChangedClientIdentity(c, row.user_id) || (activeUserId && row.user_id !== activeUserId)) {
+          return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+        }
+        cookieRefreshUserId = row.user_id;
+      }
+    }
+    // Pure Bearer/API request with no active browser cookies: do not touch or emit browser cookies.
+    if (!cookieSessionRaw && !cookieRefresh) {
+      return c.json({ ok: true, remainingAccounts: existingSlots.length });
     }
   }
 
@@ -1902,7 +1924,7 @@ authRoutes.post('/logout', async (c) => {
   }
 
   // Single-account logout: determine current account safely via active JWT or verified refresh token
-  const loggedOutUserId = activeUserId ?? cookieRefreshUserId;
+  const loggedOutUserId = cookieSessionUserId ?? cookieRefreshUserId ?? activeUserId;
 
   if (cookieRefresh) {
     await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: cookieRefresh }]);

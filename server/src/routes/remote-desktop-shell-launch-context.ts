@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
-import { nativeShellIssuer, resolveNativeShellSession } from '../services/remote-desktop-account-auth.js';
+import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
+import { resolveNativeOnlyAccountSessionOutcome } from './remote-desktop-account-session.js';
 import {
   getRemoteDesktopShellLaunchContextDispatcher,
   issueRemoteDesktopShellLaunchContext,
@@ -38,11 +39,10 @@ export function createRemoteDesktopShellLaunchContextRoutes(
   routes.post('/shell/launch-context/issue', async (c) => {
     // Deliberately no cookie fallback: an ordinary management Web session is
     // not the signed local account shell and may not request local launch.
-    const accountSession = await resolveNativeShellSession(
-      c.env.DB,
-      c.req.header('authorization'),
-      nativeShellIssuer(c.env.SERVER_URL),
-    );
+    const outcome = await resolveNativeOnlyAccountSessionOutcome(c);
+    if (outcome.identityChanged) return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+    if (outcome.denied) return c.json({ error: outcome.denied }, 403);
+    const accountSession = outcome.session;
     if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
     const parsed = issueBody(await boundedJson(c.req.raw).catch(() => null));
     if (!parsed) return c.json({ error: 'invalid_request' }, 400);
