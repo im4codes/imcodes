@@ -92,6 +92,14 @@ function observationNamespaceFor(caller: MemoryToolCaller): ContextNamespace {
 const EXPLICIT_OBSERVATION_SCOPES = new Set(['user_private', 'personal', 'project_shared', 'workspace_shared', 'org_shared']);
 const SHARED_PROJECTION_WRITE_SCOPES = new Set(['project_shared', 'workspace_shared', 'org_shared']);
 
+function isSharedAuthorityOrScopeFailure(errText: string): boolean {
+  return errText.includes('403')
+    || errText.includes('forbidden')
+    || errText.includes('mismatch')
+    || errText.includes('shared_machine_authority')
+    || errText.includes('shared_host_daemon_authority_required');
+}
+
 export async function saveObservation(input: unknown, caller: MemoryToolCaller, deps: MemoryWriteToolDeps = {}): Promise<SaveObservationResult> {
   if (!isMemoryDaemonEnabled()) return buildMcpErrorResult(MCP_ERROR_REASONS.FEATURE_DISABLED, 'daemon memory is disabled');
   const args = pickAllowedMcpArgs(input, ['content', 'tags', 'turnId', 'idempotencyKey', 'targetScope']);
@@ -179,9 +187,22 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
       updatedAt: now,
     };
 
+    let resolvedSharedMachineAuthority: string | null | undefined;
+    if (deps.loadSharedMachineAuthority) {
+      try {
+        resolvedSharedMachineAuthority = await deps.loadSharedMachineAuthority();
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : String(err);
+        return buildMcpErrorResult(
+          MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+          `failed to publish shared observation: ${errText}`,
+        );
+      }
+    }
+
     const effectiveCreds: ProcessedContextReplicationCredentials = {
       ...creds,
-      ...(deps.loadSharedMachineAuthority ? { loadSharedMachineAuthority: deps.loadSharedMachineAuthority } : {}),
+      ...(resolvedSharedMachineAuthority !== undefined ? { sharedMachineAuthority: resolvedSharedMachineAuthority } : {}),
     };
 
     if (deps.supersedeTargetId) {
@@ -215,7 +236,7 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
         });
       } catch (err) {
         const errText = err instanceof Error ? err.message : String(err);
-        const reason = errText.includes('403') || errText.includes('forbidden') || errText.includes('mismatch')
+        const reason = isSharedAuthorityOrScopeFailure(errText)
           ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
           : MCP_ERROR_REASONS.INTERNAL_ERROR;
         return buildMcpErrorResult(reason, `failed to atomically supersede shared observation: ${errText}`);
@@ -265,7 +286,7 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
         lastReplicatedAt: prevState?.lastReplicatedAt,
         lastError: errText,
       }]).catch(() => {});
-      const reason = errText.includes('403') || errText.includes('forbidden') || errText.includes('mismatch')
+      const reason = isSharedAuthorityOrScopeFailure(errText)
         ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
         : MCP_ERROR_REASONS.INTERNAL_ERROR;
       return buildMcpErrorResult(reason, `failed to publish shared observation: ${errText}`);

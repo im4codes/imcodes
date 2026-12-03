@@ -117,7 +117,7 @@ import {
   SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
 } from '../../shared/shared-machine-authority.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
-import { readSenderParticipantTurn } from './sender-participant-turn.js';
+import { AMBIGUOUS_PARTICIPANT_ACTOR, readSenderParticipantTurn } from './sender-participant-turn.js';
 import {
   readProcessSharedMachineParticipants,
   resolveSessionEffectiveSharedMachineAuthority,
@@ -1075,14 +1075,97 @@ export interface HookServerOptions {
   switchSessionModel?: (sessionName: string, model?: string, thinking?: string) => Promise<import('../../shared/session-model-control.js').SessionModelSwitchResult | import('../../shared/session-model-control.js').SessionThinkingSwitchResult>;
 }
 
-async function invokeDaemonMemoryMcpTool(
+async function resolveLiveSessionSharedMachineAuthority(params: {
+  sessionName: string;
+  expectedInstanceId?: string;
+  expectedRuntimeEpoch?: string;
+}) {
+  const session = params.sessionName ? getSession(params.sessionName) : null;
+  if (
+    !session
+    || session.state === 'stopped'
+    || typeof session.sessionInstanceId !== 'string'
+    || !session.sessionInstanceId
+    || typeof session.runtimeEpoch !== 'string'
+    || !session.runtimeEpoch
+    || (params.expectedInstanceId !== undefined && params.expectedInstanceId !== session.sessionInstanceId)
+    || (params.expectedRuntimeEpoch !== undefined && params.expectedRuntimeEpoch !== session.runtimeEpoch)
+  ) {
+    return { ok: false as const };
+  }
+  const { getTransportRuntime } = await import('../agent/session-manager.js');
+  const runtime = getTransportRuntime(session.name);
+  const resolved = resolveSessionEffectiveSharedMachineAuthority({
+    sessionName: session.name,
+    identity: {
+      sessionInstanceId: session.sessionInstanceId,
+      runtimeEpoch: session.runtimeEpoch,
+    },
+    sessionRunning: session.state === 'running',
+    now: Date.now(),
+    runtime,
+  });
+  return { ok: true as const, session, resolved };
+}
+
+function createDaemonSessionSharedMachineAuthorityLoader(
+  caller: McpRuntimeCaller,
+): () => Promise<string | null> {
+  const sessionName = caller.sessionName?.trim() ?? '';
+  const initialSession = sessionName ? getSession(sessionName) : null;
+  const boundInstanceId = typeof initialSession?.sessionInstanceId === 'string' && initialSession.sessionInstanceId
+    ? initialSession.sessionInstanceId
+    : '';
+  const boundRuntimeEpoch = typeof initialSession?.runtimeEpoch === 'string' && initialSession.runtimeEpoch
+    ? initialSession.runtimeEpoch
+    : '';
+  return async () => {
+    if (!sessionName || !boundInstanceId || !boundRuntimeEpoch) {
+      throw new Error('shared_machine_authority_unavailable');
+    }
+    const live = await resolveLiveSessionSharedMachineAuthority({
+      sessionName,
+      expectedInstanceId: boundInstanceId,
+      expectedRuntimeEpoch: boundRuntimeEpoch,
+    });
+    if (!live.ok) {
+      throw new Error('shared_machine_authority_unavailable');
+    }
+    const { resolved } = live;
+    if (resolved.required && !resolved.authority) {
+      throw new Error('shared_machine_authority_unavailable');
+    }
+    if (caller.isParticipantTurn) {
+      if (
+        (!resolved.isParticipantScoped && !resolved.required)
+        || caller.userId === AMBIGUOUS_PARTICIPANT_ACTOR
+        || (resolved.actorUserId && resolved.actorUserId !== caller.userId)
+      ) {
+        throw new Error('shared_machine_authority_unavailable');
+      }
+    } else if (resolved.isParticipantScoped || resolved.required) {
+      throw new Error('shared_machine_authority_unavailable');
+    }
+    return resolved.authority ?? null;
+  };
+}
+
+export async function invokeDaemonMemoryMcpTool(
   caller: McpRuntimeCaller,
   tool: MemoryMcpDaemonToolName,
   input?: unknown,
 ): Promise<Record<string, unknown>> {
-  const { createMemoryMcpToolHandlers } = await import('./memory-mcp-tools.js');
-  const { withPairsLegacyTools } = await import('./task-pairs/legacy-tools.js');
-  return withPairsLegacyTools(caller.sessionName, createMemoryMcpToolHandlers(caller))[tool](input) as Promise<Record<string, unknown>>;
+  const [{ createMemoryMcpToolHandlers }, { withPairsLegacyTools }] = await Promise.all([
+    import('./memory-mcp-tools.js'),
+    import('./task-pairs/legacy-tools.js'),
+  ]);
+  const loadSharedMachineAuthority = createDaemonSessionSharedMachineAuthorityLoader(caller);
+  const handlers = createMemoryMcpToolHandlers(caller, {
+    cronOptions: { loadSharedMachineAuthority },
+    memorySearchOptions: { loadSharedMachineAuthority },
+    orchestratorDeps: { loadSharedMachineAuthority },
+  });
+  return withPairsLegacyTools(caller.sessionName, handlers)[tool](input) as Promise<Record<string, unknown>>;
 }
 
 async function invokeDaemonExecutionPoolMcpTool(
@@ -1555,28 +1638,17 @@ export async function startHookServer(
       const senderSessionName = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
       try {
         const body = JSON.parse(await readBody(req, 4096)) as Record<string, unknown>;
-        const session = senderSessionName ? getSession(senderSessionName) : null;
-        if (!session || session.state === 'stopped'
-          || typeof session.sessionInstanceId !== 'string' || !session.sessionInstanceId
-          || typeof session.runtimeEpoch !== 'string' || !session.runtimeEpoch
-          || body.sessionInstanceId !== session.sessionInstanceId
-          || body.runtimeEpoch !== session.runtimeEpoch) {
+        const live = await resolveLiveSessionSharedMachineAuthority({
+          sessionName: senderSessionName ?? '',
+          expectedInstanceId: typeof body.sessionInstanceId === 'string' ? body.sessionInstanceId : '',
+          expectedRuntimeEpoch: typeof body.runtimeEpoch === 'string' ? body.runtimeEpoch : '',
+        });
+        if (!live.ok) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
           return;
         }
-        const { getTransportRuntime } = await import('../agent/session-manager.js');
-        const runtime = getTransportRuntime(session.name);
-        const resolved = resolveSessionEffectiveSharedMachineAuthority({
-          sessionName: session.name,
-          identity: {
-            sessionInstanceId: session.sessionInstanceId,
-            runtimeEpoch: session.runtimeEpoch,
-          },
-          sessionRunning: session.state === 'running',
-          now: Date.now(),
-          runtime,
-        });
+        const { session, resolved } = live;
         if (resolved.required && !resolved.authority) {
           const participantTurn = readSenderParticipantTurn(session.name);
           if (

@@ -220,7 +220,7 @@ async function resolveReplicationAuthHeaders(
   const sharedMachineAuthority = credentials.sharedMachineAuthority !== undefined
     ? credentials.sharedMachineAuthority
     : (credentials.loadSharedMachineAuthority
-        ? await credentials.loadSharedMachineAuthority().catch(() => null)
+        ? await credentials.loadSharedMachineAuthority()
         : null);
   return {
     'Content-Type': 'application/json',

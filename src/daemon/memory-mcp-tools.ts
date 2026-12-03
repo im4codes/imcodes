@@ -3437,6 +3437,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
       const args = pickAllowedMcpArgs(input, ['content', 'tags', 'turnId', 'idempotencyKey', 'replacesRef', 'targetScope']);
       const targetScopeArg = stringArg(args, 'targetScope');
+      if (caller.isParticipantTurn && targetScopeArg === 'personal') {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal observations are not available during a shared-session participant turn');
+      }
       const replacesRef = stringArg(args, 'replacesRef');
       let pendingReplaces: { kind: 'observation' | 'projection'; id: string; scope?: string; namespace?: ContextNamespace } | null = null;
       let scopedCallerForReplaces: ReturnType<typeof scopedCallerForDeps> | null = null;
