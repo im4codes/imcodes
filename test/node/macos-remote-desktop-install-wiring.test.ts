@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
@@ -353,6 +354,76 @@ describe('macOS remote-desktop install wiring', () => {
     // A capability missing from the shared allowlist is dropped before it
     // reaches a browser, so advertising it would change nothing at all.
     expect(CONTROLLED_NODE_CAPABILITIES).toContain(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY);
+    expect(CONTROLLED_NODE_CAPABILITIES).toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
     expect(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY).not.toBe(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+  });
+
+  it('advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY while macOS component install is in flight and never hides READY during background update', async () => {
+    const sockets: MockSocket[] = [];
+    let available = false;
+    let resolveInstall: ((ok: boolean) => void) | null = null;
+    const install = vi.fn(() => new Promise<boolean>((resolve) => {
+      resolveInstall = resolve;
+    }));
+    const worker = {
+      available: () => available,
+      sessionCapabilities: () => (available ? [REMOTE_DESKTOP_CAPABILITY] : []),
+      handleServerMessage: () => false,
+      close: () => undefined,
+    };
+    const runtime = createControlledNodeRuntime(CREDENTIAL, () => {
+      const socket = new MockSocket();
+      sockets.push(socket);
+      return socket;
+    }, {
+      platform: 'darwin',
+      arch: 'arm64',
+      remoteDesktopWorker: worker as never,
+      installMacosRemoteDesktopComponents: install,
+    });
+    runtime.start();
+    sockets[0]!.open();
+    expect(authCapabilities(sockets[0]!)).toContain(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY);
+
+    sockets[0]!.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    sockets.at(-1)!.open();
+    expect(authCapabilities(sockets.at(-1)!)).toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    expect(authCapabilities(sockets.at(-1)!)).not.toContain(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY);
+
+    const beforeFail = sockets.length;
+    resolveInstall!(false);
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(beforeFail), { timeout: 5_000 });
+    sockets.at(-1)!.open();
+    expect(authCapabilities(sockets.at(-1)!)).toContain(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY);
+    expect(authCapabilities(sockets.at(-1)!)).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+
+    // Already-ready macOS node running a background update must NOT downgrade to configuring.
+    available = true;
+    const readySockets: MockSocket[] = [];
+    let resolveBgInstall: ((ok: boolean) => void) | null = null;
+    const readyRuntime = createControlledNodeRuntime(CREDENTIAL, () => {
+      const s = new MockSocket();
+      readySockets.push(s);
+      return s;
+    }, {
+      platform: 'darwin',
+      arch: 'arm64',
+      remoteDesktopWorker: worker as never,
+      installMacosRemoteDesktopComponents: vi.fn(() => new Promise<boolean>((r) => { resolveBgInstall = r; })),
+      macosRemoteDesktopComponentsInstalled: async () => false,
+    });
+    readyRuntime.start();
+    readySockets[0]!.open();
+    readySockets[0]!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await vi.waitFor(() => expect(resolveBgInstall).not.toBeNull());
+    await new Promise((r) => setTimeout(r, 250));
+    expect(readySockets).toHaveLength(1);
+    expect(authCapabilities(readySockets[0]!)).toContain(REMOTE_DESKTOP_CAPABILITY);
+    expect(authCapabilities(readySockets[0]!)).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    resolveBgInstall!(true);
+    runtime.stop();
+    readyRuntime.stop();
   });
 });

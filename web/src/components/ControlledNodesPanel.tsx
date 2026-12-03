@@ -49,9 +49,11 @@ import {
 import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
 import { CONTROLLED_NODE_OS_MAC } from '@shared/controlled-node-artifacts.js';
 import {
+  OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS,
   canInstallRemoteDesktopWorker,
   isControlledNodeUpgrading,
   isControlledNodeUpgradingRestart,
+  isRemoteDesktopConfiguringActive,
   machineAccessRole,
   needsRemoteDesktopPermission,
   resolveControlledNodeWorkerRefresh,
@@ -65,7 +67,10 @@ import { isNative } from '../native.js';
 import { ShareSessionDialog } from './ShareSessionDialog.js';
 import { LinuxDesktopManualInstallDialog } from './LinuxDesktopManualInstallDialog.js';
 import { RemoteDesktopGuestAccess } from './RemoteDesktopGuestAccess.js';
-import { REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY } from '@shared/remote-desktop-install.js';
+import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
+  REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
+} from '@shared/remote-desktop-install.js';
 import type { MachineListItem } from '../api/machines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
@@ -228,6 +233,7 @@ export function ControlledNodesPanel({
   const [presenceRefreshFailed, setPresenceRefreshFailed] = useState(error != null);
   const [manualPresenceRefresh, setManualPresenceRefresh] = useState(false);
   const [busyServerId, setBusyServerId] = useState<string | null>(null);
+  const [configuringPendingUntilByServerId, setConfiguringPendingUntilByServerId] = useState<Partial<Record<string, number>>>({});
   // The typed secret lives here only until the request returns, then is cleared.
   const [autoUnlockServerId, setAutoUnlockServerId] = useState<string | null>(null);
   const [autoUnlockValue, setAutoUnlockValue] = useState('');
@@ -612,6 +618,51 @@ export function ControlledNodesPanel({
     };
   }, [refreshPresence]);
 
+  const hasConfiguringMachine = machines.some((machine) =>
+    isRemoteDesktopConfiguringActive(machine, configuringPendingUntilByServerId[machine.serverId]),
+  );
+
+  useEffect(() => {
+    const pendingExpiries = Object.values(configuringPendingUntilByServerId).filter(
+      (until): until is number => typeof until === 'number',
+    );
+    if (pendingExpiries.length === 0) return;
+    const pruneExpired = (now: number): void => {
+      setConfiguringPendingUntilByServerId((prev) => {
+        const next: Partial<Record<string, number>> = {};
+        let changed = false;
+        for (const [id, until] of Object.entries(prev)) {
+          if (typeof until === 'number' && until > now) {
+            next[id] = until;
+          } else if (until !== undefined) {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
+    const now = Date.now();
+    if (pendingExpiries.some((until) => until <= now)) {
+      pruneExpired(now);
+      return;
+    }
+    const nextExpiry = Math.min(...pendingExpiries);
+    const timer = window.setTimeout(() => {
+      pruneExpired(Date.now());
+    }, Math.max(50, nextExpiry - now));
+    return () => window.clearTimeout(timer);
+  }, [configuringPendingUntilByServerId]);
+
+  useEffect(() => {
+    if (!hasConfiguringMachine) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshPresence();
+      }
+    }, 4_000);
+    return () => window.clearInterval(timer);
+  }, [hasConfiguringMachine, refreshPresence]);
+
   const refreshPresenceManually = useCallback(async (): Promise<void> => {
     if (manualPresenceRefresh) return;
     setManualPresenceRefresh(true);
@@ -880,12 +931,24 @@ export function ControlledNodesPanel({
     try {
       await installMachineRemoteDesktopWorker(machine.serverId);
     } catch {
+      setConfiguringPendingUntilByServerId((prev) => {
+        if (prev[machine.serverId] === undefined) return prev;
+        const next = { ...prev };
+        delete next[machine.serverId];
+        return next;
+      });
       setActionError(t('remote_desktop.install_failed'));
       if (machine.os === 'linux') {
         setManualInstallDialogMachine(machine);
       }
       setBusyServerId(null);
       return;
+    }
+    if (!machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) {
+      setConfiguringPendingUntilByServerId((prev) => ({
+        ...prev,
+        [machine.serverId]: Date.now() + OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS,
+      }));
     }
     await refreshPresence();
     setBusyServerId(null);
@@ -1133,6 +1196,24 @@ export function ControlledNodesPanel({
   };
 
   const renderInstallAction = (machine: MachineListItem, inMobileMenu: boolean) => {
+    const configuring = isRemoteDesktopConfiguringActive(
+      machine,
+      configuringPendingUntilByServerId[machine.serverId],
+    );
+    if (configuring) {
+      const label = t('remote_desktop.configuring');
+      return (
+        <button
+          type="button"
+          class="controlled-nodes-install-worker is-configuring"
+          disabled
+          aria-label={label}
+          title={label}
+        >
+          <span class="controlled-nodes-compact-label">{label}</span>
+        </button>
+      );
+    }
     if (!canInstallRemoteDesktopWorker(machine)) return null;
     const sudoRequired = Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY));
     const label = busyServerId === machine.serverId
@@ -1259,6 +1340,7 @@ export function ControlledNodesPanel({
       return role === 'participant' && machine.canRename === true ? renameAction : null;
     }
     const canShowLinuxManualFallback = canInstallRemoteDesktopWorker(machine)
+      && !isRemoteDesktopConfiguringActive(machine, configuringPendingUntilByServerId[machine.serverId])
       && machine.os === 'linux'
       && !machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY);
     return (

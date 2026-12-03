@@ -2936,6 +2936,7 @@
       "auditing": "安全审计",
       "awaiting_confirmation": "等待检查并安装",
       "installing": "正在安装",
+      "configuring": "正在配置远程桌面…",
       "syncing": "正在同步",
       "installed": "已安装",
       "rework": "需要修改",

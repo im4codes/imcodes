@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
+  REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
 } from '@shared/remote-desktop-install.js';
 import {
@@ -17,6 +19,8 @@ import {
 import type { MachineListItem } from './api/machines.js';
 import {
   REMOTE_DESKTOP_WEB_READINESS,
+  canOpenRemoteDesktopMachine,
+  resolveRemoteDesktopWebProfile,
   resolveRemoteDesktopWebReadiness,
 } from './remote-desktop-profile.js';
 
@@ -45,10 +49,37 @@ export function needsRemoteDesktopPermission(machine: MachineListItem): boolean 
     || readiness.accessibilityReady === false;
 }
 
+export const OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS = 20_000;
+
+function isRemoteDesktopNotReadyForConfiguring(machine: MachineListItem): boolean {
+  return machineAccessRole(machine) !== 'viewer'
+    && machine.online
+    && !canOpenRemoteDesktopMachine(machine)
+    && resolveRemoteDesktopWebProfile(machine.capabilities) === null
+    && !machine.capabilities?.includes(REMOTE_DESKTOP_CAPABILITY);
+}
+
+export function isConfiguringRemoteDesktopWorker(machine: MachineListItem): boolean {
+  return isRemoteDesktopNotReadyForConfiguring(machine)
+    && Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY));
+}
+
+export function isRemoteDesktopConfiguringActive(
+  machine: MachineListItem,
+  optimisticUntilMs?: number | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!isRemoteDesktopNotReadyForConfiguring(machine)) return false;
+  if (machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) return true;
+  if (machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY)) return false;
+  return typeof optimisticUntilMs === 'number' && nowMs < optimisticUntilMs;
+}
+
 export function canInstallRemoteDesktopWorker(machine: MachineListItem): boolean {
   return machineAccessRole(machine) === 'owner'
     && machine.online
     && !machine.updateAvailable
+    && !isConfiguringRemoteDesktopWorker(machine)
     // Either platform's "needs one download first" signal. They are separate
     // wire values because the Windows one says `windows` in its name and the
     // two installs are different operations, but to this button they mean the

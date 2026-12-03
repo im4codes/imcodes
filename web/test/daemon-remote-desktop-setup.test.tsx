@@ -17,14 +17,15 @@ vi.mock('../src/api.js', () => ({
   createControlledNodeInstallCommand: vi.fn(),
 }));
 
-const { setMachineExecEnabledMock } = vi.hoisted(() => ({
+const { setMachineExecEnabledMock, installMachineRemoteDesktopWorkerMock } = vi.hoisted(() => ({
   setMachineExecEnabledMock: vi.fn(async () => undefined),
+  installMachineRemoteDesktopWorkerMock: vi.fn(async () => undefined),
 }));
 
 vi.mock('../src/api/machines.js', () => ({
   artifactSelectionKey: (t: { os: string; arch: string }) => `${t.os}:${t.arch}`,
   buildControlledNodeDownloadTargets: () => [],
-  installMachineRemoteDesktopWorker: vi.fn(async () => undefined),
+  installMachineRemoteDesktopWorker: installMachineRemoteDesktopWorkerMock,
   listAvailableExecutables: vi.fn(async () => ({ items: [] })),
   requestMachineRemoteDesktopPermissions: vi.fn(async () => undefined),
   setMachineExecEnabled: setMachineExecEnabledMock,
@@ -32,6 +33,20 @@ vi.mock('../src/api/machines.js', () => ({
 }));
 
 import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
+import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
+  REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
+} from '@shared/remote-desktop-install.js';
+import {
+  REMOTE_DESKTOP_INPUT_CAPABILITY,
+  REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+} from '@shared/remote-desktop-access.js';
+import {
+  REMOTE_DESKTOP_CAPTURE_CAPABILITY,
+  REMOTE_DESKTOP_ENCODER_CAPABILITY,
+  REMOTE_DESKTOP_PLATFORM_CAPABILITY,
+  REMOTE_DESKTOP_SESSION_CAPABILITY,
+} from '@shared/remote-desktop-platform.js';
 import { DaemonRemoteDesktopSetup } from '../src/components/DaemonRemoteDesktopSetup.js';
 import type { MachineListItem } from '../src/api/machines.js';
 
@@ -210,5 +225,97 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('shows configuring status for a configuring linked node, polls onChanged until ready, and stops polling on ready/unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      const onChanged = vi.fn(async () => undefined);
+      const { rerender, unmount } = render(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+
+      expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
+      expect(screen.queryByText('remote_desktop.install_worker')).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(onChanged).toHaveBeenCalledTimes(1);
+
+      rerender(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({
+            online: true,
+            execEnabled: true,
+            capabilities: [
+              REMOTE_DESKTOP_SESSION_CAPABILITY,
+              REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+              REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11,
+              REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+              REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+              REMOTE_DESKTOP_INPUT_CAPABILITY,
+            ],
+          })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+
+      expect(screen.getByText('remote_desktop.open')).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(onChanged).toHaveBeenCalledTimes(1);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('enters optimistic configuring after install click resolves (202) and keeps retryable button on error', async () => {
+    installMachineRemoteDesktopWorkerMock.mockRejectedValueOnce(new Error('503'));
+    const onChanged = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY] })]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={onChanged}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('remote_desktop.install_worker'));
+    });
+    expect(screen.getByText('remote_desktop.install_failed')).toBeTruthy();
+    expect(screen.queryByText('remote_desktop.configuring')).toBeNull();
+    expect(screen.getByText('remote_desktop.install_worker')).toBeTruthy();
+
+    installMachineRemoteDesktopWorkerMock.mockResolvedValueOnce(undefined);
+    await act(async () => {
+      fireEvent.click(screen.getByText('remote_desktop.install_worker'));
+    });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
+    rerender(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY] })]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={onChanged}
+      />,
+    );
+    expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
   });
 });

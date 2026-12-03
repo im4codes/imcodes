@@ -26,8 +26,10 @@ import {
   type MachineListItem,
 } from '../api/machines.js';
 import {
+  OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS,
   canInstallRemoteDesktopWorker,
   isControlledNodeUpgrading,
+  isRemoteDesktopConfiguringActive,
   machineAccessRole,
   needsRemoteDesktopPermission,
   useControlledNodeUpgradingExpiryTick,
@@ -127,6 +129,7 @@ export function DaemonRemoteDesktopSetup({
   // the new node still needs -- its remote-desktop component, the Mac's
   // permissions -- is asked for without another click.
   const [followUp, setFollowUp] = useState(false);
+  const [optimisticConfiguringUntil, setOptimisticConfiguringUntil] = useState<number | null>(null);
   const followUpSteps = useRef(new Set<string>());
   const mountedRef = useRef(true);
 
@@ -154,8 +157,27 @@ export function DaemonRemoteDesktopSetup({
   // The node enrols a moment after the installer finishes; keep re-reading the
   // list (bounded) until it is linked here and ready to open.
   const linkedReady = linked !== null && canOpenRemoteDesktopMachine(linked);
+  const linkedConfiguring = linked !== null && isRemoteDesktopConfiguringActive(linked, optimisticConfiguringUntil);
+
   useEffect(() => {
-    if (!followUp || linkedReady) return;
+    if (optimisticConfiguringUntil === null) return;
+    if (!linked || linkedReady) {
+      setOptimisticConfiguringUntil(null);
+      return;
+    }
+    const remainingMs = optimisticConfiguringUntil - Date.now();
+    if (remainingMs <= 0) {
+      setOptimisticConfiguringUntil(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (mountedRef.current) setOptimisticConfiguringUntil(null);
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [optimisticConfiguringUntil, linked, linkedReady]);
+
+  useEffect(() => {
+    if (!(followUp || linkedConfiguring) || linkedReady) return;
     let reads = 0;
     const timer = setInterval(() => {
       reads += 1;
@@ -166,7 +188,7 @@ export function DaemonRemoteDesktopSetup({
       void onChanged();
     }, FOLLOW_UP_READ_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [followUp, linkedReady]);
+  }, [followUp, linkedConfiguring, linkedReady]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -185,9 +207,15 @@ export function DaemonRemoteDesktopSetup({
     setBusy(kind);
     try {
       await action();
+      if (mountedRef.current && kind === 'install') {
+        setOptimisticConfiguringUntil(Date.now() + OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS);
+      }
       await onChanged();
     } catch (err) {
-      if (mountedRef.current) setError(failure(err));
+      if (mountedRef.current) {
+        if (kind === 'install') setOptimisticConfiguringUntil(null);
+        setError(failure(err));
+      }
     } finally {
       if (mountedRef.current) setBusy(null);
     }
@@ -225,7 +253,7 @@ export function DaemonRemoteDesktopSetup({
   // Each follow-up step at most once, with the same calls the buttons below
   // (and the controlled-machine list's permission button) make.
   useEffect(() => {
-    if (!followUp || !linked || busy !== null || canOpenRemoteDesktopMachine(linked)) return;
+    if (!followUp || !linked || busy !== null || canOpenRemoteDesktopMachine(linked) || linkedConfiguring) return;
     const node = linked;
     if (canInstallRemoteDesktopWorker(node) && !followUpSteps.current.has('install')) {
       followUpSteps.current.add('install');
@@ -308,6 +336,9 @@ export function DaemonRemoteDesktopSetup({
     }
     if (upgrading) {
       return <p class="daemon-rd-setup-note" role="status">{t('remote_desktop.setup_node_upgrading')}</p>;
+    }
+    if (isRemoteDesktopConfiguringActive(node, optimisticConfiguringUntil)) {
+      return <p class="daemon-rd-setup-note" role="status">{t('remote_desktop.configuring')}</p>;
     }
     if (canInstallRemoteDesktopWorker(node)) {
       return (

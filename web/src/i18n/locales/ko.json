@@ -2915,6 +2915,7 @@
       "auditing": "보안 감사",
       "awaiting_confirmation": "검토 후 설치",
       "installing": "설치 중",
+      "configuring": "원격 데스크톱 구성 중…",
       "syncing": "동기화 중",
       "installed": "설치됨",
       "rework": "수정 필요",

@@ -2936,6 +2936,7 @@
       "auditing": "Security audit",
       "awaiting_confirmation": "Review and install",
       "installing": "Installing",
+      "configuring": "Configuring remote desktop…",
       "syncing": "Syncing",
       "installed": "Installed",
       "rework": "Needs changes",

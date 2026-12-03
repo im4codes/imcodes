@@ -25,15 +25,20 @@ import { RemoteDesktopWindowBlockedNotice } from '../src/components/RemoteDeskto
 import { resetRemoteDesktopWindowNoticeForTests } from '../src/remote-desktop-window-notice.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '@shared/controlled-node-auto-unlock.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
 } from '@shared/remote-desktop-install.js';
-import { REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY } from '@shared/remote-desktop-access.js';
+import {
+  REMOTE_DESKTOP_INPUT_CAPABILITY,
+  REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+} from '@shared/remote-desktop-access.js';
 import {
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
 } from '@shared/remote-desktop-local-management.js';
 import {
+  REMOTE_DESKTOP_CAPTURE_CAPABILITY,
   REMOTE_DESKTOP_ENCODER_CAPABILITY,
   REMOTE_DESKTOP_PLATFORM_CAPABILITY,
   REMOTE_DESKTOP_SESSION_CAPABILITY,
@@ -3435,6 +3440,137 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       expect(publishedAfterSwitch).toEqual([]);
     } finally {
       unsubscribe();
+    }
+  });
+
+  it('renders disabled configuring state when node advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY and transitions to openable Remote Desktop when ready', async () => {
+    const baseMachine: MachineListItem = {
+      serverId: 'srv-configuring',
+      displayName: 'Datou Linux',
+      os: 'linux',
+      arch: 'x64',
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY],
+      createdAt: 1,
+      lastSeenAt: 1,
+    };
+    machines = [baseMachine];
+    const { container, rerender } = render(<ControlledNodesPanel />);
+
+    const configuringBtn = container.querySelector('.controlled-nodes-install-worker.is-configuring') as HTMLButtonElement | null;
+    expect(configuringBtn).not.toBeNull();
+    expect(configuringBtn?.disabled).toBe(true);
+    expect(configuringBtn?.textContent).toContain('remote_desktop.configuring');
+    expect(container.querySelector('.controlled-nodes-remote-desktop')).toBeNull();
+
+    // Non-owner viewer must not see the configuring action button.
+    machines = [{ ...baseMachine, accessRole: 'viewer' }];
+    rerender(<ControlledNodesPanel />);
+    expect(container.querySelector('.controlled-nodes-install-worker.is-configuring')).toBeNull();
+
+    // Once Linux X11 v3 ready profile arrives (configuring cleared), Remote Desktop opens.
+    machines = [{
+      ...baseMachine,
+      capabilities: [
+        REMOTE_DESKTOP_SESSION_CAPABILITY,
+        REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+        REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11,
+        REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+        REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+        REMOTE_DESKTOP_INPUT_CAPABILITY,
+      ],
+    }];
+    rerender(<ControlledNodesPanel />);
+    expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
+    const rdBtnAfter = container.querySelector('.controlled-nodes-remote-desktop') as HTMLButtonElement | null;
+    expect(rdBtnAfter).not.toBeNull();
+    expect(rdBtnAfter?.disabled).toBe(false);
+  });
+
+  it('keeps optimistic configuring state after clicking Enable remote control (202) across stale presence until ready or timeout expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      const installableMachine: MachineListItem = {
+        serverId: 'srv-opt-cfg',
+        displayName: 'Datou Headless',
+        os: 'linux',
+        arch: 'x64',
+        online: true,
+        execEnabled: true,
+        accessRole: 'owner',
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+        createdAt: 1,
+        lastSeenAt: 1,
+      };
+      machines = [installableMachine];
+      installMachineRemoteDesktopWorker.mockResolvedValueOnce(undefined);
+      refetch.mockResolvedValue(machines);
+
+      const rendered = render(<ControlledNodesPanel />);
+      const { container, rerender, unmount } = rendered;
+
+      const installBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement | null;
+      expect(installBtn).not.toBeNull();
+      expect(installBtn?.disabled).toBe(false);
+
+      await act(async () => {
+        fireEvent.click(installBtn!);
+      });
+      expect(installMachineRemoteDesktopWorker).toHaveBeenCalledWith('srv-opt-cfg');
+
+      // Even if refreshPresence immediately returned stale capabilities without configuring yet,
+      // the button must remain disabled in configuring state instead of snapping back.
+      const optBtn = container.querySelector('.controlled-nodes-install-worker.is-configuring') as HTMLButtonElement | null;
+      expect(optBtn).not.toBeNull();
+      expect(optBtn?.disabled).toBe(true);
+      expect(optBtn?.textContent).toContain('remote_desktop.configuring');
+      expect(container.querySelector('.controlled-nodes-install-manual-btn')).toBeNull();
+
+      // Fast poll runs while configuring.
+      const callsBeforeFastPoll = refetch.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(refetch.mock.calls.length).toBeGreaterThan(callsBeforeFastPoll);
+
+      // If configuring never materializes within 20s, optimistic state expires cleanly back to installable.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      const revertedBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement | null;
+      expect(revertedBtn).not.toBeNull();
+      expect(revertedBtn?.disabled).toBe(false);
+      expect(revertedBtn?.textContent).toContain('remote_desktop.install_worker');
+
+      // Clicking again clears optimistic immediately once ready capabilities arrive; unmount cleans timers.
+      installMachineRemoteDesktopWorker.mockResolvedValueOnce(undefined);
+      await act(async () => {
+        fireEvent.click(revertedBtn!);
+      });
+      machines = [{
+        ...installableMachine,
+        capabilities: [
+          REMOTE_DESKTOP_SESSION_CAPABILITY,
+          REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+          REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11,
+          REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+          REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+          REMOTE_DESKTOP_INPUT_CAPABILITY,
+        ],
+      }];
+      rerender(<ControlledNodesPanel />);
+      expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
+
+      const callsAtUnmount = refetch.mock.calls.length;
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(12_000);
+      });
+      expect(refetch.mock.calls.length).toBe(callsAtUnmount);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -40,7 +40,10 @@ import { INSTALL_JOURNAL_VERSION, writeInstallPhase, type InstallJournal } from 
 import { MACHINE_REASONS } from '../../shared/machine-reference.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_ERROR } from '../../shared/controlled-node-auto-unlock.js';
-import { REMOTE_DESKTOP_INSTALLABLE_CAPABILITY } from '../../shared/remote-desktop-install.js';
+import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
+  REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
+} from '../../shared/remote-desktop-install.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from '../../shared/controlled-node-worker-refresh.js';
 import { DAEMON_TOKEN_ROUTE_NOT_ALLOWED } from '../../shared/daemon-token-routes.js';
 import { signJwt } from '../src/security/crypto.js';
@@ -339,6 +342,32 @@ describe('remote desktop worker quick install', () => {
       expect(await response.json()).toEqual({ ok: true });
       expect(install).toHaveBeenCalledWith(bridge.daemonConnectionGeneration());
 
+      // Concurrent click while node already advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY
+      // returns idempotent 202 { ok: true, configuring: true } instead of 409.
+      await db.execute(
+        'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
+        [controlledId, JSON.stringify([REMOTE_DESKTOP_CONFIGURING_CAPABILITY])],
+      );
+      const configuringResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(configuringResp.status).toBe(202);
+      expect(await configuringResp.json()).toEqual({ ok: true, configuring: true });
+      expect(install).toHaveBeenCalledTimes(1);
+
+      // Bridge live generation flip to configuring (race between DB snapshot & WS auth) also returns 202.
+      await db.execute(
+        'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
+        [controlledId, JSON.stringify([REMOTE_DESKTOP_INSTALLABLE_CAPABILITY])],
+      );
+      install.mockReturnValueOnce('already_configuring');
+      const raceResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(raceResp.status).toBe(202);
+      expect(await raceResp.json()).toEqual({ ok: true, configuring: true });
+      expect(install).toHaveBeenCalledTimes(2);
+
       const denied = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
         method: 'POST',
         headers: {
@@ -355,7 +384,7 @@ describe('remote desktop worker quick install', () => {
         method: 'POST', headers,
       });
       expect(unsupported.status).toBe(409);
-      expect(install).toHaveBeenCalledTimes(1);
+      expect(install).toHaveBeenCalledTimes(2);
 
       await db.execute(
         'UPDATE servers SET controlled_capabilities = $2, daemon_version = $3 WHERE id = $1',
@@ -366,7 +395,7 @@ describe('remote desktop worker quick install', () => {
       });
       expect(updating.status).toBe(409);
       expect(await updating.json()).toEqual({ error: 'node_update_pending' });
-      expect(install).toHaveBeenCalledTimes(1);
+      expect(install).toHaveBeenCalledTimes(2);
     } finally {
       install.mockRestore();
       if (originalAppVersion === undefined) delete process.env.APP_VERSION;

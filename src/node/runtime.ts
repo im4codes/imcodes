@@ -132,6 +132,7 @@ import {
   REMOTE_DESKTOP_PLATFORM_CAPABILITY,
 } from '../../shared/remote-desktop-platform.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
@@ -932,6 +933,7 @@ export function createControlledNodeRuntime(
     && (arch === 'arm64' || arch === 'x64')
     && remoteDesktopFeatureEnabled;
   let macosRemoteDesktopInstallInFlight = false;
+  let macosRemoteDesktopConfiguring = false;
   let macosRemoteDesktopInstallNextAttemptAt = 0;
   let macosRemoteDesktopStartNextAttemptAt = 0;
   let pendingMacosRemoteDesktopRefresh = false;
@@ -939,8 +941,12 @@ export function createControlledNodeRuntime(
   // macosRemoteDesktopEverAvailable now declared above, alongside
   // refreshRemoteDesktopCapabilityState, which reads it on its first call.
   let upgradeInFlight = false;
+  let missingWorkerRepairInFlight = false;
   let pendingDaemonUpgradeTarget: string | undefined;
   let upgradeHandoffDeadlineAt: number | null = null;
+  const isRemoteDesktopConfiguring = (): boolean => !remoteDesktopEnabled
+    && !remoteDesktopAccessPaused
+    && (linuxDesktopProvisionInFlight || macosRemoteDesktopConfiguring || missingWorkerRepairInFlight);
   const armUpgradeHandoffWatchdog = (): void => {
     if (platform !== 'win32') return;
     upgradeHandoffDeadlineAt = (options.now?.() ?? Date.now())
@@ -948,6 +954,8 @@ export function createControlledNodeRuntime(
   };
   const clearUpgradeGate = (): void => {
     upgradeInFlight = false;
+    missingWorkerRepairInFlight = false;
+    clearConfiguringRepublishTimer();
     upgradeHandoffDeadlineAt = null;
   };
   const reportStalledUpgradeHandoff = (): void => {
@@ -1314,6 +1322,8 @@ export function createControlledNodeRuntime(
     }
     macosRemoteDesktopInstallNextAttemptAt = now + MACOS_REMOTE_DESKTOP_INSTALL_RETRY_MS;
     macosRemoteDesktopInstallInFlight = true;
+    macosRemoteDesktopConfiguring = true;
+    republishConfiguringAfterMicrotask();
     emitMacRefreshStatus(CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED);
     let installedCurrentVersion: string | undefined;
     let installedTargetVersion: string | undefined;
@@ -1474,14 +1484,17 @@ export function createControlledNodeRuntime(
           // either state.
         }
         // Re-read rather than assume: starting does not imply readiness, and
-        // screen recording may not be granted yet.
-        republishCapabilitiesIfChanged();
+        // screen recording may not be granted yet. Emit telemetry before
+        // reconnecting so the status frame goes out on the live socket.
+        macosRemoteDesktopConfiguring = false;
         macosRemoteDesktopInstallInFlight = false;
+        clearConfiguringRepublishTimer();
         emitMacRefreshStatus(CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED, {
           installedVersion: installedTargetVersion ?? DAEMON_VERSION,
           targetVersion: installedTargetVersion ?? DAEMON_VERSION,
           ...(installedArtifactSha256 ? { artifactSha256: installedArtifactSha256 } : {}),
         });
+        republishCapabilitiesIfChanged();
       } else if (installFailureReason === 'worker_busy') {
         if (remoteDesktopWorkerBusy()) {
           markMacosRefreshDeferred();
@@ -1541,13 +1554,17 @@ export function createControlledNodeRuntime(
       return false;
     } finally {
       releaseMacosCommitFence();
+      macosRemoteDesktopConfiguring = false;
       macosRemoteDesktopInstallInFlight = false;
+      clearConfiguringRepublishTimer();
+      republishCapabilitiesIfChanged();
     }
   };
   const linuxDesktopInstallable = (): boolean => linuxDesktopMissing && linuxDesktop.provisionSupported();
   const provisionLinuxDesktop = async (): Promise<void> => {
     if (headlessProfile || linuxDesktopProvisionInFlight || upgradeInFlight || remoteDesktopWorkerBusy()) return;
     linuxDesktopProvisionInFlight = true;
+    republishConfiguringAfterMicrotask();
     let needsPostProvisionWorkerRepair = false;
     logger.info('installing a basic desktop environment for remote desktop on this headless Linux box');
     try {
@@ -1588,6 +1605,7 @@ export function createControlledNodeRuntime(
       logger.warn({ err: error }, 'basic desktop environment install failed');
     } finally {
       linuxDesktopProvisionInFlight = false;
+      clearConfiguringRepublishTimer();
       void refreshLinuxElevationState();
       // A display that came up turns this into an ordinary enabled remote
       // desktop; one that did not keeps offering the (idempotent) install.
@@ -1626,6 +1644,8 @@ export function createControlledNodeRuntime(
     // Claim the shared upgrade gate synchronously so a simultaneous Server
     // version upgrade and this same-version repair cannot stage two tasks.
     upgradeInFlight = true;
+    missingWorkerRepairInFlight = true;
+    republishConfiguringAfterMicrotask();
     remoteDesktopWorkerRepairNextAttemptAt = now + REMOTE_DESKTOP_WORKER_REPAIR_RETRY_MS;
     const repair = options.repairMissingRemoteDesktopWorker
       ?? ((targetVersion: string) => startControlledNodeSelfUpgrade(credential, targetVersion, {
@@ -1641,6 +1661,7 @@ export function createControlledNodeRuntime(
       }
       if (result.deferred || result.reason === DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY) {
         clearUpgradeGate();
+        republishCapabilitiesIfChanged();
         logger.info({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY }, 'missing remote desktop worker repair deferred because remote desktop became busy');
         return;
       }
@@ -1658,9 +1679,11 @@ export function createControlledNodeRuntime(
         return;
       }
       clearUpgradeGate();
+      republishCapabilitiesIfChanged();
       logger.warn({ reason: result.reason }, 'could not stage missing remote desktop worker repair');
     }, (error) => {
       clearUpgradeGate();
+      republishCapabilitiesIfChanged();
       logger.warn({ err: error }, 'missing remote desktop worker repair failed; will retry');
     });
     return true;
@@ -1941,17 +1964,21 @@ export function createControlledNodeRuntime(
       ...(remoteDesktopAccessPaused
         ? [REMOTE_DESKTOP_LOCAL_MANAGEMENT.PAUSED_CAPABILITY]
         : []),
-      ...(remoteDesktopWorkerNeedsRepair() || linuxDesktopInstallable()
-        ? [
-          REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
-          ...(linuxDesktopInstallable() && linuxSudoRequired
-            ? [REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY]
+      ...(isRemoteDesktopConfiguring()
+        ? [REMOTE_DESKTOP_CONFIGURING_CAPABILITY]
+        : [
+          ...(remoteDesktopWorkerNeedsRepair() || linuxDesktopInstallable()
+            ? [
+              REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
+              ...(linuxDesktopInstallable() && linuxSudoRequired
+                ? [REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY]
+                : []),
+            ]
             : []),
-        ]
-        : []),
-      ...(macosRemoteDesktopComponentsInstallable()
-        ? [REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY]
-        : []),
+          ...(macosRemoteDesktopComponentsInstallable()
+            ? [REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY]
+            : []),
+        ]),
       ...advertisedAdapterCapabilities,
       ...(defaultShieldedRouteAvailable
         ? [REMOTE_DESKTOP_DEFAULT_SHIELDED_ROUTE_CAPABILITY]
@@ -1982,6 +2009,22 @@ export function createControlledNodeRuntime(
     }, 'remote-desktop capabilities changed; reconnecting to publish them');
     client.reconnect();
   };
+  const CONFIGURING_REPUBLISH_DEBOUNCE_MS = 200;
+  let configuringRepublishTimer: ReturnType<typeof setTimeout> | null = null;
+  function clearConfiguringRepublishTimer(): void {
+    if (configuringRepublishTimer !== null) {
+      clearTimeout(configuringRepublishTimer);
+      configuringRepublishTimer = null;
+    }
+  }
+  function republishConfiguringAfterMicrotask(): void {
+    clearConfiguringRepublishTimer();
+    configuringRepublishTimer = setTimeout(() => {
+      configuringRepublishTimer = null;
+      if (isRemoteDesktopConfiguring()) republishCapabilitiesIfChanged();
+    }, CONFIGURING_REPUBLISH_DEBOUNCE_MS);
+    configuringRepublishTimer.unref?.();
+  }
   onMacosRemoteDesktopProfileChanged = () => {
     // A permission granted at the machine surfaces here, through the
     // adapter's readiness poll. Refreshing only the local frame meant the grant
@@ -2102,6 +2145,7 @@ export function createControlledNodeRuntime(
       localDaemonsScannedAt = Number.NEGATIVE_INFINITY;
     },
     onClose: () => {
+      clearConfiguringRepublishTimer();
       worker.abortAll();
       portForwardEngine.closeAll('daemon_disconnected');
       pruneLegacyRemoteDesktopSessions(options.now?.() ?? Date.now());
@@ -2302,6 +2346,10 @@ export function createControlledNodeRuntime(
         // The request deliberately has no caller-controlled fields. Exactness
         // prevents this from becoming a generic upgrade endpoint.
         if (Object.keys(message).length !== 1) return;
+        if (isRemoteDesktopConfiguring()) {
+          republishCapabilitiesIfChanged();
+          return;
+        }
         if (macosRemoteDesktopComponentsInstallable()) {
           void installMacosRemoteDesktopComponents(true);
           return;

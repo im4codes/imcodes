@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
@@ -27,6 +28,7 @@ import {
 } from '../api/machines.js';
 import { useMachines } from '../hooks/useMachines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
+import { isConfiguringRemoteDesktopWorker } from '../controlled-node-remote-desktop.js';
 import { DaemonRemoteDesktopSetup } from './DaemonRemoteDesktopSetup.js';
 import {
   readCachedDaemonCapabilities,
@@ -378,7 +380,11 @@ export function DaemonRemoteDesktopControl({
               installOperationEpochRef.current += 1;
             }
           } else if (pending.kind === 'worker_install') {
-            if (!caps.includes(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY) && !caps.includes(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY)) {
+            if (
+              !caps.includes(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
+              && !caps.includes(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY)
+              && !caps.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)
+            ) {
               setInstall(null);
               pendingOperationRef.current = null;
               installOperationEpochRef.current += 1;
@@ -448,6 +454,7 @@ export function DaemonRemoteDesktopControl({
   // Windows/Linux repair by self-upgrade under the legacy Windows-named
   // constant, macOS component-store install under its own. A host that
   // advertises neither is not offering anything this button could trigger.
+  const configuring = !ready && capabilities.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
   const installable = capabilities.includes(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
     || capabilities.includes(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY);
   if (!serverId || !daemonOnline) return null;
@@ -643,24 +650,29 @@ export function DaemonRemoteDesktopControl({
     );
   }
 
-  if (!installable) {
+  if (!installable && !configuring) {
     // Linux/macOS daemon: its remote desktop is the controlled node on this
     // computer. Nothing openable is linked yet, so the click says what is
     // missing instead of the button being absent.
     if (!canSetUp) return null;
+    const linkedConfiguring = linkedNode ? isConfiguringRemoteDesktopWorker(linkedNode) : false;
+    const setupTitle = linkedConfiguring
+      ? t('remote_desktop.configuring')
+      : linkedNode
+        ? t('remote_desktop.daemon_control_linked', { machine: linkedNode.displayName })
+        : t('remote_desktop.setup_button_hint');
+    const setupLabel = linkedConfiguring
+      ? t('remote_desktop.configuring')
+      : t('remote_desktop.daemon_control');
     return (
       <>
         <button
-          class="view-toggle daemon-remote-desktop-btn is-setup-required"
-          title={linkedNode
-            ? t('remote_desktop.daemon_control_linked', { machine: linkedNode.displayName })
-            : t('remote_desktop.setup_button_hint')}
-          aria-label={linkedNode
-            ? t('remote_desktop.daemon_control_linked', { machine: linkedNode.displayName })
-            : t('remote_desktop.setup_button_hint')}
+          class={`view-toggle daemon-remote-desktop-btn is-setup-required${linkedConfiguring ? ' is-configuring' : ''}`}
+          title={setupTitle}
+          aria-label={setupTitle}
           onClick={() => setSetupOpen(true)}
         >
-          <RemoteDesktopGlyphIcon size={17} />{compact ? '' : ` ${t('remote_desktop.daemon_control')}`}
+          <RemoteDesktopGlyphIcon size={17} />{compact ? '' : ` ${setupLabel}`}
         </button>
         {setup}
       </>
@@ -669,21 +681,25 @@ export function DaemonRemoteDesktopControl({
 
   if (!canSetUp) return null;
 
-  const downloading = install?.state === REMOTE_DESKTOP_INSTALL_STATE.DOWNLOADING;
   const failed = install?.state === REMOTE_DESKTOP_INSTALL_STATE.FAILED;
+  const configuringState = configuring && !failed;
+  const downloading = configuringState || install?.state === REMOTE_DESKTOP_INSTALL_STATE.DOWNLOADING;
   const failureLabel = failed
     ? t(`remote_desktop.install_error_${install?.error ?? 'download_failed'}`, {
       defaultValue: t('remote_desktop.install_failed'),
     })
     : '';
+  const activeDownloadingLabel = configuringState
+    ? t('remote_desktop.configuring')
+    : t('remote_desktop.installing');
   return (
     <button
-      class="view-toggle daemon-remote-desktop-btn"
+      class={`view-toggle daemon-remote-desktop-btn${configuringState ? ' is-configuring' : ''}`}
       // Inline rather than a class: styles.css is shared and this is the only
       // rule the control needs beyond `view-toggle`.
       style={failed ? { color: '#f87171', borderColor: '#7f1d1d' } : undefined}
       disabled={downloading}
-      title={failed ? failureLabel : t('remote_desktop.install_worker')}
+      title={configuringState ? t('remote_desktop.configuring') : failed ? failureLabel : t('remote_desktop.install_worker')}
       onClick={() => {
         if (!canSetUp) return;
         if (!matchingWs || !isWsSendable(matchingWs)) {
@@ -712,7 +728,7 @@ export function DaemonRemoteDesktopControl({
       }}
     >
       {downloading
-        ? <><span class="connecting-dot" />{compact ? '' : ` ${t('remote_desktop.installing')}`}</>
+        ? <><span class="connecting-dot" />{compact ? '' : ` ${activeDownloadingLabel}`}</>
         : <>⬇{compact ? '' : ` ${t(failed ? 'remote_desktop.install_retry' : 'remote_desktop.install_worker')}`}</>}
     </button>
   );

@@ -2915,6 +2915,7 @@
       "auditing": "セキュリティ監査",
       "awaiting_confirmation": "確認してインストール",
       "installing": "インストール中",
+      "configuring": "リモートデスクトップを構成中…",
       "syncing": "同期中",
       "installed": "インストール済み",
       "rework": "修正が必要",

@@ -254,6 +254,7 @@ import { readDatabaseClock } from '../services/remote-desktop-guest-due-worker.j
 import { isRemoteDesktopFeatureEnabled } from '../../../shared/remote-desktop-feature.js';
 import { resolveRemoteDesktopSessionProfile } from '../../../shared/remote-desktop-platform.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
@@ -14840,16 +14841,22 @@ export class WsBridge {
   }
 
   /** Request same-version worker repair without queueing or replaying it. */
-  tryInstallControlledNodeRemoteDesktopWorker(expectedGeneration: number): 'sent' | 'offline' | 'generation_changed' | 'send_failed' {
+  tryInstallControlledNodeRemoteDesktopWorker(expectedGeneration: number): 'sent' | 'already_configuring' | 'offline' | 'generation_changed' | 'send_failed' {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
     // Either platform's install offer. Checking only the Windows capability
     // refused the request from a macOS node that had just advertised it could
     // install -- the browser showed the button, the node was ready to act, and
     // the relay in between dropped it.
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED
-      || !(this.hasDaemonCapability(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
-        || this.hasDaemonCapability(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY))) return 'offline';
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    if (!(this.hasDaemonCapability(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
+      || this.hasDaemonCapability(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY))) {
+      if (this.hasDaemonCapability(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)
+        && !this.hasDaemonCapability(REMOTE_DESKTOP_CAPABILITY)) {
+        return 'already_configuring';
+      }
+      return 'offline';
+    }
     try {
       this.daemonWs.send(JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
       return 'sent';

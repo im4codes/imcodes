@@ -62,6 +62,7 @@ vi.mock('react-i18next', () => ({
 
 const { REMOTE_DESKTOP_CAPABILITY } = await import('@shared/remote-desktop.js');
 const {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
@@ -1616,6 +1617,73 @@ describe('DaemonRemoteDesktopControl', () => {
       });
 
       spy.mockRestore();
+    });
+
+    it('renders disabled configuring state when daemon advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY without ready capability and preserves pending worker install', () => {
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      const ws = createSwitchableWsStub(
+        [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+        'server_cfg_1',
+      );
+      const { container } = render(h(DaemonRemoteDesktopControl as never, {
+        ws: ws.client as never,
+        serverId: 'server_cfg_1',
+        serverName: 'Win Config Server',
+        daemonOnline: true,
+        accountScope: TEST_SCOPE,
+        onOpen: vi.fn(),
+        machines: [],
+        canSetUp: true,
+      }));
+
+      const installBtn = container.querySelector('.daemon-remote-desktop-btn') as HTMLButtonElement;
+      fireEvent.click(installBtn);
+      expect(ws.sent).toEqual([{ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }]);
+
+      // Daemon transitions from INSTALLABLE -> CONFIGURING (INSTALLABLE dropped).
+      act(() => {
+        ws.emitSnapshot([REMOTE_DESKTOP_CONFIGURING_CAPABILITY]);
+      });
+
+      const cfgBtn = container.querySelector('.daemon-remote-desktop-btn.is-configuring') as HTMLButtonElement | null;
+      expect(cfgBtn).not.toBeNull();
+      expect(cfgBtn?.disabled).toBe(true);
+      expect(cfgBtn?.textContent).toContain('remote_desktop.configuring');
+      expect(cfgBtn?.title).toBe('remote_desktop.configuring');
+    });
+
+    it('renders configuring label on setup-required button when linked controlled node is configuring remote desktop and still opens setup', () => {
+      const ws = createSwitchableWsStub([], 'server_linux_daemon');
+      const { container } = render(h(DaemonRemoteDesktopControl as never, {
+        ws: ws.client as never,
+        serverId: 'server_linux_daemon',
+        serverName: 'Linux Daemon Host',
+        daemonOnline: true,
+        accountScope: TEST_SCOPE,
+        onOpen: vi.fn(),
+        machines: [{
+          serverId: 'node_linked_cfg',
+          displayName: 'Datou Node',
+          os: 'linux',
+          arch: 'x64',
+          online: true,
+          execEnabled: true,
+          hostServerId: 'server_linux_daemon',
+          capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY],
+          createdAt: 1,
+          lastSeenAt: 1,
+        } as never],
+        canSetUp: true,
+      }));
+
+      const btn = container.querySelector('.daemon-remote-desktop-btn.is-setup-required.is-configuring') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      expect(btn?.disabled).toBe(false);
+      expect(btn?.textContent).toContain('remote_desktop.configuring');
+      expect(btn?.title).toBe('remote_desktop.configuring');
+
+      fireEvent.click(btn!);
+      expect(document.body.textContent).toContain('remote_desktop.configuring');
     });
   });
 });

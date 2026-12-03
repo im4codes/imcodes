@@ -101,6 +101,7 @@ import {
 import { CONTROLLED_NODE_OS_LINUX, CONTROLLED_NODE_OS_WIN, type ControlledNodeOs } from '../../shared/controlled-node-artifacts.js';
 import { CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY } from '../../shared/controlled-node-service.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
 } from '../../shared/remote-desktop-install.js';
@@ -813,6 +814,30 @@ describe('WsBridge', () => {
         type: REMOTE_DESKTOP_NODE_CONTEXT_MSG.UNAVAILABLE,
         daemonGeneration: bridge.daemonConnectionGeneration(),
       });
+    });
+
+    it('returns already_configuring without sending duplicate REQUEST when node advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY', async () => {
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      bridge.handleDaemonConnection(
+        ws as never,
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_WIN),
+        {} as never,
+      );
+      ws.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY],
+      }));
+      await flushAsync();
+
+      const beforeCount = ws.sentStrings.length;
+      const result = bridge.tryInstallControlledNodeRemoteDesktopWorker(
+        bridge.daemonConnectionGeneration(),
+      );
+      expect(result).toBe('already_configuring');
+      expect(ws.sentStrings.length).toBe(beforeCount);
     });
 
     it('sends an exact generation-bound independent worker refresh request', async () => {

@@ -70,6 +70,7 @@ import {
   type WorkerConsentInboundFrame,
 } from '../../src/node/remote-desktop-consent-ipc.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
   REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
@@ -1860,6 +1861,142 @@ describe('controlled node enrollment and runtime', () => {
     const after = JSON.parse(reconnect.sent[0]!) as { capabilities: string[] };
     expect(resolveRemoteDesktopSessionProfile(after.capabilities)?.capture).toBe('linux_x11');
     expect(after.capabilities).not.toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    runtime.stop();
+  });
+
+  it('advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY while Linux desktop provisioning is in flight and reverts on failure or transitions to ready', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-linux-configuring-'));
+    temporaryDirs.push(dir);
+    const workerPath = join(dir, 'imcodes-linux-remote-desktop-worker');
+    await writeFile(workerPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const remoteDesktopWorker = new LinuxRemoteDesktopWorkerHost(() => {}, { workerPath });
+    const sockets: MockSocket[] = [];
+    let displayUp = false;
+    let resolveProvision: ((res: { ok: true; user: string } | { ok: false; reason: 'install_failed'; detail: string }) => void) | null = null;
+    const provision = vi.fn(() => new Promise<{ ok: true; user: string } | { ok: false; reason: 'install_failed'; detail: string }>((resolve) => {
+      resolveProvision = resolve;
+    }));
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const next = new MockSocket();
+      sockets.push(next);
+      return next;
+    }, {
+      platform: 'linux',
+      arch: 'x64',
+      remoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => displayUp,
+        provisionSupported: () => true,
+        provision,
+      },
+    });
+    runtime.start();
+    sockets[0]!.open();
+    const initial = JSON.parse(sockets[0]!.sent[0]!) as { capabilities: string[] };
+    expect(initial.capabilities).toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(initial.capabilities).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+
+    // Trigger provisioning; holds open across the configuring republish debounce.
+    sockets[0]!.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    const configuringSocket = sockets.at(-1)!;
+    configuringSocket.open();
+    const configuringAuth = JSON.parse(configuringSocket.sent[0]!) as { capabilities: string[] };
+    expect(configuringAuth.capabilities).toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    expect(configuringAuth.capabilities).not.toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(resolveRemoteDesktopSessionProfile(configuringAuth.capabilities)).toBeNull();
+
+    // Duplicate click while configuring stays idempotent (no second provision call).
+    configuringSocket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(provision).toHaveBeenCalledTimes(1);
+
+    // If provisioning fails, configuring clears in finally and reverts to installable.
+    const countBeforeFail = sockets.length;
+    resolveProvision!({ ok: false, reason: 'install_failed', detail: 'apt_failed' });
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(countBeforeFail), { timeout: 5_000 });
+    const failedSocket = sockets.at(-1)!;
+    failedSocket.open();
+    const revertedAuth = JSON.parse(failedSocket.sent[0]!) as { capabilities: string[] };
+    expect(revertedAuth.capabilities).toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(revertedAuth.capabilities).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+
+    // Second attempt succeeds -> transitions cleanly from configuring to ready linux_x11.
+    const countBeforeSecond = sockets.length;
+    failedSocket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(countBeforeSecond), { timeout: 5_000 });
+    const configuring2 = sockets.at(-1)!;
+    configuring2.open();
+    expect((JSON.parse(configuring2.sent[0]!) as { capabilities: string[] }).capabilities)
+      .toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+
+    const countBeforeReady = sockets.length;
+    displayUp = true;
+    resolveProvision!({ ok: true, user: 'ai' });
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(countBeforeReady), { timeout: 5_000 });
+    const readySocket = sockets.at(-1)!;
+    readySocket.open();
+    const readyAuth = JSON.parse(readySocket.sent[0]!) as { capabilities: string[] };
+    expect(readyAuth.capabilities).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    expect(readyAuth.capabilities).not.toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(resolveRemoteDesktopSessionProfile(readyAuth.capabilities)?.capture).toBe('linux_x11');
+    runtime.stop();
+  });
+
+  it('advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY while Windows missing-worker repair is in flight and reverts if repair fails', async () => {
+    const sockets: MockSocket[] = [];
+    let resolveRepair: ((res: { ok: false; reason: string }) => void) | null = null;
+    const repairMissingRemoteDesktopWorker = vi.fn(() => new Promise<{ ok: false; reason: string }>((resolve) => {
+      resolveRepair = resolve;
+    }));
+    const remoteDesktopWorker = {
+      available: vi.fn(() => false),
+      handle: vi.fn(async () => false),
+      applyAutoUnlockSecret: vi.fn(async () => false),
+      autoUnlockConfigured: vi.fn(async () => false),
+      close: vi.fn(),
+    };
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const next = new MockSocket();
+      sockets.push(next);
+      return next;
+    }, {
+      platform: 'win32',
+      arch: 'x64',
+      remoteDesktopWorker,
+      repairMissingRemoteDesktopWorker,
+    });
+    runtime.start();
+    sockets[0]!.open();
+    sockets[0]!.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(repairMissingRemoteDesktopWorker).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    const cfgSocket = sockets.at(-1)!;
+    cfgSocket.open();
+    const cfgAuth = JSON.parse(cfgSocket.sent[0]!) as { capabilities: string[] };
+    expect(cfgAuth.capabilities).toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    expect(cfgAuth.capabilities).not.toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+
+    const beforeFail = sockets.length;
+    resolveRepair!({ ok: false, reason: 'download_failed' });
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(beforeFail), { timeout: 5_000 });
+    const revSocket = sockets.at(-1)!;
+    revSocket.open();
+    const revAuth = JSON.parse(revSocket.sent[0]!) as { capabilities: string[] };
+    expect(revAuth.capabilities).toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(revAuth.capabilities).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
     runtime.stop();
   });
 
