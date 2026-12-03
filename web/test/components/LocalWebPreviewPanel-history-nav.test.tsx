@@ -27,6 +27,8 @@ vi.mock('../../src/local-tcp-tunnel.js', () => ({
   isLocalTcpTunnelSupported: () => true,
   openLocalTcpTunnel: vi.fn(async () => ({ tunnelId: 'tun-nav-1', localPort: 45111, transport: 'pc-app' })),
   closeLocalTcpTunnel: vi.fn(async () => {}),
+  navigateLocalTcpTunnel: vi.fn(async () => false),
+  subscribeLocalTcpTunnelClosed: vi.fn(() => () => {}),
 }));
 
 vi.mock('../../src/api.js', () => ({
@@ -77,10 +79,10 @@ describe('LocalWebPreviewPanel back/forward navigation', () => {
     const { go } = await renderWithPreview();
 
     fireEvent.click(iconButton('localWebPreview.back'));
-    expect(go).toHaveBeenCalledWith(-1);
+    await waitFor(() => expect(go).toHaveBeenCalledWith(-1));
 
     fireEvent.click(iconButton('localWebPreview.forward'));
-    expect(go).toHaveBeenCalledWith(1);
+    await waitFor(() => expect(go).toHaveBeenCalledWith(1));
     expect(go).toHaveBeenCalledTimes(2);
   });
 
@@ -92,7 +94,27 @@ describe('LocalWebPreviewPanel back/forward navigation', () => {
     }
   });
 
+  it('delegates cross-origin back/forward to host navigateLocalTcpTunnel when available without touching contentWindow', async () => {
+    const tunnelMod = await import('../../src/local-tcp-tunnel.js');
+    vi.mocked(tunnelMod.navigateLocalTcpTunnel).mockResolvedValue(true);
+    const { iframe } = await renderWithPreview();
+    const getterSpy = vi.fn(() => { throw new DOMException('blocked a frame', 'SecurityError'); });
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, get: getterSpy });
+
+    fireEvent.click(iconButton('localWebPreview.back'));
+    await waitFor(() => {
+      expect(tunnelMod.navigateLocalTcpTunnel).toHaveBeenCalledWith({
+        tunnelId: 'tun-nav-1',
+        transport: 'pc-app',
+        delta: -1,
+      });
+    });
+    expect(getterSpy).not.toHaveBeenCalled();
+  });
+
   it('survives a cross-origin frame instead of throwing out of the click handler', async () => {
+    const tunnelMod = await import('../../src/local-tcp-tunnel.js');
+    vi.mocked(tunnelMod.navigateLocalTcpTunnel).mockResolvedValue(false);
     const { iframe } = await renderWithPreview();
     Object.defineProperty(iframe, 'contentWindow', {
       configurable: true,

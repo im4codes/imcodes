@@ -3,6 +3,8 @@ import {
   TCP_TUNNEL_DAEMON_MAGIC,
   TCP_TUNNEL_LIMITS,
   TCP_TUNNEL_OP,
+  isTcpTunnelAbortClose,
+  packDaemonTcpTunnelCloseAbortFrame,
   packDaemonTcpTunnelFrame,
   parseDaemonTcpTunnelFrame,
   parseDaemonTcpTunnelOpenPort,
@@ -17,8 +19,6 @@ export interface TcpTunnelLink {
 const LOOPBACK_HOST = '127.0.0.1';
 const BACKPRESSURE_RESUME_THRESHOLD = Math.floor(TCP_TUNNEL_LIMITS.MAX_WS_BUFFERED_BYTES / 2);
 const BACKPRESSURE_POLL_MS = 20;
-const CLIENT_CLOSE_LINGER_MS = 2_000;
-const MAX_SOCKET_WRITE_QUEUE_BYTES = 4 * 1024 * 1024;
 
 type DaemonTcpStream = {
   streamId: number;
@@ -27,12 +27,11 @@ type DaemonTcpStream = {
   socket: net.Socket;
   connected: boolean;
   closed: boolean;
-  closeSent: boolean;
-  clientClosed: boolean;
+  localReadEnded: boolean;
+  remoteWriteEnded: boolean;
   pausedByBackpressure: boolean;
   connectTimer?: ReturnType<typeof setTimeout>;
   drainTimer?: ReturnType<typeof setTimeout>;
-  lingerTimer?: ReturnType<typeof setTimeout>;
 };
 
 const activeTunnelsByLink = new WeakMap<TcpTunnelLink, Map<number, DaemonTcpStream>>();
@@ -55,20 +54,17 @@ function clearStreamTimers(stream: DaemonTcpStream): void {
     clearTimeout(stream.drainTimer);
     stream.drainTimer = undefined;
   }
-  if (stream.lingerTimer) {
-    clearTimeout(stream.lingerTimer);
-    stream.lingerTimer = undefined;
-  }
 }
 
-function sendCloseOnce(stream: DaemonTcpStream): void {
-  if (stream.closeSent) return;
-  stream.closeSent = true;
-  const frame = packDaemonTcpTunnelFrame(stream.streamId, TCP_TUNNEL_OP.CLOSE);
-  stream.link.trySendBinary(Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength));
+function toBuffer(frame: Uint8Array): Buffer {
+  return Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
 }
 
-function finishStream(stream: DaemonTcpStream, notifyServer: boolean): void {
+function sendFrame(link: TcpTunnelLink, frame: Uint8Array): boolean {
+  return link.trySendBinary(toBuffer(frame));
+}
+
+function abortStream(stream: DaemonTcpStream, notifyServer: boolean): void {
   if (stream.closed) return;
   stream.closed = true;
   clearStreamTimers(stream);
@@ -76,16 +72,33 @@ function finishStream(stream: DaemonTcpStream, notifyServer: boolean): void {
   if (streams?.get(stream.streamId) === stream) {
     streams.delete(stream.streamId);
   }
-  if (notifyServer && !stream.clientClosed) {
-    sendCloseOnce(stream);
+  if (notifyServer) {
+    sendFrame(stream.link, packDaemonTcpTunnelCloseAbortFrame(stream.streamId));
+  }
+  try {
+    stream.socket.destroy();
+  } catch {
+    // ignore
+  }
+}
+
+function maybeCompleteStream(stream: DaemonTcpStream): void {
+  if (stream.closed) return;
+  if (stream.localReadEnded && stream.remoteWriteEnded) {
+    stream.closed = true;
+    clearStreamTimers(stream);
+    const streams = activeTunnelsByLink.get(stream.link);
+    if (streams?.get(stream.streamId) === stream) {
+      streams.delete(stream.streamId);
+    }
   }
 }
 
 function scheduleBackpressureResume(stream: DaemonTcpStream): void {
-  if (stream.closed || stream.drainTimer) return;
+  if (stream.closed || stream.localReadEnded || stream.drainTimer) return;
   const timer = setTimeout(() => {
     stream.drainTimer = undefined;
-    if (stream.closed) return;
+    if (stream.closed || stream.localReadEnded) return;
     if (stream.link.getWsBufferedAmount() < BACKPRESSURE_RESUME_THRESHOLD) {
       stream.pausedByBackpressure = false;
       try {
@@ -107,25 +120,23 @@ function scheduleBackpressureResume(stream: DaemonTcpStream): void {
 
 function forwardSocketChunk(stream: DaemonTcpStream, chunk: Buffer): void {
   let offset = 0;
-  while (offset < chunk.length && !stream.closed) {
+  while (offset < chunk.length && !stream.closed && !stream.localReadEnded) {
     const end = Math.min(chunk.length, offset + TCP_TUNNEL_LIMITS.MAX_CHUNK_BYTES);
     const slice = chunk.subarray(offset, end);
     const frame = packDaemonTcpTunnelFrame(stream.streamId, TCP_TUNNEL_OP.DATA, slice);
-    const sent = stream.link.trySendBinary(
-      Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength),
-    );
+    const sent = sendFrame(stream.link, frame);
     if (!sent) {
-      finishStream(stream, false);
-      stream.socket.destroy();
+      abortStream(stream, false);
       return;
     }
     offset = end;
   }
 
   if (
-    !stream.closed &&
-    !stream.pausedByBackpressure &&
-    stream.link.getWsBufferedAmount() >= TCP_TUNNEL_LIMITS.MAX_WS_BUFFERED_BYTES
+    !stream.closed
+    && !stream.localReadEnded
+    && !stream.pausedByBackpressure
+    && stream.link.getWsBufferedAmount() >= TCP_TUNNEL_LIMITS.MAX_WS_BUFFERED_BYTES
   ) {
     stream.pausedByBackpressure = true;
     try {
@@ -145,14 +156,14 @@ function openTcpStream(streamId: number, port: number, link: TcpTunnelLink): voi
   }
   if (streams.size >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_BRIDGE) {
     logger.warn({ streamId, port, active: streams.size }, 'tcp-tunnel: stream limit exceeded');
-    const closeFrame = packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE);
-    link.trySendBinary(Buffer.from(closeFrame.buffer, closeFrame.byteOffset, closeFrame.byteLength));
+    sendFrame(link, packDaemonTcpTunnelCloseAbortFrame(streamId));
     return;
   }
 
   const socket = net.createConnection({
     host: LOOPBACK_HOST,
     port,
+    allowHalfOpen: true,
   });
   socket.setNoDelay(true);
 
@@ -163,8 +174,8 @@ function openTcpStream(streamId: number, port: number, link: TcpTunnelLink): voi
     socket,
     connected: false,
     closed: false,
-    closeSent: false,
-    clientClosed: false,
+    localReadEnded: false,
+    remoteWriteEnded: false,
     pausedByBackpressure: false,
   };
 
@@ -174,8 +185,7 @@ function openTcpStream(streamId: number, port: number, link: TcpTunnelLink): voi
     stream.connectTimer = undefined;
     if (stream.connected || stream.closed) return;
     logger.debug({ streamId, port }, 'tcp-tunnel: loopback connect timeout');
-    finishStream(stream, true);
-    socket.destroy();
+    abortStream(stream, true);
   }, TCP_TUNNEL_LIMITS.CONNECT_TIMEOUT_MS);
   try {
     (connectTimer as { unref?: () => void }).unref?.();
@@ -185,73 +195,85 @@ function openTcpStream(streamId: number, port: number, link: TcpTunnelLink): voi
   stream.connectTimer = connectTimer;
 
   socket.on('connect', () => {
+    if (stream.closed) return;
     stream.connected = true;
     if (stream.connectTimer) {
       clearTimeout(stream.connectTimer);
       stream.connectTimer = undefined;
     }
+    if (!sendFrame(stream.link, packDaemonTcpTunnelFrame(stream.streamId, TCP_TUNNEL_OP.OPENED))) {
+      abortStream(stream, false);
+    }
   });
 
   socket.on('data', (chunk: Buffer) => {
-    if (stream.closed || chunk.length === 0) return;
+    if (stream.closed || stream.localReadEnded || chunk.length === 0) return;
     forwardSocketChunk(stream, chunk);
+  });
+
+  socket.on('end', () => {
+    if (stream.closed || stream.localReadEnded) return;
+    stream.localReadEnded = true;
+    if (stream.drainTimer) {
+      clearTimeout(stream.drainTimer);
+      stream.drainTimer = undefined;
+    }
+    sendFrame(stream.link, packDaemonTcpTunnelFrame(stream.streamId, TCP_TUNNEL_OP.CLOSE));
+    maybeCompleteStream(stream);
   });
 
   socket.on('error', (err) => {
     logger.debug({ streamId, port, err: err.message }, 'tcp-tunnel: loopback socket error');
-    finishStream(stream, true);
-    socket.destroy();
+    abortStream(stream, true);
   });
 
-  socket.on('close', () => {
-    finishStream(stream, true);
+  socket.on('close', (hadError) => {
+    if (stream.closed) return;
+    if (!hadError && stream.localReadEnded && stream.remoteWriteEnded) {
+      stream.closed = true;
+      clearStreamTimers(stream);
+      const map = activeTunnelsByLink.get(stream.link);
+      if (map?.get(stream.streamId) === stream) {
+        map.delete(stream.streamId);
+      }
+      return;
+    }
+    abortStream(stream, true);
   });
 }
 
 function writeStreamData(stream: DaemonTcpStream, payload: Uint8Array): void {
-  if (stream.closed || stream.clientClosed) return;
+  if (stream.closed || stream.remoteWriteEnded) return;
   const limit = stream.connected
-    ? MAX_SOCKET_WRITE_QUEUE_BYTES
+    ? TCP_TUNNEL_LIMITS.MAX_SOCKET_WRITE_QUEUE_BYTES
     : TCP_TUNNEL_LIMITS.MAX_PENDING_CONNECT_BYTES;
   if (stream.socket.writableLength + payload.byteLength > limit) {
     logger.warn({ streamId: stream.streamId, port: stream.port }, 'tcp-tunnel: write buffer overflow');
-    finishStream(stream, true);
-    stream.socket.destroy();
+    abortStream(stream, true);
     return;
   }
   try {
     stream.socket.write(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength));
   } catch {
-    finishStream(stream, true);
-    stream.socket.destroy();
+    abortStream(stream, true);
   }
 }
 
-function closeStreamFromClient(stream: DaemonTcpStream): void {
+function closeStreamFromClient(stream: DaemonTcpStream, abort: boolean): void {
   if (stream.closed) return;
-  stream.clientClosed = true;
-  finishStream(stream, false);
-  // Gracefully flush any already-queued client writes before sending TCP FIN.
+  if (abort) {
+    abortStream(stream, false);
+    return;
+  }
+  if (stream.remoteWriteEnded) return;
+  stream.remoteWriteEnded = true;
   try {
     stream.socket.end();
   } catch {
-    stream.socket.destroy();
+    abortStream(stream, true);
     return;
   }
-  const linger = setTimeout(() => {
-    stream.lingerTimer = undefined;
-    try {
-      stream.socket.destroy();
-    } catch {
-      // ignore
-    }
-  }, CLIENT_CLOSE_LINGER_MS);
-  try {
-    (linger as { unref?: () => void }).unref?.();
-  } catch {
-    // ignore
-  }
-  stream.lingerTimer = linger;
+  maybeCompleteStream(stream);
 }
 
 /**
@@ -270,11 +292,19 @@ export function handleTcpTunnelBinaryFrame(data: Buffer, link: TcpTunnelLink): b
     return true;
   }
 
+  if (parsed.op === TCP_TUNNEL_OP.PING) {
+    sendFrame(link, packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG));
+    return true;
+  }
+
+  if (parsed.op === TCP_TUNNEL_OP.PONG || parsed.op === TCP_TUNNEL_OP.OPENED) {
+    return true;
+  }
+
   if (parsed.op === TCP_TUNNEL_OP.OPEN) {
     const port = parseDaemonTcpTunnelOpenPort(parsed.payload);
     if (port === null) {
-      const closeFrame = packDaemonTcpTunnelFrame(parsed.streamId, TCP_TUNNEL_OP.CLOSE);
-      link.trySendBinary(Buffer.from(closeFrame.buffer, closeFrame.byteOffset, closeFrame.byteLength));
+      sendFrame(link, packDaemonTcpTunnelCloseAbortFrame(parsed.streamId));
       return true;
     }
     openTcpStream(parsed.streamId, port, link);
@@ -293,7 +323,7 @@ export function handleTcpTunnelBinaryFrame(data: Buffer, link: TcpTunnelLink): b
   }
 
   if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
-    closeStreamFromClient(stream);
+    closeStreamFromClient(stream, isTcpTunnelAbortClose(parsed.payload));
     return true;
   }
 

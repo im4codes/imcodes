@@ -1,10 +1,21 @@
 import { isNative } from './native.js';
 import { getPcAppBridge } from './native-platform.js';
 
+export interface LocalTcpTunnelClosedEvent {
+  tunnelId: string;
+  reason?: string;
+}
+
 export interface LocalTcpTunnelPlugin {
-  open(options: { wsUrl: string }): Promise<{ tunnelId: string; localPort: number }>;
+  open(options: { wsUrl: string }): Promise<{ tunnelId: string; localPort: number; localUrl?: string }>;
   close(options: { tunnelId: string }): Promise<boolean | void>;
   closeAll?(): Promise<boolean | void>;
+  navigate?(options: { tunnelId: string; delta: -1 | 1 }): Promise<boolean>;
+  subscribeClosed?(listener: (event: LocalTcpTunnelClosedEvent) => void): () => void;
+  addListener?(
+    eventName: 'tunnelClosed',
+    listener: (event: LocalTcpTunnelClosedEvent) => void,
+  ): Promise<{ remove: () => Promise<void> }>;
 }
 
 export type LocalTcpTunnelTransport = 'pc-app' | 'capacitor';
@@ -109,4 +120,84 @@ export async function closeLocalTcpTunnel(tunnel: Pick<OpenedLocalTcpTunnel, 'tu
   if (capPlugin) {
     await capPlugin.close({ tunnelId: tunnel.tunnelId });
   }
+}
+
+export async function navigateLocalTcpTunnel(
+  options: Pick<OpenedLocalTcpTunnel, 'tunnelId' | 'transport'> & { delta: -1 | 1 },
+): Promise<boolean> {
+  if (!options?.tunnelId) return false;
+  if (options.transport === 'pc-app') {
+    const navigateFn = getPcAppBridge()?.localTunnel?.navigate;
+    if (typeof navigateFn === 'function') {
+      try {
+        return Boolean(await navigateFn({ tunnelId: options.tunnelId, delta: options.delta }));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  const capPlugin = await resolveCapacitorPlugin();
+  if (capPlugin && typeof capPlugin.navigate === 'function') {
+    try {
+      return Boolean(await capPlugin.navigate({ tunnelId: options.tunnelId, delta: options.delta }));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function subscribeLocalTcpTunnelClosed(
+  listener: (event: LocalTcpTunnelClosedEvent) => void,
+): () => void {
+  const unsubscribers: Array<() => void> = [];
+  const pcSubscribe = getPcAppBridge()?.localTunnel?.subscribeClosed;
+  if (typeof pcSubscribe === 'function') {
+    unsubscribers.push(pcSubscribe(listener));
+  }
+
+  let disposed = false;
+  let capHandle: { remove: () => Promise<void> } | null = null;
+  let capUnsub: (() => void) | null = null;
+  if (isNative()) {
+    void resolveCapacitorPlugin().then(async (plugin) => {
+      if (disposed || !plugin) return;
+      if (typeof plugin.subscribeClosed === 'function') {
+        capUnsub = plugin.subscribeClosed(listener);
+        if (disposed) capUnsub();
+        return;
+      }
+      if (typeof plugin.addListener === 'function') {
+        const handle = await plugin.addListener('tunnelClosed', listener);
+        if (disposed) {
+          void handle.remove().catch(() => {});
+        } else {
+          capHandle = handle;
+        }
+      }
+    });
+  }
+
+  return () => {
+    disposed = true;
+    for (const unsub of unsubscribers) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    }
+    if (capUnsub) {
+      try {
+        capUnsub();
+      } catch {
+        // ignore
+      }
+    }
+    if (capHandle) {
+      void capHandle.remove().catch(() => {});
+    }
+  };
 }

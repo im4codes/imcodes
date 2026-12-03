@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   TCP_TUNNEL_CLIENT_HEADER_BYTES,
+  TCP_TUNNEL_CLOSE_ABORT,
   TCP_TUNNEL_DAEMON_HEADER_BYTES,
   TCP_TUNNEL_DAEMON_MAGIC,
   TCP_TUNNEL_LIMITS,
   TCP_TUNNEL_OP,
+  isTcpTunnelAbortClose,
   isValidTcpTunnelPort,
+  packClientTcpTunnelCloseAbortFrame,
   packClientTcpTunnelFrame,
+  packDaemonTcpTunnelCloseAbortFrame,
   packDaemonTcpTunnelFrame,
   packDaemonTcpTunnelOpenFrame,
   parseClientTcpTunnelFrame,
@@ -16,6 +20,17 @@ import {
 } from '../../shared/local-tcp-tunnel.js';
 
 describe('local-tcp-tunnel protocol', () => {
+  it('fixes opcode values OPEN=1, OPENED=2, DATA=3, CLOSE=4, PING=5, PONG=6', () => {
+    expect(TCP_TUNNEL_OP).toEqual({
+      OPEN: 1,
+      OPENED: 2,
+      DATA: 3,
+      CLOSE: 4,
+      PING: 5,
+      PONG: 6,
+    });
+  });
+
   it('validates port boundaries 1..65535', () => {
     expect(isValidTcpTunnelPort(1)).toBe(true);
     expect(isValidTcpTunnelPort(3000)).toBe(true);
@@ -34,108 +49,164 @@ describe('local-tcp-tunnel protocol', () => {
     expect(parseTcpTunnelPort(null)).toBeNull();
   });
 
-  it('round-trips client OPEN, DATA, and CLOSE frames', () => {
-    const openFrame = packClientTcpTunnelFrame(42, TCP_TUNNEL_OP.OPEN);
-    expect(openFrame.byteLength).toBe(TCP_TUNNEL_CLIENT_HEADER_BYTES);
-    expect(parseClientTcpTunnelFrame(openFrame)).toEqual({
+  it('matches exact literal byte vectors in both directions without depending on packers', () => {
+    // Client <-> Server: [u8 op][u32be connId][payload]
+    const rawClientOpen = new Uint8Array([0x01, 0x00, 0x00, 0x00, 0x2a]);
+    expect(parseClientTcpTunnelFrame(rawClientOpen)).toEqual({
+      op: 1,
       connId: 42,
-      op: TCP_TUNNEL_OP.OPEN,
       payload: new Uint8Array(0),
     });
+    expect(Array.from(packClientTcpTunnelFrame(42, TCP_TUNNEL_OP.OPEN))).toEqual([0x01, 0x00, 0x00, 0x00, 0x2a]);
 
-    const dataPayload = new TextEncoder().encode('GET / HTTP/1.1\r\n\r\n');
-    const dataFrame = packClientTcpTunnelFrame(0xffff_fffe, TCP_TUNNEL_OP.DATA, dataPayload);
-    const parsedData = parseClientTcpTunnelFrame(dataFrame);
-    expect(parsedData).not.toBeNull();
-    expect(parsedData!.connId).toBe(0xffff_fffe);
-    expect(parsedData!.op).toBe(TCP_TUNNEL_OP.DATA);
-    expect(new TextDecoder().decode(parsedData!.payload)).toBe('GET / HTTP/1.1\r\n\r\n');
-
-    const closeFrame = packClientTcpTunnelFrame(7, TCP_TUNNEL_OP.CLOSE);
-    expect(parseClientTcpTunnelFrame(closeFrame)).toEqual({
-      connId: 7,
-      op: TCP_TUNNEL_OP.CLOSE,
+    const rawClientOpened = new Uint8Array([0x02, 0x00, 0x00, 0x00, 0x2a]);
+    expect(parseClientTcpTunnelFrame(rawClientOpened)).toEqual({
+      op: 2,
+      connId: 42,
       payload: new Uint8Array(0),
     });
+    expect(Array.from(packClientTcpTunnelFrame(42, TCP_TUNNEL_OP.OPENED))).toEqual([0x02, 0x00, 0x00, 0x00, 0x2a]);
+
+    const rawClientData = new Uint8Array([0x03, 0x01, 0x02, 0x03, 0x04, 0x41, 0x42]);
+    const parsedClientData = parseClientTcpTunnelFrame(rawClientData);
+    expect(parsedClientData).not.toBeNull();
+    expect(parsedClientData!.op).toBe(3);
+    expect(parsedClientData!.connId).toBe(0x01020304);
+    expect(Array.from(parsedClientData!.payload)).toEqual([0x41, 0x42]);
+    expect(Array.from(packClientTcpTunnelFrame(0x01020304, TCP_TUNNEL_OP.DATA, new Uint8Array([0x41, 0x42])))).toEqual(
+      Array.from(rawClientData),
+    );
+
+    const rawClientCloseFin = new Uint8Array([0x04, 0x00, 0x00, 0x00, 0x07]);
+    const parsedClientCloseFin = parseClientTcpTunnelFrame(rawClientCloseFin);
+    expect(parsedClientCloseFin).not.toBeNull();
+    expect(parsedClientCloseFin!.op).toBe(4);
+    expect(parsedClientCloseFin!.connId).toBe(7);
+    expect(isTcpTunnelAbortClose(parsedClientCloseFin!.payload)).toBe(false);
+
+    const rawClientCloseAbort = new Uint8Array([0x04, 0x00, 0x00, 0x00, 0x07, 0x01]);
+    const parsedClientCloseAbort = parseClientTcpTunnelFrame(rawClientCloseAbort);
+    expect(parsedClientCloseAbort).not.toBeNull();
+    expect(isTcpTunnelAbortClose(parsedClientCloseAbort!.payload)).toBe(true);
+    expect(Array.from(packClientTcpTunnelCloseAbortFrame(7))).toEqual(Array.from(rawClientCloseAbort));
+
+    const rawClientPing = new Uint8Array([0x05, 0x00, 0x00, 0x00, 0x00]);
+    expect(parseClientTcpTunnelFrame(rawClientPing)).toEqual({
+      op: 5,
+      connId: 0,
+      payload: new Uint8Array(0),
+    });
+    expect(Array.from(packClientTcpTunnelFrame(0, TCP_TUNNEL_OP.PING))).toEqual(Array.from(rawClientPing));
+
+    const rawClientPong = new Uint8Array([0x06, 0x00, 0x00, 0x00, 0x00]);
+    expect(parseClientTcpTunnelFrame(rawClientPong)).toEqual({
+      op: 6,
+      connId: 0,
+      payload: new Uint8Array(0),
+    });
+    expect(Array.from(packClientTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG))).toEqual(Array.from(rawClientPong));
+
+    // Server <-> Daemon: [0x05][u8 op][u32be streamId][payload]
+    // Port 5173 = 0x1435
+    const rawDaemonOpen = new Uint8Array([0x05, 0x01, 0x00, 0x01, 0xe2, 0x40, 0x14, 0x35]);
+    const parsedDaemonOpen = parseDaemonTcpTunnelFrame(rawDaemonOpen);
+    expect(parsedDaemonOpen).not.toBeNull();
+    expect(parsedDaemonOpen!.op).toBe(1);
+    expect(parsedDaemonOpen!.streamId).toBe(123456);
+    expect(parseDaemonTcpTunnelOpenPort(parsedDaemonOpen!.payload)).toBe(5173);
+    expect(Array.from(packDaemonTcpTunnelOpenFrame(123456, 5173))).toEqual(Array.from(rawDaemonOpen));
+
+    const rawDaemonOpened = new Uint8Array([0x05, 0x02, 0x00, 0x01, 0xe2, 0x40]);
+    expect(parseDaemonTcpTunnelFrame(rawDaemonOpened)).toEqual({
+      op: 2,
+      streamId: 123456,
+      payload: new Uint8Array(0),
+    });
+    expect(Array.from(packDaemonTcpTunnelFrame(123456, TCP_TUNNEL_OP.OPENED))).toEqual(Array.from(rawDaemonOpened));
+
+    const rawDaemonData = new Uint8Array([0x05, 0x03, 0x00, 0x01, 0xe2, 0x40, 0xde, 0xad]);
+    expect(Array.from(packDaemonTcpTunnelFrame(123456, TCP_TUNNEL_OP.DATA, new Uint8Array([0xde, 0xad])))).toEqual(
+      Array.from(rawDaemonData),
+    );
+    const parsedDaemonData = parseDaemonTcpTunnelFrame(rawDaemonData);
+    expect(parsedDaemonData!.op).toBe(3);
+    expect(parsedDaemonData!.streamId).toBe(123456);
+    expect(Array.from(parsedDaemonData!.payload)).toEqual([0xde, 0xad]);
+
+    const rawDaemonCloseAbort = new Uint8Array([0x05, 0x04, 0x00, 0x01, 0xe2, 0x40, TCP_TUNNEL_CLOSE_ABORT]);
+    expect(Array.from(packDaemonTcpTunnelCloseAbortFrame(123456))).toEqual(Array.from(rawDaemonCloseAbort));
+    expect(isTcpTunnelAbortClose(parseDaemonTcpTunnelFrame(rawDaemonCloseAbort)!.payload)).toBe(true);
+
+    const rawDaemonPing = new Uint8Array([0x05, 0x05, 0x00, 0x00, 0x00, 0x00]);
+    expect(parseDaemonTcpTunnelFrame(rawDaemonPing)).toEqual({ op: 5, streamId: 0, payload: new Uint8Array(0) });
+    expect(Array.from(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PING))).toEqual(Array.from(rawDaemonPing));
+
+    const rawDaemonPong = new Uint8Array([0x05, 0x06, 0x00, 0x00, 0x00, 0x00]);
+    expect(parseDaemonTcpTunnelFrame(rawDaemonPong)).toEqual({ op: 6, streamId: 0, payload: new Uint8Array(0) });
+    expect(Array.from(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG))).toEqual(Array.from(rawDaemonPong));
   });
 
-  it('rejects malformed client frames and invalid connId/payloads', () => {
-    expect(parseClientTcpTunnelFrame(new Uint8Array(4))).toBeNull();
+  it('rejects malformed client frames and invalid connId/op/payloads', () => {
+    expect(parseClientTcpTunnelFrame(new Uint8Array(TCP_TUNNEL_CLIENT_HEADER_BYTES - 1))).toBeNull();
 
-    // connId = 0 rejected
-    const zeroConn = new Uint8Array([0, 0, 0, 0, TCP_TUNNEL_OP.OPEN]);
-    expect(parseClientTcpTunnelFrame(zeroConn)).toBeNull();
+    // connId = 0 rejected for stream ops, non-zero connId rejected for PING/PONG
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.OPEN, 0, 0, 0, 0]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.OPENED, 0, 0, 0, 0]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.PING, 0, 0, 0, 1]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.PONG, 0, 0, 0, 1]))).toBeNull();
 
     // invalid op rejected
-    const badOp = new Uint8Array([0, 0, 0, 1, 0x99]);
-    expect(parseClientTcpTunnelFrame(badOp)).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([0x99, 0, 0, 0, 1]))).toBeNull();
 
-    // OPEN with non-empty payload rejected (client cannot spoof targetPort)
-    const openWithPayload = new Uint8Array([0, 0, 0, 1, TCP_TUNNEL_OP.OPEN, 0x0b, 0xb8]);
-    expect(parseClientTcpTunnelFrame(openWithPayload)).toBeNull();
+    // OPEN / OPENED / PING / PONG with non-empty payload rejected
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.OPEN, 0, 0, 0, 1, 0x0b, 0xb8]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.OPENED, 0, 0, 0, 1, 0x00]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.PING, 0, 0, 0, 0, 0x00]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.PONG, 0, 0, 0, 0, 0x00]))).toBeNull();
 
-    // DATA with empty payload rejected
-    const emptyData = new Uint8Array([0, 0, 0, 1, TCP_TUNNEL_OP.DATA]);
-    expect(parseClientTcpTunnelFrame(emptyData)).toBeNull();
+    // CLOSE with unsupported payload rejected
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.CLOSE, 0, 0, 0, 1, 0x02]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.CLOSE, 0, 0, 0, 1, 0x01, 0x01]))).toBeNull();
 
-    // Oversize chunk rejected
+    // DATA with empty payload or oversize rejected
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.DATA, 0, 0, 0, 1]))).toBeNull();
     const oversize = new Uint8Array(TCP_TUNNEL_CLIENT_HEADER_BYTES + TCP_TUNNEL_LIMITS.MAX_CHUNK_BYTES + 1);
-    oversize[3] = 1;
-    oversize[4] = TCP_TUNNEL_OP.DATA;
+    oversize[0] = TCP_TUNNEL_OP.DATA;
+    oversize[4] = 1;
     expect(parseClientTcpTunnelFrame(oversize)).toBeNull();
 
     expect(() => packClientTcpTunnelFrame(0, TCP_TUNNEL_OP.OPEN)).toThrow();
+    expect(() => packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.PING)).toThrow();
     expect(() => packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN, new Uint8Array([1]))).toThrow();
   });
 
-  it('round-trips daemon OPEN, DATA, and CLOSE frames with magic 0x05', () => {
-    const openFrame = packDaemonTcpTunnelOpenFrame(123456, 5173);
-    expect(openFrame[0]).toBe(TCP_TUNNEL_DAEMON_MAGIC);
-    expect(openFrame.byteLength).toBe(TCP_TUNNEL_DAEMON_HEADER_BYTES + 2);
-    const parsedOpen = parseDaemonTcpTunnelFrame(openFrame);
-    expect(parsedOpen).not.toBeNull();
-    expect(parsedOpen!.streamId).toBe(123456);
-    expect(parsedOpen!.op).toBe(TCP_TUNNEL_OP.OPEN);
-    expect(parseDaemonTcpTunnelOpenPort(parsedOpen!.payload)).toBe(5173);
-
-    const bytes = new Uint8Array([1, 2, 3, 255, 0, 128]);
-    const dataFrame = packDaemonTcpTunnelFrame(123456, TCP_TUNNEL_OP.DATA, bytes);
-    const parsedData = parseDaemonTcpTunnelFrame(dataFrame);
-    expect(parsedData).not.toBeNull();
-    expect(parsedData!.streamId).toBe(123456);
-    expect(parsedData!.op).toBe(TCP_TUNNEL_OP.DATA);
-    expect(Array.from(parsedData!.payload)).toEqual([1, 2, 3, 255, 0, 128]);
-
-    const closeFrame = packDaemonTcpTunnelFrame(123456, TCP_TUNNEL_OP.CLOSE);
-    expect(parseDaemonTcpTunnelFrame(closeFrame)).toEqual({
-      streamId: 123456,
-      op: TCP_TUNNEL_OP.CLOSE,
-      payload: new Uint8Array(0),
-    });
-  });
-
   it('rejects malformed daemon frames including wrong magic byte and invalid open port', () => {
+    const validOpen = packDaemonTcpTunnelOpenFrame(1, 3000);
+    expect(validOpen.byteLength).toBe(TCP_TUNNEL_DAEMON_HEADER_BYTES + 2);
+
     // Wrong magic byte (e.g. 0x01 terminal frame)
-    const terminalFrame = packDaemonTcpTunnelOpenFrame(1, 3000);
+    const terminalFrame = new Uint8Array(validOpen);
     terminalFrame[0] = 0x01;
     expect(parseDaemonTcpTunnelFrame(terminalFrame)).toBeNull();
 
     // Port 0 inside OPEN frame
-    const zeroPort = packDaemonTcpTunnelOpenFrame(1, 3000);
+    const zeroPort = new Uint8Array(validOpen);
     zeroPort[6] = 0;
     zeroPort[7] = 0;
     expect(parseDaemonTcpTunnelFrame(zeroPort)).toBeNull();
 
-    // Stream ID 0
-    const zeroStream = new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, 0, 0, 0, 0, TCP_TUNNEL_OP.CLOSE]);
-    expect(parseDaemonTcpTunnelFrame(zeroStream)).toBeNull();
+    // Stream ID 0 on stream ops; non-zero on PING
+    expect(parseDaemonTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, TCP_TUNNEL_OP.CLOSE, 0, 0, 0, 0]))).toBeNull();
+    expect(parseDaemonTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, TCP_TUNNEL_OP.PING, 0, 0, 0, 1]))).toBeNull();
 
     // Invalid OPEN payload length
-    const badOpenLen = new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, 0, 0, 0, 1, TCP_TUNNEL_OP.OPEN, 0x01]);
-    expect(parseDaemonTcpTunnelFrame(badOpenLen)).toBeNull();
+    expect(
+      parseDaemonTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_DAEMON_MAGIC, TCP_TUNNEL_OP.OPEN, 0, 0, 0, 1, 0x01])),
+    ).toBeNull();
 
     expect(() => packDaemonTcpTunnelOpenFrame(1, 0)).toThrow();
     expect(() => packDaemonTcpTunnelOpenFrame(1, 65536)).toThrow();
     expect(() => packDaemonTcpTunnelFrame(1, TCP_TUNNEL_OP.DATA, new Uint8Array(0))).toThrow();
+    expect(() => packDaemonTcpTunnelFrame(1, TCP_TUNNEL_OP.OPENED, new Uint8Array([1]))).toThrow();
   });
 });

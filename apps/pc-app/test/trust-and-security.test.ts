@@ -291,6 +291,9 @@ describe('PC App V1 exact-origin trust and §4.7 security guards', () => {
     expect(askPermission('fullscreen', 'https://app.im.codes/remote-desktop')).toBe(true);
     expect(askPermission('keyboardLock', 'https://app.im.codes/remote-desktop')).toBe(true);
     expect(askPermission('notifications', 'https://app.im.codes/chat')).toBe(true);
+    expect(askPermission('loopback-network', 'https://app.im.codes/chat')).toBe(true);
+    expect(askPermission('local-network-access', 'https://app.im.codes/chat')).toBe(true);
+    expect(askPermission('local-network', 'https://app.im.codes/chat')).toBe(false);
     expect(askPermission('geolocation', 'https://app.im.codes/chat')).toBe(false);
     expect(askPermission('openExternal', 'https://app.im.codes/chat')).toBe(false);
     expect(askPermission('clipboard-read', 'https://evil.example/frame')).toBe(false);

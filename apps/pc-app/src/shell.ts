@@ -47,6 +47,7 @@ import {
   type PcAppClipboardController,
 } from './clipboard-ipc.js';
 import {
+  PC_APP_TCP_TUNNEL_CHANNELS,
   appendLoopbackFrameSrcToCsp,
   createPcAppTcpTunnelController,
   type PcAppTcpTunnelController,
@@ -625,6 +626,15 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     isTrustedSender: isTrustedMainWindowTopFrameSender,
     getActiveOrigin: () => controller.getActiveOrigin(),
     getTrustedOrigins: () => store.trustedOrigins(),
+    onTunnelClosed: (payload) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (!controller.currentTrustedOrigin()) return;
+      try {
+        mainWindow.webContents.send?.(PC_APP_TCP_TUNNEL_CHANNELS.closedEvent, payload);
+      } catch {
+        // ignore destroyed webContents
+      }
+    },
   });
   const cspHookedSessions = new WeakSet<object>();
   if (deps.ipcMain) {

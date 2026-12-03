@@ -20,6 +20,8 @@ vi.mock('../src/local-tcp-tunnel.js', () => ({
   isLocalTcpTunnelSupported: () => true,
   openLocalTcpTunnel: vi.fn(),
   closeLocalTcpTunnel: vi.fn(),
+  navigateLocalTcpTunnel: vi.fn(async () => false),
+  subscribeLocalTcpTunnelClosed: vi.fn(() => () => {}),
 }));
 
 // Keep the real normalization simple/predictable; we only care about the

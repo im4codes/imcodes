@@ -160,9 +160,11 @@ export interface PcAppAuthBridge {
 }
 
 export interface PcAppLocalTunnelBridge {
-  open?: (options: { wsUrl: string }) => Promise<{ tunnelId: string; localPort: number }>;
+  open?: (options: { wsUrl: string }) => Promise<{ tunnelId: string; localPort: number; localUrl?: string }>;
   close?: (options: { tunnelId: string }) => Promise<boolean>;
   closeAll?: () => Promise<boolean>;
+  navigate?: (options: { tunnelId: string; delta: -1 | 1 }) => Promise<boolean>;
+  subscribeClosed?: (listener: (event: { tunnelId: string; reason?: string }) => void) => () => void;
 }
 
 export interface PcAppBridge {

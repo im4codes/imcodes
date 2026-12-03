@@ -1,13 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
-import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
+import type { PcAppIpcFrameLike, PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
 
 /** Matches shared/local-tcp-tunnel.ts constants without breaking pc-app's rootDir. */
 export const PC_APP_TCP_TUNNEL_OP = {
   OPEN: 0x01,
-  DATA: 0x02,
-  CLOSE: 0x03,
+  OPENED: 0x02,
+  DATA: 0x03,
+  CLOSE: 0x04,
+  PING: 0x05,
+  PONG: 0x06,
 } as const;
+
+export const PC_APP_TCP_TUNNEL_CLOSE_ABORT = 0x01;
 
 export const PC_APP_TCP_TUNNEL_HEADER_BYTES = 5;
 export const PC_APP_TCP_TUNNEL_MAX_CHUNK_BYTES = 64 * 1024;
@@ -15,15 +20,18 @@ export const PC_APP_TCP_TUNNEL_MAX_FRAME_BYTES = PC_APP_TCP_TUNNEL_HEADER_BYTES 
 export const PC_APP_TCP_TUNNEL_MAX_STREAMS = 64;
 export const PC_APP_TCP_TUNNEL_MAX_TUNNELS = 32;
 export const PC_APP_TCP_TUNNEL_MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
+export const PC_APP_TCP_TUNNEL_MAX_WS_HARD_CAP_BYTES = 4 * 1024 * 1024;
+export const PC_APP_TCP_TUNNEL_MAX_SOCKET_WRITE_QUEUE_BYTES = 4 * 1024 * 1024;
 const WS_CONNECT_TIMEOUT_MS = 10_000;
 const BACKPRESSURE_RESUME_BYTES = Math.floor(PC_APP_TCP_TUNNEL_MAX_WS_BUFFERED_BYTES / 2);
 const BACKPRESSURE_POLL_MS = 20;
-const CLOSE_LINGER_MS = 2_000;
 
 export const PC_APP_TCP_TUNNEL_CHANNELS = Object.freeze({
   open: 'imcodes:pc-tcp-tunnel:open',
   close: 'imcodes:pc-tcp-tunnel:close',
   closeAll: 'imcodes:pc-tcp-tunnel:close-all',
+  navigate: 'imcodes:pc-tcp-tunnel:navigate',
+  closedEvent: 'imcodes:pc-tcp-tunnel:closed',
 } as const);
 
 export interface TcpTunnelWebSocketLike {
@@ -45,11 +53,16 @@ export interface PcAppTcpTunnelControllerDeps {
   getActiveOrigin: () => string | null;
   getTrustedOrigins: () => ReadonlySet<string>;
   createWebSocket?: (url: string) => TcpTunnelWebSocketLike;
+  onTunnelClosed?: (payload: { tunnelId: string; reason: string }) => void;
+  maxTunnels?: number;
+  maxSocketWriteQueueBytes?: number;
+  connectTimeoutMs?: number;
 }
 
 export interface PcAppTcpTunnelOpenResult {
   tunnelId: string;
   localPort: number;
+  localUrl: string;
 }
 
 export interface PcAppTcpTunnelController {
@@ -61,44 +74,62 @@ export interface PcAppTcpTunnelController {
   getActiveTunnelCount: () => number;
 }
 
-function packFrame(
-  connId: number,
-  op: (typeof PC_APP_TCP_TUNNEL_OP)[keyof typeof PC_APP_TCP_TUNNEL_OP],
-  payload?: Uint8Array,
-): Uint8Array {
+type TunnelOpValue = (typeof PC_APP_TCP_TUNNEL_OP)[keyof typeof PC_APP_TCP_TUNNEL_OP];
+
+function packFrame(connId: number, op: TunnelOpValue, payload?: Uint8Array): Uint8Array {
   const body = payload ?? new Uint8Array(0);
   const out = new Uint8Array(PC_APP_TCP_TUNNEL_HEADER_BYTES + body.byteLength);
+  out[0] = op;
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  view.setUint32(0, connId >>> 0, false);
-  out[4] = op;
+  view.setUint32(1, connId >>> 0, false);
   if (body.byteLength > 0) out.set(body, PC_APP_TCP_TUNNEL_HEADER_BYTES);
   return out;
 }
 
-function parseFrame(bytes: Uint8Array): { connId: number; op: number; payload: Uint8Array } | null {
+function packCloseAbortFrame(connId: number): Uint8Array {
+  return packFrame(connId, PC_APP_TCP_TUNNEL_OP.CLOSE, new Uint8Array([PC_APP_TCP_TUNNEL_CLOSE_ABORT]));
+}
+
+function parseFrame(bytes: Uint8Array): { op: number; connId: number; payload: Uint8Array } | null {
   if (
     bytes.byteLength < PC_APP_TCP_TUNNEL_HEADER_BYTES
     || bytes.byteLength > PC_APP_TCP_TUNNEL_MAX_FRAME_BYTES
   ) {
     return null;
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const connId = view.getUint32(0, false);
-  const op = bytes[4]!;
+  const op = bytes[0]!;
   if (
-    connId === 0
-    || (op !== PC_APP_TCP_TUNNEL_OP.OPEN && op !== PC_APP_TCP_TUNNEL_OP.DATA && op !== PC_APP_TCP_TUNNEL_OP.CLOSE)
+    op !== PC_APP_TCP_TUNNEL_OP.OPEN
+    && op !== PC_APP_TCP_TUNNEL_OP.OPENED
+    && op !== PC_APP_TCP_TUNNEL_OP.DATA
+    && op !== PC_APP_TCP_TUNNEL_OP.CLOSE
+    && op !== PC_APP_TCP_TUNNEL_OP.PING
+    && op !== PC_APP_TCP_TUNNEL_OP.PONG
   ) {
     return null;
   }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const connId = view.getUint32(1, false);
+  const isControl = op === PC_APP_TCP_TUNNEL_OP.PING || op === PC_APP_TCP_TUNNEL_OP.PONG;
+  if (isControl ? connId !== 0 : connId === 0) {
+    return null;
+  }
   const payload = bytes.subarray(PC_APP_TCP_TUNNEL_HEADER_BYTES);
-  if ((op === PC_APP_TCP_TUNNEL_OP.OPEN || op === PC_APP_TCP_TUNNEL_OP.CLOSE) && payload.byteLength !== 0) {
+  if (
+    op === PC_APP_TCP_TUNNEL_OP.OPEN
+    || op === PC_APP_TCP_TUNNEL_OP.OPENED
+    || op === PC_APP_TCP_TUNNEL_OP.PING
+    || op === PC_APP_TCP_TUNNEL_OP.PONG
+  ) {
+    if (payload.byteLength !== 0) return null;
+  } else if (op === PC_APP_TCP_TUNNEL_OP.CLOSE) {
+    if (!(payload.byteLength === 0 || (payload.byteLength === 1 && payload[0] === PC_APP_TCP_TUNNEL_CLOSE_ABORT))) {
+      return null;
+    }
+  } else if (payload.byteLength === 0) {
     return null;
   }
-  if (op === PC_APP_TCP_TUNNEL_OP.DATA && payload.byteLength === 0) {
-    return null;
-  }
-  return { connId, op, payload };
+  return { op, connId, payload };
 }
 
 function toBytes(data: unknown): Uint8Array | null {
@@ -178,25 +209,51 @@ export function appendLoopbackFrameSrcToCsp(cspHeader: string): string {
 interface LocalSocketEntry {
   connId: number;
   socket: net.Socket;
+  opened: boolean;
+  localReadEnded: boolean;
+  remoteWriteEnded: boolean;
   pausedByBackpressure: boolean;
+  connectTimer?: ReturnType<typeof setTimeout>;
   drainTimer?: ReturnType<typeof setTimeout>;
-  lingerTimer?: ReturnType<typeof setTimeout>;
   closed: boolean;
 }
 
 interface ActiveTunnel {
   tunnelId: string;
+  state: 'pending' | 'active';
   localPort: number;
+  openGeneration: number;
+  openOrigin: string;
+  openSender: unknown;
   server: net.Server;
-  ws: TcpTunnelWebSocketLike;
+  ws: TcpTunnelWebSocketLike | null;
   sockets: Map<number, LocalSocketEntry>;
   nextConnId: number;
   closed: boolean;
+  abortPending?: (err: Error) => void;
+}
+
+function frameMatchesLoopbackOrigin(frame: PcAppIpcFrameLike, expectedOrigin: string): boolean {
+  if (typeof frame.origin === 'string' && frame.origin === expectedOrigin) {
+    return true;
+  }
+  if (typeof frame.url === 'string' && frame.url.length > 0) {
+    try {
+      return new URL(frame.url).origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function createPcAppTcpTunnelController(
   deps: PcAppTcpTunnelControllerDeps,
 ): PcAppTcpTunnelController {
+  const maxTunnels = deps.maxTunnels ?? PC_APP_TCP_TUNNEL_MAX_TUNNELS;
+  const maxSocketWriteQueueBytes =
+    deps.maxSocketWriteQueueBytes ?? PC_APP_TCP_TUNNEL_MAX_SOCKET_WRITE_QUEUE_BYTES;
+  const connectTimeoutMs = deps.connectTimeoutMs ?? WS_CONNECT_TIMEOUT_MS;
   const createWs = deps.createWebSocket
     ?? ((url: string): TcpTunnelWebSocketLike => {
       const WsCtor = globalThis.WebSocket;
@@ -208,38 +265,57 @@ export function createPcAppTcpTunnelController(
 
   const tunnels = new Map<string, ActiveTunnel>();
   let registeredIpc: PcAppIpcMainLike | null = null;
+  let navigationGeneration = 0;
   let disposed = false;
 
   const clearSocketTimers = (entry: LocalSocketEntry): void => {
+    if (entry.connectTimer) {
+      clearTimeout(entry.connectTimer);
+      entry.connectTimer = undefined;
+    }
     if (entry.drainTimer) {
       clearTimeout(entry.drainTimer);
       entry.drainTimer = undefined;
     }
-    if (entry.lingerTimer) {
-      clearTimeout(entry.lingerTimer);
-      entry.lingerTimer = undefined;
-    }
   };
 
-  const closeLocalSocketEntry = (tunnel: ActiveTunnel, entry: LocalSocketEntry, sendRemoteClose: boolean): void => {
+  const abortLocalSocketEntry = (
+    tunnel: ActiveTunnel,
+    entry: LocalSocketEntry,
+    sendRemoteAbort: boolean,
+  ): void => {
     if (entry.closed) return;
     entry.closed = true;
     clearSocketTimers(entry);
     tunnel.sockets.delete(entry.connId);
-    if (sendRemoteClose && !tunnel.closed && tunnel.ws.readyState === 1) {
+    if (sendRemoteAbort && !tunnel.closed && tunnel.ws && tunnel.ws.readyState === 1) {
       try {
-        tunnel.ws.send(packFrame(entry.connId, PC_APP_TCP_TUNNEL_OP.CLOSE));
+        tunnel.ws.send(packCloseAbortFrame(entry.connId));
       } catch {
         // ignore closed ws
       }
     }
+    try {
+      entry.socket.destroy();
+    } catch {
+      // ignore
+    }
+  };
+
+  const maybeCompleteEntry = (tunnel: ActiveTunnel, entry: LocalSocketEntry): void => {
+    if (entry.closed) return;
+    if (entry.localReadEnded && entry.remoteWriteEnded) {
+      entry.closed = true;
+      clearSocketTimers(entry);
+      tunnel.sockets.delete(entry.connId);
+    }
   };
 
   const scheduleBackpressureResume = (tunnel: ActiveTunnel, entry: LocalSocketEntry): void => {
-    if (tunnel.closed || entry.closed || entry.drainTimer) return;
+    if (tunnel.closed || entry.closed || entry.localReadEnded || entry.drainTimer || !entry.opened) return;
     const timer = setTimeout(() => {
       entry.drainTimer = undefined;
-      if (tunnel.closed || entry.closed) return;
+      if (tunnel.closed || entry.closed || entry.localReadEnded || !tunnel.ws) return;
       const buffered = typeof tunnel.ws.bufferedAmount === 'number' ? tunnel.ws.bufferedAmount : 0;
       if (buffered < BACKPRESSURE_RESUME_BYTES) {
         entry.pausedByBackpressure = false;
@@ -260,11 +336,18 @@ export function createPcAppTcpTunnelController(
     entry.drainTimer = timer;
   };
 
-  const teardownTunnel = async (tunnelId: string): Promise<void> => {
+  const teardownTunnel = async (
+    tunnelId: string,
+    reason = 'tunnel_closed',
+    notifyRenderer = false,
+  ): Promise<void> => {
     const tunnel = tunnels.get(tunnelId);
-    if (!tunnel || tunnel.closed) return;
+    if (!tunnel) return;
+    const wasActive = tunnel.state === 'active';
+    if (tunnel.closed) return;
     tunnel.closed = true;
     tunnels.delete(tunnelId);
+    tunnel.abortPending?.(new Error(reason));
 
     for (const entry of [...tunnel.sockets.values()]) {
       entry.closed = true;
@@ -278,15 +361,24 @@ export function createPcAppTcpTunnelController(
     tunnel.sockets.clear();
 
     try {
-      if (tunnel.ws.readyState === 0 || tunnel.ws.readyState === 1) {
-        tunnel.ws.close(1000, 'tunnel closed');
+      if (tunnel.ws && (tunnel.ws.readyState === 0 || tunnel.ws.readyState === 1)) {
+        tunnel.ws.close(1000, reason);
       }
     } catch {
       // ignore
     }
 
+    if (notifyRenderer && wasActive) {
+      try {
+        deps.onTunnelClosed?.({ tunnelId, reason });
+      } catch {
+        // ignore callback errors
+      }
+    }
+
     await new Promise<void>((resolve) => {
       try {
+        (tunnel.server as { closeAllConnections?: () => void }).closeAllConnections?.();
         tunnel.server.close(() => resolve());
       } catch {
         resolve();
@@ -295,8 +387,9 @@ export function createPcAppTcpTunnelController(
   };
 
   const closeAll = async (): Promise<void> => {
+    navigationGeneration += 1;
     const ids = [...tunnels.keys()];
-    await Promise.allSettled(ids.map((id) => teardownTunnel(id)));
+    await Promise.allSettled(ids.map((id) => teardownTunnel(id, 'navigation_or_close_all', false)));
   };
 
   const allocateConnId = (tunnel: ActiveTunnel): number => {
@@ -340,6 +433,15 @@ export function createPcAppTcpTunnelController(
     ws.onclose = () => handlers.onClose();
   };
 
+  const isContextStillValid = (tunnel: ActiveTunnel, event: PcAppIpcInvokeEventLike): boolean => {
+    if (disposed || tunnel.closed) return false;
+    if (navigationGeneration !== tunnel.openGeneration) return false;
+    if (deps.getActiveOrigin() !== tunnel.openOrigin) return false;
+    if (event.sender !== tunnel.openSender) return false;
+    if (!deps.isTrustedSender(event)) return false;
+    return true;
+  };
+
   const handleOpen = async (
     event: PcAppIpcInvokeEventLike,
     request: unknown,
@@ -347,41 +449,48 @@ export function createPcAppTcpTunnelController(
     if (disposed || !deps.isTrustedSender(event)) {
       throw new Error('untrusted_sender');
     }
-    if (tunnels.size >= PC_APP_TCP_TUNNEL_MAX_TUNNELS) {
+    if (tunnels.size >= maxTunnels) {
       throw new Error('tunnel_limit_exceeded');
     }
 
+    const activeOrigin = deps.getActiveOrigin();
     const rawWsUrl =
       request && typeof request === 'object' ? (request as { wsUrl?: unknown }).wsUrl : undefined;
-    const validUrl = validateTunnelWsUrl(rawWsUrl, deps.getActiveOrigin(), deps.getTrustedOrigins());
-    if (!validUrl) {
+    const validUrl = validateTunnelWsUrl(rawWsUrl, activeOrigin, deps.getTrustedOrigins());
+    if (!validUrl || !activeOrigin) {
       throw new Error('invalid_tunnel_ws_url');
     }
 
     const tunnelId = randomUUID();
-    const server = net.createServer();
-    let ws: TcpTunnelWebSocketLike;
-    try {
-      ws = createWs(validUrl.toString());
-      ws.binaryType = 'arraybuffer';
-    } catch (err) {
-      try {
-        server.close();
-      } catch {
-        // ignore
-      }
-      throw err instanceof Error ? err : new Error(String(err));
-    }
-
+    const server = net.createServer({ allowHalfOpen: true });
+    const openGeneration = navigationGeneration;
     const tunnel: ActiveTunnel = {
       tunnelId,
+      state: 'pending',
       localPort: 0,
+      openGeneration,
+      openOrigin: activeOrigin,
+      openSender: event.sender,
       server,
-      ws,
+      ws: null,
       sockets: new Map(),
       nextConnId: 1,
       closed: false,
     };
+
+    // Register BEFORE creating WS / calling server.listen so closeAll / dispose / capacity
+    // see pending handshakes synchronously.
+    tunnels.set(tunnelId, tunnel);
+
+    let ws: TcpTunnelWebSocketLike;
+    try {
+      ws = createWs(validUrl.toString());
+      ws.binaryType = 'arraybuffer';
+      tunnel.ws = ws;
+    } catch (err) {
+      await teardownTunnel(tunnelId, 'open_failed', false);
+      throw err instanceof Error ? err : new Error(String(err));
+    }
 
     const connectResult = await new Promise<number>((resolve, reject) => {
       let settled = false;
@@ -389,47 +498,51 @@ export function createPcAppTcpTunnelController(
       let wsReady = false;
       const timer = setTimeout(() => {
         fail(new Error('tunnel_connect_timeout'));
-      }, WS_CONNECT_TIMEOUT_MS);
-
-      const succeedIfReady = () => {
-        if (settled || !serverReady || !wsReady) return;
-        if (disposed || tunnel.closed) {
-          fail(new Error('tunnel_aborted'));
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        resolve(tunnel.localPort);
-      };
+      }, connectTimeoutMs);
+      try {
+        (timer as { unref?: () => void }).unref?.();
+      } catch {
+        // ignore
+      }
 
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        tunnel.closed = true;
-        try {
-          if (ws.readyState === 0 || ws.readyState === 1) ws.close(1000, 'open failed');
-        } catch {
-          // ignore
-        }
-        try {
-          server.close();
-        } catch {
-          // ignore
-        }
+        tunnel.abortPending = undefined;
         reject(err);
+      };
+      tunnel.abortPending = fail;
+
+      const succeedIfReady = () => {
+        if (settled || !serverReady || !wsReady) return;
+        if (!isContextStillValid(tunnel, event)) {
+          fail(new Error('tunnel_aborted'));
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        tunnel.abortPending = undefined;
+        resolve(tunnel.localPort);
       };
 
       server.on('error', (err) => {
         if (!settled) {
           fail(err instanceof Error ? err : new Error(String(err)));
         } else {
-          void teardownTunnel(tunnelId);
+          void teardownTunnel(tunnelId, 'loopback_server_error', true);
         }
       });
 
       server.on('connection', (socket) => {
-        if (tunnel.closed || tunnel.ws.readyState !== 1) {
+        if (
+          tunnel.closed
+          || tunnel.state !== 'active'
+          || !tunnel.ws
+          || tunnel.ws.readyState !== 1
+          || navigationGeneration !== tunnel.openGeneration
+          || deps.getActiveOrigin() !== tunnel.openOrigin
+        ) {
           socket.destroy();
           return;
         }
@@ -443,39 +556,60 @@ export function createPcAppTcpTunnelController(
           return;
         }
         socket.setNoDelay(true);
+        // Pause reading until daemon confirms TCP connect via OPENED (preserves ordering + ECONNREFUSED fast abort).
+        socket.pause();
         const entry: LocalSocketEntry = {
           connId,
           socket,
+          opened: false,
+          localReadEnded: false,
+          remoteWriteEnded: false,
           pausedByBackpressure: false,
           closed: false,
         };
         tunnel.sockets.set(connId, entry);
 
+        const connectAckTimer = setTimeout(() => {
+          entry.connectTimer = undefined;
+          if (!entry.closed && !entry.opened) {
+            abortLocalSocketEntry(tunnel, entry, true);
+          }
+        }, connectTimeoutMs);
+        try {
+          (connectAckTimer as { unref?: () => void }).unref?.();
+        } catch {
+          // ignore
+        }
+        entry.connectTimer = connectAckTimer;
+
         try {
           tunnel.ws.send(packFrame(connId, PC_APP_TCP_TUNNEL_OP.OPEN));
         } catch {
-          closeLocalSocketEntry(tunnel, entry, false);
-          socket.destroy();
+          abortLocalSocketEntry(tunnel, entry, false);
           return;
         }
 
         socket.on('data', (chunk: Buffer) => {
-          if (tunnel.closed || entry.closed || chunk.length === 0) return;
+          if (tunnel.closed || entry.closed || entry.localReadEnded || !tunnel.ws || chunk.length === 0) return;
           let offset = 0;
-          while (offset < chunk.length && !tunnel.closed && !entry.closed) {
+          while (offset < chunk.length && !tunnel.closed && !entry.closed && !entry.localReadEnded) {
+            const bufferedNow = typeof tunnel.ws.bufferedAmount === 'number' ? tunnel.ws.bufferedAmount : 0;
+            if (bufferedNow > PC_APP_TCP_TUNNEL_MAX_WS_HARD_CAP_BYTES) {
+              abortLocalSocketEntry(tunnel, entry, true);
+              return;
+            }
             const end = Math.min(chunk.length, offset + PC_APP_TCP_TUNNEL_MAX_CHUNK_BYTES);
             const slice = chunk.subarray(offset, end);
             try {
               tunnel.ws.send(packFrame(connId, PC_APP_TCP_TUNNEL_OP.DATA, slice));
             } catch {
-              closeLocalSocketEntry(tunnel, entry, false);
-              socket.destroy();
+              abortLocalSocketEntry(tunnel, entry, false);
               return;
             }
             offset = end;
           }
           const buffered = typeof tunnel.ws.bufferedAmount === 'number' ? tunnel.ws.bufferedAmount : 0;
-          if (!entry.closed && !entry.pausedByBackpressure && buffered >= PC_APP_TCP_TUNNEL_MAX_WS_BUFFERED_BYTES) {
+          if (!entry.closed && !entry.localReadEnded && !entry.pausedByBackpressure && buffered >= PC_APP_TCP_TUNNEL_MAX_WS_BUFFERED_BYTES) {
             entry.pausedByBackpressure = true;
             try {
               socket.pause();
@@ -486,15 +620,110 @@ export function createPcAppTcpTunnelController(
           }
         });
 
-        socket.on('error', () => {
-          closeLocalSocketEntry(tunnel, entry, true);
-          socket.destroy();
+        socket.on('end', () => {
+          if (entry.closed || entry.localReadEnded) return;
+          entry.localReadEnded = true;
+          if (entry.drainTimer) {
+            clearTimeout(entry.drainTimer);
+            entry.drainTimer = undefined;
+          }
+          if (!tunnel.closed && tunnel.ws && tunnel.ws.readyState === 1) {
+            try {
+              tunnel.ws.send(packFrame(connId, PC_APP_TCP_TUNNEL_OP.CLOSE));
+            } catch {
+              // ignore
+            }
+          }
+          maybeCompleteEntry(tunnel, entry);
         });
 
-        socket.on('close', () => {
-          closeLocalSocketEntry(tunnel, entry, true);
+        socket.on('error', () => {
+          abortLocalSocketEntry(tunnel, entry, true);
+        });
+
+        socket.on('close', (hadError) => {
+          if (entry.closed) return;
+          if (!hadError && entry.localReadEnded && entry.remoteWriteEnded) {
+            entry.closed = true;
+            clearSocketTimers(entry);
+            tunnel.sockets.delete(entry.connId);
+            return;
+          }
+          abortLocalSocketEntry(tunnel, entry, true);
         });
       });
+
+      const handleIncomingParsed = (parsed: { op: number; connId: number; payload: Uint8Array }) => {
+        if (parsed.op === PC_APP_TCP_TUNNEL_OP.PING) {
+          if (!tunnel.closed && tunnel.ws && tunnel.ws.readyState === 1) {
+            try {
+              tunnel.ws.send(packFrame(0, PC_APP_TCP_TUNNEL_OP.PONG));
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+        if (parsed.op === PC_APP_TCP_TUNNEL_OP.PONG) {
+          return;
+        }
+        if (parsed.op === PC_APP_TCP_TUNNEL_OP.OPEN) {
+          void teardownTunnel(tunnelId, 'invalid_tunnel_op', true);
+          return;
+        }
+
+        const entry = tunnel.sockets.get(parsed.connId);
+        if (!entry || entry.closed) return;
+
+        if (parsed.op === PC_APP_TCP_TUNNEL_OP.OPENED) {
+          entry.opened = true;
+          if (entry.connectTimer) {
+            clearTimeout(entry.connectTimer);
+            entry.connectTimer = undefined;
+          }
+          try {
+            entry.socket.resume();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        if (parsed.op === PC_APP_TCP_TUNNEL_OP.DATA) {
+          if (entry.remoteWriteEnded) return;
+          if (entry.socket.writableLength + parsed.payload.byteLength > maxSocketWriteQueueBytes) {
+            abortLocalSocketEntry(tunnel, entry, true);
+            return;
+          }
+          try {
+            if (!entry.socket.destroyed && entry.socket.writable) {
+              entry.socket.write(
+                Buffer.from(parsed.payload.buffer, parsed.payload.byteOffset, parsed.payload.byteLength),
+              );
+            }
+          } catch {
+            abortLocalSocketEntry(tunnel, entry, true);
+          }
+          return;
+        }
+
+        if (parsed.op === PC_APP_TCP_TUNNEL_OP.CLOSE) {
+          const isAbort = parsed.payload.byteLength === 1 && parsed.payload[0] === PC_APP_TCP_TUNNEL_CLOSE_ABORT;
+          if (isAbort) {
+            abortLocalSocketEntry(tunnel, entry, false);
+            return;
+          }
+          if (entry.remoteWriteEnded) return;
+          entry.remoteWriteEnded = true;
+          try {
+            entry.socket.end();
+          } catch {
+            abortLocalSocketEntry(tunnel, entry, false);
+            return;
+          }
+          maybeCompleteEntry(tunnel, entry);
+        }
+      };
 
       wireWebSocketHandlers(ws, {
         onOpen: () => {
@@ -510,82 +739,47 @@ export function createPcAppTcpTunnelController(
                 if (tunnel.closed) return;
                 const parsed = parseFrame(new Uint8Array(buf));
                 if (!parsed) {
-                  void teardownTunnel(tunnelId);
+                  void teardownTunnel(tunnelId, 'invalid_tunnel_frame', true);
                   return;
                 }
                 handleIncomingParsed(parsed);
               });
               return;
             }
-            void teardownTunnel(tunnelId);
+            void teardownTunnel(tunnelId, 'invalid_tunnel_frame', true);
             return;
           }
           const parsed = parseFrame(bytes);
           if (!parsed) {
-            void teardownTunnel(tunnelId);
+            void teardownTunnel(tunnelId, 'invalid_tunnel_frame', true);
             return;
           }
           handleIncomingParsed(parsed);
         },
         onError: () => {
           if (!settled) fail(new Error('tunnel_ws_error'));
-          else void teardownTunnel(tunnelId);
+          else void teardownTunnel(tunnelId, 'tunnel_ws_error', true);
         },
         onClose: () => {
           if (!settled) fail(new Error('tunnel_ws_closed'));
-          else void teardownTunnel(tunnelId);
+          else void teardownTunnel(tunnelId, 'tunnel_ws_closed', true);
         },
       });
-
-      const handleIncomingParsed = (parsed: { connId: number; op: number; payload: Uint8Array }) => {
-        const entry = tunnel.sockets.get(parsed.connId);
-        if (!entry || entry.closed) return;
-
-        if (parsed.op === PC_APP_TCP_TUNNEL_OP.DATA) {
-          try {
-            if (!entry.socket.destroyed && entry.socket.writable) {
-              entry.socket.write(
-                Buffer.from(parsed.payload.buffer, parsed.payload.byteOffset, parsed.payload.byteLength),
-              );
-            }
-          } catch {
-            closeLocalSocketEntry(tunnel, entry, true);
-            entry.socket.destroy();
-          }
-          return;
-        }
-
-        if (parsed.op === PC_APP_TCP_TUNNEL_OP.CLOSE) {
-          closeLocalSocketEntry(tunnel, entry, false);
-          // Flush any previously written DATA frames to Chromium/browser before sending TCP FIN.
-          try {
-            entry.socket.end();
-          } catch {
-            entry.socket.destroy();
-            return;
-          }
-          const linger = setTimeout(() => {
-            entry.lingerTimer = undefined;
-            try {
-              entry.socket.destroy();
-            } catch {
-              // ignore
-            }
-          }, CLOSE_LINGER_MS);
-          try {
-            (linger as { unref?: () => void }).unref?.();
-          } catch {
-            // ignore
-          }
-          entry.lingerTimer = linger;
-        }
-      };
 
       try {
         server.listen({ host: '127.0.0.1', port: 0 }, () => {
           const addr = server.address();
           if (!addr || typeof addr === 'string' || addr.port <= 0) {
             fail(new Error('loopback_listen_failed'));
+            return;
+          }
+          if (tunnel.closed || disposed || navigationGeneration !== openGeneration) {
+            try {
+              server.close();
+            } catch {
+              // ignore
+            }
+            fail(new Error('tunnel_aborted'));
             return;
           }
           tunnel.localPort = addr.port;
@@ -595,15 +789,22 @@ export function createPcAppTcpTunnelController(
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
       }
+    }).catch(async (err) => {
+      await teardownTunnel(tunnelId, err instanceof Error ? err.message : 'open_failed', false);
+      throw err;
     });
 
-    if (disposed) {
-      await teardownTunnel(tunnelId);
-      throw new Error('tunnel_disposed');
+    if (!isContextStillValid(tunnel, event)) {
+      await teardownTunnel(tunnelId, 'tunnel_aborted', false);
+      throw new Error('tunnel_aborted');
     }
 
-    tunnels.set(tunnelId, tunnel);
-    return { tunnelId, localPort: connectResult };
+    tunnel.state = 'active';
+    return {
+      tunnelId,
+      localPort: connectResult,
+      localUrl: `http://127.0.0.1:${connectResult}`,
+    };
   };
 
   const handleClose = async (event: PcAppIpcInvokeEventLike, request: unknown): Promise<boolean> => {
@@ -612,7 +813,7 @@ export function createPcAppTcpTunnelController(
       request && typeof request === 'object' ? (request as { tunnelId?: unknown }).tunnelId : undefined;
     if (typeof tunnelId !== 'string' || !tunnelId) return false;
     const existed = tunnels.has(tunnelId);
-    await teardownTunnel(tunnelId);
+    await teardownTunnel(tunnelId, 'explicit_close', false);
     return existed;
   };
 
@@ -622,10 +823,44 @@ export function createPcAppTcpTunnelController(
     return true;
   };
 
+  const handleNavigate = async (event: PcAppIpcInvokeEventLike, request: unknown): Promise<boolean> => {
+    if (disposed || !deps.isTrustedSender(event)) return false;
+    if (!request || typeof request !== 'object') return false;
+    const { tunnelId, delta } = request as { tunnelId?: unknown; delta?: unknown };
+    if (typeof tunnelId !== 'string' || !tunnelId) return false;
+    if (delta !== -1 && delta !== 1) return false;
+
+    const tunnel = tunnels.get(tunnelId);
+    if (!tunnel || tunnel.closed || tunnel.state !== 'active' || tunnel.localPort <= 0) return false;
+    if (!isContextStillValid(tunnel, event)) return false;
+
+    const senderObj = event.sender as { mainFrame?: PcAppIpcFrameLike | null } | null | undefined;
+    const mainFrame = senderObj?.mainFrame;
+    const subtree = mainFrame?.framesInSubtree;
+    if (!mainFrame || !Array.isArray(subtree)) return false;
+
+    const expectedOrigin = `http://127.0.0.1:${tunnel.localPort}`;
+    const targetFrame = subtree.find((frame) => {
+      if (!frame || frame === mainFrame) return false;
+      if (frame.detached === true) return false;
+      if (typeof frame.isDestroyed === 'function' && frame.isDestroyed()) return false;
+      return frameMatchesLoopbackOrigin(frame, expectedOrigin);
+    });
+    if (!targetFrame || typeof targetFrame.executeJavaScript !== 'function') return false;
+
+    try {
+      await targetFrame.executeJavaScript(delta < 0 ? 'window.history.back()' : 'window.history.forward()', true);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const unregisterIpc = (ipcMain: PcAppIpcMainLike): void => {
     ipcMain.removeHandler?.(PC_APP_TCP_TUNNEL_CHANNELS.open);
     ipcMain.removeHandler?.(PC_APP_TCP_TUNNEL_CHANNELS.close);
     ipcMain.removeHandler?.(PC_APP_TCP_TUNNEL_CHANNELS.closeAll);
+    ipcMain.removeHandler?.(PC_APP_TCP_TUNNEL_CHANNELS.navigate);
     if (registeredIpc === ipcMain) {
       registeredIpc = null;
     }
@@ -638,9 +873,11 @@ export function createPcAppTcpTunnelController(
     ipcMain.removeHandler?.(PC_APP_TCP_TUNNEL_CHANNELS.open);
     ipcMain.removeHandler?.(PC_APP_TCP_TUNNEL_CHANNELS.close);
     ipcMain.removeHandler?.(PC_APP_TCP_TUNNEL_CHANNELS.closeAll);
+    ipcMain.removeHandler?.(PC_APP_TCP_TUNNEL_CHANNELS.navigate);
     ipcMain.handle(PC_APP_TCP_TUNNEL_CHANNELS.open, handleOpen);
     ipcMain.handle(PC_APP_TCP_TUNNEL_CHANNELS.close, handleClose);
     ipcMain.handle(PC_APP_TCP_TUNNEL_CHANNELS.closeAll, handleCloseAll);
+    ipcMain.handle(PC_APP_TCP_TUNNEL_CHANNELS.navigate, handleNavigate);
     registeredIpc = ipcMain;
   };
 
@@ -657,7 +894,7 @@ export function createPcAppTcpTunnelController(
     const port = Number(parsed.port);
     if (!Number.isInteger(port) || port <= 0) return false;
     for (const tunnel of tunnels.values()) {
-      if (!tunnel.closed && tunnel.localPort === port) return true;
+      if (!tunnel.closed && tunnel.state === 'active' && tunnel.localPort === port) return true;
     }
     return false;
   };

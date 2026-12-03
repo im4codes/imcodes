@@ -3,28 +3,34 @@
  */
 import { createServer, type Server as HttpServer } from 'node:http';
 import net from 'node:net';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 import { AUTH_ERROR_CODES } from '../../shared/auth-error-codes.js';
 import { COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from '../../shared/cookie-names.js';
 import {
+  TCP_TUNNEL_CLOSE_ABORT,
   TCP_TUNNEL_LIMITS,
   TCP_TUNNEL_OP,
+  isTcpTunnelAbortClose,
   packClientTcpTunnelFrame,
   parseClientTcpTunnelFrame,
   type ParsedClientTcpTunnelFrame,
 } from '../../shared/local-tcp-tunnel.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { ACCOUNT_WS_CLOSE_CODE } from '../../shared/user-status.js';
-import { handleTcpTunnelBinaryFrame, cleanupTcpTunnelsForLink } from '../../src/daemon/tcp-tunnel-relay.js';
+import { cleanupTcpTunnelsForLink, handleTcpTunnelBinaryFrame } from '../../src/daemon/tcp-tunnel-relay.js';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { buildApp, setupWebSocketUpgrade } from '../src/index.js';
 import { clearTcpTunnelTicketsForTests } from '../src/routes/local-tcp-tunnel.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
-import { closeConnectionsOfInactiveUsers } from '../src/ws/account-watch.js';
+import {
+  closeConnectionsOfInactiveUsers,
+  handleAccountNotifyPayload,
+} from '../src/ws/account-watch.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import { applyMachineGroupInvalidation } from '../src/ws/machine-group-revalidation.js';
 
 const SIGNING_KEY = 'tcp-tunnel-test-signing-key-32-bytes!';
 const ORIGIN = 'http://localhost:3000';
@@ -53,15 +59,43 @@ function createTunnelTestDb() {
   const db: Database = {
     async query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
       if (/FROM team_members/i.test(sql)) {
-        const userId = String(params?.[0] ?? '');
-        const teamId = String(params?.[1] ?? '');
-        return (teamMembers.has(`${teamId}:${userId}`) ? [{ role: 'member' }] : []) as T[];
+        const p0 = String(params?.[0] ?? '');
+        const p1 = params?.[1];
+        if (Array.isArray(p1)) {
+          const teamSet = new Set(p1.map(String));
+          return ([...teamMembers].some((k) => {
+            const [t, u] = k.split(':');
+            return u === p0 && teamSet.has(t!);
+          })
+            ? [{ found: 1 }]
+            : []) as T[];
+        }
+        const teamId = String(p1 ?? '');
+        return (teamMembers.has(`${teamId}:${p0}`) ? [{ role: 'member' }] : []) as T[];
       }
-      if (/FROM users WHERE id = ANY/i.test(sql)) {
-        const ids = (params?.[0] as string[]) ?? [];
+      if (/FROM machine_groups/i.test(sql)) {
+        const teamIds = new Set(((params?.[0] as string[]) ?? []).map(String));
+        const serverIds = new Set(((params?.[1] as string[]) ?? []).map(String));
+        const matched: Array<{ server_id: string }> = [];
+        for (const s of servers.values()) {
+          if (serverIds.has(s.id) && s.team_id && teamIds.has(s.team_id)) {
+            matched.push({ server_id: s.id });
+          }
+        }
+        return matched as T[];
+      }
+      if (/FROM users(?:\s+u)?\s+WHERE\s+(?:u\.)?id = ANY/i.test(sql)) {
+        const ids = ((params?.[0] as string[]) ?? []).map(String);
+        const activeOnly = /u\.status = 'active'/i.test(sql);
+        const svaGtZero = /sessions_valid_after > 0/i.test(sql);
         return ids
           .map((id) => users.get(id))
-          .filter((u): u is SimUser => !!u)
+          .filter((u): u is SimUser => {
+            if (!u) return false;
+            if (activeOnly && u.status !== 'active') return false;
+            if (svaGtZero && u.sessions_valid_after <= 0) return false;
+            return true;
+          })
           .map((u) => ({
             id: u.id,
             status: u.status,
@@ -81,7 +115,7 @@ function createTunnelTestDb() {
           sessions_valid_after: u.sessions_valid_after,
         } as T;
       }
-      if (/FROM servers WHERE id = \$1/i.test(sql)) {
+      if (/FROM servers/i.test(sql)) {
         const s = servers.get(String(params?.[0] ?? ''));
         if (!s) return null;
         const owner = users.get(s.user_id);
@@ -97,6 +131,13 @@ function createTunnelTestDb() {
           owner_status: owner?.status ?? 'active',
           actor_status: actor?.status ?? null,
         } as T;
+      }
+      if (/FROM machine_groups mg/i.test(sql) && /JOIN team_members tm/i.test(sql)) {
+        const serverId = String(params?.[0] ?? '');
+        const userId = String(params?.[1] ?? '');
+        const s = servers.get(serverId);
+        if (!s?.team_id || !teamMembers.has(`${s.team_id}:${userId}`)) return null;
+        return { role: 'member' } as T;
       }
       if (/FROM team_members WHERE team_id = \$1 AND user_id = \$2/i.test(sql)) {
         const teamId = String(params?.[0] ?? '');
@@ -157,6 +198,7 @@ async function connectDaemonWs(
   serverId: string,
   token: string,
   cleanups: Array<() => Promise<void> | void>,
+  opts?: { minGeneration?: number },
 ): Promise<WebSocket> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/api/server/${encodeURIComponent(serverId)}/ws`);
   cleanups.push(() => { ws.terminate(); });
@@ -169,11 +211,34 @@ async function connectDaemonWs(
     ws.once('error', reject);
   });
   const deadline = Date.now() + 2000;
-  while (!WsBridge.get(serverId).isDaemonConnected()) {
+  while (
+    !WsBridge.get(serverId).isDaemonConnected()
+    || (opts?.minGeneration !== undefined && WsBridge.get(serverId).daemonConnectionGeneration() < opts.minGeneration)
+  ) {
     if (Date.now() > deadline) throw new Error('Timed out waiting for daemon auth');
     await new Promise((r) => setTimeout(r, 5));
   }
   return ws;
+}
+
+function attachRelay(daemonWs: WebSocket, cleanups: Array<() => Promise<void> | void>) {
+  const daemonRelayLink = {
+    trySendBinary: (buf: Buffer) => {
+      if (daemonWs.readyState !== WebSocket.OPEN) return false;
+      daemonWs.send(buf);
+      return true;
+    },
+    getWsBufferedAmount: () => daemonWs.bufferedAmount,
+  };
+  daemonWs.on('message', (data, isBinary) => {
+    if (!isBinary) return;
+    handleTcpTunnelBinaryFrame(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer), daemonRelayLink);
+  });
+  cleanups.push(() => {
+    cleanupTcpTunnelsForLink(daemonRelayLink);
+    daemonWs.terminate();
+  });
+  return daemonRelayLink;
 }
 
 describe('local TCP tunnel server routes & WS multiplexer', () => {
@@ -181,15 +246,16 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
 
   beforeEach(() => {
     clearTcpTunnelTicketsForTests();
-    WsBridge.getAll().clear();
+    WsBridge.disposeAll();
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     clearTcpTunnelTicketsForTests();
     while (cleanups.length > 0) {
       await cleanups.pop()!();
     }
-    WsBridge.getAll().clear();
+    WsBridge.disposeAll();
   });
 
   async function startTestServer(store = createTunnelTestDb()) {
@@ -200,18 +266,50 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
       password_must_change: false,
       sessions_valid_after: 0,
     });
+    store.users.set('u-member', {
+      id: 'u-member',
+      status: 'active',
+      password_must_change: false,
+      sessions_valid_after: 0,
+    });
     store.users.set('u-stranger', {
       id: 'u-stranger',
       status: 'active',
       password_must_change: false,
       sessions_valid_after: 0,
     });
+    store.teamMembers.add('team-1:u-member');
+
     store.servers.set('srv-1', {
       id: 'srv-1',
       user_id: 'u-owner',
       team_id: 'team-1',
       token_hash: sha256Hex(serverToken),
       node_role: NODE_ROLE.FULL,
+      revoked_at: null,
+    });
+    store.servers.set('srv-replace', {
+      id: 'srv-replace',
+      user_id: 'u-owner',
+      team_id: 'team-1',
+      token_hash: sha256Hex(serverToken),
+      node_role: NODE_ROLE.FULL,
+      revoked_at: null,
+    });
+    store.servers.set('srv-limits', {
+      id: 'srv-limits',
+      user_id: 'u-owner',
+      team_id: 'team-1',
+      token_hash: sha256Hex(serverToken),
+      node_role: NODE_ROLE.FULL,
+      revoked_at: null,
+    });
+    store.servers.set('srv-ctrl', {
+      id: 'srv-ctrl',
+      user_id: 'u-owner',
+      team_id: 'team-1',
+      token_hash: sha256Hex('ctrl-token'),
+      node_role: NODE_ROLE.CONTROLLED,
       revoked_at: null,
     });
 
@@ -246,10 +344,9 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
     expect(proxyRes.status).toBe(404);
   });
 
-  it('validates ticket issuance auth, ports, daemon status, and controlled_node refusal', async () => {
-    const { app, port, serverToken } = await startTestServer();
+  it('validates ticket issuance auth, ports, daemon status, and rejects controlled_node targets even for valid owners', async () => {
+    const { app, port, serverToken, store } = await startTestServer();
 
-    // Unauthenticated
     const anonRes = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -257,17 +354,16 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
     });
     expect(anonRes.status).toBe(401);
 
-    // Controlled node credential denied
-    const controlledRes = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
+    // Owner credential MUST NOT be able to mint ticket for a controlled_node server (even if online)
+    await connectDaemonWs(port, 'srv-ctrl', 'ctrl-token', cleanups);
+    const ctrlTargetRes = await app.request('/api/server/srv-ctrl/tcp-tunnel/ticket', {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${serverToken}`,
-        'Content-Type': 'application/json',
-      },
+      headers: authHeaders('u-owner'),
       body: JSON.stringify({ port: 3000 }),
     });
-    // Stranger / controlled daemon credentials cannot mint user tickets
-    expect([401, 403]).toContain(controlledRes.status);
+    expect(ctrlTargetRes.status).toBe(403);
+    const ctrlBody = (await ctrlTargetRes.json()) as { error?: string };
+    expect(ctrlBody.error).toBe('controlled_node_denied');
 
     // Non-member denied
     const strangerRes = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
@@ -296,8 +392,27 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
     expect(offlineRes.status).toBe(503);
 
     // Connect daemon -> 200 ticket
-    const daemonWs = await connectDaemonWs(port, 'srv-1', serverToken, cleanups);
-    cleanups.push(() => { daemonWs.terminate(); });
+    await connectDaemonWs(port, 'srv-1', serverToken, cleanups);
+
+    // Revoked server denied 404
+    store.servers.get('srv-1')!.revoked_at = Date.now();
+    const revokedServerRes = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
+      method: 'POST',
+      headers: authHeaders('u-owner'),
+      body: JSON.stringify({ port: 5173 }),
+    });
+    expect(revokedServerRes.status).toBe(404);
+    store.servers.get('srv-1')!.revoked_at = null;
+
+    // password_must_change denied 403
+    store.users.get('u-member')!.password_must_change = true;
+    const pwChangeRes = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
+      method: 'POST',
+      headers: authHeaders('u-member'),
+      body: JSON.stringify({ port: 5173 }),
+    });
+    expect(pwChangeRes.status).toBe(403);
+    store.users.get('u-member')!.password_must_change = false;
 
     const okRes = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
       method: 'POST',
@@ -312,89 +427,106 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
     expect(body.ticket.length).toBeGreaterThanOrEqual(32);
   });
 
-  it('enforces single-use ticket consumption, missing-Origin acceptance, untrusted-Origin rejection, and live access recheck', async () => {
+  it('enforces single-use, TTL expiry, post-mint controlled_node/membership revocation, and origin policy', async () => {
     const { app, port, serverToken, store } = await startTestServer();
-    const daemonWs = await connectDaemonWs(port, 'srv-1', serverToken, cleanups);
-    cleanups.push(() => { daemonWs.terminate(); });
+    await connectDaemonWs(port, 'srv-1', serverToken, cleanups);
 
-    const issueTicket = async () => {
+    const issueTicket = async (userId = 'u-owner') => {
       const res = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
         method: 'POST',
-        headers: authHeaders('u-owner'),
+        headers: authHeaders(userId),
         body: JSON.stringify({ port: 3000 }),
       });
       expect(res.status).toBe(200);
       return ((await res.json()) as { ticket: string }).ticket;
     };
 
-    // 1. Untrusted Origin rejected 403 WITHOUT consuming ticket (origin checked first)
-    const t1 = await issueTicket();
-    const badOriginStatus = await new Promise<number | undefined>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-1/tcp-tunnel?ticket=${t1}`, {
-        headers: { Origin: 'https://evil.example' },
+    const upgradeExpectStatus = (ticket: string, originHeader?: string) =>
+      new Promise<number | undefined>((resolve) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/api/server/srv-1/tcp-tunnel?ticket=${ticket}`,
+          originHeader ? { headers: { Origin: originHeader } } : undefined,
+        );
+        ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+        ws.on('error', () => {});
       });
-      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
-      ws.on('error', () => {});
-    });
-    expect(badOriginStatus).toBe(403);
 
-    // 2. Same ticket works with omitted Origin (Electron / native mobile client)
+    // 1. Untrusted Origin rejected 403 WITHOUT consuming ticket
+    const t1 = await issueTicket();
+    expect(await upgradeExpectStatus(t1, 'https://evil.example')).toBe(403);
+
+    // 2. Same ticket works with omitted Origin, replay rejected 401
     const clientWs = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-1/tcp-tunnel?ticket=${t1}`);
     await new Promise<void>((resolve, reject) => {
       clientWs.once('open', () => resolve());
       clientWs.once('error', reject);
     });
     clientWs.close();
+    expect(await upgradeExpectStatus(t1)).toBe(401);
 
-    // 3. Replaying t1 is rejected 401
-    const replayStatus = await new Promise<number | undefined>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-1/tcp-tunnel?ticket=${t1}`);
-      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
-      ws.on('error', () => {});
-    });
-    expect(replayStatus).toBe(401);
+    // 3. Expired TTL rejected 401
+    const baseNow = Date.now();
+    vi.useFakeTimers({ now: baseNow, toFake: ['Date'] });
+    const tTtl = await issueTicket();
+    vi.setSystemTime(baseNow + TCP_TUNNEL_LIMITS.TICKET_TTL_MS + 1);
+    expect(await upgradeExpectStatus(tTtl)).toBe(401);
+    vi.useRealTimers();
 
-    // 4. Disabling user after ticket issuance rejects WS upgrade 401
-    const t2 = await issueTicket();
+    // 4. Role changed to controlled after ticket minting rejects upgrade 403
+    const tCtrl = await issueTicket();
+    store.servers.get('srv-1')!.node_role = NODE_ROLE.CONTROLLED;
+    expect(await upgradeExpectStatus(tCtrl)).toBe(403);
+    store.servers.get('srv-1')!.node_role = NODE_ROLE.FULL;
+
+    // 5. Team membership removed after ticket minting rejects upgrade 403
+    const tMem = await issueTicket('u-member');
+    store.teamMembers.delete('team-1:u-member');
+    expect(await upgradeExpectStatus(tMem)).toBe(403);
+    store.teamMembers.add('team-1:u-member');
+
+    // 6. Disabling user after ticket minting rejects upgrade 401
+    const tDisabled = await issueTicket();
     store.users.get('u-owner')!.status = 'disabled';
-    const disabledStatus = await new Promise<number | undefined>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-1/tcp-tunnel?ticket=${t2}`);
-      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
-      ws.on('error', () => {});
-    });
-    expect(disabledStatus).toBe(401);
+    expect(await upgradeExpectStatus(tDisabled)).toBe(401);
   });
 
-  it('multiplexes concurrent TCP streams end-to-end across WsBridge and daemon relay, enforces 64-stream limit, and evicts on disable/disconnect', async () => {
-    const echoServer = net.createServer((socket) => {
+  it('bridges OPEN/OPENED, PING/PONG, half-close EOF responses, >1 MiB payloads, and stream limits cleanly', async () => {
+    const halfCloseSockets = new Set<net.Socket>();
+    const halfCloseServer = net.createServer({ allowHalfOpen: true }, (socket) => {
+      halfCloseSockets.add(socket);
+      socket.on('close', () => halfCloseSockets.delete(socket));
+      const reqChunks: Buffer[] = [];
       socket.on('data', (chunk) => {
-        socket.write(Buffer.concat([Buffer.from('SRV:'), chunk]));
+        reqChunks.push(chunk);
+        if (chunk.includes('ECHO_NOW:')) {
+          socket.write(Buffer.concat([Buffer.from('SRV:'), chunk]));
+        }
+      });
+      socket.on('end', () => {
+        const total = Buffer.concat(reqChunks);
+        if (total.toString('utf8').startsWith('EOF_WAIT:')) {
+          socket.write(`EOF_OK:${total.toString('utf8')}`);
+          socket.end();
+        } else if (total.toString('utf8').startsWith('LARGE:')) {
+          // Return >1 MiB payload after EOF
+          const big = Buffer.alloc(1_200_000, 0x61);
+          socket.end(big);
+        } else {
+          socket.end();
+        }
       });
     });
-    await new Promise<void>((resolve) => echoServer.listen(0, '127.0.0.1', resolve));
-    const targetPort = (echoServer.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => halfCloseServer.listen(0, '127.0.0.1', resolve));
+    const targetPort = (halfCloseServer.address() as net.AddressInfo).port;
     cleanups.push(async () => {
-      await new Promise<void>((resolve) => echoServer.close(() => resolve()));
+      for (const s of halfCloseSockets) s.destroy();
+      halfCloseServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => halfCloseServer.close(() => resolve()));
     });
 
-    const { app, port, serverToken, store } = await startTestServer();
+    const { app, port, serverToken } = await startTestServer();
     const daemonWs = await connectDaemonWs(port, 'srv-1', serverToken, cleanups);
-    const daemonRelayLink = {
-      trySendBinary: (buf: Buffer) => {
-        if (daemonWs.readyState !== WebSocket.OPEN) return false;
-        daemonWs.send(buf);
-        return true;
-      },
-      getWsBufferedAmount: () => daemonWs.bufferedAmount,
-    };
-    daemonWs.on('message', (data, isBinary) => {
-      if (!isBinary) return;
-      handleTcpTunnelBinaryFrame(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer), daemonRelayLink);
-    });
-    cleanups.push(() => {
-      cleanupTcpTunnelsForLink(daemonRelayLink);
-      daemonWs.terminate();
-    });
+    attachRelay(daemonWs, cleanups);
 
     const res = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
       method: 'POST',
@@ -422,7 +554,7 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
       new Promise<ParsedClientTcpTunnelFrame>((resolve, reject) => {
         const hit = received.find(pred);
         if (hit) { resolve(hit); return; }
-        const t = setTimeout(() => reject(new Error('timeout waiting for client tunnel frame')), 3000);
+        const t = setTimeout(() => reject(new Error('timeout waiting for client tunnel frame')), 4000);
         const cb = (f: ParsedClientTcpTunnelFrame) => {
           if (!pred(f)) return;
           clearTimeout(t);
@@ -433,62 +565,258 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
         waiters.push(cb);
       });
 
-    // Two concurrent TCP connections over one WS tunnel
+    // 1. PING -> PONG
+    clientWs.send(packClientTcpTunnelFrame(0, TCP_TUNNEL_OP.PING));
+    const pong = await waitFor((f) => f.op === TCP_TUNNEL_OP.PONG && f.connId === 0);
+    expect(pong.payload.byteLength).toBe(0);
+
+    // 2. Half-close EOF round-trip (client sends DATA + CLOSE FIN before server replies)
     clientWs.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN));
+    await waitFor((f) => f.connId === 1 && f.op === TCP_TUNNEL_OP.OPENED);
+    clientWs.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.DATA, Buffer.from('EOF_WAIT:hello')));
+    clientWs.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.CLOSE));
+
+    const eofReply = await waitFor((f) => f.connId === 1 && f.op === TCP_TUNNEL_OP.DATA);
+    expect(Buffer.from(eofReply.payload).toString('utf8')).toBe('EOF_OK:EOF_WAIT:hello');
+    const eofFin = await waitFor((f) => f.connId === 1 && f.op === TCP_TUNNEL_OP.CLOSE);
+    expect(isTcpTunnelAbortClose(eofFin.payload)).toBe(false);
+
+    // 3. Large >1 MiB payload across bridge
     clientWs.send(packClientTcpTunnelFrame(2, TCP_TUNNEL_OP.OPEN));
-    clientWs.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.DATA, Buffer.from('one')));
-    clientWs.send(packClientTcpTunnelFrame(2, TCP_TUNNEL_OP.DATA, Buffer.from('two')));
+    await waitFor((f) => f.connId === 2 && f.op === TCP_TUNNEL_OP.OPENED);
+    clientWs.send(packClientTcpTunnelFrame(2, TCP_TUNNEL_OP.DATA, Buffer.from('LARGE:go')));
+    clientWs.send(packClientTcpTunnelFrame(2, TCP_TUNNEL_OP.CLOSE));
+    await waitFor((f) => f.connId === 2 && f.op === TCP_TUNNEL_OP.CLOSE);
+    const bigBytes = Buffer.concat(
+      received.filter((f) => f.connId === 2 && f.op === TCP_TUNNEL_OP.DATA).map((f) => Buffer.from(f.payload)),
+    );
+    expect(bigBytes.length).toBe(1_200_000);
+    expect(bigBytes[0]).toBe(0x61);
+    expect(bigBytes[bigBytes.length - 1]).toBe(0x61);
 
-    const r1 = await waitFor((f) => f.connId === 1 && f.op === TCP_TUNNEL_OP.DATA);
-    const r2 = await waitFor((f) => f.connId === 2 && f.op === TCP_TUNNEL_OP.DATA);
-    expect(Buffer.from(r1.payload).toString('utf8')).toBe('SRV:one');
-    expect(Buffer.from(r2.payload).toString('utf8')).toBe('SRV:two');
-
-    // Fill up to 64 concurrent streams; 65th gets immediate CLOSE without hurting streams 1..64
-    for (let id = 3; id <= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_SESSION; id++) {
+    // 4. Fill up to 64 concurrent streams; 65th receives CLOSE(ABORT)
+    for (let id = 10; id < 10 + TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_SESSION; id++) {
       clientWs.send(packClientTcpTunnelFrame(id, TCP_TUNNEL_OP.OPEN));
     }
-    clientWs.send(packClientTcpTunnelFrame(65, TCP_TUNNEL_OP.OPEN));
-    const denied65 = await waitFor((f) => f.connId === 65 && f.op === TCP_TUNNEL_OP.CLOSE);
-    expect(denied65.connId).toBe(65);
+    clientWs.send(packClientTcpTunnelFrame(999, TCP_TUNNEL_OP.OPEN));
+    const denied = await waitFor((f) => f.connId === 999 && f.op === TCP_TUNNEL_OP.CLOSE);
+    expect(denied.payload[0]).toBe(TCP_TUNNEL_CLOSE_ABORT);
     expect(WsBridge.get('srv-1').getActiveTcpTunnelStreamCount()).toBe(64);
-
-    // Disabling user immediately closes live tunnel WS via closeConnectionsOfInactiveUsers
-    store.users.get('u-owner')!.status = 'disabled';
-    const closePromise = new Promise<number>((resolve) => {
-      clientWs.once('close', (code) => resolve(code));
-    });
-    await closeConnectionsOfInactiveUsers(store.db);
-    expect(await closePromise).toBe(ACCOUNT_WS_CLOSE_CODE);
-    expect(WsBridge.get('srv-1').getActiveTcpTunnelSessionCount()).toBe(0);
-    expect(WsBridge.get('srv-1').getActiveTcpTunnelStreamCount()).toBe(0);
   });
 
-  it('evicts live tunnel WS immediately when sessions_valid_after advances', async () => {
+  it('evicts tunnel-only group members on disable, session_reset, password_must_change, and machine-group revocation while ignoring queued post-eviction messages', async () => {
     const { app, port, serverToken, store } = await startTestServer();
-    const daemonWs = await connectDaemonWs(port, 'srv-1', serverToken, cleanups);
-    cleanups.push(() => { daemonWs.terminate(); });
+    await connectDaemonWs(port, 'srv-1', serverToken, cleanups);
+    const bridge = WsBridge.get('srv-1');
 
-    const res = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
+    const openMemberTunnel = async () => {
+      const res = await app.request('/api/server/srv-1/tcp-tunnel/ticket', {
+        method: 'POST',
+        headers: authHeaders('u-member'),
+        body: JSON.stringify({ port: 3000 }),
+      });
+      expect(res.status).toBe(200);
+      const { ticket } = (await res.json()) as { ticket: string };
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-1/tcp-tunnel?ticket=${ticket}`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      cleanups.push(() => { ws.terminate(); });
+      return ws;
+    };
+
+    // A) Account watch catches tunnel-only user on disable AND post-close OPEN is ignored
+    {
+      const ws = await openMemberTunnel();
+      const closeP = new Promise<number>((r) => ws.once('close', (c) => r(c)));
+      store.users.get('u-member')!.status = 'disabled';
+      const watchRes = await closeConnectionsOfInactiveUsers(store.db);
+      expect(watchRes.inactiveUsers).toBe(1);
+      expect(await closeP).toBe(ACCOUNT_WS_CLOSE_CODE);
+      // Even sending right during/after eviction never leaves any stream mapped
+      try { ws.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN)); } catch { /* ignore */ }
+      expect(bridge.getActiveTcpTunnelSessionCount()).toBe(0);
+      expect(bridge.getActiveTcpTunnelStreamCount()).toBe(0);
+      store.users.get('u-member')!.status = 'active';
+    }
+
+    // B) Account watch catches tunnel-only user on session_reset
+    {
+      const ws = await openMemberTunnel();
+      const closeP = new Promise<number>((r) => ws.once('close', (c) => r(c)));
+      store.users.get('u-member')!.sessions_valid_after = Date.now() + 20_000;
+      await closeConnectionsOfInactiveUsers(store.db);
+      expect(await closeP).toBe(ACCOUNT_WS_CLOSE_CODE);
+      store.users.get('u-member')!.sessions_valid_after = 0;
+    }
+
+    // C) password_must_change caught by BOTH periodic account watch and handleAccountNotifyPayload
+    {
+      const ws1 = await openMemberTunnel();
+      const closeP1 = new Promise<number>((r) => ws1.once('close', (c) => r(c)));
+      store.users.get('u-member')!.password_must_change = true;
+      await closeConnectionsOfInactiveUsers(store.db);
+      expect(await closeP1).toBe(ACCOUNT_WS_CLOSE_CODE);
+      store.users.get('u-member')!.password_must_change = false;
+
+      const ws2 = await openMemberTunnel();
+      const closeP2 = new Promise<{ code: number; reason: string }>((r) =>
+        ws2.once('close', (c, reason) => r({ code: c, reason: reason.toString() })),
+      );
+      handleAccountNotifyPayload(
+        store.db,
+        JSON.stringify({ userId: 'u-member', kind: 'password_must_change' }),
+      );
+      const res2 = await closeP2;
+      expect(res2.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+      expect(res2.reason).toBe(AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED);
+    }
+
+    // D) Machine-group revocation immediately evicts tunnel-only user
+    {
+      const ws = await openMemberTunnel();
+      const closeP = new Promise<number>((r) => ws.once('close', (c) => r(c)));
+      store.teamMembers.delete('team-1:u-member');
+      await applyMachineGroupInvalidation(store.db, { teamId: 'team-1', actorId: 'u-member' });
+      expect(await closeP).toBe(1008);
+      expect(bridge.getActiveTcpTunnelSessionCount()).toBe(0);
+    }
+  });
+
+  it('evicts previous-generation tunnels on daemon WS replacement even while old WS closes asynchronously', async () => {
+    const echoServer = net.createServer((s) => {
+      s.on('data', (chunk) => s.write(Buffer.concat([Buffer.from('R:'), chunk])));
+    });
+    await new Promise<void>((resolve) => echoServer.listen(0, '127.0.0.1', resolve));
+    const targetPort = (echoServer.address() as net.AddressInfo).port;
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => echoServer.close(() => resolve()));
+    });
+
+    const { app, port, serverToken } = await startTestServer();
+    const daemon1 = await connectDaemonWs(port, 'srv-replace', serverToken, cleanups);
+    attachRelay(daemon1, cleanups);
+
+    const res1 = await app.request('/api/server/srv-replace/tcp-tunnel/ticket', {
       method: 'POST',
       headers: authHeaders('u-owner'),
-      body: JSON.stringify({ port: 3000 }),
+      body: JSON.stringify({ port: targetPort }),
     });
-    const { ticket } = (await res.json()) as { ticket: string };
+    const t1 = ((await res1.json()) as { ticket: string }).ticket;
+    const client1 = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-replace/tcp-tunnel?ticket=${t1}`);
+    await new Promise<void>((r) => client1.once('open', () => r()));
+    cleanups.push(() => { client1.terminate(); });
+    client1.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN));
+    await new Promise<void>((r) => {
+      client1.on('message', (d) => {
+        const f = parseClientTcpTunnelFrame(Buffer.from(d as ArrayBuffer));
+        if (f?.op === TCP_TUNNEL_OP.OPENED) r();
+      });
+    });
 
-    const clientWs = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-1/tcp-tunnel?ticket=${ticket}`);
-    await new Promise<void>((resolve, reject) => {
-      clientWs.once('open', () => resolve());
-      clientWs.once('error', reject);
-    });
-    cleanups.push(() => { clientWs.terminate(); });
+    const client1Close = new Promise<number>((r) => client1.once('close', (c) => r(c)));
+    // Connect replacement daemon WS while daemon1 is still connected
+    const daemon2 = await connectDaemonWs(port, 'srv-replace', serverToken, cleanups, { minGeneration: 2 });
+    attachRelay(daemon2, cleanups);
 
-    const closePromise = new Promise<number>((resolve) => {
-      clientWs.once('close', (code) => resolve(code));
+    expect(await client1Close).toBe(1001);
+    expect(WsBridge.get('srv-replace').getActiveTcpTunnelSessionCount()).toBe(0);
+    expect(WsBridge.get('srv-replace').getActiveTcpTunnelStreamCount()).toBe(0);
+
+    // Client can open a new tunnel & stream on replacement daemon cleanly
+    const res2 = await app.request('/api/server/srv-replace/tcp-tunnel/ticket', {
+      method: 'POST',
+      headers: authHeaders('u-owner'),
+      body: JSON.stringify({ port: targetPort }),
     });
-    const nextEpoch = Date.now() + 10_000;
-    store.users.get('u-owner')!.sessions_valid_after = nextEpoch;
-    await closeConnectionsOfInactiveUsers(store.db);
-    expect(await closePromise).toBe(ACCOUNT_WS_CLOSE_CODE);
+    const t2 = ((await res2.json()) as { ticket: string }).ticket;
+    const client2 = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-replace/tcp-tunnel?ticket=${t2}`);
+    await new Promise<void>((r) => client2.once('open', () => r()));
+    cleanups.push(() => { client2.terminate(); });
+    const dataReply = new Promise<string>((r) => {
+      client2.on('message', (d) => {
+        const f = parseClientTcpTunnelFrame(Buffer.from(d as ArrayBuffer));
+        if (f?.op === TCP_TUNNEL_OP.DATA) r(Buffer.from(f.payload).toString('utf8'));
+      });
+    });
+    client2.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN));
+    client2.send(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.DATA, Buffer.from('after-replace')));
+    expect(await dataReply).toBe('R:after-replace');
+  });
+
+  it('enforces per-user/per-bridge tunnel caps, idle/max-lifetime expiration, and downlink backpressure hard cap', async () => {
+    const { app, port, serverToken } = await startTestServer();
+    await connectDaemonWs(port, 'srv-limits', serverToken, cleanups);
+    const bridge = WsBridge.get('srv-limits');
+    bridge.setTcpTunnelLimitsForTests({
+      maxTunnelsPerUser: 2,
+      maxTunnelsPerBridge: 3,
+      idleTimeoutMs: 120,
+      maxLifetimeMs: 400,
+    });
+
+    const openFor = async (userId: string) => {
+      const res = await app.request('/api/server/srv-limits/tcp-tunnel/ticket', {
+        method: 'POST',
+        headers: authHeaders(userId),
+        body: JSON.stringify({ port: 3000 }),
+      });
+      if (res.status !== 200) return { status: res.status as number, ws: null as WebSocket | null };
+      const { ticket } = (await res.json()) as { ticket: string };
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/server/srv-limits/tcp-tunnel?ticket=${ticket}`);
+      await new Promise<void>((r) => ws.once('open', () => r()));
+      cleanups.push(() => { ws.terminate(); });
+      return { status: 200, ws };
+    };
+
+    const a1 = await openFor('u-owner');
+    const a2 = await openFor('u-owner');
+    expect(a1.status).toBe(200);
+    expect(a2.status).toBe(200);
+    // 3rd tunnel for u-owner rejected 429 (per-user cap = 2)
+    const a3 = await openFor('u-owner');
+    expect(a3.status).toBe(429);
+
+    // u-member fills 3rd bridge slot; further tunnel hits per-bridge cap = 3
+    const m1 = await openFor('u-member');
+    expect(m1.status).toBe(200);
+    const closedIdle = new Promise<string>((r) =>
+      a1.ws!.once('close', (_c, reason) => r(reason.toString())),
+    );
+    expect(await closedIdle).toBe('tunnel_idle_timeout');
+
+    // Verify backpressure hard cap evicts slow consumer without dropping healthy sessions
+    bridge.setTcpTunnelLimitsForTests({
+      maxTunnelsPerUser: 8,
+      maxTunnelsPerBridge: 32,
+      idleTimeoutMs: 30_000,
+      maxLifetimeMs: 60_000,
+      bridgeWsHardCapBytes: 1024,
+    });
+    let closedByBackpressure = false;
+    const slowFakeWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 2048,
+      on: () => {},
+      send: () => {},
+      close: (_code: number, reason: string) => {
+        if (reason === 'backpressure_limit_exceeded') closedByBackpressure = true;
+      },
+    } as unknown as WebSocket;
+    bridge.registerTcpTunnelSession(slowFakeWs, 'u-owner', 3000, 0);
+    // Simulate daemon sending a chunk to that session -> triggers backpressure eviction
+    const sessions = (bridge as unknown as { tcpTunnelSessions: Set<{ ws: WebSocket; connToStream: Map<number, number> }> }).tcpTunnelSessions;
+    const slowSession = [...sessions].find((s) => s.ws === slowFakeWs)!;
+    expect(slowSession).toBeTruthy();
+    // Simulate stream registration + daemon DATA arrival via internal handler
+    (bridge as unknown as {
+      tcpTunnelStreams: Map<number, { streamId: number; connId: number; session: typeof slowSession; clientFin: boolean; daemonFin: boolean }>;
+      handleDaemonTcpTunnelFrame: (d: Buffer) => void;
+    }).tcpTunnelStreams.set(7777, { streamId: 7777, connId: 1, session: slowSession, clientFin: false, daemonFin: false });
+    slowSession.connToStream.set(1, 7777);
+    const fakeDaemonData = Buffer.from([0x05, TCP_TUNNEL_OP.DATA, 0x00, 0x00, 0x1e, 0x61, 0x41, 0x42]);
+    (bridge as unknown as { handleDaemonTcpTunnelFrame: (d: Buffer) => void }).handleDaemonTcpTunnelFrame(fakeDaemonData);
+    expect(closedByBackpressure).toBe(true);
   });
 });

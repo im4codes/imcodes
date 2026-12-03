@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { h } from 'preact';
 
 vi.mock('react-i18next', () => ({
@@ -43,30 +43,44 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('opens loopback tunnel on PC App, renders 127.0.0.1 iframe, reuses on path refresh, and closes on Close & unmount', async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(
+  it('opens loopback tunnel, mints fresh ticket on Refresh, recovers after unsolicited tunnel drop, and invalidates previous port on change', async () => {
+    let ticketSeq = 0;
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      ticketSeq += 1;
+      const body = init?.body ? JSON.parse(String(init.body)) as { port: number } : { port: 3000 };
+      return new Response(
         JSON.stringify({
           ok: true,
-          ticket: 't-pc-1',
+          ticket: `t-pc-${ticketSeq}`,
           serverId: 'srv-1',
-          port: 3000,
+          port: body.port,
           wsPath: '/api/server/srv-1/tcp-tunnel',
           expiresAt: Date.now() + 60_000,
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+      );
+    });
     vi.stubGlobal('fetch', fetchMock);
 
-    const openMock = vi.fn(async () => ({ tunnelId: 'tun-1', localPort: 45123 }));
+    let tunnelSeq = 0;
+    const closedListeners = new Set<(ev: { tunnelId: string; reason?: string }) => void>();
+    const openMock = vi.fn(async () => {
+      tunnelSeq += 1;
+      return { tunnelId: `tun-${tunnelSeq}`, localPort: 45120 + tunnelSeq };
+    });
     const closeMock = vi.fn(async () => true);
+    const navigateMock = vi.fn(async () => true);
     (window as unknown as { __IMCODES_PC_APP__: unknown }).__IMCODES_PC_APP__ = {
       isElectron: true,
       localTunnel: {
         open: openMock,
         close: closeMock,
         closeAll: vi.fn(async () => true),
+        navigate: navigateMock,
+        subscribeClosed: (fn: (ev: { tunnelId: string; reason?: string }) => void) => {
+          closedListeners.add(fn);
+          return () => closedListeners.delete(fn);
+        },
       },
     };
 
@@ -74,7 +88,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     configure('https://app.im.codes');
     const { LocalWebPreviewPanel } = await import('../src/components/LocalWebPreviewPanel.js');
 
-    const { container, getByText, unmount } = render(
+    const { container, getByText, rerender, unmount } = render(
       h(LocalWebPreviewPanel as never, { serverId: 'srv-1', port: 3000, path: '/app' }),
     );
 
@@ -84,33 +98,54 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     expect(openMock).toHaveBeenCalledWith({
       wsUrl: 'wss://app.im.codes/api/server/srv-1/tcp-tunnel?ticket=t-pc-1',
     });
+    expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:45121/app');
 
-    const iframe = container.querySelector('iframe') as HTMLIFrameElement;
-    expect(iframe).toBeTruthy();
-    expect(iframe.src).toBe('http://127.0.0.1:45123/app');
-    expect(container.textContent).toContain('http://127.0.0.1:45123/app');
-
-    // Refresh reuses open tunnel without re-calling ticket/open
+    // Refresh closes previous tunnel, mints fresh ticket, and opens new tunnel (never reuses dead port)
     fireEvent.click(getByText('localWebPreview.refresh'));
-    expect(openMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(openMock).toHaveBeenCalledTimes(2);
+    });
+    expect(closeMock).toHaveBeenCalledWith({ tunnelId: 'tun-1' });
+    expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:45122/app');
+
+    // Unsolicited WS tunnel drop clears dead iframe, displays error, and Refresh recovers cleanly
+    await act(async () => {
+      for (const fn of closedListeners) fn({ tunnelId: 'tun-2', reason: 'tunnel_ws_closed' });
+    });
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.textContent).toContain('localWebPreview.openFailed');
+
+    fireEvent.click(getByText('localWebPreview.refresh'));
+    await waitFor(() => {
+      expect(openMock).toHaveBeenCalledTimes(3);
+    });
+    expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:45123/app');
+
+    // Committed port prop change closes previous tunnel immediately and opens new port
+    rerender(h(LocalWebPreviewPanel as never, { serverId: 'srv-1', port: 8080, path: '/app' }));
+    await waitFor(() => {
+      expect(closeMock).toHaveBeenCalledWith({ tunnelId: 'tun-3' });
+      expect(openMock).toHaveBeenCalledTimes(4);
+    });
+    const lastTicketCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]!;
+    expect(JSON.parse(String((lastTicketCall[1] as RequestInit).body))).toEqual({ port: 8080 });
+    expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:45124/app');
 
     // Close button closes tunnel
     fireEvent.click(getByText('localWebPreview.closePreview'));
     await waitFor(() => {
-      expect(closeMock).toHaveBeenCalledWith({ tunnelId: 'tun-1' });
+      expect(closeMock).toHaveBeenCalledWith({ tunnelId: 'tun-4' });
     });
     expect(container.querySelector('iframe')).toBeNull();
 
     // Opening again then unmounting also closes tunnel
-    openMock.mockResolvedValueOnce({ tunnelId: 'tun-2', localPort: 45124 });
     fireEvent.click(getByText('localWebPreview.open'));
     await waitFor(() => {
-      expect(openMock).toHaveBeenCalledTimes(2);
+      expect(openMock).toHaveBeenCalledTimes(5);
     });
     unmount();
     await waitFor(() => {
-      expect(closeMock).toHaveBeenCalledWith({ tunnelId: 'tun-2' });
+      expect(closeMock).toHaveBeenCalledWith({ tunnelId: 'tun-5' });
     });
   });
 

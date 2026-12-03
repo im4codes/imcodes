@@ -61,6 +61,8 @@ export const ALLOWED_WEB_PERMISSIONS = new Set<string>([
   'fullscreen',
   'keyboardLock',
   'notifications',
+  'loopback-network',
+  'local-network-access',
 ]);
 
 function parseHttpOrigin(rawUrl: string): { protocol: 'http:' | 'https:'; origin: string } | null {

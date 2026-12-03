@@ -54,6 +54,8 @@ const TCP_TUNNEL_CHANNELS = {
   open: 'imcodes:pc-tcp-tunnel:open',
   close: 'imcodes:pc-tcp-tunnel:close',
   closeAll: 'imcodes:pc-tcp-tunnel:close-all',
+  navigate: 'imcodes:pc-tcp-tunnel:navigate',
+  closedEvent: 'imcodes:pc-tcp-tunnel:closed',
 } as const;
 
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
@@ -171,6 +173,20 @@ if (isHttpContext) {
       ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.close, options ?? {}),
     closeAll: () =>
       ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.closeAll),
+    navigate: (options: { tunnelId: string; delta: -1 | 1 }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.navigate, options ?? {}),
+    subscribeClosed: (listener: (event: { tunnelId: string; reason?: string }) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        if (payload && typeof payload === 'object') {
+          listener(payload as { tunnelId: string; reason?: string });
+        }
+      };
+      ipcRenderer.on(TCP_TUNNEL_CHANNELS.closedEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(TCP_TUNNEL_CHANNELS.closedEvent, handler);
+      };
+    },
   });
 
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'

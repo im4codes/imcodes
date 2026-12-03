@@ -3,7 +3,10 @@ import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import {
+  TCP_TUNNEL_CLOSE_ABORT,
   TCP_TUNNEL_OP,
+  isTcpTunnelAbortClose,
+  packDaemonTcpTunnelCloseAbortFrame,
   packDaemonTcpTunnelFrame,
   packDaemonTcpTunnelOpenFrame,
   parseDaemonTcpTunnelFrame,
@@ -89,14 +92,25 @@ describe('daemon tcp-tunnel-relay', () => {
     }
   });
 
-  it('ignores non-0x05 binary frames', () => {
+  it('ignores non-0x05 binary frames and replies PONG to daemon PING', () => {
     const fake = createFakeLink();
     const handled = handleTcpTunnelBinaryFrame(Buffer.from([0x01, 0, 1, 2, 3]), fake.link);
     expect(handled).toBe(false);
     expect(fake.frames).toHaveLength(0);
+
+    const pingHandled = handleTcpTunnelBinaryFrame(
+      Buffer.from(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PING)),
+      fake.link,
+    );
+    expect(pingHandled).toBe(true);
+    expect(fake.frames).toHaveLength(1);
+    expect(fake.frames[0]!.op).toBe(TCP_TUNNEL_OP.PONG);
+    expect(fake.frames[0]!.streamId).toBe(0);
+    expect(fake.rawFrames[0]![0]).toBe(0x05);
+    expect(fake.rawFrames[0]![1]).toBe(TCP_TUNNEL_OP.PONG);
   });
 
-  it('relays raw TCP bytes to 127.0.0.1 and closes cleanly', async () => {
+  it('emits OPENED on connect, relays raw TCP bytes to 127.0.0.1, and cleans up on half-close completion', async () => {
     const serverChunks: Buffer[] = [];
     let serverClosed = false;
     const echoServer = net.createServer((socket) => {
@@ -119,6 +133,8 @@ describe('daemon tcp-tunnel-relay', () => {
 
     const open = packDaemonTcpTunnelOpenFrame(11, port);
     expect(handleTcpTunnelBinaryFrame(Buffer.from(open), fake.link)).toBe(true);
+    const opened = await fake.waitForFrame((f) => f.streamId === 11 && f.op === TCP_TUNNEL_OP.OPENED);
+    expect(opened.payload.byteLength).toBe(0);
 
     const payload = Buffer.from('hello loopback');
     const data = packDaemonTcpTunnelFrame(11, TCP_TUNNEL_OP.DATA, payload);
@@ -130,8 +146,71 @@ describe('daemon tcp-tunnel-relay', () => {
 
     const close = packDaemonTcpTunnelFrame(11, TCP_TUNNEL_OP.CLOSE);
     expect(handleTcpTunnelBinaryFrame(Buffer.from(close), fake.link)).toBe(true);
-    await new Promise((r) => setTimeout(r, 50));
+    await fake.waitForFrame((f) => f.streamId === 11 && f.op === TCP_TUNNEL_OP.CLOSE);
+    await new Promise((r) => setTimeout(r, 30));
     expect(serverClosed).toBe(true);
+    expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
+  });
+
+  it('preserves full TCP half-close (EOF) response written by target server after reading EOF', async () => {
+    const receivedParts: Buffer[] = [];
+    const eofServer = net.createServer({ allowHalfOpen: true }, (socket) => {
+      socket.on('data', (chunk) => {
+        receivedParts.push(chunk);
+      });
+      socket.on('end', () => {
+        const req = Buffer.concat(receivedParts).toString('utf8');
+        setTimeout(() => {
+          socket.write(`ACK_AFTER_EOF:${req}`);
+          socket.end();
+        }, 40);
+      });
+    });
+
+    await new Promise<void>((resolve) => eofServer.listen(0, '127.0.0.1', resolve));
+    const port = (eofServer.address() as net.AddressInfo).port;
+    const fake = createFakeLink();
+    cleanups.push(async () => {
+      cleanupTcpTunnelsForLink(fake.link);
+      await new Promise<void>((resolve) => eofServer.close(() => resolve()));
+    });
+
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(15, port)), fake.link);
+    await fake.waitForFrame((f) => f.streamId === 15 && f.op === TCP_TUNNEL_OP.OPENED);
+
+    handleTcpTunnelBinaryFrame(
+      Buffer.from(packDaemonTcpTunnelFrame(15, TCP_TUNNEL_OP.DATA, Buffer.from('req-body'))),
+      fake.link,
+    );
+    // Client sends orderly FIN (empty CLOSE payload) immediately after writing request.
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelFrame(15, TCP_TUNNEL_OP.CLOSE)), fake.link);
+
+    const dataReply = await fake.waitForFrame((f) => f.streamId === 15 && f.op === TCP_TUNNEL_OP.DATA);
+    expect(Buffer.from(dataReply.payload).toString('utf8')).toBe('ACK_AFTER_EOF:req-body');
+
+    const finReply = await fake.waitForFrame((f) => f.streamId === 15 && f.op === TCP_TUNNEL_OP.CLOSE);
+    expect(isTcpTunnelAbortClose(finReply.payload)).toBe(false);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
+  });
+
+  it('destroys socket immediately on CLOSE ABORT without waiting for target EOF', async () => {
+    const heldSockets: net.Socket[] = [];
+    const holdServer = net.createServer({ allowHalfOpen: true }, (s) => heldSockets.push(s));
+    await new Promise<void>((resolve) => holdServer.listen(0, '127.0.0.1', resolve));
+    const holdPort = (holdServer.address() as net.AddressInfo).port;
+    const fake = createFakeLink();
+    cleanups.push(async () => {
+      cleanupTcpTunnelsForLink(fake.link);
+      for (const s of heldSockets) s.destroy();
+      await new Promise<void>((resolve) => holdServer.close(() => resolve()));
+    });
+
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(16, holdPort)), fake.link);
+    await fake.waitForFrame((f) => f.streamId === 16 && f.op === TCP_TUNNEL_OP.OPENED);
+    expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(1);
+
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelCloseAbortFrame(16)), fake.link);
     expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
   });
 
@@ -167,6 +246,7 @@ describe('daemon tcp-tunnel-relay', () => {
 
     // 1. Raw HTTP request over stream 21
     handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(21, port)), fake.link);
+    await fake.waitForFrame((f) => f.streamId === 21 && f.op === TCP_TUNNEL_OP.OPENED);
     handleTcpTunnelBinaryFrame(
       Buffer.from(
         packDaemonTcpTunnelFrame(
@@ -190,6 +270,7 @@ describe('daemon tcp-tunnel-relay', () => {
 
     // 2. Raw WebSocket handshake + frame over stream 22
     handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(22, port)), fake.link);
+    await fake.waitForFrame((f) => f.streamId === 22 && f.op === TCP_TUNNEL_OP.OPENED);
     handleTcpTunnelBinaryFrame(
       Buffer.from(
         packDaemonTcpTunnelFrame(
@@ -209,8 +290,7 @@ describe('daemon tcp-tunnel-relay', () => {
     expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
   });
 
-  it('sends CLOSE when loopback port refuses connections and cleans up on disconnect', async () => {
-    // Allocate then immediately close an ephemeral port so connect refuses deterministically.
+  it('sends abort CLOSE when loopback port refuses connections and cleans up on disconnect', async () => {
     const probe = net.createServer();
     await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
     const closedPort = (probe.address() as net.AddressInfo).port;
@@ -222,6 +302,7 @@ describe('daemon tcp-tunnel-relay', () => {
     handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(31, closedPort)), fake.link);
     const closeFrame = await fake.waitForFrame((f) => f.streamId === 31 && f.op === TCP_TUNNEL_OP.CLOSE);
     expect(closeFrame.op).toBe(TCP_TUNNEL_OP.CLOSE);
+    expect(Array.from(closeFrame.payload)).toEqual([TCP_TUNNEL_CLOSE_ABORT]);
     expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
 
     // Also verify cleanupTcpTunnelsForLink destroys live streams.
@@ -235,7 +316,7 @@ describe('daemon tcp-tunnel-relay', () => {
     });
 
     handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(32, holdPort)), fake.link);
-    await new Promise((r) => setTimeout(r, 40));
+    await fake.waitForFrame((f) => f.streamId === 32 && f.op === TCP_TUNNEL_OP.OPENED);
     expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(1);
     cleanupTcpTunnelsForLink(fake.link);
     expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);

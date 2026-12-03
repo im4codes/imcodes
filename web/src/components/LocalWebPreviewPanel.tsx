@@ -10,7 +10,9 @@ import { parseTcpTunnelPort } from '@shared/local-tcp-tunnel.js';
 import {
   closeLocalTcpTunnel,
   isLocalTcpTunnelSupported,
+  navigateLocalTcpTunnel,
   openLocalTcpTunnel,
+  subscribeLocalTcpTunnelClosed,
   type OpenedLocalTcpTunnel,
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
@@ -168,6 +170,8 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
 
 export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Props) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
   const tunnelSupported = isLocalTcpTunnelSupported();
 
   const portHistory = useLocalPreviewInputHistory(LOCAL_PORT_HISTORY_KEY, normalizePortForHistory, LOCAL_PORT_KEY);
@@ -186,6 +190,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
 
   const requestSeqRef = useRef(0);
   const currentPreviewRef = useRef<ActivePreview | null>(null);
+  const inFlightPortRef = useRef<number | null>(null);
   const autoOpenAttemptedRef = useRef(false);
   const mountedRef = useRef(true);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -198,7 +203,26 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
   }, []);
 
   useEffect(() => {
-    if (port !== undefined) setPortText(String(port));
+    if (port === undefined) return;
+    const nextPortText = String(port);
+    setPortText(nextPortText);
+    const nextNum = parsePort(nextPortText);
+    const active = currentPreviewRef.current;
+    const portChanged = (active && nextNum !== active.targetPort)
+      || (inFlightPortRef.current !== null && nextNum !== inFlightPortRef.current);
+    if (portChanged) {
+      requestSeqRef.current += 1;
+      inFlightPortRef.current = null;
+      currentPreviewRef.current = null;
+      setPreview(null);
+      setIframeLoaded(false);
+      setLoading(false);
+      setError(null);
+      autoOpenAttemptedRef.current = false;
+      if (active) {
+        void closeLocalTcpTunnel(active).catch(() => {});
+      }
+    }
   }, [port]);
 
   useEffect(() => {
@@ -218,6 +242,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
   const closePreview = useCallback(async (previewToClose: ActivePreview | null = currentPreviewRef.current) => {
     const next = previewToClose;
     requestSeqRef.current += 1;
+    inFlightPortRef.current = null;
     currentPreviewRef.current = null;
     setPreview(null);
     setIframeLoaded(false);
@@ -235,11 +260,11 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
     if (!tunnelSupported) return null;
     const portNum = parsePort(portText);
     if (!serverId) {
-      setError(t('localWebPreview.noServer'));
+      setError(tRef.current('localWebPreview.noServer'));
       return null;
     }
     if (portNum === null) {
-      setError(t('localWebPreview.invalidPort'));
+      setError(tRef.current('localWebPreview.invalidPort'));
       return null;
     }
 
@@ -255,17 +280,17 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       commitPath(pathText);
       return updated;
     }
-    if (existing && existing.targetPort === portNum && forceRefresh) {
-      const nextUrl = `http://127.0.0.1:${existing.localPort}${normalizedPath}`;
-      const updated: ActivePreview = { ...existing, previewUrl: nextUrl };
-      currentPreviewRef.current = updated;
-      setPreview(updated);
+
+    // Invalidate & close any stale/previous-port or refreshing tunnel before minting a fresh ticket.
+    if (existing) {
+      currentPreviewRef.current = null;
+      setPreview(null);
       setIframeLoaded(false);
-      setReloadNonce((n) => n + 1);
-      return updated;
+      void closeLocalTcpTunnel(existing).catch(() => {});
     }
 
     const seq = ++requestSeqRef.current;
+    inFlightPortRef.current = portNum;
     setLoading(true);
     setError(null);
 
@@ -290,6 +315,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       };
       const previous = currentPreviewRef.current;
       currentPreviewRef.current = nextPreview;
+      inFlightPortRef.current = null;
       setPreview(nextPreview);
       setIframeLoaded(false);
       setReloadNonce((n) => n + 1);
@@ -304,16 +330,18 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       return nextPreview;
     } catch (err) {
       if (seq === requestSeqRef.current && mountedRef.current) {
-        const message = err instanceof Error && err.message ? err.message : t('localWebPreview.openFailed');
+        inFlightPortRef.current = null;
+        const message = err instanceof Error && err.message ? err.message : tRef.current('localWebPreview.openFailed');
         setError(message);
       }
       return null;
     } finally {
       if (seq === requestSeqRef.current && mountedRef.current) {
+        inFlightPortRef.current = null;
         setLoading(false);
       }
     }
-  }, [tunnelSupported, normalizedPath, pathText, portText, serverId, t, commitPort, commitPath]);
+  }, [tunnelSupported, normalizedPath, pathText, portText, serverId, commitPort, commitPath]);
 
   const handleSubmit = useCallback((e: Event) => {
     e.preventDefault();
@@ -338,15 +366,41 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
   }, [closePreview]);
 
   const navigateHistory = useCallback((delta: -1 | 1) => {
-    try {
-      iframeRef.current?.contentWindow?.history.go(delta);
-    } catch {
-      // Cross-origin 127.0.0.1 loopback frame restricts history traversal in browser contexts.
-    }
+    const active = currentPreviewRef.current;
+    if (!active) return;
+    void (async () => {
+      const handledByHost = await navigateLocalTcpTunnel({
+        tunnelId: active.tunnelId,
+        transport: active.transport,
+        delta,
+      });
+      if (handledByHost) return;
+      try {
+        iframeRef.current?.contentWindow?.history.go(delta);
+      } catch {
+        // Cross-origin 127.0.0.1 loopback frame restricts direct contentWindow history traversal.
+      }
+    })();
   }, []);
 
   useEffect(() => {
+    if (!tunnelSupported) return;
+    return subscribeLocalTcpTunnelClosed((ev) => {
+      const active = currentPreviewRef.current;
+      if (!active || active.tunnelId !== ev.tunnelId || !mountedRef.current) return;
+      requestSeqRef.current += 1;
+      inFlightPortRef.current = null;
+      currentPreviewRef.current = null;
+      setPreview(null);
+      setIframeLoaded(false);
+      setLoading(false);
+      setError(tRef.current('localWebPreview.openFailed'));
+    });
+  }, [tunnelSupported]);
+
+  useEffect(() => {
     requestSeqRef.current += 1;
+    inFlightPortRef.current = null;
     const prev = currentPreviewRef.current;
     currentPreviewRef.current = null;
     setPreview(null);
@@ -367,10 +421,11 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
 
   useEffect(() => {
     if (!tunnelSupported || autoOpenAttemptedRef.current) return;
+    if (port !== undefined && parsePort(String(port)) !== parsedPort) return;
     autoOpenAttemptedRef.current = true;
     if (!isReady) return;
     void openPreview();
-  }, [tunnelSupported, isReady, openPreview]);
+  }, [tunnelSupported, isReady, openPreview, port, parsedPort]);
 
   if (!tunnelSupported) {
     return (

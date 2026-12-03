@@ -237,10 +237,13 @@ export type PcAppVoiceEvent =
 
 export interface PcAppIpcFrameLike {
   url?: string;
+  origin?: string;
   detached?: boolean;
   parent?: PcAppIpcFrameLike | null;
   top?: PcAppIpcFrameLike | null;
+  framesInSubtree?: readonly PcAppIpcFrameLike[];
   isDestroyed?: () => boolean;
+  executeJavaScript?: (code: string, userGesture?: boolean) => Promise<unknown>;
 }
 
 export interface PcAppIpcInvokeEventLike {

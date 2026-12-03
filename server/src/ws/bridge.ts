@@ -27,6 +27,7 @@ import {
  */
 
 import { ACCOUNT_WS_CLOSE_CODE, USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
+import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { buildCronExecutionResultUpdate } from '../cron/execution-result.js';
 import {
   CONTROLLED_NODE_ACK_SERVER_URLS_FIELD,
@@ -370,13 +371,16 @@ import {
   TCP_TUNNEL_DAEMON_MAGIC,
   TCP_TUNNEL_LIMITS,
   TCP_TUNNEL_OP,
+  isTcpTunnelAbortClose,
+  packClientTcpTunnelCloseAbortFrame,
   packClientTcpTunnelFrame,
+  packDaemonTcpTunnelCloseAbortFrame,
   packDaemonTcpTunnelFrame,
   packDaemonTcpTunnelOpenFrame,
   parseClientTcpTunnelFrame,
   parseDaemonTcpTunnelFrame,
 } from '../../../shared/local-tcp-tunnel.js';
-import { resolveServerMemberAccessOrShareDeny } from '../routes/share-http-auth.js';
+import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
 import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, createSubSession, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment } from '../db/queries.js';
@@ -1446,11 +1450,27 @@ interface SessionGroupCloneCachedEvent {
   createdAt: number;
 }
 
+interface TcpTunnelRuntimeLimits {
+  maxTunnelsPerUser: number;
+  maxTunnelsPerBridge: number;
+  idleTimeoutMs: number;
+  maxLifetimeMs: number;
+  bridgeWsHighWaterBytes: number;
+  bridgeWsHardCapBytes: number;
+}
+
 interface TcpTunnelSessionState {
   ws: WebSocket;
   userId: string;
   port: number;
   sessionEpoch: number;
+  daemonGeneration: number;
+  createdAt: number;
+  lastActivityAt: number;
+  closed: boolean;
+  pausedUplink: boolean;
+  uplinkDrainTimer: ReturnType<typeof setTimeout> | null;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
   connToStream: Map<number, number>;
 }
 
@@ -1458,6 +1478,8 @@ interface TcpTunnelStreamState {
   streamId: number;
   connId: number;
   session: TcpTunnelSessionState;
+  clientFin: boolean;
+  daemonFin: boolean;
 }
 
 type PendingHttpTimelineRequest = {
@@ -3161,6 +3183,7 @@ export class WsBridge {
   private readonly tcpTunnelSessions = new Set<TcpTunnelSessionState>();
   private readonly tcpTunnelStreams = new Map<number, TcpTunnelStreamState>();
   private nextTcpTunnelStreamId = 1;
+  private tcpTunnelLimitsOverride: Partial<TcpTunnelRuntimeLimits> | null = null;
 
   /**
    * Per-session subscription reference counts derived from browser sockets.
@@ -6248,6 +6271,7 @@ export class WsBridge {
       this.rejectAllPendingFileTransfers('daemon_disconnected');
       defaultPortForwardRouter.onDaemonDisconnected(this.serverId, replacedGeneration);
       revokeAllTurnAuthorityGrantsForServer(this.serverId);
+      this.closeAllTcpTunnels(1001, 'daemon_replaced');
       try { this.daemonWs.close(1001, 'replaced'); } catch { /* ignore */ }
     }
     this.daemonWs = ws;
@@ -6519,6 +6543,9 @@ export class WsBridge {
         // in the auth frame is IGNORED (10.2). A controlled node's WS is only a
         // presence/heartbeat + MACHINE_EXEC_RESULT surface.
         this.daemonNodeRole = server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL;
+        if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+          this.closeAllTcpTunnels(1008, 'controlled_node_denied');
+        }
         this.daemonOwnerUserId = typeof server.user_id === 'string' ? server.user_id : null;
         this.lastUserIdentityPublishAttemptPushed = 0;
         this.serverName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
@@ -14567,7 +14594,18 @@ export class WsBridge {
    */
   collectLiveUserIds(into: Set<string>): void {
     for (const userId of this.browserUserIds.values()) into.add(userId);
+    for (const session of this.tcpTunnelSessions) into.add(session.userId);
     if (this.daemonWs && this.daemonOwnerUserId) into.add(this.daemonOwnerUserId);
+  }
+
+  closeTcpTunnelsForUsers(userIds: ReadonlySet<string>, code: number, reason: string): number {
+    let closed = 0;
+    for (const session of [...this.tcpTunnelSessions]) {
+      if (!userIds.has(session.userId)) continue;
+      closed += 1;
+      this.closeTcpTunnelSession(session, code, reason);
+    }
+    return closed;
   }
 
   /**
@@ -14632,6 +14670,7 @@ export class WsBridge {
       // Production WebSocket close is asynchronous. Drain request waiters before
       // clearing the socket identity, or the guarded close handler cannot do it.
       this.rejectAllPendingFileTransfers('daemon_disconnected');
+      this.closeAllTcpTunnels(close.code, close.reason);
       try { this.daemonWs.close(close.code, close.reason); } catch { /* ignore */ }
       this.daemonWs = null;
       this.authenticated = false;
@@ -16196,6 +16235,39 @@ export class WsBridge {
 
   // ── L4 TCP Tunnel Multiplexer ──────────────────────────────────────────────
 
+  private getTcpTunnelLimits(): TcpTunnelRuntimeLimits {
+    return {
+      maxTunnelsPerUser: this.tcpTunnelLimitsOverride?.maxTunnelsPerUser ?? TCP_TUNNEL_LIMITS.MAX_TUNNELS_PER_USER_PER_BRIDGE,
+      maxTunnelsPerBridge: this.tcpTunnelLimitsOverride?.maxTunnelsPerBridge ?? TCP_TUNNEL_LIMITS.MAX_TUNNELS_PER_BRIDGE,
+      idleTimeoutMs: this.tcpTunnelLimitsOverride?.idleTimeoutMs ?? TCP_TUNNEL_LIMITS.IDLE_TIMEOUT_MS,
+      maxLifetimeMs: this.tcpTunnelLimitsOverride?.maxLifetimeMs ?? TCP_TUNNEL_LIMITS.MAX_LIFETIME_MS,
+      bridgeWsHighWaterBytes: this.tcpTunnelLimitsOverride?.bridgeWsHighWaterBytes ?? TCP_TUNNEL_LIMITS.MAX_BRIDGE_WS_BUFFERED_BYTES,
+      bridgeWsHardCapBytes: this.tcpTunnelLimitsOverride?.bridgeWsHardCapBytes ?? TCP_TUNNEL_LIMITS.MAX_BRIDGE_WS_HARD_CAP_BYTES,
+    };
+  }
+
+  setTcpTunnelLimitsForTests(limits: Partial<TcpTunnelRuntimeLimits> | null): void {
+    this.tcpTunnelLimitsOverride = limits ? { ...limits } : null;
+  }
+
+  isControlledNode(): boolean {
+    return this.daemonNodeRole === NODE_ROLE.CONTROLLED;
+  }
+
+  getActiveTcpTunnelCountForUser(userId: string): number {
+    let count = 0;
+    for (const session of this.tcpTunnelSessions) {
+      if (!session.closed && session.userId === userId) count += 1;
+    }
+    return count;
+  }
+
+  hasTcpTunnelCapacity(userId: string): boolean {
+    const limits = this.getTcpTunnelLimits();
+    if (this.tcpTunnelSessions.size >= limits.maxTunnelsPerBridge) return false;
+    return this.getActiveTcpTunnelCountForUser(userId) < limits.maxTunnelsPerUser;
+  }
+
   private allocateTcpTunnelStreamId(): number {
     for (let attempts = 0; attempts < 1024; attempts++) {
       const id = this.nextTcpTunnelStreamId;
@@ -16205,8 +16277,11 @@ export class WsBridge {
     return 0;
   }
 
-  private sendDaemonTcpFrame(frame: Uint8Array): boolean {
+  private sendDaemonTcpFrame(frame: Uint8Array, expectedGeneration?: number): boolean {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) {
       return false;
     }
     try {
@@ -16218,6 +16293,74 @@ export class WsBridge {
     }
   }
 
+  private armTcpTunnelSessionExpiryTimer(session: TcpTunnelSessionState): void {
+    if (session.expiryTimer) {
+      clearTimeout(session.expiryTimer);
+      session.expiryTimer = null;
+    }
+    if (session.closed) return;
+    const limits = this.getTcpTunnelLimits();
+    const now = Date.now();
+    const idleDeadline = session.lastActivityAt + limits.idleTimeoutMs;
+    const lifeDeadline = session.createdAt + limits.maxLifetimeMs;
+    const nextDeadline = Math.min(idleDeadline, lifeDeadline);
+    const delayMs = Math.max(1, nextDeadline - now);
+    const reason = lifeDeadline <= idleDeadline ? 'tunnel_max_lifetime' : 'tunnel_idle_timeout';
+    const timer = setTimeout(() => {
+      session.expiryTimer = null;
+      if (session.closed) return;
+      const current = Date.now();
+      const latestLimits = this.getTcpTunnelLimits();
+      if (current - session.createdAt >= latestLimits.maxLifetimeMs) {
+        this.closeTcpTunnelSession(session, 1000, 'tunnel_max_lifetime');
+        return;
+      }
+      if (current - session.lastActivityAt >= latestLimits.idleTimeoutMs) {
+        this.closeTcpTunnelSession(session, 1000, reason);
+        return;
+      }
+      this.armTcpTunnelSessionExpiryTimer(session);
+    }, delayMs);
+    timer.unref?.();
+    session.expiryTimer = timer;
+  }
+
+  private scheduleTcpTunnelUplinkResume(session: TcpTunnelSessionState): void {
+    if (session.closed || session.uplinkDrainTimer) return;
+    const timer = setTimeout(() => {
+      session.uplinkDrainTimer = null;
+      if (session.closed) return;
+      const limits = this.getTcpTunnelLimits();
+      const resumeAt = Math.floor(limits.bridgeWsHighWaterBytes / 2);
+      const daemonBuffered = this.daemonWs && typeof this.daemonWs.bufferedAmount === 'number'
+        ? this.daemonWs.bufferedAmount
+        : 0;
+      if (daemonBuffered < resumeAt) {
+        session.pausedUplink = false;
+        try {
+          (session.ws as { resume?: () => void }).resume?.();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.scheduleTcpTunnelUplinkResume(session);
+    }, 20);
+    timer.unref?.();
+    session.uplinkDrainTimer = timer;
+  }
+
+  private isSessionActiveForCurrentDaemon(session: TcpTunnelSessionState): boolean {
+    return (
+      !session.closed
+      && this.tcpTunnelSessions.has(session)
+      && session.ws.readyState === WebSocket.OPEN
+      && this.isDaemonConnected()
+      && this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+      && session.daemonGeneration === this.daemonGeneration
+    );
+  }
+
   registerTcpTunnelSession(
     ws: WebSocket,
     userId: string,
@@ -16226,16 +16369,61 @@ export class WsBridge {
     db?: Database,
   ): void {
     if (db && !this.db) this.db = db;
+    if (!this.isDaemonConnected()) {
+      try { ws.close(1001, 'daemon_disconnected'); } catch { /* ignore */ }
+      return;
+    }
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      try { ws.close(1008, 'controlled_node_denied'); } catch { /* ignore */ }
+      return;
+    }
+    if (!this.hasTcpTunnelCapacity(userId)) {
+      try { ws.close(1008, 'tunnel_limit_exceeded'); } catch { /* ignore */ }
+      return;
+    }
+
+    const now = Date.now();
     const session: TcpTunnelSessionState = {
       ws,
       userId,
       port,
       sessionEpoch,
+      daemonGeneration: this.daemonGeneration,
+      createdAt: now,
+      lastActivityAt: now,
+      closed: false,
+      pausedUplink: false,
+      uplinkDrainTimer: null,
+      expiryTimer: null,
       connToStream: new Map(),
     };
     this.tcpTunnelSessions.add(session);
+    this.armTcpTunnelSessionExpiryTimer(session);
 
     ws.on('message', (data: RawData, isBinary: boolean) => {
+      if (session.closed || !this.tcpTunnelSessions.has(session) || session.ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      if (!this.isDaemonConnected() || session.daemonGeneration !== this.daemonGeneration) {
+        this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
+        return;
+      }
+      if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+        this.closeTcpTunnelSession(session, 1008, 'controlled_node_denied');
+        return;
+      }
+
+      const limits = this.getTcpTunnelLimits();
+      const msgNow = Date.now();
+      if (msgNow - session.createdAt >= limits.maxLifetimeMs) {
+        this.closeTcpTunnelSession(session, 1000, 'tunnel_max_lifetime');
+        return;
+      }
+      session.lastActivityAt = msgNow;
+      if (!session.expiryTimer) {
+        this.armTcpTunnelSessionExpiryTimer(session);
+      }
+
       if (!isBinary) {
         this.closeTcpTunnelSession(session, 1008, 'binary_required');
         return;
@@ -16251,8 +16439,28 @@ export class WsBridge {
         return;
       }
 
+      if (parsed.op === TCP_TUNNEL_OP.PING) {
+        try {
+          if (ws.readyState === WebSocket.OPEN && !session.closed) {
+            ws.send(packClientTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG));
+          }
+        } catch {
+          this.cleanupTcpTunnelSession(session);
+        }
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.PONG) {
+        return;
+      }
+
+      if (parsed.op === TCP_TUNNEL_OP.OPENED) {
+        this.closeTcpTunnelSession(session, 1008, 'invalid_tunnel_op');
+        return;
+      }
+
       if (parsed.op === TCP_TUNNEL_OP.OPEN) {
-        if (!this.isDaemonConnected()) {
+        if (!this.isSessionActiveForCurrentDaemon(session)) {
           this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
           return;
         }
@@ -16264,8 +16472,8 @@ export class WsBridge {
           || this.tcpTunnelStreams.size >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_BRIDGE
         ) {
           try {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(packClientTcpTunnelFrame(parsed.connId, TCP_TUNNEL_OP.CLOSE));
+            if (ws.readyState === WebSocket.OPEN && !session.closed) {
+              ws.send(packClientTcpTunnelCloseAbortFrame(parsed.connId));
             }
           } catch {
             // ignore
@@ -16275,8 +16483,8 @@ export class WsBridge {
         const streamId = this.allocateTcpTunnelStreamId();
         if (streamId === 0) {
           try {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(packClientTcpTunnelFrame(parsed.connId, TCP_TUNNEL_OP.CLOSE));
+            if (ws.readyState === WebSocket.OPEN && !session.closed) {
+              ws.send(packClientTcpTunnelCloseAbortFrame(parsed.connId));
             }
           } catch {
             // ignore
@@ -16284,8 +16492,19 @@ export class WsBridge {
           return;
         }
         session.connToStream.set(parsed.connId, streamId);
-        this.tcpTunnelStreams.set(streamId, { streamId, connId: parsed.connId, session });
-        if (!this.sendDaemonTcpFrame(packDaemonTcpTunnelOpenFrame(streamId, session.port))) {
+        this.tcpTunnelStreams.set(streamId, {
+          streamId,
+          connId: parsed.connId,
+          session,
+          clientFin: false,
+          daemonFin: false,
+        });
+        if (
+          !this.sendDaemonTcpFrame(
+            packDaemonTcpTunnelOpenFrame(streamId, session.port),
+            session.daemonGeneration,
+          )
+        ) {
           session.connToStream.delete(parsed.connId);
           this.tcpTunnelStreams.delete(streamId);
           this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
@@ -16295,16 +16514,53 @@ export class WsBridge {
 
       const streamId = session.connToStream.get(parsed.connId);
       if (streamId === undefined) return;
+      const stream = this.tcpTunnelStreams.get(streamId);
+      if (!stream) return;
 
       if (parsed.op === TCP_TUNNEL_OP.DATA) {
-        this.sendDaemonTcpFrame(packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.DATA, parsed.payload));
+        if (stream.clientFin) return;
+        const daemonFrame = packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.DATA, parsed.payload);
+        const daemonBuffered = this.daemonWs && typeof this.daemonWs.bufferedAmount === 'number'
+          ? this.daemonWs.bufferedAmount
+          : 0;
+        if (daemonBuffered + daemonFrame.byteLength > limits.bridgeWsHardCapBytes) {
+          this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
+          return;
+        }
+        if (
+          daemonBuffered >= limits.bridgeWsHighWaterBytes
+          && !session.pausedUplink
+          && typeof (session.ws as { pause?: () => void }).pause === 'function'
+        ) {
+          session.pausedUplink = true;
+          try {
+            (session.ws as { pause?: () => void }).pause?.();
+          } catch {
+            // ignore
+          }
+          this.scheduleTcpTunnelUplinkResume(session);
+        }
+        this.sendDaemonTcpFrame(daemonFrame, session.daemonGeneration);
         return;
       }
 
       if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
-        session.connToStream.delete(parsed.connId);
-        this.tcpTunnelStreams.delete(streamId);
-        this.sendDaemonTcpFrame(packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE));
+        if (isTcpTunnelAbortClose(parsed.payload)) {
+          session.connToStream.delete(parsed.connId);
+          this.tcpTunnelStreams.delete(streamId);
+          this.sendDaemonTcpFrame(packDaemonTcpTunnelCloseAbortFrame(streamId), session.daemonGeneration);
+          return;
+        }
+        if (stream.clientFin) return;
+        stream.clientFin = true;
+        this.sendDaemonTcpFrame(
+          packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE),
+          session.daemonGeneration,
+        );
+        if (stream.daemonFin) {
+          session.connToStream.delete(parsed.connId);
+          this.tcpTunnelStreams.delete(streamId);
+        }
       }
     });
 
@@ -16320,40 +16576,112 @@ export class WsBridge {
   private handleDaemonTcpTunnelFrame(data: Buffer): void {
     const parsed = parseDaemonTcpTunnelFrame(data);
     if (!parsed) return;
+    if (parsed.op === TCP_TUNNEL_OP.PING) {
+      this.sendDaemonTcpFrame(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG), this.daemonGeneration);
+      return;
+    }
+    if (parsed.op === TCP_TUNNEL_OP.PONG || parsed.op === TCP_TUNNEL_OP.OPEN) {
+      return;
+    }
+
     const stream = this.tcpTunnelStreams.get(parsed.streamId);
     if (!stream) return;
+    const session = stream.session;
+    if (!this.isSessionActiveForCurrentDaemon(session)) {
+      return;
+    }
+
+    const limits = this.getTcpTunnelLimits();
+    const now = Date.now();
+    if (now - session.createdAt >= limits.maxLifetimeMs) {
+      this.closeTcpTunnelSession(session, 1000, 'tunnel_max_lifetime');
+      return;
+    }
+    session.lastActivityAt = now;
+    if (!session.expiryTimer) {
+      this.armTcpTunnelSessionExpiryTimer(session);
+    }
+
+    if (parsed.op === TCP_TUNNEL_OP.OPENED) {
+      try {
+        session.ws.send(packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.OPENED));
+      } catch {
+        this.cleanupTcpTunnelSession(session);
+      }
+      return;
+    }
 
     if (parsed.op === TCP_TUNNEL_OP.DATA) {
-      if (stream.session.ws.readyState === WebSocket.OPEN) {
-        try {
-          stream.session.ws.send(
-            packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.DATA, parsed.payload),
-          );
-        } catch {
-          this.cleanupTcpTunnelSession(stream.session);
-        }
+      if (stream.daemonFin) return;
+      const clientFrame = packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.DATA, parsed.payload);
+      const clientBuffered = typeof session.ws.bufferedAmount === 'number' ? session.ws.bufferedAmount : 0;
+      if (clientBuffered + clientFrame.byteLength > limits.bridgeWsHardCapBytes) {
+        this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
+        return;
+      }
+      try {
+        session.ws.send(clientFrame);
+      } catch {
+        this.cleanupTcpTunnelSession(session);
       }
       return;
     }
 
     if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
-      stream.session.connToStream.delete(stream.connId);
-      this.tcpTunnelStreams.delete(parsed.streamId);
-      if (stream.session.ws.readyState === WebSocket.OPEN) {
+      const isAbort = isTcpTunnelAbortClose(parsed.payload);
+      if (isAbort) {
+        session.connToStream.delete(stream.connId);
+        this.tcpTunnelStreams.delete(parsed.streamId);
         try {
-          stream.session.ws.send(packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.CLOSE));
+          session.ws.send(packClientTcpTunnelCloseAbortFrame(stream.connId));
         } catch {
           // ignore
         }
+        return;
+      }
+      if (stream.daemonFin) return;
+      stream.daemonFin = true;
+      if (stream.clientFin) {
+        session.connToStream.delete(stream.connId);
+        this.tcpTunnelStreams.delete(parsed.streamId);
+      }
+      try {
+        session.ws.send(packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.CLOSE));
+      } catch {
+        // ignore
       }
     }
   }
 
   private cleanupTcpTunnelSession(session: TcpTunnelSessionState): void {
-    if (!this.tcpTunnelSessions.delete(session)) return;
+    const wasRegistered = this.tcpTunnelSessions.delete(session);
+    if (session.closed && !wasRegistered) return;
+    session.closed = true;
+    if (session.uplinkDrainTimer) {
+      clearTimeout(session.uplinkDrainTimer);
+      session.uplinkDrainTimer = null;
+    }
+    if (session.expiryTimer) {
+      clearTimeout(session.expiryTimer);
+      session.expiryTimer = null;
+    }
+    if (session.pausedUplink) {
+      session.pausedUplink = false;
+      try {
+        (session.ws as { resume?: () => void }).resume?.();
+      } catch {
+        // ignore
+      }
+    }
+    const canNotifyDaemon =
+      this.isDaemonConnected()
+      && session.daemonGeneration === this.daemonGeneration
+      && this.daemonNodeRole !== NODE_ROLE.CONTROLLED;
     for (const [, streamId] of session.connToStream) {
       this.tcpTunnelStreams.delete(streamId);
-      this.sendDaemonTcpFrame(packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE));
+      if (canNotifyDaemon) {
+        this.sendDaemonTcpFrame(packDaemonTcpTunnelCloseAbortFrame(streamId), session.daemonGeneration);
+      }
     }
     session.connToStream.clear();
     this.maybeCleanup();
@@ -16374,40 +16702,55 @@ export class WsBridge {
     }
   }
 
-  private async revalidateTcpTunnelSessions(userId?: string, dbOverride?: Database): Promise<void> {
+  async revalidateTcpTunnelSessions(userId?: string, dbOverride?: Database): Promise<number> {
     const activeDb = dbOverride ?? this.db;
-    if (!activeDb) return;
-    const candidates = [...this.tcpTunnelSessions].filter((s) => !userId || s.userId === userId);
-    if (candidates.length === 0) return;
+    if (!activeDb) return 0;
+    const candidates = [...this.tcpTunnelSessions].filter((s) => !s.closed && (!userId || s.userId === userId));
+    if (candidates.length === 0) return 0;
 
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      for (const session of candidates) {
+        this.closeTcpTunnelSession(session, 1008, 'controlled_node_denied');
+      }
+      return candidates.length;
+    }
+
+    let closedCount = 0;
     const uniqueUsers = [...new Set(candidates.map((s) => s.userId))];
     for (const uid of uniqueUsers) {
       try {
         const userAccess = await loadUserAccess(activeDb, uid);
         const decision = evaluateUserAccess(userAccess);
-        const memberAccess = await resolveServerMemberAccessOrShareDeny(activeDb, {
+        const tunnelAccess = await resolveStandardServerTunnelAccess(activeDb, {
           serverId: this.serverId,
           userId: uid,
         });
         for (const session of candidates) {
-          if (session.userId !== uid) continue;
-          if (
-            !decision.ok
-            || userAccess?.passwordMustChange
-            || !memberAccess.ok
-            || (userAccess && userAccess.sessionsValidAfter > session.sessionEpoch)
-          ) {
+          if (session.userId !== uid || session.closed) continue;
+          if (!decision.ok) {
+            closedCount += 1;
+            this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, decision.code);
+          } else if (userAccess?.passwordMustChange) {
+            closedCount += 1;
+            this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED);
+          } else if (userAccess && userAccess.sessionsValidAfter > session.sessionEpoch) {
+            closedCount += 1;
+            this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, 'session_revoked');
+          } else if (!tunnelAccess.ok) {
+            closedCount += 1;
             this.closeTcpTunnelSession(session, 1008, 'access_revoked');
           }
         }
       } catch {
         for (const session of candidates) {
-          if (session.userId === uid) {
+          if (session.userId === uid && !session.closed) {
+            closedCount += 1;
             this.closeTcpTunnelSession(session, 1008, 'revalidation_failed');
           }
         }
       }
     }
+    return closedCount;
   }
 
   getActiveTcpTunnelSessionCount(): number {
@@ -17709,10 +18052,19 @@ export class WsBridge {
     }
   }
 
-  sweepStaleTunnels(): void {
+  sweepStaleTunnels(now = Date.now()): void {
+    const limits = this.getTcpTunnelLimits();
     for (const session of [...this.tcpTunnelSessions]) {
       if (session.ws.readyState !== WebSocket.OPEN) {
         this.cleanupTcpTunnelSession(session);
+        continue;
+      }
+      if (now - session.createdAt >= limits.maxLifetimeMs) {
+        this.closeTcpTunnelSession(session, 1000, 'tunnel_max_lifetime');
+        continue;
+      }
+      if (now - session.lastActivityAt >= limits.idleTimeoutMs) {
+        this.closeTcpTunnelSession(session, 1000, 'tunnel_idle_timeout');
       }
     }
     void this.sweepExpiredAutoBootstrapStarts().catch((err) => {
@@ -18256,6 +18608,8 @@ export class WsBridge {
     this.pendingExpiredAutoBootstrapCleanupIds.clear();
     this.clearAutoUpgradeRetryTimer();
     this.clearPendingIdlePushes();
+    this.closeAllTcpTunnels(1001, 'bridge_disposed');
+    this.tcpTunnelLimitsOverride = null;
     this.resetHeartbeatDbPersistenceState(null);
     this.lastCapabilityHeartbeatRefreshAt = 0;
     this.activeCapabilityOperations.clear();

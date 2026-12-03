@@ -16,7 +16,8 @@ import {
   getLoadedEnterpriseServerPlugin,
   markEnterpriseDrainRequested,
 } from '../enterprise-host.js';
-import { ACCOUNT_CONNECTION_WATCH_INTERVAL_MS, USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
+import { ACCOUNT_CONNECTION_WATCH_INTERVAL_MS, ACCOUNT_WS_CLOSE_CODE, USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
+import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { findInactiveUsers, loadUserSessionValidAfters } from '../security/user-status.js';
 import logger from '../util/logger.js';
 import { WsBridge } from './bridge.js';
@@ -107,7 +108,7 @@ export interface AccountWatchResult {
   daemons: number;
 }
 
-export type AccountRevocationKind = 'disable' | 'delete' | 'session_reset';
+export type AccountRevocationKind = 'disable' | 'delete' | 'session_reset' | 'password_must_change';
 
 export interface RevokeAccountEverywhereOptions {
   kind: AccountRevocationKind;
@@ -232,6 +233,14 @@ export async function revokeAccountEverywhere(
     }
     closeAllUserConnectionsLocally(userId, undefined, options.reason ?? userStatusDenialCode(USER_STATUS.DISABLED));
     void globalTaskHub.notifyAccessChanged(db, {}).catch(() => {});
+  } else if (options.kind === 'password_must_change') {
+    for (const bridge of WsBridge.getAll().values()) {
+      bridge.closeTcpTunnelsForUsers(
+        new Set([userId]),
+        ACCOUNT_WS_CLOSE_CODE,
+        options.reason ?? AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED,
+      );
+    }
   } else if ((options.sessionsValidAfter ?? 0) > 0) {
     evictStaleUserBrowserSockets(
       userId,
@@ -363,6 +372,12 @@ export async function closeConnectionsOfInactiveUsers(
       logger.warn({ evictedBrowserSockets: evicted }, 'closed stale browser connections after session epoch advance');
     }
   }
+
+  for (const bridge of all) {
+    if (bridge.getActiveTcpTunnelSessionCount() > 0) {
+      result.browserSockets += await bridge.revalidateTcpTunnelSessions(undefined, db);
+    }
+  }
   return result;
 }
 
@@ -399,6 +414,16 @@ export function handleAccountNotifyPayload(db: Database, payloadRaw?: string): v
           void globalTaskHub.refreshLiveSubscriptions(db).catch(() => {});
         }
       })();
+      return;
+    }
+    if (parsed.kind === 'password_must_change') {
+      for (const bridge of WsBridge.getAll().values()) {
+        bridge.closeTcpTunnelsForUsers(
+          new Set([userId]),
+          ACCOUNT_WS_CLOSE_CODE,
+          AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED,
+        );
+      }
       return;
     }
     if (parsed.kind === 'session_reset' && typeof parsed.sessionsValidAfter === 'number' && parsed.sessionsValidAfter > 0) {

@@ -10,7 +10,7 @@ import { randomHex } from '../security/crypto.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { WsBridge } from '../ws/bridge.js';
-import { resolveServerMemberAccessOrShareDeny } from './share-http-auth.js';
+import { resolveStandardServerTunnelAccess } from './share-http-auth.js';
 
 interface TcpTunnelTicketRecord {
   userId: string;
@@ -58,9 +58,10 @@ localTcpTunnelRoutes.post(
     const userId = c.get('userId' as never) as string;
     const serverId = c.req.param('id')!;
 
-    const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
+    const access = await resolveStandardServerTunnelAccess(c.env.DB, { serverId, userId });
     if (!access.ok) {
-      return c.json({ error: 'forbidden', reason: access.reason }, 403);
+      const status = access.reason === 'server_not_found' ? 404 : 403;
+      return c.json({ error: access.reason === 'controlled_node_denied' ? 'controlled_node_denied' : 'forbidden', reason: access.reason }, status);
     }
 
     const body = (await c.req.json().catch(() => null)) as { port?: unknown } | null;
@@ -82,6 +83,12 @@ localTcpTunnelRoutes.post(
     if (!bridge.isDaemonConnected()) {
       daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
       return c.json({ error: 'daemon_offline' }, 503);
+    }
+    if (bridge.isControlledNode()) {
+      return c.json({ error: 'controlled_node_denied', reason: 'controlled_node_denied' }, 403);
+    }
+    if (!bridge.hasTcpTunnelCapacity(userId)) {
+      return c.json({ error: 'tunnel_limit_exceeded' }, 429);
     }
 
     const now = Date.now();
@@ -175,11 +182,11 @@ export async function handleTcpTunnelWsUpgrade(
     }
     currentSva = userAccess?.sessionsValidAfter ?? entry.sessionsValidAfter;
 
-    const memberAccess = await resolveServerMemberAccessOrShareDeny(env.DB, {
+    const access = await resolveStandardServerTunnelAccess(env.DB, {
       serverId,
       userId: entry.userId,
     });
-    if (!memberAccess.ok) {
+    if (!access.ok) {
       rejectUpgrade(socket, '403 Forbidden');
       return;
     }
@@ -192,6 +199,14 @@ export async function handleTcpTunnelWsUpgrade(
   if (!bridge.isDaemonConnected()) {
     daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
     rejectUpgrade(socket, '503 Service Unavailable');
+    return;
+  }
+  if (bridge.isControlledNode()) {
+    rejectUpgrade(socket, '403 Forbidden');
+    return;
+  }
+  if (!bridge.hasTcpTunnelCapacity(entry.userId)) {
+    rejectUpgrade(socket, '429 Too Many Requests');
     return;
   }
 

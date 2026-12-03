@@ -14,6 +14,8 @@ vi.mock('../../src/local-tcp-tunnel.js', () => ({
   isLocalTcpTunnelSupported: () => true,
   openLocalTcpTunnel: (...args: unknown[]) => openLocalTcpTunnel(...args),
   closeLocalTcpTunnel: (...args: unknown[]) => closeLocalTcpTunnel(...args),
+  navigateLocalTcpTunnel: async () => false,
+  subscribeLocalTcpTunnelClosed: () => () => {},
 }));
 
 vi.mock('../../src/api.js', () => ({
@@ -102,7 +104,7 @@ describe('LocalWebPreviewPanel', () => {
     expect(openSpy).toHaveBeenCalledWith('http://127.0.0.1:45678/docs', '_blank', 'noopener,noreferrer');
   });
 
-  it('updates loopback iframe path cleanly when refresh is clicked after path edit', async () => {
+  it('re-opens fresh tunnel and updates loopback iframe path when refresh is clicked after path edit', async () => {
     render(<LocalWebPreviewPanel serverId="server1" port="3000" path="/" />);
 
     await act(async () => {
@@ -113,8 +115,14 @@ describe('LocalWebPreviewPanel', () => {
     fireEvent.input(inputs[1] as HTMLInputElement, { currentTarget: { value: '/storybook' }, target: { value: '/storybook' } });
     fireEvent.click(screen.getByText('Refresh'));
 
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
     const iframe = (await screen.findByTitle('Local Web Preview')) as HTMLIFrameElement;
     expect(iframe.src).toBe('http://127.0.0.1:45678/storybook');
-    expect(openLocalTcpTunnel).toHaveBeenCalledTimes(1);
+    expect(openLocalTcpTunnel).toHaveBeenCalledTimes(2);
+    expect(closeLocalTcpTunnel).toHaveBeenCalledTimes(1);
   });
 });
