@@ -1,5 +1,7 @@
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import { handleWebCommand, runWithProcessSessionSendLock, switchSessionModelNow } from '../../src/daemon/command-handler.js';
+import { dispatchSessionMessage } from '../../src/daemon/session-dispatch.js';
+import { AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
 import { DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 import { SESSION_MODEL_CONTROL_ERROR, SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import { SESSION_MODEL_COMMAND } from '../../shared/session-control-commands.js';
@@ -504,4 +506,126 @@ describe('real AG ACP SDK/runtime/durable store/relay', () => {
       await rm(persistedDir, { recursive: true, force: true });
     }
   });
+
+  it('blocks NATIVE ACP steering across ask_question and handleWebCommand ask.answer, delivering answer before FIFO notices', async () => {
+    const provider = getProvider(AGY_SDK_PROVIDER_ID)!;
+    const runtime = getTransportRuntime(NAME)!;
+    expect(provider.capabilities.activeDelegationNotification).toBe(AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE);
+    await provider.connect({
+      binaryPath: path.join(root, 'agy'),
+      env: { HOME: root, AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME, AGY_ACP_FIXTURE_LOG: log, AGY_ACP_FIXTURE_SCENARIO: 'ask-question-hold' },
+    });
+    await writeFile(log + '.ask-hold', 'hold');
+    try {
+      runtime.send('START_ASK', 'e2e-ask-start-1');
+      await waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(true));
+      const initialPrompts = (await requests()).filter(row => row.method === 'session/prompt');
+      expect(initialPrompts).toHaveLength(1);
+
+      // Automated task-pair / emergency inter-session / non-task-bound delegation arrival during open ask_question
+      await expect(dispatchSessionMessage(
+        getSession(NAME)!,
+        '[IM.codes task] At READY_FOR_AUDIT',
+        {
+          dispatchId: 'e2e-pair-disp-1',
+          messageId: 'e2e-pair-notice-1',
+          deliveryMode: 'append',
+          emergency: true,
+        },
+      )).resolves.toBe('queued');
+      await expect(runtime.deliverDelegationNotification({
+        notificationId: 'e2e-deleg-queued-1',
+        delegationId: 'del-e2e-1',
+        sourceSessionName: 'deck_sub_w1',
+        text: 'DELEGATION_FIFO_ITEM',
+      })).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const promptsDuringAsk = (await requests()).filter(row => row.method === 'session/prompt');
+      expect(promptsDuringAsk).toHaveLength(1);
+      expect((await requests()).some(row => row.method === 'session/cancel')).toBe(false);
+
+      // Real ask.answer via handleWebCommand: front-queues answer, cancels Turn 1, delivers PICKED-CONFIRM alone in Turn 2, then drains FIFO in Turn 3
+      const link = { send: vi.fn(), daemonVersion: 'fixture' };
+      handleWebCommand({
+        type: 'ask.answer',
+        sessionName: NAME,
+        answer: 'PICKED-CONFIRM',
+        toolUseId: 'ask-q-1',
+        commandId: 'cmd-ask-e2e-1',
+      }, link as any);
+
+      await waitFor(async () => {
+        const prompts = (await requests()).filter(row => row.method === 'session/prompt');
+        expect(prompts.length).toBeGreaterThanOrEqual(3);
+      });
+      await waitFor(() => expect(runtime.sending).toBe(false));
+
+      const rows = await requests();
+      const prompts = rows.filter(row => row.method === 'session/prompt');
+      expect(rows.some(row => row.method === 'session/cancel')).toBe(true);
+      expect(JSON.stringify(prompts[1])).toContain('PICKED-CONFIRM');
+      expect(JSON.stringify(prompts[1])).not.toContain('At READY_FOR_AUDIT');
+      expect(JSON.stringify(prompts[1])).not.toContain('DELEGATION_FIFO_ITEM');
+      const drained = JSON.stringify(prompts.slice(2));
+      const idxPair = drained.indexOf('At READY_FOR_AUDIT');
+      const idxDeleg = drained.indexOf('DELEGATION_FIFO_ITEM');
+      expect(idxPair).toBeGreaterThanOrEqual(0);
+      expect(idxDeleg).toBeGreaterThan(idxPair);
+    } finally {
+      await rm(log + '.ask-hold', { force: true });
+    }
+  });
+
+  it('keeps automated messages out of NATIVE ACP turn even after ask_question closes mid-turn until the turn ends', async () => {
+    const provider = getProvider(AGY_SDK_PROVIDER_ID)!;
+    const runtime = getTransportRuntime(NAME)!;
+    await provider.connect({
+      binaryPath: path.join(root, 'agy'),
+      env: { HOME: root, AGY_ACP_FIXTURE_AGENT_NAME: AGY_ACP_AGENT_NAME, AGY_ACP_FIXTURE_LOG: log, AGY_ACP_FIXTURE_SCENARIO: 'ask-question-hold' },
+    });
+    await writeFile(log + '.ask-hold', 'hold');
+    try {
+      runtime.send('TURN_MID_ASK', 'e2e-ask-mid-1');
+      await waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(true));
+
+      await expect(runtime.appendExternalMessageToActiveTurn('AUTO_MID_TURN_1', 'e2e-mid-1')).resolves.toBe('queued');
+      await expect(runtime.deliverDelegationNotification({
+        notificationId: 'e2e-mid-deleg-1',
+        delegationId: 'del-e2e-mid',
+        sourceSessionName: 'deck_sub_w1',
+        text: 'AUTO_MID_DELEG_2',
+      })).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+
+      // Close ask_question while Turn 1 is still active on ACP: zero automated session/prompt may enter Turn 1
+      await writeFile(log + '.ask-close', 'close');
+      await waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(false));
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(runtime.sending).toBe(true);
+      expect((await requests()).filter(row => row.method === 'session/prompt')).toHaveLength(1);
+
+      // Release Turn 1 so it completes naturally -> deferred FIFO items drain cleanly
+      await unlink(log + '.ask-hold');
+      await waitFor(async () => {
+        const prompts = (await requests()).filter(row => row.method === 'session/prompt');
+        expect(prompts.length).toBeGreaterThanOrEqual(2);
+      });
+      await waitFor(() => expect(runtime.sending).toBe(false));
+
+      const prompts = (await requests()).filter(row => row.method === 'session/prompt');
+      expect(rowsCancelCount(await requests())).toBe(0);
+      const drained = JSON.stringify(prompts.slice(1));
+      const idx1 = drained.indexOf('AUTO_MID_TURN_1');
+      const idx2 = drained.indexOf('AUTO_MID_DELEG_2');
+      expect(idx1).toBeGreaterThanOrEqual(0);
+      expect(idx2).toBeGreaterThan(idx1);
+    } finally {
+      await rm(log + '.ask-hold', { force: true });
+      await rm(log + '.ask-close', { force: true });
+    }
+  });
 });
+
+function rowsCancelCount(rows: Array<{ method?: string }>): number {
+  return rows.filter(row => row.method === 'session/cancel').length;
+}

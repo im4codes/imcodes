@@ -388,6 +388,36 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         note(p.sessionId,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'direct '}});
         setTimeout(()=>{note(p.sessionId,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'stream'}});ok(req.id,{stopReason:'end_turn',usage:{inputTokens:40,outputTokens:2}});},300);return;
       }
+      if (scenario === 'ask-question-hold') {
+        if (!state.askIssued) {
+          state.askIssued = true;
+          state.pending.push(req.id);
+          state.inputs.push(text);
+          note(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'ask-q-1', title: 'ask_question', kind: 'other', status: 'in_progress', rawInput: { question: 'Proceed?' } });
+          const pollAskHold = () => {
+            if (!sessions.has(p.sessionId) || !state.pending.includes(req.id)) return;
+            if (!state.askClosed && logPath && fs.existsSync(logPath + '.ask-close')) {
+              state.askClosed = true;
+              note(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'ask-q-1', status: 'completed', rawOutput: 'answered' });
+            }
+            if (logPath && fs.existsSync(logPath + '.ask-hold')) {
+              state.timer = setTimeout(pollAskHold, 10);
+              return;
+            }
+            if (!state.askClosed) {
+              state.askClosed = true;
+              note(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'ask-q-1', status: 'completed', rawOutput: 'answered' });
+            }
+            note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: state.inputs.join(' ') } });
+            for (const id of state.pending.splice(0)) ok(id, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } });
+            state.inputs = [];
+          };
+          state.timer = setTimeout(pollAskHold, 10);
+          return;
+        }
+        note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ACK:${text}` } });
+        return ok(req.id, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } });
+      }
       if (text === 'B' && scenario === 'reject-b') return error(req.id, 'B was rejected');
       if (state.inAutoWakeup) {
         record({ fixture: 'prompt-model', sessionId: p.sessionId, model: state.turnModel, text });

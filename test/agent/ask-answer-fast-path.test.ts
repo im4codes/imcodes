@@ -58,8 +58,8 @@ describe('ask.answer fallback path (front queue + cancel) with the real runtime'
     expect(cancel).not.toHaveBeenCalled();
     expect(send.mock.calls).toHaveLength(1);
 
-    // 3. Human clicks answer in UI: front-queues answer + cancels paused turn -> human answer dispatches BEFORE daemon notice
-    expect(runtime.send('PICKED-CONFIRM', 'human-ans-1', undefined, undefined, { queuePlacement: 'front' })).toBe('queued');
+    // 3. Human clicks answer in UI: front-queues answer with askAnswer:true + cancels paused turn -> human answer dispatches BEFORE daemon notice
+    expect(runtime.send('PICKED-CONFIRM', 'human-ans-1', undefined, undefined, { queuePlacement: 'front', askAnswer: true })).toBe('queued');
     await runtime.cancel();
     await until(() => send.mock.calls.length >= 2);
     expect(send.mock.calls).toHaveLength(2);

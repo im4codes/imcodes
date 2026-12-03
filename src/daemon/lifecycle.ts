@@ -3029,7 +3029,7 @@ export async function recoverCodexStalledSession(
   // Do not kill a legitimate long-running provider tool. This watchdog is for
   // Codex turns that have made no visible progress, not for shell/test/build
   // tools that can be quiet while doing real work.
-  if (diagnostic.activeToolCount > 0) return false;
+  if (diagnostic.activeToolCount > 0 || runtime.hasPendingAskQuestion?.()) return false;
   if (diagnostic.lastActivityAgeMs < CODEX_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS) return false;
 
   const generationKey = normalizeActivityGeneration(diagnostic.activityGeneration)
@@ -3092,6 +3092,7 @@ export async function recoverAgyStalledSession(
   if (!isAgyTransportSession(s)) return false;
   const runtime = getTransportRuntime(s.name);
   if (!runtime) return false;
+  if (runtime.hasPendingAskQuestion?.()) return false;
   const diagnostic = runtime.getDiagnosticSnapshot(nowMs, { sampleBackgroundProgress: true });
   if (!isTransportDiagnosticActive(diagnostic)) return false;
 
@@ -3258,7 +3259,8 @@ export async function recoverMemoryCompressionStalledSession(
   const runtime = getTransportRuntime(sessionName);
   if (!runtime) return false;
   const diagnostic = runtime.getDiagnosticSnapshot(nowMs);
-  if (diagnostic.activeToolCount > 0) return false;
+  if (diagnostic.activeToolCount > 0 || runtime.hasPendingAskQuestion?.()) return false;
+  if (diagnostic.lastActivityAgeMs < CODEX_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS) return false;
   if (!isTransportDiagnosticActive(diagnostic)) {
     resolveSessionCompressionWatchRuns(sessionName);
     return false;

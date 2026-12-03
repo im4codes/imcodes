@@ -1116,7 +1116,7 @@ describe('handleWebCommand transport queue behavior', () => {
       undefined,
       undefined,
       undefined,
-      { queuePlacement: 'front' },
+      { queuePlacement: 'front', askAnswer: true },
     );
     expect(emitMock).toHaveBeenCalledWith(
       'deck_transport_brain',
@@ -1175,7 +1175,7 @@ describe('handleWebCommand transport queue behavior', () => {
     }, serverLink as any);
     await flushAsync();
 
-    expect(send).toHaveBeenCalledWith('picked B', undefined, undefined, undefined, { queuePlacement: 'front' });
+    expect(send).toHaveBeenCalledWith('picked B', undefined, undefined, undefined, { queuePlacement: 'front', askAnswer: true });
     expect(cancel).toHaveBeenCalledTimes(1);
     // The drain emits the visible user.message for the queued entry; emitting it
     // here too would render the answer twice.

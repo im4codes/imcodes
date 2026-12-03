@@ -324,11 +324,14 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
 
   // Busy check — skip tmux detection for transport sessions
   if (action.type === 'command' && action.onlyWhenIdle === true && session.runtimeType === 'transport') {
-    const status = getTransportRuntime(name)?.getStatus?.();
-    if (status && status !== 'idle') {
+    const rt = getTransportRuntime(name);
+    const status = rt?.getStatus?.();
+    const hasPendingQuestion = typeof (rt as { hasPendingAskQuestion?: () => boolean } | undefined)?.hasPendingAskQuestion === 'function'
+      && Boolean((rt as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion());
+    if ((status && status !== 'idle') || hasPendingQuestion) {
       sendCommandResult(serverLink, {
         type: CRON_MSG.COMMAND_RESULT, jobId, executionId, status: 'skipped_busy',
-        detail: `Cron target session is busy: ${name} (${status})`,
+        detail: `Cron target session is busy: ${name} (${hasPendingQuestion ? 'pending_question' : status})`,
       });
       return;
     }
@@ -394,29 +397,41 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
       if (runtime) {
         const transportRuntime = runtime;
         let timelineProjected = false;
+        let queuedClientMessageId: string | null = null;
         const dispatchAttempt = async (attempt: number): Promise<void> => {
           const isBusy = typeof transportRuntime.getStatus === 'function' && transportRuntime.getStatus() !== 'idle';
-          if (attempt > 1 && isBusy) {
-            if (typeof transportRuntime.cancel === 'function') await transportRuntime.cancel();
-          } else if (managedAgent && isBusy && !sharedActor) {
-            const supportsAppend = (transportRuntime as any).provider?.capabilities?.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
-              && typeof (transportRuntime as any).provider?.notifyActiveDelegation === 'function';
-            if (!supportsAppend) {
+          const hasPendingQuestion = typeof (transportRuntime as { hasPendingAskQuestion?: () => boolean }).hasPendingAskQuestion === 'function'
+            && Boolean((transportRuntime as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion());
+          if (!hasPendingQuestion) {
+            if (attempt > 1 && isBusy) {
               if (typeof transportRuntime.cancel === 'function') await transportRuntime.cancel();
+            } else if (managedAgent && isBusy && !sharedActor) {
+              const supportsAppend = (transportRuntime as any).provider?.capabilities?.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
+                && typeof (transportRuntime as any).provider?.notifyActiveDelegation === 'function';
+              if (!supportsAppend) {
+                if (typeof transportRuntime.cancel === 'function') await transportRuntime.cancel();
+              }
             }
           }
-          const clientMessageId = `cron:${jobId}:${executionId ?? 'dispatch'}:attempt:${attempt}`;
-          await transportRuntime.send(command, clientMessageId, undefined, undefined, {
+          const clientMessageId = hasPendingQuestion && queuedClientMessageId
+            ? queuedClientMessageId
+            : `cron:${jobId}:${executionId ?? 'dispatch'}:attempt:${attempt}`;
+          const sendResult = await transportRuntime.send(command, clientMessageId, undefined, undefined, {
             timelineCommitted: true,
             messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
             ...(sharedActor
               ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE, sharedActor }
-              : managedAgent
-                ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
-                : {}),
+              : hasPendingQuestion
+                ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE }
+                : managedAgent
+                  ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
+                  : {}),
             ...(sharedActor && sharedMachineAuthority ? { sharedMachineAuthority } : {}),
             ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
           });
+          if (sendResult === 'queued' || hasPendingQuestion) {
+            queuedClientMessageId = clientMessageId;
+          }
           if (!timelineProjected && cronRun) {
             timelineEmitter.emit(name, 'user.message', {
               text: command,

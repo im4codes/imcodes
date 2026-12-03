@@ -376,6 +376,7 @@ export type AgentDelegationReplyMessageKind =
 
 export const AGENT_DELEGATION_NOTIFICATION_RESULTS = {
   DELIVERED: 'delivered',
+  QUEUED: 'queued',
   STALE: 'stale',
   UNSUPPORTED: 'unsupported',
 } as const;

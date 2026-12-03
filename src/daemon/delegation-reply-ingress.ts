@@ -827,24 +827,28 @@ async function deliverRecord(record: DelegationReplyRecord): Promise<DelegationR
     // runtimes start one continuation.
     // Once SQLite owns the queued clientMessageId the delegation outbox closes,
     // so neither a timer nor a user reminder can duplicate the wake.
-    if (taskBound) {
-      const queueStore = getTransportQueueStore();
-      const durableQueueOwnsNotification = () => queueStore.readSnapshot(record.origin.sessionName)
-        .pendingMessageEntries.some((entry) => entry.clientMessageId === record.notificationId);
-      const alreadyCommitted = queueStore.hasDeliveryTombstone(
-        record.origin.sessionName,
-        record.notificationId,
-      ) || durableQueueOwnsNotification();
-      if (alreadyCommitted) {
-        if (getDelegationReplyStore().markDelivered(record.delegationId, record.notificationId)) {
-          const delivered = getDelegationReplyStore().getMessage(
-            record.delegationId,
-            record.notificationId,
-          ) ?? record;
-          emitDelegationReplyDelivered(delivered);
-        }
-        return { ok: true, delivered: true };
+    const queueStore = getTransportQueueStore();
+    const durableQueueOwnsNotification = () => queueStore.readSnapshot(record.origin.sessionName)
+      .pendingMessageEntries.some((entry) => entry.clientMessageId === record.notificationId);
+    const alreadyCommitted = queueStore.hasDeliveryTombstone(
+      record.origin.sessionName,
+      record.notificationId,
+    ) || durableQueueOwnsNotification();
+    const completeDelivered = (): DelegationReplyIngressResult => {
+      if (getDelegationReplyStore().markDelivered(record.delegationId, record.notificationId)) {
+        const delivered = getDelegationReplyStore().getMessage(
+          record.delegationId,
+          record.notificationId,
+        ) ?? record;
+        emitDelegationReplyDelivered(delivered);
       }
+      return { ok: true, delivered: true };
+    };
+    if (alreadyCommitted) {
+      return completeDelivered();
+    }
+
+    if (taskBound) {
       try {
         const disposition = runtime.send(
           notificationText(record, currentTargetRecord?.label),
@@ -867,14 +871,7 @@ async function deliverRecord(record: DelegationReplyRecord): Promise<DelegationR
         const durablyQueued = disposition === 'queued'
           && durableQueueOwnsNotification();
         if (disposition === 'sent' || durablyQueued) {
-          if (getDelegationReplyStore().markDelivered(record.delegationId, record.notificationId)) {
-            const delivered = getDelegationReplyStore().getMessage(
-              record.delegationId,
-              record.notificationId,
-            ) ?? record;
-            emitDelegationReplyDelivered(delivered);
-          }
-          return { ok: true, delivered: true };
+          return completeDelivered();
         }
       } catch (error) {
         logger.warn({ error, delegationId: record.delegationId },
@@ -907,14 +904,14 @@ async function deliverRecord(record: DelegationReplyRecord): Promise<DelegationR
       };
     }
     if (result === AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED) {
-      if (getDelegationReplyStore().markDelivered(record.delegationId, record.notificationId)) {
-        const delivered = getDelegationReplyStore().getMessage(
-          record.delegationId,
-          record.notificationId,
-        ) ?? record;
-        emitDelegationReplyDelivered(delivered);
+      return completeDelivered();
+    }
+    if (result === AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED) {
+      const durablyTakenOver = durableQueueOwnsNotification()
+        || queueStore.hasDeliveryTombstone(record.origin.sessionName, record.notificationId);
+      if (durablyTakenOver) {
+        return completeDelivered();
       }
-      return { ok: true, delivered: true };
     }
     const unsupported = result === AGENT_DELEGATION_NOTIFICATION_RESULTS.UNSUPPORTED;
     scheduleRetry(

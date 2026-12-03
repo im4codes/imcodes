@@ -2516,6 +2516,68 @@ describe('delegation reply ingress', () => {
     expect(mocks.runtime?.deliverDelegationNotification).not.toHaveBeenCalled();
     expect(mocks.store.markDelivered).not.toHaveBeenCalled();
   });
+
+  it('stops outbox retries for a non-task-bound reply only after SQLite FIFO confirms ownership on QUEUED', async () => {
+    vi.useFakeTimers();
+    try {
+      let entries: Array<{ clientMessageId: string; text: string; placement: 'normal'; queuedAt: number }> = [];
+      let status: 'received' | 'delivered' = 'received';
+      mocks.store.getMessage.mockImplementation(() => ({
+        ...record,
+        status,
+        ...(status === 'delivered' ? { deliveredAt: Date.now() } : {}),
+      }));
+      mocks.store.markDelivered.mockImplementation(() => {
+        status = 'delivered';
+        return true;
+      });
+      mocks.queueSnapshot.mockImplementation(() => ({ pendingMessageEntries: entries }));
+      mocks.runtime = {
+        deliverDelegationNotification: vi.fn(async () => {
+          entries = [{ clientMessageId: record.notificationId, text: record.result, placement: 'normal', queuedAt: 1 }];
+          return AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED;
+        }),
+      };
+
+      await expect(submitDelegationReply({
+        rawBody: envelope,
+        senderSessionName: target.sessionName,
+      })).resolves.toEqual({
+        ok: true,
+        delivered: false,
+        pending: true,
+        reason: AGENT_DELEGATION_REPLY_ERRORS.DELIVERY_PENDING,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.runtime.deliverDelegationNotification).toHaveBeenCalledTimes(1);
+      expect(mocks.store.markDelivered).toHaveBeenCalledWith(record.delegationId, record.notificationId);
+
+      // No 1s retry timer should fire after FIFO takeover is confirmed
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(mocks.runtime.deliverDelegationNotification).toHaveBeenCalledTimes(1);
+
+      // Counterexample: QUEUED without SQLite queue confirmation must retain outbox retry
+      status = 'received';
+      mocks.store.markDelivered.mockClear();
+      mocks.runtime = {
+        deliverDelegationNotification: vi.fn(async () => AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED),
+      };
+      entries = [];
+      await submitDelegationReply({
+        rawBody: envelope,
+        senderSessionName: target.sessionName,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.runtime.deliverDelegationNotification).toHaveBeenCalledTimes(1);
+      expect(mocks.store.markDelivered).not.toHaveBeenCalled();
+
+      // Still schedules 1s retry while SQLite ownership is unconfirmed
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(mocks.runtime.deliverDelegationNotification).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // The advance function's BODY had no direct coverage: the wiring test mocks it

@@ -10013,7 +10013,7 @@ ${PREFERENCE_CONTEXT_END}`;
   });
 
   describe('pending interactive ask_question in-turn append isolation', () => {
-    it('queues external append and returns stale for delegation notification while ask_question tool is open, then drains on resolve/complete/cancel', async () => {
+    it('queues external append and non-task-bound delegation notification into FIFO across sequential questions and turn continuation, draining only after turn end', async () => {
       // 1. NATIVE append provider with open ask_question tool (agy-acp / streaming ask_question)
       mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
       mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
@@ -10023,33 +10023,96 @@ ${PREFERENCE_CONTEXT_END}`;
       mock.fireTool('sess-1', { id: 'ask-tool-1', name: 'ask_question', status: 'running', input: { question: 'Proceed?' } });
       expect(runtime.hasPendingAskQuestion()).toBe(true);
 
-      // External task-pair / inter-session APPEND message must queue durably, NEVER call notifyActiveDelegation
+      // External task-pair / inter-session APPEND message must queue as plain FIFO, NEVER call notifyActiveDelegation
       await expect(
         runtime.appendExternalMessageToActiveTurn('[IM.codes task] At READY_FOR_AUDIT', 'pair-msg-1'),
       ).resolves.toBe('queued');
       await flushDispatch();
       expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
 
-      // Delegation notification must defer cleanly ('stale') instead of hijacking the paused question
+      // Non-task-bound delegation notification must hand over to durable FIFO ('queued'), NOT spin as 'stale'
       await expect(
         runtime.deliverDelegationNotification({
           notificationId: 'deleg-1',
           delegationId: 'del-1',
+          sourceSessionName: 'deck_sub_w1',
           text: 'subagent done',
-          from: 'deck_sub_w1',
-        } as never),
-      ).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE);
+        }),
+      ).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
       expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
 
-      // Manual append of ordinary entry defers, while explicit askAnswer bypasses the fence
-      expect(runtime.send('PICKED-A', 'ask-ans-1', undefined, undefined, { askAnswer: true })).toBe('queued');
-      expect(await runtime.appendPendingMessagesToActiveTurn(['pair-msg-1'], 'try-pair')).toEqual({ status: 'deferred' });
-      expect(await runtime.appendPendingMessagesToActiveTurn(['ask-ans-1'], 'try-ans')).toMatchObject({ status: 'delivered' });
+      // Interleaved second external message preserves strict arrival order in FIFO
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[IM.codes task] Second notice', 'pair-msg-2'),
+      ).resolves.toBe('queued');
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['pair-msg-1', 'deleg-1', 'pair-msg-2']);
 
-      // Closing ask_question tool clears pending question and flushes deferred APPEND message cleanly
+      // Non-askAnswer front wake must NOT bypass pending-question fence; explicit askAnswer: true DOES bypass
+      expect(runtime.send('wake without flag', 'front-wake-no-flag', undefined, undefined, { queuePlacement: 'front' })).toBe('queued');
+      expect(runtime.send('PICKED-A', 'ask-ans-1', undefined, undefined, { queuePlacement: 'front', askAnswer: true })).toBe('queued');
+      expect(await runtime.appendPendingMessagesToActiveTurn(['pair-msg-1'], 'try-pair')).toEqual({ status: 'deferred' });
+      expect(await runtime.appendPendingMessagesToActiveTurn(['front-wake-no-flag'], 'try-wake')).toEqual({ status: 'deferred' });
+      expect(await runtime.appendPendingMessagesToActiveTurn(['ask-ans-1'], 'try-ans')).toMatchObject({ status: 'delivered' });
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1);
+
+      // Closing ask-tool-1 while Turn 1 continues (including opening/closing a second question ask-tool-2)
+      // MUST NOT pull previously blocked automated messages back into Turn 1
       mock.fireTool('sess-1', { id: 'ask-tool-1', name: 'ask_question', status: 'complete' });
       expect(runtime.hasPendingAskQuestion()).toBe(false);
-      await vi.waitFor(() => expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2)); // ask-ans-1 + pair-msg-1
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1);
+      expect(await runtime.appendPendingMessagesToActiveTurn(['pair-msg-1'], 'manual-mid-turn')).toEqual({ status: 'deferred' });
+
+      // A later APPEND message arriving after ask_question closes must not scoop up earlier ask-blocked entries
+      expect(runtime.send('later append', 'later-append-1', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2); // ask-ans-1 + later-append-1 only
+
+      // Second sequential question inside the SAME Turn 1
+      mock.fireTool('sess-1', { id: 'ask-tool-2', name: 'AskUserQuestion', status: 'running' });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[IM.codes task] Between Qs', 'pair-msg-3'),
+      ).resolves.toBe('queued');
+      mock.fireTool('sess-1', { id: 'ask-tool-2', name: 'AskUserQuestion', status: 'complete' });
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2); // still NO premature append!
+
+      // Once Turn 1 completes, all blocked messages drain in strict FIFO order
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 2);
+      const drainedText = (mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1]?.[0]?.text
+        ?? JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1]);
+      const idxWake = drainedText.indexOf('wake without flag');
+      const idx1 = drainedText.indexOf('At READY_FOR_AUDIT');
+      const idxDeleg = drainedText.indexOf('subagent done');
+      const idx2 = drainedText.indexOf('Second notice');
+      const idx3 = drainedText.indexOf('Between Qs');
+      expect(idxWake).toBeGreaterThanOrEqual(0);
+      expect(idx1).toBeGreaterThan(idxWake);
+      expect(idxDeleg).toBeGreaterThan(idx1);
+      expect(idx2).toBeGreaterThan(idxDeleg);
+      expect(idx3).toBeGreaterThan(idx2);
+    });
+
+    it('re-checks pending question inside deliverDelegationNotification microtask before invoking provider', async () => {
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      expect(runtime.send('turn before race', 'turn-race-1')).toBe('sent');
+      await flushDispatch();
+
+      // Question has NOT opened yet when deliverDelegationNotification begins, then opens before microtask fires
+      const promise = runtime.deliverDelegationNotification({
+        notificationId: 'deleg-microtask-race',
+        delegationId: 'del-race-1',
+        sourceSessionName: 'deck_sub_w1',
+        text: 'race completion',
+      });
+      mock.fireTool('sess-1', { id: 'ask-race-tool', name: 'ask_question', status: 'running' });
+
+      await expect(promise).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+      expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toContain('deleg-microtask-race');
     });
 
     it('protects non-NATIVE providers (agy-sdk style) by returning queued instead of unsupported, and preserves explicit user Stop & Send', async () => {

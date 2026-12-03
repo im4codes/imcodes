@@ -9932,6 +9932,7 @@ async function deliverAskAnswer(
       const result = runtime.send(answer, undefined, undefined, undefined, {
         ...(sendMetadata ?? {}),
         queuePlacement: 'front',
+        askAnswer: true,
       });
       if (result === 'sent') {
         emitTransportUserMessageEvent(sessionName, answer, echoExtra);

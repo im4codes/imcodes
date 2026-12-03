@@ -510,6 +510,124 @@ describe('executeCronJob', () => {
     expect(cancelMock).toHaveBeenCalledOnce();
   });
 
+  it('does not cancel an unanswered question for a registered cron wake without native append or across retries', async () => {
+    vi.useFakeTimers();
+    try {
+      let handler: ((event: any) => void) | undefined;
+      timelineOn.mockImplementation((fn: (event: any) => void) => {
+        handler = fn;
+        return () => {};
+      });
+      const { TransportSessionRuntime } = await import('../../src/agent/transport-session-runtime.js');
+      const { AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES } = await import('../../shared/agent-delegation.js');
+      let toolCb: ((s: string, t: any) => void) | null = null;
+      let completeCb: ((s: string, m: any) => void) | null = null;
+      const cancelProviderMock = vi.fn().mockResolvedValue(undefined);
+      const sendProviderMock = vi.fn().mockResolvedValue(undefined);
+      const provider = {
+        id: 'agy-sdk',
+        connectionMode: 'persistent',
+        sessionOwnership: 'provider',
+        capabilities: {
+          streaming: true,
+          toolCalling: true,
+          approval: false,
+          sessionRestore: false,
+          multiTurn: true,
+          attachments: false,
+          contextSupport: 'full-normalized-context-injection',
+          activeDelegationNotification: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.UNSUPPORTED,
+        },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        send: sendProviderMock,
+        cancel: cancelProviderMock,
+        createSession: vi.fn().mockResolvedValue('agy-cron-sess'),
+        endSession: vi.fn(),
+        onDelta: () => () => undefined,
+        onComplete: (cb: (s: string, m: any) => void) => { completeCb = cb; return () => { completeCb = null; }; },
+        onError: () => () => undefined,
+        onApprovalRequest: () => undefined,
+        onStatus: () => () => undefined,
+        onUsage: () => () => undefined,
+        onToolCall: (cb: (s: string, t: any) => void) => { toolCb = cb; return () => { toolCb = null; }; },
+        respondApproval: vi.fn().mockResolvedValue(undefined),
+      } as any;
+
+      const runtime = new TransportSessionRuntime(provider, 'deck_myapp_brain');
+      await runtime.initialize({ sessionKey: 'deck_myapp_brain' } as never);
+      expect(runtime.send('turn waiting on question', 'cron-ask-base')).toBe('sent');
+      await Promise.resolve();
+      await Promise.resolve();
+      toolCb?.('agy-cron-sess', { id: 'ask-cron-1', name: 'ask_question', status: 'running' });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      const cancelSpy = vi.spyOn(runtime, 'cancel');
+      const sendSpy = vi.spyOn(runtime, 'send');
+      (getSession as ReturnType<typeof vi.fn>).mockReturnValue(
+        makeSession({ runtimeType: 'transport', agentType: 'agy-sdk' }),
+      );
+      (getTransportRuntime as ReturnType<typeof vi.fn>).mockReturnValue(runtime);
+
+      // 1. First attempt: no-native-append busy runtime with pending question must NOT cancel and must persist in FIFO
+      await executeCronJob(makeMsg({
+        jobId: 'job-cron-no-append-ask',
+        executionId: 'run-cron-ask-1',
+        action: { ...selfManagedAction('job-cron-no-append-ask', 'Keep checking.'), onlyWhenIdle: false },
+      }), mockServerLink);
+
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(cancelProviderMock).not.toHaveBeenCalled();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy).toHaveBeenNthCalledWith(
+        1,
+        expect.stringContaining('Keep checking.'),
+        'cron:job-cron-no-append-ask:run-cron-ask-1:attempt:1',
+        undefined,
+        undefined,
+        expect.objectContaining({ deliveryMode: 'queue' }),
+      );
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual([
+        'cron:job-cron-no-append-ask:run-cron-ask-1:attempt:1',
+      ]);
+
+      // 2. Retry after timeout while question is still pending: must NOT cancel and must reuse the SAME clientMessageId with zero duplicate rows
+      await vi.advanceTimersByTimeAsync(13 * 60_000 + 60_000);
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(cancelProviderMock).not.toHaveBeenCalled();
+      expect(sendSpy).toHaveBeenNthCalledWith(
+        2,
+        expect.stringContaining('Keep checking.'),
+        'cron:job-cron-no-append-ask:run-cron-ask-1:attempt:1',
+        undefined,
+        undefined,
+        expect.objectContaining({ deliveryMode: 'queue' }),
+      );
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual([
+        'cron:job-cron-no-append-ask:run-cron-ask-1:attempt:1',
+      ]);
+
+      // 3. onlyWhenIdle: true still reports skipped_busy when pending question is active
+      await executeCronJob(makeMsg({
+        jobId: 'job-cron-idle-only-ask',
+        executionId: 'run-cron-ask-idle',
+        action: { ...selfManagedAction('job-cron-idle-only-ask', 'Only idle.'), onlyWhenIdle: true },
+      }), mockServerLink);
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        jobId: 'job-cron-idle-only-ask',
+        status: 'skipped_busy',
+      }));
+
+      // Avoid unhandled timer noise on cleanup
+      handler?.({ sessionId: 'deck_myapp_brain', type: 'assistant.text', payload: { text: 'done' } });
+      handler?.({ sessionId: 'deck_myapp_brain', type: 'session.state', payload: { state: 'idle' } });
+      completeCb?.('agy-cron-sess', { id: 'done-1', role: 'assistant', text: 'done', timestamp: Date.now() });
+      await runtime.kill().catch(() => {});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('sends command to transport session via runtime.send(), skipping busy check', async () => {
     const mockRuntime = {
       providerSessionId: 'connected-provider-session',
