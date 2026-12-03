@@ -648,6 +648,10 @@ import type { QueueSnapshot } from '../../../shared/transport-queue-types.js';
 
 const AUTH_TIMEOUT_MS = 5000;
 const MAX_QUEUE_SIZE = 100;
+export const DAEMON_QUEUE_MAX_SIZE = MAX_QUEUE_SIZE;
+export type AutoBootstrapStartOutcome = 'sent' | 'queued' | 'rejected';
+const AUTO_BOOTSTRAP_DELIVERED_TTL_MS = 5 * 60 * 1000;
+const AUTO_BOOTSTRAP_DELIVERED_MAX = 1_000;
 /**
  * A command buffered while the daemon was unreachable is only meaningful for a
  * short outage. Replaying it after a long one re-executes an intent the user
@@ -2763,6 +2767,8 @@ export class WsBridge {
   private consoleSubscriptions = new Map<WebSocket, Map<string, { subscriptionId: string; projectName: string; coordinatorSessionName: string }>>();
   private mobileSockets = new Set<WebSocket>();
   private queue: Array<{ message: string; queuedAt: number }> = [];
+  private queuedAutoBootstrapStarts = new Set<string>();
+  private deliveredAutoBootstrapStarts = new Map<string, number>();
   private authTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Audit fix (78-server reconnect-storm investigation, 2026-05-11) —
@@ -6833,15 +6839,65 @@ export class WsBridge {
         }
 
         // Replay queued messages, skipping terminal.subscribe/unsubscribe — refs replay below is authoritative
+        const queuedBatch = this.queue;
+        this.queue = [];
+        const pendingAutoIdsToVerify = [...this.queuedAutoBootstrapStarts];
+        let openSubSessionIds: Set<string> | null = null;
+        if (pendingAutoIdsToVerify.length > 0) {
+          const verified = new Set<string>();
+          let lookupUnavailable = false;
+          for (const subId of pendingAutoIdsToVerify) {
+            try {
+              const row = await getSubSessionById(db, subId, this.serverId);
+              if (!isCurrentAuthConnection()) {
+                this.queue = [...queuedBatch, ...this.queue].slice(0, MAX_QUEUE_SIZE);
+                finishLocalAuth();
+                return;
+              }
+              if (row === undefined) {
+                lookupUnavailable = true;
+                break;
+              }
+              if (row && !row.closed_at) {
+                verified.add(subId);
+              }
+            } catch {
+              lookupUnavailable = true;
+              break;
+            }
+          }
+          openSubSessionIds = lookupUnavailable ? null : verified;
+        }
+        const finalQueuedBatch = this.queue.length > 0 ? [...queuedBatch, ...this.queue] : queuedBatch;
+        this.queue = [];
         const replayNow = Date.now();
         let staleDropped = 0;
-        for (const { message: queued, queuedAt } of this.queue) {
+        const replayedSubSessionStartIds = new Set<string>();
+        for (const { message: queued, queuedAt } of finalQueuedBatch) {
           try {
+            const parsed = JSON.parse(queued) as { type?: string; id?: unknown; commandId?: unknown };
             if (replayNow - queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
               staleDropped += 1;
+              if (parsed.type === 'subsession.start' && typeof parsed.id === 'string') {
+                this.queuedAutoBootstrapStarts.delete(parsed.id);
+              }
               continue;
             }
-            const parsed = JSON.parse(queued) as { type?: string; commandId?: unknown };
+            if (parsed.type === 'subsession.start' && typeof parsed.id === 'string') {
+              const subId = parsed.id;
+              const isAutoBootstrapQueued = this.queuedAutoBootstrapStarts.has(subId);
+              if (isAutoBootstrapQueued) {
+                this.queuedAutoBootstrapStarts.delete(subId);
+                if (openSubSessionIds !== null && !openSubSessionIds.has(subId)) {
+                  continue;
+                }
+              }
+              if (replayedSubSessionStartIds.has(subId)) continue;
+              replayedSubSessionStartIds.add(subId);
+              if (isAutoBootstrapQueued) {
+                this.recordDeliveredAutoBootstrapStart(subId);
+              }
+            }
             // A session.send still tracked as inflight is replayed (once, with the
             // bridge-retry marker) by replayInflightToDaemon below; sending the raw
             // copy here as well delivered the same command twice.
@@ -6866,7 +6922,6 @@ export class WsBridge {
               ws.send(this.adaptOutgoingDaemonMessage(queued));
           } catch { /* ignore */ }
         }
-        this.queue = [];
         if (staleDropped > 0) {
           logger.warn({ serverId: this.serverId, staleDropped }, 'Dropped stale queued daemon commands instead of replaying them');
         }
@@ -15069,6 +15124,13 @@ export class WsBridge {
       logger.warn({ serverId: this.serverId, type: parsedType }, 'Dropped control command sent via generic sendToDaemon');
       return false;
     }
+    if (
+      parsedType === 'subsession.start'
+      && typeof parsed?.id === 'string'
+      && (this.queuedAutoBootstrapStarts.has(parsed.id) || this.hasRecentDeliveredAutoBootstrapStart(parsed.id))
+    ) {
+      return true;
+    }
     if (this.daemonWs && this.authenticated && this.daemonWs.readyState === WebSocket.OPEN) {
       try {
         this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
@@ -15083,6 +15145,76 @@ export class WsBridge {
       }
       return false;
     }
+  }
+
+  private recordDeliveredAutoBootstrapStart(subSessionId: string): void {
+    const now = Date.now();
+    if (this.deliveredAutoBootstrapStarts.size >= AUTO_BOOTSTRAP_DELIVERED_MAX) {
+      for (const [id, ts] of this.deliveredAutoBootstrapStarts) {
+        if (now - ts > AUTO_BOOTSTRAP_DELIVERED_TTL_MS) {
+          this.deliveredAutoBootstrapStarts.delete(id);
+        }
+      }
+    }
+    this.deliveredAutoBootstrapStarts.set(subSessionId, now);
+  }
+
+  private hasRecentDeliveredAutoBootstrapStart(subSessionId: string): boolean {
+    const ts = this.deliveredAutoBootstrapStarts.get(subSessionId);
+    if (ts === undefined) return false;
+    if (Date.now() - ts > AUTO_BOOTSTRAP_DELIVERED_TTL_MS) {
+      this.deliveredAutoBootstrapStarts.delete(subSessionId);
+      return false;
+    }
+    return true;
+  }
+
+  hasQueuedAutoBootstrapStart(subSessionId: string): boolean {
+    return this.queuedAutoBootstrapStarts.has(subSessionId);
+  }
+
+  clearAutoBootstrapStartState(subSessionId: string): void {
+    this.queuedAutoBootstrapStarts.delete(subSessionId);
+    this.deliveredAutoBootstrapStarts.delete(subSessionId);
+  }
+
+  dispatchAutoBootstrapSubSessionStart(sub: {
+    id: string;
+    type: string;
+    shellBin?: string | null;
+    cwd?: string | null;
+    ccSessionId?: string | null;
+    parentSession?: string | null;
+  }): AutoBootstrapStartOutcome {
+    const payload = JSON.stringify({
+      type: 'subsession.start',
+      id: sub.id,
+      sessionType: sub.type,
+      ...(sub.shellBin ? { shellBin: sub.shellBin } : {}),
+      ...(sub.cwd ? { cwd: sub.cwd } : {}),
+      ...(sub.ccSessionId ? { ccSessionId: sub.ccSessionId } : {}),
+      ...(sub.parentSession ? { parentSession: sub.parentSession } : {}),
+    });
+    if (this.daemonWs && this.authenticated && this.daemonWs.readyState === WebSocket.OPEN) {
+      try {
+        this.daemonWs.send(this.adaptOutgoingDaemonMessage(payload));
+        this.queuedAutoBootstrapStarts.delete(sub.id);
+        this.recordDeliveredAutoBootstrapStart(sub.id);
+        return 'sent';
+      } catch (err) {
+        logger.error({ serverId: this.serverId, err }, 'Failed to send auto-bootstrap subsession.start to daemon');
+        return 'rejected';
+      }
+    }
+    if (this.queuedAutoBootstrapStarts.has(sub.id)) {
+      return 'queued';
+    }
+    if (this.queue.length < MAX_QUEUE_SIZE) {
+      this.queuedAutoBootstrapStarts.add(sub.id);
+      this.queue.push({ message: payload, queuedAt: Date.now() });
+      return 'queued';
+    }
+    return 'rejected';
   }
 
   /**

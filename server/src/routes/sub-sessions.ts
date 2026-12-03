@@ -37,26 +37,26 @@ type SubSessionRow = Awaited<ReturnType<typeof getSubSessionsByServer>>[number];
 
 const autoBootstrapLocks = new Map<string, Promise<unknown>>();
 const AUTO_BOOTSTRAP_PENDING_TTL_MS = 5 * 60 * 1000;
-const unstartedAutoBootstrapIds = new Map<string, number>();
+const rejectedAutoBootstrapStarts = new Map<string, { claimed: boolean; ts: number }>();
 
-function markAutoBootstrapPendingStart(id: string): void {
+function markRejectedAutoBootstrapStart(id: string, claimed: boolean): void {
   const now = Date.now();
-  if (unstartedAutoBootstrapIds.size > 500) {
-    for (const [key, ts] of unstartedAutoBootstrapIds) {
-      if (now - ts > AUTO_BOOTSTRAP_PENDING_TTL_MS) unstartedAutoBootstrapIds.delete(key);
+  if (rejectedAutoBootstrapStarts.size > 500) {
+    for (const [key, entry] of rejectedAutoBootstrapStarts) {
+      if (now - entry.ts > AUTO_BOOTSTRAP_PENDING_TTL_MS) rejectedAutoBootstrapStarts.delete(key);
     }
   }
-  unstartedAutoBootstrapIds.set(id, now);
+  rejectedAutoBootstrapStarts.set(id, { claimed, ts: now });
 }
 
-function isAutoBootstrapPendingStart(id: string): boolean {
-  const ts = unstartedAutoBootstrapIds.get(id);
-  if (ts === undefined) return false;
-  if (Date.now() - ts > AUTO_BOOTSTRAP_PENDING_TTL_MS) {
-    unstartedAutoBootstrapIds.delete(id);
-    return false;
+function getRejectedAutoBootstrapEntry(id: string): { claimed: boolean; ts: number } | null {
+  const entry = rejectedAutoBootstrapStarts.get(id);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > AUTO_BOOTSTRAP_PENDING_TTL_MS) {
+    rejectedAutoBootstrapStarts.delete(id);
+    return null;
   }
-  return true;
+  return entry;
 }
 
 async function withAutoBootstrapLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
@@ -342,10 +342,19 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
       return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
     }
 
-    let delivered = false;
-    if (typeof bridge.sendToDaemon === 'function') {
-      try {
-        delivered = bridge.sendToDaemon(JSON.stringify({
+    let outcome: 'sent' | 'queued' | 'rejected' = 'rejected';
+    try {
+      if (typeof bridge.dispatchAutoBootstrapSubSessionStart === 'function') {
+        outcome = bridge.dispatchAutoBootstrapSubSessionStart({
+          id: sub.id,
+          type: sub.type,
+          shellBin: sub.shell_bin,
+          cwd: sub.cwd,
+          ccSessionId: sub.cc_session_id,
+          parentSession: sub.parent_session,
+        });
+      } else if (typeof bridge.sendToDaemon === 'function') {
+        const sent = bridge.sendToDaemon(JSON.stringify({
           type: 'subsession.start',
           id: sub.id,
           sessionType: sub.type,
@@ -354,34 +363,103 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
           ...(sub.cc_session_id ? { ccSessionId: sub.cc_session_id } : {}),
           ...(sub.parent_session ? { parentSession: sub.parent_session } : {}),
         })) === true;
-      } catch (err) {
-        logger.warn({ serverId, id: sub.id, err }, 'Failed to dispatch auto-bootstrap subsession.start via WsBridge');
+        outcome = sent ? 'sent' : 'rejected';
       }
-    }
-    if (!delivered) {
-      markAutoBootstrapPendingStart(sub.id);
+    } catch (err) {
+      logger.warn({ serverId, id: sub.id, err }, 'Failed to dispatch auto-bootstrap subsession.start via WsBridge');
     }
 
+    if (outcome === 'sent') {
+      return c.json({
+        id: sub.id,
+        sessionName,
+        subSession: sub,
+        startDisposition: 'dispatched',
+      }, 201);
+    }
+    if (outcome === 'queued') {
+      return c.json({
+        id: sub.id,
+        sessionName,
+        subSession: sub,
+        startDisposition: 'queued',
+      }, 201);
+    }
+    const aborted = c.req.raw?.signal?.aborted === true;
+    markRejectedAutoBootstrapStart(sub.id, !aborted);
     return c.json({
       id: sub.id,
       sessionName,
       subSession: sub,
-      startDisposition: delivered ? 'dispatched' : 'pending',
+      startDisposition: 'rejected',
     }, 201);
   };
 
-  if (body.auto_bootstrap === true && body.type === 'shell' && effectiveParentSession) {
+  const canAutoBootstrap = body.auto_bootstrap === true
+    && body.type === 'shell'
+    && Boolean(effectiveParentSession)
+    && memberMayCreate
+    && (realMembershipForCreate === 'owner' || realMembershipForCreate === 'admin');
+
+  if (canAutoBootstrap) {
     const lockKey = `${serverId}\0${effectiveParentSession}`;
     return withAutoBootstrapLock(lockKey, async () => {
       const existingList = (await getSubSessionsByServer(c.env.DB, serverId, { includeExecutionClones: false })) ?? [];
       const existing = findExistingOpenSubSessionForParent(existingList, effectiveParentSession);
       if (existing) {
+        const bridge = WsBridge.get(serverId);
+        if (bridge.hasQueuedAutoBootstrapStart?.(existing.id)) {
+          return c.json({
+            id: existing.id,
+            sessionName: `deck_sub_${existing.id}`,
+            subSession: existing,
+            reused: true,
+            startDisposition: 'queued',
+          }, 200);
+        }
+        const rejectedEntry = getRejectedAutoBootstrapEntry(existing.id);
+        if (rejectedEntry) {
+          if (typeof bridge.dispatchAutoBootstrapSubSessionStart === 'function') {
+            try {
+              const retryOutcome = bridge.dispatchAutoBootstrapSubSessionStart({
+                id: existing.id,
+                type: existing.type,
+                shellBin: existing.shell_bin,
+                cwd: existing.cwd,
+                ccSessionId: existing.cc_session_id,
+                parentSession: existing.parent_session,
+              });
+              if (retryOutcome === 'sent' || retryOutcome === 'queued') {
+                rejectedAutoBootstrapStarts.delete(existing.id);
+                return c.json({
+                  id: existing.id,
+                  sessionName: `deck_sub_${existing.id}`,
+                  subSession: existing,
+                  reused: true,
+                  startDisposition: retryOutcome === 'sent' ? 'dispatched' : 'queued',
+                }, 200);
+              }
+            } catch (err) {
+              logger.warn({ serverId, id: existing.id, err }, 'Failed retry dispatch for rejected auto-bootstrap');
+            }
+          }
+          if (!rejectedEntry.claimed) {
+            rejectedEntry.claimed = c.req.raw?.signal?.aborted !== true;
+            return c.json({
+              id: existing.id,
+              sessionName: `deck_sub_${existing.id}`,
+              subSession: existing,
+              reused: true,
+              startDisposition: 'rejected',
+            }, 200);
+          }
+        }
         return c.json({
           id: existing.id,
           sessionName: `deck_sub_${existing.id}`,
           subSession: existing,
           reused: true,
-          startDisposition: isAutoBootstrapPendingStart(existing.id) ? 'pending' : 'reused',
+          startDisposition: 'reused',
         }, 200);
       }
       return createAndRespond(true);
@@ -662,8 +740,9 @@ subSessionRoutes.delete('/:id/sub-sessions/:subId', async (c) => {
   if (role !== 'owner' && role !== 'admin') return c.json({ error: 'forbidden' }, 403);
 
   await deleteSubSession(c.env.DB, subId, serverId);
-  unstartedAutoBootstrapIds.delete(subId);
+  rejectedAutoBootstrapStarts.delete(subId);
   const bridge = WsBridge.get(serverId);
+  bridge.clearAutoBootstrapStartState?.(subId);
   bridge.invalidateSessionAgentTypeCache?.(`deck_sub_${subId}`);
   void bridge.revalidateShareSocketsForTarget({ kind: 'subsession', serverId, subSessionId: subId });
   return c.json({ ok: true });

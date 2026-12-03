@@ -542,7 +542,7 @@ describe('sub-session routes', () => {
     expect(dbRows).toHaveLength(1);
   });
 
-  it('POST /sub-sessions with auto_bootstrap=true marks startDisposition=pending when bridge sendToDaemon does not deliver so concurrent reused callers can recover the same ID without a second DB row', async () => {
+  it('POST /sub-sessions with auto_bootstrap=true assigns rejected recovery ownership to only one caller when bridge rejects', async () => {
     const { getSubSessionsByServer } = await import('../src/db/queries.js');
     const dbRows: any[] = [];
     vi.mocked(getSubSessionsByServer).mockImplementation(async () => [...dbRows]);
@@ -608,8 +608,8 @@ describe('sub-session routes', () => {
     expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
     expect([res1.status, res2.status].sort()).toEqual([200, 201]);
     expect(body1.id).toBe(body2.id);
-    expect(body1.startDisposition).toBe('pending');
-    expect(body2.startDisposition).toBe('pending');
+    expect(body1.startDisposition).toBe('rejected');
+    expect(body2.startDisposition).toBe('reused');
     expect(body2.reused).toBe(true);
   });
 
@@ -704,6 +704,38 @@ describe('sub-session routes', () => {
     expect(res.status).toBe(201);
     const body = await res.json() as any;
     expect(body.reused).toBeUndefined();
+    expect(createSubSessionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores auto_bootstrap=true for share-only participants so start remains governed by shared WebSocket lifecycle policy', async () => {
+    const { getSubSessionsByServer } = await import('../src/db/queries.js');
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValueOnce({
+      ok: false,
+      reason: 'share-direct-surface-denied',
+    });
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'participant' },
+    });
+
+    const res = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_shared_main',
+        auto_bootstrap: true,
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    const body = await res.json() as any;
+    expect(body.startDisposition).toBeUndefined();
+    expect(body.reused).toBeUndefined();
+    expect(getSubSessionsByServer).not.toHaveBeenCalled();
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
     expect(createSubSessionMock).toHaveBeenCalledTimes(1);
   });
 });

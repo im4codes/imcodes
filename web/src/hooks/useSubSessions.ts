@@ -39,6 +39,7 @@ import { TRANSPORT_QUEUE_DELIVERY_EVENT_TYPE, type QueueEvent } from '@shared/tr
 import { isValidTransportQueueWireEvent } from '@shared/transport-queue-wire.js';
 import { isActiveTurnFinishedError } from '../session-live-status.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
+import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { SESSION_INCOGNITO_UNSUPPORTED } from '@shared/session-incognito-types.js';
 import { forgetIncognitoTimelineSessions, registerIncognitoTimelineSession } from './useTimeline.js';
 
@@ -183,6 +184,22 @@ export function useSubSessions(
   const disableHttpLoadRef = useRef(disableHttpLoad);
   disableHttpLoadRef.current = disableHttpLoad;
   const prevDisableHttpLoadRef = useRef(disableHttpLoad);
+  const pendingRejectedRecoveryIdsRef = useRef<Map<string, Set<string>>>(new Map());
+  const addRejectedRecoveryId = useCallback((targetServerId: string, subId: string) => {
+    let set = pendingRejectedRecoveryIdsRef.current.get(targetServerId);
+    if (!set) {
+      set = new Set<string>();
+      pendingRejectedRecoveryIdsRef.current.set(targetServerId, set);
+    }
+    set.add(subId);
+  }, []);
+  const clearRejectedRecoveryId = useCallback((targetServerId: string | null | undefined, subId: string) => {
+    if (!targetServerId) return;
+    const set = pendingRejectedRecoveryIdsRef.current.get(targetServerId);
+    if (!set) return;
+    set.delete(subId);
+    if (set.size === 0) pendingRejectedRecoveryIdsRef.current.delete(targetServerId);
+  }, []);
   const prevScopeInputsRef = useRef<{ serverId: string | null; connected: boolean; disableHttpLoad: boolean }>({
     serverId,
     connected,
@@ -504,6 +521,28 @@ export function useSubSessions(
       // daemon has already observed that no turn is active. Reconcile the
       // sub-session immediately instead of waiting for a session.state frame
       // that may have been coalesced while this window was hidden/reconnecting.
+      if (msg.type === DAEMON_MSG.RECONNECTED) {
+        const activeServer = serverIdRef.current;
+        if (activeServer && !disableHttpLoadRef.current) {
+          const pendingIds = pendingRejectedRecoveryIdsRef.current.get(activeServer);
+          if (pendingIds && pendingIds.size > 0) {
+            const toRecover = rawSubSessionsSnapshotRef.current.filter(
+              (s) => (!s.serverId || s.serverId === activeServer) && pendingIds.has(s.id),
+            );
+            pendingRejectedRecoveryIdsRef.current.delete(activeServer);
+            const rebuildInputs = buildSubSessionRebuildInputs(toRecover);
+            if (rebuildInputs.length > 0) {
+              try {
+                ws.subSessionRebuildAll?.(rebuildInputs);
+              } catch (err) {
+                console.warn('[sub-sessions] rejected recovery rebuild_all send failed', err);
+              }
+            }
+          }
+        }
+        return;
+      }
+
       if (msg.type === 'command.ack'
         && msg.status === 'error'
         && isActiveTurnFinishedError(msg.error)
@@ -523,6 +562,9 @@ export function useSubSessions(
       if (msg.type === 'subsession.created' || msg.type === SUBSESSION_CREATED_BATCH_MSG) {
         const items: any[] = msg.type === SUBSESSION_CREATED_BATCH_MSG ? (Array.isArray((msg as any).items) ? (msg as any).items : []) : [msg];
         const validItems = items.filter((m) => m && m.id);
+        for (const item of validItems) {
+          clearRejectedRecoveryId(serverIdRef.current, String(item.id));
+        }
         if (validItems.length > 0) {
           setSubSessions((prev) => {
             // Avoid building an O(N) Map on single-item updates (e.g. legacy 1-by-1 stream).
@@ -672,6 +714,7 @@ export function useSubSessions(
           : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
         if (removedId) {
           const activeServer = serverIdRef.current;
+          clearRejectedRecoveryId(activeServer, removedId);
           getPendingIncognitoSet(activeServer)?.delete(removedId);
           forgetIncognitoTimelineSessions(activeServer, rawSession || toSessionName(removedId));
           setSubSessions((prev) => prev.filter((s) => s.id !== removedId));
@@ -716,6 +759,7 @@ export function useSubSessions(
       if (msg.type === 'subsession.sync') {
         const m = msg as any;
         if (m.id) {
+          clearRejectedRecoveryId(serverIdRef.current, String(m.id));
           getPendingIncognitoSet(serverIdRef.current)?.delete(m.id);
           setSubSessions((prev) => prev.map((s) => {
             if (s.id !== m.id) return s;
@@ -1052,16 +1096,24 @@ export function useSubSessions(
           (prev) => (prev.some((s) => s.id === res.id) ? prev : [...prev, reusedSub]),
           requestServerId,
         );
-        if (
-          res.startDisposition === 'pending'
-          && stillSameContext
-          && requestWs
-          && connectedRef.current
-          && rebuiltRef.current
-        ) {
-          const rebuildInputs = buildSubSessionRebuildInputs([reusedSub]);
-          if (rebuildInputs.length > 0) {
-            requestWs.subSessionRebuildAll?.(rebuildInputs);
+        if (res.startDisposition === 'rejected') {
+          addRejectedRecoveryId(requestServerId, reusedSub.id);
+          if (stillSameContext && requestWs && connectedRef.current) {
+            if (rebuiltRef.current) {
+              const rebuildInputs = buildSubSessionRebuildInputs([reusedSub]);
+              if (rebuildInputs.length > 0) {
+                requestWs.subSessionRebuildAll?.(rebuildInputs);
+              }
+            } else {
+              requestWs.subSessionStart?.(
+                reusedSub.id,
+                reusedSub.type,
+                reusedSub.shellBin ?? undefined,
+                reusedSub.cwd ?? undefined,
+                reusedSub.ccSessionId ?? undefined,
+                reusedSub.parentSession ?? undefined,
+              );
+            }
           }
         }
         return existingSnapshot ?? reusedSub;
@@ -1091,8 +1143,11 @@ export function useSubSessions(
         (prev) => (prev.some((s) => s.id === sub.id) ? prev : [...prev, sub]),
         requestServerId,
       );
-      if (res.startDisposition === 'dispatched') {
+      if (res.startDisposition === 'dispatched' || res.startDisposition === 'queued') {
         return sub;
+      }
+      if (res.startDisposition === 'rejected') {
+        addRejectedRecoveryId(requestServerId, sub.id);
       }
       if (!stillSameContext || !requestWs || !connectedRef.current) {
         return sub;
