@@ -108,6 +108,8 @@ import {
   EXECUTION_POOL_SDKS_HOOK_PATH,
   type ExecutionPoolMcpToolName,
 } from '../../shared/execution-pool-mcp.js';
+import { registerP2pMcpTools, type P2pMcpToolDeps } from './p2p-mcp-tools.js';
+import { P2P_DAEMON_RPC_PATH, type P2pMcpToolName } from '../../shared/p2p-mcp-tools.js';
 import { probeExecutionPoolSdks, type ExecutionPoolSdkProbeResult } from './sdk-execution-pool-probe.js';
 import { getCachedSupervisorDefaults, refreshSupervisorDefaultsCache, updateSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
 import { fileTransferMcpTimeoutMs } from '../../shared/transport/file-transfer.js';
@@ -124,6 +126,7 @@ export interface MemoryMcpServerOptions {
   /** Injected by tests; production binds the real registry. */
   supervisionToolDeps?: SupervisionMcpToolDeps;
   executionPoolToolDeps?: ExecutionPoolMcpToolDeps;
+  p2pToolDeps?: P2pMcpToolDeps;
   resourceGuard?: MemoryMcpResourceGuard;
   /** Tools this connection never publishes (see resolveTaskPairWithheldMcpTools). */
   withheldTools?: readonly string[];
@@ -471,6 +474,7 @@ export function createMemoryMcpServer(
   supervisionToolDeps: SupervisionMcpToolDeps = {},
   catalogOptions: MemoryMcpServerCatalogOptions = {},
   executionPoolToolDeps: ExecutionPoolMcpToolDeps = {},
+  p2pToolDeps: P2pMcpToolDeps = {},
 ): McpServer {
   const server = new McpServer({
     name: IMCODES_MEMORY_MCP_SERVER_NAME,
@@ -557,6 +561,21 @@ export function createMemoryMcpServer(
     }),
     ...(executionPoolToolDeps.loadKnowledge ? { loadKnowledge: executionPoolToolDeps.loadKnowledge } : {}),
     ...(executionPoolToolDeps.saveKnowledge ? { saveKnowledge: executionPoolToolDeps.saveKnowledge } : {}),
+  })) registered.set(name, tool);
+  const hasCustomP2pHandlers = Boolean(
+    p2pToolDeps.startRun
+    || p2pToolDeps.getRun
+    || p2pToolDeps.listRuns
+    || p2pToolDeps.cancelRun
+    || p2pToolDeps.invokeDaemonTool,
+  );
+  for (const [name, tool] of registerP2pMcpTools(server, caller, {
+    ...(toolDeps.invokeDaemonP2pTool && !hasCustomP2pHandlers
+      ? { invokeDaemonTool: toolDeps.invokeDaemonP2pTool }
+      : {}),
+    isProjectBrain: p2pToolDeps.isProjectBrain ?? supervisionToolDeps.isProjectBrain,
+    participantTurnRequired: p2pToolDeps.participantTurnRequired ?? toolDeps.participantTurnRequired,
+    ...p2pToolDeps,
   })) registered.set(name, tool);
   // Withheld tools are gone from this connection: not listed, not discoverable
   // through mcp_tool_search and not callable.
@@ -750,6 +769,29 @@ export function mergeDefaultToolDeps(
               const result = response.result;
               if (!result || typeof result !== 'object' || Array.isArray(result)) {
                 throw new Error('daemon_execution_pool_invalid_response');
+              }
+              return result as Record<string, unknown>;
+            };
+          })()
+        : undefined),
+    invokeDaemonP2pTool: toolDeps.invokeDaemonP2pTool
+      ?? (resourceOwner && caller.sessionName
+        ? (() => {
+            const postP2pHook = createResourceOwnerHookWithEpochRefresh({
+              resourceOwner,
+              callerSessionName: caller.sessionName!,
+              requireHookPort,
+              hookPath: P2P_DAEMON_RPC_PATH,
+              timeoutMs: MEMORY_MCP_DEFAULT_REQUEST_TIMEOUT_MS,
+              staleRuntimeError: DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR,
+              rejectStopped: true,
+              env: initialBridgeEnv,
+            });
+            return async (name: P2pMcpToolName, input?: unknown) => {
+              const response = await postP2pHook({ serverId: caller.serverId, tool: name, input });
+              const result = response.result;
+              if (!result || typeof result !== 'object' || Array.isArray(result)) {
+                throw new Error('daemon_p2p_invalid_response');
               }
               return result as Record<string, unknown>;
             };
@@ -1123,6 +1165,7 @@ export function createMemoryMcpServerFromEnv(options: MemoryMcpServerOptions = {
       ...(remoteMcpExtensions ? { remoteMcpExtensions } : {}),
     },
     options.executionPoolToolDeps,
+    options.p2pToolDeps,
   );
 }
 

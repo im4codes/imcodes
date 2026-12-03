@@ -63,11 +63,14 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // Adding the 3 on-demand port-forwarding tools (`port_forward_open`,
 // `port_forward_list`, `port_forward_close` + group:port-forwarding) adds
 // ~5.2 KiB authored / ~5.7 KiB raw on full stdio (76,377 raw bytes measured);
-// keep tight reviewable headroom above that measured surface while leaving
+// Adding the 4 on-demand Team P2P discussion tools (`p2p_start`, `p2p_status`,
+// `p2p_list`, `p2p_cancel` + group:p2p) adds ~4.0 KiB raw (80,444 raw bytes
+// measured across all groups including capabilityService); keep tight reviewable
+// headroom above that measured surface while leaving
 // MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES unchanged (on-demand only).
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 70_000;
-// Raw = authored + the MCP SDK framing (measured 76,377 bytes on full stdio).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 78_000;
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 72_500;
+// Raw = authored + the MCP SDK framing (80,444 bytes measured across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 82_500;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,

@@ -78,4 +78,83 @@ describe('p2p execution marker', () => {
       failedByAgent: true,
     });
   });
+
+  it('accepts executionMode=task_pairs with non-empty deduplicated pairTaskIds and review_only without pairTaskIds', () => {
+    const taskPairsContent = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'completed'),
+      executionMode: 'task_pairs',
+      pairTaskIds: [' tsk_alpha ', 'tsk_beta', 'tsk_alpha'],
+    });
+    expect(validateP2pExecutionMarkerContent(taskPairsContent, spec)).toMatchObject({
+      ok: true,
+      marker: {
+        executionMode: 'task_pairs',
+        pairTaskIds: ['tsk_alpha', 'tsk_beta'],
+      },
+    });
+
+    const reviewOnlyContent = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'completed'),
+      executionMode: 'review_only',
+      summary: 'Analysis only as requested.',
+    });
+    expect(validateP2pExecutionMarkerContent(reviewOnlyContent, spec)).toMatchObject({
+      ok: true,
+      marker: {
+        executionMode: 'review_only',
+        summary: 'Analysis only as requested.',
+      },
+    });
+  });
+
+  it('rejects invalid executionMode, invalid pairTaskIds, and empty pairTaskIds on completed task_pairs markers', () => {
+    const badMode = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'completed'),
+      executionMode: 'invalid_mode' as never,
+    });
+    expect(validateP2pExecutionMarkerContent(badMode, spec)).toMatchObject({
+      ok: false,
+      reason: 'execution_mode_invalid',
+    });
+
+    const badIds = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'completed'),
+      executionMode: 'task_pairs',
+      pairTaskIds: ['tsk_ok', '  '],
+    });
+    expect(validateP2pExecutionMarkerContent(badIds, spec)).toMatchObject({
+      ok: false,
+      reason: 'pair_task_ids_invalid',
+    });
+
+    const missingIds = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'completed'),
+      executionMode: 'task_pairs',
+    });
+    expect(validateP2pExecutionMarkerContent(missingIds, spec)).toMatchObject({
+      ok: false,
+      reason: 'pair_task_ids_required',
+    });
+
+    const emptyIds = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'completed'),
+      executionMode: 'task_pairs',
+      pairTaskIds: [],
+    });
+    expect(validateP2pExecutionMarkerContent(emptyIds, spec)).toMatchObject({
+      ok: false,
+      reason: 'pair_task_ids_required',
+    });
+
+    const failedTaskPairs = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'failed'),
+      executionMode: 'task_pairs',
+      error: 'could not create pairs',
+    });
+    expect(validateP2pExecutionMarkerContent(failedTaskPairs, spec)).toMatchObject({
+      ok: false,
+      reason: 'could not create pairs',
+      failedByAgent: true,
+    });
+  });
 });

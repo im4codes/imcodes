@@ -1833,7 +1833,7 @@
   },
   "p2p": {
     "final_original_request_reminder": "在完成討論綜合後，務必直接落實並完整回應使用者的原始請求，不要只停留在討論總結。\n使用者的原始請求是：「{{request}}」",
-    "post_summary_execute_prompt": "團隊 討論已完成。請把討論檔案作為上下文，然後在目前工作階段中直接落實並完成使用者的原始請求。\n討論檔案：{{discussionFile}}\n使用者的原始請求是：「{{request}}」\n不要再次停留在討論總結。",
+    "post_summary_execute_prompt": "團隊 討論已完成。請把討論檔案作為上下文，直接落實收斂方案，無需再向使用者請求二次批准（除非原始請求明確要求僅做審查/分析/規劃而不執行）。在啟用任務對（task pairs）的 Brain 工作階段中，請透過 pair_create 將複雜或多步驟方案自動拆解為結構化任務對並依相依性（dependsOn）派發；否則在目前工作階段中直接落實並完成使用者的原始請求。\n討論檔案：{{discussionFile}}\n使用者的原始請求是：「{{request}}」\n不要再次停留在討論總結。",
     "discussion_language_instruction": "請用{{language}}回覆。",
     "ring": {
       "active": "R{{round}}/{{totalRounds}}",

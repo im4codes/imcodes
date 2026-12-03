@@ -24,6 +24,7 @@ import {
   getLegacyModeKeyForExecutionRound,
   getP2pMode,
   isComboMode,
+  isP2pBrainSessionName,
   parseModePipeline,
   roundPrompt,
   type P2pMode,
@@ -102,7 +103,11 @@ import {
   validateP2pExecutionMarkerContent,
   type P2pExecutionMarker,
   type P2pExecutionMarkerSpec,
+  type P2pExecutionMode,
 } from '../../shared/p2p-execution-marker.js';
+import { extractSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
+import { TASK_PAIR_ENGINE_ENV } from '../../shared/task-pair.js';
+import { getTaskPairStore, type StoredTaskPair } from './task-pairs/store.js';
 import enLocale from '../../web/src/i18n/locales/en.json' with { type: 'json' };
 import zhCNLocale from '../../web/src/i18n/locales/zh-CN.json' with { type: 'json' };
 import zhTWLocale from '../../web/src/i18n/locales/zh-TW.json' with { type: 'json' };
@@ -277,6 +282,8 @@ export interface P2pRun {
   executionCycleCurrent?: number | null;
   executionCycleTotal?: number | null;
   executionMarkerPath?: string | null;
+  executionMode?: P2pExecutionMode;
+  executionPairTaskIds?: string[];
   /** Parallel hop runtime state across all rounds. */
   hopStates: P2pHopRuntime[];
   activeTargetSessions: string[];
@@ -443,10 +450,49 @@ export function extractOpenSpecAutoDeliverStrictSegment(content: string): string
  * `activeRuns` until daemon restart (the underlying OOM trigger).
  */
 const currentScriptAborters = new Map<string, () => void>();
+const pairExecutionWaitAborters = new Map<string, () => void>();
 
-/** Test-only: clear the abort registry between tests. */
+/** Test-only: clear the abort registry between runs. */
 export function __resetCurrentScriptAbortersForTests(): void {
   currentScriptAborters.clear();
+  pairExecutionWaitAborters.clear();
+}
+
+let PAIR_EXECUTION_WAIT_TIMEOUT_MS = 6 * 60 * 60_000;
+let PAIR_EXECUTION_WAIT_POLL_MS = 5_000;
+/** Test-only: override pair-execution wait timeout & fallback poll interval. */
+export function _setPairExecutionWaitTimingForTests(options: { timeoutMs?: number; pollMs?: number }): void {
+  if (typeof options.timeoutMs === 'number' && options.timeoutMs > 0) {
+    PAIR_EXECUTION_WAIT_TIMEOUT_MS = options.timeoutMs;
+  }
+  if (typeof options.pollMs === 'number' && options.pollMs > 0) {
+    PAIR_EXECUTION_WAIT_POLL_MS = options.pollMs;
+  }
+}
+
+export function shouldUsePairExecutionForP2pRun(
+  run: Partial<Pick<P2pRun, 'launchOrigin' | 'initiatorSession'>>,
+): boolean {
+  if (run.launchOrigin?.kind === 'openspec_auto_deliver') return false;
+  const initiatorSession = run.initiatorSession?.trim();
+  if (!initiatorSession) return false;
+  const envChoice = process.env[TASK_PAIR_ENGINE_ENV]?.trim();
+  if (envChoice === 'legacy') return false;
+  const session = getSession(initiatorSession);
+  const isBrain = session?.role === 'brain' || isP2pBrainSessionName(initiatorSession);
+  if (!isBrain) return false;
+  if (envChoice === 'pairs') return true;
+  const snapshot = session ? extractSessionSupervisionSnapshot(session.transportConfig ?? null) : null;
+  if (snapshot?.pairEngine === 'legacy') return false;
+  const project = session?.projectName?.trim();
+  if (project) {
+    try {
+      if (getTaskPairStore().getProjectSettings(project).engine === 'legacy') return false;
+    } catch {
+      // Store may not be initialized in lightweight unit tests; do not block Brain pair mode.
+    }
+  }
+  return true;
 }
 
 const P2P_POST_SUMMARY_EXECUTE_TEMPLATES: Record<string, string> = {
@@ -466,13 +512,27 @@ export interface PostSummaryExecutionPromptSpec extends P2pExecutionMarkerSpec {
   markerPath: string;
 }
 
+function buildPostSummaryPairExecutionGuidance(): string {
+  return [
+    'Task-Pair Execution Policy (Brain session):',
+    '- Do NOT stop to ask the user for secondary approval unless the original request explicitly asked for review/analysis/plan ONLY without executing.',
+    '- For implementation, bug-fix, or audit-and-fix requests: immediately decompose the converged plan into structured task pairs via `pair_create` (using `dependsOn` for wave/file-overlap ordering), instead of cramming multi-step plans into inline single-session edits or a single ephemeral clone.',
+    '- After creating and dispatching all task pairs, write the completed marker with `"executionMode": "task_pairs"` and `"pairTaskIds": ["tsk_...", ...]`.',
+    '- Only if the original request explicitly asked for review/analysis/plan ONLY with no execution, deliver the report/plan and write the completed marker with `"executionMode": "review_only"`.',
+  ].join('\n');
+}
+
 function buildPostSummaryExecutionBasePrompt(
-  run: Pick<P2pRun, 'contextFilePath' | 'userText' | 'locale' | 'dedicatedExecutionRouting'>,
+  run: Pick<P2pRun, 'contextFilePath' | 'userText' | 'locale' | 'dedicatedExecutionRouting'>
+    & Partial<Pick<P2pRun, 'initiatorSession' | 'launchOrigin'>>,
 ): string {
   const template = P2P_POST_SUMMARY_EXECUTE_TEMPLATES[run.locale ?? ''] ?? P2P_POST_SUMMARY_EXECUTE_TEMPLATES.en;
   const base = template
     .replaceAll('{{discussionFile}}', run.contextFilePath)
     .replaceAll('{{request}}', run.userText);
+  if (shouldUsePairExecutionForP2pRun(run)) {
+    return `${base}\n\n${buildPostSummaryPairExecutionGuidance()}`;
+  }
   return applyExecutionRoutingToFinalExecutionPrompt(base, run.dedicatedExecutionRouting);
 }
 
@@ -511,7 +571,7 @@ function applyExecutionRoutingToFinalExecutionPrompt(
 
 function buildPostSummaryExecutionProofBlock(
   markerSpec: PostSummaryExecutionPromptSpec,
-  options: { attempt?: number; deadlineAt?: number } = {},
+  options: { attempt?: number; deadlineAt?: number; pairExecution?: boolean } = {},
 ): string {
   const successMarker = stringifyP2pExecutionMarker(buildP2pExecutionMarker(markerSpec, 'completed')).trimEnd();
   const failureMarker = stringifyP2pExecutionMarker({
@@ -524,12 +584,31 @@ function buildPostSummaryExecutionProofBlock(
   const attemptLine = options.attempt && options.attempt > 1
     ? `\nThis is retry attempt ${options.attempt}; the required marker has not been observed yet.`
     : '';
+  const pairContractBlock = options.pairExecution
+    ? (() => {
+        const pairMarker = stringifyP2pExecutionMarker({
+          ...buildP2pExecutionMarker(markerSpec, 'completed'),
+          executionMode: 'task_pairs',
+          pairTaskIds: ['tsk_example1', 'tsk_example2'],
+          summary: 'Created and dispatched task pairs for the converged plan.',
+        }).trimEnd();
+        const cycleNote = markerSpec.cycleIndex < markerSpec.cycleTotal
+          ? `\n- Multi-round audit loop (cycle ${markerSpec.cycleIndex}/${markerSpec.cycleTotal}): once you write the marker with "executionMode": "task_pairs" and "pairTaskIds", the orchestrator will wait for every listed pair to close (pair_close action=done) and then automatically launch cycle ${markerSpec.cycleIndex + 1}/${markerSpec.cycleTotal} Team discussion to re-audit the merged fixes. Do NOT wait for pair completion inside this turn.`
+          : `\n- Once every task pair is created and dispatched via pair_create, write the marker with "executionMode": "task_pairs" and "pairTaskIds"; this discussion run will then complete cleanly while you supervise and merge the pairs.`;
+        return `${cycleNote}
+
+Task-pairs completed marker example:
+\`\`\`json
+${pairMarker}
+\`\`\``;
+      })()
+    : '';
 
   return `Execution proof required before the P2P workflow can continue:
-- After you have directly executed the original request, write this exact JSON marker to: ${markerSpec.markerPath}
+- After you have directly executed the original request (or created and dispatched all required task pairs), write this exact JSON marker to: ${markerSpec.markerPath}
 - Keep runId, cycleIndex, cycleTotal, nonce, and status exactly as shown. Do not write the marker before doing the work.
 - If you cannot complete the request, write the failed marker instead and include a short error field.
-- The daemon will retry this prompt while the marker is missing; idling without the marker does not count as success.${deadlineLine}${attemptLine}
+- The daemon will retry this prompt while the marker is missing; idling without the marker does not count as success.${deadlineLine}${attemptLine}${pairContractBlock}
 
 Completed marker:
 \`\`\`json
@@ -543,14 +622,16 @@ ${failureMarker}
 }
 
 function buildInlinePostSummaryExecutionInstruction(
-  run: Pick<P2pRun, 'contextFilePath' | 'userText' | 'locale' | 'dedicatedExecutionRouting'>,
+  run: Pick<P2pRun, 'contextFilePath' | 'userText' | 'locale' | 'dedicatedExecutionRouting'>
+    & Partial<Pick<P2pRun, 'initiatorSession' | 'launchOrigin'>>,
   markerSpec: PostSummaryExecutionPromptSpec,
 ): string {
+  const pairExecution = shouldUsePairExecutionForP2pRun(run);
   return `After writing the required summary or plan, continue in the same turn and directly execute the user's original request. Do not wait for a separate follow-up prompt.
 
 ${buildPostSummaryExecutionBasePrompt(run)}
 
-${buildPostSummaryExecutionProofBlock(markerSpec)}`;
+${buildPostSummaryExecutionProofBlock(markerSpec, { pairExecution })}`;
 }
 
 function buildPostSummaryExecutionConfirmationPrompt(
@@ -586,7 +667,8 @@ ${buildPostSummaryExecutionProofBlock(markerSpec, options)}`;
 }
 
 export function buildPostSummaryExecutionPrompt(
-  run: Pick<P2pRun, 'contextFilePath' | 'userText' | 'locale' | 'dedicatedExecutionRouting'>,
+  run: Pick<P2pRun, 'contextFilePath' | 'userText' | 'locale' | 'dedicatedExecutionRouting'>
+    & Partial<Pick<P2pRun, 'initiatorSession' | 'launchOrigin'>>,
   markerSpec?: PostSummaryExecutionPromptSpec,
   options: { attempt?: number; deadlineAt?: number } = {},
 ): string {
@@ -597,7 +679,7 @@ export function buildPostSummaryExecutionPrompt(
 
   return appendLanguageInstruction(`${basePrompt}
 
-${buildPostSummaryExecutionProofBlock(markerSpec, options)}`);
+${buildPostSummaryExecutionProofBlock(markerSpec, { ...options, pairExecution: shouldUsePairExecutionForP2pRun(run) })}`);
 }
 
 const P2P_SUPPORTED_I18N_LOCALES = new Set(['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']);
@@ -699,6 +781,7 @@ export function serializeP2pRun(run: P2pRun): P2pRunUpdatePayload {
     execution_attempt: run.executionAttempt ?? null,
     execution_cycle_current: run.executionCycleCurrent ?? null,
     execution_cycle_total: run.executionCycleTotal ?? null,
+    ...(run.executionPairTaskIds?.length ? { execution_pair_task_ids: [...run.executionPairTaskIds] } : {}),
     hop_started_at: run.hopStartedAt || null,
     active_hop_number: currentHopState ? currentHopState.hop_index : null,
     active_round_hop_number: currentHopState && run.totalTargets > 0
@@ -1579,6 +1662,10 @@ export async function cancelP2pRun(runId: string, serverLink: ServerLink | null,
   if (aborter) {
     try { aborter(); } catch { /* ignore — best effort */ }
   }
+  const pairWaitAborter = pairExecutionWaitAborters.get(runId);
+  if (pairWaitAborter) {
+    try { pairWaitAborter(); } catch { /* ignore — best effort */ }
+  }
 
   if (run.status === 'queued') {
     run.activePhase = 'queued';
@@ -1833,6 +1920,8 @@ async function appendPostSummaryExecutionAudit(
     '',
     `Marker file: ${spec.markerPath}`,
     `Status: ${marker.status}`,
+    marker.executionMode ? `Execution mode: ${marker.executionMode}` : null,
+    marker.pairTaskIds?.length ? `Pair task IDs: ${marker.pairTaskIds.join(', ')}` : null,
     `Attempts: ${attempts}`,
     marker.summary ? `Summary: ${marker.summary}` : null,
     marker.changedFiles?.length ? 'File changes were reported by the execution marker; inspect the workspace for details.' : null,
@@ -1845,6 +1934,154 @@ async function appendPostSummaryExecutionAudit(
     await appendFile(run.contextFilePath, `\n${lines.join('\n')}`, 'utf8');
   } catch (err) {
     logger.warn({ runId: run.id, markerPath: spec.markerPath, err }, 'P2P: failed to append post-summary execution audit');
+  }
+}
+
+function resolvePairProjectForRun(run: Pick<P2pRun, 'initiatorSession' | 'mainSession'>): string | null {
+  const initiator = getSession(run.initiatorSession);
+  if (initiator?.projectName?.trim()) return initiator.projectName.trim();
+  const main = getSession(run.mainSession);
+  if (main?.projectName?.trim()) return main.projectName.trim();
+  if (run.mainSession.startsWith('deck_') && run.mainSession.length > 'deck_'.length) {
+    return run.mainSession.slice('deck_'.length);
+  }
+  const initMatch = run.initiatorSession.match(/^deck_(.+)_brain$/);
+  if (initMatch?.[1]) return initMatch[1];
+  return null;
+}
+
+function validateP2pExecutionPairTaskIds(
+  run: Pick<P2pRun, 'initiatorSession' | 'mainSession'>,
+  pairTaskIds: readonly string[],
+): { ok: true; project: string; taskIds: string[] } | { ok: false; reason: string } {
+  const project = resolvePairProjectForRun(run);
+  if (!project) return { ok: false, reason: 'pair_execution_project_unavailable' };
+  const store = getTaskPairStore();
+  const taskIds = [...new Set(pairTaskIds.map((id) => id.trim()).filter(Boolean))];
+  if (taskIds.length === 0) return { ok: false, reason: 'pair_task_ids_required' };
+  for (const taskId of taskIds) {
+    const owned = store.getPair(project, taskId);
+    if (owned) continue;
+    const crossProject = store.findPairsByTaskId(taskId).some((pair) => pair.project !== project);
+    return {
+      ok: false,
+      reason: crossProject ? `cross_project_pair_task_id:${taskId}` : `missing_pair_task_id:${taskId}`,
+    };
+  }
+  return { ok: true, project, taskIds };
+}
+
+async function appendP2pPairExecutionCompletionHandoff(
+  run: P2pRun,
+  spec: PostSummaryExecutionRuntimeSpec,
+  pairs: readonly StoredTaskPair[],
+): Promise<void> {
+  const lines = [
+    '',
+    `## P2P Pair Execution Completed (cycle ${spec.cycleIndex}/${spec.cycleTotal})`,
+    '',
+    `All ${pairs.length} task pair(s) from cycle ${spec.cycleIndex}/${spec.cycleTotal} reached accepted \`done\`:`,
+  ];
+  for (const pair of pairs) {
+    const title = pair.state.title?.trim() || pair.state.taskId;
+    const head = pair.state.material?.head ? ` head=${pair.state.material.head}` : '';
+    const verdictSummary = pair.state.lastVerdict?.auditDetails?.summary?.trim()
+      || pair.state.lastVerdict?.noticeText?.trim()
+      || '';
+    const summarySnippet = verdictSummary ? ` — ${verdictSummary.replace(/\s+/g, ' ').slice(0, 240)}` : '';
+    lines.push(`- ${pair.state.taskId} (${title}): status=${pair.state.status}${head}${summarySnippet}`);
+  }
+  lines.push('');
+  try {
+    await flushP2pDiscussionWriteQueue(run.contextFilePath);
+    await appendFile(run.contextFilePath, `\n${lines.join('\n')}`, 'utf8');
+  } catch (err) {
+    logger.warn({ runId: run.id, cycleIndex: spec.cycleIndex, err }, 'P2P: failed to append pair execution completion handoff');
+  }
+}
+
+async function waitForP2pExecutionPairsToComplete(
+  run: P2pRun,
+  serverLink: ServerLink | null,
+  project: string,
+  pairTaskIds: readonly string[],
+  spec: PostSummaryExecutionRuntimeSpec,
+): Promise<boolean> {
+  const store = getTaskPairStore();
+  const trackedSet = new Set(pairTaskIds);
+  const deadlineAt = Date.now() + Math.max(1, PAIR_EXECUTION_WAIT_TIMEOUT_MS);
+
+  run.runPhase = 'executing_original_request';
+  run.activePhase = 'execution';
+  run.hopStartedAt = Date.now();
+  run.executionCycleCurrent = spec.cycleIndex;
+  run.executionCycleTotal = spec.cycleTotal;
+  pushState(run, serverLink);
+
+  const evaluate = (): { kind: 'done'; pairs: StoredTaskPair[] } | { kind: 'failed'; reason: string } | { kind: 'pending' } => {
+    const completed: StoredTaskPair[] = [];
+    for (const taskId of pairTaskIds) {
+      const pair = store.getPair(project, taskId);
+      if (!pair) return { kind: 'failed', reason: `pair_missing:${taskId}` };
+      if (pair.state.status === 'cancelled') return { kind: 'failed', reason: `pair_cancelled:${taskId}` };
+      if (pair.state.status !== 'done') return { kind: 'pending' };
+      completed.push(pair);
+    }
+    return { kind: 'done', pairs: completed };
+  };
+
+  let wakePending: (() => void) | null = null;
+  const triggerWake = () => {
+    const resolve = wakePending;
+    wakePending = null;
+    resolve?.();
+  };
+
+  const unsubscribe = store.onPairSaved((changedProject, changedTaskId) => {
+    if (changedProject === project && trackedSet.has(changedTaskId)) {
+      triggerWake();
+    }
+  });
+  pairExecutionWaitAborters.set(run.id, triggerWake);
+
+  try {
+    while (Date.now() < deadlineAt) {
+      if (run._cancelled || isTerminal(run.status)) return false;
+      if (!ensureRunDeadline(run, serverLink)) return false;
+
+      const outcome = evaluate();
+      if (outcome.kind === 'done') {
+        await appendP2pPairExecutionCompletionHandoff(run, spec, outcome.pairs);
+        logger.info({ runId: run.id, cycleIndex: spec.cycleIndex, pairTaskIds }, 'P2P: all cycle execution pairs completed');
+        return true;
+      }
+      if (outcome.kind === 'failed') {
+        failRun(run, POST_SUMMARY_EXECUTION_FAILED_ERROR_TYPE, outcome.reason, serverLink);
+        return false;
+      }
+
+      const remainingMs = Math.max(1, deadlineAt - Date.now());
+      const waitMs = Math.min(PAIR_EXECUTION_WAIT_POLL_MS, remainingMs);
+      await new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const done = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          if (wakePending === done) wakePending = null;
+          resolve();
+        };
+        wakePending = done;
+        timer = setTimeout(done, waitMs);
+        timer.unref?.();
+      });
+    }
+
+    logger.warn({ runId: run.id, pairTaskIds, timeoutMs: PAIR_EXECUTION_WAIT_TIMEOUT_MS }, 'P2P: waiting for cycle task pairs timed out');
+    failRun(run, 'timed_out', 'post_summary_pair_execution_timeout', serverLink);
+    return false;
+  } finally {
+    unsubscribe();
+    pairExecutionWaitAborters.delete(run.id);
+    wakePending = null;
   }
 }
 
@@ -2046,6 +2283,34 @@ async function runPostSummaryExecutionConfirmationGate(
   return null;
 }
 
+async function handleNonDirectPostSummaryMarker(
+  run: P2pRun,
+  serverLink: ServerLink | null,
+  spec: PostSummaryExecutionRuntimeSpec,
+  marker: P2pExecutionMarker,
+  attempt: number,
+): Promise<boolean> {
+  if (marker.executionMode === 'task_pairs') {
+    const validation = validateP2pExecutionPairTaskIds(run, marker.pairTaskIds ?? []);
+    if (!validation.ok) {
+      failRun(run, POST_SUMMARY_EXECUTION_FAILED_ERROR_TYPE, validation.reason, serverLink);
+      return false;
+    }
+    run.executionPairTaskIds = validation.taskIds;
+    pushState(run, serverLink);
+    await appendPostSummaryExecutionAudit(run, spec, marker, attempt);
+    if (spec.cycleIndex < spec.cycleTotal) {
+      return await waitForP2pExecutionPairsToComplete(run, serverLink, validation.project, validation.taskIds, spec);
+    }
+    logger.info({ runId: run.id, cycleIndex: spec.cycleIndex, pairTaskIds: validation.taskIds }, 'P2P: task_pairs execution marker confirmed');
+    return true;
+  }
+
+  await appendPostSummaryExecutionAudit(run, spec, marker, attempt);
+  logger.info({ runId: run.id, cycleIndex: spec.cycleIndex, cycleTotal: spec.cycleTotal }, 'P2P: review_only execution marker confirmed');
+  return true;
+}
+
 async function runPostSummaryExecutionGate(
   run: P2pRun,
   serverLink: ServerLink | null,
@@ -2096,9 +2361,16 @@ async function runPostSummaryExecutionGate(
     const markerState = await readPostSummaryExecutionMarker(spec);
     if (markerState?.ok) {
       settlePostSummaryRuntimeFromMarker(run, 'p2p-post-summary-execution-marker-completed');
-      const confirmation = await runPostSummaryExecutionConfirmationGate(run, serverLink, spec, markerState.marker, timeoutMs);
-      if (!confirmation) return false;
-      await appendPostSummaryExecutionAudit(run, spec, markerState.marker, attempt);
+      const marker = markerState.marker;
+      run.executionMode = marker.executionMode ?? 'direct';
+      const isNonDirect = marker.executionMode === 'task_pairs' || marker.executionMode === 'review_only';
+      const confirmation = isNonDirect
+        ? null
+        : await runPostSummaryExecutionConfirmationGate(run, serverLink, spec, marker, timeoutMs);
+      if (!confirmation) {
+        return isNonDirect ? await handleNonDirectPostSummaryMarker(run, serverLink, spec, marker, attempt) : false;
+      }
+      await appendPostSummaryExecutionAudit(run, spec, marker, attempt);
       await appendPostSummaryExecutionAudit(
         run,
         confirmation.spec,
@@ -2145,6 +2417,7 @@ async function runPostSummaryExecutionGate(
  * disabled path is byte-identical.
  */
 function finalExecutionCloneRoutingActive(run: P2pRun): boolean {
+  if (shouldUsePairExecutionForP2pRun(run)) return false;
   const routing = run.dedicatedExecutionRouting;
   return (routing?.enabled ?? false)
     && typeof routing?.templateSessionName === 'string'
@@ -2201,6 +2474,16 @@ async function tryRunFinalExecutionViaClones(
 ): Promise<'disabled' | boolean> {
   if (!finalExecutionCloneRoutingActive(run)) return 'disabled';
   const templateSessionName = run.dedicatedExecutionRouting!.templateSessionName!.trim();
+  const templateRecord = getSession(templateSessionName);
+  const initiatorRecord = getSession(run.initiatorSession);
+  const sameProject = (templateRecord?.projectName && initiatorRecord?.projectName)
+    ? templateRecord.projectName === initiatorRecord.projectName
+    : extractMainSession(templateSessionName) === run.mainSession;
+  if (!sameProject) {
+    logger.warn({ runId: run.id, templateSessionName, mainSession: run.mainSession }, 'P2P: final-execution clone template is outside caller project (fail-closed)');
+    failRun(run, POST_SUMMARY_EXECUTION_FAILED_ERROR_TYPE, `final_execution_clone_failed:template_outside_project:${templateSessionName}`, serverLink);
+    return false;
+  }
   const deadlineAt = Date.now() + Math.max(1, timeoutMs);
 
   run.runPhase = 'executing_original_request';

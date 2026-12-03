@@ -1833,7 +1833,7 @@
   },
   "p2p": {
     "final_original_request_reminder": "議論の要約だけで終わらせず、議論を統合した後は必ず元のユーザー依頼に直接対応してください。\n元のユーザー依頼: \"{{request}}\"",
-    "post_summary_execute_prompt": "Team議論は完了しました。議論ファイルを文脈として使い、このセッションで元のユーザー依頼を直接実行してください。\n議論ファイル: {{discussionFile}}\n元のユーザー依頼: \"{{request}}\"\n議論の要約だけで再び終わらせないでください。",
+    "post_summary_execute_prompt": "Team議論は完了しました。議論ファイルを文脈として使い、ユーザーの再承認を待たずに合意した計画を実行してください（元の依頼が実行なしのレビュー・分析・計画のみを明示している場合を除く）。タスクペアが有効な Brain セッションでは、複数ステップの実装や修正を pair_create（依存順序には dependsOn）で構造化タスクペアに分解して実行し、それ以外はこのセッションで元のユーザー依頼を直接実行してください。\n議論ファイル: {{discussionFile}}\n元のユーザー依頼: \"{{request}}\"\n議論の要約だけで再び終わらせないでください。",
     "discussion_language_instruction": "{{language}}で回答してください。",
     "ring": {
       "active": "R{{round}}/{{totalRounds}}",

@@ -68,6 +68,8 @@ import { getTransportRuntime } from '../../src/agent/session-manager.js';
 import { getP2pMode } from '../../shared/p2p-modes.js';
 import {
   buildHopPrompt,
+  buildPostSummaryExecutionPrompt,
+  shouldUsePairExecutionForP2pRun,
   startP2pRun,
   cancelP2pRun,
   getP2pRun,
@@ -80,12 +82,15 @@ import {
   _setIdlePollMs,
   _setMarkerPromptRetryAfterMs,
   _setMinProcessingMs,
+  _setPairExecutionWaitTimingForTests,
   _setQueueStuckStopAfterMs,
   _setQueuedPromptStopAfterMs,
   _setRoundHopCleanupDelayMs,
   type P2pRun,
   type P2pRunStatus,
 } from '../../src/daemon/p2p-orchestrator.js';
+import { TaskPairStore, setTaskPairStoreForTests } from '../../src/daemon/task-pairs/store.js';
+import { EXECUTION_ROUTING_APPENDIX_MARKER } from '../../src/daemon/execution-routing-appendix.js';
 import {
   clearAutoDeliverP2pLocksForTests,
   registerAutoDeliverP2pLock,
@@ -3693,5 +3698,344 @@ describe('P2P orchestrator — parallel rounds', () => {
     expect(execPrompt).toContain('Write the required discussion section into this file first.');
     expect(execPrompt).not.toContain('All output MUST go into this file.');
     expect(execPrompt).toContain('print a brief response summary of what you did, then say: Done');
+  });
+
+  describe('pair-backed post-summary execution and multi-round audit loop', () => {
+    function seedPair(store: TaskPairStore, project: string, taskId: string, status: 'working' | 'done' | 'cancelled', title = `Title ${taskId}`, summary?: string) {
+      const existing = store.getPair(project, taskId);
+      store.savePair(project, {
+        taskId,
+        brain: 'deck_proj_brain',
+        executor: 'deck_sub_w1',
+        auditor: 'deck_sub_a1',
+        title,
+        status,
+        flags: [],
+        flagSides: {},
+        round: 1,
+        blocking: ['P0'],
+        previousAuditors: [],
+        capCounts: {},
+        capRound: 1,
+        createdAt: existing?.state.createdAt ?? Date.now(),
+        updatedAt: Date.now(),
+        ...(summary ? {
+          material: { head: `deadbeef_${taskId}` },
+          lastVerdict: {
+            verb: 'PASS',
+            counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+            judgement: 'consistent',
+            round: 1,
+            auditDetails: { summary },
+          },
+        } : {}),
+      }, existing?.revision ? { expectedRevision: existing.revision } : undefined);
+    }
+
+    afterEach(() => {
+      setTaskPairStoreForTests(undefined);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 6 * 60 * 60_000, pollMs: 5_000 });
+    });
+
+    it('detects Brain pair execution, bypasses clone routing appendix, and keeps OpenSpec Auto Deliver excluded', () => {
+      expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_brain' })).toBe(true);
+      expect(shouldUsePairExecutionForP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        launchOrigin: { kind: 'openspec_auto_deliver' },
+      })).toBe(false);
+      expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_w1' })).toBe(false);
+
+      const prompt = buildPostSummaryExecutionPrompt({
+        contextFilePath: '/tmp/disc.md',
+        userText: 'fix the auth bug and add tests',
+        locale: 'en',
+        initiatorSession: 'deck_proj_brain',
+        dedicatedExecutionRouting: { enabled: true, templateSessionName: 'deck_proj_exec' },
+      }, {
+        runId: 'run_1',
+        cycleIndex: 1,
+        cycleTotal: 2,
+        nonce: 'n1',
+        markerPath: '/tmp/marker.json',
+      });
+      expect(prompt).toContain('pair_create');
+      expect(prompt).toContain('without asking for secondary user approval');
+      expect(prompt).toContain('"executionMode": "task_pairs"');
+      expect(prompt).toContain('executionMode": "review_only"');
+      expect(prompt).toContain('Multi-round audit loop (cycle 1/2)');
+      expect(prompt).not.toContain(EXECUTION_ROUTING_APPENDIX_MARKER);
+    });
+
+    it('completes single-cycle task_pairs run immediately without a follow-up confirmation turn', async () => {
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      seedPair(store, 'proj', 'tsk_single_1', 'working', 'Single-cycle pair');
+
+      const confirmationPrompts: string[] = [];
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (!prompt.includes('[P2P Discussion Task') && session === 'deck_proj_brain') {
+          confirmationPrompts.push(prompt);
+        }
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
+            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
+            markerBody.executionMode = 'task_pairs';
+            markerBody.pairTaskIds = ['tsk_single_1'];
+            markerBody.summary = 'Dispatched single-cycle pair';
+            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'audit and fix via pair',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        dedicatedExecutionRouting: { enabled: true, templateSessionName: 'deck_proj_w1' },
+      });
+
+      const done = await waitForStatus(run.id, ['completed'], 5000);
+      expect(done.executionMode).toBe('task_pairs');
+      expect(done.executionPairTaskIds).toEqual(['tsk_single_1']);
+      expect(serializeP2pRun(done).execution_pair_task_ids).toEqual(['tsk_single_1']);
+      expect(confirmationPrompts).toHaveLength(0);
+    });
+
+    it('rejects cross-project pairTaskIds in task_pairs marker (fail closed)', async () => {
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      seedPair(store, 'other_proj', 'tsk_foreign_1', 'done', 'Foreign pair');
+
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
+            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
+            markerBody.executionMode = 'task_pairs';
+            markerBody.pairTaskIds = ['tsk_foreign_1'];
+            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'try foreign task id',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+      });
+
+      const failed = await waitForStatus(run.id, ['failed'], 5000);
+      expect(failed.error).toContain('cross_project_pair_task_id:tsk_foreign_1');
+    });
+
+    it('completes review_only markers without creating pairs or sending confirmation turns', async () => {
+      const confirmationPrompts: string[] = [];
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (!prompt.includes('[P2P Discussion Task') && session === 'deck_proj_brain') {
+          confirmationPrompts.push(prompt);
+        }
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nReview report from ${session}.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
+            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
+            markerBody.executionMode = 'review_only';
+            markerBody.summary = 'Delivered analysis only.';
+            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'review' }],
+        userText: 'review only, do not edit any code',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+      });
+
+      const done = await waitForStatus(run.id, ['completed'], 5000);
+      expect(done.executionMode).toBe('review_only');
+      expect(confirmationPrompts).toHaveLength(0);
+    });
+
+    it('waits for cycle 1 pairs to reach done then automatically starts cycle 2 audit with completion handoff', async () => {
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 5_000, pollMs: 40 });
+      seedPair(store, 'proj', 'tsk_c1', 'working', 'Fix race condition');
+
+      const cycle2Prompts: string[] = [];
+      let cycle2Started = false;
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('Previous cycle audit scope')) {
+          cycle2Started = true;
+          cycle2Prompts.push(prompt);
+        }
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
+            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
+            markerBody.executionMode = 'task_pairs';
+            markerBody.pairTaskIds = markerBody.cycleIndex === 1 ? ['tsk_c1'] : ['tsk_c2'];
+            if (markerBody.cycleIndex === 2) {
+              seedPair(store, 'proj', 'tsk_c2', 'working', 'Cycle 2 follow-up');
+            }
+            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'audit and fix in 2 cycles',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+
+      // Wait until cycle 1 is waiting on tsk_c1
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 3000) {
+        const live = getP2pRun(run.id);
+        if (live?.executionPairTaskIds?.includes('tsk_c1')) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(getP2pRun(run.id)?.executionPairTaskIds).toEqual(['tsk_c1']);
+      expect(cycle2Started).toBe(false);
+
+      // Complete tsk_c1 -> cycle 2 starts automatically
+      seedPair(store, 'proj', 'tsk_c1', 'done', 'Fix race condition', 'Merged fix with mutex guard');
+
+      const done = await waitForStatus(run.id, ['completed'], 5000);
+      expect(cycle2Started).toBe(true);
+      expect(cycle2Prompts.some((p) => p.includes('P2P Pair Execution Completed (cycle 1/2)'))).toBe(true);
+      expect(cycle2Prompts.some((p) => p.includes('tsk_c1 (Fix race condition): status=done'))).toBe(true);
+      expect(cycle2Prompts.some((p) => p.includes('Merged fix with mutex guard'))).toBe(true);
+      expect(done.executionPairTaskIds).toEqual(['tsk_c2']);
+    });
+
+    it('fails multi-round cycle cleanly when a tracked pair is cancelled instead of starting cycle 2', async () => {
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 5_000, pollMs: 40 });
+      seedPair(store, 'proj', 'tsk_cancel_1', 'working', 'Cancelled fix');
+
+      let cycle2Started = false;
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('Previous cycle audit scope')) cycle2Started = true;
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
+            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
+            markerBody.executionMode = 'task_pairs';
+            markerBody.pairTaskIds = ['tsk_cancel_1'];
+            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'audit and fix in 2 cycles',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 3000) {
+        if (getP2pRun(run.id)?.executionPairTaskIds?.includes('tsk_cancel_1')) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      seedPair(store, 'proj', 'tsk_cancel_1', 'cancelled', 'Cancelled fix');
+      const failed = await waitForStatus(run.id, ['failed'], 5000);
+      expect(failed.error).toContain('pair_cancelled:tsk_cancel_1');
+      expect(cycle2Started).toBe(false);
+    });
+
+    it('exits multi-round pair wait immediately when the P2P run itself is cancelled', async () => {
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 60_000, pollMs: 30_000 });
+      seedPair(store, 'proj', 'tsk_wait_cancel', 'working', 'Slow pair');
+
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
+            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
+            markerBody.executionMode = 'task_pairs';
+            markerBody.pairTaskIds = ['tsk_wait_cancel'];
+            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'cancel during pair wait',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 3000) {
+        if (getP2pRun(run.id)?.executionPairTaskIds?.includes('tsk_wait_cancel')) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      const cancelStart = Date.now();
+      await expect(cancelP2pRun(run.id, serverLinkMock as any, { source: 'test', reason: 'user_cancel' })).resolves.toBe(true);
+      expect(Date.now() - cancelStart).toBeLessThan(1000);
+      expect(run.status).toBe('cancelled');
+    });
+
+    it('fails closed when non-Brain clone routing targets a session outside the caller project', async () => {
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_w1',
+        targets: [{ session: 'deck_proj_w2', mode: 'audit' }],
+        userText: 'non-brain clone routing cross-project check',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        dedicatedExecutionRouting: { enabled: true, templateSessionName: 'deck_other_w2' },
+      });
+
+      const failed = await waitForStatus(run.id, ['failed'], 5000);
+      expect(failed.error).toContain('template_outside_project:deck_other_w2');
+    });
   });
 });

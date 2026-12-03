@@ -2,6 +2,7 @@ import { ALIAS_MCP_TOOLS } from './alias-types.js';
 import { CAPABILITY_MCP_TOOL_NAMES } from './capability-management.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { MESSAGE_PIN_MCP_TOOLS } from './message-pins.js';
+import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
@@ -168,6 +169,12 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
       VOICE_HOTWORDS_MCP_TOOLS.GET,
       VOICE_HOTWORDS_MCP_TOOLS.SET,
     ]),
+  }),
+  Object.freeze({
+    id: 'p2p',
+    aliases: Object.freeze(['team', 'discussion', 'team discussion', 'p2p discussion', '团队讨论']),
+    summary: 'Start, inspect, list, and cancel Team P2P multi-agent discussions (p2p_start, p2p_status, p2p_list, p2p_cancel).',
+    tools: Object.freeze([...P2P_MCP_TOOL_NAME_LIST]),
   }),
 ]);
 

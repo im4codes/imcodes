@@ -32,6 +32,7 @@ import { ALIAS_MCP_TOOLS } from '../../shared/alias-types.js';
 import { MESSAGE_PIN_MCP_TOOLS } from '../../shared/message-pins.js';
 import { CAPABILITY_MCP_TOOL_NAMES } from '../../shared/capability-management.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from '../../shared/voice-hotwords.js';
+import { P2P_MCP_TOOL_NAME_LIST } from '../../shared/p2p-mcp-tools.js';
 import { SUPERVISION_MCP_TOOLS } from '../../shared/supervision-mcp-tools.js';
 import { AGENT_DELEGATION_REPLY_ERRORS, buildAgentDelegationSenderLine } from '../../shared/agent-delegation.js';
 import {
@@ -498,6 +499,7 @@ describe('memory MCP stdio server', () => {
         ...Object.values(ALIAS_MCP_TOOLS),
         ...Object.values(MESSAGE_PIN_MCP_TOOLS),
         ...Object.values(VOICE_HOTWORDS_MCP_TOOLS),
+        ...P2P_MCP_TOOL_NAME_LIST,
         ...CAPABILITY_MCP_TOOL_NAMES,
       ]);
       expect(new Set(listedNames)).toEqual(expectedFullNames);

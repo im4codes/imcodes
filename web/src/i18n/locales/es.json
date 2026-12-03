@@ -1833,7 +1833,7 @@
   },
   "p2p": {
     "final_original_request_reminder": "No te quedes solo en el resumen de la discusión. Después de sintetizarla, asegúrate de responder y ejecutar directamente la solicitud original del usuario.\nLa solicitud original del usuario es: \"{{request}}\"",
-    "post_summary_execute_prompt": "La discusión Team ha terminado. Usa el archivo de discusión como contexto y luego cumple directamente la solicitud original del usuario en esta sesión.\nArchivo de discusión: {{discussionFile}}\nLa solicitud original del usuario es: \"{{request}}\"\nNo te quedes otra vez solo en un resumen de la discusión.",
+    "post_summary_execute_prompt": "La discusión Team ha terminado. Usa el archivo de discusión como contexto y ejecuta el plan acordado sin pedir una segunda aprobación del usuario (salvo que la solicitud original pida explícitamente solo revisión/análisis/plan sin ejecutar). En una sesión Brain con pares de tareas, descompón el trabajo complejo o de varios pasos mediante pair_create (usando dependsOn para el orden); de lo contrario, cumple directamente la solicitud original del usuario en esta sesión.\nArchivo de discusión: {{discussionFile}}\nLa solicitud original del usuario es: \"{{request}}\"\nNo te quedes otra vez solo en un resumen de la discusión.",
     "discussion_language_instruction": "Responde en {{language}}.",
     "ring": {
       "active": "R{{round}}/{{totalRounds}}",

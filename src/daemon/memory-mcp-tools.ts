@@ -404,6 +404,11 @@ export interface MemoryMcpToolDeps {
     name: import('../../shared/execution-pool-mcp.js').ExecutionPoolMcpToolName,
     input?: unknown,
   ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  /** Production stdio seam: execute p2p_* in the daemon process where activeRuns & ServerLink live. */
+  invokeDaemonP2pTool?: (
+    name: import('../../shared/p2p-mcp-tools.js').P2pMcpToolName,
+    input?: unknown,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
   /**
    * Production stdio seam: execute memory-owning tools in the daemon process,
    * whose process-wide context-store and embedding workers are shared by all

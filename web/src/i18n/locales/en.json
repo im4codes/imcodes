@@ -1833,7 +1833,7 @@
   },
   "p2p": {
     "final_original_request_reminder": "After synthesizing the discussion, directly address and fulfill the user's original request instead of stopping at a discussion summary.\nThe original user request is: \"{{request}}\"",
-    "post_summary_execute_prompt": "The Team discussion is complete. Use the discussion file as context, then directly fulfill the user's original request in this session.\nDiscussion file: {{discussionFile}}\nThe original user request is: \"{{request}}\"\nDo not stop at another discussion summary.",
+    "post_summary_execute_prompt": "The Team discussion is complete. Use the discussion file as context, then execute the converged plan without asking for secondary user approval (unless the original request explicitly asked for review/analysis/plan only without executing). In a Brain session with task pairs, decompose multi-step or implementation work into structured task pairs via pair_create (using dependsOn for ordering); otherwise directly fulfill the user's original request in this session.\nDiscussion file: {{discussionFile}}\nThe original user request is: \"{{request}}\"\nDo not stop at another discussion summary.",
     "discussion_language_instruction": "Reply in {{language}}.",
     "ring": {
       "active": "R{{round}}/{{totalRounds}}",
