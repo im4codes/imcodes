@@ -27,15 +27,17 @@ import {
 } from '../api/machines.js';
 import {
   type ConfiguringTrackingMap,
+  beginConfiguringRequest,
   canInstallRemoteDesktopWorker,
-  clearConfiguringTrackingForServer,
+  confirmConfiguringRequestAccepted,
+  failConfiguringRequest,
+  isConfiguringRemoteDesktopWorker,
   isControlledNodeUpgrading,
   isRemoteDesktopConfiguringDisplay,
   machineAccessRole,
   needsRemoteDesktopPermission,
   nextConfiguringTrackingDeadlineMs,
   reconcileConfiguringTracking,
-  recordOptimisticConfiguringTracking,
   shouldPollConfiguringMachine,
   useControlledNodeUpgradingExpiryTick,
 } from '../controlled-node-remote-desktop.js';
@@ -58,9 +60,11 @@ const AUTO_INSTALL_ERROR_KEY: Record<string, string> = {
   [REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.UNSUPPORTED_PLATFORM]: 'remote_desktop.setup_auto_error_unsupported_platform',
 };
 
-/** How long the dialog keeps looking for the freshly installed node (15 min covers Linux apt XFCE install). */
+/** How long the dialog keeps looking for the freshly installed node (15 min covers enrollment). */
 const FOLLOW_UP_READ_INTERVAL_MS = 3_000;
 const FOLLOW_UP_MAX_READS = 300;
+/** Low-frequency poll while an attached node actively reports configuring (Linux apt allows up to 30 min). */
+const ACTIVE_CONFIGURING_READ_INTERVAL_MS = 10_000;
 
 /** How to run the copied command on each system (elevation differs). */
 const USAGE_KEY: Record<ControlledNodeOs, string> = {
@@ -135,6 +139,8 @@ export function DaemonRemoteDesktopSetup({
   // permissions -- is asked for without another click.
   const [followUp, setFollowUp] = useState(false);
   const [configuringTracking, setConfiguringTracking] = useState<ConfiguringTrackingMap>({});
+  const configuringRequestSeqRef = useRef(0);
+  const refreshInFlightRef = useRef<Promise<unknown> | null>(null);
   const followUpSteps = useRef(new Set<string>());
   const mountedRef = useRef(true);
 
@@ -168,7 +174,30 @@ export function DaemonRemoteDesktopSetup({
     setConfiguringTracking((prev) => reconcileConfiguringTracking(prev, linkedTrackList));
   }, [linked]);
 
+  const refreshOnce = (): Promise<unknown> | undefined => {
+    if (refreshInFlightRef.current) return refreshInFlightRef.current;
+    let raw: void | Promise<unknown>;
+    try {
+      raw = onChanged();
+    } catch {
+      return undefined;
+    }
+    if (!raw || typeof (raw as PromiseLike<unknown>).then !== 'function') {
+      return undefined;
+    }
+    const pending = Promise.resolve(raw)
+      .catch(() => undefined)
+      .finally(() => {
+        if (refreshInFlightRef.current === pending) {
+          refreshInFlightRef.current = null;
+        }
+      });
+    refreshInFlightRef.current = pending;
+    return pending;
+  };
+
   const linkedTracking = linked ? configuringTracking[linked.serverId] : undefined;
+  const linkedConfirmedConfiguring = linked !== null && isConfiguringRemoteDesktopWorker(linked);
   const linkedConfiguringDisplay = linked !== null && isRemoteDesktopConfiguringDisplay(linked, linkedTracking);
   const linkedConfiguringPoll = linked !== null && shouldPollConfiguringMachine(linked, linkedTracking);
 
@@ -187,8 +216,22 @@ export function DaemonRemoteDesktopSetup({
     return () => window.clearTimeout(timer);
   }, [configuringTracking, linked]);
 
+  const pollingMode = linkedReady
+    ? 'none'
+    : linkedConfirmedConfiguring
+      ? 'active_configuring'
+      : (followUp || linkedConfiguringPoll)
+        ? 'bounded_followup'
+        : 'none';
+
   useEffect(() => {
-    if (!(followUp || linkedConfiguringPoll) || linkedReady) return;
+    if (pollingMode === 'none') return;
+    if (pollingMode === 'active_configuring') {
+      const timer = setInterval(() => {
+        void refreshOnce();
+      }, ACTIVE_CONFIGURING_READ_INTERVAL_MS);
+      return () => clearInterval(timer);
+    }
     let reads = 0;
     const timer = setInterval(() => {
       reads += 1;
@@ -196,10 +239,10 @@ export function DaemonRemoteDesktopSetup({
         clearInterval(timer);
         return;
       }
-      void Promise.resolve(onChanged()).catch(() => {});
+      void refreshOnce();
     }, FOLLOW_UP_READ_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [followUp, linkedConfiguringPoll, linkedReady]);
+  }, [pollingMode]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -217,20 +260,26 @@ export function DaemonRemoteDesktopSetup({
   ) => {
     setError(null);
     setBusy(kind);
+    const requestId = kind === 'install' && targetMachine
+      ? (configuringRequestSeqRef.current += 1)
+      : null;
+    if (requestId !== null && targetMachine) {
+      setConfiguringTracking((prev) => beginConfiguringRequest(prev, targetMachine, requestId));
+    }
     try {
       await action();
     } catch (err) {
       if (mountedRef.current) {
-        if (kind === 'install' && targetMachine) {
-          setConfiguringTracking((prev) => clearConfiguringTrackingForServer(prev, targetMachine.serverId));
+        if (requestId !== null && targetMachine) {
+          setConfiguringTracking((prev) => failConfiguringRequest(prev, targetMachine.serverId, requestId));
         }
         setError(failure(err));
         setBusy(null);
       }
       return;
     }
-    if (mountedRef.current && kind === 'install' && targetMachine) {
-      setConfiguringTracking((prev) => recordOptimisticConfiguringTracking(prev, targetMachine));
+    if (mountedRef.current && requestId !== null && targetMachine) {
+      setConfiguringTracking((prev) => confirmConfiguringRequestAccepted(prev, targetMachine.serverId, requestId));
     }
     try {
       await onChanged();

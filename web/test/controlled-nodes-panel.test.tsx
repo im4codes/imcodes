@@ -3583,4 +3583,56 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       vi.useRealTimers();
     }
   });
+
+  it('does not let a late 202 overwrite an already-observed CONFIGURING->INSTALLABLE cycle back to configuring', async () => {
+    const installableMachine: MachineListItem = {
+      serverId: 'srv-late-202',
+      displayName: 'Datou Late 202',
+      os: 'linux',
+      arch: 'x64',
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+      createdAt: 1,
+      lastSeenAt: 1,
+    };
+    machines = [installableMachine];
+
+    let resolvePost: (() => void) | null = null;
+    installMachineRemoteDesktopWorker.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolvePost = resolve; }),
+    );
+    refetch.mockResolvedValue(machines);
+
+    const { container, rerender, unmount } = render(<ControlledNodesPanel />);
+    const installBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement;
+    act(() => {
+      fireEvent.click(installBtn);
+    });
+
+    // Server reports CONFIGURING, then fails back to INSTALLABLE while POST 202 is still pending.
+    machines = [{ ...installableMachine, capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY] }];
+    rerender(<ControlledNodesPanel />);
+    expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+
+    machines = [installableMachine];
+    rerender(<ControlledNodesPanel />);
+
+    // Late 202 resolves now — button MUST remain clickable install_worker with NO configuring chip!
+    await act(async () => {
+      resolvePost?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
+      const retryBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement | null;
+      expect(retryBtn).not.toBeNull();
+      expect(retryBtn?.disabled).toBe(false);
+      expect(retryBtn?.textContent).toContain('remote_desktop.install_worker');
+    });
+    unmount();
+  });
 });

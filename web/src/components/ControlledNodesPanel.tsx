@@ -50,8 +50,10 @@ import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/r
 import { CONTROLLED_NODE_OS_MAC } from '@shared/controlled-node-artifacts.js';
 import {
   type ConfiguringTrackingMap,
+  beginConfiguringRequest,
   canInstallRemoteDesktopWorker,
-  clearConfiguringTrackingForServer,
+  confirmConfiguringRequestAccepted,
+  failConfiguringRequest,
   isControlledNodeUpgrading,
   isControlledNodeUpgradingRestart,
   isRemoteDesktopConfiguringDisplay,
@@ -59,7 +61,6 @@ import {
   needsRemoteDesktopPermission,
   nextConfiguringTrackingDeadlineMs,
   reconcileConfiguringTracking,
-  recordOptimisticConfiguringTracking,
   resolveControlledNodeWorkerRefresh,
   shouldPollConfiguringMachine,
   useControlledNodeUpgradingExpiryTick,
@@ -236,6 +237,7 @@ export function ControlledNodesPanel({
   const [manualPresenceRefresh, setManualPresenceRefresh] = useState(false);
   const [busyServerId, setBusyServerId] = useState<string | null>(null);
   const [configuringTracking, setConfiguringTracking] = useState<ConfiguringTrackingMap>({});
+  const configuringRequestSeqRef = useRef(0);
   // The typed secret lives here only until the request returns, then is cleared.
   const [autoUnlockServerId, setAutoUnlockServerId] = useState<string | null>(null);
   const [autoUnlockValue, setAutoUnlockValue] = useState('');
@@ -915,11 +917,13 @@ export function ControlledNodesPanel({
       setManualInstallDialogMachine(machine);
       return;
     }
+    const requestId = (configuringRequestSeqRef.current += 1);
+    setConfiguringTracking((prev) => beginConfiguringRequest(prev, machine, requestId));
     setBusyServerId(machine.serverId);
     try {
       await installMachineRemoteDesktopWorker(machine.serverId);
     } catch {
-      setConfiguringTracking((prev) => clearConfiguringTrackingForServer(prev, machine.serverId));
+      setConfiguringTracking((prev) => failConfiguringRequest(prev, machine.serverId, requestId));
       setActionError(t('remote_desktop.install_failed'));
       if (machine.os === 'linux') {
         setManualInstallDialogMachine(machine);
@@ -927,7 +931,7 @@ export function ControlledNodesPanel({
       setBusyServerId(null);
       return;
     }
-    setConfiguringTracking((prev) => recordOptimisticConfiguringTracking(prev, machine));
+    setConfiguringTracking((prev) => confirmConfiguringRequestAccepted(prev, machine.serverId, requestId));
     try {
       await refreshPresence();
     } finally {

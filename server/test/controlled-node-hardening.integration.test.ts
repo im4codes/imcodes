@@ -407,11 +407,12 @@ describe('remote desktop worker quick install', () => {
         'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
         [controlledId, JSON.stringify([REMOTE_DESKTOP_CAPABILITY])],
       );
+      install.mockReturnValueOnce('not_installable');
       const unsupported = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
         method: 'POST', headers,
       });
       expect(unsupported.status).toBe(409);
-      expect(install).toHaveBeenCalledTimes(6);
+      expect(install).toHaveBeenCalledTimes(7);
 
       await db.execute(
         'UPDATE servers SET controlled_capabilities = $2, daemon_version = $3 WHERE id = $1',
@@ -422,7 +423,7 @@ describe('remote desktop worker quick install', () => {
       });
       expect(updating.status).toBe(409);
       expect(await updating.json()).toEqual({ error: 'node_update_pending' });
-      expect(install).toHaveBeenCalledTimes(6);
+      expect(install).toHaveBeenCalledTimes(7);
     } finally {
       install.mockRestore();
       if (originalAppVersion === undefined) delete process.env.APP_VERSION;
@@ -634,6 +635,120 @@ describe('remote desktop worker quick install', () => {
       expect(afterCaps).toEqual([REMOTE_DESKTOP_INSTALLABLE_CAPABILITY]);
     } finally {
       ws.close();
+      if (originalAppVersion === undefined) delete process.env.APP_VERSION;
+      else process.env.APP_VERSION = originalAppVersion;
+    }
+  });
+
+  it('honors live configuring or not_installable bridge state even when DB still holds stale READY or empty capabilities', async () => {
+    const originalAppVersion = process.env.APP_VERSION;
+    process.env.APP_VERSION = '2026.8.4000-dev.1';
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const owner = await fullCredential(userId);
+    const headers = { authorization: `Bearer ${owner.accountToken}` };
+    const controlledId = `ctl_${hex(8)}`;
+    const nodeToken = hex(16);
+    const now = Date.now();
+    await db.execute(
+      `INSERT INTO servers
+         (id, user_id, name, token_hash, status, last_heartbeat_at, created_at,
+          node_role, exec_enabled, ref_name, display_name, os, daemon_version, controlled_capabilities, node_id)
+       VALUES ($1,$2,'controlled',$3,'online',$4,$4,$5,true,'ctl-stale','Ctl stale','linux','2026.8.4000-dev.1',$6,$7)`,
+      [controlledId, userId, sha256(nodeToken), now, NODE_ROLE.CONTROLLED,
+        JSON.stringify([REMOTE_DESKTOP_CAPABILITY]), generateControlledNodeId()],
+    );
+
+    const bridge = WsBridge.get(controlledId);
+    const makeWs = () => {
+      const sock = new EventEmitter() as EventEmitter & {
+        readyState: number;
+        sentStrings: string[];
+        send(data: string): void;
+        close(): void;
+        terminate(): void;
+      };
+      sock.readyState = 1;
+      sock.sentStrings = [];
+      sock.send = (data: string) => { sock.sentStrings.push(data); };
+      sock.close = () => { sock.readyState = 3; sock.emit('close'); };
+      sock.terminate = () => sock.close();
+      return sock;
+    };
+
+    const configuringWs = makeWs();
+    const readOnlyDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === 'execute') {
+          return async (sql: string, params?: unknown[]) => {
+            if (sql.includes('UPDATE servers') && sql.includes('controlled_capabilities')) {
+              throw new Error('simulated delayed capability write');
+            }
+            return target.execute(sql, params);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    }) as Database;
+
+    try {
+      bridge.handleDaemonConnection(configuringWs as never, readOnlyDb, {} as never);
+      configuringWs.emit('message', Buffer.from(JSON.stringify({
+        type: 'auth',
+        serverId: controlledId,
+        token: nodeToken,
+        daemonVersion: '2026.8.4000-dev.1',
+        capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY],
+      })));
+      await new Promise((r) => setTimeout(r, 120));
+
+      // DB still holds stale READY, then empty [] — live bridge is CONFIGURING -> must return 202 without sending REQUEST.
+      const staleReadyResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(staleReadyResp.status).toBe(202);
+      expect(await staleReadyResp.json()).toEqual({ ok: true, configuring: true });
+      expect(configuringWs.sentStrings.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_INSTALL_MSG.REQUEST)).toBe(false);
+
+      await db.execute(
+        'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
+        [controlledId, JSON.stringify([])],
+      );
+      const staleEmptyResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(staleEmptyResp.status).toBe(202);
+      expect(await staleEmptyResp.json()).toEqual({ ok: true, configuring: true });
+      expect(configuringWs.sentStrings.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_INSTALL_MSG.REQUEST)).toBe(false);
+      configuringWs.close();
+
+      // Re-mark online with stale empty DB capabilities while a fresh bridge connection authenticates as READY (not_installable).
+      await db.execute(
+        'UPDATE servers SET status = $2, last_heartbeat_at = $3 WHERE id = $1',
+        [controlledId, 'online', Date.now()],
+      );
+
+      // When live bridge also reports READY/unsupported (not_installable), route returns 409.
+      const readyWs = makeWs();
+      bridge.handleDaemonConnection(readyWs as never, readOnlyDb, {} as never);
+      readyWs.emit('message', Buffer.from(JSON.stringify({
+        type: 'auth',
+        serverId: controlledId,
+        token: nodeToken,
+        daemonVersion: '2026.8.4000-dev.1',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      })));
+      await new Promise((r) => setTimeout(r, 120));
+
+      const notInstallableResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(notInstallableResp.status).toBe(409);
+      expect(await notInstallableResp.json()).toEqual({ error: 'remote_desktop_worker_not_installable' });
+      expect(readyWs.sentStrings.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_INSTALL_MSG.REQUEST)).toBe(false);
+      readyWs.close();
+    } finally {
       if (originalAppVersion === undefined) delete process.env.APP_VERSION;
       else process.env.APP_VERSION = originalAppVersion;
     }

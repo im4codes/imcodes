@@ -65,11 +65,6 @@ import {
   cancelPendingAutoUnlock,
   registerPendingAutoUnlock,
 } from '../ws/auto-unlock-registry.js';
-import {
-  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
-  REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
-  REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
-} from '../../../shared/remote-desktop-install.js';
 import { backfillCanonicalHosts } from '../services/remote-desktop-host-identity.js';
 import {
   MACHINE_HOST_LINK_AUDIT,
@@ -891,27 +886,6 @@ machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth(), async (c)
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
   const owned = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, Date.now());
   if (!owned) return c.json({ error: 'not_found' }, 404);
-  const capabilities = validateControlledNodeCapabilities(owned.controlled_capabilities);
-  // Whichever platform advertised that it can install. The OS was checked
-  // here as well as the capability, which made the capability redundant on
-  // Windows and made every other platform unreachable -- a macOS node that
-  // advertised it could install was refused by the layer above it.
-  const installable = capabilities.ok
-    && (capabilities.value.includes(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
-      || capabilities.value.includes(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY));
-  const configuring = capabilities.ok
-    && capabilities.value.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)
-    && !capabilities.value.includes(REMOTE_DESKTOP_CAPABILITY);
-  // A controlled node may briefly advertise both capabilities while the
-  // server's durable snapshot catches up with a reconnect (notably Linux:
-  // the worker is present but the Xvfb desktop is not).  The install request
-  // is idempotent and the node-side handler decides whether provisioning or
-  // repair is still needed, so rejecting the mixed snapshot would strand the
-  // one action that can make the node usable.  Keep the capability gate, but
-  // do not turn a stale READY token into a permanent 409.
-  if (!installable && !configuring) {
-    return c.json({ error: 'remote_desktop_worker_not_installable' }, 409);
-  }
   if (isImcodesVersionOutdated(owned.daemon_version, process.env.APP_VERSION)) {
     return c.json({ error: 'node_update_pending' }, 409);
   }

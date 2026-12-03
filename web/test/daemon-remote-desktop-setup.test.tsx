@@ -245,9 +245,9 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
       expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
       expect(screen.queryByText('remote_desktop.install_worker')).toBeNull();
 
-      // Poll tick 1 hits transient read rejection — must be absorbed cleanly.
+      // Poll tick 1 (10s active_configuring interval) hits transient read rejection — absorbed cleanly.
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(3_100);
+        await vi.advanceTimersByTimeAsync(10_100);
       });
       expect(onChanged).toHaveBeenCalledTimes(1);
 
@@ -363,6 +363,140 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
         await vi.advanceTimersByTimeAsync(9_000);
       });
       expect(onChanged).toHaveBeenCalledTimes(callsAfterExit);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('continues low-frequency coalesced polling past 15 minutes while active CONFIGURING persists, then transitions to ready and stops', async () => {
+    vi.useFakeTimers();
+    try {
+      const onChanged = vi.fn(async () => undefined);
+      const { rerender, unmount } = render(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+
+      // Advance past the old 15-minute (900_000 ms) cap up to 18 minutes.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(16 * 60 * 1000);
+      });
+      const callsAt16Min = onChanged.mock.calls.length;
+      expect(callsAt16Min).toBeGreaterThan(0);
+
+      // Still polling past the old 15-minute limit!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(onChanged.mock.calls.length).toBeGreaterThan(callsAt16Min);
+
+      // Coalescing check: while an async onChanged is still pending, another tick does not overlap.
+      let resolveSlowRead: (() => void) | null = null;
+      onChanged.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveSlowRead = resolve; }));
+      const callsBeforeSlow = onChanged.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25_000);
+      });
+      expect(onChanged.mock.calls.length).toBe(callsBeforeSlow + 1);
+      await act(async () => {
+        resolveSlowRead?.();
+      });
+
+      // Node finally completes at ~19 minutes -> switches to openable Remote Desktop and stops polling.
+      rerender(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({
+            online: true,
+            execEnabled: true,
+            capabilities: [
+              REMOTE_DESKTOP_SESSION_CAPABILITY,
+              REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+              REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11,
+              REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+              REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+              REMOTE_DESKTOP_INPUT_CAPABILITY,
+            ],
+          })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+      expect(screen.getByText('remote_desktop.open')).toBeTruthy();
+
+      const callsAtReady = onChanged.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(onChanged.mock.calls.length).toBe(callsAtReady);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not let a late 202 overwrite an already-observed CONFIGURING->INSTALLABLE cycle back to configuring', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolvePost: (() => void) | null = null;
+      installMachineRemoteDesktopWorkerMock.mockImplementationOnce(
+        () => new Promise<void>((resolve) => { resolvePost = resolve; }),
+      );
+      const onChanged = vi.fn(async () => undefined);
+      const { rerender, unmount } = render(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+
+      // Start install POST (still in flight).
+      act(() => {
+        fireEvent.click(screen.getByText('remote_desktop.install_worker'));
+      });
+
+      // Background update observes CONFIGURING, then fast failure back to INSTALLABLE BEFORE late 202 resolves!
+      rerender(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+      expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
+
+      rerender(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+
+      // Late HTTP 202 finally resolves now — MUST NOT restart 20s optimistic grace!
+      await act(async () => {
+        resolvePost?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByText('remote_desktop.configuring')).toBeNull();
+      const retryBtn = screen.getByText('remote_desktop.install_worker') as HTMLButtonElement;
+      expect(retryBtn.disabled).toBe(false);
       unmount();
     } finally {
       vi.useRealTimers();

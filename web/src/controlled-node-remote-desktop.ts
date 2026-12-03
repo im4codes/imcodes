@@ -53,8 +53,10 @@ export const OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS = 20_000;
 export const CONFIGURING_POLL_WINDOW_MS = 15 * 60_000;
 
 export interface ConfiguringTrackingEntry {
+  activeRequestId: number | null;
   optimisticUntilMs: number | null;
   confirmedByServer: boolean;
+  terminatedByServer: boolean;
   pollUntilMs: number;
 }
 
@@ -77,24 +79,92 @@ export function isConfiguringRemoteDesktopWorker(machine: MachineListItem): bool
     && Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY));
 }
 
-export function recordOptimisticConfiguringTracking(
+export function beginConfiguringRequest(
   prev: ConfiguringTrackingMap,
   machine: MachineListItem,
+  requestId: number,
   nowMs = Date.now(),
 ): ConfiguringTrackingMap {
   if (!isRemoteDesktopConfiguringAllowedRole(machine) || isRemoteDesktopTerminalOrReady(machine)) {
     return prev;
   }
   const existing = prev[machine.serverId];
-  const confirmedByServer = Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY));
+  const alreadyConfiguring = Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY))
+    || Boolean(existing?.confirmedByServer && !existing.terminatedByServer);
   return {
     ...prev,
     [machine.serverId]: {
-      optimisticUntilMs: confirmedByServer ? null : nowMs + OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS,
-      confirmedByServer,
-      pollUntilMs: Math.max(existing?.pollUntilMs ?? 0, nowMs + CONFIGURING_POLL_WINDOW_MS),
+      activeRequestId: requestId,
+      optimisticUntilMs: null,
+      confirmedByServer: alreadyConfiguring,
+      terminatedByServer: false,
+      pollUntilMs: alreadyConfiguring
+        ? Math.max(existing?.pollUntilMs ?? 0, nowMs + CONFIGURING_POLL_WINDOW_MS)
+        : 0,
     },
   };
+}
+
+export function confirmConfiguringRequestAccepted(
+  prev: ConfiguringTrackingMap,
+  serverId: string,
+  requestId: number,
+  nowMs = Date.now(),
+): ConfiguringTrackingMap {
+  const existing = prev[serverId];
+  if (!existing || existing.activeRequestId !== requestId) {
+    return prev;
+  }
+  if (existing.terminatedByServer) {
+    const next = { ...prev };
+    delete next[serverId];
+    return next;
+  }
+  if (existing.confirmedByServer) {
+    return {
+      ...prev,
+      [serverId]: {
+        activeRequestId: null,
+        optimisticUntilMs: null,
+        confirmedByServer: true,
+        terminatedByServer: false,
+        pollUntilMs: Math.max(existing.pollUntilMs, nowMs + CONFIGURING_POLL_WINDOW_MS),
+      },
+    };
+  }
+  return {
+    ...prev,
+    [serverId]: {
+      activeRequestId: null,
+      optimisticUntilMs: nowMs + OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS,
+      confirmedByServer: false,
+      terminatedByServer: false,
+      pollUntilMs: nowMs + CONFIGURING_POLL_WINDOW_MS,
+    },
+  };
+}
+
+export function failConfiguringRequest(
+  prev: ConfiguringTrackingMap,
+  serverId: string,
+  requestId: number,
+): ConfiguringTrackingMap {
+  const existing = prev[serverId];
+  if (!existing || existing.activeRequestId !== requestId) {
+    return prev;
+  }
+  if (existing.confirmedByServer && !existing.terminatedByServer) {
+    return {
+      ...prev,
+      [serverId]: {
+        ...existing,
+        activeRequestId: null,
+      },
+    };
+  }
+  const next = { ...prev };
+  delete next[serverId];
+  return next;
 }
 
 export function clearConfiguringTrackingForServer(
@@ -124,7 +194,15 @@ export function reconcileConfiguringTracking(
       continue;
     }
     if (!machine.online) {
-      if (nowMs < entry.pollUntilMs) {
+      if (entry.terminatedByServer) {
+        if (entry.activeRequestId !== null) {
+          next[serverId] = entry;
+        } else {
+          changed = true;
+        }
+        continue;
+      }
+      if (nowMs < entry.pollUntilMs || entry.activeRequestId !== null) {
         next[serverId] = entry;
       } else {
         changed = true;
@@ -132,26 +210,50 @@ export function reconcileConfiguringTracking(
       continue;
     }
     if (machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) {
-      if (entry.confirmedByServer && entry.optimisticUntilMs === null) {
-        if (nowMs < entry.pollUntilMs) {
-          next[serverId] = entry;
-        } else {
-          changed = true;
-        }
+      const refreshedPollUntil = nowMs + CONFIGURING_POLL_WINDOW_MS;
+      if (entry.confirmedByServer && !entry.terminatedByServer && entry.optimisticUntilMs === null
+        && entry.pollUntilMs >= refreshedPollUntil - 5_000) {
+        next[serverId] = entry;
       } else {
         next[serverId] = {
+          activeRequestId: entry.activeRequestId,
           optimisticUntilMs: null,
           confirmedByServer: true,
-          pollUntilMs: entry.pollUntilMs,
+          terminatedByServer: false,
+          pollUntilMs: Math.max(entry.pollUntilMs, refreshedPollUntil),
         };
         changed = true;
       }
       continue;
     }
-    if (entry.confirmedByServer
-      || machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY)
-      || entry.optimisticUntilMs === null
-      || nowMs >= entry.optimisticUntilMs) {
+    if (entry.terminatedByServer) {
+      if (entry.activeRequestId !== null) {
+        next[serverId] = entry;
+      } else {
+        changed = true;
+      }
+      continue;
+    }
+    if (entry.confirmedByServer || machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY)) {
+      if (entry.activeRequestId !== null) {
+        next[serverId] = {
+          activeRequestId: entry.activeRequestId,
+          optimisticUntilMs: null,
+          confirmedByServer: true,
+          terminatedByServer: true,
+          pollUntilMs: 0,
+        };
+        changed = true;
+      } else {
+        changed = true;
+      }
+      continue;
+    }
+    if (entry.activeRequestId !== null) {
+      next[serverId] = entry;
+      continue;
+    }
+    if (entry.optimisticUntilMs === null || nowMs >= entry.optimisticUntilMs) {
       changed = true;
       continue;
     }
@@ -162,8 +264,10 @@ export function reconcileConfiguringTracking(
     if (!isConfiguringRemoteDesktopWorker(machine)) continue;
     if (!next[machine.serverId]) {
       next[machine.serverId] = {
+        activeRequestId: null,
         optimisticUntilMs: null,
         confirmedByServer: true,
+        terminatedByServer: false,
         pollUntilMs: nowMs + CONFIGURING_POLL_WINDOW_MS,
       };
       changed = true;
@@ -185,7 +289,7 @@ export function isRemoteDesktopConfiguringDisplay(
     return false;
   }
   if (machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) return true;
-  if (!trackingEntry || trackingEntry.confirmedByServer) return false;
+  if (!trackingEntry || trackingEntry.confirmedByServer || trackingEntry.terminatedByServer) return false;
   if (machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY)) return false;
   return trackingEntry.optimisticUntilMs !== null && nowMs < trackingEntry.optimisticUntilMs;
 }
@@ -201,7 +305,8 @@ export function shouldPollConfiguringMachine(
   if (machine.online && machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) {
     return true;
   }
-  return Boolean(trackingEntry && nowMs < trackingEntry.pollUntilMs);
+  if (!trackingEntry || trackingEntry.terminatedByServer) return false;
+  return nowMs < trackingEntry.pollUntilMs;
 }
 
 export function nextConfiguringTrackingDeadlineMs(
@@ -210,7 +315,7 @@ export function nextConfiguringTrackingDeadlineMs(
 ): number | null {
   let earliest: number | null = null;
   for (const entry of Object.values(tracking)) {
-    if (!entry) continue;
+    if (!entry || entry.terminatedByServer) continue;
     for (const ts of [entry.optimisticUntilMs, entry.pollUntilMs]) {
       if (typeof ts === 'number' && ts > nowMs && (earliest === null || ts < earliest)) {
         earliest = ts;
