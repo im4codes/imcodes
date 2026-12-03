@@ -478,7 +478,11 @@ export async function writeInstallPhase(
   const previous = onDisk;
   const previousIndex = phaseIndex(previous.phase);
   const nextIndex = phaseIndex(phase);
-  if (!Number.isSafeInteger(extra.now) || extra.now < previous.updatedAt) {
+  if (extra.resetPreEnrollment) {
+    if (!Number.isSafeInteger(extra.now) || extra.now < 0) {
+      throw new InstallJournalTransitionError('install journal timestamp is invalid');
+    }
+  } else if (!Number.isSafeInteger(extra.now) || extra.now < previous.updatedAt) {
     throw new InstallJournalTransitionError('install journal timestamp moved backward or is invalid');
   }
   let payload: InstallJournal;

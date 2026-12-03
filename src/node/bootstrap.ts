@@ -12,6 +12,7 @@ import {
   assertProductionServerUrl,
   defaultCredentialPath,
   defaultInstallIdentityPath,
+  defaultPendingInstallIdentityPath,
   defaultPendingReenrollmentPath,
   defaultStagedExecutablePath,
   generateInstallIdentity,
@@ -19,13 +20,16 @@ import {
   inspectExecutableReceipt,
   loadCredential,
   loadInstallIdentity,
+  loadPendingInstallIdentity,
   loadPendingReenrollment,
   openVerifiedEnrollmentSource,
   persistCredential,
   persistInstallIdentity,
+  persistPendingInstallIdentity,
   persistPendingReenrollment,
   probeControlledNodeCredentialStatus,
   redeemEnrollmentV2,
+  removePendingInstallIdentity,
   removePendingReenrollment,
   type ControlledNodeCredential,
   type ControlledNodeCredentialProbeStatus,
@@ -118,6 +122,10 @@ export interface ControlledNodeBootstrapDeps {
   openVerifiedEnrollmentSource: (executablePath?: string) => Promise<VerifiedEnrollmentSource>;
   loadInstallIdentity: () => Promise<PendingInstallIdentity | null>;
   persistInstallIdentity: (identity: PendingInstallIdentity) => Promise<void>;
+  /** Protected staged candidate identity for crash-safe pre-enrollment rotation. */
+  loadPendingInstallIdentity?: () => Promise<PendingInstallIdentity | null>;
+  persistPendingInstallIdentity?: (identity: PendingInstallIdentity) => Promise<void>;
+  removePendingInstallIdentity?: () => Promise<void>;
   generateInstallIdentity: () => PendingInstallIdentity;
   redeemEnrollmentV2: (blob: EnrollmentBlob, identity: PendingInstallIdentity) => Promise<ControlledNodeCredential>;
   persistCredential: (credential: ControlledNodeCredential) => Promise<void>;
@@ -220,6 +228,9 @@ export function defaultBootstrapDeps(now: number): ControlledNodeBootstrapDeps {
     openVerifiedEnrollmentSource: (executablePath = sourceExecutablePath) => openVerifiedEnrollmentSource(executablePath),
     loadInstallIdentity: () => loadInstallIdentity(defaultInstallIdentityPath(credentialPath)),
     persistInstallIdentity: (identity) => persistInstallIdentity(identity, defaultInstallIdentityPath(credentialPath)),
+    loadPendingInstallIdentity: () => loadPendingInstallIdentity(defaultPendingInstallIdentityPath(credentialPath)),
+    persistPendingInstallIdentity: (identity) => persistPendingInstallIdentity(identity, defaultPendingInstallIdentityPath(credentialPath)),
+    removePendingInstallIdentity: () => removePendingInstallIdentity(defaultPendingInstallIdentityPath(credentialPath)),
     generateInstallIdentity: () => ({ ...generateInstallIdentity(), sourceExePath: sourceExecutablePath }),
     redeemEnrollmentV2: (blob, identity) => redeemEnrollmentV2(blob, identity),
     persistCredential: (credential) => persistCredential(credential, credentialPath),
@@ -489,6 +500,34 @@ function canRestartPreEnrollmentInstall(
     && journal.healthyAt === undefined;
 }
 
+function defaultFallbackPendingIdentityPath(deps: Pick<ControlledNodeBootstrapDeps, 'journalPath'>): string {
+  return join(dirname(deps.journalPath), 'pending-install-identity.json');
+}
+
+async function loadPendingCandidateIdentity(deps: ControlledNodeBootstrapDeps): Promise<PendingInstallIdentity | null> {
+  if (deps.loadPendingInstallIdentity) return deps.loadPendingInstallIdentity();
+  return loadPendingInstallIdentity(defaultFallbackPendingIdentityPath(deps));
+}
+
+async function persistPendingCandidateIdentity(
+  deps: ControlledNodeBootstrapDeps,
+  identity: PendingInstallIdentity,
+): Promise<void> {
+  if (deps.persistPendingInstallIdentity) {
+    await deps.persistPendingInstallIdentity(identity);
+    return;
+  }
+  await persistPendingInstallIdentity(identity, defaultFallbackPendingIdentityPath(deps));
+}
+
+async function removePendingCandidateIdentity(deps: ControlledNodeBootstrapDeps): Promise<void> {
+  if (deps.removePendingInstallIdentity) {
+    await deps.removePendingInstallIdentity();
+    return;
+  }
+  await removePendingInstallIdentity(defaultFallbackPendingIdentityPath(deps));
+}
+
 async function ensureIdentityPrepared(
   deps: ControlledNodeBootstrapDeps,
   journal: InstallJournal,
@@ -511,16 +550,20 @@ async function ensureIdentityPrepared(
 
   // When a prior install abandoned BEFORE enrolling (no credential.json and journal
   // <= files_staged) and an explicit fresh stdin enrollment invokes a newer package
-  // or different ABI profile, reset the abandoned pre-enrollment identity & journal
-  // so staging + redemption proceed cleanly. Standalone retries WITHOUT a fresh
-  // enrollmentBlob still fail closed below if the artifact bytes changed.
+  // or different ABI profile, reset via journal-first two-phase promotion:
+  //   1. Persist candidate identity in protected pending-install-identity.json
+  //      (install-identity.json remains untouched so an interrupt here leaves the
+  //      old installer package 100% recoverable).
+  //   2. Atomically reset install-journal.json to credential_prepared pointing at
+  //      the candidate identity + fresh artifact + current deps.now timeline.
+  //   3. Promote candidate identity into install-identity.json, then clean up pending.
   if ((artifactMismatch || abiMismatch) && canRestartPreEnrollmentInstall(deps, journal)) {
     deps.warn('controlled node restarting abandoned pre-enrollment install with fresh identity for updated installer artifact');
     const freshIdentity = deps.generateInstallIdentity();
     freshIdentity.sourceExePath = deps.sourceExecutablePath;
-    await deps.persistInstallIdentity(freshIdentity);
+    await persistPendingCandidateIdentity(deps, freshIdentity);
     const resetJournal = await deps.writeInstallPhase(deps.journalPath, 'credential_prepared', {
-      now: Math.max(deps.now, journal.updatedAt),
+      now: deps.now,
       previous: journal,
       resetPreEnrollment: true,
       ...(targetAbiProfile !== CONTROLLED_NODE_ABI_MODERN
@@ -530,10 +573,42 @@ async function ensureIdentityPrepared(
       sourceExePath: freshIdentity.sourceExePath,
       sourceArtifact,
     });
+    await deps.persistInstallIdentity(freshIdentity);
+    await removePendingCandidateIdentity(deps);
     return { journal: resetJournal, identity: freshIdentity };
   }
 
   let identity = await deps.loadInstallIdentity();
+  const pendingCandidate = await loadPendingCandidateIdentity(deps);
+  if (
+    pendingCandidate
+    && journal.installId !== undefined
+    && pendingCandidate.installId === journal.installId
+    && journal.nodeTokenHash !== undefined
+    && pendingCandidate.nodeTokenHash === journal.nodeTokenHash
+    && (!identity
+      || identity.installId !== pendingCandidate.installId
+      || identity.nodeTokenHash !== pendingCandidate.nodeTokenHash)
+  ) {
+    // Post-journal crash during pre-enrollment rotation: verify sourceArtifact
+    // first so tampered retries fail closed, then promote committed candidate.
+    if (artifactMismatch) {
+      throw new Error('controlled node install source executable does not match the journal source artifact');
+    }
+    await deps.persistInstallIdentity(pendingCandidate);
+    await removePendingCandidateIdentity(deps);
+    identity = pendingCandidate;
+  } else if (
+    pendingCandidate
+    && identity
+    && journal.installId === identity.installId
+    && journal.nodeTokenHash === identity.nodeTokenHash
+  ) {
+    // Either crash happened before journal reset (old package resumed cleanly) or
+    // after promote before cleanup: remove orphaned/completed candidate file.
+    await removePendingCandidateIdentity(deps);
+  }
+
   const identityAlreadyRequired = phaseIndex(journal.phase) >= phaseIndex('credential_prepared');
   if (!identity && identityAlreadyRequired) {
     throw new Error('controlled node install journal requires a durable install identity; manual recovery required');
@@ -652,7 +727,7 @@ async function ensureExecutableStaged(
     ? journal.phase
     : 'files_staged';
   return deps.writeInstallPhase(deps.journalPath, restagePhase, {
-    now: Math.max(deps.now, journal.updatedAt),
+    now: deps.now,
     previous: journal,
     stagedExePath: deps.stagedExecutablePath,
     stagedReceipt,
@@ -680,7 +755,7 @@ async function ensureEnrolled(
   } catch (err) {
     if (!recovering) {
       await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
-        now: Math.max(deps.now, journal.updatedAt),
+        now: deps.now,
         previous: journal,
         installId: identity.installId,
         nodeTokenHash: identity.nodeTokenHash,
@@ -703,7 +778,7 @@ async function ensureEnrolled(
     : 'skipped';
 
   journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
-    now: Math.max(deps.now, journal.updatedAt),
+    now: deps.now,
     previous: journal,
     installId: identity.installId,
     nodeTokenHash: identity.nodeTokenHash,
@@ -756,7 +831,7 @@ async function ensureServiceRegistered(
   }
   const serviceReceipt = await deps.inspectDefinition(await deps.installDefinition(stagedPath));
   return deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'service_registered'), {
-    now: Math.max(deps.now, journal.updatedAt),
+    now: deps.now,
     previous: journal,
     serviceName: serviceReceipt.name,
     serviceReceipt,
@@ -1311,7 +1386,7 @@ async function prepareServiceStartRequested(
   const receipt = receiptFromJournal(journal);
   if (phaseIndex(journal.phase) < phaseIndex('service_start_requested')) {
     journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'service_start_requested'), {
-      now: Math.max(deps.now, journal.updatedAt),
+      now: deps.now,
       previous: journal,
       serviceStartRequestedAt: deps.now,
       serviceName: receipt.name,

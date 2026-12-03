@@ -550,6 +550,10 @@ export function defaultInstallIdentityPath(credentialPath = defaultCredentialPat
   return join(dirname(credentialPath), 'install-identity.json');
 }
 
+export function defaultPendingInstallIdentityPath(credentialPath = defaultCredentialPath()): string {
+  return join(dirname(credentialPath), 'pending-install-identity.json');
+}
+
 export function defaultPendingDaemonBindPath(credentialPath = defaultCredentialPath()): string {
   return join(dirname(credentialPath), 'pending-daemon-bind.json');
 }
@@ -680,7 +684,7 @@ export interface ProtectedSecretLoadOptions {
   assertCredentialDirSecured?: (dir: string) => void | Promise<void>;
 }
 
-async function assertSecretPathProtected(path: string, label: 'credential' | 'install_identity' | 'pending_bind' | 'pending_reenrollment', options: ProtectedSecretLoadOptions): Promise<void> {
+async function assertSecretPathProtected(path: string, label: 'credential' | 'install_identity' | 'pending_install_identity' | 'pending_bind' | 'pending_reenrollment', options: ProtectedSecretLoadOptions): Promise<void> {
   const platform = options.platform ?? process.platform;
   if (platform === 'win32') {
     const st = await lstat(path);
@@ -907,6 +911,46 @@ export async function persistInstallIdentity(
 ): Promise<void> {
   await assertWritablePathIsNotSymlink(path, 'install_identity_path_is_symlink');
   await writeProtectedJson(path, identity);
+}
+
+export async function loadPendingInstallIdentity(
+  path = defaultPendingInstallIdentityPath(),
+  options: ProtectedSecretLoadOptions = {},
+): Promise<PendingInstallIdentity | null> {
+  try {
+    await assertSecretPathProtected(path, 'pending_install_identity', options);
+    const parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
+    if (!isValidPendingInstallIdentityValue(parsed)) {
+      throw new Error('pending_install_identity_invalid');
+    }
+    return parsed;
+  } catch (error) {
+    if (isNotFoundError(error)) return null;
+    throw error;
+  }
+}
+
+export async function persistPendingInstallIdentity(
+  identity: PendingInstallIdentity,
+  path = defaultPendingInstallIdentityPath(),
+): Promise<void> {
+  if (!isValidPendingInstallIdentityValue(identity)) {
+    throw new Error('pending_install_identity_invalid');
+  }
+  await assertWritablePathIsNotSymlink(path, 'pending_install_identity_path_is_symlink');
+  await writeProtectedJson(path, identity);
+}
+
+export async function removePendingInstallIdentity(
+  path = defaultPendingInstallIdentityPath(),
+): Promise<void> {
+  try {
+    await assertWritablePathIsNotSymlink(path, 'pending_install_identity_path_is_symlink');
+    await unlink(path);
+  } catch (error) {
+    if (isNotFoundError(error)) return;
+    throw error;
+  }
 }
 
 export async function loadCredential(

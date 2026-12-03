@@ -14,11 +14,16 @@ import {
 } from '../../src/node/bootstrap.js';
 import { INSTALL_JOURNAL_VERSION, writeInstallPhase as realWriteInstallPhase } from '../../src/node/install-journal.js';
 import type { InstallJournal, InstallPhase, ServiceReceipt } from '../../src/node/install-journal.js';
-import type {
-  ControlledNodeCredential,
-  PendingInstallIdentity,
-  StagedExecutableReceipt,
-  VerifiedEnrollmentSource,
+import {
+  loadInstallIdentity,
+  loadPendingInstallIdentity,
+  persistInstallIdentity,
+  persistPendingInstallIdentity,
+  removePendingInstallIdentity,
+  type ControlledNodeCredential,
+  type PendingInstallIdentity,
+  type StagedExecutableReceipt,
+  type VerifiedEnrollmentSource,
 } from '../../src/node/enrollment.js';
 import type { EnrollmentBlob, EnrollmentTrailerRange } from '../../shared/remote-exec.js';
 
@@ -1192,7 +1197,7 @@ describe('pending_setup disposition when unbound without credential or trailer',
     const freshIdentity: PendingInstallIdentity = {
       installId: 'inst-fresh-2',
       nodeToken: 'tok-fresh-2',
-      nodeTokenHash: '9'.repeat(64),
+      nodeTokenHash: createHash('sha256').update('tok-fresh-2', 'utf8').digest('hex'),
       sourceExePath: '/tmp/new/imcodes-node',
     };
     const persistedIdentities: PendingInstallIdentity[] = [];
@@ -1251,5 +1256,164 @@ describe('pending_setup disposition when unbound without credential or trailer',
 
     await expect(bootstrapControlledNodeWithDisposition(deps))
       .rejects.toThrow(/source executable does not match the journal source artifact/);
+  });
+
+  it('crash before journal reset preserves install-identity.json so original package still recovers cleanly without prior redeem', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-pre-journal-crash-'));
+    try {
+      const identityPath = join(dir, 'install-identity.json');
+      const pendingPath = join(dir, 'pending-install-identity.json');
+      const journalPath = join(dir, 'install-journal.json');
+      const oldArtifact = { sha256: 'c'.repeat(64), size: 4096 };
+      const newArtifact = { sha256: '7'.repeat(64), size: 8192 };
+      const oldIdentity: PendingInstallIdentity = {
+        installId: 'inst-old',
+        nodeToken: 'tok-old-secret',
+        nodeTokenHash: createHash('sha256').update('tok-old-secret', 'utf8').digest('hex'),
+        sourceExePath: '/tmp/old/imcodes-node',
+      };
+      const newIdentity: PendingInstallIdentity = {
+        installId: 'inst-new',
+        nodeToken: 'tok-new-secret',
+        nodeTokenHash: createHash('sha256').update('tok-new-secret', 'utf8').digest('hex'),
+        sourceExePath: '/tmp/new/imcodes-node',
+      };
+      await persistInstallIdentity(oldIdentity, identityPath);
+      let j = await realWriteInstallPhase(journalPath, 'elevated', { now: 10 });
+      j = await realWriteInstallPhase(journalPath, 'credential_prepared', {
+        now: 11,
+        previous: j,
+        installId: oldIdentity.installId,
+        nodeTokenHash: oldIdentity.nodeTokenHash,
+        sourceExePath: oldIdentity.sourceExePath,
+        sourceArtifact: oldArtifact,
+      });
+
+      let failResetWrite = true;
+      const deps = makeDeps({
+        journalPath,
+        enrollmentBlob: BLOB,
+        sourceExecutablePath: '/tmp/new/imcodes-node',
+        inspectSourceArtifact: vi.fn(async () => newArtifact),
+        generateInstallIdentity: vi.fn(() => ({ ...newIdentity })),
+        loadInstallIdentity: () => loadInstallIdentity(identityPath),
+        persistInstallIdentity: (id) => persistInstallIdentity(id, identityPath),
+        loadPendingInstallIdentity: () => loadPendingInstallIdentity(pendingPath),
+        persistPendingInstallIdentity: (id) => persistPendingInstallIdentity(id, pendingPath),
+        removePendingInstallIdentity: () => removePendingInstallIdentity(pendingPath),
+        loadInstallJournal: vi.fn(async () => j),
+        writeInstallPhase: vi.fn(async (p, phase, extra) => {
+          if (failResetWrite && extra.resetPreEnrollment) {
+            failResetWrite = false;
+            throw new Error('simulated_crash_before_journal_reset');
+          }
+          j = await realWriteInstallPhase(p, phase, extra);
+          return j;
+        }),
+      });
+
+      await expect(bootstrapControlledNodeWithDisposition(deps)).rejects.toThrow(/simulated_crash_before_journal_reset/);
+      expect(await loadInstallIdentity(identityPath)).toEqual(oldIdentity);
+      expect(await loadPendingInstallIdentity(pendingPath)).toEqual(newIdentity);
+      expect(deps.redeemEnrollmentV2).not.toHaveBeenCalled();
+
+      // Retrying with the ORIGINAL matching package succeeds using oldIdentity and clears orphaned candidate.
+      const recovered = await bootstrapControlledNodeWithDisposition({
+        ...deps,
+        sourceExecutablePath: oldIdentity.sourceExePath,
+        inspectSourceArtifact: vi.fn(async () => oldArtifact),
+      });
+      expect(recovered.disposition).toBe('handoff_complete');
+      expect(await loadInstallIdentity(identityPath)).toEqual(oldIdentity);
+      expect(await loadPendingInstallIdentity(pendingPath)).toBeNull();
+      expect(deps.redeemEnrollmentV2).toHaveBeenCalledTimes(1);
+      expect(deps.redeemEnrollmentV2).toHaveBeenCalledWith(BLOB, oldIdentity);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('crash after journal reset promotes staged candidate identity on retry and rejects tampered bytes before promoting', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-post-journal-crash-'));
+    try {
+      const identityPath = join(dir, 'install-identity.json');
+      const pendingPath = join(dir, 'pending-install-identity.json');
+      const journalPath = join(dir, 'install-journal.json');
+      const oldArtifact = { sha256: 'c'.repeat(64), size: 4096 };
+      const newArtifact = { sha256: '7'.repeat(64), size: 8192 };
+      const oldIdentity: PendingInstallIdentity = {
+        installId: 'inst-old',
+        nodeToken: 'tok-old-secret',
+        nodeTokenHash: createHash('sha256').update('tok-old-secret', 'utf8').digest('hex'),
+        sourceExePath: '/tmp/old/imcodes-node',
+      };
+      const newIdentity: PendingInstallIdentity = {
+        installId: 'inst-new',
+        nodeToken: 'tok-new-secret',
+        nodeTokenHash: createHash('sha256').update('tok-new-secret', 'utf8').digest('hex'),
+        sourceExePath: '/tmp/new/imcodes-node',
+      };
+      await persistInstallIdentity(oldIdentity, identityPath);
+      let j = await realWriteInstallPhase(journalPath, 'elevated', { now: 10 });
+      j = await realWriteInstallPhase(journalPath, 'credential_prepared', {
+        now: 11,
+        previous: j,
+        installId: oldIdentity.installId,
+        nodeTokenHash: oldIdentity.nodeTokenHash,
+        sourceExePath: oldIdentity.sourceExePath,
+        sourceArtifact: oldArtifact,
+      });
+
+      let failPromote = true;
+      const deps = makeDeps({
+        journalPath,
+        enrollmentBlob: BLOB,
+        sourceExecutablePath: '/tmp/new/imcodes-node',
+        inspectSourceArtifact: vi.fn(async () => newArtifact),
+        generateInstallIdentity: vi.fn(() => ({ ...newIdentity })),
+        loadInstallIdentity: () => loadInstallIdentity(identityPath),
+        persistInstallIdentity: async (id) => {
+          if (failPromote) {
+            failPromote = false;
+            throw new Error('simulated_crash_after_journal_before_promote');
+          }
+          await persistInstallIdentity(id, identityPath);
+        },
+        loadPendingInstallIdentity: () => loadPendingInstallIdentity(pendingPath),
+        persistPendingInstallIdentity: (id) => persistPendingInstallIdentity(id, pendingPath),
+        removePendingInstallIdentity: () => removePendingInstallIdentity(pendingPath),
+        loadInstallJournal: vi.fn(async () => j),
+        writeInstallPhase: vi.fn(async (p, phase, extra) => {
+          j = await realWriteInstallPhase(p, phase, extra);
+          return j;
+        }),
+      });
+
+      await expect(bootstrapControlledNodeWithDisposition(deps)).rejects.toThrow(/simulated_crash_after_journal_before_promote/);
+      expect(j.phase).toBe('credential_prepared');
+      expect(j.installId).toBe(newIdentity.installId);
+      expect(await loadInstallIdentity(identityPath)).toEqual(oldIdentity);
+      expect(await loadPendingInstallIdentity(pendingPath)).toEqual(newIdentity);
+      expect(deps.redeemEnrollmentV2).not.toHaveBeenCalled();
+
+      // Standalone tampered package without fresh enrollmentBlob fails closed BEFORE promoting candidate.
+      await expect(bootstrapControlledNodeWithDisposition({
+        ...deps,
+        enrollmentBlob: undefined,
+        inspectSourceArtifact: vi.fn(async () => ({ sha256: 'e'.repeat(64), size: 9999 })),
+      })).rejects.toThrow(/source executable does not match the journal source artifact/);
+      expect(await loadInstallIdentity(identityPath)).toEqual(oldIdentity);
+      expect(deps.redeemEnrollmentV2).not.toHaveBeenCalled();
+
+      // Valid retry promotes newIdentity cleanly, deletes pending file, and redeems once.
+      const recovered = await bootstrapControlledNodeWithDisposition(deps);
+      expect(recovered.disposition).toBe('handoff_complete');
+      expect(await loadInstallIdentity(identityPath)).toEqual(newIdentity);
+      expect(await loadPendingInstallIdentity(pendingPath)).toBeNull();
+      expect(deps.redeemEnrollmentV2).toHaveBeenCalledTimes(1);
+      expect(deps.redeemEnrollmentV2).toHaveBeenCalledWith(BLOB, newIdentity);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

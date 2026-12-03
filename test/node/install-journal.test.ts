@@ -576,6 +576,44 @@ describe('pre-enrollment journal reset', () => {
     });
     expect(resetPrepared.installId).toBe('inst-fresh-2');
     expect(resetPrepared.abiProfile).toBe(CONTROLLED_NODE_ABI_MODERN);
+
+    // Abandoned future-timestamp journal resets to current timeline while retaining single-cycle monotonicity afterwards.
+    const pathFuture = join(dir, 'future-reset.json');
+    const fe = await writeInstallPhase(pathFuture, 'elevated', { now: 1_795_717_291_970 });
+    const fp = await writeInstallPhase(pathFuture, 'credential_prepared', {
+      now: 1_795_717_291_971,
+      previous: fe,
+      ...IDENTITY,
+    });
+    const fs = await writeInstallPhase(pathFuture, 'files_staged', {
+      now: 1_795_717_291_976,
+      previous: fp,
+      stagedExePath: receipt.path,
+      stagedReceipt: receipt,
+    });
+    const freshStart = await writeInstallPhase(pathFuture, 'credential_prepared', {
+      now: 1_700_000_000_000,
+      previous: fs,
+      resetPreEnrollment: true,
+      installId: 'inst-fresh-clock',
+      nodeTokenHash: 'e'.repeat(64),
+      sourceExePath: '/tmp/fresh/imcodes-node',
+      sourceArtifact: newArtifact,
+    });
+    expect(freshStart.updatedAt).toBe(1_700_000_000_000);
+    await expect(writeInstallPhase(pathFuture, 'credential_prepared', {
+      now: 1_699_999_999_999,
+      previous: freshStart,
+      sourceExePath: '/tmp/fresh-2/imcodes-node',
+      sourceArtifact: newArtifact,
+    })).rejects.toThrow(/timestamp moved backward/);
+    const migrated = await writeInstallPhase(pathFuture, 'credential_prepared', {
+      now: 1_700_000_000_001,
+      previous: freshStart,
+      sourceExePath: '/tmp/fresh-2/imcodes-node',
+      sourceArtifact: newArtifact,
+    });
+    expect(migrated.updatedAt).toBe(1_700_000_000_001);
   });
 
   it('refuses pre-enrollment reset after enrolled or with non-credential_prepared target', async () => {

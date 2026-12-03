@@ -25,15 +25,21 @@ import {
 import {
   bootstrapControlledNodeWithDisposition,
   isCurrentExecutableStable,
+  markServiceHealthy,
   withBootstrapProcessLock,
   type ControlledNodeBootstrapDeps,
 } from '../../src/node/bootstrap.js';
 import {
   inspectExecutableReceipt,
+  loadInstallIdentity,
+  loadPendingInstallIdentity,
   loadPendingReenrollment,
   openVerifiedEnrollmentSource,
+  persistInstallIdentity,
+  persistPendingInstallIdentity,
   persistPendingReenrollment,
   probeControlledNodeCredentialStatus,
+  removePendingInstallIdentity,
   removePendingReenrollment,
   type ControlledNodeCredential,
   type PendingInstallIdentity,
@@ -1983,22 +1989,29 @@ describe('bootstrapControlledNodeWithDisposition via stdin enrollment', () => {
         }
 
         const identityPath = join(dir, 'install-identity.json');
-        await writeFile(identityPath, JSON.stringify(oldIdentity));
+        const pendingIdentityPath = join(dir, 'pending-install-identity.json');
+        await persistInstallIdentity(oldIdentity, identityPath);
 
         let currentJournal = seeded;
-        const persistedIdentities: PendingInstallIdentity[] = [];
         const enrollmentBlob = { serverUrl: 'https://relay.example.com', enrollToken: 'dec-03-enroll-tok' };
+        let failStagingOnce = true;
+        const newSourcePathRetry = join(dir, 'tmp-new-retry', 'imcodes-node');
+        await mkdir(join(dir, 'tmp-new-retry'), { recursive: true });
+        await writeFile(newSourcePathRetry, newBytes, { mode: 0o700 });
+
         const { deps, state } = createBootstrapFixture(dir, newSourcePath, stagedPath, newBytes, {
           now: 1_700_000_000_000,
           enrollmentBlob,
           journalPath,
           loadCredential: vi.fn(async () => null),
-          loadInstallIdentity: vi.fn(async () => JSON.parse(await readFile(identityPath, 'utf8')) as PendingInstallIdentity),
-          persistInstallIdentity: vi.fn(async (id) => {
-            persistedIdentities.push({ ...id });
-            await writeFile(identityPath, JSON.stringify(id));
+          loadInstallIdentity: () => loadInstallIdentity(identityPath),
+          persistInstallIdentity: async (id) => {
+            await persistInstallIdentity(id, identityPath);
             state.identity = id;
-          }),
+          },
+          loadPendingInstallIdentity: () => loadPendingInstallIdentity(pendingIdentityPath),
+          persistPendingInstallIdentity: (id) => persistPendingInstallIdentity(id, pendingIdentityPath),
+          removePendingInstallIdentity: () => removePendingInstallIdentity(pendingIdentityPath),
           generateInstallIdentity: vi.fn(() => ({ ...newIdentity })),
           loadInstallJournal: vi.fn(async () => currentJournal),
           writeInstallPhase: vi.fn(async (p, phase, opts) => {
@@ -2006,21 +2019,83 @@ describe('bootstrapControlledNodeWithDisposition via stdin enrollment', () => {
             state.journal = currentJournal;
             return currentJournal;
           }),
+          openVerifiedEnrollmentSource: vi.fn(async (p?: string) => {
+            const real = await openVerifiedEnrollmentSource(p ?? newSourcePath);
+            if (!failStagingOnce) return real;
+            return {
+              sourcePath: real.sourcePath,
+              identity: real.identity,
+              statSize: () => real.statSize(),
+              readExactly: (offset: number, length: number) => real.readExactly(offset, length),
+              readEnrollmentBlobWithRange: () => real.readEnrollmentBlobWithRange(),
+              stageTrailerFreeExecutable: vi.fn(async () => {
+                failStagingOnce = false;
+                throw new Error('simulated_staging_interruption_after_reset');
+              }),
+              cleanupEnrollmentSource: () => real.cleanupEnrollmentSource(),
+              close: () => real.close(),
+            };
+          }),
         });
 
-        const res = await bootstrapControlledNodeWithDisposition(deps);
+        // Attempt 1 resets future-timestamp abandoned journal onto fresh now=1_700_000_000_000 timeline,
+        // promotes newIdentity, and fails inside staging BEFORE files_staged / redeem.
+        await expect(bootstrapControlledNodeWithDisposition(deps))
+          .rejects.toThrow(/simulated_staging_interruption_after_reset/);
+        expect(currentJournal.phase).toBe('credential_prepared');
+        expect(currentJournal.updatedAt).toBe(1_700_000_000_000);
+        expect(await loadPendingInstallIdentity(pendingIdentityPath)).toBeNull();
+        expect(await loadInstallIdentity(identityPath)).toEqual({ ...newIdentity, sourceExePath: newSourcePath });
+        expect(deps.redeemEnrollmentV2).not.toHaveBeenCalled();
+
+        // Attempt 2 simulates re-downloading the SAME new binary into a new temp dir (migratingSourcePath)
+        // at now=1_700_000_000_001 -> must NOT fail with backward timestamp against abandoned 1_795_... timestamp!
+        const res = await bootstrapControlledNodeWithDisposition({
+          ...deps,
+          now: 1_700_000_000_001,
+          sourceExecutablePath: newSourcePathRetry,
+          openVerifiedEnrollmentSource: vi.fn((p?: string) => openVerifiedEnrollmentSource(p ?? newSourcePathRetry)),
+        });
         expect(res.disposition).toBe('handoff_complete');
         expect(res.credential?.serverId).toBe('srv-stdin-1');
-        expect(persistedIdentities).toEqual([newIdentity]);
-        expect(JSON.parse(await readFile(identityPath, 'utf8'))).toEqual(newIdentity);
+        expect(await loadInstallIdentity(identityPath)).toEqual({ ...newIdentity, sourceExePath: newSourcePathRetry });
         expect(await readFile(stagedPath)).toEqual(newBytes);
         expect(currentJournal.phase).toBe('service_start_requested');
+        expect(currentJournal.updatedAt).toBe(1_700_000_000_001);
         expect(currentJournal.installId).toBe('inst-dec-03');
         expect(currentJournal.nodeTokenHash).toBe(newIdentity.nodeTokenHash);
+        expect(currentJournal.sourceExePath).toBe(newSourcePathRetry);
         expect(currentJournal.sourceArtifact).toEqual(newArtifact);
         expect(currentJournal.stagedReceipt?.sha256).toBe(newArtifact.sha256);
         expect(currentJournal.stagedReceipt?.sha256).not.toBe(oldReceipt.sha256);
-        expect(deps.redeemEnrollmentV2).toHaveBeenCalledWith(enrollmentBlob, newIdentity);
+        expect(deps.redeemEnrollmentV2).toHaveBeenCalledTimes(1);
+        expect(deps.redeemEnrollmentV2).toHaveBeenCalledWith(
+          enrollmentBlob,
+          { ...newIdentity, sourceExePath: newSourcePathRetry },
+        );
+
+        // Authenticated service startup marks service_healthy on the new timeline cleanly!
+        await markServiceHealthy(journalPath, 1_700_000_000_002, {
+          isStableRuntime: () => true,
+          inspectServiceState: async (receipt) => ({
+            installed: true,
+            action: receipt.action ?? stagedPath,
+            effectiveAction: receipt.action ?? stagedPath,
+            loadedActionMatches: true,
+            loaded: true,
+            bootEnabled: true,
+            principal: 'root',
+            restartPolicy: 'on-failure',
+            observedDefinitionSha256: receipt.definitionSha256 ?? null,
+            definitionMatches: true,
+            runState: 'running',
+            errors: [],
+            raw: 'running',
+          }),
+        });
+        const healthyJournal = JSON.parse(await readFile(journalPath, 'utf8')) as InstallJournal;
+        expect(healthyJournal.phase).toBe('service_healthy');
+        expect(healthyJournal.updatedAt).toBe(1_700_000_000_002);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
