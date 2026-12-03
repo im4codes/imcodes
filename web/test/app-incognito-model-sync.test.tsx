@@ -88,6 +88,7 @@ vi.mock('../src/push-notifications.js', () => ({
   initPushNotifications: async () => undefined,
   resetPushBadge: async () => undefined,
   stopAndroidBackgroundPushOnLogout: async () => undefined,
+  clearNativePushReplyAuth: async () => undefined,
   getLocalPushEnabledServers: () => null,
   fetchPushNotificationSettings: async () => null,
   subscribePushEnabledServers: () => () => {},

@@ -201,8 +201,8 @@ describe('mac-input-inset unit & boundary behavior', () => {
     expect(source).toContain('window.__IMCODES_MAC_BOTTOM_INSET__');
     expect(source).toContain("CustomEvent('imcodes:mac-bottom-inset'");
 
-    // Strictly forbid private API reflection / selectors
-    expect(source).not.toMatch(/NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|setValue\(|_UI|_WK/);
+    // Strictly forbid private API reflection / selectors and KVC setValue(_:forKey:)
+    expect(source).not.toMatch(/NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|setValue\([^)]*forKey(?:Path)?\s*:|_UI|_WK/);
 
     if (process.platform === 'darwin') {
       const tmpDir = mkdtempSync(join(tmpdir(), 'imcodes-mac-inset-swift-'));
