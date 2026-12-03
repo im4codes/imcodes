@@ -142,6 +142,14 @@ async function isolateFixtureNetwork(page: Page): Promise<FixtureNetworkIsolatio
     });
   });
 
+  await page.route('**/api/preferences/non_developer_mode', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ value: 'developer' }),
+    });
+  });
+
   await page.route('https://picsum.photos/**', async (route) => {
     observed.imageRequests += 1;
     const match = new URL(route.request().url()).pathname.match(/\/(\d+)\/(\d+)$/u);
