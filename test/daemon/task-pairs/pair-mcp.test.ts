@@ -1787,6 +1787,58 @@ describe('pair MCP projections', () => {
       await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
         taskId: legacyRejectedOutputCloseId, action: 'done', output: 'report.md',
       })).resolves.toMatchObject({ status: 'ok', state: 'done', idempotentReplay: true });
+
+      // 8. Counterexample (Round 3 P0): explicit idempotencyKey rejected rows (both pre-upgrade persisted and post-fix) replay under their exact key without advancing state.
+      const legacyExplicitRejectedId = 'tsk_legacy_explicit_rejected_close';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyExplicitRejectedId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-legacy-explicit', head: 'eee5555', at: 10 },
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-done:${PROJECT}:${legacyExplicitRejectedId}:stable-close-retry`,
+        project: PROJECT,
+        taskId: legacyExplicitRejectedId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'DONE',
+        attrs: {},
+        effect: 'recorded',
+        unusual: true,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'in_audit',
+        at: 30,
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyExplicitRejectedId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyExplicitRejectedId, action: 'done', idempotencyKey: 'stable-close-retry',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', idempotentReplay: true });
+      expect(getTaskPairStore().getPair(PROJECT, legacyExplicitRejectedId)?.state.status).toBe('passed');
+      expect(getTaskPairStore().listEvents(PROJECT, legacyExplicitRejectedId).filter((event) => event.verb === 'DONE')).toHaveLength(1);
+
+      // Post-fix explicit rejected key also persists under caller key and replays without closing, while a fresh explicit key closes cleanly.
+      const postFixExplicitRejectedId = 'tsk_postfix_explicit_rejected_close';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(postFixExplicitRejectedId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-postfix-explicit', head: 'fff6666', at: 10 },
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: postFixExplicitRejectedId, action: 'done', idempotencyKey: 'explicit-rejected-once',
+      })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+      expect(getTaskPairStore().getEventById(`mcp:pair-done:${PROJECT}:${postFixExplicitRejectedId}:explicit-rejected-once`)).not.toBeNull();
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: postFixExplicitRejectedId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: postFixExplicitRejectedId, action: 'done', idempotencyKey: 'explicit-rejected-once',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', idempotentReplay: true });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: postFixExplicitRejectedId, action: 'done', idempotencyKey: 'fresh-close-key',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', effect: 'status', idempotentReplay: false });
     } finally {
       await taskPairService.waitForIdle();
       setTaskPairDeliveryDepsForTests(undefined);

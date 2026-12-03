@@ -2440,10 +2440,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     const store = getTaskPairStore();
     const explicitKey = input.idempotencyKey?.trim();
     if (explicitKey) {
-      return resolveNonRejectedCanonicalEvent(
-        store,
-        `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${explicitKey}`,
-      );
+      const eventId = `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${explicitKey}`;
+      return { eventId, replay: store.hasEvent(eventId) };
     }
     const stableAttrs = Object.entries(input.attrs).sort(([left], [right]) => left.localeCompare(right));
     const attrsKey = JSON.stringify(stableAttrs);
@@ -2538,6 +2536,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       marker: { verb: input.verb, knownVerb: input.verb, taskId: input.taskId, attrs: input.attrs },
       source: 'mcp',
       eventId,
+      ...(!input.idempotencyKey?.trim() ? { isolateRejectedEventId: true } : {}),
       suppressAutomaticBrief: false,
       ...(input.turnText ? { turnText: input.turnText } : {}),
       ...(input.structuredAuditDetails ? { structuredAuditDetails: input.structuredAuditDetails } : {}),

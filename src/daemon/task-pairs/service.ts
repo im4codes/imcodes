@@ -191,6 +191,12 @@ export interface ApplyMarkerInput {
   source: TaskPairEventSource;
   /** Stable id for this marker occurrence: replaying it is a no-op. */
   eventId: string;
+  /**
+   * When true (default/omitted MCP idempotencyKey), rejected attempts record
+   * under a diagnostic `:rejected:` id instead of consuming `eventId`. Explicit
+   * caller keys omit this so they persist and replay under their exact id.
+   */
+  isolateRejectedEventId?: boolean;
   now?: number;
   /**
    * The full assistant turn text this marker was scanned from, markers not
@@ -1034,9 +1040,9 @@ export class TaskPairService {
     const eventAttrs = input.trustedEventAttrs
       ? { ...baseEventAttrs, ...input.trustedEventAttrs }
       : baseEventAttrs;
-    // Never let a rejected structured MCP attempt consume the canonical
-    // idempotency key of a future valid transition in the same round.
-    const storedEventId = input.source === 'mcp' && transition.unusual && transition.effect === 'recorded'
+    // Never let a rejected omitted-key structured MCP attempt consume the
+    // canonical default idempotency key of a future valid transition.
+    const storedEventId = input.isolateRejectedEventId && transition.unusual && transition.effect === 'recorded'
       ? `${input.eventId}:rejected:${now}:${randomUUID()}`
       : input.eventId;
     const event: Parameters<typeof store.recordEvent>[0] = {
