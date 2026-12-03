@@ -457,7 +457,7 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
       [
         'const fs = require("node:fs");',
         `const p = ${JSON.stringify(counterFile)};`,
-        'const n = Number(fs.readFileSync(p, "utf8")) + 1;',
+        'const n = Number(fs.readFileSync(p).toString("utf8")) + 1;',
         'fs.writeFileSync(p, String(n), "utf8");',
         'if (n === 1) { process.stderr.write("/tmp/bin: A timestamp was expected but was not found.\\n"); process.exit(1); }',
         'process.stdout.write("signed-ok\\n");',
@@ -482,7 +482,7 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
         { retryDelaysSeconds: [0, 0] },
       );
       expect(output).toBe('signed-ok\n');
-      expect(readFileSync(counterFile, 'utf8')).toBe('2');
+      expect(readFileSync(counterFile).toString('utf8')).toBe('2');
       expect(capturedStderr.join('')).toContain('A timestamp was expected but was not found.');
       expect(capturedStderr.join('')).toContain('retry 2/3 in 0s');
       expect(capturedStdout.join('')).toContain('signed-ok');
@@ -513,7 +513,7 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
           [
             'const fs = require("node:fs");',
             `const p = ${JSON.stringify(counterFile)};`,
-            'const n = Number(fs.readFileSync(p, "utf8")) + 1;',
+            'const n = Number(fs.readFileSync(p).toString("utf8")) + 1;',
             'fs.writeFileSync(p, String(n), "utf8");',
             `process.stderr.write(${JSON.stringify(`${diagnostic}\n`)});`,
             'process.exit(1);',
@@ -531,7 +531,7 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
               { retryDelaysSeconds: [2, 5], sleep },
             ),
           ).toThrow();
-          expect(readFileSync(counterFile, 'utf8')).toBe('1');
+          expect(readFileSync(counterFile).toString('utf8')).toBe('1');
           expect(sleep).not.toHaveBeenCalled();
         } finally {
           stderrSpy.mockRestore();
