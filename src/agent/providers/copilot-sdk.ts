@@ -417,6 +417,10 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
+  hasPendingQuestion(sessionId: string): boolean {
+    return this.questions.has(sessionId);
+  }
+
   async connect(config: ProviderConfig): Promise<void> {
     const sdk = await copilotSdkRuntimeHooks.loadSdk();
     const resolvedBinary = this.resolveBinaryPath(config);

@@ -173,6 +173,7 @@ import {
   getParticipantToolTurnEpoch,
 } from '../daemon/participant-privacy-guard.js';
 import { getSession } from '../store/session-store.js';
+import { isAskQuestionToolName } from '../../shared/ask-question-normalize.js';
 
 export { getTransportContextBudgetMs };
 import {
@@ -250,6 +251,8 @@ export interface PendingTransportMessage {
    * queue, never merged with neighbouring queued messages.
    */
   emergency?: true;
+  /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
+  askAnswer?: true;
   /** @internal: daemon-owned lifecycle authority, never inferred from text. */
   supervisionReference?: QueueSupervisionReference;
   /** @internal: exact resend lease already transferred into this runtime. */
@@ -393,6 +396,8 @@ export interface TransportSendMetadata {
   commandMode?: true;
   /** @internal: emergency steering send, delivered alone without merging into other queued messages. */
   emergency?: true;
+  /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
+  askAnswer?: true;
   /** @internal: daemon-owned lifecycle authority revalidated before provider admission. */
   supervisionReference?: QueueSupervisionReference;
   /** @internal: existing durable lease transferred by drainResend. */
@@ -626,7 +631,9 @@ function isTransportSlashControl(message: string | undefined): boolean {
  */
 function takeDrainBatch(
   entries: PendingTransportMessage[],
-  isolate: (entry: PendingTransportMessage) => boolean = (entry) => entry.commandMode === true || entry.emergency === true,
+  isolate: (entry: PendingTransportMessage) => boolean = (entry) => (
+    entry.commandMode === true || entry.emergency === true || entry.askAnswer === true
+  ),
 ): PendingTransportMessage[] {
   const firstCommand = entries.findIndex(isolate);
   if (firstCommand < 0) return entries;
@@ -2481,6 +2488,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             peerAudit?: unknown;
             delegationReply?: unknown;
             commandMode?: unknown;
+            askAnswer?: unknown;
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
           };
@@ -2525,6 +2533,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                 ? { delegationReply: material.delegationReply as PendingTransportMessage['delegationReply'] }
                 : {}),
               ...(material.commandMode === true ? { commandMode: true as const } : {}),
+              ...(material.askAnswer === true ? { askAnswer: true as const } : {}),
               ...((material.supervisionReference && typeof material.supervisionReference === 'object'
                 ? material.supervisionReference
                 : projection.supervisionReference)
@@ -3349,10 +3358,14 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._openTools.set(tool.id, { generation, name: tool.name, status: 'running' });
       return;
     }
+    const wasAskTool = isAskQuestionToolName(this._openTools.get(tool.id)?.name ?? tool.name);
     this._openTools.delete(tool.id);
     if (this._pendingMessages.length > 0 && !this._sending && !this._activeTurn) {
       this.drainPendingIfNoActiveTurn(`tool-${tool.status}`);
       return;
+    }
+    if (wasAskTool) {
+      this.resumeDeferredAppendsAfterAskAnswer();
     }
     if (!this._sending && !this._activeTurn && this._status !== 'idle') {
       const activity = this.getActivitySnapshot();
@@ -3753,6 +3766,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.peerAudit ? { peerAudit: { ...metadata.peerAudit } } : {}),
       ...(metadata?.delegationReply ? { delegationReply: { ...metadata.delegationReply } } : {}),
       ...(metadata?.commandMode ? { commandMode: true as const } : {}),
+      ...((metadata?.askAnswer || (metadata?.queuePlacement === 'front' && !metadata?.emergency && !metadata?.messageOrigin))
+        ? { askAnswer: true as const }
+        : {}),
       ...(metadata?.emergency ? { emergency: true as const } : {}),
       ...(metadata?.supervisionReference
         ? { supervisionReference: { ...metadata.supervisionReference } }
@@ -3778,7 +3794,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     const activity = this.getActivitySnapshot();
-    if (activity.blockingWorkCount > 0 || this._pendingThreadRotation || this._recoverableRetryTimer !== null) {
+    const deferForPendingAskQuestion = this.hasPendingAskQuestion() && !metadata?.askAnswer;
+    if (activity.blockingWorkCount > 0 || deferForPendingAskQuestion || this._pendingThreadRotation || this._recoverableRetryTimer !== null) {
       if (metadata?.queuePlacement === 'front') {
         this._pendingMessages.unshift(entry);
       } else {
@@ -3803,7 +3820,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite enqueue failed; preserving runtime-local queue');
       }
       if (!entry.queueHandoff) this._pendingVersion++;
-      if (!this._pendingThreadRotation && entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND) {
+      if (!deferForPendingAskQuestion && !this._pendingThreadRotation && entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND) {
         if (this._activeDispatchId !== null) {
           if (this._activeDispatchProviderAccepted) {
             this.scheduleActiveAppendFlush(this._activeDispatchId);
@@ -3897,7 +3914,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     privateMetadata?: TransportSendMetadata,
   ): Promise<ExternalAppendResult> {
     if (!this._providerSessionId) return 'stale';
-    if (!this.hasActiveTurnWork()) {
+    if (!this.hasActiveTurnWork() && !(this.hasPendingAskQuestion() && privateMetadata?.askAnswer !== true)) {
       try {
         return this.send(message, clientMessageId, undefined, undefined, {
           ...(supervisionReference ? { supervisionReference } : {}),
@@ -3908,6 +3925,25 @@ export class TransportSessionRuntime implements SessionRuntime {
       } catch (error) {
         return error instanceof Error && error.message.includes('temporarily unavailable') ? 'retry' : 'stale';
       }
+    }
+    if (this.hasPendingAskQuestion() && privateMetadata?.askAnswer !== true) {
+      // Never inject external/daemon/inter-session/cron traffic into a turn awaiting an interactive question,
+      // and never return 'unsupported' (which callers treat as a cancel-and-preempt trigger).
+      // Enqueue durably in FIFO so it drains once the user answers or the turn finishes.
+      return this.send(message, clientMessageId, undefined, undefined, {
+        ...privateMetadata,
+        timelineCommitted: privateMetadata?.timelineCommitted ?? true,
+        ...(this.provider.capabilities.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
+          && this.provider.notifyActiveDelegation
+          ? {
+              deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+              activeTurnDeliveryKind: privateMetadata?.activeTurnDeliveryKind
+                ?? PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE,
+            }
+          : {}),
+        ...(supervisionReference ? { supervisionReference } : {}),
+        ...(queueHandoff ? { queueHandoff } : {}),
+      });
     }
     if (this.provider.capabilities.activeDelegationNotification
         !== AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
@@ -3970,6 +4006,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     if (this.hasActiveTurnWork()) {
+      if (this.hasPendingAskQuestion()) {
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
+      }
       if (this.provider.capabilities.activeDelegationNotification
           !== AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
         || !this.provider.notifyActiveDelegation) {
@@ -4594,6 +4633,37 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._pendingVersion++;
     }
     return removed;
+  }
+
+  /** True when the active session/turn is awaiting an unanswered interactive question. */
+  hasPendingAskQuestion(): boolean {
+    if (this._providerSessionId && this.provider.hasPendingQuestion?.(this._providerSessionId)) {
+      return true;
+    }
+    for (const tool of this._openTools.values()) {
+      if (isAskQuestionToolName(tool.name)) return true;
+    }
+    return false;
+  }
+
+  /** Resume any deferred APPEND queue entries once an in-place ask.answer resolves a pending question. */
+  resumeDeferredAppendsAfterAskAnswer(): void {
+    if (this.hasPendingAskQuestion()) return;
+    if (this.hasActiveTurnWork()) {
+      if (this._pendingMessages.some((entry) => entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND)) {
+        if (this._activeDispatchId !== null) {
+          if (this._activeDispatchProviderAccepted) {
+            this.scheduleActiveAppendFlush(this._activeDispatchId);
+          }
+        } else if (this.providerSnapshotHasAppendableTurn(this.getActivitySnapshot().providerSnapshot)) {
+          this.scheduleActiveAppendFlush(null);
+        }
+      }
+      return;
+    }
+    if (this._pendingMessages.length > 0 && !this._sending && !this._activeTurn) {
+      this.drainPendingIfNoActiveTurn('ask-question-resolved');
+    }
   }
 
   /**
@@ -5402,6 +5472,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
         ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
         ...(entry.commandMode ? { commandMode: true } : {}),
+        ...(entry.askAnswer ? { askAnswer: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),
       }),
@@ -7375,6 +7446,9 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
 
   private canAppendEntriesToCurrentThread(entries: readonly PendingTransportMessage[]): boolean {
+    if (this.hasPendingAskQuestion() && !entries.every((entry) => entry.askAnswer === true)) {
+      return false;
+    }
     return this.evaluateActiveThreadCloudDocsHistoryValidity(entries).valid;
   }
 

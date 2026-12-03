@@ -560,6 +560,11 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
+  hasPendingQuestion(sessionId: string): boolean {
+    const state = this.sessions.get(sessionId);
+    return this.questions.has(state?.sessionName ?? sessionId);
+  }
+
   async connect(config: ProviderConfig): Promise<void> {
     // Probe the binary the SDK will actually spawn. The default name `claude`
     // is resolved to the native binary bundled with our SDK dependency (then

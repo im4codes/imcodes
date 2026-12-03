@@ -5272,6 +5272,10 @@ export class CodexSdkProvider implements TransportProvider {
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
+  hasPendingQuestion(sessionId: string): boolean {
+    return this.questions.has(sessionId);
+  }
+
   private handleUserInputRequest(
     channel: CodexAppServerChannel,
     child: ChildProcessWithoutNullStreams,

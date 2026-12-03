@@ -186,6 +186,42 @@ describe('session dispatch emergency mode', () => {
       expect(mocks.runtimeSend).not.toHaveBeenCalled(); // successfully appended into active turn
       expect(res).toBe('sent');
     });
+
+    it('never clears queue or cancels active turn when pending ask_question is active, even for inter-session append or emergency', async () => {
+      const hasPendingAskQuestion = vi.fn(() => true);
+      mocks.runtime.current = {
+        ...mocks.runtime.current,
+        hasPendingAskQuestion,
+      };
+      const cancelSessionMock = vi.fn().mockResolvedValue(true);
+
+      // Simulate both non-NATIVE ('unsupported') and deferred fallback returns while ask_question is pending
+      for (const appendResult of ['unsupported', 'deferred'] as const) {
+        mocks.appendExternal.mockResolvedValueOnce(appendResult);
+        mocks.runtimeSend.mockReturnValueOnce('queued');
+        mocks.clearPendingMessages.mockClear();
+        mocks.stopSessionNow.mockClear();
+        cancelSessionMock.mockClear();
+
+        const target = transport({ agentType: 'agy-sdk' });
+        const res = await dispatchSessionMessage(target, '[IM.codes task tsk_1] At READY_FOR_AUDIT', {
+          messageId: `send_message_ask_guard_${appendResult}`,
+          ...AGENT,
+          deliveryMode: 'append',
+          emergency: true,
+          cancelSession: cancelSessionMock,
+        } as never);
+
+        expect(res).toBe('queued');
+        expect(mocks.clearPendingMessages).not.toHaveBeenCalled();
+        expect(cancelSessionMock).not.toHaveBeenCalled();
+        expect(mocks.stopSessionNow).not.toHaveBeenCalled();
+        // Must queue in normal FIFO without emergency/front preemption
+        const sendMeta = mocks.runtimeSend.mock.calls.at(-1)?.[4] as Record<string, unknown> | undefined;
+        expect(sendMeta?.emergency).toBeUndefined();
+        expect(sendMeta?.queuePlacement).toBeUndefined();
+      }
+    });
   });
 
   describe('process session', () => {

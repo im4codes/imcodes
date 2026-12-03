@@ -435,6 +435,10 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
+  hasPendingQuestion(sessionId: string): boolean {
+    return this.questions.has(sessionId);
+  }
+
   refreshSessionSystemText(sessionId: string): void {
     const state = this.sessions.get(sessionId);
     if (!state) return;

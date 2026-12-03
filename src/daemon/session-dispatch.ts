@@ -445,7 +445,9 @@ export async function dispatchSessionMessage(
       return 'queued';
     }
     if (!runtime?.providerSessionId) {
-      if (options.emergency) {
+      const hasPendingQuestion = typeof (runtime as { hasPendingAskQuestion?: () => boolean } | undefined)?.hasPendingAskQuestion === 'function'
+        && Boolean((runtime as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion());
+      if (options.emergency && !hasPendingQuestion) {
         clearResend(target.name, 'user_stopped');
       }
       const queued = enqueueResend(target.name, {
@@ -477,6 +479,9 @@ export async function dispatchSessionMessage(
       return 'queued';
     }
     if (deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND) {
+      const hasPendingQuestion = (): boolean => typeof (runtime as { hasPendingAskQuestion?: () => boolean }).hasPendingAskQuestion === 'function'
+        && (runtime as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion();
+      const hadPendingQuestionBeforeAppend = hasPendingQuestion();
       const appendExternal = runtime.appendExternalMessageToActiveTurn;
       const privateMetadata = {
         timelineCommitted: options.suppressTimeline === true,
@@ -498,7 +503,10 @@ export async function dispatchSessionMessage(
       if (result !== 'sent' && result !== 'appended' && result !== 'queued') {
         // Unsupported providers and active-turn races retain the old durable
         // delivery guarantee. Prefer append, but never drop a peer message.
-        const shouldStop = options.emergency || deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
+        // Never cancel or preempt a session currently awaiting a human ask_question.
+        const blockedByPendingQuestion = hadPendingQuestionBeforeAppend || hasPendingQuestion();
+        const shouldStop = !blockedByPendingQuestion
+          && (options.emergency || deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND);
         if (shouldStop) {
           if (typeof (runtime as { clearPendingMessages?: (reason: string) => unknown }).clearPendingMessages === 'function') {
             (runtime as { clearPendingMessages: (reason: string) => unknown }).clearPendingMessages('user_stopped');

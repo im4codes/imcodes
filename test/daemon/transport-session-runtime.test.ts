@@ -10011,4 +10011,93 @@ ${PREFERENCE_CONTEXT_END}`;
       await runtime.kill().catch(() => {});
     });
   });
+
+  describe('pending interactive ask_question in-turn append isolation', () => {
+    it('queues external append and returns stale for delegation notification while ask_question tool is open, then drains on resolve/complete/cancel', async () => {
+      // 1. NATIVE append provider with open ask_question tool (agy-acp / streaming ask_question)
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      expect(runtime.send('start turn', 'turn-ask-1')).toBe('sent');
+      await flushDispatch();
+
+      mock.fireTool('sess-1', { id: 'ask-tool-1', name: 'ask_question', status: 'running', input: { question: 'Proceed?' } });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // External task-pair / inter-session APPEND message must queue durably, NEVER call notifyActiveDelegation
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[IM.codes task] At READY_FOR_AUDIT', 'pair-msg-1'),
+      ).resolves.toBe('queued');
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+      // Delegation notification must defer cleanly ('stale') instead of hijacking the paused question
+      await expect(
+        runtime.deliverDelegationNotification({
+          notificationId: 'deleg-1',
+          delegationId: 'del-1',
+          text: 'subagent done',
+          from: 'deck_sub_w1',
+        } as never),
+      ).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE);
+      expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+      // Manual append of ordinary entry defers, while explicit askAnswer bypasses the fence
+      expect(runtime.send('PICKED-A', 'ask-ans-1', undefined, undefined, { askAnswer: true })).toBe('queued');
+      expect(await runtime.appendPendingMessagesToActiveTurn(['pair-msg-1'], 'try-pair')).toEqual({ status: 'deferred' });
+      expect(await runtime.appendPendingMessagesToActiveTurn(['ask-ans-1'], 'try-ans')).toMatchObject({ status: 'delivered' });
+
+      // Closing ask_question tool clears pending question and flushes deferred APPEND message cleanly
+      mock.fireTool('sess-1', { id: 'ask-tool-1', name: 'ask_question', status: 'complete' });
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+      await vi.waitFor(() => expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2)); // ask-ans-1 + pair-msg-1
+    });
+
+    it('protects non-NATIVE providers (agy-sdk style) by returning queued instead of unsupported, and preserves explicit user Stop & Send', async () => {
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.UNSUPPORTED;
+      mock.provider.notifyActiveDelegation = undefined;
+      expect(runtime.send('brain turn', 'turn-agy-1')).toBe('sent');
+      await flushDispatch();
+
+      mock.fireTool('sess-1', { id: 'ask-tool-agy', name: 'Run ask_question', status: 'running' });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      // Automated external APPEND must return 'queued' (never 'unsupported' which would cancel the session)
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[IM.codes task] At READY_FOR_AUDIT', 'pair-agy-1'),
+      ).resolves.toBe('queued');
+      expect(mock.provider.cancel).not.toHaveBeenCalled();
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toContain('pair-agy-1');
+
+      // Explicit human Stop & Send on a human queued item still cancels & dispatches immediately and clears open ask state
+      expect(runtime.send('human stop override', 'human-stop-1')).toBe('queued');
+      const stopResult = await runtime.stopAndSendPendingMessages(['human-stop-1'], 'stop-cmd-1');
+      expect(stopResult).toEqual({ status: 'stopped_and_dispatched' });
+      expect(mock.provider.cancel).toHaveBeenCalled();
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+    });
+
+    it('gates on provider.hasPendingQuestion (PendingQuestionRegistry) even without open tool events and unblocks after cancel', async () => {
+      let pendingQ = false;
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      mock.provider.hasPendingQuestion = vi.fn(() => pendingQ);
+
+      expect(runtime.send('turn with registry pause', 'turn-reg-1')).toBe('sent');
+      await flushDispatch();
+      pendingQ = true;
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('cron wakeup', 'cron-reg-1'),
+      ).resolves.toBe('queued');
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+
+      // Cancel / error clears question state and drains queued cron wakeup cleanly
+      pendingQ = false;
+      await runtime.cancel();
+      await waitForProviderSendCount(mock.provider, 2);
+      expect(JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('cron wakeup');
+    });
+  });
 });

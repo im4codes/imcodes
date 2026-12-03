@@ -9912,6 +9912,8 @@ async function deliverAskAnswer(
       // user.message ourselves so the chat visibly records what the user picked
       // (confirming the answer was received) and persists it across a refresh.
       emitTransportUserMessageEvent(sessionName, answer, echoExtra);
+      (getTransportRuntime(sessionName) as { resumeDeferredAppendsAfterAskAnswer?: () => void } | undefined)
+        ?.resumeDeferredAppendsAfterAskAnswer?.();
       return ASK_ANSWER_DELIVERY.IN_PLACE;
     }
     if (runtime?.providerSessionId) {

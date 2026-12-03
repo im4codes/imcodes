@@ -4635,6 +4635,12 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
+  hasPendingQuestion(sessionId: string): boolean {
+    if (this.embeddedFallbackDelegate?.hasPendingQuestion?.(sessionId)) return true;
+    if (this.v1Delegate?.hasPendingQuestion?.(sessionId)) return true;
+    return this.pendingQuestions.has(sessionId);
+  }
+
   async cancel(sessionId: string, options?: ProviderCancelOptions): Promise<void> {
     const delegate = this.delegateForSession(sessionId);
     if (delegate) return delegate.cancel(sessionId, options);
