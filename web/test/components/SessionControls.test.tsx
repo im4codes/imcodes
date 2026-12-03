@@ -2042,15 +2042,16 @@ afterEach(() => {
       />,
     );
     const input = screen.getByRole('textbox') as HTMLDivElement;
-    for (const cmd of ['/compact', '/clear', '/handoff', '/help', '/model gpt-5.4', '/fast on']) {
+    const commands = ['/compact', '/clear', '/handoff', '/help', '/model gpt-5.4', '/fast on'];
+    for (const cmd of commands) {
       input.textContent = cmd;
       fireEvent.input(input);
-      fireEvent.keyDown(input, { key: 'Enter' });
+      fireEvent.click(screen.getByRole('button', { name: /send/i }));
     }
 
     const payloads = gatherSendCalls(ws);
-    expect(payloads).toHaveLength(6);
-    for (const [idx, cmd] of ['/compact', '/clear', '/handoff', '/help', '/model gpt-5.4', '/fast on'].entries()) {
+    expect(payloads).toHaveLength(commands.length);
+    for (const [idx, cmd] of commands.entries()) {
       expect(payloads[idx]).toMatchObject({ sessionName: 'transport-command', text: cmd });
       expect(payloads[idx]).not.toHaveProperty('deliveryMode');
     }
