@@ -1856,38 +1856,49 @@ authRoutes.post('/logout', async (c) => {
   const cookieSessionRaw = getCookie(c, COOKIE_SESSION);
   const cookiePayload = cookieSessionRaw && c.env.JWT_SIGNING_KEY ? verifyJwt(cookieSessionRaw, c.env.JWT_SIGNING_KEY) : null;
   const cookieSessionUserId = isAccountSessionJwt(cookiePayload) && typeof cookiePayload.sub === 'string' ? cookiePayload.sub : null;
+  let cookieRefreshUserId: string | null = null;
+  if (cookieRefresh) {
+    const row = await c.env.DB.queryOne<{ user_id: string }>(
+      'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
+      [sha256Hex(cookieRefresh), Date.now()],
+    );
+    if (row) cookieRefreshUserId = row.user_id;
+  }
+  const browserActiveUserId = cookieSessionUserId ?? cookieRefreshUserId;
 
-  // Signing out a specific non-active saved slot must preserve the current session
-  // and revoke ONLY that verified browser token family.
-  if (targetUserId && !logoutAll && targetUserId !== activeUserId) {
-    const targetSlot = existingSlots.find((s) => s.u === targetUserId);
-    if (targetSlot) {
-      await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: targetUserId, token: targetSlot.t }]);
+  // Signing out a specific saved slot (`{ userId }`):
+  // Determine whether the current BROWSER session/refresh belongs exclusively to `targetUserId`
+  // (never trusting Bearer `activeUserId`, which can differ from the browser's active account).
+  // When the browser's active session belongs to another user (or no browser cookies exist),
+  // preserve all active browser cookies and revoke ONLY `targetUserId`'s slot family.
+  if (targetUserId && !logoutAll) {
+    const isTargetBrowserActive = Boolean(
+      browserActiveUserId === targetUserId
+      && (!cookieSessionUserId || cookieSessionUserId === targetUserId)
+      && (!cookieRefreshUserId || cookieRefreshUserId === targetUserId),
+    );
+    if (!isTargetBrowserActive) {
+      const targetSlot = existingSlots.find((s) => s.u === targetUserId);
+      if (targetSlot) {
+        await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: targetUserId, token: targetSlot.t }]);
+      }
+      const remaining = removeAccountSlotCookie(c, targetUserId, isSecure);
+      return c.json({ ok: true, remainingAccounts: remaining.length });
     }
-    const remaining = removeAccountSlotCookie(c, targetUserId, isSecure);
-    return c.json({ ok: true, remainingAccounts: remaining.length });
   }
 
   // Ordinary single-account logout: independently inspect EVERY browser credential
   // (session cookie and refresh cookie) before ANY revocation or Set-Cookie so a
   // matching Bearer token cannot revoke or clear another switched account's browser cookies.
-  let cookieRefreshUserId: string | null = null;
   if (!logoutAll && !targetUserId) {
     if (cookieSessionUserId) {
       if (hasChangedClientIdentity(c, cookieSessionUserId) || (activeUserId && cookieSessionUserId !== activeUserId)) {
         return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
       }
     }
-    if (cookieRefresh) {
-      const row = await c.env.DB.queryOne<{ user_id: string }>(
-        'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
-        [sha256Hex(cookieRefresh), Date.now()],
-      );
-      if (row) {
-        if (hasChangedClientIdentity(c, row.user_id) || (activeUserId && row.user_id !== activeUserId)) {
-          return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
-        }
-        cookieRefreshUserId = row.user_id;
+    if (cookieRefreshUserId) {
+      if (hasChangedClientIdentity(c, cookieRefreshUserId) || (activeUserId && cookieRefreshUserId !== activeUserId)) {
+        return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
       }
     }
     // Pure Bearer/API request with no active browser cookies: do not touch or emit browser cookies.
@@ -1923,8 +1934,8 @@ authRoutes.post('/logout', async (c) => {
     return c.json({ ok: true, remainingAccounts: 0 });
   }
 
-  // Single-account logout: determine current account safely via active JWT or verified refresh token
-  const loggedOutUserId = cookieSessionUserId ?? cookieRefreshUserId ?? activeUserId;
+  // Single-account or active-slot logout: determine current account safely
+  const loggedOutUserId = targetUserId ?? cookieSessionUserId ?? cookieRefreshUserId ?? activeUserId;
 
   if (cookieRefresh) {
     await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: cookieRefresh }]);

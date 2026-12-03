@@ -276,7 +276,7 @@ function createWave1Db() {
         return { id: u.id, password_must_change: u.password_must_change } as T | null;
       }
       if (s.includes('from remote_desktop_web_session_revocations')) {
-        return (revokedWebSessions.has(String(params[0])) ? { '1': 1 } : null) as T | null;
+        return (revokedWebSessions.has(String(params[0])) ? { revoked: 1, '1': 1 } : null) as T | null;
       }
       if (s.includes('from remote_desktop_step_up_challenges')) {
         return (stepUpChallenges.get(String(params[0])) ?? null) as T | null;
@@ -1400,5 +1400,151 @@ describe('security audit wave1 P2 remediation', () => {
       body: JSON.stringify({ hostId: 'host-1' }),
     });
     expect(launchIssueCookieOnly.status).toBe(401);
+  });
+
+  it('rejects exact revoked browser sessions on passkey register/begin+complete and R2 post-staging re-auth, and isolates explicit slot logout from Bearer vs switched Cookie', async () => {
+    const store = createWave1Db();
+    store.seedUser('user-a');
+    store.seedUser('user-b');
+    store.servers.set('srv-rev-r2', {
+      id: 'srv-rev-r2',
+      user_id: 'user-a',
+      name: 'Rev R2',
+      token_hash: sha256Hex('tok-rev-r2'),
+      node_role: 'full',
+      revoked_at: null,
+      created_at: Date.now(),
+    });
+    const apiKeyA = store.seedApiKey('key-rev-a', 'user-a');
+    const rtA = store.seedRefreshToken('rt-slot-a', 'user-a');
+    const rtB = store.seedRefreshToken('rt-slot-b', 'user-b');
+    const jwtA = makeSessionJwt('user-a');
+    const jwtB = makeSessionJwt('user-b');
+
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const app = buildApp(makeEnv(store.db, {
+      USE_R2_RELAY: 'true',
+      R2_ACCOUNT_ID: 'a'.repeat(32),
+      R2_BUCKET: 'private-staging',
+      R2_ACCESS_KEY_ID: 'acc-test',
+      R2_SECRET_ACCESS_KEY: 'sec-test',
+    }));
+
+    // 1. Start passkey register/begin while jwtA is valid, then revoke ONLY jwtA via ordinary /logout (no epoch bump)
+    const pkBegin = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtA}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(pkBegin.status).toBe(200);
+    const { challengeId: chWebRevoked } = await pkBegin.json() as { challengeId: string };
+
+    // Ordinary logout revokes jwtA in remote_desktop_web_session_revocations without bumping sessions_valid_after
+    const ordinaryLogoutA = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtA}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(ordinaryLogoutA.status).toBe(200);
+    expect(store.users.get('user-a')?.sessions_valid_after).toBe(0);
+    expect(store.revokedWebSessions.size).toBe(1);
+
+    // Replaying revoked jwtA on register/begin fails 401 and issues no new challenge
+    const challengesBefore = store.passkeyChallenges.size;
+    const revokedBegin = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtA}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(revokedBegin.status).toBe(401);
+    expect(store.passkeyChallenges.size).toBe(challengesBefore);
+
+    // Replaying revoked jwtA on register/complete fails 401 with zero passkey write
+    const revokedComplete = await app.request('/api/auth/passkey/register/complete', {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtA}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ challengeId: chWebRevoked, response: { id: 'cred-revoked-session' } }),
+    });
+    expect(revokedComplete.status).toBe(401);
+    expect(store.passkeyCreds.has('cred-revoked-session')).toBe(false);
+
+    // 2. Mid-staging R2 download fails closed when browser jwtA2 is revoked via ordinary /logout during staging
+    const jwtA2 = makeSessionJwt('user-a');
+    vi.spyOn(WsBridge, 'get').mockReturnValue({
+      hasDaemonCapability: () => true,
+      isDaemonConnected: () => true,
+      sendFileTransferRequest: vi.fn(async () => {
+        await app.request('/api/auth/logout', {
+          method: 'POST',
+          headers: {
+            Cookie: `${COOKIE_SESSION}=${jwtA2}; ${COOKIE_CSRF}=csrf-1`,
+            Origin: 'https://app.im.codes',
+            [HEADER_CSRF]: 'csrf-1',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        });
+        return { type: R2_RELAY_MSG.DONE, filename: 'revoked.txt', size: 12 };
+      }),
+    } as never);
+    fetchMock.mockClear();
+    const r2RevokedRes = await app.request(`/api/server/srv-rev-r2/r2-relay/downloads/${'f'.repeat(32)}`, {
+      method: 'POST',
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${jwtA2}; ${COOKIE_CSRF}=csrf-1`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+      },
+    });
+    expect(r2RevokedRes.status).toBe(200);
+    const revLines = (await r2RevokedRes.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(revLines).toEqual([{ phase: R2_RELAY_PHASE.ERROR, error: 'forbidden' }]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fetchMock).toHaveBeenCalled();
+
+    // 3. Explicit slot logout ({ userId: 'user-a' }) with Bearer A while browser Cookie holds user-b:
+    // preserves user-b's active browser session & rt-slot-b, and revokes/removes ONLY slot user-a
+    store.revokedWebSessions.clear();
+    const slotsHeader = encodeURIComponent(JSON.stringify([{ u: 'user-a', t: rtA }, { u: 'user-b', t: rtB }]));
+    const slotLogoutMixed = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKeyA}`,
+        Cookie: `${COOKIE_SESSION}=${jwtB}; rcc_refresh=${rtB}; ${COOKIE_CSRF}=csrf-1; ${COOKIE_ACCOUNTS}=${slotsHeader}`,
+        Origin: 'https://app.im.codes',
+        [HEADER_CSRF]: 'csrf-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ userId: 'user-a' }),
+    });
+    expect(slotLogoutMixed.status).toBe(200);
+    expect(await slotLogoutMixed.json()).toEqual({ ok: true, remainingAccounts: 1 });
+    expect(store.revokedWebSessions.size).toBe(0);
+    expect(store.refreshTokens.get('rt-slot-a')?.used_at).not.toBeNull();
+    expect(store.refreshTokens.get('rt-slot-b')?.used_at).toBeNull();
+    const setCookies = slotLogoutMixed.headers.getSetCookie?.() ?? [slotLogoutMixed.headers.get('set-cookie') ?? ''];
+    const joinedSetCookies = setCookies.join('\n');
+    expect(joinedSetCookies).not.toContain(`${COOKIE_SESSION}=;`);
+    expect(joinedSetCookies).not.toContain('rcc_refresh=;');
+    expect(joinedSetCookies).toContain(`${COOKIE_ACCOUNTS}=`);
   });
 });

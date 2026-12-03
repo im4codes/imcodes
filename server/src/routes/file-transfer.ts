@@ -34,6 +34,7 @@ import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { Hono, type Context } from 'hono';
 import type { Env } from '../env.js';
 import { requireAuth, resolveAuthOutcomeFresh } from '../security/authorization.js';
+import { isRequestAccountWebSessionRevoked } from '../services/remote-desktop-account-auth.js';
 import { resolveHttpShareAccess, resolveHttpShareAccessForCoveredSession, resolveServerMemberAccessOrShareDeny } from './share-http-auth.js';
 import { shareTargetFromSessionName } from '../db/tab-sharing.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -3026,6 +3027,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:at
           || freshAuth.auth.userId !== access.userId
           || freshAuth.auth.nodeRole === NODE_ROLE.CONTROLLED
           || freshAuth.auth.scope === 'doc_collaborator'
+          || await isRequestAccountWebSessionRevoked(c, freshAuth.auth.userId, undefined, freshAuth.auth)
         ) {
           void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
           write({

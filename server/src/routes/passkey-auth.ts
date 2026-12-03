@@ -19,6 +19,7 @@ import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error
 import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
 import { EXPECTED_USER_ID_HEADER } from '../../../shared/http-header-names.js';
 import { isAccountSessionJwt } from '../security/account-session-jwt.js';
+import { isRequestAccountWebSessionRevoked } from '../services/remote-desktop-account-auth.js';
 import {
   buildDesktopPasskeyCallbackRedirectUrl,
   decodeDesktopPasskeyExchangeToken,
@@ -65,7 +66,7 @@ function getRpInfo(c: Context<HonoEnv>): { rpId: string; origin: string } {
 async function resolveAuthedUser(
   c: Context<HonoEnv>,
   options?: { fresh?: boolean },
-): Promise<{ ok: true; userId: string } | { ok: false; identityChanged: boolean; denied?: AuthErrorCode; response: Response }> {
+): Promise<{ ok: true; userId: string } | { ok: false; identityChanged: boolean; revoked?: boolean; denied?: AuthErrorCode; response: Response }> {
   // The ONE credential resolver (security/authorization.ts). It used to accept a login of a DISABLED user here (no status check at all).
   const resolution = options?.fresh
     ? await resolveAuthOutcomeFresh(c)
@@ -79,6 +80,9 @@ async function resolveAuthedUser(
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) {
     return { ok: false, identityChanged: false, response: c.json({ error: 'unauthorized' }, 401) };
+  }
+  if (await isRequestAccountWebSessionRevoked(c, userId, undefined, resolution.auth ?? undefined)) {
+    return { ok: false, identityChanged: false, revoked: true, response: c.json({ error: 'unauthorized' }, 401) };
   }
   return { ok: true, userId };
 }
@@ -375,7 +379,7 @@ passkeyRoutes.post('/register/begin', async (c) => {
   if (!forceNewAccount) {
     const authed = await resolveAuthedUser(c, { fresh: true });
     if (!authed.ok) {
-      if (authed.identityChanged || authed.denied || expectedUserId || hasExplicitBearer) {
+      if (authed.identityChanged || authed.denied || authed.revoked || expectedUserId || hasExplicitBearer) {
         return authed.response;
       }
     } else {
@@ -570,6 +574,9 @@ passkeyRoutes.post('/register/complete', async (c) => {
     }
     if (currentUserId !== userId) {
       return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+    if (await isRequestAccountWebSessionRevoked(c, currentUserId, undefined, currentOutcome.auth ?? undefined)) {
+      return failRegister(401, 'unauthorized');
     }
   }
 
