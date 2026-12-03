@@ -4649,6 +4649,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const dismissesDoneIntegration = stored.state.status === 'done' && integration === 'dismiss';
       if (stored.state.status === 'done' && action === MEMORY_MCP_PAIR_CLOSE_ACTIONS[0] && !integration && !output && !dest) {
         if (stored.state.brain !== caller.sessionName) return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_close requires the pair Brain');
+        if (stored.state.brainAcceptedAt === undefined && stored.state.integrationDismissedAt === undefined) {
+          await applyStructuredPairLifecycle({
+            project: context.project, taskId, verb, attrs, idempotencyKey,
+            authorize: (pair) => pair.state.brain === caller.sessionName ? undefined : error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_close requires the pair Brain'),
+          });
+        }
         return { status: 'ok', taskId, state: stored.state.status, effect: 'noop', idempotentReplay: true };
       }
       const { replay: closeReplay } = resolveStructuredPairLifecycleEvent({

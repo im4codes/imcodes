@@ -112,7 +112,7 @@ async function waitForStatus(
 async function writeExecutionMarkerFromPrompt(prompt: string): Promise<boolean> {
   if (!prompt.includes('Execution proof required')) return false;
   const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim();
-  const markerBody = prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1];
+  const markerBody = prompt.match(/(?:Completed marker|Review-only completed marker):\n```json\n([\s\S]*?)\n```/)?.[1];
   if (!markerPath || !markerBody) throw new Error(`No execution marker contract found in prompt: ${prompt}`);
   JSON.parse(markerBody);
   const { writeFile } = await import('node:fs/promises');

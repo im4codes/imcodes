@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const isDarwin = process.platform === 'darwin';
 import { mkdir, readFile, readdir, rm, appendFile, writeFile, utimes, access } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -73,10 +74,13 @@ import {
   startP2pRun,
   cancelP2pRun,
   getP2pRun,
+  getP2pRunOrRecent,
   listP2pRuns,
+  listP2pRunsWithRecent,
   notifySessionIdle,
   serializeP2pRun,
   extractOpenSpecAutoDeliverStrictSegment,
+  __resetRecentTerminalP2pRunsForTests,
   _setFileSettleCycles,
   _setGracePeriodMs,
   _setIdlePollMs,
@@ -90,7 +94,9 @@ import {
   type P2pRunStatus,
 } from '../../src/daemon/p2p-orchestrator.js';
 import { TaskPairStore, setTaskPairStoreForTests } from '../../src/daemon/task-pairs/store.js';
+import { resetIntegrationDriftCachesForTests } from '../../src/daemon/task-pairs/integration-drift.js';
 import { EXECUTION_ROUTING_APPENDIX_MARKER } from '../../src/daemon/execution-routing-appendix.js';
+import { embedSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
 import {
   clearAutoDeliverP2pLocksForTests,
   registerAutoDeliverP2pLock,
@@ -164,7 +170,7 @@ function headingFromPrompt(prompt: string): string {
 async function writeExecutionMarkerFromPrompt(prompt: string, force = false): Promise<boolean> {
   if ((!autoWriteExecutionMarkers && !force) || !prompt.includes('Execution proof required')) return false;
   const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim();
-  const markerBody = prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1];
+  const markerBody = prompt.match(/(?:Completed marker|Review-only completed marker):\n```json\n([\s\S]*?)\n```/)?.[1];
   if (!markerPath || !markerBody) throw new Error(`No execution marker contract found in prompt: ${prompt}`);
   JSON.parse(markerBody);
   await writeFile(markerPath, `${markerBody.trim()}\n`, 'utf8');
@@ -891,6 +897,11 @@ describe('P2P orchestrator — parallel rounds', () => {
   });
 
   it('inlines original-request execution into each complete legacy combo-cycle summary and follows up to confirm', async () => {
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_proj_brain') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'brain', transportConfig: embedSessionSupervisionSnapshot(null, { mode: 'off', pairEngine: 'legacy' }) };
+      if (name === 'deck_proj_w1') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'w1' };
+      return null;
+    });
     const confirmationPrompts: string[] = [];
     const inlineExecutionPrompts: string[] = [];
     sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
@@ -936,6 +947,11 @@ describe('P2P orchestrator — parallel rounds', () => {
   });
 
   it('includes the previous cycle output in the next cycle participant kickoff prompt', async () => {
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_proj_brain') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'brain', transportConfig: embedSessionSupervisionSnapshot(null, { mode: 'off', pairEngine: 'legacy' }) };
+      if (name === 'deck_proj_w1') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'w1' };
+      return null;
+    });
     const initialPrompts: string[] = [];
     const nextCycleHopPrompts: string[] = [];
     sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
@@ -1070,6 +1086,11 @@ describe('P2P orchestrator — parallel rounds', () => {
   });
 
   it('retries the post-summary execution prompt after idle until the marker appears', async () => {
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_proj_brain') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'brain', transportConfig: embedSessionSupervisionSnapshot(null, { mode: 'off', pairEngine: 'legacy' }) };
+      if (name === 'deck_proj_w1') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'w1' };
+      return null;
+    });
     autoWriteExecutionMarkers = false;
     let executionAttempts = 0;
     sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
@@ -1248,6 +1269,12 @@ describe('P2P orchestrator — parallel rounds', () => {
   it('inlines the original user request execution into the final summary prompt, then confirms it', async () => {
     const prompts: Array<{ session: string; prompt: string }> = [];
 
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_proj_brain') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'brain', transportConfig: embedSessionSupervisionSnapshot(null, { mode: 'off', pairEngine: 'legacy' }) };
+      if (name === 'deck_proj_w1') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'w1' };
+      return null;
+    });
+
     sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
       prompts.push({ session, prompt });
       if (prompt.includes('[P2P Discussion Task')) {
@@ -1361,6 +1388,12 @@ describe('P2P orchestrator — parallel rounds', () => {
     // Manual runs keep the execution gate; the extra instruction must coexist
     // with (not replace) the inline execution block.
     const prompts: Array<{ session: string; prompt: string }> = [];
+
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_proj_brain') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'brain', transportConfig: embedSessionSupervisionSnapshot(null, { mode: 'off', pairEngine: 'legacy' }) };
+      if (name === 'deck_proj_w1') return { agentType: 'claude-code', projectDir: tempProjectDir, parentSession: undefined, label: 'w1' };
+      return null;
+    });
 
     sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
       prompts.push({ session, prompt });
@@ -3701,15 +3734,37 @@ describe('P2P orchestrator — parallel rounds', () => {
   });
 
   describe('pair-backed post-summary execution and multi-round audit loop', () => {
-    function seedPair(store: TaskPairStore, project: string, taskId: string, status: 'working' | 'done' | 'cancelled', title = `Title ${taskId}`, summary?: string) {
+    interface SeedPairOpts {
+      status?: 'working' | 'done' | 'cancelled';
+      title?: string;
+      summary?: string;
+      structuredSummary?: string;
+      brainAcceptedAt?: number;
+      integrationDismissedAt?: number;
+      workspace?: { kind: 'worktree' | 'dir' | 'none'; path: string; base?: string; lastHead?: string; status: 'active' | 'kept' | 'removed' };
+      material?: { worktree?: string; head?: string; base?: string; path?: string };
+    }
+
+    function seedPair(
+      store: TaskPairStore,
+      project: string,
+      taskId: string,
+      statusOrOpts: 'working' | 'done' | 'cancelled' | SeedPairOpts = 'working',
+      title = `Title ${taskId}`,
+      summary?: string,
+    ) {
+      const opts: SeedPairOpts = typeof statusOrOpts === 'string'
+        ? { status: statusOrOpts, title, summary }
+        : statusOrOpts;
       const existing = store.getPair(project, taskId);
+      const effectiveSummary = opts.structuredSummary ?? opts.summary;
       store.savePair(project, {
         taskId,
         brain: 'deck_proj_brain',
         executor: 'deck_sub_w1',
         auditor: 'deck_sub_a1',
-        title,
-        status,
+        title: opts.title ?? title,
+        status: opts.status ?? 'working',
         flags: [],
         flagSides: {},
         round: 1,
@@ -3719,25 +3774,50 @@ describe('P2P orchestrator — parallel rounds', () => {
         capRound: 1,
         createdAt: existing?.state.createdAt ?? Date.now(),
         updatedAt: Date.now(),
-        ...(summary ? {
-          material: { head: `deadbeef_${taskId}` },
+        ...(opts.brainAcceptedAt !== undefined ? { brainAcceptedAt: opts.brainAcceptedAt } : {}),
+        ...(opts.integrationDismissedAt !== undefined ? { integrationDismissedAt: opts.integrationDismissedAt } : {}),
+        ...(opts.workspace ? { workspace: opts.workspace } : {}),
+        ...(opts.material ? { material: opts.material } : existing?.state.material ? { material: existing.state.material } : {}),
+        ...(effectiveSummary ? {
+          material: opts.material ?? existing?.state.material ?? { head: `deadbeef_${taskId}` },
           lastVerdict: {
             verb: 'PASS',
             counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
             judgement: 'consistent',
             round: 1,
-            auditDetails: { summary },
+            ...(opts.summary ? { noticeText: opts.summary } : {}),
+            ...(opts.structuredSummary
+              ? { structuredDetails: { summary: opts.structuredSummary, findings: [] }, auditDetails: { summary: 'fallback parser summary' } }
+              : opts.summary ? { auditDetails: { summary: opts.summary } } : {}),
           },
         } : {}),
       }, existing?.revision ? { expectedRevision: existing.revision } : undefined);
     }
 
+    function extractPromptMarkerSpec(prompt: string): { markerPath: string; template: Record<string, unknown> } {
+      const markerPath = prompt.match(/write [^\n]*marker(?: below)? to: ([^\n]+)/)?.[1]?.trim()
+        ?? prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim();
+      const rawJson = prompt.match(/Task-pairs completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]
+        ?? prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1];
+      if (!markerPath || !rawJson) throw new Error(`Missing marker contract in prompt:\n${prompt}`);
+      return { markerPath, template: JSON.parse(rawJson) as Record<string, unknown> };
+    }
+
+    function gitExec(cwd: string, args: string[]): string {
+      return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+    }
+
     afterEach(() => {
       setTaskPairStoreForTests(undefined);
+      resetIntegrationDriftCachesForTests();
+      __resetRecentTerminalP2pRunsForTests();
       _setPairExecutionWaitTimingForTests({ timeoutMs: 6 * 60 * 60_000, pollMs: 5_000 });
     });
 
-    it('detects Brain pair execution, bypasses clone routing appendix, and keeps OpenSpec Auto Deliver excluded', () => {
+    it('detects Brain pair execution with authoritative snapshot > store precedence, freezes run policy, and emits pair-only examples', () => {
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+
       expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_brain' })).toBe(true);
       expect(shouldUsePairExecutionForP2pRun({
         initiatorSession: 'deck_proj_brain',
@@ -3745,11 +3825,47 @@ describe('P2P orchestrator — parallel rounds', () => {
       })).toBe(false);
       expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_w1' })).toBe(false);
 
+      // Precedence counterexample: Brain snapshot pairEngine='pairs' MUST override lower-priority stored 'legacy'.
+      store.setProjectEngine('proj', 'legacy');
+      getSessionMock.mockImplementation((name: string) => {
+        if (name === 'deck_proj_brain') {
+          return {
+            agentType: 'claude-code',
+            projectName: 'proj',
+            role: 'brain',
+            projectDir: tempProjectDir,
+            transportConfig: embedSessionSupervisionSnapshot(null, { mode: 'off', pairEngine: 'pairs' }),
+          };
+        }
+        return null;
+      });
+      expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_brain' })).toBe(true);
+
+      // Conversely, Brain snapshot pairEngine='legacy' overrides stored 'pairs'.
+      store.setProjectEngine('proj', 'pairs');
+      getSessionMock.mockImplementation((name: string) => {
+        if (name === 'deck_proj_brain') {
+          return {
+            agentType: 'claude-code',
+            projectName: 'proj',
+            role: 'brain',
+            projectDir: tempProjectDir,
+            transportConfig: embedSessionSupervisionSnapshot(null, { mode: 'off', pairEngine: 'legacy' }),
+          };
+        }
+        return null;
+      });
+      expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_brain' })).toBe(false);
+
+      // Frozen policy on run takes precedence even if underlying config flips later.
+      expect(shouldUsePairExecutionForP2pRun({ initiatorSession: 'deck_proj_brain', pairExecutionPolicy: true })).toBe(true);
+
       const prompt = buildPostSummaryExecutionPrompt({
         contextFilePath: '/tmp/disc.md',
         userText: 'fix the auth bug and add tests',
         locale: 'en',
         initiatorSession: 'deck_proj_brain',
+        pairExecutionPolicy: true,
         dedicatedExecutionRouting: { enabled: true, templateSessionName: 'deck_proj_exec' },
       }, {
         runId: 'run_1',
@@ -3760,10 +3876,53 @@ describe('P2P orchestrator — parallel rounds', () => {
       });
       expect(prompt).toContain('pair_create');
       expect(prompt).toContain('without asking for secondary user approval');
-      expect(prompt).toContain('"executionMode": "task_pairs"');
-      expect(prompt).toContain('executionMode": "review_only"');
+      expect(prompt).toContain('Task-pairs completed marker:');
+      expect(prompt).toContain('Review-only completed marker:');
+      expect(prompt).toContain('Failed marker:');
+      expect(prompt).not.toMatch(/\nCompleted marker:\n/);
       expect(prompt).toContain('Multi-round audit loop (cycle 1/2)');
       expect(prompt).not.toContain(EXECUTION_ROUTING_APPENDIX_MARKER);
+    });
+
+    it('rejects bare/direct completion markers on Brain Pair gate and never enters legacy confirmation gate', async () => {
+      for (const badMode of [undefined, 'direct'] as const) {
+        const confirmationPrompts: string[] = [];
+        const retryPrompts: string[] = [];
+        sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+          if (!prompt.includes('[P2P Discussion Task') && session === 'deck_proj_brain') {
+            if (prompt.includes('Team execution follow-up verification')) confirmationPrompts.push(prompt);
+            else retryPrompts.push(prompt);
+          }
+          if (prompt.includes('[P2P Discussion Task')) {
+            const filePath = pathFromPrompt(prompt);
+            const heading = headingFromPrompt(prompt);
+            await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+            if (prompt.includes('Execution proof required')) {
+              expect(prompt).not.toMatch(/\nCompleted marker:\n/);
+              expect(prompt).not.toContain('directly execute the user\'s original request');
+              const { markerPath, template } = extractPromptMarkerSpec(prompt);
+              delete template.executionMode;
+              delete template.pairTaskIds;
+              if (badMode) template.executionMode = badMode;
+              await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+            }
+            setTimeout(() => notifySessionIdle(session), 20);
+          }
+        });
+
+        const run = await startP2pRun({
+          initiatorSession: 'deck_proj_brain',
+          targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+          userText: 'implement change without copying legacy direct marker',
+          fileContents: [],
+          serverLink: serverLinkMock as any,
+        });
+
+        const failed = await waitForStatus(run.id, ['failed'], 5000);
+        expect(failed.error).toContain('pair_execution_mode_required');
+        expect(confirmationPrompts).toHaveLength(0);
+        expect(retryPrompts).toHaveLength(0);
+      }
     });
 
     it('completes single-cycle task_pairs run immediately without a follow-up confirmation turn', async () => {
@@ -3781,12 +3940,11 @@ describe('P2P orchestrator — parallel rounds', () => {
           const heading = headingFromPrompt(prompt);
           await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
           if (prompt.includes('Execution proof required')) {
-            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
-            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
-            markerBody.executionMode = 'task_pairs';
-            markerBody.pairTaskIds = ['tsk_single_1'];
-            markerBody.summary = 'Dispatched single-cycle pair';
-            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = ['tsk_single_1'];
+            template.summary = 'Dispatched single-cycle pair';
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
           }
           setTimeout(() => notifySessionIdle(session), 20);
         }
@@ -3808,37 +3966,80 @@ describe('P2P orchestrator — parallel rounds', () => {
       expect(confirmationPrompts).toHaveLength(0);
     });
 
-    it('rejects cross-project pairTaskIds in task_pairs marker (fail closed)', async () => {
+    it('rejects cross-project pairTaskIds in completed and failed task_pairs markers (fail closed)', async () => {
       const store = new TaskPairStore(':memory:');
       setTaskPairStoreForTests(store);
       seedPair(store, 'other_proj', 'tsk_foreign_1', 'done', 'Foreign pair');
 
-      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
-        if (prompt.includes('[P2P Discussion Task')) {
-          const filePath = pathFromPrompt(prompt);
-          const heading = headingFromPrompt(prompt);
-          await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
-          if (prompt.includes('Execution proof required')) {
-            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
-            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
-            markerBody.executionMode = 'task_pairs';
-            markerBody.pairTaskIds = ['tsk_foreign_1'];
-            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+      for (const status of ['completed', 'failed'] as const) {
+        sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+          if (prompt.includes('[P2P Discussion Task')) {
+            const filePath = pathFromPrompt(prompt);
+            const heading = headingFromPrompt(prompt);
+            await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+            if (prompt.includes('Execution proof required')) {
+              const { markerPath, template } = extractPromptMarkerSpec(prompt);
+              template.status = status;
+              template.executionMode = 'task_pairs';
+              template.pairTaskIds = ['tsk_foreign_1'];
+              if (status === 'failed') template.error = 'attempted foreign pair';
+              await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+            }
+            setTimeout(() => notifySessionIdle(session), 20);
           }
-          setTimeout(() => notifySessionIdle(session), 20);
-        }
-      });
+        });
 
-      const run = await startP2pRun({
-        initiatorSession: 'deck_proj_brain',
-        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-        userText: 'try foreign task id',
-        fileContents: [],
-        serverLink: serverLinkMock as any,
-      });
+        const run = await startP2pRun({
+          initiatorSession: 'deck_proj_brain',
+          targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+          userText: `try foreign task id on ${status}`,
+          fileContents: [],
+          serverLink: serverLinkMock as any,
+        });
 
-      const failed = await waitForStatus(run.id, ['failed'], 5000);
-      expect(failed.error).toContain('cross_project_pair_task_id:tsk_foreign_1');
+        const failed = await waitForStatus(run.id, ['failed'], 5000);
+        expect(failed.error).toContain('cross_project_pair_task_id:tsk_foreign_1');
+        expect(failed.executionPairTaskIds).toBeUndefined();
+      }
+    });
+
+    it('refuses runtime completion and avoids recording foreign pairTaskIds on non-task_pairs modes', async () => {
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      seedPair(store, 'other_proj', 'tsk_foreign_1', 'done', 'Foreign pair');
+
+      for (const mode of ['review_only', 'direct', undefined] as const) {
+        sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+          if (prompt.includes('[P2P Discussion Task')) {
+            const filePath = pathFromPrompt(prompt);
+            const heading = headingFromPrompt(prompt);
+            await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+            if (prompt.includes('Execution proof required')) {
+              const { markerPath, template } = extractPromptMarkerSpec(prompt);
+              delete template.executionMode;
+              if (mode) template.executionMode = mode;
+              template.pairTaskIds = ['tsk_foreign_1'];
+              await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+            }
+            setTimeout(() => notifySessionIdle(session), 20);
+          }
+        });
+
+        const run = await startP2pRun({
+          initiatorSession: 'deck_proj_brain',
+          targets: [{ session: 'deck_proj_w1', mode: 'review' }],
+          userText: `reject foreign pairTaskIds for mode=${String(mode)}`,
+          fileContents: [],
+          serverLink: serverLinkMock as any,
+          hopTimeoutMs: 120,
+        });
+
+        const settled = await waitForStatus(run.id, ['timed_out', 'failed'], 3000);
+        expect(settled.status).not.toBe('completed');
+        expect(settled.executionPairTaskIds).toBeUndefined();
+        const discussionText = await readFile(run.contextFilePath, 'utf8');
+        expect(discussionText).not.toContain('tsk_foreign_1');
+      }
     });
 
     it('completes review_only markers without creating pairs or sending confirmation turns', async () => {
@@ -3852,11 +4053,11 @@ describe('P2P orchestrator — parallel rounds', () => {
           const heading = headingFromPrompt(prompt);
           await appendFile(filePath, `\n## ${heading}\n\nReview report from ${session}.\n`, 'utf8');
           if (prompt.includes('Execution proof required')) {
-            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
-            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
-            markerBody.executionMode = 'review_only';
-            markerBody.summary = 'Delivered analysis only.';
-            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'review_only';
+            delete template.pairTaskIds;
+            template.summary = 'Delivered analysis only.';
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
           }
           setTimeout(() => notifySessionIdle(session), 20);
         }
@@ -3875,11 +4076,15 @@ describe('P2P orchestrator — parallel rounds', () => {
       expect(confirmationPrompts).toHaveLength(0);
     });
 
-    it('waits for cycle 1 pairs to reach done then automatically starts cycle 2 audit with completion handoff', async () => {
+    it('waits on executor DONE until Brain accepts non-worktree deliverable and starts cycle 2 with structuredDetails.summary', async () => {
       const store = new TaskPairStore(':memory:');
       setTaskPairStoreForTests(store);
       _setPairExecutionWaitTimingForTests({ timeoutMs: 5_000, pollMs: 40 });
-      seedPair(store, 'proj', 'tsk_c1', 'working', 'Fix race condition');
+      seedPair(store, 'proj', 'tsk_c1', {
+        status: 'done', // Executor DONE without Brain acceptance receipt yet!
+        title: 'Fix race condition',
+        structuredSummary: 'Structured verdict: guarded map mutation with lock',
+      });
 
       const cycle2Prompts: string[] = [];
       let cycle2Started = false;
@@ -3893,14 +4098,13 @@ describe('P2P orchestrator — parallel rounds', () => {
           const heading = headingFromPrompt(prompt);
           await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
           if (prompt.includes('Execution proof required')) {
-            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
-            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
-            markerBody.executionMode = 'task_pairs';
-            markerBody.pairTaskIds = markerBody.cycleIndex === 1 ? ['tsk_c1'] : ['tsk_c2'];
-            if (markerBody.cycleIndex === 2) {
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = template.cycleIndex === 1 ? ['tsk_c1'] : ['tsk_c2'];
+            if (template.cycleIndex === 2) {
               seedPair(store, 'proj', 'tsk_c2', 'working', 'Cycle 2 follow-up');
             }
-            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
           }
           setTimeout(() => notifySessionIdle(session), 20);
         }
@@ -3915,32 +4119,122 @@ describe('P2P orchestrator — parallel rounds', () => {
         rounds: 2,
       });
 
-      // Wait until cycle 1 is waiting on tsk_c1
       const waitStart = Date.now();
       while (Date.now() - waitStart < 3000) {
         const live = getP2pRun(run.id);
         if (live?.executionPairTaskIds?.includes('tsk_c1')) break;
         await new Promise((r) => setTimeout(r, 20));
       }
+      // Executor DONE alone must NOT advance cycle 1 without Brain acceptance receipt.
+      await new Promise((r) => setTimeout(r, 150));
       expect(getP2pRun(run.id)?.executionPairTaskIds).toEqual(['tsk_c1']);
       expect(cycle2Started).toBe(false);
 
-      // Complete tsk_c1 -> cycle 2 starts automatically
-      seedPair(store, 'proj', 'tsk_c1', 'done', 'Fix race condition', 'Merged fix with mutex guard');
+      // Brain accepts -> cycle 2 starts automatically with structuredDetails.summary
+      seedPair(store, 'proj', 'tsk_c1', {
+        status: 'done',
+        title: 'Fix race condition',
+        structuredSummary: 'Structured verdict: guarded map mutation with lock',
+        brainAcceptedAt: Date.now(),
+      });
 
       const done = await waitForStatus(run.id, ['completed'], 5000);
       expect(cycle2Started).toBe(true);
       expect(cycle2Prompts.some((p) => p.includes('P2P Pair Execution Completed (cycle 1/2)'))).toBe(true);
       expect(cycle2Prompts.some((p) => p.includes('tsk_c1 (Fix race condition): status=done'))).toBe(true);
-      expect(cycle2Prompts.some((p) => p.includes('Merged fix with mutex guard'))).toBe(true);
+      expect(cycle2Prompts.some((p) => p.includes('Structured verdict: guarded map mutation with lock'))).toBe(true);
+      expect(cycle2Prompts.some((p) => p.includes('fallback parser summary'))).toBe(false);
       expect(done.executionPairTaskIds).toEqual(['tsk_c2']);
     });
 
-    it('fails multi-round cycle cleanly when a tracked pair is cancelled instead of starting cycle 2', async () => {
+    it('for git worktree pairs, keeps waiting when DONE or closed unmerged and advances only after actual integration into target branch', async () => {
+      const repoDir = join(tempProjectDir, 'git-repo');
+      const wtDir = join(tempProjectDir, 'wt-pair');
+      await mkdir(repoDir, { recursive: true });
+      gitExec(repoDir, ['init', '-b', 'dev']);
+      gitExec(repoDir, ['config', 'user.email', 'test@example.com']);
+      gitExec(repoDir, ['config', 'user.name', 'Test']);
+      await writeFile(join(repoDir, 'a.txt'), 'base\n', 'utf8');
+      gitExec(repoDir, ['add', 'a.txt']);
+      gitExec(repoDir, ['commit', '-m', 'base']);
+      const baseSha = gitExec(repoDir, ['rev-parse', 'HEAD']);
+      gitExec(repoDir, ['worktree', 'add', '-b', 'pair/tsk_wt_1', wtDir, 'dev']);
+      await writeFile(join(wtDir, 'a.txt'), 'fixed\n', 'utf8');
+      gitExec(wtDir, ['add', 'a.txt']);
+      gitExec(wtDir, ['commit', '-m', 'fix bug in worktree']);
+      const headSha = gitExec(wtDir, ['rev-parse', 'HEAD']);
+
       const store = new TaskPairStore(':memory:');
       setTaskPairStoreForTests(store);
       _setPairExecutionWaitTimingForTests({ timeoutMs: 5_000, pollMs: 40 });
-      seedPair(store, 'proj', 'tsk_cancel_1', 'working', 'Cancelled fix');
+      // Seed as DONE + brainAcceptedAt BEFORE merging commit into dev!
+      seedPair(store, 'proj', 'tsk_wt_1', {
+        status: 'done',
+        title: 'Worktree real fix',
+        structuredSummary: 'Verified real worktree commit',
+        brainAcceptedAt: Date.now(),
+        workspace: { kind: 'worktree', path: wtDir, base: baseSha, lastHead: headSha, status: 'active' },
+        material: { worktree: wtDir, head: headSha, base: baseSha },
+      });
+
+      const cycle2Prompts: string[] = [];
+      let cycle2Started = false;
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('Previous cycle audit scope')) {
+          cycle2Started = true;
+          cycle2Prompts.push(prompt);
+        }
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = template.cycleIndex === 1 ? ['tsk_wt_1'] : ['tsk_wt_2'];
+            if (template.cycleIndex === 2) {
+              seedPair(store, 'proj', 'tsk_wt_2', 'working', 'Cycle 2 audit follow-up');
+            }
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'fix worktree and re-audit after real merge',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 3000) {
+        if (getP2pRun(run.id)?.executionPairTaskIds?.includes('tsk_wt_1')) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      expect(cycle2Started).toBe(false);
+
+      // Cherry-pick into dev -> actual integration unblocks cycle 2!
+      gitExec(repoDir, ['cherry-pick', headSha]);
+
+      const done = await waitForStatus(run.id, ['completed'], 5000);
+      expect(cycle2Started).toBe(true);
+      expect(cycle2Prompts.some((p) => p.includes(`head=${headSha}`))).toBe(true);
+      expect(cycle2Prompts.some((p) => p.includes('integratedInto=dev'))).toBe(true);
+      expect(cycle2Prompts.some((p) => p.includes('Verified real worktree commit'))).toBe(true);
+      expect(done.executionPairTaskIds).toEqual(['tsk_wt_2']);
+    });
+
+    it('fails multi-round cycle immediately on non-first-element cancel and integration dismissal without timing out', async () => {
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 30_000, pollMs: 5_000 });
+      seedPair(store, 'proj', 'tsk_working_first', 'working', 'Still running first pair');
+      seedPair(store, 'proj', 'tsk_cancel_second', 'working', 'Second pair to cancel');
 
       let cycle2Started = false;
       sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
@@ -3950,11 +4244,10 @@ describe('P2P orchestrator — parallel rounds', () => {
           const heading = headingFromPrompt(prompt);
           await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
           if (prompt.includes('Execution proof required')) {
-            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
-            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
-            markerBody.executionMode = 'task_pairs';
-            markerBody.pairTaskIds = ['tsk_cancel_1'];
-            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = ['tsk_working_first', 'tsk_cancel_second'];
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
           }
           setTimeout(() => notifySessionIdle(session), 20);
         }
@@ -3963,7 +4256,7 @@ describe('P2P orchestrator — parallel rounds', () => {
       const run = await startP2pRun({
         initiatorSession: 'deck_proj_brain',
         targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
-        userText: 'audit and fix in 2 cycles',
+        userText: 'non-first cancel test',
         fileContents: [],
         serverLink: serverLinkMock as any,
         rounds: 2,
@@ -3971,17 +4264,48 @@ describe('P2P orchestrator — parallel rounds', () => {
 
       const waitStart = Date.now();
       while (Date.now() - waitStart < 3000) {
-        if (getP2pRun(run.id)?.executionPairTaskIds?.includes('tsk_cancel_1')) break;
+        if (getP2pRun(run.id)?.executionPairTaskIds?.includes('tsk_cancel_second')) break;
         await new Promise((r) => setTimeout(r, 20));
       }
 
-      seedPair(store, 'proj', 'tsk_cancel_1', 'cancelled', 'Cancelled fix');
-      const failed = await waitForStatus(run.id, ['failed'], 5000);
-      expect(failed.error).toContain('pair_cancelled:tsk_cancel_1');
+      const cancelAt = Date.now();
+      seedPair(store, 'proj', 'tsk_cancel_second', 'cancelled', 'Second pair cancelled');
+      const failed = await waitForStatus(run.id, ['failed'], 3000);
+      expect(Date.now() - cancelAt).toBeLessThan(1500);
+      expect(failed.error).toContain('pair_cancelled:tsk_cancel_second');
       expect(cycle2Started).toBe(false);
+
+      // Counterexample 2: integration=dismiss on non-first done pair while first is still working
+      seedPair(store, 'proj', 'tsk_working_first_2', 'working', 'Still working');
+      seedPair(store, 'proj', 'tsk_dismiss_second', { status: 'done', title: 'Dismissed pair', integrationDismissedAt: Date.now() });
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = ['tsk_working_first_2', 'tsk_dismiss_second'];
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run2 = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'dismissed pair stops cycle',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+      const failed2 = await waitForStatus(run2.id, ['failed'], 3000);
+      expect(failed2.error).toContain('pair_integration_dismissed:tsk_dismiss_second');
     });
 
-    it('exits multi-round pair wait immediately when the P2P run itself is cancelled', async () => {
+    it('exits multi-round pair wait immediately when the P2P run itself is cancelled and retains recent summary', async () => {
       const store = new TaskPairStore(':memory:');
       setTaskPairStoreForTests(store);
       _setPairExecutionWaitTimingForTests({ timeoutMs: 60_000, pollMs: 30_000 });
@@ -3993,11 +4317,10 @@ describe('P2P orchestrator — parallel rounds', () => {
           const heading = headingFromPrompt(prompt);
           await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
           if (prompt.includes('Execution proof required')) {
-            const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
-            const markerBody = JSON.parse(prompt.match(/Completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
-            markerBody.executionMode = 'task_pairs';
-            markerBody.pairTaskIds = ['tsk_wait_cancel'];
-            await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = ['tsk_wait_cancel'];
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
           }
           setTimeout(() => notifySessionIdle(session), 20);
         }
@@ -4022,6 +4345,9 @@ describe('P2P orchestrator — parallel rounds', () => {
       await expect(cancelP2pRun(run.id, serverLinkMock as any, { source: 'test', reason: 'user_cancel' })).resolves.toBe(true);
       expect(Date.now() - cancelStart).toBeLessThan(1000);
       expect(run.status).toBe('cancelled');
+      expect(getP2pRun(run.id)).toBeUndefined();
+      expect(getP2pRunOrRecent(run.id)).toMatchObject({ id: run.id, status: 'cancelled', runPhase: 'cancelled' });
+      expect(listP2pRunsWithRecent().some((r) => r.id === run.id && r.status === 'cancelled')).toBe(true);
     });
 
     it('fails closed when non-Brain clone routing targets a session outside the caller project', async () => {

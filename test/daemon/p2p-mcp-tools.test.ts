@@ -4,13 +4,54 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+const { getSessionMock } = vi.hoisted(() => ({
+  getSessionMock: vi.fn(),
+}));
+
+vi.mock('../../src/store/session-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/store/session-store.js')>();
+  return {
+    ...actual,
+    getSession: getSessionMock,
+  };
+});
+
+vi.mock('../../src/agent/tmux.js', () => ({
+  sendKeysDelayedEnter: vi.fn().mockResolvedValue(undefined),
+  sendKeys: vi.fn().mockResolvedValue(undefined),
+  capturePane: vi.fn().mockResolvedValue(['$']),
+  sendKey: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../../src/agent/detect.js', () => ({
+  detectStatus: vi.fn().mockReturnValue('idle'),
+  detectStatusAsync: vi.fn().mockResolvedValue('idle'),
+}));
+
+vi.mock('../../src/agent/session-manager.js', () => ({
+  getTransportRuntime: vi.fn().mockReturnValue(undefined),
+  launchTransportSession: vi.fn().mockResolvedValue(undefined),
+  stopTransportRuntimeSession: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../../src/daemon/command-handler.js', () => ({
+  sendProcessSessionMessageForAutomation: vi.fn().mockResolvedValue('sent'),
+}));
+
 import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { P2P_MCP_TOOLS } from '../../shared/p2p-mcp-tools.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
 import type { P2pMcpToolDeps } from '../../src/daemon/p2p-mcp-tools.js';
-import type { P2pRun } from '../../src/daemon/p2p-orchestrator.js';
+import {
+  __resetRecentTerminalP2pRunsForTests,
+  cancelP2pRun,
+  getP2pRun,
+  listP2pRuns,
+  type P2pRun,
+} from '../../src/daemon/p2p-orchestrator.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
 
 function makeSession(overrides: Partial<SessionRecord> & { name: string }): SessionRecord {
@@ -103,7 +144,10 @@ describe('Team P2P MCP tools & discovery', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'imc-p2p-mcp-'));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await Promise.allSettled(listP2pRuns().map((r) => cancelP2pRun(r.id, null)));
+    __resetRecentTerminalP2pRunsForTests();
+    getSessionMock.mockReset();
     rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -367,6 +411,127 @@ describe('Team P2P MCP tools & discovery', () => {
       expect(res.structuredContent).toMatchObject({ status: 'error', reason: 'control_plane_unavailable' });
     } finally {
       await unreachable.client.close();
+    }
+  });
+
+  it('auto-selects only real Brain sub-sessions, aligns explicit domain bounds with startP2pRun, and retains recent cancelled runs for status/list', async () => {
+    const sessions: SessionRecord[] = [
+      makeSession({ name: 'deck_proj_brain', role: 'brain', projectName: 'proj', projectDir: tempDir }),
+      // Standalone same-project idle session: must NOT steal auto-selection slots.
+      makeSession({ name: 'deck_proj_standalone', role: 'w1', projectName: 'proj', projectDir: tempDir, state: 'idle' }),
+      // Non-standard name outside Brain domain even though projectName matches: must NOT pass explicit domain check.
+      makeSession({ name: 'custom_same_project_session', role: 'w2', projectName: 'proj', projectDir: tempDir, state: 'idle' }),
+      // Orphan sub-session with no parentSession: must NOT pass auto or explicit checks.
+      makeSession({ name: 'deck_sub_orphan', projectName: 'proj', projectDir: tempDir, state: 'idle' }),
+      // Sub-session belonging to another project's Brain: must NOT be selected.
+      makeSession({ name: 'deck_sub_other', projectName: 'other', parentSession: 'deck_other_brain', projectDir: '/tmp/other', state: 'idle' }),
+      // Busy open-pair sub-session: must NOT be auto-selected.
+      makeSession({ name: 'deck_sub_busy_pair', projectName: 'proj', parentSession: 'deck_proj_brain', projectDir: tempDir, state: 'idle' }),
+      // Real eligible idle sub-sessions under deck_proj_brain.
+      makeSession({ name: 'deck_sub_real_1', projectName: 'proj', parentSession: 'deck_proj_brain', projectDir: tempDir, state: 'idle' }),
+      makeSession({ name: 'deck_sub_real_2', projectName: 'proj', parentSession: 'deck_proj_brain', projectDir: tempDir, state: 'idle' }),
+      makeSession({ name: 'deck_other_brain', role: 'brain', projectName: 'other', projectDir: '/tmp/other', state: 'idle' }),
+    ];
+    getSessionMock.mockImplementation((name: string) => sessions.find((s) => s.name === name) ?? null);
+
+    // Real orchestrator wiring (NO mock startRun / cancelRun / getRun / listRuns!)
+    const projClient = await connectP2pMcp(brainCaller({ projectRoot: tempDir }), {
+      isProjectBrain: () => true,
+      listSessions: () => sessions,
+      getServerLink: () => null,
+      isOpenPairParticipant: (name) => name === 'deck_sub_busy_pair',
+    });
+    let mutableSessions = [...sessions];
+    const otherClient = await connectP2pMcp(brainCaller({ sessionName: 'deck_other_brain', projectName: 'other', projectRoot: '/tmp/other' }), {
+      isProjectBrain: () => true,
+      listSessions: () => mutableSessions,
+      getServerLink: () => null,
+    });
+
+    try {
+      await projClient.client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'group:p2p' } });
+      await otherClient.client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'group:p2p' } });
+
+      // Explicit target with non-domain custom name is rejected consistently by MCP before startP2pRun.
+      const nonDomainExplicit = await projClient.client.callTool({
+        name: P2P_MCP_TOOLS.START,
+        arguments: { userText: 'explicit domain check', targets: [{ sessionName: 'custom_same_project_session' }] },
+      });
+      expect(nonDomainExplicit.isError).toBe(true);
+      expect(nonDomainExplicit.structuredContent).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+
+      // Auto-select picks ONLY real idle Brain sub-sessions and succeeds with the real orchestrator.
+      const started = await projClient.client.callTool({
+        name: P2P_MCP_TOOLS.START,
+        arguments: { userText: 'real auto-select and cancel retention test', mode: 'audit' },
+      });
+      expect(started.isError).not.toBe(true);
+      const startedPayload = started.structuredContent as { status: string; runId: string; targets: Array<{ sessionName: string }> };
+      expect(startedPayload.status).toBe('ok');
+      expect(startedPayload.targets.map((t) => t.sessionName)).toEqual(['deck_sub_real_1', 'deck_sub_real_2']);
+      const runId = startedPayload.runId;
+      expect(getP2pRun(runId)).toBeDefined();
+
+      // Cancel via MCP: removes from activeRuns immediately, but recent terminal summary remains queryable.
+      const cancelled = await projClient.client.callTool({
+        name: P2P_MCP_TOOLS.CANCEL,
+        arguments: { runId },
+      });
+      expect(cancelled.isError).not.toBe(true);
+      expect(cancelled.structuredContent).toEqual({ status: 'ok', runId, cancelled: true });
+      expect(getP2pRun(runId)).toBeUndefined();
+
+      const afterCancelStatus = await projClient.client.callTool({
+        name: P2P_MCP_TOOLS.STATUS,
+        arguments: { runId },
+      });
+      expect(afterCancelStatus.isError).not.toBe(true);
+      expect(afterCancelStatus.structuredContent).toMatchObject({
+        status: 'ok',
+        run: { id: runId, status: 'cancelled', runPhase: 'cancelled' },
+      });
+
+      const afterCancelList = await projClient.client.callTool({
+        name: P2P_MCP_TOOLS.LIST,
+        arguments: {},
+      });
+      expect(afterCancelList.isError).not.toBe(true);
+      expect((afterCancelList.structuredContent as { runs: Array<{ id: string; status: string }> }).runs).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: runId, status: 'cancelled' })]),
+      );
+
+      // Re-cancelling an already cleaned/cancelled run returns cancelled:false and never resurrects activeRuns.
+      const secondCancel = await projClient.client.callTool({
+        name: P2P_MCP_TOOLS.CANCEL,
+        arguments: { runId },
+      });
+      expect(secondCancel.isError).not.toBe(true);
+      expect(secondCancel.structuredContent).toEqual({ status: 'ok', runId, cancelled: false });
+      expect(getP2pRun(runId)).toBeUndefined();
+
+      // Cross-project Brain remains blocked by frozen projectName even if initiator session disappears from listSessions!
+      mutableSessions = mutableSessions.filter((s) => s.name !== 'deck_proj_brain');
+      const crossStatus = await otherClient.client.callTool({
+        name: P2P_MCP_TOOLS.STATUS,
+        arguments: { runId },
+      });
+      expect(crossStatus.isError).toBe(true);
+      expect(crossStatus.structuredContent).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+      const crossList = await otherClient.client.callTool({
+        name: P2P_MCP_TOOLS.LIST,
+        arguments: {},
+      });
+      expect((crossList.structuredContent as { runs: Array<{ id: string }> }).runs).toEqual([]);
+
+      // Starting a new run succeeds right after cancel (recent cancelled run does NOT trigger active-run conflict).
+      const restarted = await projClient.client.callTool({
+        name: P2P_MCP_TOOLS.START,
+        arguments: { userText: 'second run after cancel', targets: [{ sessionName: 'deck_sub_real_1' }] },
+      });
+      expect(restarted.isError).not.toBe(true);
+    } finally {
+      await projClient.client.close();
+      await otherClient.client.close();
     }
   });
 });

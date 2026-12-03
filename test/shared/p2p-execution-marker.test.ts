@@ -146,15 +146,62 @@ describe('p2p execution marker', () => {
       reason: 'pair_task_ids_required',
     });
 
-    const failedTaskPairs = stringifyP2pExecutionMarker({
+    const failedTaskPairsMissingIds = stringifyP2pExecutionMarker({
       ...buildP2pExecutionMarker(spec, 'failed'),
       executionMode: 'task_pairs',
       error: 'could not create pairs',
     });
-    expect(validateP2pExecutionMarkerContent(failedTaskPairs, spec)).toMatchObject({
+    const failedMissingRes = validateP2pExecutionMarkerContent(failedTaskPairsMissingIds, spec);
+    expect(failedMissingRes).toMatchObject({
       ok: false,
-      reason: 'could not create pairs',
-      failedByAgent: true,
+      reason: 'pair_task_ids_required',
     });
+    expect(failedMissingRes.failedByAgent).toBeUndefined();
+
+    const failedTaskPairsEmptyIds = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'failed'),
+      executionMode: 'task_pairs',
+      pairTaskIds: [],
+      error: 'empty ids',
+    });
+    const failedEmptyRes = validateP2pExecutionMarkerContent(failedTaskPairsEmptyIds, spec);
+    expect(failedEmptyRes).toMatchObject({
+      ok: false,
+      reason: 'pair_task_ids_required',
+    });
+    expect(failedEmptyRes.failedByAgent).toBeUndefined();
+
+    const failedTaskPairsWithIds = stringifyP2pExecutionMarker({
+      ...buildP2pExecutionMarker(spec, 'failed'),
+      executionMode: 'task_pairs',
+      pairTaskIds: ['tsk_failed_1'],
+      error: 'pair dispatch failed',
+    });
+    expect(validateP2pExecutionMarkerContent(failedTaskPairsWithIds, spec)).toMatchObject({
+      ok: false,
+      reason: 'pair dispatch failed',
+      failedByAgent: true,
+      marker: {
+        executionMode: 'task_pairs',
+        pairTaskIds: ['tsk_failed_1'],
+      },
+    });
+
+    for (const mode of ['direct', 'review_only', undefined] as const) {
+      for (const status of ['completed', 'failed'] as const) {
+        const forbidden = stringifyP2pExecutionMarker({
+          ...buildP2pExecutionMarker(spec, status),
+          ...(mode ? { executionMode: mode } : {}),
+          pairTaskIds: ['tsk_other'],
+          ...(status === 'failed' ? { error: 'boom' } : {}),
+        });
+        const res = validateP2pExecutionMarkerContent(forbidden, spec);
+        expect(res).toMatchObject({
+          ok: false,
+          reason: 'pair_task_ids_forbidden_for_mode',
+        });
+        expect(res.failedByAgent).toBeUndefined();
+      }
+    }
   });
 });

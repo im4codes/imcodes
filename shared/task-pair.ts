@@ -1678,6 +1678,8 @@ export interface TaskPairState {
   inAuditNoticeRound?: number;
   /** Brain dismissed the unintegrated-DONE reminders for this finished pair (DONE integration=dismiss, or CANCEL after DONE). */
   integrationDismissedAt?: number;
+  /** Timestamp when Brain explicitly accepted/closed this pair with DONE (not integration=dismiss). */
+  brainAcceptedAt?: number;
   /** Actual start time. Undefined while queued; unlike createdAt this does not
    * include time spent waiting for a named participant or a free slot. */
   startedAt?: number;
@@ -2428,6 +2430,8 @@ export function applyTaskPairMarker(
     pair.material = undefined;
     pair.passRound = undefined;
     pair.lastVerdict = undefined;
+    pair.brainAcceptedAt = undefined;
+    pair.integrationDismissedAt = undefined;
     resetCaps(pair);
     intents.push({ kind: 'brain_reopen_notice', reason: attrs.note?.trim() || undefined });
     return done('reopened');
@@ -2458,6 +2462,8 @@ export function applyTaskPairMarker(
       if (terminal) {
         pair.status = 'queued';
         pair.closedNoticeSentTo = undefined;
+        pair.brainAcceptedAt = undefined;
+        pair.integrationDismissedAt = undefined;
         setRolesFromAttrsQueued(pair, attrs);
         if (marker.brief !== undefined) pair.brief = marker.brief;
         unusual = true;
@@ -2689,6 +2695,8 @@ export function applyTaskPairMarker(
       pair.material = undefined;
       pair.passRound = undefined;
       pair.lastVerdict = undefined;
+      pair.brainAcceptedAt = undefined;
+      pair.integrationDismissedAt = undefined;
       resetCaps(pair);
       removeFlag(pair, 'executor_silent');
       intents.push({ kind: 'next_round_notice', ...(note ? { note } : {}) });
@@ -2697,23 +2705,32 @@ export function applyTaskPairMarker(
     case 'DONE': {
       const force = roleAuthority && isTrue(attrs.force);
       if (terminal && existing.status === 'done' && roleAuthority && attrs[TASK_PAIR_INTEGRATION_ATTR] === TASK_PAIR_INTEGRATION_DISMISS_VALUE) return dismissIntegration(existing, ctx.now);
+      if (terminal && existing.status === 'done' && role === 'brain' && !attrs[TASK_PAIR_INTEGRATION_ATTR] && existing.integrationDismissedAt === undefined && existing.brainAcceptedAt === undefined) {
+        const pair = clonePair(existing);
+        pair.updatedAt = ctx.now;
+        pair.brainAcceptedAt = ctx.now;
+        return { pair, fromStatus: 'done', toStatus: 'done', effect: 'accepted', unusual: false, intents: [] };
+      }
       if (terminal) return recorded(existing, false);
       if (force) {
         applyOutputAttr(pair, attrs);
         if (pair.status !== 'passed' && hasAudit(pair)) addFlag(pair, 'unaudited');
         pair.status = 'done';
+        if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('forced');
       }
       if (hasAudit(pair) && (role === 'executor' || roleAuthority) && pair.status === 'passed') {
         applyOutputAttr(pair, attrs);
         pair.status = 'done';
+        if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('status');
       }
       if (!hasAudit(pair) && roleAuthority) {
         applyOutputAttr(pair, attrs);
         pair.status = 'done';
+        if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('status');
       }
@@ -2808,6 +2825,7 @@ function dismissIntegration(existing: TaskPairState, now: number): TaskPairTrans
   const pair = clonePair(existing);
   pair.updatedAt = now;
   pair.integrationDismissedAt = now;
+  pair.brainAcceptedAt = undefined;
   return { pair, fromStatus: existing.status, toStatus: existing.status, effect: TASK_PAIR_INTEGRATION_DISMISSED_EFFECT, unusual: false, intents: [] };
 }
 

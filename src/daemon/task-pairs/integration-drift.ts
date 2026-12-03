@@ -332,7 +332,7 @@ async function subjectsOf(repoPath: string, hashes: readonly string[]): Promise<
  * Cached per head, integration tip and branch set: an integrated head is never re-checked, an unintegrated one only after a branch
  * moved, and an unknown answer is remembered for thirty minutes so a broken repository costs no git per heartbeat.
  */
-export async function inspectPairIntegration(repoPath: string, head: string, base: string | undefined, options: { taskId?: string } = {}): Promise<PairIntegration> {
+export async function inspectPairIntegration(repoPath: string, head: string, base: string | undefined, options: { taskId?: string; fresh?: boolean } = {}): Promise<PairIntegration> {
   const ref = await resolveIntegrationRef(repoPath);
   // A configured ref that does not exist is a configuration error: nothing is claimed.
   if (!ref && process.env[TASK_PAIR_INTEGRATION_REF_ENV]?.trim()) return { state: 'unknown', reason: 'no_integration_ref' };
@@ -345,22 +345,22 @@ export async function inspectPairIntegration(repoPath: string, head: string, bas
   if (ref) {
     await refreshIntegrationRef(repoPath, ref);
     measure = await measuringRef(repoPath, ref);
-    tip = await tipOf(repoPath, measure);
+    tip = options.fresh ? (await git(repoPath, ['rev-parse', '--verify', '--quiet', `${measure}^{commit}`])).stdout.trim() || undefined : await tipOf(repoPath, measure);
     if (!tip) return { state: 'unknown', ref, reason: 'no_integration_tip' };
   }
-  const snapshot = await branchSnapshotOf(repoPath);
+  const snapshot = options.fresh ? await computeBranchSnapshot(repoPath) : await branchSnapshotOf(repoPath);
   if (!snapshot) {
     // Git cannot list the branches, so "on no branch" cannot be told: nothing is claimed, and the answer is remembered like any unknown.
     const unlisted = `${repoKey}\u0000${head}\u0000unlisted`;
     const known = results.get(unlisted);
-    if (known && now() - known.at < UNKNOWN_CACHE_MS) return known.value;
+    if (!options.fresh && known && now() - known.at < UNKNOWN_CACHE_MS) return known.value;
     const value: PairIntegration = { state: 'unknown', ...(ref ? { ref } : {}), reason: 'branch_listing_failed' };
     remember(results, unlisted, { value, at: now() });
     return value;
   }
   if (!ref && snapshot.refs.length === 0) return { state: 'unknown', reason: 'no_integration_ref' };
   const key = `${repoKey}\u0000${head}\u0000${tip ?? '-'}\u0000${snapshot.digest}`;
-  const cached = results.get(key);
+  const cached = options.fresh ? undefined : results.get(key);
   if (cached && (cached.value.state !== 'unknown' || now() - cached.at < UNKNOWN_CACHE_MS)) return cached.value;
   const value = await computeIntegration(repoPath, head, base, { ref, measure, tip, snapshot, taskId: options.taskId });
   remember(results, value.state === 'integrated' ? permanentKey : key, { value, at: now() });
@@ -374,15 +374,20 @@ const snapshots = new Map<string, { value: BranchSnapshot | undefined; at: numbe
 
 const gitRunner = (cwd: string, args: readonly string[]): Promise<GitOutcome> => git(cwd, args, GIT_TIMEOUT_MS, { maxBuffer: RANGE_MAX_BUFFER });
 
+async function computeBranchSnapshot(repoPath: string): Promise<BranchSnapshot | undefined> {
+  const key = await repoKeyOf(repoPath);
+  const refs = await listTaskPairBranchRefs(repoPath, { limit: TASK_PAIR_INTEGRATION_MAX_BRANCH_REFS, run: gitRunner });
+  const value = refs ? { refs, digest: createHash('sha1').update(refs.map((entry) => `${entry.ref}\u0000${entry.tip}`).sort().join('\n')).digest('hex') } : undefined;
+  remember(snapshots, key, { value, at: now() });
+  return value;
+}
+
 /** Every local and remote branch with its tip (the GC's own listing), cached 30 s per repository; the digest changes when any branch moves. */
 async function branchSnapshotOf(repoPath: string): Promise<BranchSnapshot | undefined> {
   const key = await repoKeyOf(repoPath);
   const cached = snapshots.get(key);
   if (cached && now() - cached.at < TIP_CACHE_MS) return cached.value;
-  const refs = await listTaskPairBranchRefs(repoPath, { limit: TASK_PAIR_INTEGRATION_MAX_BRANCH_REFS, run: gitRunner });
-  const value = refs ? { refs, digest: createHash('sha1').update(refs.map((entry) => `${entry.ref}\u0000${entry.tip}`).sort().join('\n')).digest('hex') } : undefined;
-  remember(snapshots, key, { value, at: now() });
-  return value;
+  return computeBranchSnapshot(repoPath);
 }
 
 interface WorktreeEntry { path: string; branch?: string }

@@ -138,8 +138,11 @@ export function validateP2pExecutionMarkerContent(content: string, spec: P2pExec
   if (parsed.pairTaskIds !== undefined && pairTaskIds === undefined) {
     return { ok: false, reason: 'pair_task_ids_invalid', marker: partial };
   }
-  if (status === 'completed' && executionMode === 'task_pairs' && (!pairTaskIds || pairTaskIds.length === 0)) {
+  if (executionMode === 'task_pairs' && (!pairTaskIds || pairTaskIds.length === 0)) {
     return { ok: false, reason: 'pair_task_ids_required', marker: partial };
+  }
+  if (executionMode !== 'task_pairs' && parsed.pairTaskIds !== undefined) {
+    return { ok: false, reason: 'pair_task_ids_forbidden_for_mode', marker: partial };
   }
   if (parsed.changedFiles !== undefined && partial.changedFiles === undefined) {
     return { ok: false, reason: 'changed_files_invalid', marker: partial };

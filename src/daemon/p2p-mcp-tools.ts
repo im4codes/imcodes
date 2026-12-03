@@ -24,8 +24,11 @@ import { getActiveServerLink } from './active-server-link.js';
 import type { ServerLink } from './server-link.js';
 import {
   cancelP2pRun,
-  getP2pRun,
+  getP2pRunOrRecent,
+  isSubSessionInP2pDomain,
   listP2pRuns,
+  listP2pRunsWithRecent,
+  resolveP2pSessionDomain,
   startP2pRun,
   type P2pRun,
   type P2pTarget,
@@ -144,9 +147,10 @@ function resolveCallerProject(
 }
 
 function resolveRunProject(
-  run: P2pRun,
+  run: Pick<P2pRun, 'initiatorSession' | 'mainSession' | 'projectName'>,
   sessions: readonly SessionRecord[],
 ): string | null {
+  if (run.projectName?.trim()) return run.projectName.trim();
   const initiatorRecord = sessions.find((s) => s.name === run.initiatorSession);
   if (initiatorRecord) {
     return resolveEffectiveProjectName(initiatorRecord, sessions) ?? initiatorRecord.projectName ?? null;
@@ -206,8 +210,9 @@ export function createP2pMcpToolHandlers(
   const readSessions = deps.listSessions ?? listSessions;
   const readServerLink = deps.getServerLink ?? (() => getActiveServerLink() as ServerLink | null);
   const startRun = deps.startRun ?? ((opts) => startP2pRun(opts));
-  const getRun = deps.getRun ?? getP2pRun;
-  const listRuns = deps.listRuns ?? listP2pRuns;
+  const getRun = deps.getRun ?? getP2pRunOrRecent;
+  const listActiveRuns = deps.listRuns ?? listP2pRuns;
+  const listRuns = deps.listRuns ?? listP2pRunsWithRecent;
   const cancelRun = deps.cancelRun ?? ((runId, link, opts) => cancelP2pRun(runId, link, opts));
   const isOpenPairParticipant = deps.isOpenPairParticipant ?? defaultOpenPairChecker;
 
@@ -287,12 +292,19 @@ export function createP2pMcpToolHandlers(
       return error(`unsupported P2P mode: ${mode}`);
     }
 
-    const activeExisting = listRuns().find(
+    const activeExisting = listActiveRuns().find(
       (r) => r.initiatorSession === auth.sessionName && !P2P_TERMINAL_RUN_STATUSES.has(r.status),
     );
     if (activeExisting) {
       return error(`an active Team P2P run already exists (${activeExisting.id}); inspect with p2p_status or cancel with p2p_cancel`);
     }
+
+    const initiatorDomain = resolveP2pSessionDomain(auth.sessionName, auth.sessions);
+    const isSameProjectAndDomain = (record: SessionRecord): boolean => {
+      const targetProject = resolveEffectiveProjectName(record, auth.sessions) ?? record.projectName;
+      if (targetProject !== auth.project) return false;
+      return resolveP2pSessionDomain(record.name, auth.sessions) === initiatorDomain;
+    };
 
     let resolvedTargets: P2pTarget[] = [];
     if (args.targets && args.targets.length > 0) {
@@ -308,14 +320,11 @@ export function createP2pMcpToolHandlers(
         if (!targetRecord) {
           return error(`target session ${name} not found in caller project`, MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
         }
-        const targetProject = resolveEffectiveProjectName(targetRecord, auth.sessions) ?? targetRecord.projectName;
-        const sameDomain = targetRecord.parentSession === auth.sessionName
-          || (!targetRecord.name.startsWith('deck_sub_') && targetProject === auth.project);
-        if (targetProject !== auth.project || !sameDomain) {
+        if (!isSameProjectAndDomain(targetRecord)) {
           return error(`target session ${name} is outside caller project ${auth.project}`, MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
         }
-        if (targetRecord.state === 'stopped') {
-          return error(`target session ${name} is stopped`);
+        if (targetRecord.state === 'stopped' || targetRecord.state === 'error') {
+          return error(`target session ${name} is ${targetRecord.state}`);
         }
         if (NON_DISCUSSABLE_AGENT_TYPES.has(targetRecord.agentType ?? '')) {
           return error(`target session ${name} (${targetRecord.agentType}) cannot participate in Team P2P discussions`);
@@ -336,8 +345,8 @@ export function createP2pMcpToolHandlers(
           if (s.state !== 'idle') return false;
           if (NON_DISCUSSABLE_AGENT_TYPES.has(s.agentType ?? '')) return false;
           if (!isP2pMemberEligibleSession(s.name, { scopeSession: auth.sessionName, role: s.role })) return false;
-          const targetProject = resolveEffectiveProjectName(s, auth.sessions) ?? s.projectName;
-          if (targetProject !== auth.project) return false;
+          if (!isSameProjectAndDomain(s)) return false;
+          if (!isSubSessionInP2pDomain(s, auth.sessionName, auth.sessions)) return false;
           return !isOpenPairParticipant(s.name);
         })
         .sort((a, b) => a.name.localeCompare(b.name))

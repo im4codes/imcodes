@@ -99,6 +99,44 @@ export function brainSupervisionSettings(project: string): Pick<SessionSupervisi
 }
 
 /**
+ * Authoritative pair-availability check for a known initiator Brain session
+ * record when the caller already loaded it (including lightweight unit-test
+ * harnesses where `listSessions()` may not be mocked). Enforces the exact
+ * canonical precedence: env override -> Brain supervision snapshot `pairEngine`
+ * -> stored per-project setting -> available by default for a Brain session.
+ */
+export function isTaskPairsAvailableForBrainSession(
+  project: string | undefined,
+  brainSessionRecord?: Pick<SessionRecord, 'transportConfig'> | null,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const envOverride = env[TASK_PAIR_ENGINE_ENV]?.trim();
+  if (envOverride === 'legacy') return false;
+  if (envOverride === 'pairs') return true;
+  const directSnapshot = brainSessionRecord
+    ? extractSessionSupervisionSnapshot(brainSessionRecord.transportConfig ?? null)
+    : null;
+  if (directSnapshot?.pairEngine === 'legacy') return false;
+  if (directSnapshot?.pairEngine === 'pairs') return true;
+  if (!project) return true;
+  try {
+    const storeBrainSnapshot = brainSupervisionSettings(project)?.pairEngine;
+    if (storeBrainSnapshot === 'legacy') return false;
+    if (storeBrainSnapshot === 'pairs') return true;
+  } catch {
+    // Store/session-list helper may be unavailable in lightweight mocked tests.
+  }
+  try {
+    const stored = getTaskPairStore().getProjectSettings(project).engine;
+    if (stored === 'legacy') return false;
+    if (stored === 'pairs') return true;
+  } catch {
+    // Store may not be initialized in lightweight unit tests.
+  }
+  return true;
+}
+
+/**
  * The web UI locale the owner last selected, as last synced onto the
  * project's Brain session (see `web/src/components/SessionControls.tsx`,
  * which stamps `uiLocale` from `i18n.resolvedLanguage` on most sends, and
