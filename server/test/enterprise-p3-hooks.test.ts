@@ -552,6 +552,7 @@ class P3TestDb implements Database {
         redeemed_at: null,
         redeemed_by_server_id: null,
         actor_user_id: params[13] ?? null,
+        actor_user_bound: params[14] === true,
       });
       return { changes: 1 };
     }
@@ -875,7 +876,51 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
     const relayDenied = await verifyAndBindExternalShareDevice(db, { rawToken: extToken, accessCode: '1234', userId: 'member-1', now: NOW });
     expect(relayDenied).toEqual({ ok: false, status: 403, error: 'enterprise_external_share_forbidden' });
     expect(db.docShares.get(extShare.id)?.bound_device_hash).toBeNull();
+
+    // Create an unlocked external_link with accessCode '5678' and prove browse?accessCode=5678 NEVER caches verified PIN when redeem is denied
+    allowExternalGrant = true;
     blockRedeem = false;
+    const pinBrowseCreate = await app.request('/api/server/srv-1/doc-shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetPath: '/docs/pin-inline.md',
+        shareMode: 'external_link',
+        deviceLockEnabled: false,
+        accessCode: '5678',
+      }),
+    }, env);
+    expect(pinBrowseCreate.status).toBe(201);
+    const { share: pinShare, shareToken: pinToken } = await pinBrowseCreate.json() as { share: { id: string }; shareToken: string };
+    allowExternalGrant = false;
+
+    blockRedeem = true;
+    const callerDeviceToken = 'dev-caller-123';
+    const browseDeniedWithPin = await app.request(`/api/doc-shares/external/${pinToken}/browse?accessCode=5678`, {
+      headers: { 'x-doc-device-token': callerDeviceToken },
+    }, env);
+    expect(browseDeniedWithPin.status).toBe(403);
+    const pinCodeHash = String(db.docShares.get(pinShare.id)?.access_code_hash);
+    expect(hasVerifiedExternalSharePin(pinShare.id, pinCodeHash, callerDeviceToken)).toBe(false);
+
+    // Even after redeem stops blocking, retrying without accessCode must still require PIN because the denied browse cached nothing
+    blockRedeem = false;
+    const retryWithoutPin = await app.request(`/api/doc-shares/external/${pinToken}/browse`, {
+      headers: { 'x-doc-device-token': callerDeviceToken },
+    }, env);
+    expect(retryWithoutPin.status).toBe(403);
+    expect(await retryWithoutPin.json()).toEqual({ error: 'forbidden', reason: 'access_code_verification_required' });
+
+    // Legitimate browse WITH matching PIN succeeds, caches verified PIN, and allows subsequent device-token browse
+    const browseAllowedWithPin = await app.request(`/api/doc-shares/external/${pinToken}/browse?accessCode=5678`, {
+      headers: { 'x-doc-device-token': callerDeviceToken },
+    }, env);
+    expect(browseAllowedWithPin.status).toBe(200);
+    expect(hasVerifiedExternalSharePin(pinShare.id, pinCodeHash, callerDeviceToken)).toBe(true);
+    const browseCachedAfterSuccess = await app.request(`/api/doc-shares/external/${pinToken}/browse`, {
+      headers: { 'x-doc-device-token': callerDeviceToken },
+    }, env);
+    expect(browseCachedAfterSuccess.status).toBe(200);
 
     // Allow magic_invite grant, then deny at redeem
     const magicGrant = await app.request('/api/server/srv-1/doc-shares', {
@@ -965,6 +1010,42 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
     }, env);
     expect(patchTighten.status).toBe(200);
     expect(db.docShares.get(createdDocShare.id)?.label).toBe('Restricted A');
+
+    // External link PATCH loosening accessCode, deviceLockEnabled, or resetDeviceLock must invoke grant policy while denied
+    const extStored = db.docShares.get(extShare.id)!;
+    extStored.bound_device_hash = 'bound-hash-1';
+    const clearAccessCode = await app.request(`/api/server/srv-1/doc-shares/${extShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessCode: null }),
+    }, env);
+    expect(clearAccessCode.status).toBe(403);
+    expect(db.docShares.get(extShare.id)?.access_code_hash).toBeTruthy();
+
+    const disableDeviceLock = await app.request(`/api/server/srv-1/doc-shares/${extShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceLockEnabled: false }),
+    }, env);
+    expect(disableDeviceLock.status).toBe(403);
+    expect(db.docShares.get(extShare.id)?.device_lock_enabled).toBe(true);
+    expect(db.docShares.get(extShare.id)?.bound_device_hash).toBe('bound-hash-1');
+
+    const resetDeviceLock = await app.request(`/api/server/srv-1/doc-shares/${extShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resetDeviceLock: true }),
+    }, env);
+    expect(resetDeviceLock.status).toBe(403);
+    expect(db.docShares.get(extShare.id)?.bound_device_hash).toBe('bound-hash-1');
+
+    const extMetadataEdit = await app.request(`/api/server/srv-1/doc-shares/${extShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'Locked Link Renamed' }),
+    }, env);
+    expect(extMetadataEdit.status).toBe(200);
+    expect(db.docShares.get(extShare.id)?.label).toBe('Locked Link Renamed');
 
     const effDenied = await resolveEffectiveDocumentAccess(db, {
       serverId: 'srv-1',

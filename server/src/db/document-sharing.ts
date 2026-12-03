@@ -605,10 +605,19 @@ function isDocShareEscalationOrRenewal(params: {
   nextAllowDownload: boolean;
   currentExpiresAt: number | null;
   nextExpiresAt: number | null;
+  currentAccessCodeHash: string | null;
+  nextAccessCodeHash: string | null;
+  currentDeviceLockEnabled: boolean;
+  nextDeviceLockEnabled: boolean;
+  currentBoundDeviceHash: string | null;
+  nextBoundDeviceHash: string | null;
   now: number;
 }): boolean {
   if (params.currentRole !== 'editor' && params.nextRole === 'editor') return true;
   if (!params.currentAllowDownload && params.nextAllowDownload) return true;
+  if (params.currentAccessCodeHash && !params.nextAccessCodeHash) return true;
+  if (params.currentDeviceLockEnabled && !params.nextDeviceLockEnabled) return true;
+  if (params.currentBoundDeviceHash && !params.nextBoundDeviceHash) return true;
   if (params.currentExpiresAt !== null) {
     if (params.nextExpiresAt === null || params.nextExpiresAt > params.currentExpiresAt) return true;
     if (params.currentExpiresAt <= params.now && params.nextExpiresAt > params.now) return true;
@@ -777,6 +786,22 @@ export async function updateDocumentShare(
       ? (patch.expiresAt ?? null)
       : existingExpiresAt;
 
+    const participantLabel = patch.participantLabel !== undefined
+      ? (patch.participantLabel?.trim() || null)
+      : existing.participant_label;
+    const label = patch.label !== undefined
+      ? (patch.label?.trim() || existing.label)
+      : existing.label;
+    const deviceLockEnabled = patch.deviceLockEnabled !== undefined
+      ? patch.deviceLockEnabled
+      : existing.device_lock_enabled;
+    const boundDeviceHash = (patch.resetDeviceLock || patch.deviceLockEnabled === false)
+      ? null
+      : existing.bound_device_hash;
+    const accessCodeHash = patch.accessCode !== undefined
+      ? (patch.accessCode?.trim() ? sha256Hex(patch.accessCode.trim()) : null)
+      : existing.access_code_hash;
+
     if (
       patch.actorUserId &&
       isDocShareEscalationOrRenewal({
@@ -786,6 +811,12 @@ export async function updateDocumentShare(
         nextAllowDownload: Boolean(allowDownload),
         currentExpiresAt: existingExpiresAt,
         nextExpiresAt: expiresAt,
+        currentAccessCodeHash: existing.access_code_hash,
+        nextAccessCodeHash: accessCodeHash,
+        currentDeviceLockEnabled: Boolean(existing.device_lock_enabled),
+        nextDeviceLockEnabled: Boolean(deviceLockEnabled),
+        currentBoundDeviceHash: existing.bound_device_hash,
+        nextBoundDeviceHash: boundDeviceHash,
         now,
       })
     ) {
@@ -806,22 +837,6 @@ export async function updateDocumentShare(
         );
       }
     }
-
-    const participantLabel = patch.participantLabel !== undefined
-      ? (patch.participantLabel?.trim() || null)
-      : existing.participant_label;
-    const label = patch.label !== undefined
-      ? (patch.label?.trim() || existing.label)
-      : existing.label;
-    const deviceLockEnabled = patch.deviceLockEnabled !== undefined
-      ? patch.deviceLockEnabled
-      : existing.device_lock_enabled;
-    const boundDeviceHash = (patch.resetDeviceLock || patch.deviceLockEnabled === false)
-      ? null
-      : existing.bound_device_hash;
-    const accessCodeHash = patch.accessCode !== undefined
-      ? (patch.accessCode?.trim() ? sha256Hex(patch.accessCode.trim()) : null)
-      : existing.access_code_hash;
 
     const updated = await tx.queryOne<DbDocumentShareRow>(
       `UPDATE document_shares
@@ -1307,6 +1322,8 @@ export interface ResolveDocumentAccessInput {
   userId?: string | null;
   externalShareToken?: string | null;
   deviceToken?: string | null;
+  /** Server-computed proof that the current request supplied a matching inline PIN (not persisted until access succeeds). */
+  pinVerified?: boolean;
   filePath: string;
   userSva?: number | null;
   userIssuedAt?: number | null;
@@ -1460,9 +1477,27 @@ export async function resolveEffectiveDocumentAccess(
 
     // Mandatory PIN check: when access_code_hash is configured on an external_link,
     // the caller MUST have completed verifyAndBindExternalShareDevice for this deviceToken
+    // or supplied a matching inline PIN on the current request.
     if (extRow.share_mode === 'external_link' && extRow.access_code_hash) {
-      if (!hasVerifiedExternalSharePin(extRow.id, extRow.access_code_hash, suppliedDeviceToken, now)) {
+      if (!input.pinVerified && !hasVerifiedExternalSharePin(extRow.id, extRow.access_code_hash, suppliedDeviceToken, now)) {
         return denied('access_code_verification_required');
+      }
+    }
+
+    // Check enterprise redeem policy BEFORE first-access device binding mutation so denied requests leave zero DB side effects
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (plugin?.authorizeServerShareInTx) {
+      const policy = await plugin.authorizeServerShareInTx(db, {
+        kind: 'daemon_doc_share',
+        stage: 'redeem',
+        actorUserId: userId,
+        serverId: input.serverId,
+        serverOwnerUserId: server.user_id,
+        targetUserId: userId,
+        shareMode: extRow.share_mode,
+      });
+      if (!policy.allowed) {
+        return denied(policy.error);
       }
     }
 
@@ -1528,22 +1563,6 @@ export async function resolveEffectiveDocumentAccess(
             if (!rule.allow_download) effectiveAllowDownload = false;
           }
         }
-      }
-    }
-
-    const plugin = getLoadedEnterpriseServerPlugin();
-    if (plugin?.authorizeServerShareInTx) {
-      const policy = await plugin.authorizeServerShareInTx(db, {
-        kind: 'daemon_doc_share',
-        stage: 'redeem',
-        actorUserId: userId,
-        serverId: input.serverId,
-        serverOwnerUserId: server.user_id,
-        targetUserId: userId,
-        shareMode: extRow.share_mode,
-      });
-      if (!policy.allowed) {
-        return denied(policy.error);
       }
     }
 

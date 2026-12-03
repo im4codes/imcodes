@@ -551,18 +551,22 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
   const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
   let deviceToken = clientCred.rejected ? rawSuppliedDeviceToken : (clientCred.deviceToken || null);
 
-  // If access code is configured on an external_link, require either verified deviceToken or matching accessCode param/header
+  // If access code is configured on an external_link, evaluate inline PIN against this request only;
+  // persist verified PIN state strictly AFTER full document access + plugin redeem authorization succeed.
+  let inlinePinVerified = false;
+  let pinTokenToRecord: string | null = null;
   if (share.shareMode !== 'magic_invite' && share.accessCodeHash) {
     const suppliedCode = c.req.query('accessCode')?.trim() || c.req.header('x-doc-access-code')?.trim() || '';
     const codeMatches = Boolean(suppliedCode && sha256Hex(suppliedCode) === share.accessCodeHash);
     if (codeMatches) {
+      inlinePinVerified = true;
       if (clientCred.migratedLegacyUserCookie && auth?.userId) {
-        recordVerifiedExternalSharePin(share.id, share.accessCodeHash, `user:${auth.userId}`);
+        pinTokenToRecord = `user:${auth.userId}`;
       } else {
         if (!deviceToken) {
           deviceToken = `dpin_inline.${sha256Hex(`doc-pin-proof:v1:${share.id}:${share.accessCodeHash}:inline`)}`;
         }
-        recordVerifiedExternalSharePin(share.id, share.accessCodeHash, deviceToken);
+        pinTokenToRecord = deviceToken;
       }
     }
   }
@@ -578,6 +582,7 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
     userId: auth?.userId ?? null,
     externalShareToken: rawToken,
     deviceToken,
+    pinVerified: inlinePinVerified,
     filePath: normPath,
     userSva: auth?.sva ?? null,
     userIssuedAt: auth?.issuedAt ?? null,
@@ -585,6 +590,10 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
 
   if (!access.allowed || !access.role) {
     return c.json({ error: 'forbidden', reason: access.reason ?? 'access_denied' }, 403);
+  }
+
+  if (inlinePinVerified && pinTokenToRecord && share.accessCodeHash) {
+    recordVerifiedExternalSharePin(share.id, share.accessCodeHash, pinTokenToRecord);
   }
 
   if (clientCred.migratedLegacyUserCookie && auth?.userId) {

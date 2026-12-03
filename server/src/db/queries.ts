@@ -585,6 +585,7 @@ export async function deleteUser(db: Database, userId: string): Promise<void> {
     await tx.execute('DELETE FROM user_quick_data WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM idempotency_records WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM port_forward_tunnels WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM remote_desktop_guest_bootstraps WHERE actor_user_id = $1 AND redeemed_at IS NULL', [userId]);
     await deleteTokenUsageFactsForUser(tx, userId);
     await tx.execute('DELETE FROM audit_log WHERE user_id = $1', [userId]);
 

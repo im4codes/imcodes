@@ -61,6 +61,7 @@ import {
   verifyBrowserClaimProof,
   isRemoteDesktopBrowserKeyBindingValid,
 } from './remote-desktop-guest-crypto.js';
+import { isUserActive } from '../security/user-status.js';
 import { reserveRouteTx } from './remote-desktop-management-privacy.js';
 
 /** Bounded ticket format, mirroring the frozen link-bearer shape. */
@@ -469,18 +470,20 @@ async function issueBootstrapTx(tx: Database, input: {
 }): Promise<{ raw: string; expiresAt: number }> {
   const raw = randomBytes(BOOTSTRAP_TICKET.RAW_BYTES).toString('base64url');
   const expiresAt = input.now + input.ttlMs;
+  const boundActorUserId = input.actorUserId?.trim() || null;
+  const actorUserBound = boundActorUserId !== null;
   await tx.execute(
     `INSERT INTO remote_desktop_guest_bootstraps (
        ticket_hash, ticket_hash_version, host_id, link_id, target_server_id,
        actor_source, mode, authority_generation, expiry_revision,
        credential_generation, browser_key_hash, browser_public_key_spki,
-       expires_at, created_at, actor_user_id
-     ) VALUES ($1, 'v1', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+       expires_at, created_at, actor_user_id, actor_user_bound
+     ) VALUES ($1, 'v1', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
     [
       hashBootstrapTicket(raw), input.hostId, input.linkId, input.targetServerId,
       input.actorSource, input.mode, input.authorityGeneration, input.expiryRevision,
       input.credentialGeneration, input.browserKeyHash, input.browserPublicKeySpki,
-      expiresAt, input.now, input.actorUserId ?? null,
+      expiresAt, input.now, boundActorUserId, actorUserBound,
     ],
   );
   return { raw, expiresAt };
@@ -591,6 +594,7 @@ export interface RedeemedBootstrap {
   browserKeyThumbprint: string;
   sessionId: string | null;
   actorUserId: string | null;
+  actorUserBound: boolean;
 }
 
 /**
@@ -618,11 +622,12 @@ async function redeemBootstrapTx(
       browser_public_key_spki: string;
       expires_at: number; redeemed_at: number | null;
       actor_user_id?: string | null;
+      actor_user_bound?: boolean | null;
     }>(
       `SELECT host_id, link_id, target_server_id, actor_source, mode,
               authority_generation, expiry_revision, credential_generation,
               browser_key_hash, browser_public_key_spki, resume_session_id,
-              expires_at, redeemed_at, actor_user_id
+              expires_at, redeemed_at, actor_user_id, actor_user_bound
          FROM remote_desktop_guest_bootstraps
         WHERE ticket_hash = $1
         FOR UPDATE`,
@@ -631,6 +636,13 @@ async function redeemBootstrapTx(
     if (!row) return null;
     if (row.redeemed_at !== null) return null;
     if (row.expires_at <= input.now) return null;
+    // Account-bound tickets never degrade to anonymous if their user was deleted.
+    const actorUserBound = Boolean(row.actor_user_bound);
+    const actorUserId = row.actor_user_id ?? null;
+    if (actorUserBound && !actorUserId) return null;
+    if (actorUserId !== null && !(await isUserActive(tx, actorUserId))) {
+      return null;
+    }
     // serverId alone is not authority, and neither is being any pod: only the
     // pod owning this exact endpoint may redeem.
     if (row.target_server_id !== input.redeemingServerId) return null;
@@ -694,7 +706,8 @@ async function redeemBootstrapTx(
       browserPublicKeySpki: row.browser_public_key_spki,
       browserKeyThumbprint: input.proof.browserKeyThumbprint,
       sessionId: row.resume_session_id,
-      actorUserId: row.actor_user_id ?? null,
+      actorUserId,
+      actorUserBound,
     };
   })(db);
 }
@@ -746,6 +759,9 @@ export async function redeemBootstrapForRoute(input: {
   return input.db.transaction(async (tx) => {
     const redeemed = await redeemBootstrapTx(tx, input);
     if (!redeemed) return null;
+    if (redeemed.actorUserBound && !redeemed.actorUserId) {
+      throw new GuestAdmissionRefused();
+    }
     if (!await isRemoteDesktopShareAllowedInTx(tx, {
       kind: redeemed.linkId !== null ? 'remote_desktop_guest' : 'remote_desktop_unattended',
       stage: 'redeem',
