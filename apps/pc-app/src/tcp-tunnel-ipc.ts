@@ -296,7 +296,9 @@ export function createPcAppTcpTunnelController(
     entry.closed = true;
     entry.draining = false;
     clearSocketTimers(entry);
-    tunnel.sockets.delete(entry.connId);
+    if (tunnel.sockets.get(entry.connId) === entry) {
+      tunnel.sockets.delete(entry.connId);
+    }
     if (sendRemoteAbort && !tunnel.closed && tunnel.ws && tunnel.ws.readyState === 1) {
       try {
         tunnel.ws.send(packCloseAbortFrame(entry.connId));
@@ -674,7 +676,9 @@ export function createPcAppTcpTunnelController(
             entry.closed = true;
             entry.draining = false;
             clearSocketTimers(entry);
-            tunnel.sockets.delete(entry.connId);
+            if (tunnel.sockets.get(entry.connId) === entry) {
+              tunnel.sockets.delete(entry.connId);
+            }
             return;
           }
           abortLocalSocketEntry(tunnel, entry, true);

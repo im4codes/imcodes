@@ -13,8 +13,13 @@ import {
   TCP_TUNNEL_LIMITS,
   TCP_TUNNEL_OP,
   isTcpTunnelAbortClose,
+  packClientTcpTunnelCloseAbortFrame,
   packClientTcpTunnelFrame,
+  packDaemonTcpTunnelCloseAbortFrame,
+  packDaemonTcpTunnelCloseDrainedFrame,
+  packDaemonTcpTunnelFrame,
   parseClientTcpTunnelFrame,
+  parseDaemonTcpTunnelFrame,
   type ParsedClientTcpTunnelFrame,
 } from '../../shared/local-tcp-tunnel.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
@@ -1121,10 +1126,15 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
     expect(session.pausedUplink).toBe(true);
     expect(daemonSent.length).toBe(1);
 
-    // 2. Daemon PING -> PONG (6 bytes) exceeds normal budget (190 + 6 = 196 > 192) -> NOT queued on daemonWs!
+    // 2. Valid 6-byte daemon PING: succeeds when bufferedAmount=0, blocked by normal budget at 190 (190+6 > 192)!
+    daemonFakeWs.bufferedAmount = 0;
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PING)));
+    expect(daemonSent.length).toBe(2);
+    expect(parseDaemonTcpTunnelFrame(daemonSent[1]!)?.op).toBe(TCP_TUNNEL_OP.PONG);
+
     daemonFakeWs.bufferedAmount = 190;
-    bPriv.handleDaemonTcpTunnelFrame(Buffer.from([0x05, TCP_TUNNEL_OP.PING]));
-    expect(daemonSent.length).toBe(1);
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PING)));
+    expect(daemonSent.length).toBe(2);
 
     // 3. Client OPEN exceeds normal daemon budget (190 + 8 = 198 > 192) -> evicts session with backpressure_limit_exceeded,
     //    AND cleanup's CLOSE(ABORT) (7 bytes: 190 + 7 = 197 <= 256) IS sent using close headroom!
@@ -1180,5 +1190,280 @@ describe('local TCP tunnel server routes & WS multiplexer', () => {
     bPriv.tcpTunnelStreams.set(998, { streamId: 998, connId: 10, session: session3, clientFin: false, daemonFin: false, finCompleted: false });
     bPriv.handleDaemonTcpTunnelFrame(Buffer.from([0x05, TCP_TUNNEL_OP.OPENED, 0x00, 0x00, 0x03, 0xe6]));
     expect(closed3).toBe('backpressure_limit_exceeded');
+  });
+
+  it('isolates reused connId streams from delayed DRAINED and ABORT of an earlier draining stream', () => {
+    const store = createTunnelTestDb();
+    const bridge = new WsBridge('srv-reuse', store.db);
+    cleanups.push(() => bridge.dispose());
+
+    const daemonSent: Buffer[] = [];
+    const daemonFakeWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      send: (d: Buffer) => daemonSent.push(Buffer.from(d)),
+      on: () => {},
+      close: () => {},
+    } as unknown as WebSocket;
+
+    const bPriv = bridge as unknown as {
+      daemonWs: WebSocket | null;
+      authenticated: boolean;
+      daemonGeneration: number;
+      handleDaemonTcpTunnelFrame: (d: Buffer) => void;
+    };
+    bPriv.daemonWs = daemonFakeWs;
+    bPriv.authenticated = true;
+    bPriv.daemonGeneration = 1;
+
+    const clientSent: Buffer[] = [];
+    const clientHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+    const clientFakeWs = {
+      readyState: WebSocket.OPEN,
+      bufferedAmount: 0,
+      on(ev: string, fn: (...args: unknown[]) => void) {
+        (clientHandlers[ev] ??= []).push(fn);
+      },
+      send: (d: Buffer) => clientSent.push(Buffer.from(d)),
+      close: () => {},
+    } as unknown as WebSocket;
+
+    const emitClient = (buf: Uint8Array) => {
+      for (const fn of clientHandlers['message'] ?? []) {
+        fn(Buffer.from(buf), true);
+      }
+    };
+
+    bridge.registerTcpTunnelSession(clientFakeWs, 'u-owner', 3000, 0);
+
+    // 1. Open connId=1 -> stream1 enters dual-FIN draining
+    emitClient(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN));
+    const open1 = parseDaemonTcpTunnelFrame(daemonSent.pop()!)!;
+    expect(open1.op).toBe(TCP_TUNNEL_OP.OPEN);
+    const streamId1 = open1.streamId;
+
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(streamId1, TCP_TUNNEL_OP.OPENED)));
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(streamId1, TCP_TUNNEL_OP.CLOSE)));
+    emitClient(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.CLOSE));
+    daemonSent.pop(); // daemon FIN
+
+    // 2. Reuse connId=1 for stream2 BEFORE stream1 receives delayed CLOSE_DRAINED
+    emitClient(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN));
+    const open2 = parseDaemonTcpTunnelFrame(daemonSent.pop()!)!;
+    expect(open2.op).toBe(TCP_TUNNEL_OP.OPEN);
+    const streamId2 = open2.streamId;
+    expect(streamId2).not.toBe(streamId1);
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(streamId2, TCP_TUNNEL_OP.OPENED)));
+
+    // Delayed CLOSE_DRAINED for stream1 MUST reap ONLY stream1 and leave connId=1 -> stream2 intact!
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelCloseDrainedFrame(streamId1)));
+    expect(bridge.getActiveTcpTunnelStreamCount()).toBe(1);
+
+    emitClient(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.DATA, Buffer.from('hello-stream-2')));
+    const relayedData = parseDaemonTcpTunnelFrame(daemonSent.pop()!)!;
+    expect(relayedData.op).toBe(TCP_TUNNEL_OP.DATA);
+    expect(relayedData.streamId).toBe(streamId2);
+    expect(Buffer.from(relayedData.payload).toString('utf8')).toBe('hello-stream-2');
+
+    // Close stream2 cleanly via client FIN + daemon FIN + daemon DRAINED
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelFrame(streamId2, TCP_TUNNEL_OP.CLOSE)));
+    emitClient(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.CLOSE));
+    daemonSent.pop();
+
+    // 3. Repeat with delayed ABORT for draining stream2 while connId=1 is reused again for stream3
+    clientSent.length = 0;
+    emitClient(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN));
+    const open3 = parseDaemonTcpTunnelFrame(daemonSent.pop()!)!;
+    const streamId3 = open3.streamId;
+    expect(streamId3).not.toBe(streamId2);
+
+    bPriv.handleDaemonTcpTunnelFrame(Buffer.from(packDaemonTcpTunnelCloseAbortFrame(streamId2)));
+    // Must neither abort client's connId=1 nor delete stream3's mapping
+    expect(clientSent.length).toBe(0);
+    expect(bridge.getActiveTcpTunnelStreamCount()).toBe(1);
+
+    emitClient(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.DATA, Buffer.from('still-alive-3')));
+    const relayed3 = parseDaemonTcpTunnelFrame(daemonSent.pop()!)!;
+    expect(relayed3.streamId).toBe(streamId3);
+    expect(Buffer.from(relayed3.payload).toString('utf8')).toBe('still-alive-3');
+
+    emitClient(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.CLOSE, new Uint8Array([TCP_TUNNEL_CLOSE_ABORT])));
+    expect(bridge.getActiveTcpTunnelStreamCount()).toBe(0);
+  });
+
+  it('guarantees daemon stream termination on revocation or single-stream abort even when daemon queue is saturated or send throws', async () => {
+    // Case A: Queue temporarily saturated during account revocation -> retains stream ownership, then delivers ABORT on drain without kicking daemon.
+    {
+      const store = createTunnelTestDb();
+      const bridge = new WsBridge('srv-sat-recover', store.db);
+      cleanups.push(() => bridge.dispose());
+      bridge.setTcpTunnelLimitsForTests({
+        bridgeWsHighWaterBytes: 100,
+        bridgeWsHardCapBytes: 256,
+        daemonAbortFlushTimeoutMs: 120,
+      });
+
+      const daemonSent: Buffer[] = [];
+      let daemonClosedReason = '';
+      const daemonFakeWs = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        send: (d: Buffer) => daemonSent.push(Buffer.from(d)),
+        on: () => {},
+        close: (_code: number, reason: string) => { daemonClosedReason = reason; },
+      } as unknown as WebSocket & { bufferedAmount: number };
+
+      const bPriv = bridge as unknown as {
+        daemonWs: WebSocket | null;
+        authenticated: boolean;
+        daemonGeneration: number;
+      };
+      bPriv.daemonWs = daemonFakeWs;
+      bPriv.authenticated = true;
+      bPriv.daemonGeneration = 1;
+
+      const clientHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+      let clientCloseCode = 0;
+      const clientFakeWs = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        on(ev: string, fn: (...args: unknown[]) => void) {
+          (clientHandlers[ev] ??= []).push(fn);
+        },
+        send: () => {},
+        close: (code: number) => { clientCloseCode = code; },
+      } as unknown as WebSocket;
+
+      bridge.registerTcpTunnelSession(clientFakeWs, 'u-member', 3000, 0);
+      for (const fn of clientHandlers['message'] ?? []) {
+        fn(Buffer.from(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN)), true);
+      }
+      const streamId = parseDaemonTcpTunnelFrame(daemonSent.pop()!)!.streamId;
+
+      // Saturate daemon queue beyond hard cap, then revoke user
+      daemonFakeWs.bufferedAmount = 300;
+      bridge.closeConnectionsOfUsers(new Set(['u-member']), 'user_disabled');
+      expect(clientCloseCode).toBe(ACCOUNT_WS_CLOSE_CODE);
+      expect(bridge.getActiveTcpTunnelStreamCount()).toBe(1);
+      expect(daemonClosedReason).toBe('');
+
+      // Drain queue before flush deadline -> ABORT delivered cleanly, stream deleted, daemon kept alive
+      daemonFakeWs.bufferedAmount = 0;
+      await new Promise((r) => setTimeout(r, 40));
+      const abortFrame = daemonSent.map((b) => parseDaemonTcpTunnelFrame(b)).find((f) => f?.op === TCP_TUNNEL_OP.CLOSE && f.streamId === streamId);
+      expect(abortFrame && isTcpTunnelAbortClose(abortFrame.payload)).toBe(true);
+      expect(bridge.getActiveTcpTunnelStreamCount()).toBe(0);
+      expect(daemonClosedReason).toBe('');
+    }
+
+    // Case B: Permanently saturated daemon queue during revocation -> retains ownership until grace expiry, then closes daemon generation.
+    {
+      const store = createTunnelTestDb();
+      const bridge = new WsBridge('srv-sat-kick', store.db);
+      cleanups.push(() => bridge.dispose());
+      bridge.setTcpTunnelLimitsForTests({
+        bridgeWsHighWaterBytes: 100,
+        bridgeWsHardCapBytes: 256,
+        daemonAbortFlushTimeoutMs: 40,
+      });
+
+      let daemonClosedReason = '';
+      const daemonFakeWs = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        send: () => {},
+        on: () => {},
+        close: (_code: number, reason: string) => { daemonClosedReason = reason; },
+      } as unknown as WebSocket & { bufferedAmount: number };
+
+      const bPriv = bridge as unknown as {
+        daemonWs: WebSocket | null;
+        authenticated: boolean;
+        daemonGeneration: number;
+      };
+      bPriv.daemonWs = daemonFakeWs;
+      bPriv.authenticated = true;
+      bPriv.daemonGeneration = 1;
+
+      const clientHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+      let clientCloseCode = 0;
+      const clientFakeWs = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        on(ev: string, fn: (...args: unknown[]) => void) {
+          (clientHandlers[ev] ??= []).push(fn);
+        },
+        send: () => {},
+        close: (code: number) => { clientCloseCode = code; },
+      } as unknown as WebSocket;
+
+      bridge.registerTcpTunnelSession(clientFakeWs, 'u-member', 3000, 0);
+      for (const fn of clientHandlers['message'] ?? []) {
+        fn(Buffer.from(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN)), true);
+      }
+
+      daemonFakeWs.bufferedAmount = 300;
+      bridge.closeConnectionsOfUsers(new Set(['u-member']), 'user_disabled');
+      expect(clientCloseCode).toBe(ACCOUNT_WS_CLOSE_CODE);
+      expect(bridge.getActiveTcpTunnelStreamCount()).toBe(1);
+
+      await new Promise((r) => setTimeout(r, 80));
+      expect(daemonClosedReason).toBe('tunnel_abort_backpressure');
+      expect(bridge.isDaemonConnected()).toBe(false);
+      expect(bridge.getActiveTcpTunnelStreamCount()).toBe(0);
+    }
+
+    // Case C: Daemon send() throws synchronously on single-stream ABORT -> closes broken daemon generation immediately.
+    {
+      const store = createTunnelTestDb();
+      const bridge = new WsBridge('srv-send-throw', store.db);
+      cleanups.push(() => bridge.dispose());
+
+      let shouldThrow = false;
+      let daemonClosedReason = '';
+      const daemonFakeWs = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        send: () => {
+          if (shouldThrow) throw new Error('ws_write_failed');
+        },
+        on: () => {},
+        close: (_code: number, reason: string) => { daemonClosedReason = reason; },
+      } as unknown as WebSocket;
+
+      const bPriv = bridge as unknown as {
+        daemonWs: WebSocket | null;
+        authenticated: boolean;
+        daemonGeneration: number;
+      };
+      bPriv.daemonWs = daemonFakeWs;
+      bPriv.authenticated = true;
+      bPriv.daemonGeneration = 1;
+
+      const clientHandlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+      const clientFakeWs = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        on(ev: string, fn: (...args: unknown[]) => void) {
+          (clientHandlers[ev] ??= []).push(fn);
+        },
+        send: () => {},
+        close: () => {},
+      } as unknown as WebSocket;
+
+      bridge.registerTcpTunnelSession(clientFakeWs, 'u-member', 3000, 0);
+      for (const fn of clientHandlers['message'] ?? []) {
+        fn(Buffer.from(packClientTcpTunnelFrame(1, TCP_TUNNEL_OP.OPEN)), true);
+      }
+      expect(bridge.getActiveTcpTunnelStreamCount()).toBe(1);
+
+      shouldThrow = true;
+      for (const fn of clientHandlers['message'] ?? []) {
+        fn(Buffer.from(packClientTcpTunnelCloseAbortFrame(1)), true);
+      }
+      expect(daemonClosedReason).toBe('tunnel_abort_send_failed');
+      expect(bridge.isDaemonConnected()).toBe(false);
+      expect(bridge.getActiveTcpTunnelStreamCount()).toBe(0);
+    }
   });
 });
