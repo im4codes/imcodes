@@ -78,6 +78,7 @@ import {
 
 import {
   notifyControlledNodeTargetGroupRolloutChanged,
+  runSerializedRolloutMutation,
   subscribeControlledNodeTargetGroupRolloutChanged,
 } from '../controlled-node-rollout-sync.js';
 import { VerificationMachinesSection } from './VerificationMachinesSection.js';
@@ -407,7 +408,7 @@ export function ControlledNodesPanel({
     setEnablingTargetGroupRollout(true);
     setTargetGroupEnableError(null);
     try {
-      const result = await updateControlledNodeTargetGroupRollout({ ready: true });
+      const result = await runSerializedRolloutMutation(() => updateControlledNodeTargetGroupRollout({ ready: true }));
       if (!result.effectiveReady) {
         setTargetGroupEnableError(t('controlled_nodes.auto_group_rollout_env_blocked'));
       }

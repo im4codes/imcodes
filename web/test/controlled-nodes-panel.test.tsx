@@ -218,6 +218,7 @@ vi.mock('../src/components/RemoteDesktopOwnerAccess.js', () => ({
   ),
 }));
 
+import { notifyControlledNodeTargetGroupRolloutChanged } from '../src/controlled-node-rollout-sync.js';
 import {
   CONTROLLED_NODE_PRESENCE_REFRESH_MS,
   ControlledNodesPanel,
@@ -3152,6 +3153,148 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     await waitFor(() => {
       expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(false);
       expect(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
+    });
+  });
+
+  it('prevents stale AdminPage GET or PUT error rollback from overwriting confirmed cross-entry rollout updates', async () => {
+    let resolveAdminUsers!: (users: unknown[]) => void;
+    let resolveStaleRolloutGet!: (status: { targetGroupRedeemReady: boolean; effectiveReady: boolean; updatedAt: number; activeGroupedTickets: number }) => void;
+
+    listAvailableExecutables
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: false,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: true,
+      });
+
+    fetchAdminUsers.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveAdminUsers = resolve;
+    }));
+    fetchControlledNodeTargetGroupRollout.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveStaleRolloutGet = resolve;
+    }));
+
+    const { container } = render(
+      <>
+        <ControlledNodesPanel initialTab="install" isAdmin={true} />
+        <AdminPage onBack={vi.fn()} />
+      </>,
+    );
+
+    // ControlledNodesPanel enables rollout BEFORE AdminPage's in-flight loadData GET settles
+    const panelEnableBtn = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('panel enable button not rendered');
+      return btn;
+    });
+    fireEvent.click(panelEnableBtn);
+    await waitFor(() => {
+      expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(false);
+    });
+
+    // Now resolve AdminPage's stale GET (false) and pending users list -> AdminPage toggle MUST remain ON ('true')
+    await act(async () => {
+      resolveStaleRolloutGet({
+        targetGroupRedeemReady: false,
+        effectiveReady: false,
+        updatedAt: 0,
+        activeGroupedTickets: 0,
+      });
+      resolveAdminUsers([]);
+    });
+
+    const toggleAfterStaleLoad = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('admin toggle not rendered after loadData');
+      return btn;
+    });
+    expect(toggleAfterStaleLoad.getAttribute('aria-pressed')).toBe('true');
+
+    // Second counterexample: AdminPage starts a failing PUT while panel concurrently commits an enable;
+    // AdminPage's error handler must NOT revert over the newer confirmed state.
+    cleanup();
+    let rejectAdminPut: ((err: Error) => void) | null = null;
+    let resolveAdminRolloutLoad!: (status: { targetGroupRedeemReady: boolean; effectiveReady: boolean; updatedAt: number; activeGroupedTickets: number }) => void;
+    fetchAdminUsers.mockResolvedValueOnce([]);
+    fetchControlledNodeTargetGroupRollout.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveAdminRolloutLoad = resolve;
+    }));
+    listAvailableExecutables
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: false,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: true,
+      });
+
+    const secondRender = render(
+      <>
+        <ControlledNodesPanel initialTab="install" isAdmin={true} />
+        <AdminPage onBack={vi.fn()} />
+      </>,
+    );
+    await act(async () => {
+      resolveAdminRolloutLoad({
+        targetGroupRedeemReady: false,
+        effectiveReady: false,
+        updatedAt: 0,
+        activeGroupedTickets: 0,
+      });
+    });
+
+    const secondToggle = await waitFor(() => {
+      const btn = secondRender.container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('second admin toggle not mounted');
+      return btn;
+    });
+    const secondPanelBtn = secondRender.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement;
+    expect(secondToggle.getAttribute('aria-pressed')).toBe('false');
+
+    updateControlledNodeTargetGroupRollout
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectAdminPut = reject;
+      }))
+      .mockResolvedValueOnce({
+        ok: true,
+        targetGroupRedeemReady: true,
+        effectiveReady: true,
+        updatedAt: 1778460000010,
+        activeGroupedTickets: 0,
+        revokedGroupedTickets: 0,
+      });
+
+    // Trigger AdminPage PUT (queued #1, will reject), then wait for it to enter flight.
+    fireEvent.click(secondToggle);
+    await waitFor(() => expect(rejectAdminPut).toBeTypeOf('function'));
+
+    // Queue ControlledNodesPanel PUT #2 behind #1, AND simulate an external confirmed rollout update arriving while #1 is in flight.
+    fireEvent.click(secondPanelBtn);
+    await act(async () => {
+      notifyControlledNodeTargetGroupRolloutChanged({
+        targetGroupRedeemReady: true,
+        effectiveReady: true,
+        updatedAt: 1778460000009,
+        activeGroupedTickets: 0,
+      });
+    });
+
+    await act(async () => {
+      rejectAdminPut?.(new Error('network_timeout'));
+    });
+
+    await waitFor(() => {
+      expect(secondRender.container.textContent).toContain('admin.action_error');
+      expect((secondRender.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(false);
+      expect(secondRender.container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
     });
   });
 });

@@ -7,6 +7,18 @@ export type ControlledNodeTargetGroupRolloutUpdate = Pick<
   'targetGroupRedeemReady' | 'effectiveReady' | 'updatedAt' | 'activeGroupedTickets'
 >;
 
+let rolloutMutationQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Serialize UI rollout mutations so concurrent clicks across AdminPage and
+ * ControlledNodesPanel cannot settle out of order and overwrite each other.
+ */
+export function runSerializedRolloutMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const run = rolloutMutationQueue.then(fn, fn);
+  rolloutMutationQueue = run.catch(() => undefined);
+  return run;
+}
+
 export function notifyControlledNodeTargetGroupRolloutChanged(
   status: ControlledNodeTargetGroupRolloutUpdate,
 ): void {

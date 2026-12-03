@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'preact/hooks';
+import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   fetchAdminUsers,
@@ -15,6 +15,7 @@ import {
 } from '../api.js';
 import {
   notifyControlledNodeTargetGroupRolloutChanged,
+  runSerializedRolloutMutation,
   subscribeControlledNodeTargetGroupRolloutChanged,
   type ControlledNodeTargetGroupRolloutUpdate,
 } from '../controlled-node-rollout-sync.js';
@@ -39,21 +40,30 @@ export function AdminPage({ onBack }: Props) {
   const [statusFilter, setStatusFilter] = useState<UserStatusFilter>('all');
   const [usernameQuery, setUsernameQuery] = useState('');
   const [requestedPage, setRequestedPage] = useState(1);
+  const rolloutEpochRef = useRef(0);
 
   const loadData = useCallback(async () => {
+    const loadEpoch = ++rolloutEpochRef.current;
     setLoading(true);
     setError(null);
     try {
-      const [u, s, r] = await Promise.all([
+      const rolloutPromise = typeof fetchControlledNodeTargetGroupRollout === 'function'
+        ? fetchControlledNodeTargetGroupRollout()
+            .then((r) => {
+              if (loadEpoch === rolloutEpochRef.current) {
+                setTargetGroupRollout(r);
+              }
+              return r;
+            })
+            .catch(() => null)
+        : Promise.resolve(null);
+      const [u, s] = await Promise.all([
         fetchAdminUsers(),
         fetchAdminSettings(),
-        typeof fetchControlledNodeTargetGroupRollout === 'function'
-          ? fetchControlledNodeTargetGroupRollout().catch(() => null)
-          : Promise.resolve(null),
+        rolloutPromise,
       ]);
       setUsers(u);
       setSettings(s);
-      setTargetGroupRollout(r);
     } catch {
       setError(t('admin.load_error'));
     } finally {
@@ -64,6 +74,7 @@ export function AdminPage({ onBack }: Props) {
   useEffect(() => { void loadData(); }, [loadData]);
 
   useEffect(() => subscribeControlledNodeTargetGroupRolloutChanged((status) => {
+    rolloutEpochRef.current += 1;
     setTargetGroupRollout(status);
   }), []);
 
@@ -107,6 +118,7 @@ export function AdminPage({ onBack }: Props) {
     if (!targetGroupRollout || rolloutBusy || typeof updateControlledNodeTargetGroupRollout !== 'function') return;
     const prev = targetGroupRollout;
     const nextReady = !(prev.effectiveReady || prev.targetGroupRedeemReady);
+    const opEpoch = ++rolloutEpochRef.current;
     setRolloutBusy(true);
     setError(null);
     setTargetGroupRollout({
@@ -115,17 +127,20 @@ export function AdminPage({ onBack }: Props) {
       effectiveReady: nextReady ? prev.effectiveReady : false,
     });
     try {
-      const updated = await updateControlledNodeTargetGroupRollout({ ready: nextReady });
+      const updated = await runSerializedRolloutMutation(() => updateControlledNodeTargetGroupRollout({ ready: nextReady }));
       const nextStatus: ControlledNodeTargetGroupRolloutUpdate = {
         targetGroupRedeemReady: updated.targetGroupRedeemReady,
         effectiveReady: updated.effectiveReady,
         updatedAt: updated.updatedAt,
         activeGroupedTickets: updated.activeGroupedTickets,
       };
+      rolloutEpochRef.current += 1;
       setTargetGroupRollout(nextStatus);
       notifyControlledNodeTargetGroupRolloutChanged(nextStatus);
     } catch (err) {
-      setTargetGroupRollout(prev);
+      if (rolloutEpochRef.current === opEpoch) {
+        setTargetGroupRollout(prev);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       setError(`${t('admin.action_error')}: ${msg}`);
     } finally {
