@@ -13727,6 +13727,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <SessionPane
                 key={`${selectedServerId ?? ''}:${s.name}`}
                 serverId={selectedServerId ?? ''}
+                serverName={selectedServerInfo?.name}
+                onOpenRemoteDesktop={openRemoteDesktop}
                 onPendingQuestion={surfaceAskQuestionFromHistory}
                 onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(s.name, toolUseId, answer, eventId)}
                 session={paneSession}

@@ -83,6 +83,34 @@
       "machine_unresolved_failclosed": "This machine could not be resolved and was not sent."
     }
   },
+  "target_machine": {
+    "button_title": "Target Computer (default: Agent Node)",
+    "agent_badge": "Agent",
+    "menu_title": "Target Computer",
+    "this_computer": "This Computer",
+    "agent_node": "Agent Node",
+    "this_computer_agent_node": "This Computer · Agent Node",
+    "enable_this_computer": "Enable control for this computer",
+    "enabling": "Enabling…",
+    "different_server": "Local node linked to another server ({{origin}})",
+    "unsupported_platform": "One-click setup unavailable on this platform",
+    "pure_daemon_hint": "Agent host (no remote desktop)",
+    "agent_host_insert": "[Agent Host: {{name}}]",
+    "open_remote_desktop": "Remote Desktop",
+    "reset_to_agent": "Reset to Agent",
+    "other_machines": "Other Controlled Machines",
+    "error": {
+      "untrusted_origin": "Open a server first to enable control.",
+      "not_authenticated": "Sign in first before enabling control.",
+      "unsupported_platform": "One-click setup is not supported on this OS or architecture.",
+      "mint_failed": "Could not create an install ticket. Try again.",
+      "download_failed": "Could not download the installer from the server.",
+      "admin_required": "Administrator privileges are required to install.",
+      "elevation_declined": "Administrator authorization was canceled.",
+      "install_failed": "Installation failed. Try again or install manually.",
+      "in_flight": "Installation is already in progress."
+    }
+  },
   "common": {
     "cancel": "Cancel",
     "confirm": "Confirm",

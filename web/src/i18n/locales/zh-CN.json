@@ -83,6 +83,34 @@
       "machine_unresolved_failclosed": "无法解析该机器，未发送。"
     }
   },
+  "target_machine": {
+    "button_title": "目标电脑（默认：Agent 节点）",
+    "agent_badge": "Agent",
+    "menu_title": "目标电脑",
+    "this_computer": "这台电脑",
+    "agent_node": "Agent 节点",
+    "this_computer_agent_node": "这台电脑 · Agent 节点",
+    "enable_this_computer": "启用本机控制",
+    "enabling": "正在启用…",
+    "different_server": "本机节点已绑定到其他服务器（{{origin}}）",
+    "unsupported_platform": "当前平台不支持一键启用本机控制",
+    "pure_daemon_hint": "Agent 所在主机（无远程桌面）",
+    "agent_host_insert": "[Agent本机: {{name}}]",
+    "open_remote_desktop": "远程桌面",
+    "reset_to_agent": "切回 Agent",
+    "other_machines": "其他受控主机",
+    "error": {
+      "untrusted_origin": "请先打开一个服务器再启用本机控制。",
+      "not_authenticated": "请先登录后再启用本机控制。",
+      "unsupported_platform": "当前系统或架构不支持一键启用本机控制。",
+      "mint_failed": "无法创建安装凭据，请稍后重试。",
+      "download_failed": "无法从服务器下载安装脚本。",
+      "admin_required": "需要管理员权限才能安装。",
+      "elevation_declined": "已取消管理员授权。",
+      "install_failed": "安装失败，请重试或手动安装。",
+      "in_flight": "正在启用中，请稍候。"
+    }
+  },
   "common": {
     "cancel": "取消",
     "confirm": "确认",

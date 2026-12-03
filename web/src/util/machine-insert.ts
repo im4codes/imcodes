@@ -31,6 +31,17 @@ export function insertMachineMarkerAtCaret(nodeId: string, displayName?: string)
 }
 
 /**
+ * Insert plain text (such as a non-marker Agent host label) at the caret via
+ * `execCommand('insertText', ...)`.
+ */
+export function insertPlainTextAtCaret(text: string): boolean {
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function') {
+    return false;
+  }
+  return document.execCommand('insertText', false, text);
+}
+
+/**
  * Compute the compose-time machine resolution for `text` against `machines`.
  * Pure passthrough to the shared resolver: known unique `^^(name)` markers map
  * to their `serverId`; unknown/ambiguous names are skipped and left literal.

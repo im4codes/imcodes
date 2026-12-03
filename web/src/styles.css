@@ -886,6 +886,30 @@ html.native-ios-mac .chat-dl-btn {
 .shortcuts::-webkit-scrollbar { display: none; }
 .shortcuts-meta-scroll { display: contents; }
 .shortcuts-model { padding: 4px 8px 4px 0; flex-shrink: 0; position: relative; }
+.shortcuts-target-machine { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; position: relative; }
+.shortcut-btn-target-machine { display: inline-flex; align-items: center; gap: 4px; max-width: 150px; padding: 0 7px; font-size: 11px; color: #cbd5e1; }
+.shortcut-btn-target-machine.is-locked { border-color: rgba(56, 189, 248, 0.72); background: rgba(14, 116, 144, 0.28); color: #e0f2fe; font-weight: 600; }
+.shortcut-btn-target-machine-icon { flex-shrink: 0; line-height: 1; }
+.shortcut-btn-target-machine-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shortcut-btn-target-machine-clear { width: 18px; min-width: 18px; height: 22px; padding: 0; border-radius: 5px; border: 1px solid rgba(56, 189, 248, 0.45); background: rgba(14, 116, 144, 0.22); color: #bae6fd; font-size: 12px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.shortcut-btn-target-machine-clear:hover { background: rgba(56, 189, 248, 0.24); color: #f0f9ff; }
+.target-machine-dropdown { padding: 6px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.target-machine-menu-header { font-size: 11px; font-weight: 600; color: #94a3b8; padding: 2px 6px 4px; }
+.target-machine-section-label { font-size: 10px; font-weight: 600; color: #64748b; padding: 4px 6px 2px; text-transform: uppercase; letter-spacing: 0.04em; }
+.controls-machine-pinned { border-bottom: 1px solid rgba(148, 163, 184, 0.16); padding-bottom: 4px; margin-bottom: 2px; display: flex; flex-direction: column; gap: 2px; }
+.target-machine-row-wrap { display: flex; align-items: center; gap: 4px; }
+.target-machine-row { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; }
+.target-machine-row-main { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.target-machine-row-title { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; color: #e2e8f0; }
+.target-machine-row-sub { font-size: 10px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.target-machine-status-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+.target-machine-install-cta { font-size: 11px; color: #38bdf8; font-weight: 500; margin-top: 2px; }
+.target-machine-inline-install-btn { padding: 3px 6px; border-radius: 5px; border: 1px solid rgba(56, 189, 248, 0.45); background: rgba(14, 116, 144, 0.25); color: #7dd3fc; font-size: 10px; cursor: pointer; flex-shrink: 0; }
+.target-machine-install-error { font-size: 11px; color: #fca5a5; padding: 2px 6px; }
+.target-machine-row-check { flex-shrink: 0; font-size: 12px; color: #38bdf8; }
+.target-machine-rd-btn { width: 26px; min-width: 26px; height: 26px; border-radius: 6px; border: 1px solid rgba(148, 163, 184, 0.22); background: rgba(15, 23, 42, 0.55); color: #cbd5e1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 12px; }
+.target-machine-rd-btn:hover { border-color: rgba(56, 189, 248, 0.65); color: #e0f2fe; }
+.target-machine-empty { font-size: 11px; color: #64748b; padding: 8px 6px; text-align: center; }
 .shortcuts-model-supervision { position: relative; z-index: var(--toolbar-raised-control-z); display: inline-flex; align-items: center; gap: 4px; overflow: visible; }
 .supervision-heartbeat-badge {
   position: absolute;
@@ -3547,16 +3571,17 @@ html.native-ios-mac .chat-dl-btn {
      grow; the button just extends a few px above/below (overflow:visible
      above keeps it from being clipped). */
   .shortcut-btn-icon.shortcut-btn-stop {
-    min-width: 64px;
-    width: 64px;
-    padding-top: 8px;
-    padding-bottom: 8px;
-    margin-top: -5px;
-    margin-bottom: -5px;
-    font-size: 22px;
+    min-width: 48px;
+    width: 48px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+    margin-top: -4px;
+    margin-bottom: -4px;
+    font-size: 19px;
     line-height: 1;
     border-radius: 8px;
   }
+  .shortcut-btn-target-machine { max-width: 96px; padding: 0 5px; font-size: 10px; }
   .shortcuts-model { padding: 4px 4px 4px 0; }
   .shortcuts-model .shortcut-btn {
     max-width: 82px;

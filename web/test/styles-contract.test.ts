@@ -2486,4 +2486,13 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(220px,\s*38vh\)/);
     expect(cssWithoutComments).toMatch(/\.subcard \.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(160px,\s*35vh\)/);
   });
+
+  it('styles Target Machine shortcut compactly alongside a narrowed mobile stop button and renders upward dropdowns above composer', () => {
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-target-machine\s*\{[^}]*display:\s*inline-flex/);
+    expect(cssWithoutComments).toMatch(/\.target-machine-dropdown\s*\{[^}]*overflow-y:\s*auto/);
+    expect(cssWithoutComments).toMatch(/\.controls-machine-pinned\s*\{[^}]*display:\s*flex/);
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.shortcut-btn-icon\.shortcut-btn-stop\s*\{[^}]*min-width:\s*48px[^}]*width:\s*48px[^}]*font-size:\s*19px/);
+    expect(mobileBlocks).toMatch(/\.shortcut-btn-target-machine\s*\{[^}]*max-width:\s*96px[^}]*padding:\s*0 5px/);
+  });
 });

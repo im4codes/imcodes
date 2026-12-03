@@ -90,6 +90,7 @@ import {
   type ChatFileReferenceResolutionResult,
 } from './session-file-reference-resolver.js';
 import { normalizeChatFileReference } from '../../shared/chat-local-path.js';
+import { buildTargetMachinePreamble } from '../../shared/machine-reference.js';
 import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
@@ -6270,6 +6271,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     currentRecords: preferenceIngest.records,
   });
   const attachmentRetentionPreamble = buildAttachmentRetentionPreamble(displayText);
+  const targetMachinePreamble = buildTargetMachinePreamble(cmd.targetMachine);
+  const processAgentPreamble = mergeAgentMessagePreambles(targetMachinePreamble, attachmentRetentionPreamble);
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
     ? extractSessionSupervisionSnapshot(record?.transportConfig ?? null)
     : null;
@@ -6302,6 +6305,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   }
   const shouldTrackSupervisionTaskRun = supervisionRunRequested && supervisionPoolGate.ok;
   const agentMessagePreamble = mergeAgentMessagePreambles(
+    targetMachinePreamble,
     preferenceMessagePreamble,
     attachmentRetentionPreamble,
     shouldTrackSupervisionTaskRun && supervisionSnapshot
@@ -6811,7 +6815,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     await sendProcessSessionMessage(sessionName, finalText, attachments, {
       onTyped: () => authorityBinding.current?.typed(),
       originalText: displayText,
-      ...((attachmentRetentionPreamble && !isVerbatimRequested) ? { agentMessagePreamble: attachmentRetentionPreamble } : {}),
+      ...((processAgentPreamble && !isVerbatimRequested) ? { agentMessagePreamble: processAgentPreamble } : {}),
       commandId: effectiveId,
       isLegacy,
       ackAlreadySent: receiptAcked,

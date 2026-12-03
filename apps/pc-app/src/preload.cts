@@ -58,6 +58,12 @@ const TCP_TUNNEL_CHANNELS = {
   closedEvent: 'imcodes:pc-tcp-tunnel:closed',
 } as const;
 
+const LOCAL_NODE_CHANNELS = {
+  getStatus: 'imcodes:pc-local-node:get-status',
+  installThisComputer: 'imcodes:pc-local-node:install-this-computer',
+  changed: 'imcodes:pc-local-node:changed',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -189,6 +195,21 @@ if (isHttpContext) {
     },
   });
 
+  const localNodeBridge = Object.freeze({
+    getStatus: () => ipcRenderer.invoke(LOCAL_NODE_CHANNELS.getStatus),
+    installThisComputer: () => ipcRenderer.invoke(LOCAL_NODE_CHANNELS.installThisComputer),
+    onChanged: (listener: (status: unknown) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on(LOCAL_NODE_CHANNELS.changed, handler);
+      return () => {
+        ipcRenderer.removeListener(LOCAL_NODE_CHANNELS.changed, handler);
+      };
+    },
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -203,5 +224,6 @@ if (isHttpContext) {
     clipboard: clipboardBridge,
     auth: authBridge,
     localTunnel: localTunnelBridge,
+    localNode: localNodeBridge,
   }));
 }

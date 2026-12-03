@@ -9,20 +9,43 @@
  * machine; only the resolution hint travels out of band, and the server
  * re-validates each serverId against the owner's machines.
  */
-import { buildResolvedMachines, type MachineRef, type SendMachineResolution } from '@shared/machine-reference.js';
+import { isControlledNodeId } from '@shared/controlled-node-identity.js';
+import {
+  buildResolvedMachines,
+  sanitizeTargetMachineDisplayName,
+  type MachineRef,
+  type SendMachineResolution,
+  type SendTargetMachine,
+} from '@shared/machine-reference.js';
 
 export interface MachineSendExtra {
   resolvedMachines?: SendMachineResolution;
+  targetMachine?: SendTargetMachine;
   [k: string]: unknown;
 }
 
 /**
- * Build the `resolvedMachines` send-extra for `bodyText` against `machineList`.
- * Returns a spread-safe empty object when the body has no resolvable markers so
- * the field is omitted from the payload entirely (parity with `buildAliasSendExtra`).
+ * Build the `resolvedMachines` and optional `targetMachine` send-extra for
+ * `bodyText` against `machineList`.
+ * Returns a spread-safe empty object when the body has no resolvable markers
+ * and no non-default target machine is locked so ordinary sends stay byte-identical.
  */
-export function buildMachineSendExtra(bodyText: string, machineList: readonly MachineRef[]): MachineSendExtra {
+export function buildMachineSendExtra(
+  bodyText: string,
+  machineList: readonly MachineRef[],
+  targetMachine?: SendTargetMachine | null,
+): MachineSendExtra {
   const { resolvedMachines } = buildResolvedMachines(bodyText, machineList);
-  if (Object.keys(resolvedMachines).length === 0) return {};
-  return { resolvedMachines };
+  const out: MachineSendExtra = {};
+  if (Object.keys(resolvedMachines).length > 0) {
+    out.resolvedMachines = resolvedMachines;
+  }
+  if (targetMachine && isControlledNodeId(targetMachine.nodeId)) {
+    const cleanName = sanitizeTargetMachineDisplayName(targetMachine.displayName);
+    out.targetMachine = {
+      nodeId: targetMachine.nodeId,
+      ...(cleanName ? { displayName: cleanName } : {}),
+    };
+  }
+  return out;
 }

@@ -39,7 +39,16 @@ import {
   controlledNodeEndpointsPath,
   createRuntimeEndpointSelector,
 } from './server-endpoints.js';
-import { type ControlledNodeCredential, defaultCredentialPath, defaultStagedExecutablePath, persistCredential, readEnrollmentBlob } from './enrollment.js';
+import {
+  type ControlledNodeCredential,
+  defaultCredentialPath,
+  defaultPublicIdentityPath,
+  defaultStagedExecutablePath,
+  persistCredential,
+  persistPublicIdentity,
+  readEnrollmentBlob,
+} from './enrollment.js';
+import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { createControlledNodeIdAdopter } from './controlled-node-id-adoption.js';
 import { REMOTE_DESKTOP_LOCAL_MANAGEMENT, type RemoteDesktopLocalPermissionTarget } from '../../shared/remote-desktop-local-management.js';
 import { DESKTOP_SETUP_DEFAULT_RELAY_URL } from '../../shared/desktop-setup-auth.js';
@@ -402,6 +411,12 @@ async function main(): Promise<void> {
     credential = await setupDone;
   } else {
     credential = bootstrap.credential;
+  }
+
+  if (isControlledNodeId(credential.nodeId)) {
+    await persistPublicIdentity(credential, defaultPublicIdentityPath(defaultCredentialPath())).catch((err) => {
+      logger.warn({ err }, 'failed to persist controlled-node public identity');
+    });
   }
 
   // A failing health-signal write repeats every 15 s for as long as it fails: report it once an hour, not 5,760 times a day.

@@ -83,6 +83,34 @@
       "machine_unresolved_failclosed": "無法解析該機器，未傳送。"
     }
   },
+  "target_machine": {
+    "button_title": "目標電腦（預設：Agent 節點）",
+    "agent_badge": "Agent",
+    "menu_title": "目標電腦",
+    "this_computer": "這台電腦",
+    "agent_node": "Agent 節點",
+    "this_computer_agent_node": "這台電腦 · Agent 節點",
+    "enable_this_computer": "啟用本機控制",
+    "enabling": "正在啟用…",
+    "different_server": "本機節點已綁定到其他伺服器（{{origin}}）",
+    "unsupported_platform": "目前平台不支援一鍵啟用本機控制",
+    "pure_daemon_hint": "Agent 所在主機（無遠端桌面）",
+    "agent_host_insert": "[Agent本機: {{name}}]",
+    "open_remote_desktop": "遠端桌面",
+    "reset_to_agent": "切回 Agent",
+    "other_machines": "其他受控主機",
+    "error": {
+      "untrusted_origin": "請先開啟一個伺服器再啟用本機控制。",
+      "not_authenticated": "請先登入後再啟用本機控制。",
+      "unsupported_platform": "目前系統或架構不支援一鍵啟用本機控制。",
+      "mint_failed": "無法建立安裝憑證，請稍後重試。",
+      "download_failed": "無法從伺服器下載安裝腳本。",
+      "admin_required": "需要管理員權限才能安裝。",
+      "elevation_declined": "已取消管理員授權。",
+      "install_failed": "安裝失敗，請重試或手動安裝。",
+      "in_flight": "正在啟用中，請稍候。"
+    }
+  },
   "common": {
     "cancel": "取消",
     "confirm": "確認",

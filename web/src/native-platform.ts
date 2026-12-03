@@ -167,6 +167,37 @@ export interface PcAppLocalTunnelBridge {
   subscribeClosed?: (listener: (event: { tunnelId: string; reason?: string }) => void) => () => void;
 }
 
+export type PcAppLocalNodeInstallErrorCode =
+  | 'untrusted_origin'
+  | 'not_authenticated'
+  | 'unsupported_platform'
+  | 'mint_failed'
+  | 'download_failed'
+  | 'admin_required'
+  | 'elevation_declined'
+  | 'install_failed'
+  | 'in_flight';
+
+export interface PcAppLocalNodeStatus {
+  currentOrigin: string | null;
+  nodeId: string | null;
+  identityServerOrigin: string | null;
+  boundToDifferentServer: boolean;
+  localBoundServerId: string | null;
+  canInstallThisComputer: boolean;
+  installing: boolean;
+}
+
+export type PcAppLocalNodeInstallResult =
+  | { ok: true; nodeId: string | null; localBoundServerId: string | null }
+  | { ok: false; errorCode: PcAppLocalNodeInstallErrorCode };
+
+export interface PcAppLocalNodeBridge {
+  getStatus?: () => Promise<PcAppLocalNodeStatus>;
+  installThisComputer?: () => Promise<PcAppLocalNodeInstallResult>;
+  onChanged?: (listener: (status: PcAppLocalNodeStatus) => void) => () => void;
+}
+
 export interface PcAppBridge {
   platform?: string;
   isElectron?: boolean;
@@ -176,6 +207,7 @@ export interface PcAppBridge {
   clipboard?: PcAppClipboardBridge;
   auth?: PcAppAuthBridge;
   localTunnel?: PcAppLocalTunnelBridge;
+  localNode?: PcAppLocalNodeBridge;
   voice?: {
     isNativeSpeechSupported?: () => boolean;
     getPermissions?: () => Promise<PcAppVoicePermissions>;

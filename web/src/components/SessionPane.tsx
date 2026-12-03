@@ -44,6 +44,7 @@ import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
 import { usePendingTaskQuote, type PendingTaskQuotePayload } from '../hooks/usePendingTaskQuote.js';
 import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
+import type { MachineListItem } from '../api/machines.js';
 
 function isExecutionCloneTemplateLike(sub: { executionCloneKind?: string | null; parentRunId?: string | null }): boolean {
   return sub.executionCloneKind === EXECUTION_CLONE_KIND || typeof sub.parentRunId === 'string';
@@ -64,6 +65,8 @@ const IDLE_HISTORY_STATUS = {
 
 export interface SessionPaneProps {
   serverId: string;
+  serverName?: string | null;
+  onOpenRemoteDesktop?: (machine: MachineListItem) => void;
   /** Report the trailing pending ask.question (or null) so the app can
    *  re-surface it in the dedicated question dialog from history. */
   onPendingQuestion?: (sessionName: string, q: TrailingAskQuestion | null) => void;
@@ -172,6 +175,8 @@ export interface SessionPaneProps {
 
 export function SessionPane({
   serverId,
+  serverName,
+  onOpenRemoteDesktop,
   onPendingQuestion,
   onAskAnswer,
   session,
@@ -687,6 +692,8 @@ export function SessionPane({
           sessions={sessions}
           subSessions={subSessions}
           serverId={serverId}
+          serverName={serverName}
+          onOpenRemoteDesktop={onOpenRemoteDesktop}
           fileDropTargetRef={fileDropTargetRef}
           quotes={quotes}
           onRemoveQuote={removeQuote}

@@ -239,3 +239,39 @@ export function deriveDisplayName(hostname: string, os: string): string {
   const combined = o ? `${h} (${o})` : h;
   return combined.slice(0, MACHINE_DISPLAY_NAME_MAX);
 }
+
+/** Out-of-band selected target controlled node carried on `session.send`. */
+export interface SendTargetMachine {
+  nodeId: string;
+  displayName?: string;
+}
+
+/**
+ * Sanitize a target machine's display name for placement inside an XML
+ * attribute on a single line (strips control/bidi characters, newlines, quotes,
+ * and angle brackets).
+ */
+export function sanitizeTargetMachineDisplayName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = nfc(raw)
+    .replace(CONTROL_BIDI_GLOBAL_RE, '')
+    .replace(/[<>"\r\n]/g, '')
+    .trim();
+  if (!cleaned) return undefined;
+  return [...cleaned].slice(0, MACHINE_DISPLAY_NAME_MAX).join('');
+}
+
+/**
+ * Build the concise per-turn `<imcodes-target-machine>` agent preamble for a
+ * user-selected controlled node. Returns `undefined` if `raw` does not carry a
+ * valid canonical 10-digit controlled nodeId.
+ */
+export function buildTargetMachinePreamble(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const nodeId = typeof obj.nodeId === 'string' ? obj.nodeId.trim() : '';
+  if (!isControlledNodeId(nodeId)) return undefined;
+  const name = sanitizeTargetMachineDisplayName(obj.displayName);
+  const attrs = name ? `nodeId="${nodeId}" name="${name}"` : `nodeId="${nodeId}"`;
+  return `<imcodes-target-machine ${attrs}>User's selected "this/local computer" (may differ from daemon host). For actions/files/GUI on the user's PC, route via exec_remote/computer_use_call/send_file_to_machine/fetch_file_from_machine with machine="${nodeId}".</imcodes-target-machine>`;
+}

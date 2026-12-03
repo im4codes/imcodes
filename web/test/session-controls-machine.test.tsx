@@ -42,6 +42,7 @@ const groupedMachines: MachineListItem[] = [
 ];
 
 let activeMachines: MachineListItem[] = groupedMachines;
+let activeMachinesLoaded = true;
 
 vi.mock('../src/hooks/useMachines.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../src/hooks/useMachines.js')>();
@@ -50,7 +51,7 @@ vi.mock('../src/hooks/useMachines.js', async (importOriginal) => {
     useMachines: (query?: string) => ({
       machines: activeMachines,
       filtered: orig.filterMachines(activeMachines, query),
-      loaded: true,
+      loaded: activeMachinesLoaded,
       loading: false,
       error: null,
       stale: false,
@@ -70,7 +71,11 @@ const quickData: UseQuickDataResult = {
   removeSessionHistory: vi.fn(), clearHistory: vi.fn(), clearSessionHistory: vi.fn(),
 };
 
-function renderControls() {
+function renderControls(overrides?: {
+  activeSession?: Record<string, unknown>;
+  serverId?: string;
+  serverName?: string;
+}) {
   const onSend = vi.fn();
   const ws = {
     connected: true,
@@ -80,19 +85,30 @@ function renderControls() {
     sendInput: vi.fn(),
     onMessage: vi.fn(() => () => {}),
   } as any;
-  const { container } = render(
+  const activeSession = {
+    name: 'deck_app_brain',
+    project: 'app',
+    role: 'brain',
+    agentType: 'claude-code',
+    state: 'idle',
+    projectDir: '/work/app',
+    ...(overrides?.activeSession ?? {}),
+  };
+  const utils = render(
     <SessionControls
       ws={ws}
-      activeSession={{ name: 'deck_app_brain', project: 'app', role: 'brain', agentType: 'claude-code', state: 'idle', projectDir: '/work/app' } as any}
+      connected={true}
+      activeSession={activeSession as any}
       quickData={quickData}
-      serverId="srv1"
+      serverId={overrides?.serverId ?? 'srv1'}
+      serverName={overrides?.serverName}
       sessions={[]}
       subSessions={[]}
       onSend={onSend}
     />,
   );
-  const editor = container.querySelector('[role="textbox"]') as HTMLElement;
-  return { container, editor, onSend };
+  const editor = utils.container.querySelector('[role="textbox"]') as HTMLElement;
+  return { ...utils, ws, editor, onSend };
 }
 
 function typeInto(editor: HTMLElement, text: string) {
@@ -103,7 +119,10 @@ function typeInto(editor: HTMLElement, text: string) {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  sessionStorage.clear();
   activeMachines = groupedMachines;
+  activeMachinesLoaded = true;
+  delete (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
   vi.clearAllMocks();
 });
 
@@ -211,5 +230,205 @@ describe('SessionControls — inline ^ machine group tabs, arrow switching & mem
       expect(text).not.toContain('Ops Alpha');
     });
     expect(loadMachineGroup()).toBe('team-missing');
+  });
+});
+
+describe('Target Machine button & pinned entries', () => {
+  it('renders right next to stop on transport sessions, locks per-session selection without modifying composer text, sends/resets targetMachine, and hides on shell/script', async () => {
+    activeMachines = groupedMachines;
+    const { container, rerender, ws, editor } = renderControls({
+      activeSession: { runtimeType: 'transport' },
+      serverId: 'srv-host-1',
+      serverName: 'Host One',
+    });
+
+    const shortcutsRow = container.querySelector('.shortcuts-row')!;
+    const stopBtn = shortcutsRow.querySelector('.shortcut-btn-stop')!;
+    const targetWrap = shortcutsRow.querySelector('.shortcuts-target-machine')!;
+    expect(stopBtn.nextElementSibling).toBe(targetWrap);
+
+    editor.textContent = 'before lock';
+    fireEvent.input(editor);
+
+    const targetBtn = container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement;
+    fireEvent.click(targetBtn);
+
+    const menu = await waitFor(() => {
+      const el = document.body.querySelector('[data-testid="target-machine-menu"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    const labRow = Array.from(menu.querySelectorAll('.target-machine-row')).find((r) => r.textContent?.includes('Mine Box')) as HTMLButtonElement;
+    expect(labRow).toBeTruthy();
+    fireEvent.click(labRow);
+
+    expect(targetBtn.className).toContain('is-locked');
+    expect(targetBtn.textContent).toContain('Mine Box');
+    expect(editor.textContent).toBe('before lock');
+
+    // Sending includes targetMachine in session.send payload.
+    editor.textContent = 'check screen';
+    fireEvent.input(editor);
+    const sendBtn = container.querySelector('.controls-composer-trailing-actions .btn-primary, .btn-send') as HTMLButtonElement | null;
+    if (sendBtn) {
+      fireEvent.click(sendBtn);
+    } else {
+      fireEvent.keyDown(editor, { key: 'Enter' });
+    }
+    await waitFor(() => expect(ws.sendSessionCommandUrgent).toHaveBeenCalled());
+    expect(ws.sendSessionCommandUrgent).toHaveBeenCalledWith(
+      'send',
+      expect.objectContaining({
+        text: 'check screen',
+        targetMachine: { nodeId: '1000000001', displayName: 'Mine Box' },
+      }),
+    );
+
+    // Switching to another session does not leak the lock, and switching back restores it.
+    rerender(
+      <SessionControls
+        ws={ws}
+        connected={true}
+        activeSession={{ name: 'deck_app_w1', project: 'app', role: 'w1', agentType: 'codex', runtimeType: 'transport', state: 'idle', projectDir: '/work/app' } as any}
+        quickData={quickData}
+        serverId="srv-host-1"
+        serverName="Host One"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+    expect((container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement).className).not.toContain('is-locked');
+
+    rerender(
+      <SessionControls
+        ws={ws}
+        connected={true}
+        activeSession={{ name: 'deck_app_brain', project: 'app', role: 'brain', agentType: 'claude-code', runtimeType: 'transport', state: 'idle', projectDir: '/work/app' } as any}
+        quickData={quickData}
+        serverId="srv-host-1"
+        serverName="Host One"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+    expect((container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement).className).toContain('is-locked');
+
+    // Reset button clears targetMachine.
+    fireEvent.click(container.querySelector('[data-testid="target-machine-reset"]') as HTMLButtonElement);
+    expect((container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement).className).not.toContain('is-locked');
+
+    ws.sendSessionCommandUrgent.mockClear();
+    editor.textContent = 'back to default';
+    fireEvent.input(editor);
+    if (sendBtn) fireEvent.click(sendBtn);
+    else fireEvent.keyDown(editor, { key: 'Enter' });
+    await waitFor(() => expect(ws.sendSessionCommandUrgent).toHaveBeenCalled());
+    expect(ws.sendSessionCommandUrgent.mock.calls[0]![1]).not.toHaveProperty('targetMachine');
+
+    // Shell session never attaches targetMachine even if rendered cleanly.
+    rerender(
+      <SessionControls
+        ws={ws}
+        activeSession={{ name: 'deck_sub_sh1', project: 'app', role: 'w1', agentType: 'shell', state: 'idle', projectDir: '/work/app' } as any}
+        quickData={quickData}
+        serverId="srv-host-1"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+    expect(container.querySelector('[data-testid="target-machine-btn"]')).toBeNull();
+  });
+
+  it('auto-resets locked targetMachine when that machine disappears after list loads', async () => {
+    activeMachines = groupedMachines;
+    const { container, rerender, ws } = renderControls({ serverId: 'srv-host-1' });
+    fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement);
+    const menu = await waitFor(() => {
+      const el = document.body.querySelector('[data-testid="target-machine-menu"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const labRow = Array.from(menu.querySelectorAll('.target-machine-row')).find((r) => r.textContent?.includes('Mine Box')) as HTMLButtonElement;
+    expect(labRow).toBeTruthy();
+    fireEvent.click(labRow);
+    expect((container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement).className).toContain('is-locked');
+
+    activeMachines = groupedMachines.filter((m) => m.nodeId !== '1000000001');
+    activeMachinesLoaded = true;
+    rerender(
+      <SessionControls
+        ws={ws}
+        activeSession={{ name: 'deck_app_brain', project: 'app', role: 'brain', agentType: 'claude-code', state: 'idle', projectDir: '/work/app' } as any}
+        quickData={quickData}
+        serverId="srv-host-1"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect((container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement).className).not.toContain('is-locked');
+    });
+  });
+
+  it('triggers PC App localNode one-click install and locks newly installed nodeId, while pure daemon Agent Node inserts plain label in ^', async () => {
+    activeMachines = groupedMachines;
+    const installThisComputer = vi.fn(async () => {
+      activeMachines = [
+        ...groupedMachines,
+        { serverId: 'srv-local', nodeId: '5555555555', refName: 'this-pc', displayName: 'This Desktop', os: 'linux', online: true, execEnabled: true },
+      ];
+      return { ok: true as const, nodeId: '5555555555', localBoundServerId: null };
+    });
+    (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localNode: {
+        getStatus: async () => ({
+          currentOrigin: 'https://im.example',
+          nodeId: null,
+          identityServerOrigin: null,
+          boundToDifferentServer: false,
+          localBoundServerId: null,
+          canInstallThisComputer: true,
+          installing: false,
+        }),
+        installThisComputer,
+        onChanged: () => () => {},
+      },
+    };
+
+    const { container, editor } = renderControls({ serverId: 'srv-pure-daemon', serverName: 'Cloud Daemon' });
+    await waitFor(() => expect(container.querySelector('[data-testid="target-machine-btn"]')).not.toBeNull());
+
+    // Open Target Machine menu and click This Computer (needs install).
+    fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement);
+    const thisRow = await waitFor(() => {
+      const el = document.body.querySelector('[data-testid="target-machine-pinned-this_computer"]') as HTMLButtonElement | null;
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    fireEvent.click(thisRow);
+
+    await waitFor(() => expect(installThisComputer).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      const btn = container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement;
+      expect(btn.className).toContain('is-locked');
+    });
+
+    // Clicking pure-daemon Agent Node in `^` picker inserts plain text without forcing install.
+    execCommandMock.mockClear();
+    editor.focus();
+    typeInto(editor, '^');
+    const agentPinned = await waitFor(() => {
+      const agentBtn = container.querySelector('[data-testid="controls-machine-pinned-agent_node"]');
+      expect(agentBtn).toBeTruthy();
+      return agentBtn!;
+    });
+    fireEvent.mouseDown(agentPinned);
+    expect(execCommandMock).toHaveBeenCalledWith('insertText', false, 'target_machine.agent_host_insert');
   });
 });

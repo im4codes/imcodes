@@ -83,6 +83,34 @@
       "machine_unresolved_failclosed": "このマシンを解決できなかったため送信されませんでした。"
     }
   },
+  "target_machine": {
+    "button_title": "対象コンピュータ（デフォルト: Agent ノード）",
+    "agent_badge": "Agent",
+    "menu_title": "対象コンピュータ",
+    "this_computer": "このコンピュータ",
+    "agent_node": "Agent ノード",
+    "this_computer_agent_node": "このコンピュータ · Agent ノード",
+    "enable_this_computer": "このコンピュータの制御を有効化",
+    "enabling": "有効化中…",
+    "different_server": "ローカルノードは別のサーバーにリンクされています（{{origin}}）",
+    "unsupported_platform": "このプラットフォームではワンクリック設定を利用できません",
+    "pure_daemon_hint": "Agent ホスト（リモートデスクトップなし）",
+    "agent_host_insert": "[Agentホスト: {{name}}]",
+    "open_remote_desktop": "リモートデスクトップ",
+    "reset_to_agent": "Agent に戻す",
+    "other_machines": "その他の制御対象マシン",
+    "error": {
+      "untrusted_origin": "有効化する前にサーバーを開いてください。",
+      "not_authenticated": "有効化する前にサインインしてください。",
+      "unsupported_platform": "この OS またはアーキテクチャではワンクリック設定がサポートされていません。",
+      "mint_failed": "インストールチケットを作成できませんでした。もう一度お試しください。",
+      "download_failed": "サーバーからインストーラーをダウンロードできませんでした。",
+      "admin_required": "インストールには管理者権限が必要です。",
+      "elevation_declined": "管理者承認がキャンセルされました。",
+      "install_failed": "インストールに失敗しました。再試行するか手動でインストールしてください。",
+      "in_flight": "インストールは既に進行中です。"
+    }
+  },
   "common": {
     "cancel": "キャンセル",
     "confirm": "確認",

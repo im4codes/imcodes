@@ -83,6 +83,34 @@
       "machine_unresolved_failclosed": "No se pudo resolver esta máquina y no se envió."
     }
   },
+  "target_machine": {
+    "button_title": "Equipo de destino (predeterminado: nodo Agent)",
+    "agent_badge": "Agent",
+    "menu_title": "Equipo de destino",
+    "this_computer": "Este equipo",
+    "agent_node": "Nodo Agent",
+    "this_computer_agent_node": "Este equipo · Nodo Agent",
+    "enable_this_computer": "Habilitar control para este equipo",
+    "enabling": "Habilitando…",
+    "different_server": "Nodo local vinculado a otro servidor ({{origin}})",
+    "unsupported_platform": "La configuración en un clic no está disponible en esta plataforma",
+    "pure_daemon_hint": "Host de Agent (sin escritorio remoto)",
+    "agent_host_insert": "[Agent Host: {{name}}]",
+    "open_remote_desktop": "Escritorio remoto",
+    "reset_to_agent": "Volver a Agent",
+    "other_machines": "Otras máquinas controladas",
+    "error": {
+      "untrusted_origin": "Abre un servidor antes de habilitar el control.",
+      "not_authenticated": "Inicia sesión antes de habilitar el control.",
+      "unsupported_platform": "La configuración en un clic no es compatible con este SO o arquitectura.",
+      "mint_failed": "No se pudo crear un ticket de instalación. Inténtalo de nuevo.",
+      "download_failed": "No se pudo descargar el instalador desde el servidor.",
+      "admin_required": "Se requieren privilegios de administrador para instalar.",
+      "elevation_declined": "Se canceló la autorización de administrador.",
+      "install_failed": "Error en la instalación. Inténtalo de nuevo o instala manualmente.",
+      "in_flight": "La instalación ya está en curso."
+    }
+  },
   "common": {
     "cancel": "Cancelar",
     "confirm": "Confirmar",

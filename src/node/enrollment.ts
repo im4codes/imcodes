@@ -6,7 +6,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants as fsConstants, type Stats } from 'node:fs';
 import { chmod, chown, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import os from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, win32 as win32Path } from 'node:path';
 import {
   NODE_ROLE,
   ENROLLMENT_REDEEM_VERSION_V2,
@@ -24,7 +24,12 @@ import {
   type EnrollmentBlob,
   type EnrollmentTrailerRange,
 } from '../../shared/remote-exec.js';
-import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
+import {
+  CONTROLLED_NODE_PUBLIC_IDENTITY_FILE,
+  isControlledNodeId,
+  parseControlledNodePublicIdentity,
+  type ControlledNodePublicIdentity,
+} from '../../shared/controlled-node-identity.js';
 import { isControlledNodeArch } from '../../shared/controlled-node-artifacts.js';
 import { normalizeControlledNodeEndpointOrigin } from '../../shared/controlled-node-endpoints.js';
 import type { SourceArtifactIdentity } from './install-journal.js';
@@ -37,6 +42,8 @@ import {
   applyWindowsAclCommands,
   windowsCredentialDir,
   windowsExecutableFileAclCommands,
+  windowsPublicReadableDirAclCommands,
+  windowsPublicReadableFileAclCommands,
   windowsSecretFileAclCommands,
 } from './installer.js';
 
@@ -551,6 +558,45 @@ export function defaultPendingReenrollmentPath(credentialPath = defaultCredentia
   return join(dirname(credentialPath), 'pending-reenrollment.json');
 }
 
+export function defaultPublicIdentityPath(credentialPath = defaultCredentialPath()): string {
+  return join(dirname(credentialPath), CONTROLLED_NODE_PUBLIC_IDENTITY_FILE);
+}
+
+/**
+ * On macOS (`0700` credential dir) and Windows (SYSTEM/Admin-only credential dir),
+ * mirror `public-identity.json` into a sibling non-secret directory readable by
+ * unprivileged interactive desktop apps (PC App). Linux already uses `0755` for
+ * `/var/lib/imcodes-node`.
+ */
+export function defaultSystemPublicIdentityMirrorPath(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (platform === 'darwin') {
+    return `/Library/Application Support/imcodes/${CONTROLLED_NODE_PUBLIC_IDENTITY_FILE}`;
+  }
+  if (platform === 'win32') {
+    const base = env.ProgramData && env.ProgramData.trim() ? env.ProgramData.trim() : 'C:\\ProgramData';
+    return `${base}\\imcodes\\${CONTROLLED_NODE_PUBLIC_IDENTITY_FILE}`;
+  }
+  return null;
+}
+
+export function defaultPublicIdentityCandidatePaths(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const paths: string[] = [];
+  const mirror = defaultSystemPublicIdentityMirrorPath(platform, env);
+  if (mirror) paths.push(mirror);
+  const credPath = defaultCredentialPath(platform);
+  const alongside = platform === 'win32'
+    ? win32Path.join(win32Path.dirname(credPath), CONTROLLED_NODE_PUBLIC_IDENTITY_FILE)
+    : defaultPublicIdentityPath(credPath);
+  if (!paths.includes(alongside)) paths.push(alongside);
+  return paths;
+}
+
 export interface PendingReenrollmentStagedCandidate {
   path: string;
   sha256: string;
@@ -898,9 +944,105 @@ async function assertCredentialDirSecuredDefault(dir: string): Promise<void> {
   await _assertCredentialDirSecuredImpl!(dir);
 }
 
+async function writePublicIdentityFile(
+  path: string,
+  payload: ControlledNodePublicIdentity,
+  dirMode: number | undefined,
+  options: { applyPublicDirAclOnWin32?: boolean } = {},
+): Promise<void> {
+  await assertWritablePathIsNotSymlink(path, 'public_identity_path_is_symlink');
+  const dir = dirname(path);
+  await mkdir(dir, { recursive: true, mode: dirMode ?? 0o755 });
+  if (dirMode !== undefined) {
+    if (process.platform !== 'win32') {
+      await chmod(dir, dirMode);
+    } else if (options.applyPublicDirAclOnWin32) {
+      applyWindowsAclCommands(windowsPublicReadableDirAclCommands(dir));
+    }
+  }
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  const handle = await open(temp, 'w', 0o644);
+  try {
+    await handle.writeFile(`${JSON.stringify(payload)}\n`, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  if (process.platform !== 'win32') await chmod(temp, 0o644);
+  await rename(temp, path);
+  if (process.platform === 'win32') {
+    applyWindowsAclCommands(windowsPublicReadableFileAclCommands(path));
+  }
+  await fsyncParentDirectory(path);
+}
+
+/**
+ * Write non-sensitive `{ version: 1, nodeId, serverUrl }` metadata (never any
+ * secret) atomically so unprivileged desktop apps can identify this computer.
+ */
+export async function persistPublicIdentity(
+  credential: Pick<ControlledNodeCredential, 'nodeId' | 'serverUrl'>,
+  path = defaultPublicIdentityPath(),
+): Promise<void> {
+  const payload = parseControlledNodePublicIdentity({
+    version: 1,
+    nodeId: credential.nodeId,
+    serverUrl: credential.serverUrl,
+  });
+  if (!payload) {
+    await removePublicIdentity(path);
+    return;
+  }
+  await writePublicIdentityFile(path, payload, undefined);
+
+  if (path === defaultPublicIdentityPath()) {
+    const mirrorPath = defaultSystemPublicIdentityMirrorPath();
+    if (mirrorPath) {
+      await writePublicIdentityFile(mirrorPath, payload, 0o755, { applyPublicDirAclOnWin32: true }).catch(() => {});
+    }
+  }
+}
+
+export async function removePublicIdentity(path = defaultPublicIdentityPath()): Promise<void> {
+  const unlinkSafe = async (targetPath: string) => {
+    try {
+      await assertWritablePathIsNotSymlink(targetPath, 'public_identity_path_is_symlink');
+      await unlink(targetPath);
+    } catch (error) {
+      if (isNotFoundError(error)) return;
+      throw error;
+    }
+  };
+  await unlinkSafe(path);
+  if (path === defaultPublicIdentityPath()) {
+    const mirrorPath = defaultSystemPublicIdentityMirrorPath();
+    if (mirrorPath) {
+      await unlinkSafe(mirrorPath).catch(() => {});
+    }
+  }
+}
+
+export async function readPublicIdentity(
+  path = defaultPublicIdentityPath(),
+): Promise<ControlledNodePublicIdentity | null> {
+  try {
+    const st = await lstat(path);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 4096) return null;
+    const raw = JSON.parse(await readFile(path, 'utf8')) as unknown;
+    return parseControlledNodePublicIdentity(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function persistCredential(credential: ControlledNodeCredential, path = defaultCredentialPath()): Promise<void> {
   await assertWritablePathIsNotSymlink(path, 'credential_path_is_symlink');
   await writeProtectedJson(path, credential);
+  if (isControlledNodeId(credential.nodeId)) {
+    await persistPublicIdentity(credential, defaultPublicIdentityPath(path));
+  } else {
+    await removePublicIdentity(defaultPublicIdentityPath(path));
+  }
 }
 
 export function buildEnrollRedeemV2Request(

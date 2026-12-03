@@ -83,6 +83,34 @@
       "machine_unresolved_failclosed": "Не удалось определить эту машину, сообщение не отправлено."
     }
   },
+  "target_machine": {
+    "button_title": "Целевой компьютер (по умолчанию: узел Agent)",
+    "agent_badge": "Agent",
+    "menu_title": "Целевой компьютер",
+    "this_computer": "Этот компьютер",
+    "agent_node": "Узел Agent",
+    "this_computer_agent_node": "Этот компьютер · Узел Agent",
+    "enable_this_computer": "Включить управление этим компьютером",
+    "enabling": "Включение…",
+    "different_server": "Локальный узел привязан к другому серверу ({{origin}})",
+    "unsupported_platform": "Настройка в один клик недоступна на этой платформе",
+    "pure_daemon_hint": "Хост Agent (без удалённого рабочего стола)",
+    "agent_host_insert": "[Agent Host: {{name}}]",
+    "open_remote_desktop": "Удалённый рабочий стол",
+    "reset_to_agent": "Сбросить на Agent",
+    "other_machines": "Другие управляемые машины",
+    "error": {
+      "untrusted_origin": "Сначала откройте сервер перед включением управления.",
+      "not_authenticated": "Сначала войдите в систему перед включением управления.",
+      "unsupported_platform": "Настройка в один клик не поддерживается на этой ОС или архитектуре.",
+      "mint_failed": "Не удалось создать токен установки. Повторите попытку.",
+      "download_failed": "Не удалось загрузить установщик с сервера.",
+      "admin_required": "Для установки требуются права администратора.",
+      "elevation_declined": "Авторизация администратора отменена.",
+      "install_failed": "Ошибка установки. Повторите попытку или установите вручную.",
+      "in_flight": "Установка уже выполняется."
+    }
+  },
   "common": {
     "cancel": "Отмена",
     "confirm": "Подтвердить",
