@@ -388,4 +388,68 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
       expect(capClose).toHaveBeenCalledWith({ tunnelId: 'cap-race-2' });
     });
   });
+
+  it('shows error on native app_backgrounded rejection and recovers when reopened in foreground', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          ticket: 't-bg-1',
+          serverId: 'srv-bg',
+          port: 3000,
+          wsPath: '/api/server/srv-bg/tcp-tunnel',
+          expiresAt: Date.now() + 60_000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    let callSeq = 0;
+    const capOpen = vi.fn(async () => {
+      callSeq += 1;
+      if (callSeq === 1) {
+        throw new Error('App is in background');
+      }
+      return { tunnelId: 'cap-fg-1', localPort: 54567 };
+    });
+    const capClose = vi.fn(async () => {});
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'LocalTcpTunnel',
+      Plugins: {
+        LocalTcpTunnel: {
+          open: capOpen,
+          close: capClose,
+          addListener: vi.fn(async () => ({ remove: async () => {} })),
+        },
+      },
+    };
+
+    const { configure } = await import('../src/api.js');
+    configure('https://app.im.codes');
+    const { LocalWebPreviewPanel } = await import('../src/components/LocalWebPreviewPanel.js');
+    const { container, getByText, unmount } = render(
+      h(LocalWebPreviewPanel as never, { serverId: 'srv-bg', port: 3000, path: '/' }),
+    );
+
+    await waitFor(() => {
+      expect(capOpen).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain('App is in background');
+    });
+    expect(container.querySelector('iframe')).toBeNull();
+
+    // Returning to foreground and refreshing opens a fresh tunnel
+    fireEvent.click(getByText('localWebPreview.refresh'));
+    await waitFor(() => {
+      expect(capOpen).toHaveBeenCalledTimes(2);
+      expect((container.querySelector('iframe') as HTMLIFrameElement | null)?.src).toBe('http://127.0.0.1:54567/');
+    });
+
+    unmount();
+    await waitFor(() => {
+      expect(capClose).toHaveBeenCalledWith({ tunnelId: 'cap-fg-1' });
+    });
+  });
 });

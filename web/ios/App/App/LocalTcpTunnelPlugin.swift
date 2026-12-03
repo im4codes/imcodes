@@ -23,24 +23,46 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
     private let lock = NSLock()
     private var tunnels: [String: LocalTcpTunnelSession] = [:]
     private var destroyed = false
+    private var isBackgrounded = false
     private var terminateObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
 
     public override func load() {
         super.load()
+        if Thread.isMainThread && UIApplication.shared.applicationState == .background {
+            lock.lock()
+            isBackgrounded = true
+            lock.unlock()
+        }
         terminateObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.closeAllInternal(reason: "app_terminating", notifyUnexpected: false)
+            self?.handleAppTerminating()
         }
         backgroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.closeAllInternal(reason: "app_backgrounded", notifyUnexpected: true)
+            self?.handleDidEnterBackground()
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleWillEnterForeground()
+        }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleWillEnterForeground()
         }
     }
 
@@ -51,10 +73,33 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
         if let observer = backgroundObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = foregroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = activeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         lock.lock()
         destroyed = true
         lock.unlock()
         closeAllInternal(reason: "plugin_deinit", notifyUnexpected: false)
+    }
+
+    private func handleAppTerminating() {
+        lock.lock()
+        destroyed = true
+        lock.unlock()
+        closeAllInternal(reason: "app_terminating", notifyUnexpected: false)
+    }
+
+    private func handleDidEnterBackground() {
+        closeAllInternal(reason: "app_backgrounded", notifyUnexpected: true, markBackgrounded: true)
+    }
+
+    private func handleWillEnterForeground() {
+        lock.lock()
+        isBackgrounded = false
+        lock.unlock()
     }
 
     @objc func open(_ call: CAPPluginCall) {
@@ -71,6 +116,11 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
         if destroyed {
             lock.unlock()
             call.reject("Plugin destroyed", "plugin_destroyed")
+            return
+        }
+        if isBackgrounded {
+            lock.unlock()
+            call.reject("App is in background", "app_backgrounded")
             return
         }
         if tunnels.count >= Self.maxTunnels {
@@ -97,15 +147,17 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 self.lock.lock()
                 let isDestroyed = self.destroyed
+                let isBg = self.isBackgrounded
                 let stillTracked = self.tunnels[tunnelId] === session
-                if isDestroyed && stillTracked {
+                if (isDestroyed || isBg) && stillTracked {
                     self.tunnels.removeValue(forKey: tunnelId)
                 }
                 self.lock.unlock()
 
-                if isDestroyed || !stillTracked || session.isClosed {
-                    session.close(reason: "tunnel_aborted", notifyUnexpected: false)
-                    call.reject("Tunnel aborted", "tunnel_aborted")
+                if isDestroyed || isBg || !stillTracked || session.isClosed {
+                    let abortReason = isBg ? "app_backgrounded" : "tunnel_aborted"
+                    session.close(reason: abortReason, notifyUnexpected: false)
+                    call.reject(isBg ? "App is in background" : "Tunnel aborted", abortReason)
                     return
                 }
 
@@ -152,8 +204,16 @@ public class LocalTcpTunnelPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func closeAllInternal(reason: String, notifyUnexpected: Bool, completion: (() -> Void)? = nil) {
+    private func closeAllInternal(
+        reason: String,
+        notifyUnexpected: Bool,
+        markBackgrounded: Bool = false,
+        completion: (() -> Void)? = nil
+    ) {
         lock.lock()
+        if markBackgrounded {
+            isBackgrounded = true
+        }
         let snapshot = Array(tunnels.values)
         tunnels.removeAll()
         lock.unlock()
