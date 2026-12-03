@@ -728,6 +728,7 @@ describe('auth nonce exchange API', () => {
       id: 'sub-existing',
       sessionName: 'deck_sub_sub-existing',
       reused: true,
+      startDisposition: 'reused',
       subSession: {
         id: 'sub-existing',
         server_id: 'srv-1',
@@ -768,6 +769,7 @@ describe('auth nonce exchange API', () => {
       id: 'sub-existing',
       sessionName: 'deck_sub_sub-existing',
       reused: true,
+      startDisposition: 'reused',
       subSession: { id: 'sub-existing', type: 'codex-sdk' },
     });
   });

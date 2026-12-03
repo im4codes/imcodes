@@ -36,6 +36,28 @@ type SubSessionRouteContext = Context<{ Bindings: Env; Variables: { userId: stri
 type SubSessionRow = Awaited<ReturnType<typeof getSubSessionsByServer>>[number];
 
 const autoBootstrapLocks = new Map<string, Promise<unknown>>();
+const AUTO_BOOTSTRAP_PENDING_TTL_MS = 5 * 60 * 1000;
+const unstartedAutoBootstrapIds = new Map<string, number>();
+
+function markAutoBootstrapPendingStart(id: string): void {
+  const now = Date.now();
+  if (unstartedAutoBootstrapIds.size > 500) {
+    for (const [key, ts] of unstartedAutoBootstrapIds) {
+      if (now - ts > AUTO_BOOTSTRAP_PENDING_TTL_MS) unstartedAutoBootstrapIds.delete(key);
+    }
+  }
+  unstartedAutoBootstrapIds.set(id, now);
+}
+
+function isAutoBootstrapPendingStart(id: string): boolean {
+  const ts = unstartedAutoBootstrapIds.get(id);
+  if (ts === undefined) return false;
+  if (Date.now() - ts > AUTO_BOOTSTRAP_PENDING_TTL_MS) {
+    unstartedAutoBootstrapIds.delete(id);
+    return false;
+  }
+  return true;
+}
 
 async function withAutoBootstrapLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
   const prev = autoBootstrapLocks.get(lockKey) ?? Promise.resolve();
@@ -293,7 +315,7 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
     return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
   }
 
-  const createAndRespond = async () => {
+  const createAndRespond = async (autoBootstrap: boolean) => {
     const sub = await createSubSession(
       c.env.DB,
       id,
@@ -313,9 +335,39 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
       body.effort ?? null,
       body.transport_config ?? null,
     );
-    WsBridge.get(serverId).invalidateSessionAgentTypeCache?.(sessionName);
+    const bridge = WsBridge.get(serverId);
+    bridge.invalidateSessionAgentTypeCache?.(sessionName);
 
-    return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
+    if (!autoBootstrap) {
+      return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
+    }
+
+    let delivered = false;
+    if (typeof bridge.sendToDaemon === 'function') {
+      try {
+        delivered = bridge.sendToDaemon(JSON.stringify({
+          type: 'subsession.start',
+          id: sub.id,
+          sessionType: sub.type,
+          ...(sub.shell_bin ? { shellBin: sub.shell_bin } : {}),
+          ...(sub.cwd ? { cwd: sub.cwd } : {}),
+          ...(sub.cc_session_id ? { ccSessionId: sub.cc_session_id } : {}),
+          ...(sub.parent_session ? { parentSession: sub.parent_session } : {}),
+        })) === true;
+      } catch (err) {
+        logger.warn({ serverId, id: sub.id, err }, 'Failed to dispatch auto-bootstrap subsession.start via WsBridge');
+      }
+    }
+    if (!delivered) {
+      markAutoBootstrapPendingStart(sub.id);
+    }
+
+    return c.json({
+      id: sub.id,
+      sessionName,
+      subSession: sub,
+      startDisposition: delivered ? 'dispatched' : 'pending',
+    }, 201);
   };
 
   if (body.auto_bootstrap === true && body.type === 'shell' && effectiveParentSession) {
@@ -329,13 +381,14 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
           sessionName: `deck_sub_${existing.id}`,
           subSession: existing,
           reused: true,
+          startDisposition: isAutoBootstrapPendingStart(existing.id) ? 'pending' : 'reused',
         }, 200);
       }
-      return createAndRespond();
+      return createAndRespond(true);
     });
   }
 
-  return createAndRespond();
+  return createAndRespond(false);
 });
 
 /** PATCH /api/server/:id/sub-sessions/reorder — set sort_order for all sub-sessions (must be before :subId route) */
@@ -609,6 +662,7 @@ subSessionRoutes.delete('/:id/sub-sessions/:subId', async (c) => {
   if (role !== 'owner' && role !== 'admin') return c.json({ error: 'forbidden' }, 403);
 
   await deleteSubSession(c.env.DB, subId, serverId);
+  unstartedAutoBootstrapIds.delete(subId);
   const bridge = WsBridge.get(serverId);
   bridge.invalidateSessionAgentTypeCache?.(`deck_sub_${subId}`);
   void bridge.revalidateShareSocketsForTarget({ kind: 'subsession', serverId, subSessionId: subId });

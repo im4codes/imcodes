@@ -478,6 +478,7 @@ describe('sub-session routes', () => {
     const { getSubSessionsByServer } = await import('../src/db/queries.js');
     const dbRows: any[] = [];
     vi.mocked(getSubSessionsByServer).mockImplementation(async () => [...dbRows]);
+    sendToDaemonMock.mockReturnValue(true);
     createSubSessionMock.mockImplementation(async (_db, id, serverId, type, shellBin, cwd, label, ccId, gemId, parentSession) => {
       await new Promise((resolve) => setTimeout(resolve, 25));
       const row = {
@@ -525,10 +526,91 @@ describe('sub-session routes', () => {
     const bodies = await Promise.all(responses.map((r) => r.json() as Promise<any>));
 
     expect(createSubSessionMock).toHaveBeenCalledTimes(1);
+    expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
+    const createdId = bodies[0]!.id;
+    expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toEqual({
+      type: 'subsession.start',
+      id: createdId,
+      sessionType: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_prod_brain',
+    });
     expect(statuses).toEqual([200, 200, 200, 200, 201]);
     expect(new Set(bodies.map((b) => b.id)).size).toBe(1);
-    expect(bodies.filter((b) => b.reused === true)).toHaveLength(4);
+    expect(bodies.filter((b) => b.startDisposition === 'dispatched')).toHaveLength(1);
+    expect(bodies.filter((b) => b.reused === true && b.startDisposition === 'reused')).toHaveLength(4);
     expect(dbRows).toHaveLength(1);
+  });
+
+  it('POST /sub-sessions with auto_bootstrap=true marks startDisposition=pending when bridge sendToDaemon does not deliver so concurrent reused callers can recover the same ID without a second DB row', async () => {
+    const { getSubSessionsByServer } = await import('../src/db/queries.js');
+    const dbRows: any[] = [];
+    vi.mocked(getSubSessionsByServer).mockImplementation(async () => [...dbRows]);
+    sendToDaemonMock.mockReturnValue(false);
+    createSubSessionMock.mockImplementation(async (_db, id, serverId, type, shellBin, cwd, label, ccId, gemId, parentSession) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const row = {
+        id,
+        server_id: serverId,
+        type,
+        shell_bin: shellBin ?? null,
+        cwd: cwd ?? null,
+        label: label ?? null,
+        closed_at: null,
+        cc_session_id: ccId ?? null,
+        gemini_session_id: gemId ?? null,
+        parent_session: parentSession ?? null,
+        sort_order: null,
+        runtime_type: 'process',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+        cc_preset_id: null,
+        requested_model: null,
+        active_model: null,
+        effort: null,
+        transport_config: {},
+      };
+      dbRows.push(row);
+      return row;
+    });
+
+    const [res1, res2] = await Promise.all([
+      app.request('/api/server/srv1/sub-sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'shell',
+          shellBin: '/bin/bash',
+          label: 'Sh1',
+          parent_session: 'deck_pending_brain',
+          auto_bootstrap: true,
+        }),
+      }),
+      app.request('/api/server/srv1/sub-sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'shell',
+          shellBin: '/bin/bash',
+          label: 'Sh1',
+          parent_session: 'deck_pending_brain',
+          auto_bootstrap: true,
+        }),
+      }),
+    ]);
+
+    const body1 = await res1.json() as any;
+    const body2 = await res2.json() as any;
+    expect(createSubSessionMock).toHaveBeenCalledTimes(1);
+    expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
+    expect([res1.status, res2.status].sort()).toEqual([200, 201]);
+    expect(body1.id).toBe(body2.id);
+    expect(body1.startDisposition).toBe('pending');
+    expect(body2.startDisposition).toBe('pending');
+    expect(body2.reused).toBe(true);
   });
 
   it('POST /sub-sessions with auto_bootstrap=true returns existing open non-shell or nested sub-session without creating a shell, while closed rows do not block', async () => {

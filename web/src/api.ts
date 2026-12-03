@@ -2345,6 +2345,8 @@ export async function listSubSessions(serverId: string): Promise<SubSessionData[
   }));
 }
 
+export type AutoBootstrapStartDisposition = 'dispatched' | 'pending' | 'reused';
+
 export async function createSubSession(
   serverId: string,
   body: {
@@ -2363,9 +2365,20 @@ export async function createSubSession(
     incognito?: boolean;
     autoBootstrap?: boolean;
   },
-): Promise<{ id: string; sessionName: string; subSession: SubSessionData; reused?: boolean }> {
+): Promise<{
+  id: string;
+  sessionName: string;
+  subSession: SubSessionData;
+  reused?: boolean;
+  startDisposition?: AutoBootstrapStartDisposition;
+}> {
   const { autoBootstrap, ...wireBody } = body;
-  const res = await apiFetch<{ id: string; sessionName: string; reused?: boolean; subSession: {
+  const res = await apiFetch<{
+    id: string;
+    sessionName: string;
+    reused?: boolean;
+    startDisposition?: AutoBootstrapStartDisposition;
+    subSession: {
     id: string; server_id: string; type: string; shell_bin: string | null;
     runtime_type: 'process' | 'transport' | null; provider_id: string | null; provider_session_id: string | null;
     cwd: string | null; label: string | null; closed_at: number | null;
@@ -2393,6 +2406,7 @@ export async function createSubSession(
     id: res.id,
     sessionName: res.sessionName,
     ...(res.reused === true ? { reused: true } : {}),
+    ...(res.startDisposition ? { startDisposition: res.startDisposition } : {}),
     subSession: {
       id: s.id, serverId: s.server_id, type: s.type,
       runtimeType: s.runtime_type, providerId: s.provider_id, providerSessionId: s.provider_session_id,

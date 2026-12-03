@@ -1,6 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
+import { useEffect, useRef } from 'preact/hooks';
 import { render, cleanup, waitFor, act } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useSubSessions } from '../src/hooks/useSubSessions.js';
@@ -568,5 +569,322 @@ describe('useSubSessions rebuild gating', () => {
     expect(createSubSessionMock).toHaveBeenLastCalledWith('srv1', expect.not.objectContaining({ autoBootstrap: true }));
     expect(ws.subSessionStart).toHaveBeenCalledTimes(1);
     expect(ws.subSessionStart).toHaveBeenCalledWith('sh10', 'shell', '/bin/bash', undefined, undefined, 'deck_srv1_brain');
+  });
+
+  it('prevents disconnected old listSubSessions responses and reconnect/share-exit first-render lag from authorizing auto-create', async () => {
+    const ws = { subSessionRebuildAll: vi.fn(), subSessionStart: vi.fn(), send: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const autoBootstrapCalls: Array<{ serverId: string; session: string }> = [];
+
+    const firstLoad = deferred<any[]>();
+    listSubSessions.mockReturnValueOnce(firstLoad.promise);
+
+    let state!: ReturnType<typeof useSubSessions>;
+    function AutoShellConsumerHarness(props: { serverId: string | null; connected: boolean; activeSession: string | null; disableHttpLoad: boolean }) {
+      state = useSubSessions(props.serverId, ws, props.connected, props.activeSession, props.disableHttpLoad);
+      const handledKeyRef = useRef<string | null>(null);
+      useEffect(() => {
+        if (props.disableHttpLoad) return;
+        if (!props.serverId || !props.activeSession || !props.connected) return;
+        if (state.loadedServerId !== props.serverId || state.authoritativeLoadedServerId !== props.serverId) return;
+        const key = `${props.serverId}\0${props.activeSession}`;
+        if (handledKeyRef.current === key) return;
+        handledKeyRef.current = key;
+        if (state.visibleSubSessions.length > 0) return;
+        autoBootstrapCalls.push({ serverId: props.serverId, session: props.activeSession });
+      }, [
+        props.serverId,
+        props.connected,
+        props.activeSession,
+        props.disableHttpLoad,
+        state.loadedServerId,
+        state.authoritativeLoadedServerId,
+        state.visibleSubSessions.length,
+      ]);
+      return null;
+    }
+
+    // 1. Initial load is in-flight when connection drops
+    const view = render(
+      <AutoShellConsumerHarness serverId="srv1" connected={true} activeSession="deck_srv1_brain" disableHttpLoad={false} />,
+    );
+    view.rerender(
+      <AutoShellConsumerHarness serverId="srv1" connected={false} activeSession="deck_srv1_brain" disableHttpLoad={false} />,
+    );
+
+    // 2. Pre-disconnect request resolves with [] WHILE disconnected: must be ignored
+    await act(async () => {
+      firstLoad.resolve([]);
+      await Promise.resolve();
+    });
+    expect(state.authoritativeLoadedServerId).toBeNull();
+    expect(autoBootstrapCalls).toEqual([]);
+
+    // 3. Reconnect while the fresh post-reconnect listSubSessions is still pending:
+    // even on the first reconnect frame, auto-create must NOT fire.
+    const reconnectLoad = deferred<any[]>();
+    listSubSessions.mockReturnValueOnce(reconnectLoad.promise);
+    view.rerender(
+      <AutoShellConsumerHarness serverId="srv1" connected={true} activeSession="deck_srv1_brain" disableHttpLoad={false} />,
+    );
+    expect(state.authoritativeLoadedServerId).toBeNull();
+    expect(autoBootstrapCalls).toEqual([]);
+
+    // Reconnect list resolves with an existing shell -> still zero auto-create
+    const existingShell = {
+      id: 'srv1-sh1',
+      serverId: 'srv1',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      cwd: null,
+      label: 'Sh1',
+      parentSession: 'deck_srv1_brain',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    await act(async () => {
+      reconnectLoad.resolve([existingShell]);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srv1'));
+    expect(autoBootstrapCalls).toEqual([]);
+
+    // 4. Enter share mode (disableHttpLoad=true) with hydrateShared([]), then exit share mode back to owned srv1:
+    // on the first exit-share frame, auto-create must NOT fire before fresh owned listSubSessions resolves.
+    act(() => {
+      state.hydrateShared('srv1', []);
+      view.rerender(
+        <AutoShellConsumerHarness serverId="srv1" connected={true} activeSession="deck_srv1_brain" disableHttpLoad={true} />,
+      );
+    });
+    expect(autoBootstrapCalls).toEqual([]);
+
+    const exitShareLoad = deferred<any[]>();
+    listSubSessions.mockReturnValueOnce(exitShareLoad.promise);
+    view.rerender(
+      <AutoShellConsumerHarness serverId="srv1" connected={true} activeSession="deck_srv1_brain" disableHttpLoad={false} />,
+    );
+    expect(state.authoritativeLoadedServerId).toBeNull();
+    expect(autoBootstrapCalls).toEqual([]);
+
+    await act(async () => {
+      exitShareLoad.resolve([existingShell]);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srv1'));
+    expect(autoBootstrapCalls).toEqual([]);
+  });
+
+  it('isolates in-flight 201 and 200 reused create() responses across A->B server switches so B is never polluted and still creates its own shell', async () => {
+    const ws = { subSessionRebuildAll: vi.fn(), subSessionStart: vi.fn(), send: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    listSubSessions.mockResolvedValue([]);
+
+    let state!: ReturnType<typeof useSubSessions>;
+    function Harness(props: { serverId: string; activeSession: string }) {
+      state = useSubSessions(props.serverId, ws, true, props.activeSession, false);
+      return null;
+    }
+
+    const view = render(<Harness serverId="srvA" activeSession="deck_shared_name" />);
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srvA'));
+
+    const srvAFreshDeferred = deferred<any>();
+    createSubSessionMock.mockReturnValueOnce(srvAFreshDeferred.promise);
+    let pendingCreateA!: Promise<any>;
+    act(() => {
+      pendingCreateA = state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+    });
+
+    // Switch to srvB BEFORE srvA create resolves (using identical activeSession name)
+    view.rerender(<Harness serverId="srvB" activeSession="deck_shared_name" />);
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srvB'));
+    expect(state.visibleSubSessions).toEqual([]);
+
+    // Resolve delayed srvA 201 response -> must NOT pollute srvB or call ws.subSessionStart on srvB
+    await act(async () => {
+      srvAFreshDeferred.resolve({
+        id: 'a-201',
+        sessionName: 'deck_sub_a-201',
+        startDisposition: 'pending',
+        subSession: {
+          id: 'a-201',
+          serverId: 'srvA',
+          type: 'shell',
+          shellBin: '/bin/bash',
+          cwd: null,
+          label: 'Sh1',
+          closedAt: null,
+          parentSession: 'deck_shared_name',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      });
+      await pendingCreateA;
+    });
+    expect(state.subSessions).toEqual([]);
+    expect(state.visibleSubSessions).toEqual([]);
+    expect(ws.subSessionStart).not.toHaveBeenCalled();
+
+    // Also verify delayed srvA 200 reused response resolving on srvB does NOT pollute srvB
+    view.rerender(<Harness serverId="srvA" activeSession="deck_shared_name" />);
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srvA'));
+    const srvAReusedDeferred = deferred<any>();
+    createSubSessionMock.mockReturnValueOnce(srvAReusedDeferred.promise);
+    let pendingReusedA!: Promise<any>;
+    act(() => {
+      pendingReusedA = state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+    });
+
+    view.rerender(<Harness serverId="srvB" activeSession="deck_shared_name" />);
+    await waitFor(() => expect(state.authoritativeLoadedServerId).toBe('srvB'));
+
+    await act(async () => {
+      srvAReusedDeferred.resolve({
+        id: 'a-reused',
+        sessionName: 'deck_sub_a-reused',
+        reused: true,
+        startDisposition: 'pending',
+        subSession: {
+          id: 'a-reused',
+          serverId: 'srvA',
+          type: 'shell',
+          shellBin: '/bin/bash',
+          cwd: null,
+          label: 'Sh1',
+          closedAt: null,
+          parentSession: 'deck_shared_name',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      });
+      await pendingReusedA;
+    });
+    expect(state.subSessions).toEqual([]);
+    expect(state.visibleSubSessions).toEqual([]);
+
+    // srvB must still be able to auto-create its own shell cleanly
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'b-201',
+      sessionName: 'deck_sub_b-201',
+      startDisposition: 'dispatched',
+      subSession: {
+        id: 'b-201',
+        serverId: 'srvB',
+        type: 'shell',
+        shellBin: '/bin/bash',
+        cwd: null,
+        label: 'Sh1',
+        closedAt: null,
+        parentSession: 'deck_shared_name',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    });
+    await act(async () => {
+      await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+    });
+    expect(state.visibleSubSessions.map((s) => s.id)).toEqual(['b-201']);
+    expect(ws.subSessionStart).not.toHaveBeenCalled();
+  });
+
+  it('skips ws.subSessionStart on startDisposition=dispatched, preserves legacy undefined, and recovers startDisposition=pending on reused after regular rebuild', async () => {
+    const ws = { subSessionRebuildAll: vi.fn(), subSessionStart: vi.fn(), send: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const otherTabSub = {
+      id: 'other-1',
+      serverId: 'srv1',
+      type: 'codex-sdk',
+      runtimeType: 'transport' as const,
+      providerId: 'codex-sdk',
+      providerSessionId: null,
+      shellBin: null,
+      cwd: null,
+      label: 'Cx1',
+      closedAt: null,
+      parentSession: 'deck_other_brain',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    listSubSessions.mockResolvedValueOnce([otherTabSub]);
+
+    let state!: ReturnType<typeof useSubSessions>;
+    function Harness() {
+      state = useSubSessions('srv1', ws, true, 'deck_srv1_brain', false);
+      return null;
+    }
+
+    render(<Harness />);
+    // Initial rebuild ran once (rebuiltRef.current === true)
+    await waitFor(() => expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(1));
+
+    // 1. Server confirms 201 delivery (startDisposition: 'dispatched') -> client skips duplicate ws.subSessionStart
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'sh-disp',
+      sessionName: 'deck_sub_sh-disp',
+      startDisposition: 'dispatched',
+      subSession: { ...otherTabSub, id: 'sh-disp', type: 'shell', runtimeType: 'process', providerId: null, shellBin: '/bin/bash', label: 'Sh1', parentSession: 'deck_srv1_brain' },
+    });
+    await act(async () => {
+      await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+    });
+    expect(ws.subSessionStart).not.toHaveBeenCalled();
+    expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(1);
+
+    // 2. Page 1 disconnected after 201 when bridge failed to deliver, and Page 2 concurrently gets reused:true + startDisposition:'pending'
+    // even after regular rebuild already completed -> Page 2 recovers that exact ID via subSessionRebuildAll
+    const pendingShell = {
+      id: 'sh-pending-1',
+      serverId: 'srv1',
+      type: 'shell',
+      runtimeType: 'process' as const,
+      providerId: null,
+      providerSessionId: null,
+      shellBin: '/bin/bash',
+      cwd: null,
+      label: 'Sh1',
+      closedAt: null,
+      parentSession: 'deck_srv1_brain',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'sh-pending-1',
+      sessionName: 'deck_sub_sh-pending-1',
+      reused: true,
+      startDisposition: 'pending',
+      subSession: pendingShell,
+    });
+    await act(async () => {
+      await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+    });
+    expect(ws.subSessionStart).not.toHaveBeenCalled();
+    expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(2);
+    expect(ws.subSessionRebuildAll).toHaveBeenLastCalledWith([
+      expect.objectContaining({ id: 'sh-pending-1', type: 'shell', parentSession: 'deck_srv1_brain' }),
+    ]);
+
+    // 3. Reused with startDisposition: 'reused' triggers neither subSessionStart nor subSessionRebuildAll
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'sh-reused-ok',
+      sessionName: 'deck_sub_sh-reused-ok',
+      reused: true,
+      startDisposition: 'reused',
+      subSession: { ...pendingShell, id: 'sh-reused-ok' },
+    });
+    await act(async () => {
+      await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+    });
+    expect(ws.subSessionStart).not.toHaveBeenCalled();
+    expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(2);
+
+    // 4. Older server omitting startDisposition still uses legacy ws.subSessionStart
+    createSubSessionMock.mockResolvedValueOnce({
+      id: 'sh-legacy',
+      sessionName: 'deck_sub_sh-legacy',
+      subSession: { ...pendingShell, id: 'sh-legacy' },
+    });
+    await act(async () => {
+      await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+    });
+    expect(ws.subSessionStart).toHaveBeenCalledTimes(1);
+    expect(ws.subSessionStart).toHaveBeenCalledWith('sh-legacy', 'shell', '/bin/bash', undefined, undefined, 'deck_srv1_brain');
   });
 });
