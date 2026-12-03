@@ -61,6 +61,47 @@ export function getDefaultAskQuestionSelections(questions: readonly AskQuestionI
   });
 }
 
+export interface DefaultAskQuestionAnswer {
+  answer: string;
+  summaryLabel: string;
+}
+
+/**
+ * Build an automatic recommended answer string (`[Header] label\n...`) and a
+ * concise summary label ONLY when EVERY question in `questions` has at least
+ * one recommended selection, so partial multi-question prompts never submit "skip".
+ */
+export function buildDefaultAskQuestionAnswer(
+  questions: readonly AskQuestionItem[],
+): DefaultAskQuestionAnswer | null {
+  if (!Array.isArray(questions) || questions.length === 0) return null;
+  const selections = getDefaultAskQuestionSelections(questions);
+  const answerLines: string[] = [];
+  const labelParts: string[] = [];
+
+  for (let qi = 0; qi < questions.length; qi++) {
+    const q = questions[qi]!;
+    const selectedSet = selections[qi];
+    if (!selectedSet || selectedSet.size === 0 || !q.options || q.options.length === 0) {
+      return null;
+    }
+    const chosen = [...selectedSet]
+      .sort((a, b) => a - b)
+      .map((idx) => q.options![idx]?.label?.trim())
+      .filter((label): label is string => Boolean(label));
+    if (chosen.length === 0) return null;
+    const joined = chosen.join(', ');
+    const header = typeof q.header === 'string' ? q.header.trim() : '';
+    answerLines.push(header ? `[${header}] ${joined}` : joined);
+    labelParts.push(joined);
+  }
+
+  const answer = answerLines.join('\n');
+  const rawSummary = labelParts.join(' · ');
+  const summaryLabel = rawSummary.length <= 60 ? rawSummary : `${rawSummary.slice(0, 57)}...`;
+  return { answer, summaryLabel };
+}
+
 /**
  * Deterministic semantic signature over question text, headers, multiSelect,
  * and option labels/descriptions/recommended status so UI surfaces reset cleanly

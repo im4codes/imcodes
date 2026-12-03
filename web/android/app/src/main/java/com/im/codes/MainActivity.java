@@ -31,6 +31,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeClipboardPlugin.class);
         registerPlugin(FileTransferKeepAlivePlugin.class);
         registerPlugin(BackgroundPushPlugin.class);
+        registerPlugin(PushReplyAuthPlugin.class);
         if (!isPluginListedInCapacitorPlugins("com.imcodes.speech.StreamingSpeechPlugin")) {
             registerPlugin(StreamingSpeechPlugin.class);
         }

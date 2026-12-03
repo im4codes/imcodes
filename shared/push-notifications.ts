@@ -65,6 +65,15 @@ export function isPushNotificationType(value: unknown): value is PushNotificatio
   return typeof value === 'string' && (PUSH_NOTIFICATION_TYPES as readonly string[]).includes(value as PushNotificationType);
 }
 
+/** APNs interactive notification category IDs and action identifiers for ask.question. */
+export const APNS_CATEGORY_ASK_QUESTION = 'IMCODES_ASK_QUESTION' as const;
+export const APNS_CATEGORY_ASK_QUESTION_REPLY = 'IMCODES_ASK_QUESTION_REPLY' as const;
+export const APNS_ACTION_APPROVE_RECOMMENDED = 'IMCODES_APPROVE_RECOMMENDED' as const;
+export const APNS_ACTION_DIRECT_REPLY = 'IMCODES_DIRECT_REPLY' as const;
+
+export const ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES = 512;
+export const ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS = 80;
+
 /** High-priority security alerts that must bypass per-server mute allowlists. */
 export function shouldBypassServerPushMute(type?: PushNotificationType | null): boolean {
   return type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;

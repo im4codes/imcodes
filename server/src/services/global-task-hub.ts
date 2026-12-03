@@ -364,7 +364,17 @@ const MAX_MUTED_IDS = 1000;
 const MAX_NOTIFICATION_EVENT_ID_BYTES = 128;
 const MAX_NOTIFICATION_TITLE_CHARS = 200;
 const MAX_NOTIFICATION_DATA_FIELD_CHARS = 256;
-const ALLOWED_PUSH_STREAM_DATA_KEYS = new Set(['serverId', 'session', 'taskId', 'type']);
+const MAX_NOTIFICATION_RECOMMENDED_ANSWER_CHARS = 512;
+const ALLOWED_PUSH_STREAM_DATA_KEYS = new Set([
+  'serverId',
+  'session',
+  'taskId',
+  'type',
+  'toolUseId',
+  'recommendedAnswer',
+  'recommendedLabel',
+  'interactive',
+]);
 const utf8Encoder = new TextEncoder();
 
 function boundNotificationEventId(rawId: string): string {
@@ -383,7 +393,10 @@ function sanitizePushStreamData(data: Record<string, string> | undefined): Recor
   for (const key of ALLOWED_PUSH_STREAM_DATA_KEYS) {
     const val = data[key];
     if (typeof val !== 'string' || !val) continue;
-    out[key] = truncateGlobalBrainText(val, MAX_NOTIFICATION_DATA_FIELD_CHARS);
+    const limit = key === 'recommendedAnswer'
+      ? MAX_NOTIFICATION_RECOMMENDED_ANSWER_CHARS
+      : MAX_NOTIFICATION_DATA_FIELD_CHARS;
+    out[key] = truncateGlobalBrainText(val, limit);
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

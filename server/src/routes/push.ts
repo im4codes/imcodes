@@ -23,10 +23,13 @@ import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
 import {
+  APNS_CATEGORY_ASK_QUESTION,
+  APNS_CATEGORY_ASK_QUESTION_REPLY,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   PUSH_PLATFORM_ANDROID_JPUSH,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   isPushPlatform,
   isPushNotificationType,
@@ -955,6 +958,34 @@ async function getApnsJwt(env: Env): Promise<string> {
   return jwt;
 }
 
+/** Build APNs JSON payload; exported for unit tests. */
+export function buildApnsPayload(payload: PushPayload): Record<string, unknown> {
+  const isAskQuestion =
+    payload.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+    || payload.data?.type === 'ask.question';
+  const hasRecommendedAnswer =
+    typeof payload.data?.recommendedAnswer === 'string'
+    && payload.data.recommendedAnswer.trim().length > 0;
+  const aps: Record<string, unknown> = {
+    alert: { title: payload.title, body: payload.body },
+    sound: 'default',
+    badge: payload.badge ?? 1,
+    'mutable-content': 1,
+    ...(isAskQuestion
+      ? {
+          category: hasRecommendedAnswer
+            ? APNS_CATEGORY_ASK_QUESTION
+            : APNS_CATEGORY_ASK_QUESTION_REPLY,
+          'interruption-level': 'time-sensitive',
+        }
+      : {}),
+  };
+  return {
+    aps,
+    ...payload.data,
+  };
+}
+
 /** Send APNs push via HTTP/2 (required by Apple). Returns { status, body }. */
 async function sendApnsToHost(
   host: string, deviceToken: string, payload: PushPayload, jwt: string, bundleId: string,
@@ -963,15 +994,7 @@ async function sendApnsToHost(
     throw new PushError('Invalid APNs device token', false);
   }
   const { connect } = await import('node:http2');
-  const jsonBody = JSON.stringify({
-    aps: {
-      alert: { title: payload.title, body: payload.body },
-      sound: 'default',
-      badge: payload.badge ?? 1,
-      'mutable-content': 1,
-    },
-    ...payload.data,
-  });
+  const jsonBody = JSON.stringify(buildApnsPayload(payload));
 
   return new Promise((resolve, reject) => {
     const client = connect(`https://${host}`);

@@ -43,3 +43,6 @@ export type AskAnswerDelivery = typeof ASK_ANSWER_DELIVERY[keyof typeof ASK_ANSW
  * (ACK_TIMEOUT_RETRY_LIMIT + 1) = 48s) so a slow-but-real ack always wins.
  */
 export const ASK_ANSWER_ACK_WAIT_MS = 60_000;
+
+/** Bounded UTF-8 size limit for `ask.answer` REST/command payloads. */
+export const ASK_ANSWER_MAX_BYTES = 16 * 1024;

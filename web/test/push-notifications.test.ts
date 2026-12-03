@@ -751,4 +751,31 @@ describe('push device token registration', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('syncs native PushReplyAuth credentials on init and clears them on logout / account switch', async () => {
+    const syncAuth = vi.fn().mockResolvedValue({ ok: true });
+    const clearAuth = vi.fn().mockResolvedValue({ ok: true });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        PushReplyAuth: { syncAuth, clearAuth },
+      },
+    };
+
+    const {
+      initPushNotifications,
+      stopAndroidBackgroundPushOnLogout,
+    } = await import('../src/push-notifications.js');
+
+    await initPushNotifications('  secret-api-key  ', 'https://app.im.codes/');
+    expect(syncAuth).toHaveBeenCalledTimes(1);
+    expect(syncAuth).toHaveBeenCalledWith({
+      serverUrl: 'https://app.im.codes',
+      apiKey: 'secret-api-key',
+    });
+
+    await stopAndroidBackgroundPushOnLogout();
+    expect(clearAuth).toHaveBeenCalledTimes(1);
+  });
 });

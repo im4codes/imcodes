@@ -57,6 +57,7 @@ import {
   normalizeSharedContextRuntimeBackend,
 } from '../../../shared/shared-context-runtime-config.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
+import { ASK_ANSWER_COMMAND, ASK_ANSWER_MAX_BYTES } from '../../../shared/ask-answer.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
 import {
@@ -1345,8 +1346,6 @@ sessionMgmtRoutes.post('/:id/session/cancel', async (c) => {
 });
 
 sessionMgmtRoutes.post('/:id/session/send', async (c) => {
-  const userId = c.get('userId' as never) as string;
-  const serverId = c.req.param('id')!;
   let body: Record<string, unknown> = {};
   try {
     const parsed = await c.req.json();
@@ -1354,13 +1353,86 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
   } catch {
     // body is optional; daemon will validate required fields
   }
-  const targetSessionName = commandSessionName(body);
+  const safeBody = stripBrowserShareFields(body);
+  return relayAuthorizedSessionCommand(c, {
+    command: 'session.send',
+    rawBody: body,
+    payload: safeBody,
+    shareRateLimitCommand: 'session.send',
+  });
+});
+
+sessionMgmtRoutes.post('/:id/session/ask-answer', async (c) => {
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed = await c.req.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ error: 'invalid_json_body' }, 400);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return c.json({ error: 'invalid_json_body' }, 400);
+  }
+
+  const sessionName = commandSessionName(body);
+  if (!sessionName) {
+    return c.json({ error: 'session_name_required' }, 400);
+  }
+  const answer = typeof body.answer === 'string' ? body.answer : '';
+  if (!answer.trim()) {
+    return c.json({ error: 'empty_answer' }, 400);
+  }
+  if (Buffer.byteLength(answer, 'utf8') > ASK_ANSWER_MAX_BYTES) {
+    return c.json({ error: 'answer_too_large' }, 400);
+  }
+  const toolUseIdField = readOptionalStringField(body, 'toolUseId');
+  if (!toolUseIdField.ok) {
+    return c.json({ error: 'invalid_tool_use_id' }, 400);
+  }
+  const commandIdField = readOptionalStringField(body, 'commandId');
+  if (!commandIdField.ok) {
+    return c.json({ error: 'invalid_command_id' }, 400);
+  }
+  const toolUseId = typeof toolUseIdField.value === 'string' && toolUseIdField.value.trim()
+    ? toolUseIdField.value.trim()
+    : undefined;
+  const commandId = typeof commandIdField.value === 'string' && commandIdField.value.trim()
+    ? commandIdField.value.trim()
+    : undefined;
+
+  return relayAuthorizedSessionCommand(c, {
+    command: ASK_ANSWER_COMMAND,
+    rawBody: body,
+    payload: {
+      sessionName,
+      answer,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(commandId ? { commandId } : {}),
+    },
+    shareRateLimitCommand: 'session.send',
+    targetSessionOverride: sessionName,
+  });
+});
+
+async function relayAuthorizedSessionCommand(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  input: {
+    command: string;
+    rawBody: Record<string, unknown>;
+    payload: Record<string, unknown>;
+    shareRateLimitCommand: string;
+    targetSessionOverride?: string;
+  },
+) {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id')!;
+  const targetSessionName = input.targetSessionOverride ?? commandSessionName(input.rawBody);
   const target = targetSessionName ? shareTargetFromSessionName(serverId, targetSessionName) : null;
   if (target) {
     const access = await resolveHttpShareAccess(c.env.DB, { serverId, userId, target });
     if (access.actor.kind === 'share') {
       const now = Date.now();
-      const actionId = actionIdFromBody(body);
+      const actionId = actionIdFromBody(input.rawBody);
       if (access.actor.effectiveActorRole !== 'participant') {
         await auditHttpShareCommand(c, { userId, target, coverage: access.actor.coverage, actionType: 'session.send', decision: 'rejected', reason: 'share-role-denied', actionId, now });
         return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
@@ -1375,7 +1447,7 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
       });
       const coveredSessionNames = await resolveCoveredSessionNames(c.env.DB, p2pScopeTarget);
       const p2pScopeReason = evaluateP2pSendTargetScope({
-        msg: body,
+        msg: input.rawBody,
         target: p2pScopeTarget,
         coversSession: buildCoversSessionPredicate(p2pScopeTarget, coveredSessionNames),
       });
@@ -1383,20 +1455,12 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
         await auditHttpShareCommand(c, { userId, target, coverage: access.actor.coverage, actionType: 'session.send', decision: 'rejected', reason: p2pScopeReason, actionId, now });
         return c.json({ error: 'forbidden', reason: p2pScopeReason }, 403);
       }
-      const rateLimitReason = evaluateHttpShareRateLimit({ bridge, userId, serverId, sessionName: targetSessionName ?? '', commandType: 'session.send', now });
+      const rateLimitReason = evaluateHttpShareRateLimit({ bridge, userId, serverId, sessionName: targetSessionName ?? '', commandType: input.shareRateLimitCommand, now });
       if (rateLimitReason) {
         await auditHttpShareCommand(c, { userId, target, coverage: access.actor.coverage, actionType: 'session.send', decision: 'rejected', reason: rateLimitReason, actionId, now });
         return c.json({ error: 'forbidden', reason: rateLimitReason }, 429);
       }
       await auditHttpShareCommand(c, { userId, target, coverage: access.actor.coverage, actionType: 'session.send', decision: 'accepted', actionId, now });
-      const { type: _ignoredType, sharedActor: _ignoredSharedActor, shareScope: _ignoredShareScope,
-        [SHARED_MACHINE_AUTHORITY_FIELD]: _ignoredMachineAuthority,
-        [OWNER_MACHINE_AUTHORITY_FIELD]: _ignoredOwnerAuthority, ...rest } = body;
-      void _ignoredType;
-      void _ignoredSharedActor;
-      void _ignoredShareScope;
-      void _ignoredMachineAuthority;
-      void _ignoredOwnerAuthority;
       const sharedActor = await buildHttpSharedActor(c.env.DB, {
         userId,
         coverage: access.actor.coverage,
@@ -1430,8 +1494,8 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
         revokeTurnAuthorityGrantByToken(serverId, sharedMachineAuthority);
         return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
       }
-      return relayToDaemon(c, 'session.send', {
-        ...rest,
+      return relayToDaemon(c, input.command, {
+        ...input.payload,
         sharedActor,
         [SHARED_MACHINE_AUTHORITY_FIELD]: sharedMachineAuthority,
       });
@@ -1443,7 +1507,6 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
     const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
     if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
   }
-  const safeBody = stripBrowserShareFields(body);
   const ownerBridge = WsBridge.get(serverId);
   const isConnected = typeof ownerBridge?.isDaemonConnected === 'function' ? ownerBridge.isDaemonConnected() : false;
   const expectedGen = typeof ownerBridge?.daemonConnectionGeneration === 'function'
@@ -1458,7 +1521,7 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
         actorUserId: userId,
         sourceServerId: serverId,
         sessionName: targetSessionName,
-        actionId: actionIdFromBody(body),
+        actionId: actionIdFromBody(input.rawBody),
         signingKey: c.env.JWT_SIGNING_KEY,
       })
     : null;
@@ -1471,10 +1534,10 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
   }
   return relayToDaemon(
     c,
-    'session.send',
-    ownerMachineAuthority ? { ...safeBody, [OWNER_MACHINE_AUTHORITY_FIELD]: ownerMachineAuthority } : safeBody,
+    input.command,
+    ownerMachineAuthority ? { ...input.payload, [OWNER_MACHINE_AUTHORITY_FIELD]: ownerMachineAuthority } : input.payload,
   );
-});
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 

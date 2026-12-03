@@ -1,6 +1,6 @@
 import { getAuthKey } from './biometric-auth.js';
 import { getSavedAccountCredentials } from './biometric-auth-v3.js';
-import { stopAndroidBackgroundPushOnLogout } from './push-notifications.js';
+import { clearNativePushReplyAuth, stopAndroidBackgroundPushOnLogout } from './push-notifications.js';
 import {
   getRegisteredPushTargets,
   markPendingKeyRevoked,
@@ -33,7 +33,10 @@ export interface PushSwitchTeardownResult {
 export async function preparePushNotificationsForAccountSwitch(
   options?: PushSwitchTeardownOptions,
 ): Promise<PushSwitchTeardownResult> {
-  await stopAndroidBackgroundPushOnLogout().catch(() => {});
+  await Promise.allSettled([
+    stopAndroidBackgroundPushOnLogout(),
+    clearNativePushReplyAuth(),
+  ]);
   await waitForInFlightPushRegistrations();
 
   const targets = await getRegisteredPushTargets(options?.serverUrl, options?.fromUserId);

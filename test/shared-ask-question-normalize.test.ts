@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildDefaultAskQuestionAnswer,
   canonicalAskQuestionToolName,
   extractAskQuestionsFromToolCallPayload,
   extractAskQuestionsFromToolName,
@@ -241,5 +242,72 @@ describe('shared ask-question normalization', () => {
     expect(sigClone).toBe(sigBase);
     expect(sigMovedRec).not.toBe(sigBase);
     expect(sigBoolRec).not.toBe(sigMovedRec);
+  });
+
+  it('buildDefaultAskQuestionAnswer returns answer and label only when every question has a recommended option', () => {
+    expect(buildDefaultAskQuestionAnswer([])).toBeNull();
+
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        header: 'Deploy',
+        question: 'Proceed to staging?',
+        options: [{ label: 'Staging (Recommended)' }, { label: 'Abort' }],
+      },
+    ])).toEqual({
+      answer: '[Deploy] Staging (Recommended)',
+      summaryLabel: 'Staging (Recommended)',
+    });
+
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        header: 'Env',
+        question: 'Choose environment',
+        options: [{ label: 'Alpha' }, { label: 'Beta (推荐)' }],
+      },
+      {
+        header: 'Checks',
+        question: 'Which checks?',
+        multiSelect: true,
+        options: [
+          { label: 'Unit', recommended: true },
+          { label: 'Lint', recommended: true },
+          { label: 'Manual' },
+        ],
+      },
+    ])).toEqual({
+      answer: '[Env] Beta (推荐)\n[Checks] Unit, Lint',
+      summaryLabel: 'Beta (推荐) · Unit, Lint',
+    });
+
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        header: 'Env',
+        question: 'Choose environment',
+        options: [{ label: 'Staging (Recommended)' }, { label: 'Prod' }],
+      },
+      {
+        header: 'Branch',
+        question: 'Pick branch',
+        options: [{ label: 'main' }, { label: 'dev' }],
+      },
+    ])).toBeNull();
+
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        header: 'Reason',
+        question: 'Why?',
+      },
+    ])).toBeNull();
+
+    const longLabel = 'A'.repeat(75);
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        question: 'Confirm?',
+        options: [{ label: longLabel, recommended: true }],
+      },
+    ])).toEqual({
+      answer: longLabel,
+      summaryLabel: `${'A'.repeat(57)}...`,
+    });
   });
 });

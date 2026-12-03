@@ -436,6 +436,8 @@ import { logAudit } from '../security/audit.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import {
+  ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
+  ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS,
   PUSH_TIMELINE_EVENT_MAX_AGE_MS,
   TIMELINE_SUPPRESS_PUSH_FIELD,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -447,6 +449,10 @@ import {
   classifyTaskPairNotificationType,
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
+import {
+  buildDefaultAskQuestionAnswer,
+  normalizeAskQuestionsPayload,
+} from '../../../shared/ask-question-normalize.js';
 import {
   TASK_PAIR_TIMELINE_EVENT,
   SUBSESSION_NAME_PREFIX,
@@ -18610,6 +18616,7 @@ export class WsBridge {
     let body: string;
     let assistantEventId: string | undefined;
     let pushType: PushNotificationType;
+    const extraPushData: Record<string, string> = {};
     switch (eventType) {
       case 'session.idle': {
         if (this.isSuppressedIdlePushSession(sessionName)) return;
@@ -18629,11 +18636,33 @@ export class WsBridge {
         body = `Error: ${String(msg.error ?? 'unknown')}`;
         pushType = PUSH_NOTIFICATION_TYPE_SESSION_ERROR;
         break;
-      case 'ask.question':
+      case 'ask.question': {
         title = titleParts.join(' · ');
-        body = this.extractAskQuestionBody(msg) || 'Waiting for your answer';
+        const baseQuestionBody = this.extractAskQuestionBody(msg) || 'Waiting for your answer';
+        const rawToolUseId = typeof msg.toolUseId === 'string' ? msg.toolUseId.trim() : '';
+        const normalizedQuestions = normalizeAskQuestionsPayload(
+          Array.isArray(msg.questions)
+            ? msg.questions
+            : (typeof msg.question === 'string' ? [msg] : []),
+        );
+        const defaultRec = buildDefaultAskQuestionAnswer(normalizedQuestions);
+        extraPushData.interactive = '1';
+        if (rawToolUseId) extraPushData.toolUseId = rawToolUseId;
+        if (defaultRec) {
+          const recLabel = defaultRec.summaryLabel.slice(0, ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS);
+          body = recLabel && !baseQuestionBody.includes(recLabel)
+            ? `${baseQuestionBody}\n推荐: ${recLabel}`
+            : baseQuestionBody;
+          if (Buffer.byteLength(defaultRec.answer, 'utf8') <= ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES) {
+            extraPushData.recommendedAnswer = defaultRec.answer;
+            if (recLabel) extraPushData.recommendedLabel = recLabel;
+          }
+        } else {
+          body = baseQuestionBody;
+        }
         pushType = PUSH_NOTIFICATION_TYPE_WAITING_INPUT;
         break;
+      }
       default:
         return;
     }
@@ -18655,7 +18684,7 @@ export class WsBridge {
         type: pushType,
         eventId: pushKey,
         ...suppressionFlags,
-        data: { serverId: this.serverId, session: sessionName, type: eventType },
+        data: { serverId: this.serverId, session: sessionName, type: eventType, ...extraPushData },
       }, env);
       this.deliveredPushKeys.set(pushKey, now);
     } finally {

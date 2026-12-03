@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
+import { ASK_ANSWER_COMMAND, ASK_ANSWER_MAX_BYTES } from '../../shared/ask-answer.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import {
   WORKER_SESSION_SNAPSHOT_INCOMPLETE_REASON,
@@ -2851,6 +2852,131 @@ describe('session-mgmt persistence routes', () => {
       type: 'session.send',
       sessionName: 'deck_mix_brain',
       sharedActor: { effectiveActorRole: 'participant', origin: 'shared-server' },
+    });
+  });
+
+  it('POST /session/ask-answer validates input, enforces access control, and relays ask.answer to the daemon', async () => {
+    const app = await buildApp();
+
+    // Missing sessionName -> 400
+    const missingSession = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answer: 'Yes' }),
+    });
+    expect(missingSession.status).toBe(400);
+
+    // Empty / whitespace answer -> 400
+    const emptyAnswer = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: '   ' }),
+    });
+    expect(emptyAnswer.status).toBe(400);
+
+    // Oversized answer -> 400
+    const oversized = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'A'.repeat(ASK_ANSWER_MAX_BYTES + 1) }),
+    });
+    expect(oversized.status).toBe(400);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Unauthorized user -> 403
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'none',
+      actor: { kind: 'none', effectiveActorRole: 'none' },
+    });
+    const forbidden = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes' }),
+    });
+    expect(forbidden.status).toBe(403);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Shared observer -> 403 share-role-denied
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'share',
+      actor: {
+        kind: 'share',
+        effectiveActorRole: 'viewer',
+        coverage: { effectiveRole: 'viewer', coveringShareIds: ['s1'], primaryShareId: 's1', target: { kind: 'server', serverId: 'srv-1' } },
+      },
+    });
+    const viewerDenied = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes' }),
+    });
+    expect(viewerDenied.status).toBe(403);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Shared participant -> 200 with sharedActor
+    mockDbQueryOne.mockImplementation(async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes('FROM sessions')) {
+        return { project_name: 'proj' };
+      }
+      return { display_name: 'Shared User', username: 'shared' };
+    });
+    mockDbQuery.mockImplementation(async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes('FROM server_shares')) {
+        return [{
+          target_kind: 'server',
+          id: 's1',
+          server_id: 'srv-1',
+          session_name: null,
+          sub_session_id: null,
+          target_user_id: 'user-1',
+          role: 'participant',
+          created_by: 'owner-user',
+          created_at: 1000,
+          updated_at: 1000,
+          expires_at: null,
+          revoked_at: null,
+        }];
+      }
+      return [];
+    });
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'share',
+      actor: {
+        kind: 'share',
+        effectiveActorRole: 'participant',
+        coverage: { effectiveRole: 'participant', coveringShareIds: ['s1'], primaryShareId: 's1', target: { kind: 'server', serverId: 'srv-1' } },
+      },
+    });
+    const shareOk = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: '[Env] Staging (Recommended)', toolUseId: 'toolu_s', commandId: 'cmd_s' }),
+    });
+    expect(shareOk.status).toBe(200);
+    expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_proj_brain',
+      answer: '[Env] Staging (Recommended)',
+      toolUseId: 'toolu_s',
+      commandId: 'cmd_s',
+      sharedActor: { effectiveActorRole: 'participant' },
+    });
+
+    // Owner -> 200 and relays exact ask.answer payload (supporting session alias too)
+    sendToDaemonMock.mockClear();
+    const okRes = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Ship it', toolUseId: 'toolu_1', commandId: 'cmd_1' }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({ ok: true });
+    expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_proj_brain',
+      answer: 'Ship it',
+      toolUseId: 'toolu_1',
+      commandId: 'cmd_1',
     });
   });
 });

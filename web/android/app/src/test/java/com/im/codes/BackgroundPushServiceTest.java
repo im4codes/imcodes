@@ -1,5 +1,6 @@
 package com.im.codes;
 
+import android.app.PendingIntent;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -66,5 +67,43 @@ public class BackgroundPushServiceTest {
         assertTrue(stable.shouldResetBackoff());
         assertEquals(2_000L, BackgroundPushService.computeRetryDelayMs(idx, stable.shouldResetBackoff()));
         assertEquals(0, BackgroundPushService.nextBackoffIndex(idx, stable.shouldResetBackoff()));
+    }
+
+    @Test
+    public void notificationActionReceiver_buildsSafeUrlsPayloadsAndApi31MutableReplyFlags() throws Exception {
+        assertTrue(NotificationActionReceiver.isInteractiveAskQuestion("ask.question"));
+        assertFalse(NotificationActionReceiver.isInteractiveAskQuestion("session.idle"));
+        assertFalse(NotificationActionReceiver.isInteractiveAskQuestion(null));
+
+        assertEquals(
+                "https://app.im.codes/api/server/srv%2F1%20test/session/ask-answer",
+                NotificationActionReceiver.buildAskAnswerUrl("https://app.im.codes/", "srv/1 test"));
+        assertNull(NotificationActionReceiver.buildAskAnswerUrl("", "srv-1"));
+        assertNull(NotificationActionReceiver.buildAskAnswerUrl("https://app.im.codes", "  "));
+
+        String body = NotificationActionReceiver.buildAskAnswerRequestBody(
+                "deck_proj_brain",
+                "[Env] Staging (Recommended)",
+                "toolu_123",
+                "cmd-1");
+        assertTrue(body.contains("\"sessionName\":\"deck_proj_brain\""));
+        assertTrue(body.contains("\"answer\":\"[Env] Staging (Recommended)\""));
+        assertTrue(body.contains("\"toolUseId\":\"toolu_123\""));
+        assertTrue(body.contains("\"commandId\":\"cmd-1\""));
+
+        int approveFlagsApi33 = NotificationActionReceiver.getApprovePendingIntentFlags(33);
+        assertEquals(
+                PendingIntent.FLAG_UPDATE_CURRENT | NotificationActionReceiver.FLAG_IMMUTABLE_COMPAT,
+                approveFlagsApi33);
+        assertEquals(0, approveFlagsApi33 & NotificationActionReceiver.FLAG_MUTABLE_COMPAT);
+
+        int replyFlagsApi31 = NotificationActionReceiver.getDirectReplyPendingIntentFlags(31);
+        assertEquals(
+                PendingIntent.FLAG_UPDATE_CURRENT | NotificationActionReceiver.FLAG_MUTABLE_COMPAT,
+                replyFlagsApi31);
+        assertEquals(0, replyFlagsApi31 & NotificationActionReceiver.FLAG_IMMUTABLE_COMPAT);
+
+        int replyFlagsApi29 = NotificationActionReceiver.getDirectReplyPendingIntentFlags(29);
+        assertEquals(PendingIntent.FLAG_UPDATE_CURRENT, replyFlagsApi29);
     }
 }

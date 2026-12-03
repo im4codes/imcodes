@@ -57,6 +57,37 @@ interface BackgroundPushPluginContract {
   ): Promise<{ remove?: () => Promise<void> }>;
 }
 
+interface PushReplyAuthPluginContract {
+  syncAuth(options: { serverUrl: string; apiKey: string }): Promise<{ ok?: boolean }>;
+  clearAuth(): Promise<{ ok?: boolean }>;
+}
+
+function getPushReplyAuthPlugin(): PushReplyAuthPluginContract | null {
+  if (!isNative()) return null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const cap = (globalThis as any).Capacitor;
+  const plugin = cap?.Plugins?.PushReplyAuth;
+  if (plugin && typeof plugin.syncAuth === 'function' && typeof plugin.clearAuth === 'function') {
+    return plugin as PushReplyAuthPluginContract;
+  }
+  return null;
+}
+
+export async function syncNativePushReplyAuth(apiKey: string, serverUrl: string): Promise<void> {
+  const plugin = getPushReplyAuthPlugin();
+  if (!plugin) return;
+  const trimmedKey = apiKey.trim();
+  const normalizedUrl = serverUrl.trim().replace(/\/+$/, '');
+  if (!trimmedKey || !normalizedUrl) return;
+  await plugin.syncAuth({ serverUrl: normalizedUrl, apiKey: trimmedKey }).catch(() => {});
+}
+
+export async function clearNativePushReplyAuth(): Promise<void> {
+  const plugin = getPushReplyAuthPlugin();
+  if (!plugin) return;
+  await plugin.clearAuth().catch(() => {});
+}
+
 export const ANDROID_BG_PUSH_ENABLED_KEY = 'imcodes.android_background_push_enabled';
 
 let pushSupported = false;
@@ -110,6 +141,8 @@ export async function initPushNotifications(
   cfWorkerUrl: string,
 ): Promise<void> {
   if (!isNative()) return;
+
+  await syncNativePushReplyAuth(apiKey, cfWorkerUrl);
 
   const platform = getPlatform();
   if (platform === 'android' && !isFcmBuild()) {
@@ -431,6 +464,7 @@ export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
   activeAndroidBgAuth = null;
   pushSupported = false;
   await removeApnsFcmListeners();
+  await clearNativePushReplyAuth();
   await enqueueAndroidBgLifecycle(async () => {
     const plugin = await getBackgroundPushPlugin();
     if (!plugin) return;

@@ -24,6 +24,7 @@ import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.RemoteInput;
 import androidx.core.content.ContextCompat;
 
 import org.json.JSONObject;
@@ -190,10 +191,29 @@ public class BackgroundPushService extends Service {
         }
     }
 
+    @Nullable
+    static PushReplyAuthPlugin.Credentials readSavedCredentials(@Nullable Context context) {
+        if (BuildConfig.HAS_FCM || context == null) {
+            return null;
+        }
+        SharedPreferences p = prefs(context);
+        if (!p.getBoolean(KEY_ENABLED, false)) {
+            return null;
+        }
+        String serverUrl = normalizeServerUrl(context, p.getString(KEY_SERVER_URL, null));
+        String rawKey = p.getString(KEY_API_KEY, null);
+        String apiKey = rawKey != null ? rawKey.trim() : "";
+        if (serverUrl == null || apiKey.isEmpty()) {
+            return null;
+        }
+        return new PushReplyAuthPlugin.Credentials(serverUrl, apiKey);
+    }
+
     public static void stopAndClear(Context context) {
         if (context == null) {
             return;
         }
+        PushReplyAuthPlugin.clearSavedAuth(context);
         ACTIVE_SERVICE_GENERATION.incrementAndGet();
         prefs(context).edit()
                 .putBoolean(KEY_ENABLED, false)
@@ -510,8 +530,21 @@ public class BackgroundPushService extends Service {
             JSONObject data = obj.optJSONObject("data");
             String serverId = data != null ? data.optString("serverId", "") : "";
             String session = data != null ? data.optString("session", "") : "";
+            String type = data != null ? data.optString("type", "") : "";
+            String toolUseId = data != null ? data.optString("toolUseId", "") : "";
+            String recommendedAnswer = data != null ? data.optString("recommendedAnswer", "") : "";
 
-            showAlertNotification(myServiceGen, myWorkerGen, eventId, title, body, serverId, session);
+            showAlertNotification(
+                    myServiceGen,
+                    myWorkerGen,
+                    eventId,
+                    title,
+                    body,
+                    serverId,
+                    session,
+                    type,
+                    toolUseId,
+                    recommendedAnswer);
         } catch (Exception e) {
             Log.w(TAG, "Failed to parse push SSE event", e);
         }
@@ -524,7 +557,10 @@ public class BackgroundPushService extends Service {
             String title,
             String body,
             String serverId,
-            String session) {
+            String session,
+            String type,
+            String toolUseId,
+            String recommendedAnswer) {
         if (!isActiveGeneration(myServiceGen, myWorkerGen)) {
             return;
         }
@@ -570,6 +606,54 @@ public class BackgroundPushService extends Service {
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setDefaults(NotificationCompat.DEFAULT_ALL)
                 .setContentIntent(contentIntent);
+
+        if (NotificationActionReceiver.isInteractiveAskQuestion(type)
+                && !serverId.trim().isEmpty()
+                && !session.trim().isEmpty()) {
+            if (!recommendedAnswer.trim().isEmpty()) {
+                Intent approveIntent = NotificationActionReceiver.createApproveIntent(
+                        this,
+                        notificationId,
+                        serverId,
+                        session,
+                        toolUseId,
+                        recommendedAnswer,
+                        title);
+                PendingIntent approvePending = PendingIntent.getBroadcast(
+                        this,
+                        notificationId * 10 + 1,
+                        approveIntent,
+                        NotificationActionReceiver.getApprovePendingIntentFlags(Build.VERSION.SDK_INT));
+                builder.addAction(new NotificationCompat.Action.Builder(
+                        0,
+                        getString(R.string.notification_action_approve_recommended),
+                        approvePending)
+                        .build());
+            }
+
+            RemoteInput remoteInput = new RemoteInput.Builder(NotificationActionReceiver.KEY_TEXT_REPLY)
+                    .setLabel(getString(R.string.notification_action_reply_hint))
+                    .build();
+            Intent replyIntent = NotificationActionReceiver.createReplyIntent(
+                    this,
+                    notificationId,
+                    serverId,
+                    session,
+                    toolUseId,
+                    title);
+            PendingIntent replyPending = PendingIntent.getBroadcast(
+                    this,
+                    notificationId * 10 + 2,
+                    replyIntent,
+                    NotificationActionReceiver.getDirectReplyPendingIntentFlags(Build.VERSION.SDK_INT));
+            builder.addAction(new NotificationCompat.Action.Builder(
+                    0,
+                    getString(R.string.notification_action_reply),
+                    replyPending)
+                    .addRemoteInput(remoteInput)
+                    .setAllowGeneratedReplies(true)
+                    .build());
+        }
 
         try {
             if (isActiveGeneration(myServiceGen, myWorkerGen)) {
