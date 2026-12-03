@@ -441,15 +441,13 @@ describe('GET /i/:code', () => {
 });
 
 describe('delivery budget', () => {
-  it('gives the pasted command a lifetime and budget matching a fleet', () => {
+  it('gives the pasted command a 10-year lifetime and unlimited downloads', () => {
     const oneLiner = CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND;
     const browser = CONTROLLED_NODE_TICKET_DELIVERY.BROWSER;
     expect(CONTROLLED_NODE_TICKET_TTL_MS[oneLiner])
       .toBeGreaterThan(CONTROLLED_NODE_TICKET_TTL_MS[browser]);
-    expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[oneLiner])
-      .toBeGreaterThan(CONTROLLED_NODE_TICKET_MAX_CONSUMES[browser]);
-    // Bounded, not unlimited: a leaked command cannot mint entries without end.
-    expect(Number.isFinite(CONTROLLED_NODE_TICKET_MAX_CONSUMES[oneLiner])).toBe(true);
+    expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[oneLiner]).toBeNull();
+    expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[browser]).toBe(3);
   });
 });
 

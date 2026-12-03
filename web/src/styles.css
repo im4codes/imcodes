@@ -7208,6 +7208,38 @@ html.native-ios-mac .chat-dl-btn {
   grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
   gap: 10px;
 }
+.controlled-nodes-auto-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(125, 211, 252, 0.14);
+  border-radius: 9px;
+  background: rgba(8, 17, 32, 0.72);
+}
+.controlled-nodes-auto-group-label {
+  color: #cfeaff;
+  font-size: 12px;
+  font-weight: 600;
+}
+.controlled-nodes-auto-group-select {
+  min-width: 180px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  border-radius: 7px;
+  background: rgba(7, 16, 29, 0.92);
+  color: #e0f2fe;
+  font-size: 12px;
+}
+.controlled-nodes-auto-group-hint {
+  flex: 1 1 220px;
+  font-size: 11px;
+  margin: 0;
+}
 .controlled-nodes-download-item {
   position: relative;
   display: flex;

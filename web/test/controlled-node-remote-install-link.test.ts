@@ -85,11 +85,7 @@ describe('controlled-node remote install link', () => {
     expect(`${parsed.origin}${parsed.pathname}`).not.toContain('raw-ticket-value');
   });
 
-  it('never sends a group on any mint path', async () => {
-    // Enrolment binds a device to a user. A group is an association made
-    // afterwards, on a machine that already exists, so nothing in the mint has
-    // any business naming one -- and while it could, every link minted without
-    // one was refused at redeem with a 401.
+  it('omits group when unselected and forwards optional teamId when specified across all deliveries and revoke', async () => {
     apiFetch.mockResolvedValueOnce(ticketResponse());
     await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64' });
     expect(sentBody()).not.toHaveProperty('teamId');
@@ -107,6 +103,28 @@ describe('controlled-node remote install link', () => {
     }));
     await mintControlledNodeInstallCommand({ os: 'win', arch: 'x64' });
     expect(lastSentBody()).not.toHaveProperty('teamId');
+
+    apiFetch.mockResolvedValueOnce(ticketResponse());
+    await mintControlledNodeExecutableTicket({ os: 'win', arch: 'x64' }, undefined, undefined, 'grp-1');
+    expect(lastSentBody().teamId).toBe('grp-1');
+
+    apiFetch.mockResolvedValueOnce(ticketResponse({
+      delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      expiresAt: null,
+    }));
+    await mintControlledNodeRemoteInstallLink({ os: 'win', arch: 'x64' }, undefined, 'grp-2');
+    expect(lastSentBody().teamId).toBe('grp-2');
+
+    apiFetch.mockResolvedValueOnce(ticketResponse({
+      delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+      installCommand: 'curl -fsSL https://example.test/i | sh',
+    }));
+    await mintControlledNodeInstallCommand({ os: 'win', arch: 'x64' }, undefined, 'grp-3');
+    expect(lastSentBody().teamId).toBe('grp-3');
+
+    apiFetch.mockResolvedValueOnce({ revoked: true, count: 1 });
+    await revokeControlledNodeRemoteInstallLink({ os: 'win', arch: 'x64' }, undefined, 'grp-2');
+    expect(lastSentBody().teamId).toBe('grp-2');
   });
   it('omits the delivery key entirely for the default, so older servers still mint', async () => {
     // The server body schema is strict; sending `delivery: 'browser'` to a

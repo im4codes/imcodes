@@ -619,6 +619,8 @@ export async function mintControlledNodeExecutableTicket(
    * operator will carry the link to a different machine and open it there.
    */
   delivery: ControlledNodeTicketDelivery = CONTROLLED_NODE_TICKET_DELIVERY.BROWSER,
+  /** Optional machine group (`teams.id`) to auto-assign newly enrolled nodes into. */
+  teamId?: string,
 ): Promise<ControlledNodeExecutableTicket> {
   if (!isCanonicalControlledNodePair(selection.os, selection.arch, selection.abiProfile)) {
     throw new Error('controlled_node_non_canonical_pair');
@@ -627,6 +629,7 @@ export async function mintControlledNodeExecutableTicket(
   if (!expectedOwnerUserId) {
     throw new Error(CONTROLLED_NODE_MINT_ERRORS.AUTH_IDENTITY_EXPECTATION_REQUIRED);
   }
+  const trimmedTeamId = teamId?.trim() || undefined;
   const res = await apiFetch<unknown>(ENROLL_V2_TICKET_PATH, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -637,6 +640,7 @@ export async function mintControlledNodeExecutableTicket(
       ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
         ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
       ...(hostServerId ? { hostServerId } : {}),
+      ...(trimmedTeamId ? { teamId: trimmedTeamId } : {}),
       // Omitted for the default so an older server, which rejects unknown keys
       // with its strict body schema, keeps working unchanged.
       ...(delivery === CONTROLLED_NODE_TICKET_DELIVERY.BROWSER ? {} : { delivery }),
@@ -667,15 +671,17 @@ export function buildControlledNodeBootstrapUrl(ticket: string, abiProfile?: Con
  * Solves the same deadlock as the remote link, for the case where the target
  * has a terminal but no browser — a headless Linux box, or a Windows machine
  * reached over RDP where pasting a URL into a browser is more work than pasting
- * a line into a shell. The command is long-lived and admits many downloads,
- * because it is meant to be kept and reused as machines are set up.
+ * a line into a shell. The command is long-lived and admits unlimited
+ * downloads over its 10-year lifetime, because it is meant to be kept and
+ * reused as machines are set up.
  */
 export async function mintControlledNodeInstallCommand(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<{ command: string; installCode?: string; expiresAt: number; ticketId: string }> {
   const minted = await mintControlledNodeExecutableTicket(
-    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND, teamId,
   );
   if (!minted.installCommand) throw new Error('install_command_unsupported');
   if (minted.expiresAt === null) throw new Error('invalid_ticket_response');
@@ -699,9 +705,10 @@ export async function mintControlledNodeInstallCommand(
 export async function mintControlledNodeRemoteInstallLink(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<{ url: string; expiresAt: number | null; ticketId: string }> {
   const minted = await mintControlledNodeExecutableTicket(
-    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK, teamId,
   );
   return {
     url: buildControlledNodeBootstrapUrl(minted.ticket, minted.abiProfile),
@@ -714,10 +721,12 @@ export async function mintControlledNodeRemoteInstallLink(
 export async function revokeControlledNodeRemoteInstallLink(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<boolean> {
   if (!isCanonicalControlledNodePair(selection.os, selection.arch, selection.abiProfile)) {
     throw new Error('controlled_node_non_canonical_pair');
   }
+  const trimmedTeamId = teamId?.trim() || undefined;
   const response = await apiFetch<unknown>(ENROLL_V2_TICKET_PATH, {
     method: 'DELETE',
     headers: { 'content-type': 'application/json' },
@@ -729,6 +738,7 @@ export async function revokeControlledNodeRemoteInstallLink(
         ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
       delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
       ...(hostServerId ? { hostServerId } : {}),
+      ...(trimmedTeamId ? { teamId: trimmedTeamId } : {}),
     }),
   });
   if (!isRecord(response) || typeof response.revoked !== 'boolean') {

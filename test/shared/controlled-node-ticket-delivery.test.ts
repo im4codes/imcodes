@@ -45,7 +45,7 @@ describe('controlled-node download ticket delivery', () => {
       .toEqual(['browser', 'install_command', 'remote_link']);
   });
 
-  it('uses no-expiry and no-count-limit contracts only for the stable remote link', () => {
+  it('uses no-expiry for remote_link and unlimited download counts for remote_link and install_command', () => {
     for (const mode of [
       CONTROLLED_NODE_TICKET_DELIVERY.BROWSER,
       CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
@@ -56,11 +56,12 @@ describe('controlled-node download ticket delivery', () => {
     expect(CONTROLLED_NODE_TICKET_TTL_MS[CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK]).toBeNull();
     expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[CONTROLLED_NODE_TICKET_DELIVERY.BROWSER]).toBe(3);
     expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK]).toBeNull();
-    expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]).toBe(500);
+    expect(CONTROLLED_NODE_TICKET_MAX_CONSUMES[CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]).toBeNull();
     expect(controlledNodeTicketMaxConsumes(CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK)).toBeNull();
+    expect(controlledNodeTicketMaxConsumes(CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND)).toBeNull();
 
     // Unknown input must still fail toward the historical browser budget, not
-    // accidentally inherit the unlimited remote-link contract.
+    // accidentally inherit the unlimited remote-link/install-command contract.
     for (const bogus of ['forever', '', null, 0, {}]) {
       expect(controlledNodeTicketMaxConsumes(bogus as never)).toBe(3);
     }

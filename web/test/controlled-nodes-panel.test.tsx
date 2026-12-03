@@ -2701,4 +2701,74 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.click(sudoActions.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     expect(rows[1]!.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-manual-btn')).toBeNull();
   });
+
+  it('defaults install auto-assign group to none and forwards selected teamId to download, link, install command, and revoke', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    const { container } = renderInstallTab();
+    const select = await waitFor(() => {
+      const el = container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el) throw new Error('auto-group select not rendered');
+      return el;
+    });
+    expect(select.value).toBe('');
+    expect(Array.from(select.querySelectorAll('option')).map((o) => ({ value: o.value, text: o.textContent }))).toEqual([
+      { value: '', text: 'controlled_nodes.auto_group_none' },
+      { value: 'desk-1', text: 'Ops Desk' },
+    ]);
+
+    // Default (none) omits teamId across download, copy link, copy command, and revoke
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-download-btn')!);
+    await waitFor(() => expect(downloadControlledNodeExecutable).toHaveBeenCalledTimes(1));
+    expect(downloadControlledNodeExecutable).toHaveBeenLastCalledWith(
+      { os: 'win', arch: 'x64' },
+      '',
+      { desktopWindow: expect.any(Object) },
+    );
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-link-btn')!);
+    await waitFor(() => expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
+    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => expect(createControlledNodeInstallCommand).toHaveBeenCalledTimes(1));
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
+    await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
+    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+
+    // Select a manageable group -> teamId is forwarded across all four actions
+    await act(async () => {
+      fireEvent.change(select, { target: { value: 'desk-1' } });
+    });
+    expect(select.value).toBe('desk-1');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-download-btn')!);
+    await waitFor(() => expect(downloadControlledNodeExecutable).toHaveBeenCalledTimes(2));
+    expect(downloadControlledNodeExecutable).toHaveBeenLastCalledWith(
+      { os: 'win', arch: 'x64' },
+      '',
+      { desktopWindow: expect.any(Object), teamId: 'desk-1' },
+    );
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-link-btn')!);
+    await waitFor(() => expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
+    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => expect(createControlledNodeInstallCommand).toHaveBeenCalledTimes(2));
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
+    await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
+    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+  });
+
+  it('hides the install auto-assign group selector when the user has no manageable groups', async () => {
+    listMintableDesks.mockResolvedValueOnce([]);
+    const { container } = renderInstallTab();
+    await waitFor(() => expect(listMintableDesks).toHaveBeenCalled());
+    await waitFor(() => expect(container.querySelector('.controlled-nodes-download-item.is-win')).toBeTruthy());
+    expect(container.querySelector('#controlled-nodes-auto-group-select')).toBeNull();
+  });
 });

@@ -407,19 +407,19 @@ export const CONTROLLED_NODE_TICKET_TTL_MS: Readonly<
  * How many downloads a ticket admits, per delivery mode.
  *
  * `browser` enrols one machine, with spare attempts so a failed download is
- * recoverable. `remote_link` uses `null` deliberately: it may be carried to any
- * number of machines until explicit revocation and must never fail because a
- * consume counter crossed an arbitrary threshold. The install command is a
- * separate, ten-year credential whose bounded fleet budget remains unchanged.
+ * recoverable. `remote_link` and `install_command` both use `null`
+ * deliberately: they may be carried to any number of machines until explicit
+ * revocation/expiry and must never fail because a consume counter crossed an
+ * arbitrary threshold.
  *
  * `null` is persisted as SQL NULL. Do not replace it with a very large integer:
  * doing so would only hide a finite limit and eventually make an otherwise-live
- * link fail for the wrong reason.
+ * credential fail for the wrong reason.
  */
 export const CONTROLLED_NODE_TICKET_MAX_CONSUMES = {
   [CONTROLLED_NODE_TICKET_DELIVERY.BROWSER]: 3,
   [CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK]: null,
-  [CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]: 500,
+  [CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]: null,
 } as const satisfies Readonly<Record<ControlledNodeTicketDelivery, number | null>>;
 
 /**

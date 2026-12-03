@@ -6,6 +6,10 @@ import { activeUserExistsSql } from '../security/user-status.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { enforceDaemonTokenRoute } from '../security/daemon-token-policy.js';
 import { Hono, type Context } from 'hono';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+} from '../enterprise-host.js';
 import { isAllowedServerUrl } from '../security/server-url.js';
 import { controlledNodeInstallCommand } from '../services/controlled-node-install-command.js';
 import { compress } from 'hono/compress';
@@ -206,13 +210,10 @@ const TICKET_BODY = z
      * single entry.
      */
     /**
-     * Accepted and ignored.
-     *
-     * Enrolment binds a device to a user; a group is an association made
-     * afterwards. Nothing sends this any more, but the body schema is strict,
-     * so rejecting it would 400 every browser still running the previous
-     * bundle -- the server ships before the tab is reloaded, and that ordering
-     * is exactly how the last install outage happened.
+     * Optional machine group (`teams.id`) to automatically add newly enrolled
+     * controlled nodes into upon redemption. Validated for `owner`/`admin`
+     * membership at mint time and re-verified (gracefully skipped if deleted or
+     * unauthorized) at redeem time.
      */
     teamId: z.string().trim().min(1).max(128).optional(),
     hostServerId: z.string().min(1).max(128).optional(),
@@ -262,13 +263,26 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = TICKET_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
-  const { os, arch, hostServerId } = parsed.data;
+  const { os, arch, hostServerId, teamId } = parsed.data;
+  const targetTeamId = teamId || undefined;
   const abiProfile = normalizeControlledNodeAbiProfile(parsed.data.abiProfile);
   const delivery = parsed.data.delivery && isControlledNodeTicketDelivery(parsed.data.delivery)
     ? parsed.data.delivery
     : CONTROLLED_NODE_TICKET_DELIVERY.BROWSER;
   if (!isControlledNodeOs(os) || !isControlledNodeArtifactArch(arch) || !isCanonicalControlledNodePair(os, arch, abiProfile)) {
     return c.json({ error: 'invalid_body' }, 400);
+  }
+  if (targetTeamId !== undefined) {
+    const teamAuth = await (c.env.DB as Database).queryOne<{ role: string }>(
+      `SELECT tm.role
+         FROM team_members tm
+         JOIN teams t ON t.id = tm.team_id
+        WHERE tm.team_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')`,
+      [targetTeamId, userId],
+    );
+    if (!teamAuth) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
   }
   if (hostServerId !== undefined) {
     // Only over a daemon this same user owns: the host link decides which entry
@@ -339,6 +353,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
   const encryptedTicket = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
     ? encryptBotConfig({ ticket: rawTicket }, encryptionKey)
     : null;
+  const stableRemoteTeamKey = targetTeamId ?? '';
   const inserted = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
     ? await (c.env.DB as Database).queryOne<{
       id: string; ticket_hash: string; encrypted_ticket: string;
@@ -347,18 +362,21 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
          (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
           encrypted_code, encrypted_ticket, delivery, consumed_count,
           max_consumes, ticket_expires_at, expires_at, reusable, created_at,
-          host_server_id, install_code_hash, abi_profile, abi_variants)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, NULL, NULL, TRUE, $11, $12, NULL, $13, $14::jsonb)
-       ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')))
+          host_server_id, install_code_hash, abi_profile, abi_variants,
+          target_team_id, stable_remote_binding_team_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, NULL, NULL, TRUE, $11, $12, NULL, $13, $14::jsonb, $15, $16)
+       ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')), (COALESCE(stable_remote_binding_team_key, '')))
          WHERE delivery = 'remote_link'
            AND revoked_at IS NULL
            AND encrypted_ticket IS NOT NULL
        DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
+           target_team_id = EXCLUDED.target_team_id,
            abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
        RETURNING id, ticket_hash, encrypted_ticket`,
       [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
        encryptedCode, encryptedTicket, delivery, maxConsumes, now,
-       hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants)],
+       hostServerId ?? null, ticketProfile, JSON.stringify(abiVariants),
+       targetTeamId ?? null, stableRemoteTeamKey],
     )
     : await (c.env.DB as Database).queryOne<{
       id: string; ticket_hash: string; encrypted_ticket: string | null;
@@ -367,12 +385,14 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
          (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
           encrypted_code, encrypted_ticket, delivery, consumed_count,
           max_consumes, ticket_expires_at, expires_at, reusable, created_at,
-          host_server_id, install_code_hash, abi_profile, abi_variants)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, 0, $9, $10, NULL, TRUE, $11, $12, $13, $14, $15::jsonb)
+          host_server_id, install_code_hash, abi_profile, abi_variants,
+          target_team_id, stable_remote_binding_team_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, 0, $9, $10, NULL, TRUE, $11, $12, $13, $14, $15::jsonb, $16, NULL)
        RETURNING id, ticket_hash, encrypted_ticket`,
       [ticketHash, codeHash, userId, os, arch, v.descriptor.sha256,
        encryptedCode, delivery, maxConsumes, ticketExpiresAt, now,
-       hostServerId ?? null, installCodeHash, ticketProfile, JSON.stringify(abiVariants)],
+       hostServerId ?? null, installCodeHash, ticketProfile, JSON.stringify(abiVariants),
+       targetTeamId ?? null],
     );
   if (!inserted) {
     return c.json({ error: 'ticket_mint_failed' }, 500);
@@ -418,6 +438,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     expiresAt: ticketExpiresAt,
     delivery,
     ownerUserId: userId,
+    targetTeamId: targetTeamId ?? null,
     ...(installCode
       ? {
         installCode,
@@ -442,7 +463,8 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = TICKET_BODY.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
-  const { os, arch, hostServerId } = parsed.data;
+  const { os, arch, hostServerId, teamId } = parsed.data;
+  const targetTeamKey = teamId ?? '';
   if (parsed.data.delivery !== CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
     || !isControlledNodeOs(os)
     || !isControlledNodeArtifactArch(arch)
@@ -458,11 +480,12 @@ enrollRoutes.delete('/v2/ticket', requireAuth(), async (c) => {
         AND os = $3
         AND arch = $4
         AND host_server_id IS NOT DISTINCT FROM $5
+        AND COALESCE(stable_remote_binding_team_key, '') = $6
         AND delivery = 'remote_link'
         AND encrypted_ticket IS NOT NULL
         AND revoked_at IS NULL
       RETURNING id`,
-    [now, userId, os, arch, hostServerId ?? null],
+    [now, userId, os, arch, hostServerId ?? null, targetTeamKey],
   );
   if (revoked) {
     await logAudit({
@@ -2428,13 +2451,14 @@ enrollRoutes.post('/v2/redeem', async (c) => {
         os: string;
         arch: string;
         host_server_id: string | null;
+        target_team_id: string | null;
         abi_profile?: unknown;
         abi_variants?: unknown;
         artifact_sha256: string;
         delivery: string;
       }>(
         `SELECT id, owner_user_id, expires_at, reusable, revoked_at,
-                used_at, redeemed_server_id, host_server_id,
+                used_at, redeemed_server_id, host_server_id, target_team_id,
                 install_id, node_token_hash, os, arch, abi_profile, abi_variants, artifact_sha256, delivery
            FROM controlled_node_enrollments_v2
           WHERE code_hash = $1
@@ -2571,6 +2595,68 @@ enrollRoutes.post('/v2/redeem', async (c) => {
           [row.id, now, installId, nodeTokenHash, serverId],
         );
         if (upd.changes !== 1) throw new Error('concurrent_legacy_redeem');
+      }
+
+      // Optional auto-group assignment: only when creating a new server (never
+      // re-added on idempotent replay) and only if the target group still exists
+      // and the ticket owner retains owner/admin (+ enterprise) permission.
+      // Missing/deleted/unauthorized group gracefully skips assignment so
+      // enrollment completes ungrouped.
+      if (row.target_team_id) {
+        const teamAuth = await tx.queryOne<{ role: string }>(
+          `SELECT tm.role
+             FROM team_members tm
+             JOIN teams t ON t.id = tm.team_id
+            WHERE tm.team_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')`,
+          [row.target_team_id, row.owner_user_id],
+        );
+        if (teamAuth) {
+          let canBind = true;
+          const plugin = getLoadedEnterpriseServerPlugin();
+          if (plugin?.applyMachineDeskBindingInTx) {
+            let teamEnterpriseId: string | null = null;
+            const colRow = await tx.queryOne<{ exists?: boolean }>(
+              "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'teams' AND column_name = 'enterprise_id') AS exists",
+            );
+            if (colRow?.exists) {
+              const teamRow = await tx.queryOne<{ enterprise_id?: string | null }>(
+                'SELECT enterprise_id FROM teams WHERE id = $1',
+                [row.target_team_id],
+              );
+              teamEnterpriseId = teamRow?.enterprise_id ?? null;
+            }
+            await tx.execute('SAVEPOINT enroll_auto_group');
+            try {
+              await assertEnterpriseSchemaGuardInTx(tx, plugin);
+              const decision = await plugin.applyMachineDeskBindingInTx(tx, {
+                teamId: row.target_team_id,
+                serverId,
+                actorUserId: row.owner_user_id,
+                machineOwnerUserId: row.owner_user_id,
+                teamEnterpriseId,
+                member: true,
+              });
+              canBind = decision.allowed;
+              if (canBind) {
+                await tx.execute('RELEASE SAVEPOINT enroll_auto_group');
+              } else {
+                await tx.execute('ROLLBACK TO SAVEPOINT enroll_auto_group');
+                await tx.execute('RELEASE SAVEPOINT enroll_auto_group');
+              }
+            } catch {
+              await tx.execute('ROLLBACK TO SAVEPOINT enroll_auto_group').catch(() => {});
+              await tx.execute('RELEASE SAVEPOINT enroll_auto_group').catch(() => {});
+              canBind = false;
+            }
+          }
+          if (canBind) {
+            await tx.execute(
+              `INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)
+               ON CONFLICT (server_id, team_id) DO NOTHING`,
+              [serverId, row.target_team_id, now],
+            );
+          }
+        }
       }
       return {
         kind: 'created' as const,

@@ -3953,6 +3953,8 @@ export function beginControlledNodeDesktopDownload(): Window {
 export interface ControlledNodeDownloadOptions {
   /** Desktop window opened synchronously at click time via {@link beginControlledNodeDesktopDownload}. */
   desktopWindow?: Window | null;
+  /** Optional machine group (`teams.id`) to auto-assign newly enrolled nodes into. */
+  teamId?: string;
 }
 
 /**
@@ -4009,7 +4011,10 @@ export async function downloadControlledNodeExecutable(
   if (!nativeRuntime && !desktopWindow) throw new Error('desktop_window_required');
 
   try {
-    const ticket = await mintControlledNodeExecutableTicket(selection, teamId);
+    const targetTeamId = opts.teamId?.trim() || undefined;
+    const ticket = targetTeamId
+      ? await mintControlledNodeExecutableTicket(selection, teamId, undefined, targetTeamId)
+      : await mintControlledNodeExecutableTicket(selection, teamId);
     const url = buildControlledNodeBootstrapUrl(ticket.ticket, ticket.abiProfile);
     if (nativeRuntime) {
       const { Browser } = await import('@capacitor/browser');
@@ -4035,25 +4040,34 @@ export async function downloadControlledNodeExecutable(
 export async function createControlledNodeRemoteInstallLink(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<{ url: string; expiresAt: number | null; ticketId: string }> {
   const { mintControlledNodeRemoteInstallLink } = await import('./api/machines.js');
-  return mintControlledNodeRemoteInstallLink(selection, hostServerId);
+  return teamId
+    ? mintControlledNodeRemoteInstallLink(selection, hostServerId, teamId)
+    : mintControlledNodeRemoteInstallLink(selection, hostServerId);
 }
 
 export async function revokeControlledNodeRemoteInstallLink(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<boolean> {
   const machines = await import('./api/machines.js');
-  return machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId);
+  return teamId
+    ? machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId, teamId)
+    : machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId);
 }
 
 export async function createControlledNodeInstallCommand(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<{ command: string; expiresAt: number; ticketId: string }> {
   const { mintControlledNodeInstallCommand } = await import('./api/machines.js');
-  return mintControlledNodeInstallCommand(selection, hostServerId);
+  return teamId
+    ? mintControlledNodeInstallCommand(selection, hostServerId, teamId)
+    : mintControlledNodeInstallCommand(selection, hostServerId);
 }
 
 export async function previewAttachment(serverId: string, attachmentId: string, sessionName?: string): Promise<void> {
