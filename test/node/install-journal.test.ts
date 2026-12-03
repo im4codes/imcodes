@@ -4,6 +4,7 @@ import { mkdtemp, rm, stat, writeFile, open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  INSTALL_JOURNAL_VERSION,
   INSTALL_PHASES,
   nextPhase,
   phaseIndex,
@@ -513,5 +514,93 @@ describe('ABI journal identity', () => {
   it.each([null, [], 'unknown', 1])('rejects persisted invalid ABI %j', async (abiProfile) => {
     await writeFile(path, JSON.stringify({ version: 1, phase: 'elevated', updatedAt: 1, abiProfile }));
     await expect(loadInstallJournal(path)).rejects.toThrow(InstallJournalCorruptError);
+  });
+});
+
+describe('pre-enrollment journal reset', () => {
+  it('resets abandoned credential_prepared and files_staged journals cleanly with fresh identity and artifact', async () => {
+    const receipt = {
+      path: '/var/lib/imcodes-node/imcodes-node-linux',
+      size: 4096,
+      sha256: '1'.repeat(64),
+      sourceIdentity: { dev: 1, ino: 2, size: 4096, mtimeMs: 1, ctimeMs: 1 },
+      stagedIdentity: { dev: 1, ino: 3, size: 4096, mtimeMs: 2, ctimeMs: 2 },
+    };
+    const elevated = await writeInstallPhase(path, 'elevated', { now: 1 });
+    const prepared = await writeInstallPhase(path, 'credential_prepared', {
+      now: 2,
+      previous: elevated,
+      ...IDENTITY,
+      abiProfile: CONTROLLED_NODE_ABI_GLIBC217,
+    });
+    const staged = await writeInstallPhase(path, 'files_staged', {
+      now: 3,
+      previous: prepared,
+      stagedExePath: receipt.path,
+      stagedReceipt: receipt,
+    });
+
+    const newArtifact = { sha256: 'e'.repeat(64), size: 16384 };
+    const reset = await writeInstallPhase(path, 'credential_prepared', {
+      now: 10,
+      previous: staged,
+      resetPreEnrollment: true,
+      installId: 'inst-fresh',
+      nodeTokenHash: 'f'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+      sourceArtifact: newArtifact,
+    });
+    expect(reset).toEqual({
+      version: INSTALL_JOURNAL_VERSION,
+      phase: 'credential_prepared',
+      updatedAt: 10,
+      installId: 'inst-fresh',
+      nodeTokenHash: 'f'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+      sourceArtifact: newArtifact,
+    });
+    expect(reset.stagedExePath).toBeUndefined();
+    expect(reset.stagedReceipt).toBeUndefined();
+    expect(reset.abiProfile).toBeUndefined();
+
+    // Also resets from credential_prepared without prior staging
+    const resetPrepared = await writeInstallPhase(path, 'credential_prepared', {
+      now: 11,
+      previous: reset,
+      resetPreEnrollment: true,
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      installId: 'inst-fresh-2',
+      nodeTokenHash: '9'.repeat(64),
+      sourceExePath: '/tmp/new-2/imcodes-node',
+      sourceArtifact: { sha256: '8'.repeat(64), size: 20480 },
+    });
+    expect(resetPrepared.installId).toBe('inst-fresh-2');
+    expect(resetPrepared.abiProfile).toBe(CONTROLLED_NODE_ABI_MODERN);
+  });
+
+  it('refuses pre-enrollment reset after enrolled or with non-credential_prepared target', async () => {
+    const enrolled = await advanceToEnrolled();
+    await expect(writeInstallPhase(path, 'credential_prepared', {
+      now: 10,
+      previous: enrolled,
+      resetPreEnrollment: true,
+      installId: 'inst-fresh',
+      nodeTokenHash: 'f'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+      sourceArtifact: { sha256: 'e'.repeat(64), size: 16384 },
+    })).rejects.toThrow(InstallJournalTransitionError);
+
+    const path2 = join(dir, 'wrong-phase.json');
+    const e2 = await writeInstallPhase(path2, 'elevated', { now: 1 });
+    const p2 = await writeInstallPhase(path2, 'credential_prepared', { now: 2, previous: e2, ...IDENTITY });
+    await expect(writeInstallPhase(path2, 'files_staged', {
+      now: 3,
+      previous: p2,
+      resetPreEnrollment: true,
+      installId: 'inst-fresh',
+      nodeTokenHash: 'f'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+      sourceArtifact: { sha256: 'e'.repeat(64), size: 16384 },
+    })).rejects.toThrow(InstallJournalTransitionError);
   });
 });

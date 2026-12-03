@@ -463,6 +463,7 @@ export async function writeInstallPhase(
     cleanupStatus?: SourceCleanupStatus;
     healthyAt?: number;
     allowIdentityRotation?: boolean;
+    resetPreEnrollment?: boolean;
     now: number;
     previous?: InstallJournal | null;
   },
@@ -477,35 +478,69 @@ export async function writeInstallPhase(
   const previous = onDisk;
   const previousIndex = phaseIndex(previous.phase);
   const nextIndex = phaseIndex(phase);
-  if (nextIndex < previousIndex) {
-    throw new InstallJournalTransitionError(`install journal backward transition: ${previous.phase} -> ${phase}`);
-  }
-  if (nextIndex > previousIndex + 1) {
-    throw new InstallJournalTransitionError(`install journal phase jump: ${previous.phase} -> ${phase}`);
-  }
   if (!Number.isSafeInteger(extra.now) || extra.now < previous.updatedAt) {
     throw new InstallJournalTransitionError('install journal timestamp moved backward or is invalid');
   }
-  const patch: Partial<InstallJournal> = {
-    phase,
-    updatedAt: extra.now,
-    abiProfile: extra.abiProfile,
-    installId: extra.installId,
-    nodeTokenHash: extra.nodeTokenHash,
-    sourceExePath: extra.sourceExePath,
-    sourceArtifact: extra.sourceArtifact,
-    stagedExePath: extra.stagedExePath,
-    stagedReceipt: extra.stagedReceipt,
-    serverId: extra.serverId,
-    serviceName: extra.serviceName,
-    serviceReceipt: extra.serviceReceipt,
-    serviceStartRequestedAt: extra.serviceStartRequestedAt,
-    cleanupStatus: extra.cleanupStatus,
-    healthyAt: extra.healthyAt,
-  };
-  assertImmutableMetadata(previous, patch, phase, { allowIdentityRotation: extra.allowIdentityRotation });
+  let payload: InstallJournal;
+  if (extra.resetPreEnrollment) {
+    if (phase !== 'credential_prepared') {
+      throw new InstallJournalTransitionError('install journal pre-enrollment reset requires target phase credential_prepared');
+    }
+    if (previousIndex < phaseIndex('credential_prepared') || previousIndex > phaseIndex('files_staged')) {
+      throw new InstallJournalTransitionError(`install journal pre-enrollment reset invalid from phase ${previous.phase}`);
+    }
+    if (
+      previous.serverId !== undefined
+      || previous.serviceName !== undefined
+      || previous.serviceReceipt !== undefined
+      || previous.serviceStartRequestedAt !== undefined
+      || previous.healthyAt !== undefined
+    ) {
+      throw new InstallJournalTransitionError('install journal pre-enrollment reset forbidden after enrollment metadata exists');
+    }
+    if (!extra.installId || !extra.nodeTokenHash || !extra.sourceExePath || !extra.sourceArtifact) {
+      throw new InstallJournalTransitionError(
+        'install journal pre-enrollment reset requires fresh install identity and sourceArtifact',
+      );
+    }
+    payload = {
+      version: INSTALL_JOURNAL_VERSION,
+      phase: 'credential_prepared',
+      updatedAt: extra.now,
+      ...(extra.abiProfile !== undefined ? { abiProfile: extra.abiProfile } : {}),
+      installId: extra.installId,
+      nodeTokenHash: extra.nodeTokenHash,
+      sourceExePath: extra.sourceExePath,
+      sourceArtifact: extra.sourceArtifact,
+    };
+  } else {
+    if (nextIndex < previousIndex) {
+      throw new InstallJournalTransitionError(`install journal backward transition: ${previous.phase} -> ${phase}`);
+    }
+    if (nextIndex > previousIndex + 1) {
+      throw new InstallJournalTransitionError(`install journal phase jump: ${previous.phase} -> ${phase}`);
+    }
+    const patch: Partial<InstallJournal> = {
+      phase,
+      updatedAt: extra.now,
+      abiProfile: extra.abiProfile,
+      installId: extra.installId,
+      nodeTokenHash: extra.nodeTokenHash,
+      sourceExePath: extra.sourceExePath,
+      sourceArtifact: extra.sourceArtifact,
+      stagedExePath: extra.stagedExePath,
+      stagedReceipt: extra.stagedReceipt,
+      serverId: extra.serverId,
+      serviceName: extra.serviceName,
+      serviceReceipt: extra.serviceReceipt,
+      serviceStartRequestedAt: extra.serviceStartRequestedAt,
+      cleanupStatus: extra.cleanupStatus,
+      healthyAt: extra.healthyAt,
+    };
+    assertImmutableMetadata(previous, patch, phase, { allowIdentityRotation: extra.allowIdentityRotation });
+    payload = mergeJournal(previous, patch);
+  }
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const payload = mergeJournal(previous, patch);
   validateJournalMetadata(payload);
   const temp = `${path}.${process.pid}.tmp`;
   const fh = await open(temp, 'w', 0o600);

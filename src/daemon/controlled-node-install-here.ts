@@ -15,6 +15,7 @@ import {
   type RemoteDesktopLoginScreenError,
 } from '../../shared/remote-desktop-login-screen.js';
 import type { DaemonCredential } from './machine-mcp-deps.js';
+import logger from '../util/logger.js';
 
 /**
  * Installing the IM.codes controlled node on a Linux or macOS daemon's own
@@ -30,8 +31,47 @@ import type { DaemonCredential } from './machine-mcp-deps.js';
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
 const SUDO_PROBE_TIMEOUT_MS = 15_000;
 const MAX_SCRIPT_BYTES = 256 * 1024;
+const MAX_LOG_STDERR_CHARS = 1024;
+const MAX_LOG_MESSAGE_CHARS = 512;
 const SUDO = '/usr/bin/sudo';
 const OSASCRIPT = '/usr/bin/osascript';
+
+export interface ControlledNodeInstallLogger {
+  warn: (obj: Record<string, unknown>, msg: string) => void;
+}
+
+function sanitizeInstallerLogText(raw: unknown, maxChars: number): string {
+  const str = typeof raw === 'string' ? raw : raw === undefined || raw === null ? '' : String(raw);
+  const redacted = str
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/("(?:enrollToken|nodeToken|token|accessCode|secret|password)"\s*:\s*)"[^"]*"/gi, '$1"[REDACTED]"')
+    .replace(/\b(enroll[_-]?token|node[_-]?token|access[_-]?code|token|password|secret)=([^\s&"']+)/gi, '$1=[REDACTED]')
+    .replace(/(\/i\/)[A-Za-z0-9_-]+/g, '$1[REDACTED]')
+    .trim();
+  if (redacted.length <= maxChars) return redacted;
+  return `...(truncated)...${redacted.slice(-maxChars)}`;
+}
+
+function extractAdminExecError(error: unknown): {
+  exitCode: number | string | null;
+  signal: string | null;
+  killed: boolean;
+  stderr: string;
+  errorMessage: string;
+} {
+  const err = (error && typeof error === 'object')
+    ? (error as { code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown; message?: unknown })
+    : null;
+  const exitCode = typeof err?.code === 'number' || typeof err?.code === 'string' ? err.code : null;
+  const signal = typeof err?.signal === 'string' ? err.signal : null;
+  const killed = Boolean(err?.killed);
+  const stderr = sanitizeInstallerLogText(err?.stderr, MAX_LOG_STDERR_CHARS);
+  const errorMessage = sanitizeInstallerLogText(
+    error instanceof Error ? error.message : err?.message ?? error,
+    MAX_LOG_MESSAGE_CHARS,
+  );
+  return { exitCode, signal, killed, stderr, errorMessage };
+}
 
 /** The artifact this computer needs, or null where a daemon cannot install one. */
 export function controlledNodeInstallHereTarget(
@@ -77,25 +117,48 @@ export async function runControlledNodeInstallScriptAsAdmin(
   script: string,
   run: ControlledNodeAdminCommandRunner = runCommand,
   isRoot: boolean = typeof process.getuid === 'function' && process.getuid() === 0,
+  log: ControlledNodeInstallLogger = logger,
 ): Promise<ControlledNodeAdminRunOutcome> {
   if (isRoot) {
-    return run('/bin/sh', [script], INSTALL_TIMEOUT_MS).then(() => 'ok' as const, () => 'failed' as const);
+    try {
+      await run('/bin/sh', [script], INSTALL_TIMEOUT_MS);
+      return 'ok';
+    } catch (error) {
+      log.warn({ platform, elevation: 'root', ...extractAdminExecError(error) }, 'controlled-node install script failed');
+      return 'failed';
+    }
   }
   const passwordless = await run(SUDO, ['-n', 'true'], SUDO_PROBE_TIMEOUT_MS).then(() => true, () => false);
   if (passwordless) {
-    return run(SUDO, ['-n', '/bin/sh', script], INSTALL_TIMEOUT_MS).then(() => 'ok' as const, () => 'failed' as const);
+    try {
+      await run(SUDO, ['-n', '/bin/sh', script], INSTALL_TIMEOUT_MS);
+      return 'ok';
+    } catch (error) {
+      log.warn({ platform, elevation: 'sudo', ...extractAdminExecError(error) }, 'controlled-node install script failed');
+      return 'failed';
+    }
   }
-  if (platform !== 'darwin') return 'admin_required';
+  if (platform !== 'darwin') {
+    log.warn({ platform, elevation: 'sudo_probe' }, 'controlled-node install requires passwordless sudo or manual privilege elevation');
+    return 'admin_required';
+  }
   // The path travels as an argument, never inside the AppleScript source.
-  return run(OSASCRIPT, [
-    '-e', 'on run argv',
-    '-e', 'do shell script "/bin/sh " & quoted form of (item 1 of argv) with administrator privileges',
-    '-e', 'end run',
-    script,
-  ], INSTALL_TIMEOUT_MS).then(
-    () => 'ok' as const,
-    (error: { stderr?: string }) => (/\(-128\)|User canceled/i.test(error?.stderr ?? '') ? 'declined' as const : 'failed' as const),
-  );
+  try {
+    await run(OSASCRIPT, [
+      '-e', 'on run argv',
+      '-e', 'do shell script "/bin/sh " & quoted form of (item 1 of argv) with administrator privileges',
+      '-e', 'end run',
+      script,
+    ], INSTALL_TIMEOUT_MS);
+    return 'ok';
+  } catch (error) {
+    const rawStderr = error && typeof error === 'object' ? String((error as { stderr?: unknown }).stderr ?? '') : '';
+    if (/\(-128\)|User canceled/i.test(rawStderr)) {
+      return 'declined';
+    }
+    log.warn({ platform, elevation: 'osascript', ...extractAdminExecError(error) }, 'controlled-node install script failed');
+    return 'failed';
+  }
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -112,6 +175,7 @@ export interface InstallControlledNodeHereInput {
   fetchImpl?: typeof fetch;
   runAsAdmin?: (platform: NodeJS.Platform, script: string) => Promise<ControlledNodeAdminRunOutcome>;
   onState?: (state: 'downloading' | 'elevating') => void;
+  log?: ControlledNodeInstallLogger;
 }
 
 /**
@@ -123,6 +187,7 @@ export interface InstallControlledNodeHereInput {
 export async function installControlledNodeHere(
   input: InstallControlledNodeHereInput,
 ): Promise<RemoteDesktopLoginScreenError | null> {
+  const log = input.log ?? logger;
   const credential = await input.loadCredential();
   if (!credential) return REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.NOT_BOUND;
 
@@ -133,15 +198,24 @@ export async function installControlledNodeHere(
     // The script runs as root, so it is only ever fetched over TLS (loopback
     // HTTP only for a development server), and never through a redirect.
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))) {
+      log.warn({ platform: input.platform, protocol: url.protocol }, 'controlled-node install script URL refused');
       return REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.DOWNLOAD_FAILED;
     }
     const response = await (input.fetchImpl ?? fetch)(url, { redirect: 'error' });
-    if (!response.ok) return REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.DOWNLOAD_FAILED;
+    if (!response.ok) {
+      log.warn({ platform: input.platform, status: response.status }, 'controlled-node install script download failed');
+      return REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.DOWNLOAD_FAILED;
+    }
     script = await response.text();
-  } catch {
+  } catch (error) {
+    log.warn(
+      { platform: input.platform, errorMessage: sanitizeInstallerLogText(error instanceof Error ? error.message : error, MAX_LOG_MESSAGE_CHARS) },
+      'controlled-node install script download failed',
+    );
     return REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.DOWNLOAD_FAILED;
   }
   if (!script.startsWith('#!/bin/sh') || Buffer.byteLength(script) > MAX_SCRIPT_BYTES) {
+    log.warn({ platform: input.platform, scriptBytes: Buffer.byteLength(script) }, 'controlled-node install script validation failed');
     return REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.DOWNLOAD_FAILED;
   }
 
@@ -152,7 +226,9 @@ export async function installControlledNodeHere(
   await writeFile(scriptPath, script, { mode: 0o700 });
   input.onState?.('elevating');
   try {
-    const outcome = await (input.runAsAdmin ?? runControlledNodeInstallScriptAsAdmin)(input.platform, scriptPath);
+    const outcome = await (input.runAsAdmin
+      ? input.runAsAdmin(input.platform, scriptPath)
+      : runControlledNodeInstallScriptAsAdmin(input.platform, scriptPath, runCommand, undefined, log));
     if (outcome === 'ok') return null;
     if (outcome === 'admin_required') return REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.ADMIN_REQUIRED;
     if (outcome === 'declined') return REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.ELEVATION_DECLINED;

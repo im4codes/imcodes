@@ -1187,4 +1187,69 @@ describe('pending_setup disposition when unbound without credential or trailer',
     await expect(bootstrapControlledNodeWithDisposition(deps)).rejects.toThrow(/windows_credential_acl_insecure/);
     expect(deps.prepareCredentialDir).not.toHaveBeenCalled();
   });
+
+  it('restarts abandoned pre-enrollment install when enrollmentBlob provides a newer artifact or different ABI profile', async () => {
+    const freshIdentity: PendingInstallIdentity = {
+      installId: 'inst-fresh-2',
+      nodeToken: 'tok-fresh-2',
+      nodeTokenHash: '9'.repeat(64),
+      sourceExePath: '/tmp/new/imcodes-node',
+    };
+    const persistedIdentities: PendingInstallIdentity[] = [];
+    const deps = makeDeps({
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      enrollmentBlob: { ...BLOB, abiProfile: CONTROLLED_NODE_ABI_MODERN },
+      sourceExecutablePath: '/tmp/new/imcodes-node',
+      loadInstallIdentity: vi.fn(async () => IDENTITY),
+      generateInstallIdentity: vi.fn(() => ({ ...freshIdentity })),
+      persistInstallIdentity: vi.fn(async (id) => { persistedIdentities.push({ ...id }); }),
+      inspectSourceArtifact: vi.fn(async () => ({ sha256: '7'.repeat(64), size: 8192 })),
+      loadInstallJournal: vi.fn(async () => ({
+        version: INSTALL_JOURNAL_VERSION,
+        abiProfile: CONTROLLED_NODE_ABI_GLIBC217,
+        phase: 'files_staged' as InstallPhase,
+        updatedAt: 50,
+        installId: IDENTITY.installId,
+        nodeTokenHash: IDENTITY.nodeTokenHash,
+        sourceExePath: '/tmp/old/imcodes-node',
+        sourceArtifact: { sha256: 'c'.repeat(64), size: 4096 },
+        stagedExePath: '/tmp/staged/imcodes-node',
+        stagedReceipt: STAGED_RECEIPT,
+      })),
+    });
+
+    const result = await bootstrapControlledNodeWithDisposition(deps);
+    expect(result).toMatchObject({ credential: CRED, disposition: 'handoff_complete' });
+    expect(persistedIdentities).toEqual([freshIdentity]);
+    expect(deps.redeemEnrollmentV2).toHaveBeenCalledWith(
+      { ...BLOB, abiProfile: CONTROLLED_NODE_ABI_MODERN },
+      freshIdentity,
+    );
+    expect(deps.phases).toEqual(['credential_prepared', 'files_staged', 'enrolled', 'service_registered', 'service_start_requested']);
+    expect(result.journal.installId).toBe(freshIdentity.installId);
+    expect(result.journal.sourceArtifact).toEqual({ sha256: '7'.repeat(64), size: 8192 });
+  });
+
+  it('never resets sourceArtifact when journal already reached enrolled phase even if enrollmentBlob is provided', async () => {
+    const deps = makeDeps({
+      enrollmentBlob: BLOB,
+      loadInstallIdentity: vi.fn(async () => IDENTITY),
+      inspectSourceArtifact: vi.fn(async () => ({ sha256: 'f'.repeat(64), size: 9999 })),
+      loadInstallJournal: vi.fn(async () => ({
+        version: INSTALL_JOURNAL_VERSION,
+        phase: 'enrolled' as InstallPhase,
+        updatedAt: 50,
+        installId: IDENTITY.installId,
+        nodeTokenHash: IDENTITY.nodeTokenHash,
+        sourceExePath: '/tmp/download/imcodes-node',
+        sourceArtifact: { sha256: 'c'.repeat(64), size: 4096 },
+        stagedExePath: '/tmp/staged/imcodes-node',
+        stagedReceipt: STAGED_RECEIPT,
+        serverId: 'srv-1',
+      })),
+    });
+
+    await expect(bootstrapControlledNodeWithDisposition(deps))
+      .rejects.toThrow(/source executable does not match the journal source artifact/);
+  });
 });

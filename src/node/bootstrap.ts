@@ -472,6 +472,23 @@ async function resolveEnrollmentSource(
   return trailerRange;
 }
 
+function canRestartPreEnrollmentInstall(
+  deps: Pick<ControlledNodeBootstrapDeps, 'enrollmentBlob'>,
+  journal: Pick<
+    InstallJournal,
+    'phase' | 'serverId' | 'serviceName' | 'serviceReceipt' | 'serviceStartRequestedAt' | 'healthyAt'
+  >,
+): boolean {
+  return Boolean(deps.enrollmentBlob)
+    && phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
+    && phaseIndex(journal.phase) <= phaseIndex('files_staged')
+    && journal.serverId === undefined
+    && journal.serviceName === undefined
+    && journal.serviceReceipt === undefined
+    && journal.serviceStartRequestedAt === undefined
+    && journal.healthyAt === undefined;
+}
+
 async function ensureIdentityPrepared(
   deps: ControlledNodeBootstrapDeps,
   journal: InstallJournal,
@@ -479,6 +496,43 @@ async function ensureIdentityPrepared(
 ): Promise<{ journal: InstallJournal; identity: PendingInstallIdentity }> {
   assertProductionServerUrl(blob.serverUrl);
   await deps.prepareCredentialDir();
+
+  // Identify the installer the human launched by its CONTENT. The path it was
+  // downloaded to legitimately differs on a retry; the bytes do not. This exe
+  // has already passed release publisher trust and verified-source checks
+  // before reaching here, so the digest below is taken from a trusted artifact.
+  const sourceArtifact = await deps.inspectSourceArtifact(deps.sourceExecutablePath);
+  const targetAbiProfile = deps.abiProfile ?? CONTROLLED_NODE_RUNTIME_ABI_PROFILE;
+  const artifactMismatch = journal.sourceArtifact !== undefined
+    && (journal.sourceArtifact.sha256 !== sourceArtifact.sha256
+      || journal.sourceArtifact.size !== sourceArtifact.size);
+  const abiMismatch = phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
+    && normalizeControlledNodeAbiProfile(journal.abiProfile) !== targetAbiProfile;
+
+  // When a prior install abandoned BEFORE enrolling (no credential.json and journal
+  // <= files_staged) and an explicit fresh stdin enrollment invokes a newer package
+  // or different ABI profile, reset the abandoned pre-enrollment identity & journal
+  // so staging + redemption proceed cleanly. Standalone retries WITHOUT a fresh
+  // enrollmentBlob still fail closed below if the artifact bytes changed.
+  if ((artifactMismatch || abiMismatch) && canRestartPreEnrollmentInstall(deps, journal)) {
+    deps.warn('controlled node restarting abandoned pre-enrollment install with fresh identity for updated installer artifact');
+    const freshIdentity = deps.generateInstallIdentity();
+    freshIdentity.sourceExePath = deps.sourceExecutablePath;
+    await deps.persistInstallIdentity(freshIdentity);
+    const resetJournal = await deps.writeInstallPhase(deps.journalPath, 'credential_prepared', {
+      now: Math.max(deps.now, journal.updatedAt),
+      previous: journal,
+      resetPreEnrollment: true,
+      ...(targetAbiProfile !== CONTROLLED_NODE_ABI_MODERN
+        ? { abiProfile: targetAbiProfile } : {}),
+      installId: freshIdentity.installId,
+      nodeTokenHash: freshIdentity.nodeTokenHash,
+      sourceExePath: freshIdentity.sourceExePath,
+      sourceArtifact,
+    });
+    return { journal: resetJournal, identity: freshIdentity };
+  }
+
   let identity = await deps.loadInstallIdentity();
   const identityAlreadyRequired = phaseIndex(journal.phase) >= phaseIndex('credential_prepared');
   if (!identity && identityAlreadyRequired) {
@@ -496,21 +550,13 @@ async function ensureIdentityPrepared(
     throw new Error('controlled node install identity does not match journal nodeTokenHash');
   }
 
-  // Identify the installer the human launched by its CONTENT. The path it was
-  // downloaded to legitimately differs on a retry; the bytes do not. This exe
-  // has already passed release publisher trust and verified-source checks
-  // before reaching here, so the digest below is taken from a trusted artifact.
-  const sourceArtifact = await deps.inspectSourceArtifact(deps.sourceExecutablePath);
-
   // P0-1. Compare the running executable against the pinned artifact on EVERY
   // boot, before any phase advances, whether or not the path changed.
   //
   // Checking only when the path moved left the worst case open: drop different
   // bytes at the SAME path the journal already trusts and nothing ever looked.
   // The path is not the identity; these bytes are.
-  if (journal.sourceArtifact !== undefined
-    && (journal.sourceArtifact.sha256 !== sourceArtifact.sha256
-      || journal.sourceArtifact.size !== sourceArtifact.size)) {
+  if (artifactMismatch) {
     throw new Error('controlled node install source executable does not match the journal source artifact');
   }
 
@@ -606,7 +652,7 @@ async function ensureExecutableStaged(
     ? journal.phase
     : 'files_staged';
   return deps.writeInstallPhase(deps.journalPath, restagePhase, {
-    now: deps.now,
+    now: Math.max(deps.now, journal.updatedAt),
     previous: journal,
     stagedExePath: deps.stagedExecutablePath,
     stagedReceipt,
@@ -634,7 +680,7 @@ async function ensureEnrolled(
   } catch (err) {
     if (!recovering) {
       await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
-        now: deps.now,
+        now: Math.max(deps.now, journal.updatedAt),
         previous: journal,
         installId: identity.installId,
         nodeTokenHash: identity.nodeTokenHash,
@@ -657,7 +703,7 @@ async function ensureEnrolled(
     : 'skipped';
 
   journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'enrolled'), {
-    now: deps.now,
+    now: Math.max(deps.now, journal.updatedAt),
     previous: journal,
     installId: identity.installId,
     nodeTokenHash: identity.nodeTokenHash,
@@ -710,7 +756,7 @@ async function ensureServiceRegistered(
   }
   const serviceReceipt = await deps.inspectDefinition(await deps.installDefinition(stagedPath));
   return deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'service_registered'), {
-    now: deps.now,
+    now: Math.max(deps.now, journal.updatedAt),
     previous: journal,
     serviceName: serviceReceipt.name,
     serviceReceipt,
@@ -1265,7 +1311,7 @@ async function prepareServiceStartRequested(
   const receipt = receiptFromJournal(journal);
   if (phaseIndex(journal.phase) < phaseIndex('service_start_requested')) {
     journal = await deps.writeInstallPhase(deps.journalPath, repairPhase(journal, 'service_start_requested'), {
-      now: deps.now,
+      now: Math.max(deps.now, journal.updatedAt),
       previous: journal,
       serviceStartRequestedAt: deps.now,
       serviceName: receipt.name,
@@ -1339,7 +1385,8 @@ async function bootstrapControlledNodeWithDispositionLocked(deps: ControlledNode
     if (deps.enrollmentBlob && normalizeControlledNodeAbiProfile(deps.enrollmentBlob.abiProfile) !== abiProfile) {
       throw new Error('controlled node stdin enrollment ABI profile does not match the executable');
     }
-    if (phaseIndex(preloadedJournal.phase) >= phaseIndex('credential_prepared')
+    if (!canRestartPreEnrollmentInstall(deps, preloadedJournal)
+      && phaseIndex(preloadedJournal.phase) >= phaseIndex('credential_prepared')
       && normalizeControlledNodeAbiProfile(preloadedJournal.abiProfile) !== abiProfile) {
       throw new Error('controlled node persisted ABI profile does not match the executable');
     }
@@ -1352,8 +1399,10 @@ async function bootstrapControlledNodeWithDispositionLocked(deps: ControlledNode
   if (deps.enrollmentBlob && normalizeControlledNodeAbiProfile(deps.enrollmentBlob.abiProfile) !== abiProfile) {
     throw new Error('controlled node stdin enrollment ABI profile does not match the executable');
   }
+  const allowPreEnrollReset = !existing && canRestartPreEnrollmentInstall(deps, journal);
   if ((existing && normalizeControlledNodeAbiProfile(existing.abiProfile) !== abiProfile)
-    || (phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
+    || (!allowPreEnrollReset
+      && phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
       && normalizeControlledNodeAbiProfile(journal.abiProfile) !== abiProfile)) {
     throw new Error('controlled node persisted ABI profile does not match the executable');
   }

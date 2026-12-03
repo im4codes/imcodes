@@ -1921,6 +1921,111 @@ describe('bootstrapControlledNodeWithDisposition via stdin enrollment', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it.each(['credential_prepared', 'files_staged'] as const)(
+    'reinstalls cleanly via --enroll-stdin when abandoned pre-enrollment %s journal has prior sourceArtifact (datou repro)',
+    async (abandonedPhase) => {
+      const dir = await mkdtemp(join(tmpdir(), `imcodes-stdin-abandoned-${abandonedPhase}-`));
+      try {
+        const oldSourcePath = join(dir, 'tmp-old', 'imcodes-node');
+        const newSourcePath = join(dir, 'tmp-new', 'imcodes-node');
+        const stagedPath = join(dir, 'staged', 'imcodes-node-linux');
+        const oldBytes = Buffer.from('#!/bin/sh\necho old-nov-27-binary\n');
+        const newBytes = Buffer.from('#!/bin/sh\necho new-dec-03-binary-different-size\n');
+        const { mkdir } = await import('node:fs/promises');
+        await mkdir(join(dir, 'tmp-old'), { recursive: true });
+        await mkdir(join(dir, 'tmp-new'), { recursive: true });
+        await mkdir(join(dir, 'staged'), { recursive: true });
+        await writeFile(oldSourcePath, oldBytes, { mode: 0o700 });
+        await writeFile(newSourcePath, newBytes, { mode: 0o700 });
+        await writeFile(stagedPath, oldBytes, { mode: 0o700 });
+
+        const oldReceipt = await inspectExecutableReceipt(stagedPath, oldSourcePath);
+        const oldArtifact = {
+          sha256: createHash('sha256').update(oldBytes).digest('hex'),
+          size: oldBytes.length,
+        };
+        const newArtifact = {
+          sha256: createHash('sha256').update(newBytes).digest('hex'),
+          size: newBytes.length,
+        };
+        const oldIdentity: PendingInstallIdentity = {
+          installId: 'inst-nov-27',
+          nodeToken: 'old-nov-27-node-tok',
+          nodeTokenHash: createHash('sha256').update('old-nov-27-node-tok', 'utf8').digest('hex'),
+          sourceExePath: oldSourcePath,
+        };
+        const newIdentity: PendingInstallIdentity = {
+          installId: 'inst-dec-03',
+          nodeToken: 'new-dec-03-node-tok',
+          nodeTokenHash: createHash('sha256').update('new-dec-03-node-tok', 'utf8').digest('hex'),
+          sourceExePath: newSourcePath,
+        };
+
+        const journalPath = join(dir, 'install-journal.json');
+        // Seed abandoned journal with updatedAt larger than deps.now to also prove monotonic timestamp safety.
+        let seeded = await writeInstallPhase(journalPath, 'elevated', { now: 1_795_717_291_970 });
+        seeded = await writeInstallPhase(journalPath, 'credential_prepared', {
+          now: 1_795_717_291_971,
+          previous: seeded,
+          installId: oldIdentity.installId,
+          nodeTokenHash: oldIdentity.nodeTokenHash,
+          sourceExePath: oldSourcePath,
+          sourceArtifact: oldArtifact,
+        });
+        if (abandonedPhase === 'files_staged') {
+          seeded = await writeInstallPhase(journalPath, 'files_staged', {
+            now: 1_795_717_291_976,
+            previous: seeded,
+            stagedExePath: stagedPath,
+            stagedReceipt: oldReceipt,
+          });
+        }
+
+        const identityPath = join(dir, 'install-identity.json');
+        await writeFile(identityPath, JSON.stringify(oldIdentity));
+
+        let currentJournal = seeded;
+        const persistedIdentities: PendingInstallIdentity[] = [];
+        const enrollmentBlob = { serverUrl: 'https://relay.example.com', enrollToken: 'dec-03-enroll-tok' };
+        const { deps, state } = createBootstrapFixture(dir, newSourcePath, stagedPath, newBytes, {
+          now: 1_700_000_000_000,
+          enrollmentBlob,
+          journalPath,
+          loadCredential: vi.fn(async () => null),
+          loadInstallIdentity: vi.fn(async () => JSON.parse(await readFile(identityPath, 'utf8')) as PendingInstallIdentity),
+          persistInstallIdentity: vi.fn(async (id) => {
+            persistedIdentities.push({ ...id });
+            await writeFile(identityPath, JSON.stringify(id));
+            state.identity = id;
+          }),
+          generateInstallIdentity: vi.fn(() => ({ ...newIdentity })),
+          loadInstallJournal: vi.fn(async () => currentJournal),
+          writeInstallPhase: vi.fn(async (p, phase, opts) => {
+            currentJournal = await writeInstallPhase(p, phase, opts);
+            state.journal = currentJournal;
+            return currentJournal;
+          }),
+        });
+
+        const res = await bootstrapControlledNodeWithDisposition(deps);
+        expect(res.disposition).toBe('handoff_complete');
+        expect(res.credential?.serverId).toBe('srv-stdin-1');
+        expect(persistedIdentities).toEqual([newIdentity]);
+        expect(JSON.parse(await readFile(identityPath, 'utf8'))).toEqual(newIdentity);
+        expect(await readFile(stagedPath)).toEqual(newBytes);
+        expect(currentJournal.phase).toBe('service_start_requested');
+        expect(currentJournal.installId).toBe('inst-dec-03');
+        expect(currentJournal.nodeTokenHash).toBe(newIdentity.nodeTokenHash);
+        expect(currentJournal.sourceArtifact).toEqual(newArtifact);
+        expect(currentJournal.stagedReceipt?.sha256).toBe(newArtifact.sha256);
+        expect(currentJournal.stagedReceipt?.sha256).not.toBe(oldReceipt.sha256);
+        expect(deps.redeemEnrollmentV2).toHaveBeenCalledWith(enrollmentBlob, newIdentity);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe('probeControlledNodeCredentialStatus', () => {

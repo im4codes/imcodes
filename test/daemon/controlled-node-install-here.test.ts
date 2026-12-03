@@ -200,9 +200,56 @@ describe('runControlledNodeInstallScriptAsAdmin', () => {
     expect(prompt.args.slice(0, -1).join(' ')).not.toContain('here.sh');
   });
 
-  it('on macOS, reports a cancelled prompt as declined', async () => {
+  it('on macOS, reports a cancelled prompt as declined without logging a failure', async () => {
     const cancelled = Object.assign(new Error('osascript failed'), { stderr: 'execution error: User canceled. (-128)' });
     const { run } = recorder({ '/usr/bin/sudo': new Error('a password is required'), '/usr/bin/osascript': cancelled });
-    expect(await runControlledNodeInstallScriptAsAdmin('darwin', '/tmp/install.sh', run, false)).toBe('declined');
+    const log = { warn: vi.fn() };
+    expect(await runControlledNodeInstallScriptAsAdmin('darwin', '/tmp/install.sh', run, false, log)).toBe('declined');
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it('logs bounded sanitized stderr and exit status when elevation fails without leaking secrets', async () => {
+    const noisyPrefix = 'A'.repeat(2000);
+    const secretStderr = `${noisyPrefix}\n{"enrollToken":"SECRET_ENROLL_TOK","token":"SECRET_NODE_TOK"} Bearer SECRET_BEARER_JWT /i/SECRET_CODE_123\nfatal: installer aborted`;
+    const sudoFail = Object.assign(new Error('Command failed with exit code 1: Bearer SECRET_BEARER_JWT'), {
+      code: 1,
+      signal: null,
+      killed: false,
+      stderr: secretStderr,
+    });
+    const { run } = recorder({ '/usr/bin/sudo true': 'ok', '/usr/bin/sudo /bin/sh': sudoFail });
+    const log = { warn: vi.fn() };
+
+    expect(await runControlledNodeInstallScriptAsAdmin('linux', '/tmp/install.sh', run, false, log)).toBe('failed');
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    const [meta, message] = log.warn.mock.calls[0]!;
+    expect(message).toMatch(/failed/i);
+    expect(meta.platform).toBe('linux');
+    expect(meta.elevation).toBe('sudo');
+    expect(meta.exitCode).toBe(1);
+    expect(typeof meta.stderr).toBe('string');
+    expect((meta.stderr as string).length).toBeLessThanOrEqual(1100);
+    expect(meta.stderr).toContain('fatal: installer aborted');
+    expect(JSON.stringify(meta)).not.toContain('SECRET_ENROLL_TOK');
+    expect(JSON.stringify(meta)).not.toContain('SECRET_NODE_TOK');
+    expect(JSON.stringify(meta)).not.toContain('SECRET_BEARER_JWT');
+    expect(JSON.stringify(meta)).not.toContain('SECRET_CODE_123');
+    expect(JSON.stringify(meta)).not.toContain('#!/bin/sh');
+  });
+
+  it('logs download validation failure cleanly without leaking installCode', async () => {
+    const log = { warn: vi.fn() };
+    const failure = await installControlledNodeHere({
+      installCode: 'SECRET_INSTALL_CODE_XYZ',
+      platform: 'linux',
+      root: await root(),
+      loadCredential: credential(),
+      fetchImpl: serving('not-a-script', 502) as unknown as typeof fetch,
+      runAsAdmin: async () => 'ok',
+      log,
+    });
+    expect(failure).toBe(REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.DOWNLOAD_FAILED);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(log.warn.mock.calls[0])).not.toContain('SECRET_INSTALL_CODE_XYZ');
   });
 });
