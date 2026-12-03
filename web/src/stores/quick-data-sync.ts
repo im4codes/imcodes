@@ -1,5 +1,9 @@
+export interface QuickDataReconnectOptions {
+  isReconnect?: boolean;
+}
+
 type QuickDataServerUpdateListener = (version?: string | null) => void;
-type QuickDataReconnectListener = () => void;
+type QuickDataReconnectListener = (opts?: QuickDataReconnectOptions) => void;
 
 let _serverUpdateListener: QuickDataServerUpdateListener | null = null;
 let _reconnectListener: QuickDataReconnectListener | null = null;
@@ -21,6 +25,6 @@ export function notifyQuickDataUpdatedFromServer(version?: string | null): void 
   _serverUpdateListener?.(version);
 }
 
-export function notifyQuickDataReconnect(): void {
-  _reconnectListener?.();
+export function notifyQuickDataReconnect(opts?: QuickDataReconnectOptions): void {
+  _reconnectListener?.(opts);
 }

@@ -2018,4 +2018,47 @@ describe('task mode open-state persistence', () => {
     clearApiKey();
     vi.unstubAllGlobals();
   });
+
+  it('signals quick-data reconnect lifecycle on global-task WS first open vs reconnect', async () => {
+    const reconnectFlags: Array<boolean | undefined> = [];
+    registerQuickDataSyncListeners({
+      onServerUpdate: () => {},
+      onReconnect: (opts) => {
+        reconnectFlags.push(opts?.isReconnect);
+      },
+    });
+
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      ts: 1000,
+      servers: [],
+      brains: [],
+      tasks: [],
+      stats: null,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })));
+    configureApi('https://hub.example');
+    configureApiKey('tok-qd-reconnect');
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws1 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws1.simulateOpen();
+    expect(reconnectFlags).toEqual([false]);
+
+    ws1.simulateUnexpectedClose(1006);
+    await new Promise((r) => setTimeout(r, 1100));
+    const ws2 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws2.simulateOpen();
+    expect(reconnectFlags).toEqual([false, true]);
+
+    registerQuickDataSyncListeners({
+      onServerUpdate: () => {},
+      onReconnect: () => {},
+    });
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
 });

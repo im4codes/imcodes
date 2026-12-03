@@ -27,7 +27,7 @@ import { TASK_PAIR_CLOSE_ERROR, type TaskPairCloseAction, type TaskPairCloseResp
 import { fallbackReadableSessionDisplay, pickReadableSessionDisplay } from '@shared/session-display.js';
 import { parseSyncedPreference, type SyncedPreferencePayload } from '@shared/synced-preference.js';
 import { formatLabel } from './format-label.js';
-import { notifyQuickDataUpdatedFromServer } from './stores/quick-data-sync.js';
+import { notifyQuickDataReconnect, notifyQuickDataUpdatedFromServer } from './stores/quick-data-sync.js';
 import { ApiError, apiFetch, closeServerTaskPair, getApiBaseUrl, getUserPref, saveUserPref, sendSessionViaHttp } from './api.js';
 import { isNative } from './native.js';
 import { isPcAppDesktop } from './native-platform.js';
@@ -763,6 +763,7 @@ export class GlobalTaskModeStore {
   private aclRevision = 0;
   private lastAcceptedAclSignature: string | null = null;
   private wsFilterSentForRevision = false;
+  private hasOpenedSocketOnce = false;
   private wsSnapshotGeneration = 0;
   private sessionResetEpoch = 0;
   private httpSnapshotAbort: AbortController | null = null;
@@ -1219,6 +1220,7 @@ export class GlobalTaskModeStore {
     const ws = this.ws;
     this.ws = null;
     this.wsFilterSentForRevision = false;
+    this.hasOpenedSocketOnce = false;
     if (ws) {
       try { ws.close(1000, 'global task mode stopped'); } catch { /* ignore */ }
     }
@@ -1697,9 +1699,12 @@ export class GlobalTaskModeStore {
         try { ws.close(1000, 'stale socket'); } catch { /* ignore */ }
         return;
       }
+      const isReconnect = this.hasOpenedSocketOnce;
+      this.hasOpenedSocketOnce = true;
       this.reconnectAttempts = 0;
       this.wsFilterSentForRevision = false;
       this.setState({ connected: true, connecting: false, error: null });
+      notifyQuickDataReconnect({ isReconnect });
       this.syncFilterWithFallback();
       for (const [docId, entries] of this.cloudDocSubscriptions.entries()) {
         const preferred = this.pickPreferredCloudDocEntry(entries);

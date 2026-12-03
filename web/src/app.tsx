@@ -7441,6 +7441,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
     const ws = new WsClient(auth.baseUrl, targetServerId, { shareTarget: selectedShareTarget });
     wsRef.current = ws;
+    let hasOpenedMainSocket = false;
     // Test-only, opt-in via an explicit query param: lets the identity-over-lease
     // real-machine harness (test/perf/browser/identity-p2p.spec.mjs) call
     // getSessionIdentityDirect/setSessionIdentityDirect directly against the
@@ -7464,7 +7465,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (msg.type === 'session.event' && msg.event === 'connected' && msg.reason === 'socket_open') {
-        notifyQuickDataReconnect();
+        const isReconnect = hasOpenedMainSocket;
+        hasOpenedMainSocket = true;
+        notifyQuickDataReconnect({ isReconnect });
       }
       if (msg.type === 'share.role_changed') {
         const currentTarget = selectedShareTargetRef.current;

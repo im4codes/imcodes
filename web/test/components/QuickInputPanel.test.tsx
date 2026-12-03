@@ -3973,4 +3973,266 @@ describe('QuickInputPanel cross-device & shared-session sync revalidation', () =
     expect(quick.data.sessionHistory['deck_shared_main']).toContain(longEntry);
     expect(quick.data.sessionHistory['deck_shared_main']).toContain('short-sync');
   });
+
+  it('revalidates after GET overlap when WS quick_data.updated arrives mid-fetch', async () => {
+    let serverVersion = 'v1:overlap-1';
+    let getCount = 0;
+    let releaseFirstGet: ((res: { data: QuickData; version: string }) => void) | null = null;
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        getCount += 1;
+        if (getCount === 1) {
+          return new Promise<{ data: QuickData; version: string }>((resolve) => {
+            releaseFirstGet = resolve;
+          });
+        }
+        return Promise.resolve({
+          data: {
+            history: ['from-v2-overlap'],
+            sessionHistory: { deck_main: ['from-v2-overlap'] },
+            historyTimestamps: { 'from-v2-overlap': 2000 },
+            sessionHistoryTimestamps: { deck_main: { 'from-v2-overlap': 2000 } },
+            commands: [],
+            phrases: [],
+          },
+          version: 'v1:overlap-2',
+        });
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    function OverlapHarness() {
+      const quick = useQuickData();
+      return (
+        <QuickInputPanel
+          open={true}
+          onClose={vi.fn()}
+          onSelect={vi.fn()}
+          onSend={vi.fn()}
+          agentType="claude-code-sdk"
+          sessionName="deck_main"
+          data={quick.data}
+          loaded={quick.loaded}
+          onAddCommand={quick.addCommand}
+          onAddPhrase={quick.addPhrase}
+          onRemoveCommand={quick.removeCommand}
+          onRemovePhrase={quick.removePhrase}
+          onRemoveHistory={quick.removeHistory}
+          onRemoveSessionHistory={quick.removeSessionHistory}
+          onClearHistory={quick.clearHistory}
+          onClearSessionHistory={quick.clearSessionHistory}
+        />
+      );
+    }
+
+    render(<OverlapHarness />);
+    await flushMicrotasks();
+    expect(getCount).toBe(1);
+    expect(typeof releaseFirstGet).toBe('function');
+
+    // While GET #1 (older v1:overlap-1) is still in flight, WS announces v1:overlap-2
+    act(() => {
+      notifyQuickDataUpdatedFromServer('v1:overlap-2');
+    });
+
+    await act(async () => {
+      releaseFirstGet!({
+        data: {
+          history: ['stale-v1'],
+          sessionHistory: { deck_main: ['stale-v1'] },
+          historyTimestamps: { 'stale-v1': 1000 },
+          sessionHistoryTimestamps: { deck_main: { 'stale-v1': 1000 } },
+          commands: [],
+          phrases: [],
+        },
+        version: serverVersion,
+      });
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+
+    expect(getCount).toBe(2);
+    expect(screen.getByText('from-v2-overlap')).toBeTruthy();
+  });
+
+  it('preserves remote update when own PUT WS echo arrives out-of-order first and skips redundant GET on single own echo', async () => {
+    let getCalls = 0;
+    let releasePut: ((res: { ok: boolean; version: string }) => void) | null = null;
+    let serverSnapshot: QuickData = {
+      history: ['base-entry'],
+      sessionHistory: { deck_main: ['base-entry'] },
+      historyTimestamps: { 'base-entry': 1000 },
+      sessionHistoryTimestamps: { deck_main: { 'base-entry': 1000 } },
+      commands: [],
+      phrases: [],
+    };
+    let serverVersion = 'v1:base';
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        getCalls += 1;
+        return Promise.resolve({ data: serverSnapshot, version: serverVersion });
+      }
+      if (url === '/api/quick-data' && init?.method === 'PUT') {
+        return new Promise<{ ok: boolean; version: string }>((resolve) => {
+          releasePut = resolve;
+        });
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    let quick!: ReturnType<typeof useQuickData>;
+    function OutOfOrderHarness() {
+      quick = useQuickData();
+      return (
+        <QuickInputPanel
+          open={true}
+          onClose={vi.fn()}
+          onSelect={vi.fn()}
+          onSend={vi.fn()}
+          agentType="claude-code-sdk"
+          sessionName="deck_main"
+          data={quick.data}
+          loaded={quick.loaded}
+          onAddCommand={quick.addCommand}
+          onAddPhrase={quick.addPhrase}
+          onRemoveCommand={quick.removeCommand}
+          onRemovePhrase={quick.removePhrase}
+          onRemoveHistory={quick.removeHistory}
+          onRemoveSessionHistory={quick.removeSessionHistory}
+          onClearHistory={quick.clearHistory}
+          onClearSessionHistory={quick.clearSessionHistory}
+        />
+      );
+    }
+
+    render(<OutOfOrderHarness />);
+    await flushMicrotasks();
+    expect(quick.loaded).toBe(true);
+    const initialGets = getCalls;
+
+    // 1. Single own echo arriving BEFORE HTTP PUT resolves -> zero extra GETs
+    vi.setSystemTime(2000);
+    act(() => { quick.recordHistory('own-only-1', 'deck_main'); });
+    act(() => { vi.advanceTimersByTime(2100); });
+    expect(typeof releasePut).toBe('function');
+    act(() => { notifyQuickDataUpdatedFromServer('v1:own-only'); });
+    await act(async () => {
+      releasePut!({ ok: true, version: 'v1:own-only' });
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(getCalls).toBe(initialGets);
+
+    // Single own echo arriving AFTER HTTP PUT resolves -> zero extra GETs
+    act(() => { notifyQuickDataUpdatedFromServer('v1:own-only'); });
+    await flushMicrotasks();
+    expect(getCalls).toBe(initialGets);
+
+    // 2. Out-of-order remote update (v1:remote-b) followed by own WS echo (v1:self-b) BEFORE HTTP PUT response
+    releasePut = null;
+    vi.setSystemTime(3000);
+    act(() => { quick.recordHistory('own-before-remote', 'deck_main'); });
+    act(() => { vi.advanceTimersByTime(2100); });
+    expect(typeof releasePut).toBe('function');
+
+    serverSnapshot = {
+      history: ['from-remote-b', 'own-before-remote', 'base-entry'],
+      sessionHistory: { deck_main: ['from-remote-b', 'own-before-remote', 'base-entry'] },
+      historyTimestamps: { 'from-remote-b': 4000, 'own-before-remote': 3000, 'base-entry': 1000 },
+      sessionHistoryTimestamps: {
+        deck_main: { 'from-remote-b': 4000, 'own-before-remote': 3000, 'base-entry': 1000 },
+      },
+      commands: [],
+      phrases: [],
+    };
+    serverVersion = 'v1:remote-b';
+
+    act(() => {
+      notifyQuickDataUpdatedFromServer('v1:remote-b');
+      notifyQuickDataUpdatedFromServer('v1:self-b');
+    });
+
+    await act(async () => {
+      releasePut!({ ok: true, version: 'v1:self-b' });
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+
+    expect(getCalls).toBe(initialGets + 1);
+    expect(screen.getByText('from-remote-b')).toBeTruthy();
+  });
+
+  it('recovers after initial GET failure on WebSocket open/reconnect while preserving pre-hydration edits', async () => {
+    let failInitialGet = true;
+    let getCalls = 0;
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        getCalls += 1;
+        if (failInitialGet) {
+          return Promise.reject(new Error('network_offline'));
+        }
+        return Promise.resolve({
+          data: {
+            history: ['remote-during-outage'],
+            sessionHistory: { deck_main: ['remote-during-outage'] },
+            historyTimestamps: { 'remote-during-outage': 2000 },
+            sessionHistoryTimestamps: { deck_main: { 'remote-during-outage': 2000 } },
+            commands: [],
+            phrases: [],
+          },
+          version: 'v1:recovered',
+        });
+      }
+      if (url === '/api/quick-data' && init?.method === 'PUT') {
+        return Promise.resolve({ ok: true, version: 'v1:after-merge' });
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    let quick!: ReturnType<typeof useQuickData>;
+    function OfflineRecoveryHarness() {
+      quick = useQuickData();
+      return (
+        <QuickInputPanel
+          open={true}
+          onClose={vi.fn()}
+          onSelect={vi.fn()}
+          onSend={vi.fn()}
+          agentType="claude-code-sdk"
+          sessionName="deck_main"
+          data={quick.data}
+          loaded={quick.loaded}
+          onAddCommand={quick.addCommand}
+          onAddPhrase={quick.addPhrase}
+          onRemoveCommand={quick.removeCommand}
+          onRemovePhrase={quick.removePhrase}
+          onRemoveHistory={quick.removeHistory}
+          onRemoveSessionHistory={quick.removeSessionHistory}
+          onClearHistory={quick.clearHistory}
+          onClearSessionHistory={quick.clearSessionHistory}
+        />
+      );
+    }
+
+    render(<OfflineRecoveryHarness />);
+    await flushMicrotasks();
+    expect(getCalls).toBe(1);
+
+    // Record local edit before initial server hydration succeeded
+    vi.setSystemTime(1500);
+    act(() => { quick.recordHistory('offline-local-prompt', 'deck_main'); });
+    await flushMicrotasks();
+    expect(screen.getByText('offline-local-prompt')).toBeTruthy();
+
+    // Network comes back and WS opens (even with isReconnect: false because initial boot failed)
+    failInitialGet = false;
+    await act(async () => {
+      notifyQuickDataReconnect({ isReconnect: false });
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+
+    expect(getCalls).toBe(2);
+    expect(screen.getByText('remote-during-outage')).toBeTruthy();
+    expect(screen.getByText('offline-local-prompt')).toBeTruthy();
+  });
 });
