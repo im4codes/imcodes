@@ -87,6 +87,8 @@ vi.mock('../../src/api.js', () => ({
   fetchAdminSettings: (...args: unknown[]) => adminApi.fetchAdminSettings(...args),
   fetchAdminUsers: (...args: unknown[]) => adminApi.fetchAdminUsers(...args),
   fetchControlledNodeTargetGroupRollout: (...args: unknown[]) => adminApi.fetchControlledNodeTargetGroupRollout(...args),
+  getAuthIdentityEpoch: () => 1,
+  subscribeAuthIdentityChange: () => () => {},
   updateAdminSettings: (...args: unknown[]) => adminApi.updateAdminSettings(...args),
   updateControlledNodeTargetGroupRollout: (...args: unknown[]) => adminApi.updateControlledNodeTargetGroupRollout(...args),
 }));

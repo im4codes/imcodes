@@ -14,9 +14,11 @@ import {
   createControlledNodeInstallCommand,
   downloadControlledNodeExecutable,
   beginControlledNodeDesktopDownload,
+  getAuthIdentityEpoch,
   listControlledNodeRemoteInstallLinks,
   listMintableDesks,
   revokeControlledNodeRemoteInstallLink,
+  subscribeAuthIdentityChange,
   updateControlledNodeTargetGroupRollout,
   type ControlledNodeRemoteLinkMetadata,
   type TeamSummary,
@@ -382,12 +384,13 @@ export function ControlledNodesPanel({
   const availabilitySeqRef = useRef(0);
 
   const refreshAvailability = useCallback(() => {
+    const authEpoch = getAuthIdentityEpoch();
     const seq = ++availabilitySeqRef.current;
     setAvailLoading(true);
     setAvailError(null);
     listAvailableExecutables()
       .then((res) => {
-        if (seq !== availabilitySeqRef.current) return;
+        if (seq !== availabilitySeqRef.current || getAuthIdentityEpoch() !== authEpoch) return;
         setArtifacts(res.artifacts);
         setDownloadTargets(buildControlledNodeDownloadTargets(res));
         const ready = res.targetGroupReady !== false;
@@ -395,7 +398,7 @@ export function ControlledNodesPanel({
         if (ready) setTargetGroupEnableError(null);
       })
       .catch(() => {
-        if (seq !== availabilitySeqRef.current) return;
+        if (seq !== availabilitySeqRef.current || getAuthIdentityEpoch() !== authEpoch) return;
         setAvailError(t('controlled_nodes.availability_error'));
       })
       .finally(() => {
@@ -405,27 +408,43 @@ export function ControlledNodesPanel({
 
   const handleEnableTargetGroupRollout = useCallback(async () => {
     if (!isAdmin || enablingTargetGroupRollout) return;
+    const authEpoch = getAuthIdentityEpoch();
     setEnablingTargetGroupRollout(true);
     setTargetGroupEnableError(null);
     try {
-      const result = await runSerializedRolloutMutation(() => updateControlledNodeTargetGroupRollout({ ready: true }));
+      const outcome = await runSerializedRolloutMutation(
+        () => updateControlledNodeTargetGroupRollout({ ready: true }),
+        authEpoch,
+      );
+      if (outcome.status !== 'completed') return;
+      const result = outcome.value;
       if (!result.effectiveReady) {
         setTargetGroupEnableError(t('controlled_nodes.auto_group_rollout_env_blocked'));
       }
-      notifyControlledNodeTargetGroupRolloutChanged({
-        targetGroupRedeemReady: result.targetGroupRedeemReady,
-        effectiveReady: result.effectiveReady,
-        updatedAt: result.updatedAt,
-        activeGroupedTickets: result.activeGroupedTickets,
-      });
+      notifyControlledNodeTargetGroupRolloutChanged(
+        {
+          targetGroupRedeemReady: result.targetGroupRedeemReady,
+          effectiveReady: result.effectiveReady,
+          updatedAt: result.updatedAt,
+          activeGroupedTickets: result.activeGroupedTickets,
+        },
+        authEpoch,
+      );
     } catch {
-      setTargetGroupEnableError(t('controlled_nodes.auto_group_enable_error'));
+      if (getAuthIdentityEpoch() === authEpoch) {
+        setTargetGroupEnableError(t('controlled_nodes.auto_group_enable_error'));
+      }
     } finally {
       setEnablingTargetGroupRollout(false);
     }
   }, [enablingTargetGroupRollout, isAdmin, t]);
 
   useEffect(() => { refreshAvailability(); }, [refreshAvailability]);
+
+  useEffect(() => subscribeAuthIdentityChange(() => {
+    availabilitySeqRef.current += 1;
+    setTargetGroupEnableError(null);
+  }), []);
 
   useEffect(() => subscribeControlledNodeTargetGroupRolloutChanged((status) => {
     setTargetGroupReady(status.effectiveReady);

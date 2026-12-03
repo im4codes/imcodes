@@ -9,6 +9,8 @@ import {
   updateAdminSettings,
   fetchControlledNodeTargetGroupRollout,
   updateControlledNodeTargetGroupRollout,
+  getAuthIdentityEpoch,
+  subscribeAuthIdentityChange,
   type AdminUser,
   type AdminSettings,
   type ControlledNodeTargetGroupRolloutStatus,
@@ -43,6 +45,7 @@ export function AdminPage({ onBack }: Props) {
   const rolloutEpochRef = useRef(0);
 
   const loadData = useCallback(async () => {
+    const authEpoch = getAuthIdentityEpoch();
     const loadEpoch = ++rolloutEpochRef.current;
     setLoading(true);
     setError(null);
@@ -50,7 +53,7 @@ export function AdminPage({ onBack }: Props) {
       const rolloutPromise = typeof fetchControlledNodeTargetGroupRollout === 'function'
         ? fetchControlledNodeTargetGroupRollout()
             .then((r) => {
-              if (loadEpoch === rolloutEpochRef.current) {
+              if (loadEpoch === rolloutEpochRef.current && getAuthIdentityEpoch() === authEpoch) {
                 setTargetGroupRollout(r);
               }
               return r;
@@ -62,10 +65,13 @@ export function AdminPage({ onBack }: Props) {
         fetchAdminSettings(),
         rolloutPromise,
       ]);
+      if (getAuthIdentityEpoch() !== authEpoch) return;
       setUsers(u);
       setSettings(s);
     } catch {
-      setError(t('admin.load_error'));
+      if (getAuthIdentityEpoch() === authEpoch) {
+        setError(t('admin.load_error'));
+      }
     } finally {
       setLoading(false);
     }
@@ -76,6 +82,11 @@ export function AdminPage({ onBack }: Props) {
   useEffect(() => subscribeControlledNodeTargetGroupRolloutChanged((status) => {
     rolloutEpochRef.current += 1;
     setTargetGroupRollout(status);
+  }), []);
+
+  useEffect(() => subscribeAuthIdentityChange(() => {
+    rolloutEpochRef.current += 1;
+    setTargetGroupRollout(null);
   }), []);
 
   const handleApprove = async (user: AdminUser) => {
@@ -118,6 +129,7 @@ export function AdminPage({ onBack }: Props) {
     if (!targetGroupRollout || rolloutBusy || typeof updateControlledNodeTargetGroupRollout !== 'function') return;
     const prev = targetGroupRollout;
     const nextReady = !(prev.effectiveReady || prev.targetGroupRedeemReady);
+    const authEpoch = getAuthIdentityEpoch();
     const opEpoch = ++rolloutEpochRef.current;
     setRolloutBusy(true);
     setError(null);
@@ -127,7 +139,12 @@ export function AdminPage({ onBack }: Props) {
       effectiveReady: nextReady ? prev.effectiveReady : false,
     });
     try {
-      const updated = await runSerializedRolloutMutation(() => updateControlledNodeTargetGroupRollout({ ready: nextReady }));
+      const outcome = await runSerializedRolloutMutation(
+        () => updateControlledNodeTargetGroupRollout({ ready: nextReady }),
+        authEpoch,
+      );
+      if (outcome.status !== 'completed') return;
+      const updated = outcome.value;
       const nextStatus: ControlledNodeTargetGroupRolloutUpdate = {
         targetGroupRedeemReady: updated.targetGroupRedeemReady,
         effectiveReady: updated.effectiveReady,
@@ -136,8 +153,9 @@ export function AdminPage({ onBack }: Props) {
       };
       rolloutEpochRef.current += 1;
       setTargetGroupRollout(nextStatus);
-      notifyControlledNodeTargetGroupRolloutChanged(nextStatus);
+      notifyControlledNodeTargetGroupRolloutChanged(nextStatus, authEpoch);
     } catch (err) {
+      if (getAuthIdentityEpoch() !== authEpoch) return;
       if (rolloutEpochRef.current === opEpoch) {
         setTargetGroupRollout(prev);
       }

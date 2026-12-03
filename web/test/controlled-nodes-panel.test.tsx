@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act, render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
-import { ApiError } from '../src/api.js';
+import { ApiError, configureExpectedUserId } from '../src/api.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildControlledNodeDownloadTargets, type ControlledNodeAvailability, type MachineListItem } from '../src/api/machines.js';
 import {
@@ -218,7 +218,10 @@ vi.mock('../src/components/RemoteDesktopOwnerAccess.js', () => ({
   ),
 }));
 
-import { notifyControlledNodeTargetGroupRolloutChanged } from '../src/controlled-node-rollout-sync.js';
+import {
+  notifyControlledNodeTargetGroupRolloutChanged,
+  subscribeControlledNodeTargetGroupRolloutChanged,
+} from '../src/controlled-node-rollout-sync.js';
 import {
   CONTROLLED_NODE_PRESENCE_REFRESH_MS,
   ControlledNodesPanel,
@@ -289,6 +292,7 @@ beforeEach(() => {
 afterEach(() => {
   restoreExecCommand?.();
   cleanup();
+  configureExpectedUserId(null);
   vi.clearAllMocks();
   vi.unstubAllGlobals();
   machines = [];
@@ -3296,5 +3300,141 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       expect((secondRender.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(false);
       expect(secondRender.container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
     });
+  });
+
+  it('cancels queued rollout mutations and drops stale completions when auth identity changes mid-flight', async () => {
+    configureExpectedUserId('admin-a');
+
+    listAvailableExecutables.mockResolvedValue({
+      available: ['linux'],
+      artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+      targetGroupReady: false,
+    });
+    fetchControlledNodeTargetGroupRollout.mockResolvedValue({
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 0,
+      activeGroupedTickets: 0,
+    });
+
+    const publishedAfterSwitch: Array<unknown> = [];
+    const unsubscribe = subscribeControlledNodeTargetGroupRolloutChanged((status) => {
+      publishedAfterSwitch.push(status);
+    });
+
+    try {
+      const { container } = render(
+        <>
+          <ControlledNodesPanel initialTab="install" isAdmin={true} />
+          <AdminPage onBack={vi.fn()} />
+        </>,
+      );
+
+      const adminToggle = await waitFor(() => {
+        const btn = container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+        if (!btn) throw new Error('admin rollout toggle not mounted');
+        return btn;
+      });
+      const panelEnableBtn = container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement;
+
+      let resolveFirstPut: ((value: {
+        ok: boolean;
+        targetGroupRedeemReady: boolean;
+        effectiveReady: boolean;
+        updatedAt: number;
+        activeGroupedTickets: number;
+        revokedGroupedTickets: number;
+      }) => void) | null = null;
+      updateControlledNodeTargetGroupRollout.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFirstPut = resolve;
+      }));
+
+      // 1. AdminPage starts PUT #1 -> waits in flight; ControlledNodesPanel queues PUT #2 behind #1
+      fireEvent.click(adminToggle);
+      await waitFor(() => expect(resolveFirstPut).toBeTypeOf('function'));
+      fireEvent.click(panelEnableBtn);
+
+      // Account switches to a non-admin / different server before #1 settles or #2 executes
+      publishedAfterSwitch.length = 0;
+      configureExpectedUserId('non-admin-b');
+
+      await act(async () => {
+        resolveFirstPut?.({
+          ok: true,
+          targetGroupRedeemReady: true,
+          effectiveReady: true,
+          updatedAt: 1778460000020,
+          activeGroupedTickets: 0,
+          revokedGroupedTickets: 0,
+        });
+      });
+
+      // Flush queued promise turns: #2 must NOT call updateControlledNodeTargetGroupRollout, and #1 must NOT publish
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(updateControlledNodeTargetGroupRollout).toHaveBeenCalledTimes(1);
+      expect(publishedAfterSwitch).toEqual([]);
+      expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(true);
+
+      // 2. Symmetric direction: ControlledNodesPanel in-flight PUT #1, AdminPage PUT #2 queued -> switch account cancels #2 and suppresses #1 broadcast
+      cleanup();
+      updateControlledNodeTargetGroupRollout.mockClear();
+      configureExpectedUserId('admin-c');
+
+      const secondRender = render(
+        <>
+          <ControlledNodesPanel initialTab="install" isAdmin={true} />
+          <AdminPage onBack={vi.fn()} />
+        </>,
+      );
+
+      const secondToggle = await waitFor(() => {
+        const btn = secondRender.container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+        if (!btn) throw new Error('second admin toggle not mounted');
+        return btn;
+      });
+      const secondPanelBtn = secondRender.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement;
+
+      let resolvePanelFirstPut: ((value: {
+        ok: boolean;
+        targetGroupRedeemReady: boolean;
+        effectiveReady: boolean;
+        updatedAt: number;
+        activeGroupedTickets: number;
+        revokedGroupedTickets: number;
+      }) => void) | null = null;
+      updateControlledNodeTargetGroupRollout.mockImplementationOnce(() => new Promise((resolve) => {
+        resolvePanelFirstPut = resolve;
+      }));
+
+      fireEvent.click(secondPanelBtn);
+      await waitFor(() => expect(resolvePanelFirstPut).toBeTypeOf('function'));
+      fireEvent.click(secondToggle);
+
+      publishedAfterSwitch.length = 0;
+      configureExpectedUserId('other-admin-d');
+
+      await act(async () => {
+        resolvePanelFirstPut?.({
+          ok: true,
+          targetGroupRedeemReady: true,
+          effectiveReady: true,
+          updatedAt: 1778460000021,
+          activeGroupedTickets: 0,
+          revokedGroupedTickets: 0,
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(updateControlledNodeTargetGroupRollout).toHaveBeenCalledTimes(1);
+      expect(publishedAfterSwitch).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
   });
 });

@@ -47,6 +47,8 @@ vi.mock('../src/api.js', () => ({
   deleteAdminUser: (...args: unknown[]) => deleteAdminUserMock(...args),
   fetchAdminSettings: (...args: unknown[]) => fetchAdminSettingsMock(...args),
   updateAdminSettings: (...args: unknown[]) => updateAdminSettingsMock(...args),
+  getAuthIdentityEpoch: () => 1,
+  subscribeAuthIdentityChange: () => () => {},
   fetchControlledNodeTargetGroupRollout: async () => ({
     targetGroupRedeemReady: false,
     effectiveReady: false,
