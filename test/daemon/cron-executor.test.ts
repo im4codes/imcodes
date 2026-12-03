@@ -510,13 +510,20 @@ describe('executeCronJob', () => {
     expect(cancelMock).toHaveBeenCalledOnce();
   });
 
-  it('does not cancel an unanswered question for a registered cron wake without native append or across retries', async () => {
+  it('waits in FIFO without cancel, duplicate id, or premature result even after the question closes mid-turn, then collects only after transport.queue.delivery', async () => {
     vi.useFakeTimers();
     try {
-      let handler: ((event: any) => void) | undefined;
+      const handlers: Array<(event: any) => void> = [];
       timelineOn.mockImplementation((fn: (event: any) => void) => {
-        handler = fn;
-        return () => {};
+        handlers.push(fn);
+        return () => {
+          const idx = handlers.indexOf(fn);
+          if (idx >= 0) handlers.splice(idx, 1);
+        };
+      });
+      timelineEmit.mockImplementation((sessionId: string, type: string, payload: Record<string, unknown>) => {
+        const evt = { sessionId, type, payload, ts: Date.now() };
+        for (const fn of [...handlers]) fn(evt);
       });
       const { TransportSessionRuntime } = await import('../../src/agent/transport-session-runtime.js');
       const { AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES } = await import('../../shared/agent-delegation.js');
@@ -547,7 +554,7 @@ describe('executeCronJob', () => {
         onDelta: () => () => undefined,
         onComplete: (cb: (s: string, m: any) => void) => { completeCb = cb; return () => { completeCb = null; }; },
         onError: () => () => undefined,
-        onApprovalRequest: () => undefined,
+        onApprovalRequest: () => () => undefined,
         onStatus: () => () => undefined,
         onUsage: () => () => undefined,
         onToolCall: (cb: (s: string, t: any) => void) => { toolCb = cb; return () => { toolCb = null; }; },
@@ -569,7 +576,7 @@ describe('executeCronJob', () => {
       );
       (getTransportRuntime as ReturnType<typeof vi.fn>).mockReturnValue(runtime);
 
-      // 1. First attempt: no-native-append busy runtime with pending question must NOT cancel and must persist in FIFO
+      // 1. Registered no-native-append cron queues while question is open (no cancel)
       await executeCronJob(makeMsg({
         jobId: 'job-cron-no-append-ask',
         executionId: 'run-cron-ask-1',
@@ -591,23 +598,49 @@ describe('executeCronJob', () => {
         'cron:job-cron-no-append-ask:run-cron-ask-1:attempt:1',
       ]);
 
-      // 2. Retry after timeout while question is still pending: must NOT cancel and must reuse the SAME clientMessageId with zero duplicate rows
-      await vi.advanceTimersByTimeAsync(13 * 60_000 + 60_000);
+      // 2. Question completes mid-turn while Turn 1 is STILL running, then advance past 13m+60s retry window
+      toolCb?.('agy-cron-sess', { id: 'ask-cron-1', name: 'ask_question', status: 'complete' });
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+      await vi.advanceTimersByTimeAsync(14 * 60_000 + 60_000);
       expect(cancelSpy).not.toHaveBeenCalled();
       expect(cancelProviderMock).not.toHaveBeenCalled();
-      expect(sendSpy).toHaveBeenNthCalledWith(
-        2,
-        expect.stringContaining('Keep checking.'),
-        'cron:job-cron-no-append-ask:run-cron-ask-1:attempt:1',
-        undefined,
-        undefined,
-        expect.objectContaining({ deliveryMode: 'queue' }),
-      );
+      expect(sendSpy).toHaveBeenCalledTimes(1); // no second send or second ID!
       expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual([
         'cron:job-cron-no-append-ask:run-cron-ask-1:attempt:1',
       ]);
 
-      // 3. onlyWhenIdle: true still reports skipped_busy when pending question is active
+      // 3. Earlier Turn 1 / answer turn assistant.text + idle BEFORE transport.queue.delivery must NOT resolve the cron
+      timelineEmit('deck_myapp_brain', 'assistant.text', { text: 'earlier turn output' });
+      timelineEmit('deck_myapp_brain', 'session.state', { state: 'idle' });
+      expect(mockServerLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
+        jobId: 'job-cron-no-append-ask',
+        type: CRON_MSG.COMMAND_RESULT,
+      }));
+
+      // 4. Turn 1 completes -> runtime drains FIFO -> transport.queue.delivery fires -> cron turn completes with real output
+      completeCb?.('agy-cron-sess', { id: 'turn1-done', role: 'assistant', text: 'earlier turn output', timestamp: Date.now() });
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sendProviderMock).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(sendProviderMock.mock.calls[1])).toContain('Keep checking.');
+
+      timelineEmit('deck_myapp_brain', 'assistant.text', { text: 'cron real output' });
+      timelineEmit('deck_myapp_brain', 'session.state', { state: 'idle' });
+      expect(mockServerLink.send).toHaveBeenCalledWith({
+        type: CRON_MSG.COMMAND_RESULT,
+        jobId: 'job-cron-no-append-ask',
+        executionId: 'run-cron-ask-1',
+        detail: 'cron real output',
+      });
+      completeCb?.('agy-cron-sess', { id: 'cron-done', role: 'assistant', text: 'cron real output', timestamp: Date.now() });
+
+      // 5. onlyWhenIdle: true still reports skipped_busy when pending question is active
+      expect(runtime.send('turn with pending ask for idle check', 'cron-idle-check-base')).toBe('sent');
+      await Promise.resolve();
+      await Promise.resolve();
+      toolCb?.('agy-cron-sess', { id: 'ask-cron-idle', name: 'ask_question', status: 'running' });
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
       await executeCronJob(makeMsg({
         jobId: 'job-cron-idle-only-ask',
         executionId: 'run-cron-ask-idle',
@@ -618,12 +651,29 @@ describe('executeCronJob', () => {
         status: 'skipped_busy',
       }));
 
-      // Avoid unhandled timer noise on cleanup
-      handler?.({ sessionId: 'deck_myapp_brain', type: 'assistant.text', payload: { text: 'done' } });
-      handler?.({ sessionId: 'deck_myapp_brain', type: 'session.state', payload: { state: 'idle' } });
-      completeCb?.('agy-cron-sess', { id: 'done-1', role: 'assistant', text: 'done', timestamp: Date.now() });
+      // 6. Queued cron cancelled from queue while waiting reports error without waiting forever
+      await executeCronJob(makeMsg({
+        jobId: 'job-cron-queued-cancel',
+        executionId: 'run-cron-cancel-1',
+        action: { ...selfManagedAction('job-cron-queued-cancel', 'Cancel me.'), onlyWhenIdle: false },
+      }), mockServerLink);
+      timelineEmit('deck_myapp_brain', 'session.state', {
+        state: 'running',
+        dropReason: 'user_cleared',
+        pendingMessageEntries: [],
+      });
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: CRON_MSG.COMMAND_RESULT,
+        jobId: 'job-cron-queued-cancel',
+        executionId: 'run-cron-cancel-1',
+        status: 'error',
+        detail: expect.stringContaining('user_cleared'),
+      }));
+
+      completeCb?.('agy-cron-sess', { id: 'idle-check-done', role: 'assistant', text: 'done', timestamp: Date.now() });
       await runtime.kill().catch(() => {});
     } finally {
+      timelineEmit.mockReset();
       vi.useRealTimers();
     }
   });

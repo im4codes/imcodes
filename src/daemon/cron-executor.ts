@@ -429,7 +429,10 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
             ...(sharedActor && sharedMachineAuthority ? { sharedMachineAuthority } : {}),
             ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
           });
-          if (sendResult === 'queued' || hasPendingQuestion) {
+          if (sendResult === 'queued' && (hasPendingQuestion || queuedClientMessageId !== null)) {
+            queuedClientMessageId = clientMessageId;
+            collector.waitForQueueDelivery(clientMessageId);
+          } else if (sendResult === 'queued' || hasPendingQuestion) {
             queuedClientMessageId = clientMessageId;
           }
           if (!timelineProjected && cronRun) {
@@ -991,7 +994,7 @@ function collectCommandResult(
   executionId: string | undefined,
   serverLink: ServerLink,
   options: CronCommandResultCollectorOptions = {},
-): { cancel(): void } {
+): { cancel(): void; waitForQueueDelivery(clientMessageId: string): void } {
   const MAX_DETAIL_LEN = 4000;
   // `assistant.text` is an in-place timeline projection: transport providers
   // emit cumulative streaming snapshots and then a terminal update. Appending
@@ -1008,6 +1011,8 @@ function collectCommandResult(
   let recoverableProviderErrorObserved = false;
   let retryScheduled = false;
   let finished = false;
+  let waitingForQueueDeliveryId: string | null = null;
+  const seenQueueDeliveryIds = new Set<string>();
   let attemptTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let unsub = () => {};
@@ -1052,7 +1057,8 @@ function collectCommandResult(
   };
 
   const canRetrySafely = () => (
-    !!options.retry
+    !waitingForQueueDeliveryId
+    && !!options.retry
     && attempt < maxAttempts
     && !toolObserved
     && !successfulAssistantObserved
@@ -1101,6 +1107,39 @@ function collectCommandResult(
 
   const handler = (e: TimelineEvent) => {
     if (finished || retryScheduled || e.sessionId !== sessionId) return;
+    if (e.type === 'transport.queue.delivery' && typeof e.payload.clientMessageId === 'string') {
+      seenQueueDeliveryIds.add(e.payload.clientMessageId);
+      if (waitingForQueueDeliveryId && e.payload.clientMessageId === waitingForQueueDeliveryId) {
+        waitingForQueueDeliveryId = null;
+        resetAttempt();
+        if (typeof e.ts === 'number') attemptStartTs = e.ts;
+        armAttemptTimeout();
+      }
+      return;
+    }
+    if (waitingForQueueDeliveryId) {
+      if (e.type === 'transport.queue.failure' && e.payload.clientMessageId === waitingForQueueDeliveryId) {
+        finish('error', `Cron queued command failed before delivery to ${sessionId}`);
+        return;
+      }
+      if (e.type === 'transport.queue.reset') {
+        finish('error', `Cron queued command reset before delivery to ${sessionId}`);
+        return;
+      }
+      if ((e.type === 'session.state' || e.type === 'transport.queue.snapshot')
+        && Array.isArray(e.payload.pendingMessageEntries)
+        && (typeof e.payload.dropReason === 'string' || typeof e.payload.resetReason === 'string')) {
+        const stillPending = e.payload.pendingMessageEntries.some(
+          (entry: unknown) => entry && typeof entry === 'object'
+            && (entry as { clientMessageId?: unknown }).clientMessageId === waitingForQueueDeliveryId,
+        );
+        if (!stillPending) {
+          const reason = String(e.payload.dropReason ?? e.payload.resetReason);
+          finish('error', `Cron queued command cancelled (${reason}) before delivery to ${sessionId}`);
+        }
+      }
+      return;
+    }
     if (typeof e.ts === 'number' && e.ts < attemptStartTs) return;
     if (e.type === 'tool.call' || e.type === 'tool.result') toolObserved = true;
 
@@ -1131,6 +1170,19 @@ function collectCommandResult(
       if (finished) return;
       finished = true;
       cleanup();
+    },
+    waitForQueueDelivery(clientMessageId: string) {
+      if (finished || seenQueueDeliveryIds.has(clientMessageId)) return;
+      waitingForQueueDeliveryId = clientMessageId;
+      retryScheduled = false;
+      if (attemptTimer) {
+        clearTimeout(attemptTimer);
+        attemptTimer = null;
+      }
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
     },
   };
 }

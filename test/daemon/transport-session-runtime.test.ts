@@ -10115,6 +10115,80 @@ ${PREFERENCE_CONTEXT_END}`;
       expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toContain('deleg-microtask-race');
     });
 
+    it('keeps a delegation reply in FIFO when the question closes before the admission promise resumes', async () => {
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      expect(runtime.send('turn before close race', 'turn-close-race-1')).toBe('sent');
+      await flushDispatch();
+
+      // 1. Start delegation notification while no question is open yet
+      const p1 = runtime.deliverDelegationNotification({
+        notificationId: 'deleg-close-race-1',
+        delegationId: 'del-close-race-1',
+        sourceSessionName: 'deck_sub_w1',
+        text: 'first reply blocked by ask',
+      });
+      // 2. Question opens synchronously before microtask #1 runs
+      mock.fireTool('sess-1', { id: 'ask-close-race', name: 'ask_question', status: 'running' });
+      // 3. Yield one microtask: admission boundary runs, sees running question, queues immediately
+      await Promise.resolve();
+      // 4. Question closes in the next microtask while Turn 1 stays active, and a second notice arrives
+      mock.fireTool('sess-1', { id: 'ask-close-race', name: 'ask_question', status: 'complete' });
+      expect(runtime.hasPendingAskQuestion()).toBe(false);
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('second notice after ask closed', 'pair-after-close-race'),
+      ).resolves.toBe('queued');
+
+      // First reply MUST resolve to QUEUED (never STALE), never call notifyActiveDelegation, and sit ahead in FIFO
+      await expect(p1).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1); // only second notice appended (no question active when it arrived)
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['deleg-close-race-1']);
+
+      // Verify first reply stays out of Turn 1 even after manual append / later flush, and drains after Turn 1 completes
+      expect(await runtime.appendPendingMessagesToActiveTurn(['deleg-close-race-1'], 'try-append-close-race')).toEqual({ status: 'deferred' });
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 2);
+      expect(JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('first reply blocked by ask');
+    });
+
+    it('demotes a staged APPEND entry in place to ordinary FIFO when appendPendingMessagesToActiveTurn hits pending ask_question', async () => {
+      mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      let rejectOrDefer!: (v: any) => void;
+      mock.provider.notifyActiveDelegation = vi.fn(() => new Promise((resolve) => {
+        rejectOrDefer = resolve;
+      }));
+      expect(runtime.send('turn staged append', 'turn-staged-1')).toBe('sent');
+      await flushDispatch();
+
+      // Pre-stage an APPEND message while no question is active, then block its admission before notify resolves
+      expect(runtime.send('staged notice', 'staged-append-1', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      await waitForProviderSendCount(mock.provider, 1);
+
+      // Suppose a second staged APPEND entry arrives before question opens; let's test explicit appendPendingMessagesToActiveTurn path directly:
+      // Stage another APPEND entry while flush is busy, then open ask_question before appendPendingMessagesToActiveTurn checks canAppendEntriesToCurrentThread
+      expect(runtime.send('staged while busy', 'staged-append-2', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      mock.fireTool('sess-1', { id: 'ask-staged', name: 'ask_question', status: 'running' });
+
+      // Calling appendPendingMessagesToActiveTurn on staged-append-2 hits ask_question and must demote it in place to plain FIFO
+      expect(await runtime.appendPendingMessagesToActiveTurn(['staged-append-2'], 'manual-staged')).toEqual({ status: 'deferred' });
+
+      // Finish the earlier notify and close ask_question while Turn 1 is still active
+      rejectOrDefer(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      await flushDispatch();
+      mock.fireTool('sess-1', { id: 'ask-staged', name: 'ask_question', status: 'complete' });
+
+      // Trigger a fresh APPEND flush after ask_question closed -> staged-append-2 must NOT be re-picked mid-turn!
+      expect(runtime.send('fresh append after close', 'fresh-after-close', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+      await flushDispatch();
+      expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2); // staged-append-1 + fresh-after-close only
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['staged-append-2']);
+
+      // Turn 1 ends -> staged-append-2 drains cleanly in FIFO
+      mock.fireComplete('sess-1');
+      await waitForProviderSendCount(mock.provider, 2);
+      expect(JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('staged while busy');
+    });
+
     it('protects non-NATIVE providers (agy-sdk style) by returning queued instead of unsupported, and preserves explicit user Stop & Send', async () => {
       mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.UNSUPPORTED;
       mock.provider.notifyActiveDelegation = undefined;

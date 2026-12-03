@@ -402,6 +402,8 @@ export interface TransportSendMetadata {
   emergency?: true;
   /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
   askAnswer?: true;
+  /** @internal: force/preserve ask-question deferral into plain FIFO even if the question closes immediately after boundary rejection. */
+  askQuestionBlocked?: true;
   /** @internal: daemon-owned lifecycle authority revalidated before provider admission. */
   supervisionReference?: QueueSupervisionReference;
   /** @internal: existing durable lease transferred by drainResend. */
@@ -971,6 +973,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private readonly _pendingAuthorityRetryAttempts = new Map<string, number>();
   private _nextDispatchId = 0;
   private _activityGeneration = 0;
+  private _askQuestionOpenedSeq = 0;
   private readonly _openTools = new Map<string, { generation: number; name: string; status: 'running' }>();
   private readonly _activeBackgroundSubagents = new Set<string>();
   private readonly _pendingBackgroundSubagentWake = new Map<string, SdkSubagentDetail>();
@@ -3362,6 +3365,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         return;
       }
       this._openTools.set(tool.id, { generation, name: tool.name, status: 'running' });
+      if (isAskQuestionToolName(tool.name)) {
+        this._askQuestionOpenedSeq += 1;
+      }
       return;
     }
     const wasAskTool = isAskQuestionToolName(this._openTools.get(tool.id)?.name ?? tool.name);
@@ -3718,7 +3724,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       throw new Error('Transport queue handoff does not match clientMessageId');
     }
     const isAskAnswer = metadata?.askAnswer === true;
-    const deferForPendingAskQuestion = this.hasPendingAskQuestion() && !isAskAnswer;
+    const deferForPendingAskQuestion = (this.hasPendingAskQuestion() || metadata?.askQuestionBlocked === true) && !isAskAnswer;
     const nativeAppendRequested = !deferForPendingAskQuestion
       && metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
       && this.provider.capabilities.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
@@ -3803,7 +3809,11 @@ export class TransportSessionRuntime implements SessionRuntime {
 
     const activity = this.getActivitySnapshot();
     if (activity.blockingWorkCount > 0 || deferForPendingAskQuestion || this._pendingThreadRotation || this._recoverableRetryTimer !== null) {
-      if (this._pendingMessages.some((existing) => existing.clientMessageId === entry.clientMessageId)) {
+      const existing = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
+      if (existing) {
+        if (deferForPendingAskQuestion && !existing.askAnswer) {
+          this.demoteAskQuestionBlockedEntriesToFifo([existing]);
+        }
         return 'queued';
       }
       if (metadata?.queuePlacement === 'front') {
@@ -3972,6 +3982,37 @@ export class TransportSessionRuntime implements SessionRuntime {
     return staged;
   }
 
+  private demoteAskQuestionBlockedEntriesToFifo(entries: readonly PendingTransportMessage[]): void {
+    const store = getTransportQueueStore();
+    let mutated = false;
+    for (const entry of entries) {
+      if (entry.askAnswer === true) continue;
+      const needsUpdate = entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        || entry.activeTurnDeliveryKind !== undefined
+        || entry.askQuestionBlocked !== true;
+      delete entry.deliveryMode;
+      delete entry.activeTurnDeliveryKind;
+      entry.askQuestionBlocked = true;
+      const live = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
+      if (live && live !== entry) {
+        delete live.deliveryMode;
+        delete live.activeTurnDeliveryKind;
+        live.askQuestionBlocked = true;
+      }
+      if (needsUpdate) {
+        mutated = true;
+        try {
+          store.markAskQuestionDeferred(this.sessionKey, entry.clientMessageId, this.queueRecipient ?? null);
+        } catch (err) {
+          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite ask-question deferral update failed; preserving runtime-local FIFO demotion');
+        }
+      }
+    }
+    if (mutated) {
+      this._pendingVersion++;
+    }
+  }
+
   private enqueueDelegationNotificationForPendingAskQuestion(
     notification: ProviderDelegationNotification,
   ): AgentDelegationNotificationResult {
@@ -3985,6 +4026,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           timelineCommitted: true,
           historyCommitted: true,
           deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+          askQuestionBlocked: true,
           delegationReply: { delegationId: notification.delegationId },
         },
       );
@@ -4069,9 +4111,12 @@ export class TransportSessionRuntime implements SessionRuntime {
           ...notification,
           deliveryKind: PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.DELEGATION_REPLY,
       };
+      const preAdmissionAskSeq = this._askQuestionOpenedSeq;
       const admission = Promise.resolve().then(() => {
-        if (this.hasPendingAskQuestion()
-          || !this._providerSessionId
+        if (this.hasPendingAskQuestion() || this._askQuestionOpenedSeq !== preAdmissionAskSeq) {
+          return this.enqueueDelegationNotificationForPendingAskQuestion(notification);
+        }
+        if (!this._providerSessionId
           || this._pendingThreadRotation
           || !this.hasActiveTurnWork()) {
           return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
@@ -4117,7 +4162,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
       }
       const result = outcome.value;
-      if (result === AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE && this.hasPendingAskQuestion()) {
+      if (result === AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE
+        && (this.hasPendingAskQuestion() || this._askQuestionOpenedSeq !== preAdmissionAskSeq)) {
         return this.enqueueDelegationNotificationForPendingAskQuestion(notification);
       }
       if (result !== AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE || this.hasActiveTurnWork()) {
@@ -4137,7 +4183,10 @@ export class TransportSessionRuntime implements SessionRuntime {
       },
     );
     if (disposition === 'sent') return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
-    if (disposition === 'queued' && this.hasPendingAskQuestion()) {
+    if (disposition === 'queued' && (
+      this.hasPendingAskQuestion()
+      || this._pendingMessages.some((entry) => entry.clientMessageId === notification.notificationId && entry.askQuestionBlocked === true)
+    )) {
       return AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED;
     }
 
@@ -4308,6 +4357,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       return { status: 'control_unsupported' };
     }
     if (!this.canAppendEntriesToCurrentThread(selected)) {
+      if (this.hasPendingAskQuestion() && !selected.every((entry) => entry.askAnswer === true)) {
+        this.demoteAskQuestionBlockedEntriesToFifo(selected);
+      }
       return { status: 'deferred' };
     }
     if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
@@ -4401,8 +4453,12 @@ export class TransportSessionRuntime implements SessionRuntime {
     const preAppendFence = captureTurnAuthorityFence();
     if (!this.canAppendEntriesToCurrentThread(selected)) {
       restoreReservation();
+      if (this.hasPendingAskQuestion() && !selected.every((entry) => entry.askAnswer === true)) {
+        this.demoteAskQuestionBlockedEntriesToFifo(selected);
+      }
       return { status: 'deferred' };
     }
+    const preAdmissionAskSeq = this._askQuestionOpenedSeq;
     const inFlightAppendId = ++this._nextInFlightActiveAppendId;
     this._inFlightActiveAppends.set(inFlightAppendId, selected);
     let admission: AgentDelegationNotificationResult;
@@ -4430,6 +4486,11 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (admission !== AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED) {
       restoreReservation();
+      if ((this.hasPendingAskQuestion() || this._askQuestionOpenedSeq !== preAdmissionAskSeq)
+        && !selected.every((entry) => entry.askAnswer === true)) {
+        this.demoteAskQuestionBlockedEntriesToFifo(selected);
+        return { status: 'deferred' };
+      }
       if (admission === AGENT_DELEGATION_NOTIFICATION_RESULTS.UNSUPPORTED) return { status: 'unsupported' };
       // The provider says there is no turn to append to. The session-level
       // queue is not tied to any one turn: for the external (user-initiated)

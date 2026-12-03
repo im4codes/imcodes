@@ -1381,6 +1381,39 @@ export class TransportQueueStore {
   }
 
   /**
+   * Downgrade a queued entry in place to ordinary FIFO after an active-turn
+   * interactive question blocks its append boundary, preserving its id,
+   * ordinal position, authorities, and deduplication tombstones.
+   */
+  markAskQuestionDeferred(
+    sessionName: string,
+    clientMessageId: string,
+    recipient: QueueRecipientIdentity | null = null,
+  ): void {
+    const gate = this.recipientPredicate(normalizeQueueRecipient(recipient));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const material = this.readPrivateDispatchMaterial(sessionName, clientMessageId, recipient);
+      const parsed = material ? JSON.parse(material) as Record<string, unknown> : undefined;
+      if (parsed && (parsed.askQuestionBlocked !== true || parsed.deliveryMode !== undefined || parsed.activeTurnDeliveryKind !== undefined)) {
+        parsed.askQuestionBlocked = true;
+        delete parsed.deliveryMode;
+        delete parsed.activeTurnDeliveryKind;
+        delete parsed[OWNER_MACHINE_AUTHORITY_FIELD];
+        delete parsed[SHARED_MACHINE_AUTHORITY_FIELD];
+        delete parsed[AUTHORITY_ISSUE_SEQ_FIELD];
+        this.db.prepare(`UPDATE queue_private_material SET material_json = ? WHERE session_name = ? AND client_message_id = ? AND ${gate.sql}`)
+          .run(JSON.stringify(parsed), sessionName, clientMessageId, ...gate.params);
+        this.bumpVersion(sessionName);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /**
    * Remove only persisted peer-audit queue rows after daemon restart. Their
    * capability/controller authority is memory-only, so replay would be both
    * unauthenticated and surprising. Ordinary queue rows are left byte-for-byte.
