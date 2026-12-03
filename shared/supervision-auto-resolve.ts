@@ -3,8 +3,13 @@ import {
   type ExecutionPoolMcpEntry,
 } from './execution-pool-mcp.js';
 import {
+  normalizeSharedContextRuntimeBackend,
+  isKnownSharedContextModelForBackend,
+} from './shared-context-runtime-config.js';
+import {
   SUPERVISION_MODE,
   evaluateAutomaticSupervisionEnablement,
+  getDefaultSupervisionModelForBackend,
   normalizeSupervisorDefaultConfig,
   type SupervisorDefaultConfig,
 } from './supervision-config.js';
@@ -55,7 +60,94 @@ export type SupervisionAutoResolveOutcome =
     };
 
 function selectBestPreset(presets: readonly ExecutionPoolRecommendationPreset[]): ExecutionPoolRecommendationPreset | undefined {
-  return presets.find((preset) => preset.recommended) ?? presets[0];
+  return presets.find((preset) => preset.recommended && preset.primaryEntries.length > 0)
+    ?? presets.find((preset) => preset.primaryEntries.length > 0);
+}
+
+function pickVerifiedSdkModel(
+  sdk: ExecutionPoolSdkSummary,
+  preferredModel?: string,
+): string | undefined {
+  const fromPreferred = preferredModel?.trim();
+  if (fromPreferred && (sdk.models.length === 0 || sdk.models.includes(fromPreferred))) {
+    return fromPreferred;
+  }
+  const fromTiers = sdk.tiers.secondary ?? sdk.tiers.flagship ?? sdk.tiers.economy;
+  if (fromTiers?.trim()) return fromTiers.trim();
+  const firstKnown = sdk.models.find((m) => typeof m === 'string' && m.trim().length > 0);
+  return firstKnown?.trim();
+}
+
+function buildSingleSdkFallbackPreset(
+  orderedCandidates: readonly ExecutionPoolSdkSummary[],
+  requestedBrainSdk: ExecutionPoolSdkSummary | undefined,
+  requestedModel?: string,
+): ExecutionPoolRecommendationPreset | undefined {
+  for (const sdk of orderedCandidates) {
+    const model = pickVerifiedSdkModel(sdk, sdk === requestedBrainSdk ? requestedModel : undefined);
+    if (!model) continue;
+    const economyEntries: ExecutionPoolMcpEntry[] = sdk.tiers.economy && sdk.tiers.economy !== model
+      ? [{ provider: sdk.provider, model: sdk.tiers.economy, role: 'both', enabled: true }]
+      : [];
+    return {
+      id: 'single_sdk_verified_fallback',
+      recommended: true,
+      label: `Single-SDK (${sdk.provider} ${model})`,
+      description: `Using verified logged-in provider ${sdk.provider} (${model}).`,
+      primaryEntries: [{ provider: sdk.provider, model, role: 'both', enabled: true }],
+      economyEntries,
+      autoPairingEnabled: true,
+      auditByDefault: true,
+    };
+  }
+  return undefined;
+}
+
+function resolveDefaultBackendAndModel(
+  primaryEntries: readonly ExecutionPoolMcpEntry[],
+  orderedCandidates: readonly ExecutionPoolSdkSummary[],
+  baseDefaults?: Partial<SupervisorDefaultConfig> | null,
+): { backend?: SupervisorDefaultConfig['backend']; model?: string; preset?: string } {
+  const baseBackend = normalizeSharedContextRuntimeBackend(baseDefaults?.backend);
+  if (baseBackend) {
+    const matchingSdk = orderedCandidates.find(
+      (sdk) => normalizeSharedContextRuntimeBackend(sdk.provider) === baseBackend,
+    );
+    if (matchingSdk) {
+      const basePreset = typeof baseDefaults?.preset === 'string' ? baseDefaults.preset : undefined;
+      const baseModel = baseDefaults?.model?.trim();
+      const validBaseModel = baseModel && isKnownSharedContextModelForBackend(baseBackend, baseModel, basePreset)
+        ? baseModel
+        : undefined;
+      return {
+        backend: baseBackend,
+        model: validBaseModel ?? pickVerifiedSdkModel(matchingSdk) ?? getDefaultSupervisionModelForBackend(baseBackend),
+        ...(basePreset ? { preset: basePreset } : {}),
+      };
+    }
+  }
+
+  for (const entry of primaryEntries) {
+    if (entry.enabled === false) continue;
+    const backend = normalizeSharedContextRuntimeBackend(entry.provider);
+    if (!backend) continue;
+    const validModel = entry.model?.trim() && isKnownSharedContextModelForBackend(backend, entry.model.trim())
+      ? entry.model.trim()
+      : getDefaultSupervisionModelForBackend(backend);
+    return { backend, model: validModel };
+  }
+
+  for (const sdk of orderedCandidates) {
+    const backend = normalizeSharedContextRuntimeBackend(sdk.provider);
+    if (!backend) continue;
+    const candidateModel = pickVerifiedSdkModel(sdk);
+    const validModel = candidateModel && isKnownSharedContextModelForBackend(backend, candidateModel)
+      ? candidateModel
+      : getDefaultSupervisionModelForBackend(backend);
+    return { backend, model: validModel };
+  }
+
+  return {};
 }
 
 function entryListToConfigs(entries: readonly ExecutionPoolMcpEntry[]) {
@@ -82,8 +174,10 @@ function sdkRank(sdk: ExecutionPoolSdkSummary): number {
 
 /**
  * Resolve zero-touch automatic supervision defaults from locally logged-in AI SDKs.
- * Picks the highest-priority preset returned by `buildExecutionPoolRecommendations`,
- * preferring logged-in SDKs so users never hit an interactive Execution Pool prompt.
+ * Tries the requested Brain SDK first, then iterates across all other logged-in SDKs
+ * for tiered presets, and finally falls back to a verified logged-in single-SDK model
+ * before giving up. Also derives a verified logged-in backend/model instead of falling
+ * back to an unauthenticated default backend.
  */
 export function resolveSupervisorDefaultsFromSdks(
   input: SupervisionAutoResolveProbeInput,
@@ -102,22 +196,37 @@ export function resolveSupervisorDefaultsFromSdks(
     (sdk) => sdk.provider === input.currentBrain.provider
       || (input.currentBrain.providerFamily && sdk.providerFamily === input.currentBrain.providerFamily),
   );
-  const effectiveBrainSdk = requestedBrainSdk
-    ?? [...loggedInSdks].sort((a, b) => sdkRank(b) - sdkRank(a))[0]!;
+  const orderedCandidates: ExecutionPoolSdkSummary[] = [
+    ...(requestedBrainSdk ? [requestedBrainSdk] : []),
+    ...loggedInSdks
+      .filter((sdk) => sdk !== requestedBrainSdk)
+      .sort((a, b) => sdkRank(b) - sdkRank(a)),
+  ];
 
-  const recommendations = buildExecutionPoolRecommendations({
-    currentBrain: {
-      provider: effectiveBrainSdk.provider,
-      providerFamily: effectiveBrainSdk.providerFamily,
-      model: requestedBrainSdk
-        ? (input.currentBrain.model ?? effectiveBrainSdk.tiers.flagship ?? effectiveBrainSdk.tiers.secondary)
-        : (effectiveBrainSdk.tiers.flagship ?? effectiveBrainSdk.tiers.secondary),
-    },
-    availableSdks: input.availableSdks,
-    learnedKnowledge: input.learnedKnowledge,
-  });
+  let preset: ExecutionPoolRecommendationPreset | undefined;
+  for (const candidateSdk of orderedCandidates) {
+    const recommendations = buildExecutionPoolRecommendations({
+      currentBrain: {
+        provider: candidateSdk.provider,
+        providerFamily: candidateSdk.providerFamily,
+        model: candidateSdk === requestedBrainSdk
+          ? (input.currentBrain.model ?? candidateSdk.tiers.flagship ?? candidateSdk.tiers.secondary)
+          : (candidateSdk.tiers.flagship ?? candidateSdk.tiers.secondary),
+      },
+      availableSdks: input.availableSdks,
+      learnedKnowledge: input.learnedKnowledge,
+    });
+    const matched = selectBestPreset(recommendations.recommendedPresets);
+    if (matched) {
+      preset = matched;
+      break;
+    }
+  }
 
-  const preset = selectBestPreset(recommendations.recommendedPresets);
+  if (!preset) {
+    preset = buildSingleSdkFallbackPreset(orderedCandidates, requestedBrainSdk, input.currentBrain.model);
+  }
+
   if (!preset || preset.primaryEntries.length === 0) {
     return {
       ok: false,
@@ -141,8 +250,17 @@ export function resolveSupervisorDefaultsFromSdks(
     },
   });
 
+  const backendSelection = resolveDefaultBackendAndModel(
+    preset.primaryEntries,
+    orderedCandidates,
+    baseDefaults,
+  );
+
   const normalized = normalizeSupervisorDefaultConfig({
     ...baseDefaults,
+    ...(backendSelection.backend ? { backend: backendSelection.backend } : {}),
+    ...(backendSelection.model ? { model: backendSelection.model } : {}),
+    ...(backendSelection.preset ? { preset: backendSelection.preset } : {}),
     mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
     pairEngine: 'pairs',
     executionPools,

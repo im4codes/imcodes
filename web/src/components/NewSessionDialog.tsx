@@ -70,7 +70,13 @@ import {
 import { HERMES_AGENT_PROVIDER_ID } from "@shared/hermes-agent.js";
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from "@shared/agy-agent.js";
 import { SESSION_IDENTITY_SCOPES, normalizeSessionIdentityContent } from '@shared/session-identity.js';
-import { isSupportedSupervisionTargetSessionType } from '@shared/supervision-config.js';
+import {
+  SUPERVISION_MODE,
+  buildTransportConfigWithSupervision,
+  isSupportedSupervisionTargetSessionType,
+  normalizeSupervisionUiLocale,
+  parseSessionSupervisionSnapshot,
+} from '@shared/supervision-config.js';
 import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
 import { autoResolveServerSupervision, saveSessionIdentityProfile } from '../api.js';
 import { useNonDeveloperMode, useNonDevSupervisionDisabledSessions } from '../hooks/useNonDeveloperMode.js';
@@ -147,7 +153,7 @@ export function NewSessionDialog({
   isProviderConnected: _isProviderConnected,
   onToast,
 }: Props) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const { setSessionDisabled: setNonDevSupervisionDisabled } = useNonDevSupervisionDisabledSessions();
   const [project, setProject] = useState("");
@@ -761,26 +767,61 @@ export function NewSessionDialog({
     if (shellBin)
       void defaultShellPref.save(shellBin).catch(() => {});
 
+    let initialTransportConfig: Record<string, unknown> | undefined;
     if (
       nonDeveloperMode
       && !incognito
       && serverId
       && isSupportedSupervisionTargetSessionType(agentType)
     ) {
-      setNonDevSupervisionDisabled(`deck_${slug}_brain`, false);
       if (typeof autoResolveServerSupervision === 'function') {
-        const resolved = await autoResolveServerSupervision(serverId, {
-          agentType,
-          ...(requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
-        });
+        let resolved;
+        try {
+          resolved = await autoResolveServerSupervision(serverId, {
+            agentType,
+            ...(requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
+          });
+        } catch (err) {
+          resolved = {
+            ok: false as const,
+            error: 'auto_resolve_failed',
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
         if (expectedOwner && !isSameConnectionOwner(currentOwnerRef.current, expectedOwner)) return;
-        if (!resolved.ok && resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
+        if (!resolved.ok) {
           pendingStartRef.current = null;
           setStarting(false);
-          setError(t("session.supervision.no_logged_in_provider"));
+          setError(
+            resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER
+              ? t("session.supervision.no_logged_in_provider")
+              : (resolved.message || t("session.supervision.modeSaveFailed")),
+          );
           return;
         }
+        const uiLocale = normalizeSupervisionUiLocale(i18n?.language);
+        const initialSnapshot = parseSessionSupervisionSnapshot({
+          mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+          backend: resolved.defaults.backend,
+          model: resolved.defaults.model,
+          timeoutMs: resolved.defaults.timeoutMs,
+          promptVersion: resolved.defaults.promptVersion,
+          maxAutoContinueStreak: resolved.defaults.maxAutoContinueStreak,
+          maxAutoContinueTotal: resolved.defaults.maxAutoContinueTotal,
+          executionPools: resolved.defaults.executionPools,
+          ...(resolved.defaults.pairEngine ? { pairEngine: resolved.defaults.pairEngine } : {}),
+          ...(resolved.defaults.pairMaxConcurrency ? { pairMaxConcurrency: resolved.defaults.pairMaxConcurrency } : {}),
+          ...(uiLocale ? { uiLocale } : {}),
+        });
+        if (!initialSnapshot) {
+          pendingStartRef.current = null;
+          setStarting(false);
+          setError(t("session.supervision.modeSaveFailed"));
+          return;
+        }
+        initialTransportConfig = buildTransportConfigWithSupervision(null, initialSnapshot) ?? undefined;
       }
+      setNonDevSupervisionDisabled(serverId, `deck_${slug}_brain`, false);
     }
 
     if (agentType === "openclaw") {
@@ -801,6 +842,7 @@ export function NewSessionDialog({
         ...extra,
         thinking,
         ...(identityPrompt ? { identityPrompt } : {}),
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else {
       const extra: Record<string, unknown> = {};
@@ -839,6 +881,7 @@ export function NewSessionDialog({
         ...(trimmedGitRemoteUrl ? { gitRemoteUrl: trimmedGitRemoteUrl } : {}),
         ...extra,
         ...(identityPrompt ? { identityPrompt } : {}),
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
         ...(agentType === "claude-code-sdk" ||
         agentType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE ||
         agentType === "codex-sdk" ||

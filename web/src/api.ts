@@ -2562,21 +2562,37 @@ export type SupervisionAutoResolveResult =
       ok: false;
       error: string;
       message: string;
+      status?: number;
+      transportConfig?: Record<string, unknown> | null;
     };
 
 function parseAutoResolveApiError(err: unknown): SupervisionAutoResolveResult {
   if (err instanceof ApiError) {
+    let parsedError = err.code ?? 'auto_resolve_failed';
     let parsedMessage = err.message;
+    let parsedTransportConfig: Record<string, unknown> | null | undefined;
     try {
-      const json = JSON.parse(err.body) as { message?: unknown; error?: unknown };
+      const json = JSON.parse(err.body) as {
+        message?: unknown;
+        error?: unknown;
+        transportConfig?: unknown;
+      };
+      if (typeof json.error === 'string' && json.error.trim()) {
+        parsedError = json.error.trim();
+      }
       if (typeof json.message === 'string' && json.message.trim()) {
         parsedMessage = json.message.trim();
+      }
+      if (json.transportConfig && typeof json.transportConfig === 'object' && !Array.isArray(json.transportConfig)) {
+        parsedTransportConfig = json.transportConfig as Record<string, unknown>;
       }
     } catch { /* non-JSON body */ }
     return {
       ok: false,
-      error: err.code ?? 'auto_resolve_failed',
+      error: parsedError,
       message: parsedMessage,
+      status: err.status,
+      ...(parsedTransportConfig ? { transportConfig: parsedTransportConfig } : {}),
     };
   }
   return {

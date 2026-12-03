@@ -93,6 +93,8 @@ function buildApp() {
 
 function makeConfiguredDefaults() {
   return normalizeSupervisorDefaultConfig({
+    backend: 'claude-code-sdk',
+    model: 'sonnet',
     mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
     pairEngine: 'pairs',
     executionPools: {
@@ -161,6 +163,9 @@ describe('POST supervision/auto-resolve routes', () => {
     expect(body.ok).toBe(true);
     expect(body.autoConfigured).toBe(true);
     expect(body.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
+    const savedPref = JSON.parse(mockSetUserPref.mock.calls[0]![3] as string) as { backend: string; model: string };
+    expect(savedPref.backend).toBe('claude-code-sdk');
+    expect(savedPref.model).toBe('sonnet');
     expect(sendMachineConfigRequestMock).toHaveBeenCalledWith(
       expect.objectContaining({
         type: SUPERVISION_AUTO_RESOLVE_MSG.REQUEST,
@@ -229,5 +234,115 @@ describe('POST supervision/auto-resolve routes', () => {
     });
 
     expect(res.status).toBe(403);
+  });
+
+  it('repairs session snapshot whose configured execution pool is empty instead of failing with 422', async () => {
+    const existingDefaults = makeConfiguredDefaults();
+    mockGetUserPref.mockResolvedValueOnce(JSON.stringify(existingDefaults));
+    mockGetDbSessionByName.mockResolvedValue({
+      server_id: 'srv-1',
+      name: 'deck_app_brain',
+      role: 'brain',
+      agent_type: 'claude-code-sdk',
+      active_model: 'opus',
+      requested_model: 'opus',
+      transport_config: {
+        supervision: {
+          mode: SUPERVISION_MODE.OFF,
+          backend: 'codex-sdk',
+          model: 'gpt-5',
+          timeoutMs: 30_000,
+          promptVersion: 'supervision_decision_v1',
+          maxParseRetries: 2,
+          maxAutoContinueStreak: 3,
+          maxAutoContinueTotal: 10,
+          maxAuditLoops: 3,
+          taskRunPromptVersion: 'task_run_v1',
+          executionPools: {
+            state: 'configured',
+            primaryDevelopmentPool: { configs: [] },
+            economyTaskPool: { configs: [] },
+          },
+        },
+      },
+    });
+    const app = buildApp();
+
+    const res = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      ok: boolean;
+      transportConfig: {
+        supervision: {
+          mode: string;
+          backend: string;
+          model: string;
+          executionPools: { primaryDevelopmentPool: { configs: unknown[] } };
+        };
+      };
+    };
+    expect(body.ok).toBe(true);
+    expect(body.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
+    expect(body.transportConfig.supervision.backend).toBe('claude-code-sdk');
+    expect(body.transportConfig.supervision.model).toBe('sonnet');
+    expect(body.transportConfig.supervision.executionPools.primaryDevelopmentPool.configs.length).toBeGreaterThan(0);
+  });
+
+  it('returns 409 stale_session_version if session supervision changed concurrently while resolving defaults', async () => {
+    const resolved = makeConfiguredDefaults();
+    mockGetUserPref.mockResolvedValueOnce(null);
+    mockGetDbSessionByName
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        transport_config: null,
+      })
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        transport_config: {
+          supervision: {
+            mode: SUPERVISION_MODE.OFF,
+            backend: 'claude-code-sdk',
+            model: 'sonnet',
+            timeoutMs: 30_000,
+            promptVersion: 'supervision_decision_v1',
+            maxParseRetries: 2,
+            maxAutoContinueStreak: 3,
+            maxAutoContinueTotal: 10,
+            maxAuditLoops: 3,
+            taskRunPromptVersion: 'task_run_v1',
+            executionPools: resolved.executionPools,
+          },
+        },
+      });
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-auto-1',
+      ok: true,
+      defaults: resolved,
+    });
+    const app = buildApp();
+
+    const res = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+
+    expect(res.status).toBe(409);
+    const body = await res.json() as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toBe('stale_session_version');
+    expect(mockUpdateSession).not.toHaveBeenCalled();
   });
 });

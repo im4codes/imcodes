@@ -856,7 +856,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   recordPerfRender('SubSessionBar');
   const { t } = useTranslation();
   const isMobile = !desktopLayoutCapable;
-  const isTeamDiscussionRail = desktopLayoutCapable
+  const isTeamDiscussionRail = !nonDeveloperMode
+    && desktopLayoutCapable
     && teamDiscussionLayout === TEAM_DISCUSSION_LAYOUT.RIGHT;
   const [layout, setLayout] = useState<Layout>(() => load('rcc_subcard_layout', 'single'));
   const [internalCollapsed, setInternalCollapsed] = useState(() => load(SUBSESSION_BAR_COLLAPSED_STORAGE_KEY, true));
@@ -1935,7 +1936,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         {!isVerticalRail && <button class="subcard-toolbar-btn" onClick={() => setCollapsed(!collapsed)} title={collapsed ? t('subsessionBar.show') : t('subsessionBar.hide')}>
           {collapsed ? '▲' : '▼'}
         </button>}
-        {isMobile && discussions.length > 0 && (
+        {!nonDeveloperMode && isMobile && discussions.length > 0 && (
           <button
             class={`subcard-toolbar-btn${p2pHidden ? ' subcard-toolbar-btn-active' : ''}`}
             data-testid="p2p-compact-toggle"
@@ -1946,7 +1947,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             Team {p2pHidden ? '▾' : '▴'}
           </button>
         )}
-        {!isMobile && discussions.length > 0 && (
+        {!nonDeveloperMode && !isMobile && discussions.length > 0 && (
           <button
             class={`subcard-toolbar-btn${p2pDesktopCompact ? ' subcard-toolbar-btn-active' : ''}`}
             data-testid="p2p-desktop-compact-toggle"

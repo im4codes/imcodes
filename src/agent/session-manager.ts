@@ -464,6 +464,8 @@ export interface ProjectConfig {
   identityPrompt?: string;
   /** Optional initial requested model passed from main-session startup. */
   requestedModel?: string;
+  /** Optional validated initial transportConfig (e.g. supervised_audit snapshot). */
+  transportConfig?: Record<string, unknown>;
 }
 
 export function getDriver(type: AgentType): AgentDriver {
@@ -484,9 +486,9 @@ export function sessionName(project: string, role: 'brain' | `w${number}`): stri
 
 /** Start all sessions for a project (brain + workers). */
 export async function startProject(config: ProjectConfig): Promise<void> {
-  const { name, dir, brainType, workerTypes, fresh, extraEnv, ccPreset, label, effort, identityPrompt, requestedModel } = config;
+  const { name, dir, brainType, workerTypes, fresh, extraEnv, ccPreset, label, effort, identityPrompt, requestedModel, transportConfig } = config;
 
-  await launchSession({ name: sessionName(name, 'brain'), projectName: name, role: 'brain', agentType: brainType, projectDir: dir, fresh, extraEnv, ccPreset, requestedModel, label, effort, identityPrompt });
+  await launchSession({ name: sessionName(name, 'brain'), projectName: name, role: 'brain', agentType: brainType, projectDir: dir, fresh, extraEnv, ccPreset, requestedModel, label, effort, identityPrompt, ...(transportConfig ? { transportConfig } : {}) });
 
   for (let i = 0; i < workerTypes.length; i++) {
     const role = `w${i + 1}` as `w${number}`;
@@ -5999,6 +6001,9 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
         ),
       } : {}),
       ...(summarySyncFingerprints.length > 0 ? { summarySyncFingerprints } : {}),
+      ...(opts.transportConfig ?? existing?.transportConfig
+        ? { transportConfig: opts.transportConfig ?? existing?.transportConfig }
+        : {}),
       ...(familyDisplay ?? {}),
       ...(launchedNativeAgentFence ? { nativeAgentLaunchFence: launchedNativeAgentFence } : {}),
     };

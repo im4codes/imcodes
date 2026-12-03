@@ -94,6 +94,81 @@ describe('resolveSupervisorDefaultsFromSdks (zero-touch execution pool resolutio
     expect(res.error).toBe(SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER);
   });
 
+  it('falls back to another logged-in SDK when currentBrain SDK has no tiered secondary/flagship model', () => {
+    const res = resolveSupervisorDefaultsFromSdks({
+      currentBrain: { provider: 'claude-code-sdk', providerFamily: 'anthropic', model: 'claude-haiku-4-5' },
+      availableSdks: [
+        makeSdk({
+          provider: 'claude-code-sdk',
+          providerFamily: 'anthropic',
+          loggedIn: true,
+          models: ['claude-haiku-4-5'],
+          tiers: { economy: 'claude-haiku-4-5' },
+        }),
+        makeSdk({
+          provider: 'codex-sdk',
+          providerFamily: 'openai',
+          loggedIn: true,
+          models: ['gpt-5.6-sol'],
+          tiers: { secondary: 'gpt-5.6-sol' },
+        }),
+      ],
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.defaults.executionPools.state).toBe('configured');
+    expect(res.defaults.executionPools.primaryDevelopmentPool.configs.some(
+      (c) => c.providerFamily === 'openai' && c.model === 'gpt-5.6-sol',
+    )).toBe(true);
+  });
+
+  it('constructs a verified single-SDK fallback when only one SDK is logged in with economy/verified model only', () => {
+    const res = resolveSupervisorDefaultsFromSdks({
+      currentBrain: { provider: 'claude-code-sdk', providerFamily: 'anthropic', model: 'claude-haiku-4-5' },
+      availableSdks: [
+        makeSdk({
+          provider: 'claude-code-sdk',
+          providerFamily: 'anthropic',
+          loggedIn: true,
+          models: ['claude-haiku-4-5'],
+          tiers: { economy: 'claude-haiku-4-5' },
+        }),
+      ],
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.presetId).toBe('single_sdk_verified_fallback');
+    expect(res.defaults.backend).toBe('claude-code-sdk');
+    expect(res.defaults.model).toBe('claude-haiku-4-5');
+    expect(res.defaults.executionPools.state).toBe('configured');
+    expect(res.defaults.executionPools.primaryDevelopmentPool.configs[0]).toEqual(expect.objectContaining({
+      agentType: 'claude-code-sdk',
+      model: 'claude-haiku-4-5',
+    }));
+  });
+
+  it('derives a logged-in backend and model rather than defaulting to an unauthenticated backend', () => {
+    const res = resolveSupervisorDefaultsFromSdks({
+      currentBrain: { provider: 'claude-code-sdk', providerFamily: 'anthropic', model: 'sonnet' },
+      availableSdks: [
+        makeSdk({
+          provider: 'claude-code-sdk',
+          providerFamily: 'anthropic',
+          loggedIn: true,
+          models: ['opus', 'sonnet'],
+          tiers: { flagship: 'opus', secondary: 'sonnet' },
+        }),
+      ],
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.defaults.backend).toBe('claude-code-sdk');
+    expect(res.defaults.model).toBe('sonnet');
+  });
+
   it('fails closed with NO_LOGGED_IN_PROVIDER when availableSdks is empty', () => {
     const res = resolveSupervisorDefaultsFromSdks({
       currentBrain: { provider: 'claude-code-sdk' },

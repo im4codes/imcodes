@@ -65,6 +65,13 @@ export function useNonDeveloperMode() {
   };
 }
 
+export function buildNonDevSupervisionSessionKey(serverId: string, sessionName: string): string | null {
+  const sId = serverId.trim();
+  const sName = sessionName.trim();
+  if (!sId || !sName) return null;
+  return `${encodeURIComponent(sId)}::${sName}`;
+}
+
 export function useNonDevSupervisionDisabledSessions() {
   const pref = usePref<string[]>(PREF_KEY_NON_DEV_SUPERVISION_DISABLED, {
     parse: parseSessionNameListPref,
@@ -72,23 +79,26 @@ export function useNonDevSupervisionDisabledSessions() {
   const list = useMemo(() => (Array.isArray(pref.value) ? pref.value : []), [pref.value]);
   const disabledSet = useMemo(() => new Set(list), [list]);
 
-  const setSessionDisabled = useCallback((sessionName: string, disabled: boolean) => {
-    const trimmed = sessionName.trim();
-    if (!trimmed) return;
+  const setSessionDisabled = useCallback((serverId: string, sessionName: string, disabled: boolean) => {
+    const key = buildNonDevSupervisionSessionKey(serverId, sessionName);
+    if (!key) return;
     const current = new Set(list);
     if (disabled) {
-      if (current.has(trimmed)) return;
-      current.add(trimmed);
+      if (current.has(key)) return;
+      current.add(key);
     } else {
-      if (!current.has(trimmed)) return;
-      current.delete(trimmed);
+      if (!current.has(key)) return;
+      current.delete(key);
     }
     void pref.save([...current].slice(-200));
   }, [list, pref]);
 
   return {
     loaded: pref.loaded,
-    isManuallyDisabled: useCallback((sessionName: string) => disabledSet.has(sessionName), [disabledSet]),
+    isManuallyDisabled: useCallback((serverId: string, sessionName: string) => {
+      const key = buildNonDevSupervisionSessionKey(serverId, sessionName);
+      return key ? disabledSet.has(key) : false;
+    }, [disabledSet]),
     setSessionDisabled,
   };
 }

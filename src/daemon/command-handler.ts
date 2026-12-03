@@ -3572,6 +3572,35 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
     return;
   }
 
+  const incognito = cmd.incognito === true;
+  const rawInitialTransportConfig = 'transportConfig' in cmd
+    ? normalizeTransportConfigUpdate(cmd.transportConfig)
+    : undefined;
+  if (rawInitialTransportConfig && hasInvalidSessionSupervisionSnapshot(rawInitialTransportConfig)) {
+    const message = 'session.start: invalid supervision configuration';
+    logger.warn({ project, agentType }, message);
+    try { serverLink.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+    return;
+  }
+  const rawInitialSupervision = rawInitialTransportConfig
+    ? extractSessionSupervisionSnapshot(rawInitialTransportConfig)
+    : null;
+  let initialTransportConfig = rawInitialTransportConfig;
+  let initialSupervision = rawInitialSupervision;
+  if (initialSupervision && isAutomaticSupervisionEnabled(initialSupervision)) {
+    if (incognito || !isSupportedSupervisionTargetSessionType(agentType)) {
+      initialSupervision = null;
+      initialTransportConfig = undefined;
+    } else {
+      const poolGate = evaluateAutomaticSupervisionEnablement(initialSupervision);
+      if (!poolGate.ok) {
+        logger.warn({ project, agentType, reason: poolGate.reason }, 'session.start rejected: unconfigured supervision execution pool');
+        try { serverLink.send({ type: 'session.error', project, message: poolGate.guidance }); } catch { /* ignore */ }
+        return;
+      }
+    }
+  }
+
   try {
     // Resolve CC env preset if specified
     let extraEnv: Record<string, string> | undefined;
@@ -3596,7 +3625,6 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       return;
     }
 
-    const incognito = cmd.incognito === true;
     // Only after the duplicate-active-session guard passes can a replacement start
     // reset any closed-session privacy tombstone for this session name.
     setSessionIncognito(sessionName, incognito);
@@ -3633,6 +3661,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       requestedModel,
       effort,
       identityPrompt,
+      ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
     };
     if (isClaudeCodeSdkAgentType(agentType)) {
       logger.info({ project }, 'SDK fresh session.start launching new Claude SDK main session');
@@ -3651,6 +3680,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else if (agentType === 'codex-sdk') {
       logger.info({ project }, 'SDK fresh session.start launching new Codex SDK main session');
@@ -3668,6 +3698,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else if (agentType === 'copilot-sdk' || agentType === 'cursor-headless') {
       logger.info({ project, agentType }, 'SDK fresh session.start launching new transport main session');
@@ -3682,6 +3713,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else if (agentType === 'opencode-sdk' || agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'deepseek-harness' || agentType === 'pi' || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType)) {
       // Transport providers share the codex-sdk launch shape. DSH/Pi additionally
@@ -3701,6 +3733,7 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else if (agentType === 'qwen') {
       logger.info({ project }, 'SDK fresh session.start launching new Qwen main session');
@@ -3716,11 +3749,16 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
         label,
         effort,
         identityPrompt,
+        ...(initialTransportConfig ? { transportConfig: initialTransportConfig } : {}),
       });
     } else {
       await startProject(config);
     }
+    if (initialSupervision) {
+      supervisionAutomation.applySnapshotUpdate(sessionName, initialSupervision);
+    }
     logger.info({ project }, 'Session started via web');
+    await handleGetSessions(serverLink);
 
     // Inject preset init message after session starts
     if (agentType === 'claude-code' && (ccPresetName || ccInitPrompt)) {

@@ -60,6 +60,7 @@ import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, DEFAULT_CLAUDE_C
 import { getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 import { dispatchSessionModelSwitch } from '../session-model-switch.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 
 interface Props {
   serverId: string;
@@ -523,6 +524,13 @@ export function SessionSettingsDialog({
   onSaved,
 }: Props) {
   const { t } = useTranslation();
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const effectiveSurface = nonDeveloperMode && surface !== 'supervision' ? 'session' : surface;
+  useEffect(() => {
+    if (nonDeveloperMode && surface === 'supervision') {
+      onClose();
+    }
+  }, [nonDeveloperMode, onClose, surface]);
   const isMainSession = !subSessionId && !parentSession;
   const hasPersistedSupervision = useMemo(() => !!(transportConfig && typeof transportConfig === 'object' && transportConfig.supervision), [transportConfig]);
   const hasInvalidPersistedSupervision = useMemo(
@@ -928,12 +936,13 @@ export function SessionSettingsDialog({
 
   const globalDefaultsSaveBlocked = isSupportedTransport
     && canControlAutomaticSupervision
-    && surface !== 'session'
+    && !nonDeveloperMode
+    && effectiveSurface !== 'session'
     && activeEditedExecutionPools !== null
     && !supervisorDefaultsLoadedOk;
 
   const hasChanges = hasSessionChanges
-    || (surface !== 'session' && canControlAutomaticSupervision && hasGlobalDefaultsChanges);
+    || (!nonDeveloperMode && effectiveSurface !== 'session' && canControlAutomaticSupervision && hasGlobalDefaultsChanges);
 
   const renderTypeLabel = (value: string): string => {
     switch (value) {
@@ -968,7 +977,7 @@ export function SessionSettingsDialog({
     setSaving(true);
     setError('');
     try {
-      if (canControlAutomaticSupervision && surface !== 'session' && hasGlobalDefaultsChanges) {
+      if (!nonDeveloperMode && canControlAutomaticSupervision && effectiveSurface !== 'session' && hasGlobalDefaultsChanges) {
         if (!draftSupervisorDefaults) {
           throw new Error(t('session.supervision.defaultsLoadFailed'));
         }
@@ -1169,7 +1178,7 @@ export function SessionSettingsDialog({
       <div class="dialog session-settings-dialog">
         <div class="dialog-header session-settings-header">
           <span class="session-settings-title">
-            {surface === 'supervision' ? t('session.supervision.settingsTitle') : t('session.settings')}
+            {effectiveSurface === 'supervision' ? t('session.supervision.settingsTitle') : t('session.settings')}
           </span>
           <button
             type="button"
@@ -1183,7 +1192,9 @@ export function SessionSettingsDialog({
         </div>
 
         <div class="dialog-body session-settings-body">
-          {surface !== 'supervision' && <>
+          {effectiveSurface !== 'supervision' && <>
+          {!nonDeveloperMode && (
+          <>
           {/* Type */}
           <div class="session-settings-field">
             <div class="session-settings-label">{t('session.type')}</div>
@@ -1215,6 +1226,8 @@ export function SessionSettingsDialog({
               <div class="session-settings-readonly">{parentSession}</div>
             </div>
           )}
+          </>
+          )}
 
           {/* Label */}
           <div class="session-settings-field">
@@ -1242,6 +1255,8 @@ export function SessionSettingsDialog({
             />
           </div>
 
+          {!nonDeveloperMode && (
+          <>
           <SessionIdentityTabs
             serverId={serverId}
             sessionName={sessionName}
@@ -1333,9 +1348,11 @@ export function SessionSettingsDialog({
               placeholder={t('session.workingDirPlaceholder')}
             />
           </div>
+          </>
+          )}
           </>}
 
-          {surface !== 'session' && <div class="session-settings-section">
+          {!nonDeveloperMode && effectiveSurface !== 'session' && <div class="session-settings-section">
             <div class="session-settings-section-title">{t('session.supervision.title')}</div>
             {supervisionPanel}
           </div>}
@@ -1345,13 +1362,14 @@ export function SessionSettingsDialog({
 
         <div class="dialog-footer session-settings-footer">
           <button type="button" class="btn btn-secondary" onClick={onClose} disabled={saving}>{t('common.cancel')}</button>
-          <button type="button" class="btn btn-primary" onClick={handleSave} disabled={saving || !hasChanges || (surface !== 'session' && (!supervisionValid || !globalDefaultsValid || globalDefaultsSaveBlocked))}>
+          <button type="button" class="btn btn-primary" onClick={handleSave} disabled={saving || !hasChanges || (!nonDeveloperMode && effectiveSurface !== 'session' && (!supervisionValid || !globalDefaultsValid || globalDefaultsSaveBlocked))}>
             {saving ? t('common.loading') : t('common.save')}
           </button>
         </div>
       </div>
     </div>
   );
+  if (nonDeveloperMode && surface === 'supervision') return null;
   return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
 }
 

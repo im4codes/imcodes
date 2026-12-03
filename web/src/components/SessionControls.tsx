@@ -4494,7 +4494,36 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const supervisionModeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const effortClampNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const effortClampAppliedRef = useRef<string | null>(null);
-  const [localTransportConfig, setLocalTransportConfig] = useState<Record<string, unknown> | null>(activeSession?.transportConfig ?? null);
+  const currentSupervisionKey = serverId && activeSession?.name ? `${serverId}::${activeSession.name}` : null;
+  const currentSupervisionKeyRef = useRef<string | null>(currentSupervisionKey);
+  currentSupervisionKeyRef.current = currentSupervisionKey;
+  const [localTransportConfigsByKey, setLocalTransportConfigsByKey] = useState<Record<string, Record<string, unknown> | null>>({});
+  const setLocalTransportConfigForKey = useCallback((sessionKey: string | null, config: Record<string, unknown> | null) => {
+    if (!sessionKey) return;
+    setLocalTransportConfigsByKey((prev) => ({ ...prev, [sessionKey]: config }));
+  }, []);
+  const prevActiveTransportRef = useRef<{ key: string | null; config: Record<string, unknown> | null | undefined }>({
+    key: currentSupervisionKey,
+    config: activeSession?.transportConfig,
+  });
+  useEffect(() => {
+    const prev = prevActiveTransportRef.current;
+    const nextConfig = activeSession?.transportConfig;
+    prevActiveTransportRef.current = { key: currentSupervisionKey, config: nextConfig };
+    if (!currentSupervisionKey) return;
+    if (prev.key === currentSupervisionKey && prev.config === nextConfig) return;
+    if (nextConfig !== undefined) {
+      setLocalTransportConfigsByKey((map) => {
+        if (!(currentSupervisionKey in map)) return map;
+        const copy = { ...map };
+        delete copy[currentSupervisionKey];
+        return copy;
+      });
+    }
+  }, [activeSession?.transportConfig, currentSupervisionKey]);
+  const localTransportConfig = currentSupervisionKey && currentSupervisionKey in localTransportConfigsByKey
+    ? localTransportConfigsByKey[currentSupervisionKey]
+    : null;
 
   const setComposerVoicePending = useCallback((pending: boolean) => {
     voiceHoldPendingRef.current = pending;
@@ -4801,10 +4830,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, []);
 
   useEffect(() => {
-    setLocalTransportConfig(activeSession?.transportConfig ?? null);
-  }, [activeSession?.name, activeSession?.transportConfig]);
-
-  useEffect(() => {
     setPendingTransportApproval((current) => {
       if (!current) return current;
       if (effectiveRuntimeType !== 'transport') return null;
@@ -4934,8 +4959,74 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     isManuallyDisabled: isNonDevSupervisionManuallyDisabled,
     setSessionDisabled: setNonDevSupervisionDisabled,
   } = useNonDevSupervisionDisabledSessions();
-  const nonDevAutoAttemptedRef = useRef<Set<string>>(new Set());
-  const nonDevAutoInFlightRef = useRef<Set<string>>(new Set());
+  type SupervisionCoordEntry = {
+    tail: Promise<void>;
+    intentEpoch: number;
+    pendingAutoEpoch: number | null;
+    status: 'idle' | 'succeeded' | 'permanent_error' | 'transient_error';
+    transientAttempts: number;
+  };
+  const supervisionCoordinatorRef = useRef<Map<string, SupervisionCoordEntry>>(new Map());
+  const supervisionRetryTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const [nonDevRetryTick, setNonDevRetryTick] = useState(0);
+  const prevConnectedForSupervisionRef = useRef<boolean>(connected);
+  const prevNonDevModeForSupervisionRef = useRef<boolean>(nonDeveloperMode);
+  const onTransportConfigSavedRef = useRef(onTransportConfigSaved);
+  onTransportConfigSavedRef.current = onTransportConfigSaved;
+  const showSendWarningRef = useRef(showSendWarning);
+  showSendWarningRef.current = showSendWarning;
+  const showSupervisionModeNoticeRef = useRef(showSupervisionModeNotice);
+  showSupervisionModeNoticeRef.current = showSupervisionModeNotice;
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const getSupervisionCoord = useCallback((sessionKey: string): SupervisionCoordEntry => {
+    let entry = supervisionCoordinatorRef.current.get(sessionKey);
+    if (!entry) {
+      entry = {
+        tail: Promise.resolve(),
+        intentEpoch: 0,
+        pendingAutoEpoch: null,
+        status: 'idle',
+        transientAttempts: 0,
+      };
+      supervisionCoordinatorRef.current.set(sessionKey, entry);
+    }
+    return entry;
+  }, []);
+
+  const clearSupervisionRetryTimer = useCallback((sessionKey: string) => {
+    const existing = supervisionRetryTimersRef.current.get(sessionKey);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      supervisionRetryTimersRef.current.delete(sessionKey);
+    }
+  }, []);
+
+  useEffect(() => () => {
+    for (const timer of supervisionRetryTimersRef.current.values()) clearTimeout(timer);
+    supervisionRetryTimersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    const wasConnected = prevConnectedForSupervisionRef.current;
+    prevConnectedForSupervisionRef.current = connected;
+    const wasNonDev = prevNonDevModeForSupervisionRef.current;
+    prevNonDevModeForSupervisionRef.current = nonDeveloperMode;
+    if ((!wasConnected && connected) || (!wasNonDev && nonDeveloperMode)) {
+      let resetAny = false;
+      for (const [key, entry] of supervisionCoordinatorRef.current.entries()) {
+        if (entry.status === 'transient_error' || entry.status === 'permanent_error') {
+          entry.status = 'idle';
+          entry.transientAttempts = 0;
+          entry.pendingAutoEpoch = null;
+          clearSupervisionRetryTimer(key);
+          resetAny = true;
+        }
+      }
+      if (resetAny) setNonDevRetryTick((n) => n + 1);
+    }
+  }, [clearSupervisionRetryTimer, connected, nonDeveloperMode]);
   const workflowControlsHidden = !!(hideWorkflowControls || subSessionId);
   const canQuickSupervision = !workflowControlsHidden && supportsSupervisionSurface;
   const canQuickPeerAudit = canQuickSupervision && !nonDeveloperMode;
@@ -5894,15 +5985,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ? t('session.supervision.quickAuditLabel')
       : t('session.supervision.quickLabel');
 
-  const persistTransportConfig = useCallback(async (supervision: Partial<SessionSupervisionSnapshot>) => {
-    if (!serverId || !activeSession) return;
-    const persistedTransportConfig = await patchSessionSupervision(serverId, activeSession.name, supervision);
-    setLocalTransportConfig(persistedTransportConfig);
-    onTransportConfigSaved?.(persistedTransportConfig);
-  }, [activeSession, onTransportConfigSaved, serverId]);
+  const applyPersistedSupervisionForSession = useCallback((
+    sessionKey: string,
+    transportConfig: Record<string, unknown> | null,
+  ) => {
+    setLocalTransportConfigForKey(sessionKey, transportConfig);
+    if (currentSupervisionKeyRef.current === sessionKey) {
+      onTransportConfigSavedRef.current?.(transportConfig);
+    }
+  }, [setLocalTransportConfigForKey]);
 
   const handleQuickSupervisionModeSelect = useCallback(async (nextMode: SupervisionMode) => {
     if (!activeSession || !serverId || !canQuickControlSupervision) return;
+    const targetServerId = serverId;
+    const targetSessionName = activeSession.name;
+    const targetKey = `${targetServerId}::${targetSessionName}`;
 
     const openSettingsForMode = () => {
       setAutoOpen(false);
@@ -5914,8 +6011,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       });
     };
 
+    const coord = getSupervisionCoord(targetKey);
+    clearSupervisionRetryTimer(targetKey);
+    coord.intentEpoch += 1;
+    const myEpoch = coord.intentEpoch;
+
     if (nextMode === SUPERVISION_MODE.OFF) {
-      setNonDevSupervisionDisabled(activeSession.name, true);
+      setNonDevSupervisionDisabled(targetServerId, targetSessionName, true);
       const nextSnapshot = supervisionSnapshot
         ? (() => {
             const {
@@ -5927,30 +6029,72 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             return { ...automaticSnapshot, mode: SUPERVISION_MODE.OFF };
           })()
         : { mode: SUPERVISION_MODE.OFF };
-      try {
-        await persistTransportConfig(nextSnapshot);
-        setAutoOpen(false);
-        showSupervisionModeNotice(nextMode);
-      } catch {
-        showSendWarning(t('session.supervision.modeSaveFailed'));
-      }
+
+      const runOff = coord.tail.catch(() => undefined).then(async () => {
+        if (coord.intentEpoch !== myEpoch) return;
+        try {
+          const persistedTransportConfig = await patchSessionSupervision(targetServerId, targetSessionName, nextSnapshot);
+          if (coord.intentEpoch !== myEpoch) return;
+          coord.status = 'idle';
+          coord.transientAttempts = 0;
+          applyPersistedSupervisionForSession(targetKey, persistedTransportConfig);
+          setAutoOpen(false);
+          if (currentSupervisionKeyRef.current === targetKey) {
+            showSupervisionModeNoticeRef.current(nextMode);
+          }
+        } catch {
+          if (coord.intentEpoch !== myEpoch) return;
+          if (currentSupervisionKeyRef.current === targetKey) {
+            showSendWarningRef.current(tRef.current('session.supervision.modeSaveFailed'));
+          }
+        }
+      });
+      coord.tail = runOff;
+      await runOff;
       return;
     }
 
-    setNonDevSupervisionDisabled(activeSession.name, false);
+    setNonDevSupervisionDisabled(targetServerId, targetSessionName, false);
 
     if (nonDeveloperMode && typeof autoResolveSessionSupervision === 'function') {
-      const resolved = await autoResolveSessionSupervision(serverId, activeSession.name);
-      if (resolved.ok) {
-        setLocalTransportConfig(resolved.transportConfig);
-        onTransportConfigSaved?.(resolved.transportConfig);
-        setAutoOpen(false);
-        showSupervisionModeNotice(nextMode);
-      } else if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
-        showSendWarning(t('session.supervision.no_logged_in_provider'));
-      } else {
-        showSendWarning(t('session.supervision.modeSaveFailed'));
-      }
+      const runAutoOn = coord.tail.catch(() => undefined).then(async () => {
+        if (coord.intentEpoch !== myEpoch) return;
+        let resolved;
+        try {
+          resolved = await autoResolveSessionSupervision(targetServerId, targetSessionName);
+        } catch (err) {
+          resolved = {
+            ok: false as const,
+            error: 'auto_resolve_failed',
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
+        if (coord.intentEpoch !== myEpoch) return;
+        if (resolved.ok) {
+          coord.status = 'succeeded';
+          coord.transientAttempts = 0;
+          applyPersistedSupervisionForSession(targetKey, resolved.transportConfig);
+          setAutoOpen(false);
+          if (currentSupervisionKeyRef.current === targetKey) {
+            showSupervisionModeNoticeRef.current(nextMode);
+          }
+        } else if (resolved.error === 'stale_session_version' || resolved.status === 409) {
+          if (resolved.transportConfig) {
+            applyPersistedSupervisionForSession(targetKey, resolved.transportConfig);
+          }
+        } else if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
+          coord.status = 'permanent_error';
+          if (currentSupervisionKeyRef.current === targetKey) {
+            showSendWarningRef.current(tRef.current('session.supervision.no_logged_in_provider'));
+          }
+        } else {
+          if (currentSupervisionKeyRef.current === targetKey) {
+            showSendWarningRef.current(tRef.current('session.supervision.modeSaveFailed'));
+          }
+        }
+      });
+      coord.tail = runAutoOn;
+      await runAutoOn;
       return;
     }
 
@@ -6012,30 +6156,45 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
 
-    try {
-      await persistTransportConfig(nextSnapshot);
-      setAutoOpen(false);
-      showSupervisionModeNotice(nextMode);
-    } catch {
-      showSendWarning(t('session.supervision.modeSaveFailed'));
-    }
+    const runManualOn = coord.tail.catch(() => undefined).then(async () => {
+      if (coord.intentEpoch !== myEpoch) return;
+      try {
+        const persistedTransportConfig = await patchSessionSupervision(targetServerId, targetSessionName, nextSnapshot!);
+        if (coord.intentEpoch !== myEpoch) return;
+        coord.status = 'succeeded';
+        coord.transientAttempts = 0;
+        applyPersistedSupervisionForSession(targetKey, persistedTransportConfig);
+        setAutoOpen(false);
+        if (currentSupervisionKeyRef.current === targetKey) {
+          showSupervisionModeNoticeRef.current(nextMode);
+        }
+      } catch {
+        if (coord.intentEpoch !== myEpoch) return;
+        if (currentSupervisionKeyRef.current === targetKey) {
+          showSendWarningRef.current(tRef.current('session.supervision.modeSaveFailed'));
+        }
+      }
+    });
+    coord.tail = runManualOn;
+    await runManualOn;
   }, [
     activeSession,
+    applyPersistedSupervisionForSession,
     canQuickControlSupervision,
-    currentTransportConfig,
+    clearSupervisionRetryTimer,
+    getSupervisionCoord,
     hasInvalidSupervisionConfig,
+    i18n?.language,
+    i18n?.resolvedLanguage,
+    nonDeveloperMode,
     onSettings,
-    persistTransportConfig,
-    onTransportConfigSaved,
     serverId,
     setNonDevSupervisionDisabled,
     showSendWarning,
-    showSupervisionModeNotice,
     supervisionSnapshot,
     supervisorDefaultsPref.loaded,
     supervisorDefaultsPref.reload,
     supervisorDefaultsPref.value,
-    t,
   ]);
 
   // Non-Developer Mode: close developer popups immediately on entry, and automatically
@@ -6056,48 +6215,91 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!serverId || !activeSession?.name || !connected) return;
     if (quickSupervisionMode !== SUPERVISION_MODE.OFF || hasInvalidSupervisionConfig) return;
     if (!nonDevDisabledPrefLoaded) return;
-    if (isNonDevSupervisionManuallyDisabled(activeSession.name)) return;
+    if (isNonDevSupervisionManuallyDisabled(serverId, activeSession.name)) return;
     if (typeof autoResolveSessionSupervision !== 'function') return;
 
-    const attemptKey = `${serverId}:${activeSession.name}`;
-    if (nonDevAutoAttemptedRef.current.has(attemptKey) || nonDevAutoInFlightRef.current.has(attemptKey)) {
-      return;
-    }
-    nonDevAutoAttemptedRef.current.add(attemptKey);
-    nonDevAutoInFlightRef.current.add(attemptKey);
+    const targetServerId = serverId;
+    const targetSessionName = activeSession.name;
+    const attemptKey = `${targetServerId}::${targetSessionName}`;
+    const coord = getSupervisionCoord(attemptKey);
+    if (coord.status === 'succeeded' || coord.status === 'permanent_error') return;
+    if (coord.status === 'transient_error' && coord.transientAttempts >= 3) return;
+    if (supervisionRetryTimersRef.current.has(attemptKey)) return;
+    if (coord.pendingAutoEpoch === coord.intentEpoch) return;
 
-    let cancelled = false;
-    void autoResolveSessionSupervision(serverId, activeSession.name)
-      .then((resolved) => {
-        if (cancelled) return;
-        if (resolved.ok) {
-          setLocalTransportConfig(resolved.transportConfig);
-          onTransportConfigSaved?.(resolved.transportConfig);
-        } else if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
-          showSendWarning(t('session.supervision.no_logged_in_provider'));
+    const myEpoch = coord.intentEpoch;
+    coord.pendingAutoEpoch = myEpoch;
+    const runAutoEnable = coord.tail.catch(() => undefined).then(async () => {
+      if (coord.intentEpoch !== myEpoch) return;
+      let resolved;
+      try {
+        resolved = await autoResolveSessionSupervision(targetServerId, targetSessionName);
+      } catch (err) {
+        resolved = {
+          ok: false as const,
+          error: 'auto_resolve_failed',
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (coord.pendingAutoEpoch === myEpoch) {
+        coord.pendingAutoEpoch = null;
+      }
+      if (coord.intentEpoch !== myEpoch) return;
+
+      if (resolved.ok) {
+        coord.status = 'succeeded';
+        coord.transientAttempts = 0;
+        applyPersistedSupervisionForSession(attemptKey, resolved.transportConfig);
+        return;
+      }
+      if (resolved.error === 'stale_session_version' || resolved.status === 409) {
+        coord.status = 'succeeded';
+        if (resolved.transportConfig) {
+          applyPersistedSupervisionForSession(attemptKey, resolved.transportConfig);
         }
-      })
-      .finally(() => {
-        nonDevAutoInFlightRef.current.delete(attemptKey);
-      });
-
-    return () => {
-      cancelled = true;
-    };
+        return;
+      }
+      if (
+        resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER
+        || resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET
+      ) {
+        coord.status = 'permanent_error';
+        if (
+          resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER
+          && currentSupervisionKeyRef.current === attemptKey
+        ) {
+          showSendWarningRef.current(tRef.current('session.supervision.no_logged_in_provider'));
+        }
+        return;
+      }
+      // Transient failure (daemon offline, timeout, 5xx, network) — bounded retry.
+      coord.status = 'transient_error';
+      coord.transientAttempts += 1;
+      if (coord.transientAttempts < 3) {
+        clearSupervisionRetryTimer(attemptKey);
+        const timer = setTimeout(() => {
+          supervisionRetryTimersRef.current.delete(attemptKey);
+          setNonDevRetryTick((n) => n + 1);
+        }, coord.transientAttempts * 1500);
+        supervisionRetryTimersRef.current.set(attemptKey, timer);
+      }
+    });
+    coord.tail = runAutoEnable;
   }, [
     activeSession?.name,
+    applyPersistedSupervisionForSession,
     canQuickControlSupervision,
     canQuickViewSupervision,
+    clearSupervisionRetryTimer,
     connected,
+    getSupervisionCoord,
     hasInvalidSupervisionConfig,
     isNonDevSupervisionManuallyDisabled,
     nonDevDisabledPrefLoaded,
+    nonDevRetryTick,
     nonDeveloperMode,
-    onTransportConfigSaved,
     quickSupervisionMode,
     serverId,
-    showSendWarning,
-    t,
   ]);
 
   const getText = () => (divRef.current ? readComposerElementText(divRef.current) : '').trim();
@@ -15056,7 +15258,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     <SessionActionMenuIcon kind="settings" />
                     <span class="session-action-menu-label">{t('session.settings')}</span>
                   </button>
-                  {supportsSupervisionSurface && (
+                  {supportsSupervisionSurface && !nonDeveloperMode && (
                     <button
                       class="menu-item session-action-menu-item"
                       onClick={() => { onSettings({ surface: 'supervision' }); setMenuOpen(false); }}

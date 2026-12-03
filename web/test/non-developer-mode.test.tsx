@@ -125,6 +125,7 @@ import { SubSessionBar } from '../src/components/SubSessionBar.js';
 import { ChatView, getToolActivityCounts } from '../src/components/ChatView.js';
 import { AtPicker } from '../src/components/AtPicker.js';
 import { NewSessionDialog } from '../src/components/NewSessionDialog.js';
+import { SessionSettingsDialog } from '../src/components/SessionSettingsDialog.js';
 import type { SessionInfo } from '../src/types.js';
 import type { TimelineEvent } from '../src/ws-client.js';
 
@@ -233,13 +234,13 @@ beforeEach(() => {
   if (!validSnapshot) throw new Error('Test snapshot failed validation');
   autoResolveSessionSupervisionMock.mockResolvedValue({
     ok: true,
-    defaults: { mode: 'supervised_audit' },
+    defaults: validSnapshot,
     transportConfig: buildTransportConfigWithSupervision(null, validSnapshot),
     autoConfigured: true,
   });
   autoResolveServerSupervisionMock.mockResolvedValue({
     ok: true,
-    defaults: { mode: 'supervised_audit' },
+    defaults: validSnapshot,
     transportConfig: null,
     autoConfigured: true,
   });
@@ -370,7 +371,7 @@ describe('Global Non-Developer UI Mode', () => {
     // Manually turn Background Supervision OFF
     fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
     await waitFor(() => {
-      expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_NON_DEV_SUPERVISION_DISABLED, ['deck_app_brain']);
+      expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_NON_DEV_SUPERVISION_DISABLED, ['srv-1::deck_app_brain']);
       expect(patchSessionSupervisionMock).toHaveBeenCalledWith(
         'srv-1',
         'deck_app_brain',
@@ -524,7 +525,7 @@ describe('Global Non-Developer UI Mode', () => {
 
     await waitFor(() => {
       const chip = screen.getByTestId('chat-tool-nondev-summary');
-      expect(chip.textContent).toContain('Used 2 tools');
+      expect(chip.textContent).toContain('Used 3 tools');
     });
 
     // No repo branch summary, no usage stats button, no thinking, no diffs, no tool names/commands/paths, no peek
@@ -575,5 +576,511 @@ describe('Global Non-Developer UI Mode', () => {
       expect(document.body.textContent).toContain('Please sign in to at least one AI provider.');
     });
     expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+  });
+
+  it('NewSessionDialog attaches supervised_audit initial transportConfig on start and aborts on 502/no_usable_preset', async () => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const ws = makeWs();
+    const { unmount } = render(
+      <NewSessionDialog
+        ws={ws as never}
+        serverId="srv-1"
+        onClose={vi.fn()}
+        onSessionStarted={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_NON_DEVELOPER_MODE);
+    });
+    const nameInput = document.querySelector('input[type="text"]') as HTMLInputElement;
+    fireEvent.input(nameInput, { target: { value: 'demo-proj' } });
+    fireEvent.click(document.querySelector('.dialog-footer .btn-primary') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith(
+        'start',
+        expect.objectContaining({
+          project: 'demo-proj',
+          transportConfig: expect.objectContaining({
+            supervision: expect.objectContaining({
+              mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+              backend: 'claude-code-sdk',
+              model: 'sonnet',
+              executionPools: expect.objectContaining({ state: 'configured' }),
+            }),
+          }),
+        }),
+      );
+    });
+    unmount();
+
+    // Non-NO_LOGGED_IN_PROVIDER errors (502/daemon offline/no_usable_preset) must also block start
+    ws.sendSessionCommand.mockClear();
+    autoResolveServerSupervisionMock.mockResolvedValueOnce({
+      ok: false,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET,
+      message: 'Daemon resolve timeout',
+    });
+    render(
+      <NewSessionDialog
+        ws={ws as never}
+        serverId="srv-1"
+        onClose={vi.fn()}
+        onSessionStarted={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(getUserPrefMock).toHaveBeenCalled());
+    fireEvent.input(document.querySelector('input[type="text"]') as HTMLInputElement, { target: { value: 'demo-fail' } });
+    fireEvent.click(document.querySelector('.dialog-footer .btn-primary') as HTMLButtonElement);
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('Daemon resolve timeout');
+    });
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+  });
+
+  it('SessionControls isolates disabled prefs per serverId, survives callback re-renders, retries after reconnect, and prevents stale auto-enable overwriting manual OFF or switched session', async () => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    prefStore.set(PREF_KEY_NON_DEV_SUPERVISION_DISABLED, ['srv-1::deck_app_brain']);
+    const ws = makeWs();
+
+    // Machine srv-2 with the SAME sessionName deck_app_brain must still auto-enable
+    const { rerender, unmount } = render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-2"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+        onTransportConfigSaved={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-2', 'deck_app_brain');
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
+    });
+    unmount();
+
+    // Re-render with recreated onTransportConfigSaved during pending resolve + manual OFF race
+    autoResolveSessionSupervisionMock.mockClear();
+    patchSessionSupervisionMock.mockClear();
+    let resolveAuto!: (val: unknown) => void;
+    let resolveManualOn!: (val: unknown) => void;
+    autoResolveSessionSupervisionMock
+      .mockImplementationOnce(() => new Promise((r) => { resolveAuto = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveManualOn = r; }));
+    const validSnap = parseSessionSupervisionSnapshot({
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+      timeoutMs: 30_000,
+      promptVersion: 'supervision_decision_v1',
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{
+            capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:sonnet',
+            agentType: 'claude-code-sdk',
+            providerFamily: 'anthropic',
+            runtimeType: 'transport',
+            model: 'sonnet',
+          }],
+        },
+        economyTaskPool: { configs: [] },
+      },
+    })!;
+    const resolvedTransport = buildTransportConfigWithSupervision(null, validSnap);
+
+    const onSavedLatest = vi.fn();
+    const viewRace = render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-3"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+        onTransportConfigSaved={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(autoResolveSessionSupervisionMock).toHaveBeenCalledTimes(1));
+    // Parent re-renders with a new callback reference while auto-enable is in flight: response must NOT be dropped!
+    viewRace.rerender(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-3"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+        onTransportConfigSaved={onSavedLatest}
+      />,
+    );
+
+    resolveAuto({
+      ok: true,
+      defaults: validSnap,
+      transportConfig: resolvedTransport,
+      autoConfigured: false,
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
+      expect(onSavedLatest).toHaveBeenCalledWith(resolvedTransport);
+    });
+
+    // Now test explicit toggle OFF -> explicit toggle ON (slow) -> explicit toggle OFF before slow ON settles
+    fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
+    await waitFor(() => expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off'));
+    patchSessionSupervisionMock.mockClear();
+
+    fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
+    await waitFor(() => expect(autoResolveSessionSupervisionMock).toHaveBeenCalledTimes(2));
+    resolveManualOn({
+      ok: true,
+      defaults: validSnap,
+      transportConfig: resolvedTransport,
+      autoConfigured: false,
+    });
+    await waitFor(() => expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On'));
+
+    // Now simulate explicit OFF winning over any trailing resolve
+    fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
+    await waitFor(() => {
+      expect(patchSessionSupervisionMock).toHaveBeenCalledWith(
+        'srv-3',
+        'deck_app_brain',
+        expect.objectContaining({ mode: 'off' }),
+      );
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off');
+    });
+    viewRace.unmount();
+
+    // Explicit OFF clicked while an in-flight auto-enable is still pending ignores late auto-enable result
+    autoResolveSessionSupervisionMock.mockReset();
+    patchSessionSupervisionMock.mockClear();
+    let resolveSlowAuto!: (val: unknown) => void;
+    autoResolveSessionSupervisionMock.mockImplementationOnce(() => new Promise((r) => {
+      resolveSlowAuto = r;
+    }));
+    const onSavedOffRace = vi.fn();
+    const viewOffRace = render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-3b"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+        onTransportConfigSaved={onSavedOffRace}
+      />,
+    );
+    await waitFor(() => expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-3b', 'deck_app_brain'));
+    // Another sync shows session enabled while auto-enable #1 is still in-flight; user immediately toggles OFF
+    viewOffRace.rerender(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-3b"
+        activeSession={makeBrainSession({ transportConfig: resolvedTransport })}
+        quickData={quickData}
+        onTransportConfigSaved={onSavedOffRace}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
+    resolveSlowAuto({
+      ok: true,
+      defaults: validSnap,
+      transportConfig: resolvedTransport,
+      autoConfigured: false,
+    });
+    await waitFor(() => {
+      expect(patchSessionSupervisionMock).toHaveBeenCalledWith(
+        'srv-3b',
+        'deck_app_brain',
+        expect.objectContaining({ mode: 'off' }),
+      );
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off');
+    });
+    expect(onSavedOffRace).not.toHaveBeenCalledWith(resolvedTransport);
+    viewOffRace.unmount();
+
+    // Transient failure retries automatically after reconnect (connected false -> true)
+    autoResolveSessionSupervisionMock.mockClear();
+    autoResolveSessionSupervisionMock
+      .mockResolvedValueOnce({
+        ok: false,
+        error: SUPERVISION_AUTO_RESOLVE_ERROR.DAEMON_OFFLINE,
+        message: 'Daemon offline',
+        status: 502,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        defaults: validSnap,
+        transportConfig: resolvedTransport,
+        autoConfigured: true,
+      });
+
+    const viewReconnect = render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-4"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+      />,
+    );
+
+    await waitFor(() => expect(autoResolveSessionSupervisionMock).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off');
+
+    viewReconnect.rerender(
+      <SessionControls
+        ws={ws as never}
+        connected={false}
+        serverId="srv-4"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+      />,
+    );
+    viewReconnect.rerender(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-4"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(autoResolveSessionSupervisionMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
+    });
+    viewReconnect.unmount();
+
+    // Delayed response arriving after switching sessions does not pollute the new session
+    let resolveSlowSessionA!: (val: unknown) => void;
+    const savedSpy = vi.fn();
+    autoResolveSessionSupervisionMock.mockReset();
+    autoResolveSessionSupervisionMock
+      .mockImplementationOnce(() => new Promise((r) => {
+        resolveSlowSessionA = r;
+      }))
+      .mockResolvedValueOnce({
+        ok: false,
+        error: SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER,
+        message: 'none',
+      });
+
+    const viewSwitch = render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-5"
+        activeSession={makeBrainSession({ name: 'deck_alpha_brain', project: 'alpha' })}
+        quickData={quickData}
+        onTransportConfigSaved={savedSpy}
+      />,
+    );
+    await waitFor(() => expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-5', 'deck_alpha_brain'));
+
+    viewSwitch.rerender(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-5"
+        activeSession={makeBrainSession({ name: 'deck_beta_brain', project: 'beta' })}
+        quickData={quickData}
+        onTransportConfigSaved={savedSpy}
+      />,
+    );
+    await waitFor(() => expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-5', 'deck_beta_brain'));
+
+    resolveSlowSessionA({
+      ok: true,
+      defaults: validSnap,
+      transportConfig: resolvedTransport,
+      autoConfigured: false,
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off');
+    });
+    expect(savedSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps active automation Stop visible even when SubSessionBar is collapsed with Team right rail, and strips supervision/technical controls from menus & SessionSettingsDialog', async () => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const railHost = document.createElement('div');
+    document.body.appendChild(railHost);
+
+    const { container, unmount } = render(
+      <SubSessionBar
+        subSessions={[]}
+        openIds={new Set()}
+        maximizedIds={new Set()}
+        collapsed
+        teamDiscussionLayout="right"
+        teamDiscussionRailHost={railHost}
+        onOpen={vi.fn()}
+        onFocus={vi.fn()}
+        onClose={vi.fn()}
+        onCloseAllOpen={vi.fn()}
+        onRestoreQuickClosed={vi.fn()}
+        onRestart={vi.fn()}
+        openSpecAutoProjection={{
+          runId: 'run-hidden-prev',
+          changeName: 'demo-change',
+          phase: 'implementing',
+          completedCount: 1,
+          totalCount: 2,
+          visibility: 'bar',
+        } as never}
+        onOpenSpecAutoStop={vi.fn()}
+        discussions={[
+          { id: 'disc-run-2', topic: 'Active', state: 'discussing', currentRound: 1, maxRounds: 2, completedHops: 0, totalHops: 2, activeAgent: 'codex', participants: [] },
+        ]}
+        totalRunningDiscussions={1}
+        onStopDiscussion={vi.fn()}
+        ws={makeWs() as never}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="p2p-desktop-compact-toggle"]')).toBeNull();
+      expect(container.querySelector('[data-testid="p2p-compact-toggle"]')).toBeNull();
+      expect(railHost.querySelector('[data-testid="team-discussion-rail"]')).toBeNull();
+      expect(screen.getByTestId('nondev-active-openspec-stop')).toBeTruthy();
+      expect(screen.getByTestId('nondev-active-discussion-stop')).toBeTruthy();
+    });
+    unmount();
+    railHost.remove();
+
+    // SessionControls "..." menu omits technical supervision settings item
+    const ws = makeWs();
+    const controls = render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-1"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+        onSettings={vi.fn()}
+      />,
+    );
+    const moreBtn = controls.container.querySelector('button[title="session.actions"]') as HTMLButtonElement;
+    expect(moreBtn).toBeTruthy();
+    fireEvent.click(moreBtn);
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('session.settings');
+      expect(document.body.textContent).not.toContain('session.supervision.settingsTitle');
+    });
+    controls.unmount();
+
+    // SessionSettingsDialog hides technical fields and supervision settings in Non-Developer Mode
+    const dlg = render(
+      <SessionSettingsDialog
+        serverId="srv-1"
+        sessionName="deck_app_brain"
+        label="My Assistant"
+        description=""
+        cwd="/home/k/proj"
+        type="claude-code-sdk"
+        canControlAutomaticSupervision
+        ws={ws as never}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="session-agent-type"]')).toBeNull();
+      expect(document.querySelector('[data-testid="session-model-settings"]')).toBeNull();
+      expect(document.querySelector('.session-settings-supervision-panel')).toBeNull();
+    });
+    dlg.unmount();
+  });
+
+  it('accurately counts standalone file.change edits, correlated tool.call+file.change, streaming updates, and multi-turn events without exposing paths/diffs', async () => {
+    // 1) Standalone file.change (Claude Edit/Write / Codex fileChange batch with sourceToolCallIds) counts 1
+    expect(getToolActivityCounts([
+      makeEvent('fc-solo', 'file.change', {
+        batch: {
+          provider: 'claude-code',
+          sourceEventId: 'se-1',
+          sourceToolCallIds: ['edit-1'],
+          patches: [{ filePath: '/repo/a.ts', operation: 'update', confidence: 'exact', toolCallId: 'edit-1' }],
+        },
+      }, 1),
+    ])).toEqual({ total: 1, completed: 1, failed: 0, running: 0 });
+
+    // 2) Correlated unmerged tool.call + file.change + streaming duplicate sourceEventId count as 1 total
+    expect(getToolActivityCounts([
+      makeEvent('tc-1', 'tool.call', { tool: 'Edit', toolCallId: 'edit-2' }, 1),
+      makeEvent('fc-2a', 'file.change', {
+        batch: {
+          provider: 'codex-sdk',
+          sourceEventId: 'se-2',
+          sourceToolCallIds: ['edit-2'],
+          patches: [{ filePath: '/repo/b.ts', operation: 'update', confidence: 'exact', toolCallId: 'edit-2' }],
+        },
+      }, 2),
+      makeEvent('fc-2b', 'file.change', {
+        batch: {
+          provider: 'codex-sdk',
+          sourceEventId: 'se-2',
+          sourceToolCallIds: ['edit-2'],
+          patches: [{ filePath: '/repo/b.ts', operation: 'update', confidence: 'exact', toolCallId: 'edit-2' }],
+        },
+      }, 3),
+    ])).toEqual({ total: 1, completed: 1, failed: 0, running: 0 });
+
+    // 3) Merged tool.call + tool.result + matching file.change count as 1 total
+    expect(getToolActivityCounts([
+      makeEvent('tc-3', 'tool.call', { tool: 'apply_patch', toolCallId: 'edit-3', _merged: true }, 1),
+      makeEvent('fc-3', 'file.change', {
+        batch: { provider: 'codex-sdk', sourceToolCallIds: ['edit-3'], patches: [] },
+      }, 2),
+    ])).toEqual({ total: 1, completed: 1, failed: 0, running: 0 });
+
+    // 4) ChatView Non-Developer Mode multi-turn streaming delta + structured file.change count accurately with secrets hidden
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const { container } = render(
+      <ChatView
+        events={[
+          makeEvent('u1', 'user.message', { text: 'Edit files' }, 1),
+          makeEvent('fc-turn1', 'file.change', {
+            batch: {
+              provider: 'claude-code',
+              sourceEventId: 'src-fc-1',
+              sourceToolCallIds: ['call-fc-1'],
+              patches: [{ filePath: '/secret/private.ts', operation: 'update', confidence: 'exact', unifiedDiff: '+top_secret_token' }],
+            },
+          }, 2),
+          makeEvent('tc-stream', 'tool.call', { tool: 'Bash', toolCallId: 'call-bash-1', input: 'echo hi' }, 3),
+          makeEvent('tc-stream', 'tool.call', { tool: 'Bash', toolCallId: 'call-bash-1', input: 'echo hi' }, 4),
+          makeEvent('tr-stream', 'tool.result', { toolCallId: 'call-bash-1', output: 'hi' }, 5),
+          makeEvent('a1', 'assistant.text', { text: 'Turn 1 complete.' }, 6),
+          makeEvent('u2', 'user.message', { text: 'Another turn' }, 7),
+          makeEvent('tc-turn2', 'tool.call', { tool: 'Read', toolCallId: 'call-read-2', input: '/secret/b.ts' }, 8),
+        ]}
+        loading={false}
+        sessionId="deck_app_brain"
+        workdir="/home/k/proj"
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      const chips = screen.getAllByTestId('chat-tool-nondev-summary');
+      expect(chips).toHaveLength(2);
+      expect(chips[0]!.textContent).toContain('Used 2 tools');
+      expect(chips[1]!.textContent).toContain('Running tools (1 called)');
+    });
+    expect(container.textContent).not.toContain('/secret/private.ts');
+    expect(container.textContent).not.toContain('top_secret_token');
+    expect(container.textContent).not.toContain('/secret/b.ts');
   });
 });

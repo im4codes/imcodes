@@ -1355,13 +1355,13 @@ function parseTaskPairEventNotification(event: TimelineEvent) {
 }
 
 function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewItem[] {
-  // Simple view still needs tool call/result events to build its compact live
-  // activity rail. Other developer details remain fully filtered.
+  // Simple view still needs tool call/result (and structured file.change) events
+  // to build its compact live activity rail. Other developer details remain fully filtered.
   const visible = events.filter((event) => (
     isVisibleChatTimelineEvent(event, showToolCalls)
     || (!showToolCalls
       && !event.hidden
-      && (event.type === 'tool.call' || event.type === 'tool.result'))
+      && (event.type === 'tool.call' || event.type === 'tool.result' || event.type === 'file.change'))
   ));
 
   // Pre-pass: merge tool.call+tool.result pairs, dedup session.state,
@@ -1681,7 +1681,9 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewIt
     } else if (event.type === 'tool.call' && isAskQuestionToolCallEvent(event) && canonicalAskQuestionToolUseIds.has(resolveAskQuestionEventToolUseId(event))) {
       // Canonical ask.question event already renders the interactive timeline card.
       continue;
-    } else if ((event.type === 'tool.call' && !isAskQuestionToolCallEvent(event)) || event.type === 'tool.result') {
+    } else if ((event.type === 'tool.call' && !isAskQuestionToolCallEvent(event))
+      || event.type === 'tool.result'
+      || (!showToolCalls && event.type === 'file.change')) {
       flushPending();
       pendingTools.push(event);
     } else if (event.type === 'assistant.thinking' && pendingTools.length > 0) {
@@ -7221,11 +7223,62 @@ function deriveToolCallDisplay(event: TimelineEvent): { toolName: string; toolIn
   return { toolName, toolInput: pickMergedToolInput(toolName, callInput, resultInput) };
 }
 
+function extractFileChangeCountMeta(event: TimelineEvent): {
+  correlationIds: string[];
+  sourceKey: string;
+  failed: boolean;
+} {
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  const batch = getFileChangeBatch(event);
+  const ids = new Set<string>();
+  const addId = (val: unknown) => {
+    if (typeof val === 'string' && val.trim()) ids.add(val.trim());
+  };
+  addId(payload.toolCallId);
+  if (Array.isArray(batch?.sourceToolCallIds)) {
+    for (const id of batch.sourceToolCallIds) addId(id);
+  }
+  if (Array.isArray(batch?.patches)) {
+    for (const patch of batch.patches) addId(patch?.toolCallId);
+  }
+  const sourceKey = typeof batch?.sourceEventId === 'string' && batch.sourceEventId.trim()
+    ? `src:${batch.sourceEventId.trim()}`
+    : '';
+  const failed = Boolean(payload.error || payload._toolFailed === true);
+  return { correlationIds: [...ids], sourceKey, failed };
+}
+
 export function getToolActivityCounts(events: TimelineEvent[]) {
   const unmergedCallsById = new Map<string, number>();
+  const countedToolCallIds = new Set<string>();
+  const countedFileSources = new Set<string>();
   const entries: Array<{ completed: boolean; failed: boolean }> = [];
 
   for (const event of events) {
+    if (event.type === 'file.change') {
+      const { correlationIds, sourceKey, failed } = extractFileChangeCountMeta(event);
+      let matchedAnyExisting = false;
+      for (const id of correlationIds) {
+        if (unmergedCallsById.has(id)) {
+          const callIdx = unmergedCallsById.get(id)!;
+          unmergedCallsById.delete(id);
+          entries[callIdx] = { completed: true, failed: entries[callIdx].failed || failed };
+          matchedAnyExisting = true;
+        } else if (countedToolCallIds.has(id)) {
+          matchedAnyExisting = true;
+        }
+      }
+      if (sourceKey && countedFileSources.has(sourceKey)) {
+        matchedAnyExisting = true;
+      }
+      for (const id of correlationIds) countedToolCallIds.add(id);
+      if (sourceKey) countedFileSources.add(sourceKey);
+      if (!matchedAnyExisting) {
+        entries.push({ completed: true, failed });
+      }
+      continue;
+    }
+
     const callId = typeof event.payload.toolCallId === 'string' && event.payload.toolCallId.trim()
       ? event.payload.toolCallId.trim()
       : '';
@@ -7238,16 +7291,21 @@ export function getToolActivityCounts(events: TimelineEvent[]) {
         const callIdx = unmergedCallsById.get(callId)!;
         unmergedCallsById.delete(callId);
         entries[callIdx] = { completed: true, failed: entries[callIdx].failed || isFailed };
+        countedToolCallIds.add(callId);
         continue;
       }
+      if (callId) countedToolCallIds.add(callId);
       entries.push({ completed: true, failed: isFailed });
       continue;
     }
 
     const idx = entries.length;
     entries.push({ completed: isCompleted, failed: isFailed });
-    if (!isCompleted && callId && !unmergedCallsById.has(callId)) {
-      unmergedCallsById.set(callId, idx);
+    if (callId) {
+      countedToolCallIds.add(callId);
+      if (!isCompleted && !unmergedCallsById.has(callId)) {
+        unmergedCallsById.set(callId, idx);
+      }
     }
   }
 

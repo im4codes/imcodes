@@ -720,6 +720,9 @@ async function resolveAndPersistOwnerSupervisionDefaults(
   }
   const mergedDefaults = normalizeSupervisorDefaultConfig({
     ...existingDefaults,
+    backend: parsedResolved.backend,
+    model: parsedResolved.model,
+    ...(parsedResolved.preset ? { preset: parsedResolved.preset } : {}),
     executionPools: parsedResolved.executionPools,
     mode: parsedResolved.mode,
     pairEngine: parsedResolved.pairEngine,
@@ -814,6 +817,21 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
     return c.json({ ok: true, defaults: defaultsOutcome.defaults, autoConfigured: defaultsOutcome.autoConfigured });
   }
 
+  if (defaultsOutcome.autoConfigured) {
+    const freshRow = await getDbSessionByName(c.env.DB, serverId, target.sessionName);
+    if (!freshRow) return c.json({ error: 'not_found' }, 404);
+    const initialSnap = JSON.stringify(extractSessionSupervisionSnapshot(parseStoredTransportConfig(row.transport_config)));
+    const currentSnap = JSON.stringify(extractSessionSupervisionSnapshot(parseStoredTransportConfig(freshRow.transport_config)));
+    if (initialSnap !== currentSnap) {
+      return c.json({
+        ok: false,
+        error: 'stale_session_version',
+        message: 'Session supervision settings changed concurrently.',
+        transportConfig: parseStoredTransportConfig(freshRow.transport_config),
+      }, 409);
+    }
+  }
+
   const existingTransportConfig = parseStoredTransportConfig(row.transport_config);
   const existingSnapshot = extractSessionSupervisionSnapshot(existingTransportConfig);
   const defaults = defaultsOutcome.defaults;
@@ -825,12 +843,23 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
           peerAuditPromptVersion: _legacyPrompt,
           ...automaticSnapshot
         } = existingSnapshot;
+        const existingPoolValid = evaluateAutomaticSupervisionEnablement({
+          mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+          executionPools: automaticSnapshot.executionPools,
+        }).ok;
         return {
           ...automaticSnapshot,
           mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-          executionPools: automaticSnapshot.executionPools?.state === 'configured'
+          executionPools: existingPoolValid
             ? automaticSnapshot.executionPools
             : defaults.executionPools,
+          ...(!existingPoolValid
+            ? {
+                backend: defaults.backend,
+                model: defaults.model,
+                ...(defaults.preset ? { preset: defaults.preset } : {}),
+              }
+            : {}),
         };
       })()
     : parseSessionSupervisionSnapshot({

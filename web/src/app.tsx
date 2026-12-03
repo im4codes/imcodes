@@ -4503,10 +4503,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const discussionsRef = useRef(discussions);
   discussionsRef.current = discussions;
 
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const emptyP2pLabelsRef = useRef<Set<string>>(new Set());
   /** Set of session names enabled in the P2P config for the active root session. */
   const [p2pSessionNames, setP2pSessionNames] = useState<Set<string>>(new Set());
   // Alias for components that receive this prop
-  const p2pSessionLabels = p2pSessionNames;
+  const p2pSessionLabels = nonDeveloperMode ? emptyP2pLabelsRef.current : p2pSessionNames;
 
   // Forward-declared ref populated below at the canonical assignment site
   // (line ~1290) once `useSubSessions(...)` runs. Reading
@@ -5938,9 +5940,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [appOpenSpecAutoRunbarHiddenRunId, setAppOpenSpecAutoRunbarHiddenRunId] = useState<string | null>(null);
   const appOpenSpecAutoProjection = appOpenSpecAutoDeliver.projection;
   const appOpenSpecAutoRunbarHidden = appOpenSpecAutoRunbarHiddenRunId === appOpenSpecAutoProjection?.runId;
-  const appOpenSpecAutoRunbarVisible = !!appOpenSpecAutoProjection
+  const appOpenSpecAutoHasActiveRun = !!appOpenSpecAutoProjection
     && appOpenSpecAutoProjection.visibility !== 'conflict'
-    && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection)
+    && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection);
+  const appOpenSpecAutoRunbarVisible = appOpenSpecAutoHasActiveRun
     && !appOpenSpecAutoRunbarHidden;
   useEffect(() => {
     setAppOpenSpecAutoRunbarHiddenRunId(null);
@@ -12958,13 +12961,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null
   );
 
-  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const renderTeamDiscussionRailHost = () => (
-    !isMobile
+    !nonDeveloperMode
+      && !isMobile
       && selectedServerId
-      && (nonDeveloperMode
-        ? visibleTeamDiscussions.some(isBarActiveDiscussion)
-        : visibleTeamDiscussions.length > 0)
+      && visibleTeamDiscussions.length > 0
       && teamDiscussionLayout === TEAM_DISCUSSION_LAYOUT.RIGHT
       ? (
         <aside
@@ -13171,7 +13172,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             />}
 
             {/* P2P ring progress — show active P2P runs */}
-            {discussions.filter((d) => d.state === 'running' || d.state === 'setup').filter((d) => d.id.startsWith('p2p_')).map((d) => (
+            {!nonDeveloperMode && discussions.filter((d) => d.state === 'running' || d.state === 'setup').filter((d) => d.id.startsWith('p2p_')).map((d) => (
               <P2pRingProgress
                 key={d.id}
                 completedRounds={Math.max(0, d.currentRound - 1)}
@@ -13619,6 +13620,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 supervisionMode: session.supervisionMode ?? null,
                 canControlAutomaticSupervision: canSharedActorControlSession(session.sharedState)
                   && canSessionRoleOwnAutomaticSupervision(session.role),
+                ...(nonDeveloperMode ? { openIntent: { surface: 'session' as const } } : {}),
               })}
               onCloneSession={(session) => setCloneSessionTarget(session)}
               canCloneSession={(_session) => !selectedShareTarget || isSharedServerParticipant}
@@ -14046,7 +14048,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onToggleSubSessionPin={togglePinnedSubSession}
                 onNew={canCreateSubSession ? () => setShowSubDialog(true) : undefined}
                 onViewAutoDeliver={() => runVersionSensitiveAction(trans('openspec.auto.list_title'), () => { setDiscussionInitialId(null); setDiscussionInitialTab('auto'); setShowDiscussionsPage(true); })}
-                openSpecAutoProjection={appOpenSpecAutoRunbarVisible ? appOpenSpecAutoProjection : null}
+                openSpecAutoProjection={(nonDeveloperMode ? appOpenSpecAutoHasActiveRun : appOpenSpecAutoRunbarVisible) ? appOpenSpecAutoProjection : null}
                 openSpecAutoStopPending={appOpenSpecAutoDeliver.stopPending}
                 openSpecAutoCompact={appOpenSpecAutoRunbarCompact}
                 onOpenSpecAutoView={() => setAppOpenSpecAutoDetailsOpen(true)}
@@ -14290,7 +14292,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onResizeHeight={saveSessionTreeHeight}
               />}
               {/* P2P ring progress */}
-              {selectedServerId && discussions.filter((d) => d.state === 'running' || d.state === 'setup').filter((d) => d.id.startsWith('p2p_')).map((d) => (
+              {!nonDeveloperMode && selectedServerId && discussions.filter((d) => d.state === 'running' || d.state === 'setup').filter((d) => d.id.startsWith('p2p_')).map((d) => (
                 <P2pRingProgress
                   key={d.id}
                   completedRounds={Math.max(0, d.currentRound - 1)}
