@@ -296,6 +296,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       env: { PATH: '', HOME: emptyHome },
       platform: 'linux',
       homeDir: emptyHome,
+      nodeVersion: '24.16.0',
     })).toEqual({ mode: OPENCODE_TRANSPORT_MODES.EMBEDDED, reason: 'database-path' });
 
     expect(await resolveOpenCodeTransport({

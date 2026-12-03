@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -112,6 +113,7 @@ describe('detectInstalledAgents()', () => {
 
     const withOpenCode = await detectInstalledAgents({
       deps: {
+        nodeVersion: '24.16.0',
         env: { PATH: binDir, QODERCLI_PATH: qoderBin },
         homeDir,
         imcodesHomeDir: path.join(homeDir, '.imcodes'),
@@ -129,6 +131,7 @@ describe('detectInstalledAgents()', () => {
     // Without opencode CLI on PATH, @opencode/sdk v2 still resolves in-process while the PTY CLI yields false:
     const withoutOpenCode = await detectInstalledAgents({
       deps: {
+        nodeVersion: '24.16.0',
         env: { PATH: path.join(tempRoot, 'empty-bin') },
         homeDir,
         imcodesHomeDir: path.join(homeDir, '.imcodes'),
@@ -319,6 +322,7 @@ describe('detectInstalledAgents()', () => {
 
   it('finds bundled SDK runtimes without global CLIs on sparse daemon PATHs', async () => {
     const deps = createFakeDeps({
+      nodeVersion: '24.16.0',
       env: { PATH: '/usr/bin' },
       executables: [
         '/opt/imcodes/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude',
@@ -840,6 +844,19 @@ describe('detectInstalledAgents()', () => {
 
     // 5) Real FS parity on sparse service PATH omitting ~/.local/bin (Node 22): availability & runtime agree cleanly
     tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-opencode-parity-'));
+    const tempRootResolved = path.resolve(tempRoot);
+    const isExecutableInTempRoot = async (filePath: string): Promise<boolean> => {
+      const resolved = path.resolve(filePath);
+      if (resolved !== tempRootResolved && !resolved.startsWith(`${tempRootResolved}${path.sep}`)) {
+        return false;
+      }
+      try {
+        await access(resolved, fsConstants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    };
     const localBinDir = path.join(tempRoot, '.local', 'bin');
     const pathDir = path.join(tempRoot, 'path-bin');
     await mkdir(localBinDir, { recursive: true });
@@ -856,6 +873,7 @@ describe('detectInstalledAgents()', () => {
         homeDir: tempRoot,
         imcodesHomeDir: path.join(tempRoot, '.imcodes'),
         isElevated: false,
+        isExecutableFile: isExecutableInTempRoot,
         resolvePackageRoot: () => null,
         isProviderConnected: () => false,
       },
@@ -879,6 +897,7 @@ describe('detectInstalledAgents()', () => {
         homeDir: tempRoot,
         imcodesHomeDir: path.join(tempRoot, '.imcodes'),
         isElevated: true,
+        isExecutableFile: isExecutableInTempRoot,
         resolvePackageRoot: () => null,
         isProviderConnected: () => false,
       },
@@ -905,6 +924,7 @@ describe('detectInstalledAgents()', () => {
         homeDir: tempRoot,
         imcodesHomeDir: path.join(tempRoot, '.imcodes'),
         isElevated: false,
+        isExecutableFile: isExecutableInTempRoot,
         isProviderConnected: () => false,
       },
     });
@@ -937,6 +957,7 @@ describe('detectInstalledAgents()', () => {
         homeDir: tempRoot,
         imcodesHomeDir: path.join(tempRoot, '.imcodes'),
         isElevated: false,
+        isExecutableFile: isExecutableInTempRoot,
         resolvePackageRoot: () => '/opt/imcodes/node_modules/@opencode/sdk',
         isProviderConnected: () => false,
       },
@@ -968,6 +989,7 @@ describe('detectInstalledAgents()', () => {
         homeDir: tempRoot,
         imcodesHomeDir: path.join(tempRoot, '.imcodes'),
         isElevated: false,
+        isExecutableFile: isExecutableInTempRoot,
         isProviderConnected: () => false,
       },
     });
