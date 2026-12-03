@@ -312,6 +312,11 @@
     "answer": "Responder",
     "answered": "Respondido",
     "interrupt": "Interrumpir con esto",
+    "prevQuestion": "Pregunta anterior",
+    "nextQuestion": "Siguiente pregunta",
+    "prevCard": "Tarjeta anterior",
+    "nextCard": "Siguiente tarjeta",
+    "questionPager": "{{current}} / {{total}}",
     "answerNotSent": "Tu respuesta no se envió porque no hay conexión. Sigue en el cuadro de diálogo: inténtalo de nuevo al reconectar.",
     "answerTooLarge": "Tu respuesta es demasiado grande para enviarse.",
     "answerFailed": {

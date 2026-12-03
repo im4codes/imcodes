@@ -105,7 +105,7 @@ import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { AgentTodoList } from './AgentTodoList.js';
 import { DelegationClaimBadge, readDelegationClaimMetadata } from './DelegationClaimBadge.js';
 import { DelegationReplyInstructionCardView, DelegationSenderCardView } from './DelegationProtocolCard.js';
-import { AskQuestionClearButton, AskQuestionOption, buildAskQuestionAnswer, localizeAskQuestionItem, useAskQuestionFormState, type AskQuestionItem } from './AskQuestionDialog.js';
+import { AskQuestionClearButton, AskQuestionOption, AskQuestionPagerControls, buildAskQuestionAnswer, localizeAskQuestionItem, useAskQuestionFormState, useHorizontalPager, type AskQuestionItem } from './AskQuestionDialog.js';
 import {
   extractAskQuestionsFromToolCallPayload,
   getAskQuestionSignature,
@@ -8726,12 +8726,14 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
     toggleMultiOption,
     setQuestionText,
   } = useAskQuestionFormState(resetKey, displayQuestions);
+  const questionPager = useHorizontalPager(displayQuestions.length, resetKey);
   const [submittedState, setSubmittedState] = useState<{ eventId: string; answer: string } | null>(null);
   const submitted = submittedState?.eventId === event.eventId;
   const submittedAnswer = submitted ? submittedState.answer : null;
 
   const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
   const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0 && !submitted;
+  const isMultiQuestions = displayQuestions.length > 1;
   const toolUseId = toolUseIdOverride ?? (typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : String(event.payload?.toolUseId ?? ''));
   const effectiveAnsweredText = answeredText?.trim() || submittedAnswer?.trim() || '';
 
@@ -8746,7 +8748,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
 
   return (
     <div
-      class={`chat-event ask-question-timeline-card${isInteractive ? ' ask-question-timeline-card-interactive' : ' ask-question-timeline-card-compact ask-question-timeline-card-answered'}`}
+      class={`chat-event ask-question-timeline-card${isInteractive ? ' ask-question-timeline-card-interactive' : ' ask-question-timeline-card-compact ask-question-timeline-card-answered'}${isInteractive && isMultiQuestions ? ' is-multi-questions' : ''}`}
       data-event-id={event.eventId}
       data-ask-state={isInteractive ? 'pending' : 'answered'}
     >
@@ -8755,57 +8757,79 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
           {t('askQuestion.timelineFallback', { defaultValue: 'Question asked' })}
         </div>
       ) : isInteractive ? (
-        <div class="ask-question-timeline-list">
-          {displayQuestions.map((q, qi) => (
-            <div class="ask-question-timeline-item" key={qi}>
-              {q.header && <div class="ask-header ask-question-timeline-header">{q.header}</div>}
-              <div class="ask-question ask-question-timeline-question">{q.question}</div>
-              {q.options && q.options.length > 0 && (
-                <>
-                  <div class="ask-options ask-question-timeline-options">
-                    {q.options.map((opt, oi) => (
-                      <AskQuestionOption
-                        key={oi}
-                        label={opt.label}
-                        description={opt.description}
-                        multiSelect={q.multiSelect}
-                        name={`ask-inline-${event.eventId}-${qi}`}
-                        selected={Boolean(selections[qi]?.has(oi))}
-                        optionClassName="ask-question-timeline-option"
-                        onChange={() => {
-                          if (q.multiSelect) toggleMultiOption(qi, oi);
-                          else selectSingleOption(qi, oi);
-                        }}
-                      />
-                    ))}
-                  </div>
-                  <AskQuestionClearButton
-                    visible={!q.multiSelect && (selections[qi]?.size ?? 0) > 0}
-                    label={t('askQuestion.clearSelection', { defaultValue: 'Clear selection' })}
-                    onClear={() => clearQuestionSelection(qi)}
-                  />
-                </>
-              )}
-              <input
-                class="ask-custom-input ask-question-timeline-input"
-                type="text"
-                placeholder={q.options && q.options.length > 0
-                  ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
-                  : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
-                value={texts[qi] ?? ''}
-                onInput={(e) => {
-                  setQuestionText(qi, (e.target as HTMLInputElement).value);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-                    e.preventDefault();
-                    submitInlineAnswer();
-                  }
-                }}
-              />
-            </div>
-          ))}
-        </div>
+        <>
+          {isMultiQuestions && (
+            <AskQuestionPagerControls
+              className="ask-question-pager"
+              activeIndex={questionPager.activeIndex}
+              count={displayQuestions.length}
+              prevLabel={t('askQuestion.prevQuestion', { defaultValue: 'Previous question' })}
+              nextLabel={t('askQuestion.nextQuestion', { defaultValue: 'Next question' })}
+              pagerText={t('askQuestion.questionPager', {
+                current: questionPager.activeIndex + 1,
+                total: displayQuestions.length,
+                defaultValue: `${questionPager.activeIndex + 1} / ${displayQuestions.length}`,
+              })}
+              onSelect={questionPager.scrollToIndex}
+            />
+          )}
+          <div
+            class={`ask-question-timeline-list${isMultiQuestions ? ' ask-questions-grid is-multi' : ''}`}
+            ref={isMultiQuestions ? questionPager.trackRef : undefined}
+            data-active-index={isMultiQuestions ? questionPager.activeIndex : undefined}
+            onScroll={isMultiQuestions ? questionPager.handleTrackScroll : undefined}
+          >
+            {displayQuestions.map((q, qi) => (
+              <div class="ask-question-timeline-item" key={qi}>
+                {q.header && <div class="ask-header ask-question-timeline-header">{q.header}</div>}
+                <div class="ask-question ask-question-timeline-question">{q.question}</div>
+                {q.options && q.options.length > 0 && (
+                  <>
+                    <div class="ask-options ask-question-timeline-options">
+                      {q.options.map((opt, oi) => (
+                        <AskQuestionOption
+                          key={oi}
+                          label={opt.label}
+                          description={opt.description}
+                          multiSelect={q.multiSelect}
+                          name={`ask-inline-${event.eventId}-${qi}`}
+                          selected={Boolean(selections[qi]?.has(oi))}
+                          optionClassName="ask-question-timeline-option"
+                          onChange={() => {
+                            if (q.multiSelect) toggleMultiOption(qi, oi);
+                            else selectSingleOption(qi, oi);
+                          }}
+                        />
+                      ))}
+                    </div>
+                    <AskQuestionClearButton
+                      visible={!q.multiSelect && (selections[qi]?.size ?? 0) > 0}
+                      label={t('askQuestion.clearSelection', { defaultValue: 'Clear selection' })}
+                      onClear={() => clearQuestionSelection(qi)}
+                    />
+                  </>
+                )}
+                <input
+                  class="ask-custom-input ask-question-timeline-input"
+                  type="text"
+                  placeholder={q.options && q.options.length > 0
+                    ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
+                    : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
+                  value={texts[qi] ?? ''}
+                  onInput={(e) => {
+                    setQuestionText(qi, (e.target as HTMLInputElement).value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                      e.preventDefault();
+                      submitInlineAnswer();
+                    }
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        </>
       ) : (
         <div class="ask-question-compact-body">
           <div class="ask-question-compact-top">

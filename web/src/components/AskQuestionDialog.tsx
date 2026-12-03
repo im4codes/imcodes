@@ -15,6 +15,16 @@ export interface PendingQuestion {
   waitMs?: number;
 }
 
+export interface AskQuestionDeckItem {
+  pending: PendingQuestion;
+  onSubmit: (answer: string) => void;
+  onDismiss: () => void;
+  sourceLabel?: string;
+  sourceParentLabel?: string;
+  sourceKind?: 'tab' | 'subsession';
+  onJumpToSession?: () => void;
+}
+
 export interface AskQuestionSourceInfo {
   kind: 'tab' | 'subsession';
   label: string;
@@ -64,6 +74,8 @@ interface Props {
   sourceParentLabel?: string;
   sourceKind?: 'tab' | 'subsession';
   onJumpToSession?: () => void;
+  /** Multi-card list when multiple sessions emit concurrent ask.question prompts. */
+  pendingItems?: ReadonlyArray<AskQuestionDeckItem>;
 }
 
 const AUTO_DELIVER_HEADER = 'OpenSpec Auto Deliver';
@@ -289,15 +301,124 @@ export function useAskQuestionFormState(
   };
 }
 
-export function AskQuestionDialog({
-  pending,
-  onSubmit,
-  onDismiss,
-  sourceLabel,
-  sourceParentLabel,
-  sourceKind,
-  onJumpToSession,
-}: Props) {
+/**
+ * Synchronized horizontal scroll-snap pager hook for multi-question cards and multi-card decks.
+ * Clamps index synchronously during render so removing items never points out of range.
+ */
+export function useHorizontalPager(count: number, resetKey: string) {
+  const [pagerState, setPagerState] = useState<{ resetKey: string; index: number }>({ resetKey, index: 0 });
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const rawIndex = pagerState.resetKey === resetKey ? pagerState.index : 0;
+  const maxIndex = Math.max(0, count - 1);
+  const activeIndex = Math.min(Math.max(0, rawIndex), maxIndex);
+
+  useEffect(() => {
+    setPagerState((prev) => {
+      if (prev.resetKey === resetKey) {
+        const clamped = Math.min(Math.max(0, prev.index), maxIndex);
+        return clamped === prev.index ? prev : { resetKey, index: clamped };
+      }
+      return { resetKey, index: 0 };
+    });
+  }, [resetKey, maxIndex]);
+
+  function scrollToIndex(nextIndex: number) {
+    const clamped = Math.min(Math.max(0, nextIndex), maxIndex);
+    setPagerState({ resetKey, index: clamped });
+    const track = trackRef.current;
+    if (track && track.clientWidth > 0) {
+      if (typeof track.scrollTo === 'function') {
+        track.scrollTo({ left: clamped * track.clientWidth, behavior: 'smooth' });
+      } else {
+        track.scrollLeft = clamped * track.clientWidth;
+      }
+    }
+  }
+
+  function handleTrackScroll() {
+    const track = trackRef.current;
+    if (!track || track.clientWidth <= 0) return;
+    const nextIdx = Math.min(Math.max(0, Math.round(track.scrollLeft / track.clientWidth)), maxIndex);
+    setPagerState((prev) => (
+      prev.resetKey === resetKey && prev.index === nextIdx
+        ? prev
+        : { resetKey, index: nextIdx }
+    ));
+  }
+
+  return {
+    activeIndex,
+    trackRef,
+    scrollToIndex,
+    handleTrackScroll,
+  };
+}
+
+/** Shared prev/next + counter pill bar used on mobile/narrow viewports when count > 1. */
+export function AskQuestionPagerControls({
+  activeIndex,
+  count,
+  prevLabel,
+  nextLabel,
+  pagerText,
+  className,
+  onSelect,
+}: {
+  activeIndex: number;
+  count: number;
+  prevLabel: string;
+  nextLabel: string;
+  pagerText: string;
+  className?: string;
+  onSelect: (index: number) => void;
+}) {
+  if (count <= 1) return null;
+  const classes = ['ask-pager-controls', className].filter(Boolean).join(' ');
+  return (
+    <div class={classes}>
+      <button
+        type="button"
+        class="ask-pager-btn is-prev"
+        aria-label={prevLabel}
+        disabled={activeIndex <= 0}
+        onClick={() => onSelect(activeIndex - 1)}
+      >
+        ‹
+      </button>
+      <div class="ask-pager-status">
+        <span class="ask-pager-counter">{pagerText}</span>
+        {count <= 6 && (
+          <span class="ask-pager-dots" aria-hidden="true">
+            {Array.from({ length: count }, (_, idx) => (
+              <span
+                key={idx}
+                class={`ask-pager-dot${idx === activeIndex ? ' is-active' : ''}`}
+              />
+            ))}
+          </span>
+        )}
+      </div>
+      <button
+        type="button"
+        class="ask-pager-btn is-next"
+        aria-label={nextLabel}
+        disabled={activeIndex >= count - 1}
+        onClick={() => onSelect(activeIndex + 1)}
+      >
+        ›
+      </button>
+    </div>
+  );
+}
+
+function AskQuestionCard({
+  item,
+  isDeckMulti,
+}: {
+  item: AskQuestionDeckItem;
+  isDeckMulti: boolean;
+}) {
+  const { pending, onSubmit, onDismiss, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession } = item;
   const { t } = useTranslation();
   const { questions } = pending;
   const resolvedKind = sourceKind ?? (isSubSessionName(pending.sessionName) ? 'subsession' : 'tab');
@@ -308,11 +429,11 @@ export function AskQuestionDialog({
     : undefined;
   const displayQuestions = useMemo(
     () => questions.map((q) => localizeAskQuestionItem(q, t)),
-    [questions, t]
+    [questions, t],
   );
   const questionsSignature = useMemo(
     () => getAskQuestionSignature(displayQuestions),
-    [displayQuestions]
+    [displayQuestions],
   );
 
   // ── Countdown / retention phases ──────────────────────────────────────────
@@ -350,105 +471,215 @@ export function AskQuestionDialog({
     toggleMultiOption,
     setQuestionText,
   } = useAskQuestionFormState(resetKey, displayQuestions);
+  const questionPager = useHorizontalPager(displayQuestions.length, resetKey);
 
   function buildAnswer(): string {
     return buildAskQuestionAnswer(displayQuestions, selections, texts);
   }
 
-  return (
-    <div class="ask-dialog-overlay" onClick={(e) => { if (e.target === e.currentTarget) onDismiss(); }}>
-      <div class="ask-dialog">
-        {(fullSourceName || onJumpToSession) && (
-          <div class="ask-source-bar">
-            {fullSourceName && (
-              <div class="ask-source-info">
-                <span class={`ask-source-kind${resolvedKind === 'subsession' ? ' is-subsession' : ''}`}>
-                  {resolvedKind === 'subsession'
-                    ? t('askQuestion.fromSubSession', { defaultValue: 'From sub-session' })
-                    : t('askQuestion.fromTab', { defaultValue: 'From tab' })}
-                </span>
-                <span class="ask-source-name" title={fullSourceName}>
-                  {fullSourceName}
-                </span>
-              </div>
-            )}
-            {onJumpToSession && (
-              <button type="button" class="ask-btn-jump" onClick={onJumpToSession}>
-                {t('askQuestion.goToSession', { defaultValue: 'Go to chat' })}
-              </button>
-            )}
-          </div>
-        )}
-        <div class={`ask-status ${inWaitPhase ? 'ask-status-waiting' : 'ask-status-retained'}`}>
-          {inWaitPhase
-            ? t('askQuestion.waiting', {
-              seconds: waitRemainSec,
-              defaultValue: `Waiting for your answer — the model continues on its own in ${waitRemainSec}s`,
-            })
-            : t('askQuestion.retained', {
-              seconds: retentionRemainSec,
-              defaultValue: `The model already continued — you can still interrupt it (${retentionRemainSec}s)`,
-            })}
-        </div>
-        {displayQuestions.map((q, qi) => (
-          <div key={qi} class="ask-question-block">
-            {q.header && <div class="ask-header">{q.header}</div>}
-            <div class="ask-question">{q.question}</div>
-            {q.options && q.options.length > 0 && (
-              <>
-                <div class="ask-options">
-                  {q.options.map((opt, oi) => (
-                    <AskQuestionOption
-                      key={oi}
-                      label={opt.label}
-                      description={opt.description}
-                      multiSelect={q.multiSelect}
-                      name={`ask-modal-${pending.toolUseId}-${qi}`}
-                      selected={Boolean(selections[qi]?.has(oi))}
-                      onChange={() => {
-                        if (q.multiSelect) toggleMultiOption(qi, oi);
-                        else selectSingleOption(qi, oi);
-                      }}
-                    />
-                  ))}
-                </div>
-                <AskQuestionClearButton
-                  visible={!q.multiSelect && (selections[qi]?.size ?? 0) > 0}
-                  label={t('askQuestion.clearSelection', { defaultValue: 'Clear selection' })}
-                  onClear={() => clearQuestionSelection(qi)}
+  function renderQuestionBlock(q: AskQuestionItem, qi: number) {
+    return (
+      <div key={qi} class="ask-question-block">
+        {q.header && <div class="ask-header">{q.header}</div>}
+        <div class="ask-question">{q.question}</div>
+        {q.options && q.options.length > 0 && (
+          <>
+            <div class="ask-options">
+              {q.options.map((opt, oi) => (
+                <AskQuestionOption
+                  key={oi}
+                  label={opt.label}
+                  description={opt.description}
+                  multiSelect={q.multiSelect}
+                  name={`ask-modal-${pending.toolUseId}-${qi}`}
+                  selected={Boolean(selections[qi]?.has(oi))}
+                  onChange={() => {
+                    if (q.multiSelect) toggleMultiOption(qi, oi);
+                    else selectSingleOption(qi, oi);
+                  }}
                 />
-              </>
-            )}
-            <input
-              class="ask-custom-input"
-              type="text"
-              placeholder={q.options && q.options.length > 0
-                ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
-                : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
-              value={texts[qi] ?? ''}
-              onInput={(e) => {
-                setQuestionText(qi, (e.target as HTMLInputElement).value);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-                  e.preventDefault();
-                  onSubmit(buildAnswer());
-                }
-              }}
+              ))}
+            </div>
+            <AskQuestionClearButton
+              visible={!q.multiSelect && (selections[qi]?.size ?? 0) > 0}
+              label={t('askQuestion.clearSelection', { defaultValue: 'Clear selection' })}
+              onClear={() => clearQuestionSelection(qi)}
             />
+          </>
+        )}
+        <input
+          class="ask-custom-input"
+          type="text"
+          placeholder={q.options && q.options.length > 0
+            ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
+            : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
+          value={texts[qi] ?? ''}
+          onInput={(e) => {
+            setQuestionText(qi, (e.target as HTMLInputElement).value);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+              e.preventDefault();
+              onSubmit(buildAnswer());
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
+  const isMultiQuestions = displayQuestions.length > 1;
+  const dialogClasses = [
+    'ask-dialog',
+    isDeckMulti ? 'in-deck' : '',
+    !isDeckMulti && isMultiQuestions ? 'is-multi-questions' : '',
+  ].filter(Boolean).join(' ');
+
+  return (
+    <div class={dialogClasses} data-tool-use-id={pending.toolUseId}>
+      {(fullSourceName || onJumpToSession) && (
+        <div class="ask-source-bar">
+          {fullSourceName && (
+            <div class="ask-source-info">
+              <span class={`ask-source-kind${resolvedKind === 'subsession' ? ' is-subsession' : ''}`}>
+                {resolvedKind === 'subsession'
+                  ? t('askQuestion.fromSubSession', { defaultValue: 'From sub-session' })
+                  : t('askQuestion.fromTab', { defaultValue: 'From tab' })}
+              </span>
+              <span class="ask-source-name" title={fullSourceName}>
+                {fullSourceName}
+              </span>
+            </div>
+          )}
+          {onJumpToSession && (
+            <button type="button" class="ask-btn-jump" onClick={onJumpToSession}>
+              {t('askQuestion.goToSession', { defaultValue: 'Go to chat' })}
+            </button>
+          )}
+        </div>
+      )}
+      <div class={`ask-status ${inWaitPhase ? 'ask-status-waiting' : 'ask-status-retained'}`}>
+        {inWaitPhase
+          ? t('askQuestion.waiting', {
+            seconds: waitRemainSec,
+            defaultValue: `Waiting for your answer — the model continues on its own in ${waitRemainSec}s`,
+          })
+          : t('askQuestion.retained', {
+            seconds: retentionRemainSec,
+            defaultValue: `The model already continued — you can still interrupt it (${retentionRemainSec}s)`,
+          })}
+      </div>
+      {isMultiQuestions ? (
+        <>
+          <AskQuestionPagerControls
+            className="ask-question-pager"
+            activeIndex={questionPager.activeIndex}
+            count={displayQuestions.length}
+            prevLabel={t('askQuestion.prevQuestion', { defaultValue: 'Previous question' })}
+            nextLabel={t('askQuestion.nextQuestion', { defaultValue: 'Next question' })}
+            pagerText={t('askQuestion.questionPager', {
+              current: questionPager.activeIndex + 1,
+              total: displayQuestions.length,
+              defaultValue: `${questionPager.activeIndex + 1} / ${displayQuestions.length}`,
+            })}
+            onSelect={questionPager.scrollToIndex}
+          />
+          <div
+            class="ask-questions-grid is-multi"
+            ref={questionPager.trackRef}
+            data-active-index={questionPager.activeIndex}
+            onScroll={questionPager.handleTrackScroll}
+          >
+            {displayQuestions.map((q, qi) => renderQuestionBlock(q, qi))}
           </div>
-        ))}
-        <div class="ask-actions">
-          <button class="ask-btn-cancel" onClick={onDismiss}>
-            {t('askQuestion.dismiss', { defaultValue: 'Dismiss' })}
-          </button>
-          <button class="ask-btn-submit" onClick={() => onSubmit(buildAnswer())}>
-            {inWaitPhase
-              ? t('askQuestion.answer', { defaultValue: 'Answer' })
-              : t('askQuestion.interrupt', { defaultValue: 'Interrupt with this' })}
-          </button>
+        </>
+      ) : (
+        displayQuestions.map((q, qi) => renderQuestionBlock(q, qi))
+      )}
+      <div class="ask-actions">
+        <button class="ask-btn-cancel" onClick={onDismiss}>
+          {t('askQuestion.dismiss', { defaultValue: 'Dismiss' })}
+        </button>
+        <button class="ask-btn-submit" onClick={() => onSubmit(buildAnswer())}>
+          {inWaitPhase
+            ? t('askQuestion.answer', { defaultValue: 'Answer' })
+            : t('askQuestion.interrupt', { defaultValue: 'Interrupt with this' })}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function AskQuestionDialog(props: Props) {
+  const { t } = useTranslation();
+  const items: ReadonlyArray<AskQuestionDeckItem> = props.pendingItems && props.pendingItems.length > 0
+    ? props.pendingItems
+    : [{
+      pending: props.pending,
+      onSubmit: props.onSubmit,
+      onDismiss: props.onDismiss,
+      sourceLabel: props.sourceLabel,
+      sourceParentLabel: props.sourceParentLabel,
+      sourceKind: props.sourceKind,
+      onJumpToSession: props.onJumpToSession,
+    }];
+  const isMultiCards = items.length > 1;
+  const deckKey = items.map((i) => i.pending.toolUseId).join('\0');
+  const deckPager = useHorizontalPager(items.length, deckKey);
+  const dismissActive = () => {
+    (items[deckPager.activeIndex] ?? items[0])?.onDismiss();
+  };
+
+  return (
+    <div
+      class={`ask-dialog-overlay${isMultiCards ? ' has-multi-cards' : ''}`}
+      onClick={(e) => { if (e.target === e.currentTarget) dismissActive(); }}
+    >
+      <div class={isMultiCards ? 'ask-dialog-deck is-multi-cards' : 'ask-dialog-deck-single'}>
+        {isMultiCards && (
+          <AskQuestionPagerControls
+            className="ask-deck-pager"
+            activeIndex={deckPager.activeIndex}
+            count={items.length}
+            prevLabel={t('askQuestion.prevCard', { defaultValue: 'Previous prompt' })}
+            nextLabel={t('askQuestion.nextCard', { defaultValue: 'Next prompt' })}
+            pagerText={t('askQuestion.questionPager', {
+              current: deckPager.activeIndex + 1,
+              total: items.length,
+              defaultValue: `${deckPager.activeIndex + 1} / ${items.length}`,
+            })}
+            onSelect={deckPager.scrollToIndex}
+          />
+        )}
+        <div
+          class={isMultiCards ? 'ask-deck-track' : 'ask-deck-single-track'}
+          ref={isMultiCards ? deckPager.trackRef : undefined}
+          data-active-index={isMultiCards ? deckPager.activeIndex : undefined}
+          onScroll={isMultiCards ? deckPager.handleTrackScroll : undefined}
+          onClick={isMultiCards ? ((e) => { if (e.target === e.currentTarget) dismissActive(); }) : undefined}
+        >
+          {items.map((item) => (
+            <AskQuestionCard key={item.pending.toolUseId} item={item} isDeckMulti={isMultiCards} />
+          ))}
         </div>
       </div>
     </div>
+  );
+}
+
+export function AskQuestionDialogDeck({ items }: { items: ReadonlyArray<AskQuestionDeckItem> }) {
+  if (items.length === 0) return null;
+  const first = items[0];
+  return (
+    <AskQuestionDialog
+      pending={first.pending}
+      onSubmit={first.onSubmit}
+      onDismiss={first.onDismiss}
+      sourceLabel={first.sourceLabel}
+      sourceParentLabel={first.sourceParentLabel}
+      sourceKind={first.sourceKind}
+      onJumpToSession={first.onJumpToSession}
+      pendingItems={items}
+    />
   );
 }

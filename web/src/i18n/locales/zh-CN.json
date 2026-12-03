@@ -312,6 +312,11 @@
     "answer": "回答",
     "answered": "已回答",
     "interrupt": "用此回答打断",
+    "prevQuestion": "上一题",
+    "nextQuestion": "下一题",
+    "prevCard": "上一个提问卡片",
+    "nextCard": "下一个提问卡片",
+    "questionPager": "{{current}} / {{total}}",
     "answerNotSent": "连接已断开，回答没有发出，仍保留在对话框中，连接恢复后请重试。",
     "answerTooLarge": "回答内容太大，无法发送。",
     "answerFailed": {

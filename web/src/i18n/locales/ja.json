@@ -312,6 +312,11 @@
     "answer": "回答",
     "answered": "回答済み",
     "interrupt": "この回答で割り込む",
+    "prevQuestion": "前の質問",
+    "nextQuestion": "次の質問",
+    "prevCard": "前の質問カード",
+    "nextCard": "次の質問カード",
+    "questionPager": "{{current}} / {{total}}",
     "answerNotSent": "接続が切れているため回答を送信できませんでした。ダイアログに残してあるので、再接続後にもう一度お試しください。",
     "answerTooLarge": "回答が大きすぎて送信できません。",
     "answerFailed": {

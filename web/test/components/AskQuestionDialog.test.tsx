@@ -4,7 +4,7 @@
 import { h, render as preactRender } from 'preact';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AskQuestionDialog, resolveAskQuestionSource, type PendingQuestion } from '../../src/components/AskQuestionDialog.js';
+import { AskQuestionDialog, AskQuestionDialogDeck, resolveAskQuestionSource, type AskQuestionDeckItem, type PendingQuestion } from '../../src/components/AskQuestionDialog.js';
 
 const translations: Record<string, string> = {
   'askQuestion.waiting': '正在等待你的回答，模型会在 {{seconds}} 秒后自行继续。',
@@ -557,5 +557,142 @@ describe('AskQuestionDialog', () => {
       preactRender(null, host);
       host.remove();
     }
+  });
+
+  it('keeps single-question single-card modal free of pager chrome and multi-question grid', () => {
+    const { container } = render(<AskQuestionDialog pending={makePending()} onDismiss={vi.fn()} onSubmit={vi.fn()} />);
+
+    expect(container.querySelector('.ask-pager-controls')).toBeNull();
+    expect(container.querySelector('.ask-questions-grid')).toBeNull();
+    expect(container.querySelector('.ask-dialog.is-multi-questions')).toBeNull();
+    expect(container.querySelector('.ask-dialog-deck')).toBeNull();
+  });
+
+  it('renders multi-question single card side-by-side grid + mobile pager preserving selections and pre-selected recommendations across switches', () => {
+    const onSubmit = vi.fn();
+    const multiPending: PendingQuestion = {
+      sessionName: 'deck_sub_1',
+      toolUseId: 'tu-multi-q',
+      waitMs: 60_000,
+      questions: [
+        {
+          header: 'Framework',
+          question: 'Pick framework',
+          options: [{ label: 'React' }, { label: 'Preact' }],
+        },
+        {
+          header: 'Notes',
+          question: 'Extra notes',
+        },
+        {
+          header: 'Deploy',
+          question: 'Deploy target?',
+          options: [{ label: '(Recommended) Canary' }, { label: 'Prod' }],
+        },
+      ],
+    };
+
+    const { container } = render(
+      <AskQuestionDialog pending={multiPending} onDismiss={vi.fn()} onSubmit={onSubmit} />,
+    );
+
+    expect(container.querySelector('.ask-dialog.is-multi-questions')).not.toBeNull();
+    const grid = container.querySelector('.ask-questions-grid.is-multi')!;
+    expect(grid).not.toBeNull();
+    expect(grid.getAttribute('data-active-index')).toBe('0');
+    expect(container.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('1 / 3');
+
+    const prevBtn = container.querySelector('.ask-question-pager .ask-pager-btn.is-prev') as HTMLButtonElement;
+    const nextBtn = container.querySelector('.ask-question-pager .ask-pager-btn.is-next') as HTMLButtonElement;
+    expect(prevBtn.disabled).toBe(true);
+    expect(nextBtn.disabled).toBe(false);
+
+    // Choose Preact on Q1, switch to Q2 and enter text, switch to Q3
+    fireEvent.click(screen.getByLabelText('Preact'));
+    fireEvent.click(nextBtn);
+    expect(container.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('2 / 3');
+    expect(grid.getAttribute('data-active-index')).toBe('1');
+    expect(prevBtn.disabled).toBe(false);
+
+    const noteInput = container.querySelectorAll('input.ask-custom-input')[1] as HTMLInputElement;
+    fireEvent.input(noteInput, { target: { value: 'keep canary safe' } });
+
+    fireEvent.click(nextBtn);
+    expect(container.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('3 / 3');
+    expect(nextBtn.disabled).toBe(true);
+
+    // Submit while on Q3 -> Q1 Preact, Q2 text, and Q3 pre-selected Recommended Canary all submit together
+    fireEvent.click(container.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledWith(
+      '[Framework] Preact\n[Notes] keep canary safe\n[Deploy] (Recommended) Canary',
+    );
+  });
+
+  it('renders multiple concurrent session cards side-by-side / swipeable deck with independent state and safe index clamp on dismiss', () => {
+    const submit1 = vi.fn();
+    const dismiss1 = vi.fn();
+    const submit2 = vi.fn();
+    const dismiss2 = vi.fn();
+
+    const makeItem = (
+      id: string,
+      sessionName: string,
+      sourceLabel: string,
+      header: string,
+      onSubmit: (a: string) => void,
+      onDismiss: () => void,
+    ): AskQuestionDeckItem => ({
+      pending: {
+        sessionName,
+        toolUseId: id,
+        waitMs: 60_000,
+        questions: [{
+          header,
+          question: `Question for ${header}`,
+          options: [{ label: 'Option A' }, { label: 'Option B' }],
+        }],
+      },
+      sourceLabel,
+      sourceKind: sessionName.startsWith('deck_sub_') ? 'subsession' : 'tab',
+      onSubmit,
+      onDismiss,
+    });
+
+    const item1 = makeItem('tu-card-1', 'deck_alpha_brain', 'Alpha', 'Auth', submit1, dismiss1);
+    const item2 = makeItem('tu-card-2', 'deck_sub_w1', 'Worker 1', 'DB', submit2, dismiss2);
+
+    const { container, rerender } = render(<AskQuestionDialogDeck items={[item1, item2]} />);
+    expect(container.querySelector('.ask-dialog-overlay.has-multi-cards')).not.toBeNull();
+    expect(container.querySelector('.ask-dialog-deck.is-multi-cards')).not.toBeNull();
+    expect(container.querySelectorAll('.ask-dialog.in-deck').length).toBe(2);
+
+    const deckCounter = container.querySelector('.ask-deck-pager .ask-pager-counter')!;
+    expect(deckCounter.textContent).toBe('1 / 2');
+    const deckNext = container.querySelector('.ask-deck-pager .ask-pager-btn.is-next') as HTMLButtonElement;
+    fireEvent.click(deckNext);
+    expect(deckCounter.textContent).toBe('2 / 2');
+    expect(container.querySelector('.ask-deck-track')?.getAttribute('data-active-index')).toBe('1');
+
+    // Type custom note on card 1 before dismissing card 2
+    const card1El = container.querySelector('.ask-dialog[data-tool-use-id="tu-card-1"]')!;
+    fireEvent.input(card1El.querySelector('input.ask-custom-input') as HTMLInputElement, {
+      target: { value: 'card-1-kept' },
+    });
+
+    // Click backdrop dismiss while activeIndex === 1 -> dismisses ONLY card 2
+    fireEvent.click(container.querySelector('.ask-dialog-overlay')!);
+    expect(dismiss2).toHaveBeenCalledTimes(1);
+    expect(dismiss1).not.toHaveBeenCalled();
+
+    // Rerender with card 2 removed -> cleanly falls back to 1-card mode without out-of-bounds slide, preserving card 1 input
+    rerender(<AskQuestionDialogDeck items={[item1]} />);
+    expect(container.querySelector('.ask-dialog-deck')).toBeNull();
+    expect(container.querySelectorAll('.ask-dialog').length).toBe(1);
+    const keptInput = container.querySelector('.ask-dialog[data-tool-use-id="tu-card-1"] input.ask-custom-input') as HTMLInputElement;
+    expect(keptInput.value).toBe('card-1-kept');
+
+    fireEvent.click(container.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(submit1).toHaveBeenCalledWith('[Auth] card-1-kept');
   });
 });

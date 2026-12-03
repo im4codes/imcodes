@@ -312,6 +312,11 @@
     "answer": "Answer",
     "answered": "Answered",
     "interrupt": "Interrupt with this",
+    "prevQuestion": "Previous question",
+    "nextQuestion": "Next question",
+    "prevCard": "Previous prompt",
+    "nextCard": "Next prompt",
+    "questionPager": "{{current}} / {{total}}",
     "answerNotSent": "Your answer was not sent because the connection is down. It is still in the dialog — try again once reconnected.",
     "answerTooLarge": "Your answer is too large to send.",
     "answerFailed": {

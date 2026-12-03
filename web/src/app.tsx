@@ -248,7 +248,7 @@ import { CloneSessionGroupDialog } from './components/CloneSessionGroupDialog.js
 import { SessionSettingsDialog, type PeerAuditSettingsSession } from './components/SessionSettingsDialog.js';
 import type { SessionSettingsOpenIntent } from './session-settings-open-intent.js';
 import { StartDiscussionDialog, type DiscussionPrefs, type SubSessionOption } from './components/StartDiscussionDialog.js';
-import { AskQuestionDialog, resolveAskQuestionSource, type PendingQuestion } from './components/AskQuestionDialog.js';
+import { AskQuestionDialog, resolveAskQuestionSource, type AskQuestionDeckItem, type PendingQuestion } from './components/AskQuestionDialog.js';
 import { shouldDismissPendingQuestion } from './ask-question-dismiss.js';
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
@@ -4392,12 +4392,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [showDiscussionDialog, setShowDiscussionDialog] = useState(false);
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const [discussionPrefs, _setDiscussionPrefs] = useState<DiscussionPrefs | null>(null);
-  const [pendingQuestion, setPendingQuestion] = useState<PendingQuestion | null>(null);
-  // Wall-clock when the current AskUserQuestion was shown. Used to auto-dismiss
-  // a stale card once the model self-continues (the SDK proceeds on its own if
-  // the question goes unanswered), while ignoring the question's own trailing
-  // message-completion flush that arrives in the same instant.
-  const pendingQuestionAtRef = useRef(0);
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
+  // Wall-clock timestamps per toolUseId when each AskUserQuestion card was shown.
+  // Used to auto-dismiss a stale card once that session's model self-continues
+  // and returns to idle, while ignoring an idle blip at the instant it pauses.
+  const pendingQuestionAtMapRef = useRef<Map<string, number>>(new Map());
   // Questions the user already answered/dismissed this session — so re-hydrating
   // from history (below) never re-pops a question they've dealt with.
   const dismissedQuestionsRef = useRef<Set<string>>(new Set());
@@ -4413,11 +4412,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleSubSessionViewModeChange = useCallback((sessionName: string, mode: ViewMode) => {
     subSessionViewModesRef.current[sessionName] = mode;
     if (mode === 'chat') {
-      setPendingQuestion((prev) => (
-        prev && prev.sessionName === sessionName && isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)
-          ? null
-          : prev
-      ));
+      setPendingQuestions((prev) => {
+        if (!isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return prev;
+        const next = prev.filter((p) => p.sessionName !== sessionName);
+        return next.length === prev.length ? prev : next;
+      });
     }
   }, []);
   const askQuestionUiStateRef = useRef<AskQuestionSessionVisibilityState>({
@@ -5991,12 +5990,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const resetServerScopedOverlaysAndTargets = useCallback((preservePendingNavForServerId?: string | null) => {
     askAnswerTrackerRef.current?.dispose();
     dismissedQuestionsRef.current.clear();
+    pendingQuestionAtMapRef.current.clear();
     detectedModelsRef.current = new Map();
     subUsageBatcherRef.current?.cancel();
     activeSplitPairRef.current = null;
     (window as Window & { __imcodesActiveSplitTaskId?: string | null }).__imcodesActiveSplitTaskId = null;
     setActiveSplitPairTaskId(null);
-    setPendingQuestion(null);
+    setPendingQuestions([]);
     setAskAnswerFailure(null);
     setShareDialogTarget(null);
     setSettingsTarget(null);
@@ -6963,28 +6963,37 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }
     dismissedQuestionsRef.current.add(toolUseId);
-    setPendingQuestion((prev) => (prev && prev.toolUseId === toolUseId ? null : prev));
+    pendingQuestionAtMapRef.current.delete(toolUseId);
+    setPendingQuestions((prev) => {
+      const next = prev.filter((p) => p.toolUseId !== toolUseId);
+      return next.length === prev.length ? prev : next;
+    });
     return true;
   }, []);
 
-  // Re-surface a still-pending question in the DEDICATED dialog from timeline
-  // history — `pendingQuestion` is otherwise only set from live WS events, so a
+  // Re-surface still-pending questions in the DEDICATED dialog from timeline
+  // history — `pendingQuestions` is otherwise only set from live WS events, so a
   // question received via push (or after a reload / on another device) would be
   // lost. A session view calls this with the trailing ask.question it finds.
-  // Only surfaces one that isn't already showing, hasn't been answered/dismissed,
-  // and isn't already visible inline in the active session's chat timeline.
+  // Only surfaces one that isn't already showing for that session, hasn't been
+  // answered/dismissed, and isn't already visible inline in the active session's chat timeline.
   const surfaceAskQuestionFromHistory = useCallback((sessionName: string, q: TrailingAskQuestion | null) => {
     if (!q || !q.toolUseId || dismissedQuestionsRef.current.has(q.toolUseId)) return;
     if (isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return;
-    setPendingQuestion((prev) => {
-      if (prev) return prev; // a question (live or already-hydrated) is showing — don't override
-      pendingQuestionAtRef.current = Date.now();
-      return {
-        sessionName,
-        toolUseId: q.toolUseId,
-        questions: normalizeAskQuestionsPayload(q.questions),
-        ...(typeof q.waitMs === 'number' ? { waitMs: q.waitMs } : {}),
-      };
+    setPendingQuestions((prev) => {
+      if (prev.some((p) => p.toolUseId === q.toolUseId || p.sessionName === sessionName)) {
+        return prev; // this session already has an active question showing — don't override
+      }
+      pendingQuestionAtMapRef.current.set(q.toolUseId, Date.now());
+      return [
+        ...prev,
+        {
+          sessionName,
+          toolUseId: q.toolUseId,
+          questions: normalizeAskQuestionsPayload(q.questions),
+          ...(typeof q.waitMs === 'number' ? { waitMs: q.waitMs } : {}),
+        },
+      ];
     });
   }, []);
 
@@ -7456,7 +7465,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const answeredId = msg.event.payload.askToolUseId;
         if (typeof answeredId === 'string' && answeredId) {
           dismissedQuestionsRef.current.add(answeredId);
-          setPendingQuestion((pq) => (pq?.toolUseId === answeredId ? null : pq));
+          pendingQuestionAtMapRef.current.delete(answeredId);
+          setPendingQuestions((prev) => {
+            const next = prev.filter((pq) => pq.toolUseId !== answeredId);
+            return next.length === prev.length ? prev : next;
+          });
         }
       }
       if (msg.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS
@@ -7843,13 +7856,40 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             : null;
         if (event.type === 'ask.question' || (isAskToolCall && liveAskQuestions && liveAskQuestions.length > 0)) {
           const normalizedQuestions = liveAskQuestions ?? [];
+          const toolUseId = resolveAskQuestionEventToolUseId(event);
           if (!isAskQuestionSessionVisible(event.sessionId, askQuestionUiStateRef.current)) {
-            pendingQuestionAtRef.current = Date.now();
-            setPendingQuestion({
-              sessionName: event.sessionId,
-              toolUseId: resolveAskQuestionEventToolUseId(event),
-              questions: normalizedQuestions,
-              ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+            setPendingQuestions((prev) => {
+              const now = Date.now();
+              const next: PendingQuestion[] = [];
+              let updatedExisting = false;
+              for (const existing of prev) {
+                if (existing.toolUseId === toolUseId) {
+                  if (!pendingQuestionAtMapRef.current.has(toolUseId)) {
+                    pendingQuestionAtMapRef.current.set(toolUseId, now);
+                  }
+                  next.push({
+                    sessionName: event.sessionId,
+                    toolUseId,
+                    questions: normalizedQuestions,
+                    ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+                  });
+                  updatedExisting = true;
+                } else if (existing.sessionName === event.sessionId) {
+                  pendingQuestionAtMapRef.current.delete(existing.toolUseId);
+                } else {
+                  next.push(existing);
+                }
+              }
+              if (!updatedExisting) {
+                pendingQuestionAtMapRef.current.set(toolUseId, now);
+                next.push({
+                  sessionName: event.sessionId,
+                  toolUseId,
+                  questions: normalizedQuestions,
+                  ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+                });
+              }
+              return next;
             });
           }
           const firstQuestion = normalizedQuestions
@@ -7886,13 +7926,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // user override it mid-run. The grace ignores an idle "blip" at the
         // instant the question's tool call pauses the turn.
         if (isIdleSessionStateTimelineEvent(event)) {
-          setPendingQuestion((pq) => (
-            shouldDismissPendingQuestion(
-              pq ? { sessionName: pq.sessionName, askedAt: pendingQuestionAtRef.current } : null,
-              { sessionId: event.sessionId, sessionIdle: true },
-              Date.now(),
-            ) ? null : pq
-          ));
+          const now = Date.now();
+          setPendingQuestions((prev) => {
+            const next = prev.filter((pq) => {
+              const dismiss = shouldDismissPendingQuestion(
+                { sessionName: pq.sessionName, askedAt: pendingQuestionAtMapRef.current.get(pq.toolUseId) ?? 0 },
+                { sessionId: event.sessionId, sessionIdle: true },
+                now,
+              );
+              if (dismiss) pendingQuestionAtMapRef.current.delete(pq.toolUseId);
+              return !dismiss;
+            });
+            return next.length === prev.length ? prev : next;
+          });
         }
         if (event.type === 'user.message' && !event.sessionId.startsWith('deck_sub_')) {
           // A drained message enters the timeline as user.message carrying the
@@ -11119,7 +11165,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || shareDialogTarget !== null
     || deleteTarget !== null
     || renameRequest !== null
-    || pendingQuestion !== null
+    || pendingQuestions.length > 0
     || pendingSharedPayload !== null
     || appUpdateNotice?.required === true;
   const featureAnnouncementBlocked = showNewUserGuidePrompt
@@ -11145,7 +11191,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
     || deleteTarget !== null
-    || pendingQuestion !== null
+    || pendingQuestions.length > 0
     || pendingSharedPayload !== null
     || appUpdateNotice?.required === true;
   const hasBlockingComposerOverlay = featureAnnouncementBlocked
@@ -11215,14 +11261,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     .map((entry) => `${entry.sessionName}:${entry.viewMode}`)
     .join(',');
   useEffect(() => {
-    if (!pendingQuestion) return;
-    if (isAskQuestionSessionVisible(pendingQuestion.sessionName, askQuestionUiStateRef.current)) {
-      setPendingQuestion((prev) => (
-        prev && prev.toolUseId === pendingQuestion.toolUseId ? null : prev
-      ));
-    }
+    if (pendingQuestions.length === 0) return;
+    setPendingQuestions((prev) => {
+      const next = prev.filter((pq) => !isAskQuestionSessionVisible(pq.sessionName, askQuestionUiStateRef.current));
+      return next.length === prev.length ? prev : next;
+    });
   }, [
-    pendingQuestion,
+    pendingQuestions,
     askQuestionChatObscured,
     isMobile,
     activeSession,
@@ -11488,7 +11533,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       selectMainSessionTab(sessionName);
     }
-    setPendingQuestion(null);
+    setPendingQuestions((prev) => {
+      const next = prev.filter((pq) => pq.sessionName !== sessionName);
+      return next.length === prev.length ? prev : next;
+    });
   }, [
     isPinnedPanelForServer,
     navigateToSession,
@@ -15063,22 +15111,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         />
       )}
 
-      {pendingQuestion && wsRef.current && (() => {
-        const source = resolveAskQuestionSource(pendingQuestion.sessionName, sessions, subSessions);
+      {pendingQuestions.length > 0 && wsRef.current && (() => {
+        const deckItems: AskQuestionDeckItem[] = pendingQuestions.map((pq) => {
+          const source = resolveAskQuestionSource(pq.sessionName, sessions, subSessions);
+          return {
+            pending: pq,
+            sourceLabel: source.label,
+            sourceParentLabel: source.parentLabel,
+            sourceKind: source.kind,
+            onJumpToSession: () => jumpToAskQuestionSession(pq.sessionName),
+            onSubmit: (answer) => {
+              submitAskQuestionAnswer(pq.sessionName, pq.toolUseId, answer);
+            },
+            onDismiss: () => {
+              dismissedQuestionsRef.current.add(pq.toolUseId);
+              pendingQuestionAtMapRef.current.delete(pq.toolUseId);
+              setPendingQuestions((prev) => prev.filter((p) => p.toolUseId !== pq.toolUseId));
+            },
+          };
+        });
+        const first = deckItems[0]!;
         return (
           <AskQuestionDialog
-            pending={pendingQuestion}
-            sourceLabel={source.label}
-            sourceParentLabel={source.parentLabel}
-            sourceKind={source.kind}
-            onJumpToSession={() => jumpToAskQuestionSession(pendingQuestion.sessionName)}
-            onSubmit={(answer) => {
-              submitAskQuestionAnswer(pendingQuestion.sessionName, pendingQuestion.toolUseId, answer);
-            }}
-            onDismiss={() => {
-              dismissedQuestionsRef.current.add(pendingQuestion.toolUseId);
-              setPendingQuestion(null);
-            }}
+            pending={first.pending}
+            sourceLabel={first.sourceLabel}
+            sourceParentLabel={first.sourceParentLabel}
+            sourceKind={first.sourceKind}
+            onJumpToSession={first.onJumpToSession}
+            onSubmit={first.onSubmit}
+            onDismiss={first.onDismiss}
+            pendingItems={deckItems}
           />
         );
       })()}

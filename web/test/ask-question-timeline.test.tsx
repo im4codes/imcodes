@@ -1371,4 +1371,56 @@ describe('ask.question timeline card option clickability & indicators', () => {
       host.remove();
     }
   });
+
+  it('renders AskQuestionTimelineCard multi-question grid + mobile pager while preserving all answers on submit', () => {
+    const onAskAnswer = vi.fn(() => true);
+    const { container } = render(
+      <ChatView
+        events={[
+          makeAskEvent('ask-multi-inline', [
+            {
+              header: 'Storage',
+              question: 'Choose backend',
+              options: [{ label: 'S3' }, { label: 'Local' }],
+            },
+            {
+              header: 'Region',
+              question: 'Custom region',
+            },
+            {
+              header: 'Mode',
+              question: 'Sync mode',
+              options: [{ label: '(Recommended) Async' }, { label: 'Sync' }],
+            },
+          ], 'tu-multi-inline', 1_700_000_009_000),
+        ]}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+
+    const card = container.querySelector('[data-event-id="ask-multi-inline"].ask-question-timeline-card-interactive.is-multi-questions')!;
+    expect(card).not.toBeNull();
+    const list = card.querySelector('.ask-question-timeline-list.ask-questions-grid.is-multi')!;
+    expect(list).not.toBeNull();
+    expect(card.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('1 / 3');
+
+    fireEvent.click(card.querySelectorAll('label.ask-option')[1]!); // Local
+    const nextBtn = card.querySelector('.ask-question-pager .ask-pager-btn.is-next') as HTMLButtonElement;
+    fireEvent.click(nextBtn);
+    expect(card.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('2 / 3');
+    expect(list.getAttribute('data-active-index')).toBe('1');
+
+    const inputs = card.querySelectorAll('input.ask-custom-input');
+    fireEvent.input(inputs[1] as HTMLInputElement, { target: { value: 'ap-east-1' } });
+    fireEvent.click(nextBtn);
+    expect(card.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('3 / 3');
+
+    fireEvent.click(card.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledTimes(1);
+    expect(onAskAnswer).toHaveBeenCalledWith(
+      'tu-multi-inline',
+      '[Storage] Local\n[Region] ap-east-1\n[Mode] (Recommended) Async',
+    );
+  });
 });

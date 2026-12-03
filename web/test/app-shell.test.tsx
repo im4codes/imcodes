@@ -1192,28 +1192,65 @@ vi.mock('../src/components/AskQuestionDialog.js', () => ({
       label: main?.label || main?.project || 'Brain',
     };
   },
-  AskQuestionDialog: ({ pending, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }: any) => (
-    <div
-      data-testid="ask-question-dialog"
-      data-source-label={sourceLabel ?? ''}
-      data-source-parent-label={sourceParentLabel ?? ''}
-      data-source-kind={sourceKind ?? ''}
-    >
-      ask-question-dialog
-      {pending?.questions?.map((question: any, index: number) => (
-        <div key={index}>
-          <span>{question.header}</span>
-          <span>{question.question}</span>
-          {question.options?.map((option: any, optionIndex: number) => (
-            <span key={optionIndex}>{option.label}</span>
+  AskQuestionDialog: ({ pending, pendingItems, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }: any) => {
+    const items = Array.isArray(pendingItems) && pendingItems.length > 0
+      ? pendingItems
+      : [{ pending, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }];
+    if (items.length === 1) {
+      const item = items[0];
+      return (
+        <div
+          data-testid="ask-question-dialog"
+          data-tool-use-id={item.pending?.toolUseId ?? ''}
+          data-source-label={item.sourceLabel ?? ''}
+          data-source-parent-label={item.sourceParentLabel ?? ''}
+          data-source-kind={item.sourceKind ?? ''}
+        >
+          ask-question-dialog
+          {item.pending?.questions?.map((question: any, index: number) => (
+            <div key={index}>
+              <span>{question.header}</span>
+              <span>{question.question}</span>
+              {question.options?.map((option: any, optionIndex: number) => (
+                <span key={optionIndex}>{option.label}</span>
+              ))}
+            </div>
           ))}
+          {item.onJumpToSession && <button onClick={item.onJumpToSession}>ask-jump</button>}
+          <button onClick={() => item.onSubmit?.('answer')}>ask-submit</button>
+          <button onClick={item.onDismiss}>ask-dismiss</button>
         </div>
-      ))}
-      {onJumpToSession && <button onClick={onJumpToSession}>ask-jump</button>}
-      <button onClick={() => onSubmit?.('answer')}>ask-submit</button>
-      <button onClick={onDismiss}>ask-dismiss</button>
-    </div>
-  ),
+      );
+    }
+    return (
+      <div data-testid="ask-question-deck">
+        {items.map((item: any) => (
+          <div
+            key={item.pending?.toolUseId ?? item.pending?.sessionName}
+            data-testid="ask-question-dialog"
+            data-tool-use-id={item.pending?.toolUseId ?? ''}
+            data-source-label={item.sourceLabel ?? ''}
+            data-source-parent-label={item.sourceParentLabel ?? ''}
+            data-source-kind={item.sourceKind ?? ''}
+          >
+            ask-question-dialog
+            {item.pending?.questions?.map((question: any, index: number) => (
+              <div key={index}>
+                <span>{question.header}</span>
+                <span>{question.question}</span>
+                {question.options?.map((option: any, optionIndex: number) => (
+                  <span key={optionIndex}>{option.label}</span>
+                ))}
+              </div>
+            ))}
+            {item.onJumpToSession && <button onClick={item.onJumpToSession}>ask-jump</button>}
+            <button onClick={() => item.onSubmit?.('answer')}>ask-submit</button>
+            <button onClick={item.onDismiss}>ask-dismiss</button>
+          </div>
+        ))}
+      </div>
+    );
+  },
 }));
 vi.mock('../src/components/ServerContextMenu.js', () => ({
   DeleteServerDialog: ({ onCancel, onConfirm }: any) => (
@@ -7149,6 +7186,88 @@ describe('App shell', () => {
 
       // Closing Settings reveals deck_alpha_brain and must auto-close AskQuestionDialog
       fireEvent.click(screen.getByText('settings-back'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+    }, 20_000);
+
+    it('keeps concurrent AskQuestion prompts from multiple background sessions simultaneously and dismisses/answers each independently', async () => {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      useSubSessionsState.subSessions = [
+        {
+          id: 'sub-hidden',
+          sessionName: 'deck_sub_alpha_hidden',
+          parentSession: 'deck_alpha_brain',
+          label: 'Helper Worker',
+          description: 'Helper session',
+          cwd: '/work/alpha',
+          type: 'codex-sdk',
+          runtimeType: 'transport',
+          state: 'idle',
+          serverId: 'srv-1',
+        },
+      ];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      const ws = await getActiveWsClient();
+
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-1',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'toolu_beta_concurrent',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta prompt?' }],
+            },
+          },
+        });
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-sub-1',
+            ts: Date.now(),
+            sessionId: 'deck_sub_alpha_hidden',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'toolu_sub_concurrent',
+              waitMs: 60_000,
+              questions: [{ question: 'Sub prompt?' }],
+            },
+          },
+        });
+      });
+
+      expect(await screen.findByTestId('ask-question-deck')).toBeTruthy();
+      const cards = screen.getAllByTestId('ask-question-dialog');
+      expect(cards.length).toBe(2);
+      expect(screen.getByText('Beta prompt?')).toBeTruthy();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Dismiss Beta card only -> Sub card stays visible
+      const betaCard = cards.find((el) => el.getAttribute('data-tool-use-id') === 'toolu_beta_concurrent')!;
+      fireEvent.click(betaCard.querySelector('button:last-child')!);
+      await waitFor(() => {
+        expect(screen.queryByText('Beta prompt?')).toBeNull();
+        expect(screen.getByText('Sub prompt?')).toBeTruthy();
+      });
+
+      // Jump to hidden sub-session -> closes remaining Sub card and opens sub-session window
+      fireEvent.click(screen.getByText('ask-jump'));
       await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
     }, 20_000);
   });

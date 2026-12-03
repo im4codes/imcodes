@@ -312,6 +312,11 @@
     "answer": "답변",
     "answered": "답변 완료",
     "interrupt": "이 답변으로 중단",
+    "prevQuestion": "이전 질문",
+    "nextQuestion": "다음 질문",
+    "prevCard": "이전 질문 카드",
+    "nextCard": "다음 질문 카드",
+    "questionPager": "{{current}} / {{total}}",
     "answerNotSent": "연결이 끊겨 답변을 보내지 못했습니다. 대화상자에 그대로 있으니 다시 연결된 후 시도하세요.",
     "answerTooLarge": "답변이 너무 커서 보낼 수 없습니다.",
     "answerFailed": {
