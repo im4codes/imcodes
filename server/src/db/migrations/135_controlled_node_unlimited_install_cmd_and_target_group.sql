@@ -1,3 +1,4 @@
+-- imcodes:no-transaction
 -- Make install_command downloads unlimited during their 10-year lifetime
 -- and allow enrollment tickets/links/commands to optionally auto-assign
 -- newly enrolled controlled nodes to an authorized machine group.
@@ -45,16 +46,19 @@ ALTER TABLE controlled_node_enrollments_v2
       AND stable_remote_binding_team_key IS NOT NULL
       AND length(stable_remote_binding_team_key) > 0
     )
-  );
+  ) NOT VALID;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_enrollments_v2_stable_remote_group_binding
+ALTER TABLE controlled_node_enrollments_v2
+  VALIDATE CONSTRAINT controlled_node_enrollments_v2_stable_ticket_shape;
+
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_enrollments_v2_stable_remote_group_binding
   ON controlled_node_enrollments_v2
     (owner_user_id, os, arch, (COALESCE(host_server_id, '')), stable_remote_binding_team_key)
   WHERE delivery = 'remote_link'
     AND revoked_at IS NULL
     AND encrypted_group_ticket IS NOT NULL;
 
-CREATE INDEX IF NOT EXISTS idx_enrollments_v2_target_team_id
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_enrollments_v2_target_team_id
   ON controlled_node_enrollments_v2 (target_team_id)
   WHERE target_team_id IS NOT NULL;
 
