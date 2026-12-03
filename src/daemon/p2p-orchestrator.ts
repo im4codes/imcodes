@@ -107,7 +107,7 @@ import {
   type P2pExecutionMode,
 } from '../../shared/p2p-execution-marker.js';
 import { isTaskPairsAvailableForBrainSession } from './task-pairs/engine.js';
-import { inspectPairIntegration } from './task-pairs/integration-drift.js';
+import { verifyPairTargetBranchIntegration } from './task-pairs/integration-drift.js';
 import { getTaskPairStore, type StoredTaskPair } from './task-pairs/store.js';
 import enLocale from '../../web/src/i18n/locales/en.json' with { type: 'json' };
 import zhCNLocale from '../../web/src/i18n/locales/zh-CN.json' with { type: 'json' };
@@ -1737,6 +1737,8 @@ export interface P2pCancelOptions {
   source?: string;
   reason?: string;
   requestedBySession?: string | null;
+  /** When true (or when source is mcp_p2p_cancel), terminal runs are left untouched and return false. */
+  activeOnly?: boolean;
 }
 
 export async function cancelP2pRun(runId: string, serverLink: ServerLink | null, options: P2pCancelOptions = {}): Promise<boolean> {
@@ -1750,6 +1752,24 @@ export async function cancelP2pRun(runId: string, serverLink: ServerLink | null,
       requestedBySession: options.requestedBySession ?? null,
     }, 'P2P cancel requested for missing run');
     return false;
+  }
+
+  if (isTerminal(run.status)) {
+    if (options.activeOnly || source === 'mcp_p2p_cancel') {
+      logger.info({
+        runId,
+        source,
+        reason: options.reason,
+        currentStatus: run.status,
+        currentPhase: run.runPhase,
+      }, 'P2P active-only cancel ignored for already terminal run');
+      return false;
+    }
+    recordRecentTerminalP2pRun(run);
+    activeRuns.delete(runId);
+    activeRunServerLinks.delete(runId);
+    logger.info({ runId, source, reason: options.reason, currentStatus: run.status }, 'P2P terminal run removed after cancel request');
+    return true;
   }
 
   logger.info({
@@ -1789,33 +1809,25 @@ export async function cancelP2pRun(runId: string, serverLink: ServerLink | null,
     return true;
   }
 
-  if (!isTerminal(run.status)) {
-    const targets = new Set(run.activeTargetSessions);
-    if (run.currentTargetSession) targets.add(run.currentTargetSession);
-    for (const target of targets) {
-      try {
-        const { sendKey } = await import('../agent/tmux.js');
-        await sendKey(target, 'C-c');
-      } catch { /* ignore */ }
-    }
-    run.activeTargetSessions = [];
-    transition(run, 'cancelled', serverLink);
-    recordRecentTerminalP2pRun(run);
-    activeRuns.delete(runId);
-    activeRunServerLinks.delete(runId);
-    logger.info({
-      runId,
-      source,
-      reason: options.reason,
-      targetCount: targets.size,
-    }, 'P2P active run cancelled');
-    return true;
+  const targets = new Set(run.activeTargetSessions);
+  if (run.currentTargetSession) targets.add(run.currentTargetSession);
+  for (const target of targets) {
+    try {
+      const { sendKey } = await import('../agent/tmux.js');
+      await sendKey(target, 'C-c');
+    } catch { /* ignore */ }
   }
-
+  run.activeTargetSessions = [];
+  transition(run, 'cancelled', serverLink);
   recordRecentTerminalP2pRun(run);
   activeRuns.delete(runId);
   activeRunServerLinks.delete(runId);
-  logger.info({ runId, source, reason: options.reason, currentStatus: run.status }, 'P2P terminal run removed after cancel request');
+  logger.info({
+    runId,
+    source,
+    reason: options.reason,
+    targetCount: targets.size,
+  }, 'P2P active run cancelled');
   return true;
 }
 
@@ -2108,41 +2120,38 @@ async function evaluateCompletedExecutionPair(
   pair: StoredTaskPair,
   initiatorProjectDir: string | undefined,
 ): Promise<{ status: 'done'; entry: CompletedExecutionPairEntry } | { status: 'pending' }> {
-  const { state, liveness } = pair;
+  const { state } = pair;
   if (state.status !== 'done') return { status: 'pending' };
 
   const hasBrainAcceptance = state.brainAcceptedAt !== undefined
     || store.listEvents(project, state.taskId).some(
       (ev) => ev.verb === 'DONE' && ev.role === 'brain' && ev.toStatus === 'done',
     );
+  if (!hasBrainAcceptance) return { status: 'pending' };
 
   const ws = state.workspace;
   if (ws && ws.kind === 'worktree' && !ws.nonGit) {
     const head = state.material?.head ?? ws.lastHead;
-    if (!head) {
-      return hasBrainAcceptance ? { status: 'done', entry: { pair } } : { status: 'pending' };
-    }
-    if (liveness.integrationIntegratedAt !== undefined && liveness.integrationKey?.startsWith(`${head}@`)) {
-      return { status: 'done', entry: { pair, integratedHead: head } };
-    }
+    if (!head) return { status: 'pending' };
     const repoPath = existsSync(ws.path)
       ? ws.path
       : (initiatorProjectDir && existsSync(initiatorProjectDir) ? initiatorProjectDir : undefined);
     if (!repoPath) return { status: 'pending' };
-    const integration = await inspectPairIntegration(repoPath, head, ws.base, { taskId: state.taskId, fresh: true });
-    if (integration.state === 'integrated') {
+    const targetIntegration = await verifyPairTargetBranchIntegration(repoPath, head, ws.base);
+    if (targetIntegration.integrated) {
       return {
         status: 'done',
-        entry: { pair, integratedHead: head, ...(integration.ref ? { integrationRef: integration.ref } : {}) },
+        entry: {
+          pair,
+          integratedHead: head,
+          ...(targetIntegration.ref ? { integrationRef: targetIntegration.ref } : {}),
+        },
       };
-    }
-    if (integration.state === 'unknown' && integration.reason === 'no_integration_ref' && hasBrainAcceptance) {
-      return { status: 'done', entry: { pair, integratedHead: head } };
     }
     return { status: 'pending' };
   }
 
-  return hasBrainAcceptance ? { status: 'done', entry: { pair } } : { status: 'pending' };
+  return { status: 'done', entry: { pair } };
 }
 
 async function appendP2pPairExecutionCompletionHandoff(
@@ -2197,11 +2206,15 @@ async function waitForP2pExecutionPairsToComplete(
   run.executionCycleTotal = spec.cycleTotal;
   pushState(run, serverLink);
 
-  const evaluate = async (): Promise<
-    | { kind: 'done'; entries: CompletedExecutionPairEntry[] }
-    | { kind: 'failed'; reason: string }
-    | { kind: 'pending' }
-  > => {
+  let pairStateRevision = 0;
+  let wakePending: (() => void) | null = null;
+  const triggerWake = () => {
+    const resolve = wakePending;
+    wakePending = null;
+    resolve?.();
+  };
+
+  const runPass1RejectCheck = (): { kind: 'ok'; pairs: StoredTaskPair[] } | { kind: 'failed'; reason: string } => {
     const pairs: StoredTaskPair[] = [];
     // Pass 1: inspect ALL tracked pairs for missing/cancelled/dismissed BEFORE returning pending.
     for (const taskId of pairTaskIds) {
@@ -2213,25 +2226,44 @@ async function waitForP2pExecutionPairsToComplete(
       }
       pairs.push(pair);
     }
-    // Pass 2: verify every tracked pair has authoritative acceptance and integration proof.
-    const completed: CompletedExecutionPairEntry[] = [];
-    for (const pair of pairs) {
-      const outcome = await evaluateCompletedExecutionPair(store, project, pair, initiatorProjectDir);
-      if (outcome.status !== 'done') return { kind: 'pending' };
-      completed.push(outcome.entry);
-    }
-    return { kind: 'done', entries: completed };
+    return { kind: 'ok', pairs };
   };
 
-  let wakePending: (() => void) | null = null;
-  const triggerWake = () => {
-    const resolve = wakePending;
-    wakePending = null;
-    resolve?.();
+  const evaluate = async (): Promise<
+    | { kind: 'done'; entries: CompletedExecutionPairEntry[]; revision: number }
+    | { kind: 'failed'; reason: string }
+    | { kind: 'pending' }
+  > => {
+    while (true) {
+      if (run._cancelled || isTerminal(run.status)) return { kind: 'pending' };
+      const startRevision = pairStateRevision;
+      const pass1 = runPass1RejectCheck();
+      if (pass1.kind === 'failed') return pass1;
+
+      // Pass 2: verify every tracked pair has authoritative acceptance and integration proof.
+      const completed: CompletedExecutionPairEntry[] = [];
+      let allDone = true;
+      for (const pair of pass1.pairs) {
+        const outcome = await evaluateCompletedExecutionPair(store, project, pair, initiatorProjectDir);
+        if (pairStateRevision !== startRevision) {
+          allDone = false;
+          break;
+        }
+        if (outcome.status !== 'done') {
+          allDone = false;
+          break;
+        }
+        completed.push(outcome.entry);
+      }
+      if (pairStateRevision !== startRevision) continue;
+      if (!allDone) return { kind: 'pending' };
+      return { kind: 'done', entries: completed, revision: startRevision };
+    }
   };
 
   const unsubscribe = store.onPairSaved((changedProject, changedTaskId) => {
     if (changedProject === project && trackedSet.has(changedTaskId)) {
+      pairStateRevision += 1;
       triggerWake();
     }
   });
@@ -2245,7 +2277,22 @@ async function waitForP2pExecutionPairsToComplete(
       const outcome = await evaluate();
       if (run._cancelled || isTerminal(run.status)) return false;
       if (outcome.kind === 'done') {
+        if (pairStateRevision !== outcome.revision) continue;
+        const preHandoffCheck = runPass1RejectCheck();
+        if (preHandoffCheck.kind === 'failed') {
+          failRun(run, POST_SUMMARY_EXECUTION_FAILED_ERROR_TYPE, preHandoffCheck.reason, serverLink);
+          return false;
+        }
         await appendP2pPairExecutionCompletionHandoff(run, spec, outcome.entries);
+        if (run._cancelled || isTerminal(run.status)) return false;
+        if (pairStateRevision !== outcome.revision) {
+          const postHandoffCheck = runPass1RejectCheck();
+          if (postHandoffCheck.kind === 'failed') {
+            failRun(run, POST_SUMMARY_EXECUTION_FAILED_ERROR_TYPE, postHandoffCheck.reason, serverLink);
+            return false;
+          }
+          continue;
+        }
         logger.info({ runId: run.id, cycleIndex: spec.cycleIndex, pairTaskIds }, 'P2P: all cycle execution pairs completed');
         return true;
       }
@@ -5187,8 +5234,9 @@ function transition(run: P2pRun, status: P2pRunStatus, serverLink: ServerLink | 
   } else if (status === 'failed') {
     run.runPhase = 'failed';
   }
+  run.updatedAt = new Date().toISOString();
   if (P2P_TERMINAL_RUN_STATUSES.has(status)) {
-    run.completedAt = run.completedAt ?? new Date().toISOString();
+    run.completedAt = run.completedAt ?? run.updatedAt;
     recordRecentTerminalP2pRun(run);
     purgeQueuedP2pPrompts(run, `terminal_${status}`);
     if (run.advancedP2pEnabled) {
@@ -5198,7 +5246,6 @@ function transition(run: P2pRun, status: P2pRunStatus, serverLink: ServerLink | 
     }
     scheduleP2pRunTerminalCleanup(run);
   }
-  run.updatedAt = new Date().toISOString();
   logger.info({ runId: run.id, status }, 'P2P run state transition');
   pushState(run, serverLink);
 }

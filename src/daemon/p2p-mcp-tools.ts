@@ -49,7 +49,7 @@ export interface P2pMcpToolDeps {
   startRun?: (opts: StartP2pRunOptions) => Promise<P2pRun>;
   getRun?: (runId: string) => P2pRun | undefined;
   listRuns?: () => P2pRun[];
-  cancelRun?: (runId: string, serverLink: ServerLink | null, options?: { source?: string; reason?: string; requestedBySession?: string | null }) => Promise<boolean>;
+  cancelRun?: (runId: string, serverLink: ServerLink | null, options?: { source?: string; reason?: string; requestedBySession?: string | null; activeOnly?: boolean }) => Promise<boolean>;
   isOpenPairParticipant?: (sessionName: string) => boolean;
   /** Production stdio seam: execute p2p_* inside the main daemon so activeRuns and ServerLink stay authoritative. */
   invokeDaemonTool?: (name: P2pMcpToolName, input?: unknown) => Promise<Record<string, unknown>> | Record<string, unknown>;
@@ -473,10 +473,14 @@ export function createP2pMcpToolHandlers(
     if (!isRunInCallerProject(run, auth.project, auth.sessionName, auth.sessions)) {
       return error(`Team P2P run ${runId} is outside caller project ${auth.project}`, MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
     }
+    if (P2P_TERMINAL_RUN_STATUSES.has(run.status)) {
+      return { status: 'ok', runId, cancelled: false };
+    }
     const cancelled = await cancelRun(runId, readServerLink(), {
       source: 'mcp_p2p_cancel',
       reason: 'brain_cancelled',
       requestedBySession: auth.sessionName,
+      activeOnly: true,
     });
     return { status: 'ok', runId, cancelled };
   };

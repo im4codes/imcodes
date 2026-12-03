@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const { getSessionMock } = vi.hoisted(() => ({
+const { getSessionMock, sendKeysDelayedEnterMock } = vi.hoisted(() => ({
   getSessionMock: vi.fn(),
+  sendKeysDelayedEnterMock: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('../../src/store/session-store.js', async (importOriginal) => {
@@ -18,7 +20,7 @@ vi.mock('../../src/store/session-store.js', async (importOriginal) => {
 });
 
 vi.mock('../../src/agent/tmux.js', () => ({
-  sendKeysDelayedEnter: vi.fn().mockResolvedValue(undefined),
+  sendKeysDelayedEnter: sendKeysDelayedEnterMock,
   sendKeys: vi.fn().mockResolvedValue(undefined),
   capturePane: vi.fn().mockResolvedValue(['$']),
   sendKey: vi.fn().mockResolvedValue(undefined),
@@ -36,7 +38,10 @@ vi.mock('../../src/agent/session-manager.js', () => ({
 }));
 
 vi.mock('../../src/daemon/command-handler.js', () => ({
-  sendProcessSessionMessageForAutomation: vi.fn().mockResolvedValue('sent'),
+  sendProcessSessionMessageForAutomation: vi.fn(async (session: string, prompt: string) => {
+    await sendKeysDelayedEnterMock(session, prompt);
+    return 'sent';
+  }),
 }));
 
 import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
@@ -47,9 +52,14 @@ import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
 import type { P2pMcpToolDeps } from '../../src/daemon/p2p-mcp-tools.js';
 import {
   __resetRecentTerminalP2pRunsForTests,
+  _setFileSettleCycles,
+  _setGracePeriodMs,
+  _setIdlePollMs,
+  _setMinProcessingMs,
   cancelP2pRun,
   getP2pRun,
   listP2pRuns,
+  notifySessionIdle,
   type P2pRun,
 } from '../../src/daemon/p2p-orchestrator.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
@@ -148,6 +158,11 @@ describe('Team P2P MCP tools & discovery', () => {
     await Promise.allSettled(listP2pRuns().map((r) => cancelP2pRun(r.id, null)));
     __resetRecentTerminalP2pRunsForTests();
     getSessionMock.mockReset();
+    sendKeysDelayedEnterMock.mockReset().mockResolvedValue(undefined);
+    _setIdlePollMs(1000);
+    _setGracePeriodMs(45000);
+    _setMinProcessingMs(8000);
+    _setFileSettleCycles(2);
     rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -532,6 +547,87 @@ describe('Team P2P MCP tools & discovery', () => {
     } finally {
       await projClient.client.close();
       await otherClient.client.close();
+    }
+  });
+
+  it('does not mutate or cancel an already-completed run via p2p_cancel and preserves completion phase in status/list', async () => {
+    _setIdlePollMs(20);
+    _setGracePeriodMs(80);
+    _setMinProcessingMs(0);
+    _setFileSettleCycles(1);
+
+    const sessions: SessionRecord[] = [
+      makeSession({ name: 'deck_proj_brain', role: 'brain', projectName: 'proj', projectDir: tempDir, runtimeType: 'process' }),
+      makeSession({ name: 'deck_sub_real_1', projectName: 'proj', parentSession: 'deck_proj_brain', projectDir: tempDir, state: 'idle', runtimeType: 'process' }),
+    ];
+    getSessionMock.mockImplementation((name: string) => sessions.find((s) => s.name === name) ?? null);
+    sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+      const filePath = prompt.match(/\/\S+?\.md/)?.[0];
+      const heading = prompt.match(/Add a new heading "## ([^"]+)"/)?.[1]
+        ?? prompt.match(/under "?## ([^"\n]+)"?/)?.[1]
+        ?? 'Section';
+      if (filePath) {
+        await appendFile(filePath, `\n## ${heading}\n\nOutput from ${session}.\n`, 'utf8');
+      }
+      if (prompt.includes('Execution proof required')) {
+        const markerPath = prompt.match(/write this exact JSON marker to: ([^\n]+)/)?.[1]?.trim()!;
+        const markerBody = JSON.parse(prompt.match(/Review-only completed marker:\n```json\n([\s\S]*?)\n```/)?.[1]!) as Record<string, unknown>;
+        await writeFile(markerPath, `${JSON.stringify(markerBody, null, 2)}\n`, 'utf8');
+      }
+      setTimeout(() => notifySessionIdle(session), 15);
+    });
+
+    const { client } = await connectP2pMcp(brainCaller({ projectRoot: tempDir }), {
+      isProjectBrain: () => true,
+      listSessions: () => sessions,
+      getServerLink: () => null,
+    });
+    try {
+      await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'group:p2p' } });
+      const started = await client.callTool({
+        name: P2P_MCP_TOOLS.START,
+        arguments: { userText: 'review only quick completion', targets: [{ sessionName: 'deck_sub_real_1' }] },
+      });
+      expect(started.isError).not.toBe(true);
+      const runId = (started.structuredContent as { runId: string }).runId;
+
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && getP2pRun(runId)?.status !== 'completed') {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(getP2pRun(runId)?.status).toBe('completed');
+      expect(getP2pRun(runId)?.runPhase).toBe('completed');
+
+      // Immediately cancel while run is still in activeRuns 60s retention window -> must return cancelled=false and NEVER mutate phase!
+      const cancelRes = await client.callTool({
+        name: P2P_MCP_TOOLS.CANCEL,
+        arguments: { runId },
+      });
+      expect(cancelRes.isError).not.toBe(true);
+      expect(cancelRes.structuredContent).toEqual({ status: 'ok', runId, cancelled: false });
+
+      const statusRes = await client.callTool({
+        name: P2P_MCP_TOOLS.STATUS,
+        arguments: { runId },
+      });
+      expect(statusRes.isError).not.toBe(true);
+      expect(statusRes.structuredContent).toMatchObject({
+        status: 'ok',
+        run: { id: runId, status: 'completed', runPhase: 'completed' },
+      });
+
+      const listRes = await client.callTool({
+        name: P2P_MCP_TOOLS.LIST,
+        arguments: {},
+      });
+      expect(listRes.isError).not.toBe(true);
+      expect((listRes.structuredContent as { runs: Array<{ id: string; status: string; runPhase: string }> }).runs).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: runId, status: 'completed', runPhase: 'completed' })]),
+      );
+      expect(getP2pRun(runId)?.status).toBe('completed');
+      expect(getP2pRun(runId)?.runPhase).toBe('completed');
+    } finally {
+      await client.close();
     }
   });
 });

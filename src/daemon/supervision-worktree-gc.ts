@@ -598,15 +598,16 @@ export const TASK_PAIR_DEFAULT_INTEGRATION_REF = 'origin/dev' as const;
 export async function listTaskPairCommitsNotInIntegration(
   repoPath: string,
   baseRevision: string,
-  options: { integrationRef?: string; head?: string } = {},
+  options: { integrationRef?: string; head?: string; run?: TaskPairGitRunner } = {},
 ): Promise<string[] | undefined> {
+  const exec = options.run ?? runGit;
   const head = options.head ?? 'HEAD';
   const integrationRef = options.integrationRef ?? TASK_PAIR_DEFAULT_INTEGRATION_REF;
-  const commits = await runGit(repoPath, ['rev-list', '--reverse', `${baseRevision}..${head}`]);
+  const commits = await exec(repoPath, ['rev-list', '--reverse', `${baseRevision}..${head}`]);
   if (!commits.ok) return undefined;
   const hashes = commits.stdout.trim().split(/\s+/u).filter(Boolean);
   if (hashes.length === 0) return [];
-  const cherry = await runGit(repoPath, ['cherry', integrationRef, head]);
+  const cherry = await exec(repoPath, ['cherry', integrationRef, head]);
   if (!cherry.ok) return undefined;
   const unique = new Set(cherry.stdout.split(/\r?\n/u).flatMap((line) => {
     const match = /^\+\s+([0-9a-f]{40})$/u.exec(line.trim());

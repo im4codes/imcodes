@@ -163,6 +163,7 @@ const commonDirs = new Map<string, string>();
 const tips = new Map<string, { sha: string | undefined; at: number }>();
 const TIP_CACHE_MS = 30_000;
 const results = new Map<string, { value: PairIntegration; at: number }>();
+const targetResults = new Map<string, { value: PairTargetIntegration; at: number }>();
 const staleResults = new Map<string, { value: StaleBase | undefined; at: number }>();
 
 export function resetIntegrationDriftCachesForTests(): void {
@@ -170,6 +171,7 @@ export function resetIntegrationDriftCachesForTests(): void {
   commonDirs.clear();
   tips.clear();
   results.clear();
+  targetResults.clear();
   ranges.clear();
   staleResults.clear();
   snapshots.clear();
@@ -365,6 +367,87 @@ export async function inspectPairIntegration(repoPath: string, head: string, bas
   const value = await computeIntegration(repoPath, head, base, { ref, measure, tip, snapshot, taskId: options.taskId });
   remember(results, value.state === 'integrated' ? permanentKey : key, { value, at: now() });
   return value;
+}
+
+export interface PairTargetIntegration {
+  integrated: boolean;
+  ref?: string;
+  reason: string;
+}
+
+/**
+ * Strict target-branch integration verifier used by P2P multi-round audit
+ * handoff: resolves the project's canonical target integration ref (never
+ * arbitrary side branches) and proves `head` entered that target ref by direct
+ * ancestry or patch/cherry-pick-trailer equivalence (never subject-only match).
+ */
+export async function verifyPairTargetBranchIntegration(
+  repoPath: string,
+  head: string,
+  base: string | undefined,
+): Promise<PairTargetIntegration> {
+  const ref = await resolveIntegrationRef(repoPath);
+  if (!ref) return { integrated: false, reason: 'no_integration_ref' };
+  await refreshIntegrationRef(repoPath, ref);
+  const measure = await measuringRef(repoPath, ref);
+  const tipOut = await git(repoPath, ['rev-parse', '--verify', '--quiet', `${measure}^{commit}`]);
+  const tip = tipOut.ok ? tipOut.stdout.trim() : '';
+  if (!tip) return { integrated: false, ref, reason: 'no_integration_tip' };
+
+  const repoKey = await repoKeyOf(repoPath);
+  const cacheKey = `${repoKey}\u0000target\u0000${head}\u0000${ref}\u0000${tip}`;
+  const cached = targetResults.get(cacheKey);
+  if (cached?.value.integrated) return cached.value;
+
+  const ancestor = await git(repoPath, ['merge-base', '--is-ancestor', head, measure]);
+  if (ancestor.ok) {
+    const value: PairTargetIntegration = { integrated: true, ref, reason: 'ancestor' };
+    remember(targetResults, cacheKey, { value, at: now() });
+    return value;
+  }
+  if (ancestor.exitCode !== 1) return { integrated: false, ref, reason: 'git_failed' };
+
+  const branchPointOut = await git(repoPath, ['merge-base', head, measure]);
+  if (!branchPointOut.ok && branchPointOut.exitCode !== 1) {
+    return { integrated: false, ref, reason: 'git_failed' };
+  }
+  const branchPoint = branchPointOut.stdout.trim();
+  const from = base ?? (branchPoint || undefined);
+  if (!from) return { integrated: false, ref, reason: 'no_base' };
+
+  const missing = await listTaskPairCommitsNotInIntegration(repoPath, from, {
+    integrationRef: measure,
+    head,
+    run: gitRunner,
+  });
+  if (missing === undefined) return { integrated: false, ref, reason: 'git_failed' };
+  if (missing.length === 0) {
+    const value: PairTargetIntegration = { integrated: true, ref, reason: 'patch_equivalent' };
+    remember(targetResults, cacheKey, { value, at: now() });
+    return value;
+  }
+
+  const subjects = await subjectsOf(repoPath, missing);
+  if (!subjects) return { integrated: false, ref, reason: 'git_failed' };
+  let real = missing.filter((hash) => !(subjects.get(hash) ?? '').toLowerCase().startsWith(TASK_PAIR_EVIDENCE_COMMIT_PREFIX));
+  if (real.length === 0) {
+    const value: PairTargetIntegration = { integrated: true, ref, reason: 'evidence_only' };
+    remember(targetResults, cacheKey, { value, at: now() });
+    return value;
+  }
+
+  if (branchPoint) {
+    const index = await rangeIndex(repoPath, branchPoint, measure, tip);
+    if (!index) return { integrated: false, ref, reason: 'git_failed' };
+    real = real.filter((hash) => !index.pickedFrom.some((source) => hash.startsWith(source) || source.startsWith(hash)));
+    if (real.length === 0) {
+      const value: PairTargetIntegration = { integrated: true, ref, reason: 'cherry_pick_trailer' };
+      remember(targetResults, cacheKey, { value, at: now() });
+      return value;
+    }
+  }
+
+  return { integrated: false, ref, reason: 'unintegrated' };
 }
 
 // ---- the branches of a repository ----------------------------------------------------------------------------------------------

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const isDarwin = process.platform === 'darwin';
 import { mkdir, readFile, readdir, rm, appendFile, writeFile, utimes, access } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -94,7 +94,7 @@ import {
   type P2pRunStatus,
 } from '../../src/daemon/p2p-orchestrator.js';
 import { TaskPairStore, setTaskPairStoreForTests } from '../../src/daemon/task-pairs/store.js';
-import { resetIntegrationDriftCachesForTests } from '../../src/daemon/task-pairs/integration-drift.js';
+import { resetIntegrationDriftCachesForTests, setIntegrationDriftDepsForTests } from '../../src/daemon/task-pairs/integration-drift.js';
 import { EXECUTION_ROUTING_APPENDIX_MARKER } from '../../src/daemon/execution-routing-appendix.js';
 import { embedSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
 import {
@@ -3809,6 +3809,7 @@ describe('P2P orchestrator — parallel rounds', () => {
 
     afterEach(() => {
       setTaskPairStoreForTests(undefined);
+      setIntegrationDriftDepsForTests(undefined);
       resetIntegrationDriftCachesForTests();
       __resetRecentTerminalP2pRunsForTests();
       _setPairExecutionWaitTimingForTests({ timeoutMs: 6 * 60 * 60_000, pollMs: 5_000 });
@@ -4147,7 +4148,7 @@ describe('P2P orchestrator — parallel rounds', () => {
       expect(done.executionPairTaskIds).toEqual(['tsk_c2']);
     });
 
-    it('for git worktree pairs, keeps waiting when DONE or closed unmerged and advances only after actual integration into target branch', async () => {
+    it('for git worktree pairs, ignores side branches / missing Brain acceptance and advances only after both Brain acceptance and target branch integration', async () => {
       const repoDir = join(tempProjectDir, 'git-repo');
       const wtDir = join(tempProjectDir, 'wt-pair');
       await mkdir(repoDir, { recursive: true });
@@ -4167,7 +4168,10 @@ describe('P2P orchestrator — parallel rounds', () => {
       const store = new TaskPairStore(':memory:');
       setTaskPairStoreForTests(store);
       _setPairExecutionWaitTimingForTests({ timeoutMs: 5_000, pollMs: 40 });
-      // Seed as DONE + brainAcceptedAt BEFORE merging commit into dev!
+      // Side branch cherry-pick ONLY (dev still at base) + brainAcceptedAt + stale drift liveness -> MUST NOT advance!
+      gitExec(repoDir, ['checkout', '-b', 'scratch-review', 'dev']);
+      gitExec(repoDir, ['cherry-pick', headSha]);
+      gitExec(repoDir, ['checkout', 'dev']);
       seedPair(store, 'proj', 'tsk_wt_1', {
         status: 'done',
         title: 'Worktree real fix',
@@ -4175,6 +4179,12 @@ describe('P2P orchestrator — parallel rounds', () => {
         brainAcceptedAt: Date.now(),
         workspace: { kind: 'worktree', path: wtDir, base: baseSha, lastHead: headSha, status: 'active' },
         material: { worktree: wtDir, head: headSha, base: baseSha },
+      });
+      const seeded = store.getPair('proj', 'tsk_wt_1')!;
+      store.saveLiveness('proj', 'tsk_wt_1', {
+        ...seeded.liveness,
+        integrationKey: `${headSha}@${seeded.state.updatedAt}`,
+        integrationIntegratedAt: Date.now(),
       });
 
       const cycle2Prompts: string[] = [];
@@ -4216,10 +4226,30 @@ describe('P2P orchestrator — parallel rounds', () => {
         await new Promise((r) => setTimeout(r, 20));
       }
       await new Promise((r) => setTimeout(r, 150));
+      // Even with brainAcceptedAt + scratch-review side branch + liveness stamp, dev hasn't moved -> MUST stay waiting!
       expect(cycle2Started).toBe(false);
 
-      // Cherry-pick into dev -> actual integration unblocks cycle 2!
+      // Now cherry-pick into dev, BUT temporarily clear Brain acceptance -> STILL MUST wait!
+      seedPair(store, 'proj', 'tsk_wt_1', {
+        status: 'done',
+        title: 'Worktree real fix',
+        structuredSummary: 'Verified real worktree commit',
+        workspace: { kind: 'worktree', path: wtDir, base: baseSha, lastHead: headSha, status: 'active' },
+        material: { worktree: wtDir, head: headSha, base: baseSha },
+      });
       gitExec(repoDir, ['cherry-pick', headSha]);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(cycle2Started).toBe(false);
+
+      // Now record Brain acceptance as well -> BOTH conditions met -> Cycle 2 starts!
+      seedPair(store, 'proj', 'tsk_wt_1', {
+        status: 'done',
+        title: 'Worktree real fix',
+        structuredSummary: 'Verified real worktree commit',
+        brainAcceptedAt: Date.now(),
+        workspace: { kind: 'worktree', path: wtDir, base: baseSha, lastHead: headSha, status: 'active' },
+        material: { worktree: wtDir, head: headSha, base: baseSha },
+      });
 
       const done = await waitForStatus(run.id, ['completed'], 5000);
       expect(cycle2Started).toBe(true);
@@ -4227,6 +4257,170 @@ describe('P2P orchestrator — parallel rounds', () => {
       expect(cycle2Prompts.some((p) => p.includes('integratedInto=dev'))).toBe(true);
       expect(cycle2Prompts.some((p) => p.includes('Verified real worktree commit'))).toBe(true);
       expect(done.executionPairTaskIds).toEqual(['tsk_wt_2']);
+    });
+
+    it('refuses subject-only fake commits on dev and missing target integration ref for worktree pairs', async () => {
+      const repoDir = join(tempProjectDir, 'subject-repo');
+      const wtDir = join(tempProjectDir, 'subject-wt');
+      await mkdir(repoDir, { recursive: true });
+      gitExec(repoDir, ['init', '-b', 'dev']);
+      gitExec(repoDir, ['config', 'user.email', 'test@example.com']);
+      gitExec(repoDir, ['config', 'user.name', 'Test']);
+      await writeFile(join(repoDir, 'a.txt'), 'base\n', 'utf8');
+      gitExec(repoDir, ['add', 'a.txt']);
+      gitExec(repoDir, ['commit', '-m', 'base']);
+      const baseSha = gitExec(repoDir, ['rev-parse', 'HEAD']);
+      gitExec(repoDir, ['worktree', 'add', '-b', 'pair/tsk_wt_subj', wtDir, 'dev']);
+      await writeFile(join(wtDir, 'a.txt'), 'real-fix-content\n', 'utf8');
+      gitExec(wtDir, ['add', 'a.txt']);
+      gitExec(wtDir, ['commit', '-m', 'fix important bug']);
+      const headSha = gitExec(wtDir, ['rev-parse', 'HEAD']);
+
+      // Unrelated different-patch commit with same subject on dev
+      await writeFile(join(repoDir, 'other.txt'), 'unrelated\n', 'utf8');
+      gitExec(repoDir, ['add', 'other.txt']);
+      gitExec(repoDir, ['commit', '-m', 'fix important bug']);
+
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 280, pollMs: 40 });
+      seedPair(store, 'proj', 'tsk_wt_subj', {
+        status: 'done',
+        title: 'Subject only check',
+        brainAcceptedAt: Date.now(),
+        workspace: { kind: 'worktree', path: wtDir, base: baseSha, lastHead: headSha, status: 'active' },
+        material: { worktree: wtDir, head: headSha, base: baseSha },
+      });
+
+      let cycle2Started = false;
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('Previous cycle audit scope')) cycle2Started = true;
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = ['tsk_wt_subj'];
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'subject-only must not advance',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+      const timedOut = await waitForStatus(run.id, ['timed_out'], 4000);
+      expect(timedOut.error).toContain('post_summary_pair_execution_timeout');
+      expect(cycle2Started).toBe(false);
+    });
+
+    it('rejects cycle progression when a tracked pair is dismissed while an async git integration check is in-flight', async () => {
+      const repoDir = join(tempProjectDir, 'async-git-repo');
+      const wtDir = join(tempProjectDir, 'async-wt');
+      await mkdir(repoDir, { recursive: true });
+      gitExec(repoDir, ['init', '-b', 'dev']);
+      gitExec(repoDir, ['config', 'user.email', 'test@example.com']);
+      gitExec(repoDir, ['config', 'user.name', 'Test']);
+      await writeFile(join(repoDir, 'a.txt'), 'base\n', 'utf8');
+      gitExec(repoDir, ['add', 'a.txt']);
+      gitExec(repoDir, ['commit', '-m', 'base']);
+      const baseSha = gitExec(repoDir, ['rev-parse', 'HEAD']);
+      gitExec(repoDir, ['worktree', 'add', '-b', 'pair/tsk_async_wt', wtDir, 'dev']);
+      await writeFile(join(wtDir, 'a.txt'), 'fixed\n', 'utf8');
+      gitExec(wtDir, ['add', 'a.txt']);
+      gitExec(wtDir, ['commit', '-m', 'async fix']);
+      const headSha = gitExec(wtDir, ['rev-parse', 'HEAD']);
+      gitExec(repoDir, ['cherry-pick', headSha]);
+
+      let releaseAncestorCheck: (() => void) | null = null;
+      let ancestorCheckEntered = false;
+      const runRealGit = (cwd: string, args: readonly string[], timeoutMs: number) => new Promise<{ ok: boolean; stdout: string; exitCode?: number }>((resolve) => {
+        execFile('git', ['-C', cwd, ...args], { timeout: timeoutMs }, (err, stdout) => {
+          resolve({
+            ok: !err,
+            stdout: String(stdout ?? ''),
+            ...(err && typeof (err as { code?: unknown }).code === 'number' ? { exitCode: (err as { code: number }).code } : {}),
+          });
+        });
+      });
+      setIntegrationDriftDepsForTests({
+        git: async (cwd, args, timeoutMs) => {
+          if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && !ancestorCheckEntered) {
+            ancestorCheckEntered = true;
+            await new Promise<void>((resolve) => { releaseAncestorCheck = resolve; });
+          }
+          return runRealGit(cwd, args, timeoutMs);
+        },
+      });
+
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 10_000, pollMs: 5_000 });
+      seedPair(store, 'proj', 'tsk_async_wt', {
+        status: 'done',
+        title: 'Async integrated worktree',
+        brainAcceptedAt: Date.now(),
+        workspace: { kind: 'worktree', path: wtDir, base: baseSha, lastHead: headSha, status: 'active' },
+        material: { worktree: wtDir, head: headSha, base: baseSha },
+      });
+      seedPair(store, 'proj', 'tsk_async_second', {
+        status: 'done',
+        title: 'Second pair dismissed during git check',
+        brainAcceptedAt: Date.now(),
+      });
+
+      let cycle2Started = false;
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('Previous cycle audit scope')) cycle2Started = true;
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = ['tsk_async_wt', 'tsk_async_second'];
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'dismiss during in-flight async git check',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+
+      const waitGate = Date.now();
+      while (Date.now() - waitGate < 3000 && !releaseAncestorCheck) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(releaseAncestorCheck).not.toBeNull();
+
+      // While async git check is still suspended (and before returning integrated=true), dismiss tsk_async_second!
+      seedPair(store, 'proj', 'tsk_async_second', {
+        status: 'done',
+        title: 'Second pair dismissed during git check',
+        integrationDismissedAt: Date.now(),
+      });
+      // Now let the suspended git check return integrated=true!
+      releaseAncestorCheck!();
+
+      const failed = await waitForStatus(run.id, ['failed'], 3000);
+      expect(failed.error).toContain('pair_integration_dismissed:tsk_async_second');
+      expect(cycle2Started).toBe(false);
     });
 
     it('fails multi-round cycle immediately on non-first-element cancel and integration dismissal without timing out', async () => {
