@@ -3545,9 +3545,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     serverId: string | null;
     nodeId: string | null;
     localBoundServerId: string | null;
+    inlineEpoch: number | null;
+    inlinePrefix: string | null;
     deadlineAt: number;
   } | null>(null);
   const localNodeActivationEpochRef = useRef(0);
+  const inlineMachineIntentEpochRef = useRef(0);
+  const activeInlineMachinePrefixRef = useRef<string | null>(null);
+  const machinePickerOpenRef = useRef(false);
+  machinePickerOpenRef.current = machinePickerOpen;
   const currentTaskPairReferences = () => {
     const snapshot = (window as Window & { __imcodesTaskPairSnapshot?: { serverId?: string } }).__imcodesTaskPairSnapshot;
     return snapshot?.serverId && snapshot.serverId !== serverId ? [] : openTaskPairReferences(snapshot);
@@ -4190,10 +4196,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return copy;
     });
   }, [targetMachineSessionKey]);
+  const invalidateInlineMachineIntent = useCallback(() => {
+    inlineMachineIntentEpochRef.current += 1;
+    activeInlineMachinePrefixRef.current = null;
+    setPendingLocalNodeActivation((prev) => (prev?.mode === 'inline' ? null : prev));
+  }, []);
+  const dismissInlineMachinePicker = useCallback(() => {
+    setMachinePickerOpen(false);
+    setMachineQuery('');
+    invalidateInlineMachineIntent();
+  }, [invalidateInlineMachineIntent]);
   const invalidatePendingLocalNodeActivation = useCallback(() => {
     localNodeActivationEpochRef.current += 1;
+    invalidateInlineMachineIntent();
     setPendingLocalNodeActivation(null);
-  }, []);
+  }, [invalidateInlineMachineIntent]);
   const setCurrentTargetMachine = useCallback((next: { nodeId: string; displayName: string } | null) => {
     invalidatePendingLocalNodeActivation();
     setLocalNodeInstallError(null);
@@ -4211,8 +4228,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     serverId: serverId ?? null,
   };
   useEffect(() => {
+    dismissInlineMachinePicker();
     invalidatePendingLocalNodeActivation();
-  }, [targetMachineSessionKey, currentWindowOrigin, serverId, invalidatePendingLocalNodeActivation]);
+  }, [targetMachineSessionKey, currentWindowOrigin, serverId, dismissInlineMachinePicker, invalidatePendingLocalNodeActivation]);
 
   const resolvedAgentServerName = useMemo(() => {
     const direct = serverName?.trim();
@@ -6040,6 +6058,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [serverId]);
 
   const fillInput = useCallback((text: string) => {
+    dismissInlineMachinePicker();
     if (divRef.current) {
       writeComposerManualText(divRef.current, text);
       focusComposerForTyping({ moveCursorToEnd: true });
@@ -6048,7 +6067,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setHasText(!!text.trim());
     publishComposerText(text);
     syncMobileComposerMetrics();
-  }, [focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+  }, [dismissInlineMachinePicker, focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
 
   const selectQuickSuggestion = (value: string) => {
     const activeHistory = getNavigableHistory(
@@ -6084,6 +6103,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const appendToInput = (paths: string[]) => {
     if (!paths.length) return;
     closeQuickSuggestions();
+    dismissInlineMachinePicker();
     const suffix = paths.join(' ');
     let nextText = suffix;
     if (divRef.current) {
@@ -6106,6 +6126,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
    * `@别名` category.
    */
   const insertAliasMarker = useCallback((name: string) => {
+    invalidateInlineMachineIntent();
     const el = divRef.current;
     if (el) {
       const current = readComposerElementText(el);
@@ -6121,7 +6142,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
-  }, [focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
+  }, [focusComposerForTyping, invalidateInlineMachineIntent, publishComposerText, syncMobileComposerMetrics]);
 
   const insertTaskPairReference = useCallback((title: string) => {
     const el = divRef.current;
@@ -6194,20 +6215,44 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const isLocalNodeActivationContextValid = useCallback((
     attemptEpoch: number,
-    initiated: { sessionKey: string | null; origin: string; serverId: string | null },
+    initiated: {
+      mode: 'target' | 'inline';
+      sessionKey: string | null;
+      origin: string;
+      serverId: string | null;
+      inlineEpoch: number | null;
+      inlinePrefix: string | null;
+    },
   ): boolean => {
     if (localNodeActivationEpochRef.current !== attemptEpoch) return false;
     const ctx = latestTargetContextRef.current;
-    return (
-      ctx.sessionKey === initiated.sessionKey
-      && ctx.origin === initiated.origin
-      && ctx.serverId === initiated.serverId
-    );
+    if (
+      ctx.sessionKey !== initiated.sessionKey
+      || ctx.origin !== initiated.origin
+      || ctx.serverId !== initiated.serverId
+    ) {
+      return false;
+    }
+    if (initiated.mode === 'inline') {
+      if (initiated.inlineEpoch !== inlineMachineIntentEpochRef.current) return false;
+      if (!machinePickerOpenRef.current) return false;
+      const currentText = divRef.current ? readComposerElementText(divRef.current) : '';
+      if (matchInlineMachineTrigger(currentText) === null) return false;
+      if (stripInlineMachineTrigger(currentText) !== (initiated.inlinePrefix ?? '')) return false;
+    }
+    return true;
   }, []);
 
   const completeLocalNodeActivation = useCallback((
     attemptEpoch: number,
-    initiated: { sessionKey: string | null; origin: string; serverId: string | null },
+    initiated: {
+      mode: 'target' | 'inline';
+      sessionKey: string | null;
+      origin: string;
+      serverId: string | null;
+      inlineEpoch: number | null;
+      inlinePrefix: string | null;
+    },
     mode: 'target' | 'inline',
     matched: { nodeId: string; displayName: string },
   ): boolean => {
@@ -6226,10 +6271,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const handleEnableThisComputer = useCallback(async (mode: 'target' | 'inline') => {
     if (!pcAppLocalNodeBridge?.installThisComputer) return;
+    const currentText = divRef.current ? readComposerElementText(divRef.current) : '';
+    const inlinePrefix = mode === 'inline'
+      ? (machinePickerOpenRef.current && matchInlineMachineTrigger(currentText) !== null
+        ? stripInlineMachineTrigger(currentText)
+        : null)
+      : null;
+    if (mode === 'inline' && inlinePrefix === null) {
+      return;
+    }
+    activeInlineMachinePrefixRef.current = mode === 'inline' ? inlinePrefix : null;
     const initiated = {
+      mode,
       sessionKey: targetMachineSessionKey,
       origin: typeof window !== 'undefined' ? window.location.origin : '',
       serverId: serverId ?? null,
+      inlineEpoch: mode === 'inline' ? inlineMachineIntentEpochRef.current : null,
+      inlinePrefix,
     };
     const attemptEpoch = localNodeActivationEpochRef.current + 1;
     localNodeActivationEpochRef.current = attemptEpoch;
@@ -6237,15 +6295,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setLocalNodeInstallError(null);
     try {
       const res = await pcAppLocalNodeBridge.installThisComputer();
-      if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
-        return;
-      }
+      const ctxNow = latestTargetContextRef.current;
+      const sameServerOrigin = ctxNow.origin === initiated.origin && ctxNow.serverId === initiated.serverId;
       if (!res.ok) {
-        setLocalNodeInstallError(t(`target_machine.error.${res.errorCode}`));
-        refreshLocalNodeStatus();
+        if (isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
+          setLocalNodeInstallError(t(`target_machine.error.${res.errorCode}`));
+        }
+        if (sameServerOrigin) refreshLocalNodeStatus();
         return;
       }
-      refreshLocalNodeStatus();
+      if (sameServerOrigin) refreshLocalNodeStatus();
+      if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
+        // Keep machine inventory current even after the inline draft insert was cancelled.
+        if (sameServerOrigin && localNodeActivationEpochRef.current === attemptEpoch) {
+          void refetchMachines();
+        }
+        return;
+      }
       const refreshed = await refetchMachines();
       if (!isLocalNodeActivationContextValid(attemptEpoch, initiated)) {
         return;
@@ -6268,6 +6334,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         serverId: initiated.serverId,
         nodeId: res.nodeId ?? matched?.nodeId ?? null,
         localBoundServerId: res.localBoundServerId ?? null,
+        inlineEpoch: initiated.inlineEpoch,
+        inlinePrefix: initiated.inlinePrefix,
         deadlineAt: Date.now() + 45_000,
       });
     } catch {
@@ -7620,6 +7688,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       atSelectionSnapshotRef.current = '';
       setAliasPickerOpen(false);
       setAliasQuery('');
+      dismissInlineMachinePicker();
       setQuickSuggestionKind(null);
       setQuickSuggestionQuery('');
       histIdxRef.current = -1;
@@ -7728,7 +7797,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearComposerState();
     }
     return localFailure ? 'rejected' : 'accepted';
-  }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, draftKey, editingQueuedMessageId, effectiveRuntimeType, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, t, taskQuote, transportSendShouldQueue, uploading]);
+  }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, dismissInlineMachinePicker, draftKey, editingQueuedMessageId, effectiveRuntimeType, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, t, taskQuote, transportSendShouldQueue, uploading]);
 
   const handleQueuedMessageEdit = useCallback((entry: { clientMessageId: string; text: string }) => {
     if (!isEditableQueuedEntry(entry)) return;
@@ -7741,6 +7810,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleQueuedMessageDelete = useCallback((entry: { clientMessageId: string; text: string }) => {
     if (!isEditableQueuedEntry(entry)) return;
     if (editingQueuedMessageId === entry.clientMessageId || (!editingQueuedMessageId && getText() === entry.text)) {
+      dismissInlineMachinePicker();
       if (divRef.current) writeComposerManualText(divRef.current, '');
       lastComposerSelectionRef.current = null;
       hasTextRef.current = false;
@@ -10092,8 +10162,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        setMachinePickerOpen(false);
-        setMachineQuery('');
+        dismissInlineMachinePicker();
         return;
       }
       if ((e.key === 'Tab' || e.key === 'Enter') && selectableCount > 0 && inlineMachineSelectableIndices.includes(activeMachineIndex)) {
@@ -11075,6 +11144,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // `execCommand('insertText')` fires a native `input` event; flag it so the
     // inline `;` alias and `^` machine triggers are skipped for this paste-driven
     // input (paste must never open either picker).
+    dismissInlineMachinePicker();
     aliasPasteSuppressRef.current = true;
     machinePasteSuppressRef.current = true;
     cloudDocPasteSuppressRef.current = true;
@@ -14388,8 +14458,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 setAtQuery('');
                 setAliasPickerOpen(false);
                 setAliasQuery('');
-                setMachinePickerOpen(false);
-                setMachineQuery('');
+                dismissInlineMachinePicker();
                 setTaskPairPickerOpen(false);
                 setTaskPairQuery('');
                 closeQuickSuggestions();
@@ -14529,12 +14598,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   ? null
                   : matchInlineMachineTrigger(text);
                 if (machineTrigger !== null) {
+                  if (
+                    activeInlineMachinePrefixRef.current !== null
+                    && stripInlineMachineTrigger(text) !== activeInlineMachinePrefixRef.current
+                  ) {
+                    invalidateInlineMachineIntent();
+                  }
                   setMachineQuery(machineTrigger);
                   setMachineHighlightIdx(0);
                   setMachinePickerOpen(true);
-                } else if (machinePickerOpen) {
-                  setMachinePickerOpen(false);
-                  setMachineQuery('');
+                } else if (machinePickerOpen || activeInlineMachinePrefixRef.current !== null) {
+                  dismissInlineMachinePicker();
                 }
 
                 const taskPairTrigger = inputIsComposing ? null : matchTaskPairReferenceTrigger(text);

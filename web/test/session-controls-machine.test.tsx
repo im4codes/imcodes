@@ -793,4 +793,283 @@ describe('Target Machine button & pinned entries', () => {
     expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).toContain('Mine Box');
     expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).not.toContain('Late Local PC');
   });
+
+  it('does not insert a machine into a new draft when inline ^ picker is closed with Escape, trigger disappears, or draft is sent while activation is pending', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const selfOnlineMachine: MachineListItem = {
+      serverId: 'srv-self',
+      nodeId: '1000000099',
+      refName: 'this-pc',
+      displayName: 'Late Local PC',
+      os: 'darwin',
+      online: true,
+      execEnabled: true,
+    };
+    let resolveInstall!: (v: { ok: true; nodeId: string; localBoundServerId: string }) => void;
+    const installThisComputer = vi.fn(() => new Promise<{ ok: true; nodeId: string; localBoundServerId: string }>((resolve) => {
+      resolveInstall = resolve;
+    }));
+    let installedState = false;
+    let onLocalNodeChanged: ((next: {
+      currentOrigin: string;
+      nodeId: string | null;
+      identityServerOrigin: string | null;
+      boundToDifferentServer: boolean;
+      localBoundServerId: string | null;
+      canInstallThisComputer: boolean;
+      installing: boolean;
+    }) => void) | null = null;
+    const makeLocalStatus = (installed: boolean) => ({
+      currentOrigin: 'https://im.example',
+      nodeId: installed ? '1000000099' : null,
+      identityServerOrigin: installed ? 'https://im.example' : null,
+      boundToDifferentServer: false,
+      localBoundServerId: 'srv-agent-other',
+      canInstallThisComputer: !installed,
+      installing: false,
+    });
+    const getStatus = vi.fn(async () => makeLocalStatus(installedState));
+    activeMachines = [...groupedMachines, selfOnlineMachine];
+    refetchMachinesSpy = vi.fn(async () => activeMachines);
+
+    (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localNode: {
+        getStatus,
+        installThisComputer,
+        onChanged: (cb: NonNullable<typeof onLocalNodeChanged>) => {
+          onLocalNodeChanged = cb;
+          return () => {
+            if (onLocalNodeChanged === cb) onLocalNodeChanged = null;
+          };
+        },
+      },
+    };
+
+    const { container, editor, ws } = renderControls({
+      activeSession: { name: 'deck_inline_cancel', runtimeType: 'transport', agentType: 'claude-code' },
+      serverId: 'srv-1',
+      serverName: 'Remote Agent',
+    });
+    await waitFor(() => expect(getStatus).toHaveBeenCalled());
+    await Promise.resolve();
+
+    const resetUninstalled = async () => {
+      installedState = false;
+      onLocalNodeChanged?.(makeLocalStatus(false));
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    // Case A: Escape closes inline ^ picker while installThisComputer is in flight, then user types a new draft.
+    execCommandMock.mockClear();
+    editor.focus();
+    typeInto(editor, 'old ^');
+    const enableA = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controls-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.mouseDown(enableA);
+    expect(installThisComputer).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(editor, { key: 'Escape' });
+    expect(container.querySelector('.controls-machine-picker')).toBeNull();
+
+    typeInto(editor, 'new draft');
+    expect(editor.textContent).toBe('new draft');
+
+    installedState = true;
+    resolveInstall({ ok: true, nodeId: '1000000099', localBoundServerId: 'srv-self' });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(execCommandMock).not.toHaveBeenCalled();
+    expect(editor.textContent).toBe('new draft');
+    // System install completion still refreshed status & machine inventory without touching the draft.
+    expect(getStatus.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(refetchMachinesSpy).toHaveBeenCalled();
+
+    // Case A2: Even if user re-opens a fresh ^ after Escape before install resolves, cancelled inline activation cannot hijack the new ^ draft.
+    await resetUninstalled();
+    activeMachines = [...groupedMachines];
+    typeInto(editor, '');
+    typeInto(editor, 'draft1 ^');
+    const enableA2 = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controls-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.mouseDown(enableA2);
+    expect(installThisComputer).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(editor, { key: 'Escape' });
+    typeInto(editor, 'draft2 ^');
+    expect(container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+    activeMachines = [...groupedMachines, selfOnlineMachine];
+    installedState = true;
+    resolveInstall({ ok: true, nodeId: '1000000099', localBoundServerId: 'srv-self' });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(execCommandMock).not.toHaveBeenCalled();
+    expect(editor.textContent).toBe('draft2 ^');
+
+    // Case B: While waiting online (online === false -> waiting_online), backspacing removes ^ -> new draft ^ stays clean when node later comes online.
+    await resetUninstalled();
+    const offlineSelf: MachineListItem = { ...selfOnlineMachine, online: false };
+    activeMachines = [...groupedMachines, offlineSelf];
+    refetchMachinesSpy = vi.fn(async () => activeMachines);
+    installThisComputer.mockImplementationOnce(async () => {
+      installedState = true;
+      return { ok: true as const, nodeId: '1000000099', localBoundServerId: 'srv-self' };
+    });
+
+    typeInto(editor, '');
+    typeInto(editor, 'check ^');
+    const enableB = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controls-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.mouseDown(enableB);
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="target-machine-waiting-online"]')).toBeTruthy();
+    });
+
+    // User erases ^ trigger, then starts another ^ draft.
+    typeInto(editor, 'check ');
+    expect(container.querySelector('.controls-machine-picker')).toBeNull();
+    typeInto(editor, 'fresh ^');
+
+    activeMachines = [...groupedMachines, selfOnlineMachine];
+    await vi.advanceTimersByTimeAsync(1300);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(execCommandMock).not.toHaveBeenCalled();
+    expect(editor.textContent).toBe('fresh ^');
+
+    // Case C: Sending the draft clears pending inline intent while install is in flight.
+    await resetUninstalled();
+    activeMachines = [...groupedMachines, selfOnlineMachine];
+    installThisComputer.mockImplementationOnce(() => new Promise<{ ok: true; nodeId: string; localBoundServerId: string }>((resolve) => {
+      resolveInstall = resolve;
+    }));
+    typeInto(editor, '');
+    typeInto(editor, 'send me ^');
+    const enableC = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controls-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.mouseDown(enableC);
+    const sendBtn = container.querySelector('.controls > .btn-primary, .controls-composer-trailing-actions .btn-primary, .btn-send') as HTMLButtonElement;
+    expect(sendBtn).toBeTruthy();
+    fireEvent.click(sendBtn);
+    await waitFor(() => expect(ws.sendSessionCommandUrgent).toHaveBeenCalled());
+    typeInto(editor, 'after send ^');
+    installedState = true;
+    resolveInstall({ ok: true, nodeId: '1000000099', localBoundServerId: 'srv-self' });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(execCommandMock).not.toHaveBeenCalled();
+    expect(editor.textContent).toBe('after send ^');
+
+    // Case D: Target Machine menu enable preserves waiting_online and auto-lock across composer edits/Escape.
+    await resetUninstalled();
+    activeMachines = [...groupedMachines, offlineSelf];
+    installThisComputer.mockImplementationOnce(async () => {
+      installedState = true;
+      return { ok: true as const, nodeId: '1000000099', localBoundServerId: 'srv-self' };
+    });
+    fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]')!);
+    const targetEnable = await waitFor(() => {
+      const el = document.querySelector('[data-testid="target-machine-pinned-this_computer"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    fireEvent.click(targetEnable);
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="target-machine-waiting-online"]')).toBeTruthy();
+    });
+
+    // Edit & Escape in composer while Target Machine activation is waiting -> Target Machine still auto-locks on online!
+    typeInto(editor, 'composer edit while target waiting');
+    fireEvent.keyDown(editor, { key: 'Escape' });
+    activeMachines = [...groupedMachines, selfOnlineMachine];
+    await vi.advanceTimersByTimeAsync(1300);
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).toContain('Late Local PC');
+    });
+    expect(execCommandMock).not.toHaveBeenCalled();
+  });
+
+  it('inserts newly enabled local machine into the active ^ draft when the original ^ trigger remains intact', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const selfOnlineMachine: MachineListItem = {
+      serverId: 'srv-self',
+      nodeId: '1000000099',
+      refName: 'this-pc',
+      displayName: 'Late Local PC',
+      os: 'darwin',
+      online: true,
+      execEnabled: true,
+    };
+    const selfOfflineMachine: MachineListItem = { ...selfOnlineMachine, online: false };
+    let resolveInstall!: (v: { ok: true; nodeId: string; localBoundServerId: string }) => void;
+    const installThisComputer = vi.fn(() => new Promise<{ ok: true; nodeId: string; localBoundServerId: string }>((resolve) => {
+      resolveInstall = resolve;
+    }));
+    activeMachines = [...groupedMachines, selfOfflineMachine];
+    refetchMachinesSpy = vi.fn(async () => activeMachines);
+
+    (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localNode: {
+        getStatus: vi.fn(async () => ({
+          currentOrigin: 'https://im.example',
+          nodeId: null,
+          identityServerOrigin: null,
+          boundToDifferentServer: false,
+          localBoundServerId: 'srv-agent-other',
+          canInstallThisComputer: true,
+          installing: false,
+        })),
+        installThisComputer,
+        onChanged: () => () => {},
+      },
+    };
+
+    const { container, editor } = renderControls({
+      activeSession: { name: 'deck_inline_positive', runtimeType: 'transport', agentType: 'claude-code' },
+      serverId: 'srv-1',
+      serverName: 'Remote Agent',
+    });
+
+    execCommandMock.mockClear();
+    editor.focus();
+    typeInto(editor, 'deploy on ^th');
+    const enableBtn = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controls-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.mouseDown(enableBtn);
+    resolveInstall({ ok: true, nodeId: '1000000099', localBoundServerId: 'srv-self' });
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="target-machine-waiting-online"]')).toBeTruthy();
+    });
+
+    // Bring node online while original `deploy on ^th` trigger is still open -> inserts into that draft cleanly.
+    activeMachines = [...groupedMachines, selfOnlineMachine];
+    await vi.advanceTimersByTimeAsync(1300);
+    await waitFor(() => {
+      expect(execCommandMock).toHaveBeenCalledWith('insertText', false, '^^(1000000099)-(Late Local PC)');
+    });
+    expect(container.querySelector('.controls-machine-picker')).toBeNull();
+    // Target Machine selector itself stays on Agent (not locked).
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).not.toContain('Late Local PC');
+  });
 });
