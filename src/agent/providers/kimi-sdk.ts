@@ -99,6 +99,7 @@ import { acpPlanEntriesToInput } from './acp-plan.js';
 import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
   isSessionControlCommandText,
+  isSlashControlCommandText,
 } from '../../../shared/session-control-commands.js';
 import type {
   TransportProvider,
@@ -3238,7 +3239,7 @@ export class KimiSdkProvider implements TransportProvider {
         ),
       );
       payload = rematerializeOutboundPayload(payload);
-      const isSlashControl = payload.userMessage?.trim().startsWith('/') === true;
+      const isSlashControl = isSlashControlCommandText(payload.userMessage);
       const latestSessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
       const includeSessionSystemText = isSlashControl || deliveredViaMeta
         ? false

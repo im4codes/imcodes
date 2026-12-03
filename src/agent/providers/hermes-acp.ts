@@ -39,7 +39,7 @@ import {
   type HermesPresetRouteSnapshot,
 } from '../../../shared/hermes-agent.js';
 import type { ProviderActiveWorkSnapshot } from '../../../shared/session-activity-types.js';
-import { isSessionCompactCommandText } from '../../../shared/session-control-commands.js';
+import { isSessionCompactCommandText, isSlashControlCommandText } from '../../../shared/session-control-commands.js';
 import { SESSION_MODEL_APPLIED, type SessionModelApplied } from '../../../shared/session-model-control.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import { execFileOffMain } from '../../util/exec-helper.js';
@@ -1138,7 +1138,7 @@ export class HermesAcpProvider extends KimiSdkProvider {
             }
             const turnPayload = routeId ? this.activeTurnPayloads.get(routeId) : undefined;
             const rebuilder = turnPayload ? getTurnPayloadSystemPromptRebuilder(turnPayload) : undefined;
-            const isSlashControl = turnPayload?.userMessage?.trim().startsWith('/') === true;
+            const isSlashControl = isSlashControlCommandText(turnPayload?.userMessage);
             if (rebuilder && turnPayload && !isSlashControl && Array.isArray(params?.prompt) && params.prompt[0]?.type === 'text') {
               const rebuiltPayload = rebuilder.rematerializeOutbound(committedSystemPrompt);
               if (rebuiltPayload !== turnPayload) {

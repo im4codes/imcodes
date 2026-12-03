@@ -1960,9 +1960,38 @@ rl.on('line', (line) => {
       })).toBe('sent');
       await vi.waitFor(() => expect(completed).toHaveLength(2), { timeout: 5000 });
       expect(runtime.pendingEntries).toEqual([]);
+
+      expect(runtime.send('/www/ztx-new/secrets/admin-credentials.json 下载到本机', 'bg-unix-path-1', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      })).toBe('sent');
+      await vi.waitFor(() => expect(completed).toHaveLength(3), { timeout: 5000 });
+      expect(runtime.pendingEntries).toEqual([]);
     } finally {
       await runtime.kill();
     }
+  });
+
+  it('preserves system prompt injection on idle Unix-path turns while keeping real slash commands raw', async () => {
+    const { provider, requests } = await setup();
+    const id = await route(provider, 'deck_test_agy_unix_path_system_prompt');
+    const completed: Array<{ content: string }> = [];
+    provider.onComplete((_sid, msg) => completed.push({ content: msg.content }));
+
+    const contract = 'AGY UNIX PATH SYSTEM CONTRACT';
+    const pathPayload = normalizeProviderPayload('/www/ztx-new/secrets/admin-credentials.json 下载到本机');
+    pathPayload.sessionSystemText = contract;
+    await provider.send(id, pathPayload);
+    await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 5000 });
+
+    const helpPayload = normalizeProviderPayload('/help');
+    helpPayload.sessionSystemText = contract;
+    await provider.send(id, helpPayload);
+    await vi.waitFor(() => expect(completed).toHaveLength(2), { timeout: 5000 });
+
+    const prompts = (await requests()).filter((r) => r.method === 'session/prompt');
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0].params.prompt[0].text).toContain(contract);
+    expect(prompts[1].params.prompt[0].text).toBe('/help');
   });
 
   it('clears provisional ACP tools on useAgyNativeOutput and ignores status-less late tool_call_update when idle', async () => {

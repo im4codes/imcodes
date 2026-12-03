@@ -2042,13 +2042,76 @@ afterEach(() => {
       />,
     );
     const input = screen.getByRole('textbox') as HTMLDivElement;
+    for (const cmd of ['/compact', '/clear', '/handoff', '/help', '/model gpt-5.4', '/fast on']) {
+      input.textContent = cmd;
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+    }
+
+    const payloads = gatherSendCalls(ws);
+    expect(payloads).toHaveLength(6);
+    for (const [idx, cmd] of ['/compact', '/clear', '/handoff', '/help', '/model gpt-5.4', '/fast on'].entries()) {
+      expect(payloads[idx]).toMatchObject({ sessionName: 'transport-command', text: cmd });
+      expect(payloads[idx]).not.toHaveProperty('deliveryMode');
+    }
+  });
+
+  it('applies composer append mode to messages starting with Unix file paths', () => {
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeTransportSession({ name: 'transport-path-append', state: 'streaming' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    const samples = [
+      '/www/ztx-new/secrets/admin-credentials.json 下载到本机',
+      '/tmp/test.log check',
+      '/foo.json inspect',
+      '//unc/path read',
+    ];
+    for (const text of samples) {
+      input.textContent = text;
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+    }
+
+    const payloads = gatherSendCalls(ws);
+    expect(payloads).toHaveLength(samples.length);
+    for (const [idx, text] of samples.entries()) {
+      expect(payloads[idx]).toMatchObject({
+        sessionName: 'transport-path-append',
+        text,
+        deliveryMode: 'append',
+      });
+    }
+  });
+
+  it('shows optimistic queue entry in Queue mode for Unix paths while still skipping slash commands', async () => {
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeTransportSession({ name: 'transport-path-queue', state: 'streaming' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', {
+      name: 'Append: Add to the current reply at the next safe boundary',
+    }));
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    input.textContent = '/www/ztx-new/secrets/admin-credentials.json 下载到本机';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByText('/www/ztx-new/secrets/admin-credentials.json 下载到本机')).toBeTruthy();
+
     input.textContent = '/compact';
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Enter' });
-
-    const payload = gatherSendCalls(ws)[0];
-    expect(payload).toMatchObject({ sessionName: 'transport-command', text: '/compact' });
-    expect(payload).not.toHaveProperty('deliveryMode');
+    expect(screen.queryByText('/compact')).toBeNull();
   });
 
   it('generates a distinct commandId for each send', () => {

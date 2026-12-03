@@ -34,7 +34,7 @@ import {
   type MemoryMcpProviderStatusView,
 } from '../../../shared/memory-ws.js';
 import { NATIVE_AGENT_ADMISSION_MODES } from '../../../shared/native-collaboration-policy.js';
-import { isSessionControlCommandText } from '../../../shared/session-control-commands.js';
+import { isSessionControlCommandText, isSlashControlCommandText } from '../../../shared/session-control-commands.js';
 import { SESSION_MODEL_APPLIED, type SessionModelApplied } from '../../../shared/session-model-control.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import {
@@ -1117,7 +1117,7 @@ export class CursorAcpProvider implements TransportProvider {
     const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
     const sessionContractKey = sessionSystemContractKey(sessionSystemText);
     const trimmedUserMsg = payload.userMessage?.trim() ?? '';
-    const isSlashControl = trimmedUserMsg.startsWith('/');
+    const isSlashControl = isSlashControlCommandText(trimmedUserMsg);
     const compactControl = isSessionControlCommandText(payload.userMessage, 'compact');
     const includeSessionSystemText = isSlashControl
       ? false

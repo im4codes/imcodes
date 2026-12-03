@@ -7,6 +7,7 @@ import {
   isSessionHandoffCommandText,
   isSessionModelSwitchCommandText,
   isSessionControlCommandText,
+  isSlashControlCommandText,
   SESSION_CONTROL_TIMELINE_REASON_USER_COMPACT,
   SESSION_CONTROL_TIMELINE_STATE_COMPACTING,
   SESSION_CONTROL_TIMELINE_REASON_USER_CANCEL,
@@ -123,5 +124,52 @@ describe('session control command abstraction', () => {
     expect(isSessionModelSwitchCommandText('/model')).toBe(false);
     expect(isSessionModelSwitchCommandText('/modelfoo')).toBe(false);
     expect(isSessionModelSwitchCommandText('Please run /model gpt-5.4')).toBe(false);
+  });
+
+  it('distinguishes real slash control commands from Unix paths and malformed tokens', () => {
+    for (const cmd of [
+      '/compact',
+      '  /clear  ',
+      '/handoff',
+      '/stop',
+      '/model gpt-5.4',
+      '/thinking high',
+      '/effort medium',
+      '/fast on',
+      '/help',
+      '/status',
+      '/cost',
+      '/usage',
+      '/tools',
+      '/context',
+      '/steer fix bug',
+      '/queue',
+      '/approval',
+      '/resume abc',
+      '/restart',
+      '/opsx:propose change',
+    ]) {
+      expect(isSlashControlCommandText(cmd), cmd).toBe(true);
+    }
+
+    for (const nonCmd of [
+      '/www/ztx-new/secrets/admin-credentials.json 下载到本机',
+      '  /tmp/test.log check',
+      '/etc/hosts',
+      '/home/k/foo',
+      '/a/b',
+      '/foo.json',
+      '/.env',
+      '//unc/path',
+      '/',
+      '/123',
+      'please /stop after this',
+      '',
+      '   ',
+      null,
+      undefined,
+    ]) {
+      expect(isSlashControlCommandText(nonCmd), String(nonCmd)).toBe(false);
+    }
   });
 });

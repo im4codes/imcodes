@@ -540,6 +540,7 @@ import {
   getSessionControlTimelineFeedbackById,
   isDaemonHandledSessionControlSend,
   isSessionControlCommandText,
+  isSlashControlCommandText,
   shouldHideTimelineUserMessageForSessionControl,
   shouldResetProcessPreferenceContextForSessionControl,
 } from '../../shared/session-control-commands.js';
@@ -990,7 +991,7 @@ async function waitForSelectedSessionSends(
 
 function isEligibleSupervisionTaskText(text: string): boolean {
   const trimmed = text.trim();
-  return trimmed.length > 0 && !trimmed.startsWith('/');
+  return trimmed.length > 0 && !isSlashControlCommandText(trimmed);
 }
 
 function readBooleanEnv(value: string | undefined): boolean | undefined {
@@ -1063,7 +1064,7 @@ function prepareProcessPreferenceProviderText(input: {
   const context = input.preferenceContext.trim();
   if (!context) return input.providerText;
   const trimmedText = input.providerText.trim();
-  if (trimmedText.startsWith('/')) {
+  if (isSlashControlCommandText(trimmedText)) {
     if (shouldResetProcessPreferenceContextForSessionControl(trimmedText)) {
       processPreferenceContextSignatures.delete(input.sessionName);
     }
@@ -17562,7 +17563,7 @@ async function prependLocalMemory(
 }> {
   const query = prompt.slice(0, 200);
   let summaryReservation: SummarySyncReservation | undefined;
-  if (prompt.trim().startsWith('/')) {
+  if (isSlashControlCommandText(prompt)) {
     return {
       text: prompt,
       timelinePayload: buildMemoryContextStatusPayload(query, 'skipped_control_message'),

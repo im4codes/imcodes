@@ -225,11 +225,21 @@ describe('agent delegation shared contract', () => {
   });
 
   it('detects unsupported slash controls before delegation dispatch', () => {
-    for (const text of ['/stop', '/model gpt-5.2', '/thinking high', '/effort medium', '/clear', '/compact', '/resume abc', '/restart']) {
-      expect(isDelegationUnsupportedControlText(text)).toBe(true);
+    for (const text of ['/stop', '/model gpt-5.2', '/thinking high', '/effort medium', '/fast on', '/fast off', '/clear', '/compact', '/handoff', '/resume abc', '/restart']) {
+      expect(isDelegationUnsupportedControlText(text), text).toBe(true);
     }
-    expect(isDelegationUnsupportedControlText('please /stop after this')).toBe(false);
-    expect(isDelegationUnsupportedControlText('normal task')).toBe(false);
+    for (const nonControl of [
+      'please /stop after this',
+      'normal task',
+      '/www/ztx-new/secrets/admin-credentials.json 下载到本机',
+      '/stop/server.sh run it',
+      '/clear/cache.txt inspect',
+      '/compact/report.md summarize',
+      '/handoff/notes.md read',
+      '/resume/cv.pdf check',
+    ]) {
+      expect(isDelegationUnsupportedControlText(nonControl), nonControl).toBe(false);
+    }
   });
 
   it('exports stable delegation error codes and union values', () => {

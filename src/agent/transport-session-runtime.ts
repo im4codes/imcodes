@@ -46,6 +46,7 @@ import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
   SESSION_COMPACT_COMMAND,
   isSessionCompactCommandText,
+  isSlashControlCommandText,
   shouldResetTransportPreferenceContextForSessionControl,
 } from '../../shared/session-control-commands.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
@@ -613,7 +614,7 @@ function sameDelegationNotification(
 }
 
 function isTransportSlashControl(message: string | undefined): boolean {
-  return message?.trim().startsWith('/') === true;
+  return isSlashControlCommandText(message);
 }
 
 /**
@@ -7123,7 +7124,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     const seen = new Set<string>();
     const parts: string[] = [];
     let lastSupervisionContractBlock: string | undefined;
-    const isControlMessage = userMessage?.trim().startsWith('/') === true;
+    const isControlMessage = isSlashControlCommandText(userMessage);
     if (userMessage && shouldResetTransportPreferenceContextForSessionControl(userMessage)) {
       // The compact control command must stay raw, and the next real turn
       // should re-seed stable preferences because the provider may have
@@ -8263,7 +8264,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       logger.debug({ sessionKey: this.sessionKey }, 'transport message recall skipped: empty message');
       return { artifact: null };
     }
-    if (trimmed.startsWith('/')) {
+    if (isSlashControlCommandText(trimmed)) {
       logger.debug({ sessionKey: this.sessionKey }, 'transport message recall skipped: control message');
       return {
         artifact: null,

@@ -23,6 +23,7 @@ import {
 import { persistSessionRecord } from '../agent/session-manager.js';
 import { getTransportRuntime } from '../agent/session-manager.js';
 import { getSession, listSessions, upsertSession, type SessionRecord } from '../store/session-store.js';
+import { isSlashControlCommandText } from '../../shared/session-control-commands.js';
 import type { TimelineEvent } from './timeline-event.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import { PeerAuditBaselineTracker, type CompletedAuditBaseline, type PeerAuditWorkState } from './peer-audit-baseline.js';
@@ -204,7 +205,7 @@ export class PeerAuditService {
     }
     if (event.type === 'user.message') {
       const text = typeof payload.text === 'string' ? payload.text.trim() : '';
-      if (!text || text.startsWith('/') || payload.automation === true || payload.memoryExcluded === true) return;
+      if (!text || isSlashControlCommandText(text) || payload.automation === true || payload.memoryExcluded === true) return;
       const record = getSession(event.sessionId);
       if (!record?.sessionInstanceId || !record.runtimeEpoch) return;
       const taskCommandId = typeof payload.clientMessageId === 'string' && payload.clientMessageId.trim()

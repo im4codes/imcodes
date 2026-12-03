@@ -53,6 +53,7 @@ import { parseAskQuestionAnswers, type AskQuestionItem } from '../../../shared/a
 import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
   isSessionControlCommandText,
+  isSlashControlCommandText,
 } from '../../../shared/session-control-commands.js';
 import {
   PI_ASSISTANT_EVENT,
@@ -491,7 +492,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       await this.compactSession(state);
       return;
     }
-    const isSlashControl = payload.userMessage?.trim().startsWith('/') === true;
+    const isSlashControl = isSlashControlCommandText(payload.userMessage);
     const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
     const includeSessionSystemText = !isSlashControl && !!sessionSystemText && state.sessionSystemTextInjected !== sessionSystemText;
     const message = isSlashControl

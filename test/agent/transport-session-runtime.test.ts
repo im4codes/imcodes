@@ -1305,4 +1305,91 @@ describe('Pair pause during asynchronous pre-provider assembly', () => {
       await runtime.kill();
     }
   });
+
+  it('preserves system prompt, preferences, and semantic memory recall for Unix-path prompts while still skipping them for slash controls', async () => {
+    searchLocalMemorySemanticMock.mockResolvedValue({
+      items: [{
+        id: 'unix-path-hit',
+        type: 'processed',
+        projectId: 'github-im4codes/im4codes/imcodes',
+        scope: 'personal',
+        projectionClass: 'recent_summary',
+        summary: 'Use scp when downloading server credentials cleanly',
+        relevanceScore: 0.92,
+        createdAt: 100,
+      }],
+      stats: {
+        totalRecords: 1,
+        matchedRecords: 1,
+        recentSummaryCount: 1,
+        durableCandidateCount: 0,
+        projectCount: 1,
+        stagedEventCount: 0,
+        dirtyTargetCount: 0,
+        pendingJobCount: 0,
+      },
+    } satisfies MemorySearchResult);
+
+    let onCompleteCb: ((sid: string, msg: AgentMessage) => void) | undefined;
+    const provider = makeProvider();
+    provider.onComplete = (cb) => {
+      onCompleteCb = cb;
+      return () => undefined;
+    };
+    const runtime = new TransportSessionRuntime(provider, 'deck_unix_path_recall');
+    runtime.setContextBootstrapResolver(async () => ({
+      namespace: { scope: 'personal', projectId: 'github-im4codes/im4codes/imcodes' },
+      diagnostics: ['namespace:explicit'],
+      localProcessedFreshness: 'fresh',
+    }));
+    await runtime.initialize({
+      sessionKey: 'deck_unix_path_recall',
+      sessionName: 'deck_unix_path_recall',
+      systemPrompt: 'Custom Brain system prompt',
+    });
+
+    try {
+      searchLocalMemorySemanticMock.mockClear();
+      const unixPathMsg = '/www/ztx-new/secrets/admin-credentials.json 下载到本机';
+      runtime.send(unixPathMsg, 'unix-path-recall-1', 'Extra turn guidance');
+      await waitForProviderSend(provider);
+      expect(searchLocalMemorySemanticMock).toHaveBeenCalledTimes(1);
+      expect(provider.send).toHaveBeenNthCalledWith(
+        1,
+        'provider-session-1',
+        expect.objectContaining({
+          userMessage: unixPathMsg,
+          systemPrompt: expect.stringContaining('Custom Brain system prompt'),
+          memoryRecall: expect.objectContaining({
+            items: [expect.objectContaining({ id: 'unix-path-hit' })],
+          }),
+        }),
+      );
+      expect((provider.send as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]?.systemPrompt).toContain('Extra turn guidance');
+      onCompleteCb?.('provider-session-1', {
+        id: 'resp-1',
+        sessionId: 'provider-session-1',
+        kind: 'text',
+        role: 'assistant',
+        content: 'done',
+        timestamp: Date.now(),
+        status: 'complete',
+      });
+
+      searchLocalMemorySemanticMock.mockClear();
+      runtime.send('/help', 'ctrl-help-1', 'Extra turn guidance');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      expect(searchLocalMemorySemanticMock).not.toHaveBeenCalled();
+      expect(provider.send).toHaveBeenNthCalledWith(
+        2,
+        'provider-session-1',
+        expect.objectContaining({
+          userMessage: '/help',
+          assembledMessage: '/help',
+        }),
+      );
+    } finally {
+      await runtime.kill();
+    }
+  });
 });

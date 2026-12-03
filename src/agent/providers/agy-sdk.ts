@@ -28,6 +28,7 @@ import type { AgentMessage, MessageDelta, ToolCallEvent } from '../../../shared/
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import { NATIVE_AGENT_ADMISSION_MODES } from '../../../shared/native-collaboration-policy.js';
+import { isSlashControlCommandText } from '../../../shared/session-control-commands.js';
 import {
   AGY_CLI_BINARY,
   AGY_CLI_FLAG,
@@ -394,7 +395,7 @@ export class AgySdkProvider implements TransportProvider {
     }
     const normalized = normalizeProviderPayload(payload, attachments, extraSystemPrompt);
     const willRestart = !state.child || state.child.killed || state.child.exitCode !== null || state.childModel !== state.model;
-    const isSlashControl = normalized.userMessage?.trim().startsWith('/') === true;
+    const isSlashControl = isSlashControlCommandText(normalized.userMessage);
     const preCheckSystemText = getProviderSystemTextParts(normalized).sessionSystemText;
     const preCheckIncludeSession = !isSlashControl && shouldInjectSessionSystemContract(willRestart ? undefined : state.sessionSystemTextInjected, preCheckSystemText);
     const preCheckPrompt = isSlashControl

@@ -1,5 +1,5 @@
 import { CHAT_MESSAGE_ORIGINS } from '../../shared/chat-message-origin.js';
-import { SESSION_CANCEL_IDLE_DECISION_REASON } from '../../shared/session-control-commands.js';
+import { SESSION_CANCEL_IDLE_DECISION_REASON, isSlashControlCommandText } from '../../shared/session-control-commands.js';
 import { isPairsEngineProject, isPairsEngineSession, isSessionCoveredByPairHeartbeat, isTaskPairEngineActive } from './task-pairs/engine.js';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -2441,7 +2441,7 @@ class SupervisionAutomation {
           if (latestAssistant) barrierAfterLatest = 'handled';
           continue;
         }
-        if (!automation && !queueAppended && text && !text.startsWith('/')) {
+        if (!automation && !queueAppended && text && !isSlashControlCommandText(text)) {
           this.recoverySuppressedUntilNextUser.delete(sessionName);
           // A bare continue is a control-only resume signal in both the live
           // path and durable recovery. It may lift STOP suppression, but it
@@ -4024,7 +4024,7 @@ class SupervisionAutomation {
         this.emitStatus(activeRun.sessionName, 'supervision_audit_waiting', SUPERVISION_AUDIT_WAITING_LABEL);
         this.emitAutomationNote(activeRun.sessionName, 'Auto: the delegated audit reply arrived; waiting for this session to produce the final PASS/REWORK judgment.', 'supervision-audit-reply-received');
       }
-      if (!automation && !queueAppended && !delegatedReply && !delegationCompletionNotification && text && !text.startsWith('/')) {
+      if (!automation && !queueAppended && !delegatedReply && !delegationCompletionNotification && text && !isSlashControlCommandText(text)) {
         const liveSnapshot = extractSessionSupervisionSnapshot(getSession(event.sessionId)?.transportConfig ?? null);
         if (isAutomaticSupervisionEnabled(liveSnapshot)) {
           const resumedFromNeedsInput = this.heartbeatPausedForNeedsInput.delete(event.sessionId);

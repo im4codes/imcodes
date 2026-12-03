@@ -43,6 +43,7 @@ import {
 } from '../../../shared/agent-delegation.js';
 import type { AgentMessage, MessageDelta } from '../../../shared/agent-message.js';
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
+import { isSlashControlCommandText } from '../../../shared/session-control-commands.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import {
   MEMORY_MCP_PROVIDER_STATUS_REASON,
@@ -740,7 +741,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
     state.currentText = '';
 
     const normalized = normalizeProviderPayload(payload, attachments, extraSystemPrompt);
-    const isSlashControl = normalized.userMessage?.trim().startsWith('/') === true;
+    const isSlashControl = isSlashControlCommandText(normalized.userMessage);
     const sessionSystemText = getProviderSystemTextParts(normalized).sessionSystemText;
     const sessionContractKey = sessionSystemContractKey(sessionSystemText);
     const includeSessionSystemText = !isSlashControl && shouldInjectSessionSystemContract(

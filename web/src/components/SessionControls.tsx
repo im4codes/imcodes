@@ -242,7 +242,11 @@ import {
   evaluateAutomaticSupervisionEnablement,
 } from '@shared/supervision-config.js';
 import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
-import { SESSION_MODEL_COMMAND, shouldHideOptimisticUserMessageForSessionControl } from '@shared/session-control-commands.js';
+import {
+  SESSION_MODEL_COMMAND,
+  isSlashControlCommandText,
+  shouldHideOptimisticUserMessageForSessionControl,
+} from '@shared/session-control-commands.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
 import type { SharedActorEnvelope } from '@shared/tab-sharing.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
@@ -7040,7 +7044,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       && directAppendMode
       && !isP2pSend
       && !isDelegationSend
-      && !payload.text.trim().startsWith('/');
+      && !isSlashControlCommandText(payload.text);
     const effectiveSendExtra = directAppendRequested
       ? { ...payload.extra, deliveryMode: SESSION_SEND_DELIVERY_MODES.APPEND }
       : payload.extra;
@@ -7132,7 +7136,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       && !directAppendRequested
       && !isP2pSend
       && !isDelegationSend
-      && !payload.text.trim().startsWith('/');
+      && !isSlashControlCommandText(payload.text);
     if (shouldShowAsQueued) {
       const queuedAtMs = Date.now();
       setOptimisticQueuedEntries((prev) => {
