@@ -2483,5 +2483,7 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-3\s*\{[^}]*padding-right:\s*118px/);
     expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
     expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn\.btn-primary\.btn-send-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
+    expect(mobileBlocks).toMatch(/\.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(220px,\s*38vh\)/);
+    expect(cssWithoutComments).toMatch(/\.subcard \.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(160px,\s*35vh\)/);
   });
 });

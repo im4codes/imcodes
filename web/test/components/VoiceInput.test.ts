@@ -3286,4 +3286,60 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('aborts Web Speech cleanly on network errors without waiting for WEB_FINAL_DRAIN_MS and allows immediate retry', async () => {
+    vi.useFakeTimers();
+    const instances: any[] = [];
+    class MockWebSpeech {
+      onstart: any = null;
+      onaudiostart: any = null;
+      onresult: any = null;
+      onend: any = null;
+      onerror: any = null;
+      start = vi.fn(() => {
+        this.onstart?.();
+        this.onaudiostart?.();
+      });
+      stop = vi.fn();
+      abort = vi.fn();
+      constructor() {
+        instances.push(this);
+      }
+    }
+    vi.stubGlobal('Capacitor', { isNativePlatform: () => false });
+    vi.stubGlobal('SpeechRecognition', MockWebSpeech);
+    vi.stubGlobal('webkitSpeechRecognition', MockWebSpeech);
+    try {
+      const listening: boolean[] = [];
+      const errors: string[] = [];
+      const results: Array<[string, boolean]> = [];
+      await expect(VoiceInput.startListening(
+        (t, f) => results.push([t, f]),
+        (l) => listening.push(l),
+        (e) => errors.push(e),
+      )).resolves.toBe(true);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      instances[0].onresult?.({
+        results: { length: 1, 0: { 0: { transcript: 'partial before network drop' }, isFinal: false } },
+      });
+      instances[0].onerror?.({ error: 'network' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(errors).toEqual(['network']);
+      expect(results).toEqual([['partial before network drop', false]]);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(listening).toEqual([true, false]);
+      expect(instances[0].abort).toHaveBeenCalledTimes(1);
+
+      // Immediate retry succeeds without stalling behind a 10s final drain
+      await expect(VoiceInput.startListening(vi.fn(), undefined, vi.fn())).resolves.toBe(true);
+      expect(instances).toHaveLength(2);
+      expect(VoiceInput.isListening()).toBe(true);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
 });

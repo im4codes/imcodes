@@ -1829,7 +1829,8 @@
     "shared_provider_offline_option": "共享桌面端（離線 · 暫用本機）",
     "remote_fallback_notice": "主共享語音伺服器暫時不可用，已自動回退為本機辨識（恢復上線後將自動切回）。",
     "engine_web": "瀏覽器語音",
-    "service_fallback_tag": "備援"
+    "service_fallback_tag": "備援",
+    "network_error_stopped": "網路異常，語音輸入已自動停止，已辨識文字已保留。"
   },
   "p2p": {
     "final_original_request_reminder": "在完成討論綜合後，務必直接落實並完整回應使用者的原始請求，不要只停留在討論總結。\n使用者的原始請求是：「{{request}}」",

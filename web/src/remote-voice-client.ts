@@ -40,6 +40,10 @@ function getApiBaseUrlSafe(): string {
 export const REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS = 3_000;
 export const REMOTE_VOICE_CLIENT_STOP_DRAIN_MS = 5_000;
 export const REMOTE_VOICE_CLIENT_HTTP_ASR_STOP_DRAIN_MS = 28_000;
+export const REMOTE_VOICE_CLIENT_PING_INTERVAL_MS = 4_000;
+export const REMOTE_VOICE_CLIENT_PONG_TIMEOUT_MS = 10_000;
+export const REMOTE_VOICE_CLIENT_SEND_STALL_TIMEOUT_MS = 5_000;
+export const REMOTE_VOICE_CLIENT_MAX_BUFFERED_BYTES = 256 * 1024;
 export const REMOTE_VOICE_FRESHNESS_TIMEOUT_MS = 800;
 export const REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS = 10_000;
 export const REMOTE_VOICE_NATIVE_CAPTURE_STOP_TIMEOUT_MS = 3_000;
@@ -735,6 +739,10 @@ export interface StartRemoteVoiceSessionOptions {
   signal?: AbortSignal;
   readyTimeoutMs?: number;
   stopDrainMs?: number;
+  pingIntervalMs?: number;
+  pongTimeoutMs?: number;
+  sendStallTimeoutMs?: number;
+  maxBufferedBytes?: number;
   fetchTicket?: () => Promise<{ ticket: string }>;
   getWsBaseUrl?: () => string;
   createSocket?: (url: string) => WebSocket;
@@ -1565,6 +1573,10 @@ export async function startRemoteVoiceSession(
   const sessionId = makeSessionId();
   const readyTimeoutMs = opts.readyTimeoutMs ?? REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS;
   const stopDrainMs = opts.stopDrainMs ?? REMOTE_VOICE_CLIENT_STOP_DRAIN_MS;
+  const pingIntervalMs = opts.pingIntervalMs ?? REMOTE_VOICE_CLIENT_PING_INTERVAL_MS;
+  const pongTimeoutMs = opts.pongTimeoutMs ?? REMOTE_VOICE_CLIENT_PONG_TIMEOUT_MS;
+  const sendStallTimeoutMs = opts.sendStallTimeoutMs ?? REMOTE_VOICE_CLIENT_SEND_STALL_TIMEOUT_MS;
+  const maxBufferedBytes = opts.maxBufferedBytes ?? REMOTE_VOICE_CLIENT_MAX_BUFFERED_BYTES;
 
   let cancelled = false;
   let terminated = false;
@@ -1602,19 +1614,25 @@ export async function startRemoteVoiceSession(
   let adoptedPrime: PrimedRemoteVoiceCapture | null = null;
   let ws: WebSocket | null = null;
   let readyTimer: ReturnType<typeof setTimeout> | null = null;
+  let livenessTimer: ReturnType<typeof setInterval> | null = null;
+  let offlineCleanup: (() => void) | null = null;
+  let connectPhase: 'ticket' | 'ws_open' | 'ws_ready' = 'ticket';
+  let lastInboundAt = 0;
+  let bufferedSinceAt: number | null = null;
+  let lastBufferedBytes = 0;
   const pcmQueue: number[] = [];
   const fallbackPcmQueue: number[] = [];
 
   const enqueueSamples = (samples: Int16Array) => {
     if (samples.length === 0) return;
     appendBoundedSamples(pcmQueue, samples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
-    if (!hasDeliveredTranscript && !cancelled) {
+    if (!cancelled) {
       appendBoundedSamples(fallbackPcmQueue, samples, MAX_FALLBACK_PCM_SAMPLES);
     }
   };
 
   const consumeFallbackPcm = (): Int16Array | undefined => {
-    if (cancelled || hasDeliveredTranscript || fallbackPcmQueue.length === 0) {
+    if (cancelled || fallbackPcmQueue.length === 0) {
       fallbackPcmQueue.length = 0;
       return undefined;
     }
@@ -1680,7 +1698,7 @@ export async function startRemoteVoiceSession(
 
     if (!primeNativePending && !nativeRef && !directNativeRef) {
       if (primeRef) {
-        if (!cancelled && !hasDeliveredTranscript && primeRef.pcmQueue.length > 0) {
+        if (!cancelled && primeRef.pcmQueue.length > 0) {
           const primeSamples = Int16Array.from(primeRef.pcmQueue);
           appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
           appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
@@ -1725,7 +1743,7 @@ export async function startRemoteVoiceSession(
           primeRef.native = null;
           await teardownNativeCapture(pn, true);
         }
-        if (!cancelled && !hasDeliveredTranscript && primeRef.pcmQueue.length > 0) {
+        if (!cancelled && primeRef.pcmQueue.length > 0) {
           const primeSamples = Int16Array.from(primeRef.pcmQueue);
           appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
           appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
@@ -1785,6 +1803,14 @@ export async function startRemoteVoiceSession(
       clearTimeout(readyTimer);
       readyTimer = null;
     }
+    if (livenessTimer !== null) {
+      clearInterval(livenessTimer);
+      livenessTimer = null;
+    }
+    if (offlineCleanup) {
+      offlineCleanup();
+      offlineCleanup = null;
+    }
     if (ws) {
       const socket = ws;
       ws = null;
@@ -1794,8 +1820,40 @@ export async function startRemoteVoiceSession(
     }
   };
 
+  let handlePostReadyFailure!: (reason: string) => void;
+
+  const checkWsSendBackpressure = (now: number): boolean => {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !readyReceived || terminated || cancelled || endReceived) {
+      return true;
+    }
+    const buffered = typeof ws.bufferedAmount === 'number' && Number.isFinite(ws.bufferedAmount)
+      ? ws.bufferedAmount
+      : 0;
+    if (buffered <= 0) {
+      bufferedSinceAt = null;
+      lastBufferedBytes = 0;
+      return true;
+    }
+    if (buffered >= maxBufferedBytes) {
+      handlePostReadyFailure('ws_send_stalled');
+      return false;
+    }
+    if (bufferedSinceAt === null || buffered < lastBufferedBytes) {
+      bufferedSinceAt = now;
+      lastBufferedBytes = buffered;
+      return true;
+    }
+    lastBufferedBytes = buffered;
+    if (now - bufferedSinceAt >= sendStallTimeoutMs) {
+      handlePostReadyFailure('ws_send_stalled');
+      return false;
+    }
+    return true;
+  };
+
   const flushPcmChunks = (forceRemainder: boolean) => {
     if (!ws || ws.readyState !== WebSocket.OPEN || !readyReceived || terminated || cancelled) return;
+    if (!checkWsSendBackpressure(Date.now())) return;
     const maxSamples = Math.floor(REMOTE_VOICE_MAX_PCM_CHUNK_BYTES / 2);
     while (pcmQueue.length >= PCM_TARGET_CHUNK_SAMPLES || (forceRemainder && pcmQueue.length > 0)) {
       const take = Math.min(maxSamples, forceRemainder ? pcmQueue.length : PCM_TARGET_CHUNK_SAMPLES);
@@ -1805,8 +1863,10 @@ export async function startRemoteVoiceSession(
       try {
         ws.send(JSON.stringify({ type: 'voice.session.audio', sessionId, pcmBase64 }));
       } catch {
+        handlePostReadyFailure('ws_send_failed');
         break;
       }
+      if (!checkWsSendBackpressure(Date.now())) break;
     }
   };
 
@@ -1832,6 +1892,67 @@ export async function startRemoteVoiceSession(
       readyTimer = null;
     }
     return true;
+  };
+
+  const dispatchPostReadyFailure = (reason: string) => {
+    if (cancelled) return;
+    if (stoppedByCaller && hasDeliveredTranscript && fallbackPcmQueue.length === 0) {
+      opts.onError?.(reason);
+      return;
+    }
+    const bufferedPcm = consumeFallbackPcm();
+    const handled = opts.onFallback?.(reason, { bufferedPcm, stoppedByCaller });
+    if (!opts.onFallback || handled === false) {
+      opts.onError?.(reason);
+    }
+  };
+
+  const handlePreReadyFailure = (reason: string) => {
+    if (!beginTermination(reason)) return;
+    runAfterDrain(false, () => {
+      cleanupWs();
+      settleReady({ ok: false, reason });
+    });
+  };
+
+  handlePostReadyFailure = (reason: string) => {
+    endReceived = true;
+    if (!beginTermination(reason)) return;
+    runAfterDrain(cancelled, () => {
+      cleanupWs();
+      resolveEnd?.();
+      dispatchPostReadyFailure(reason);
+    });
+  };
+
+  const startPostReadyLiveness = () => {
+    if (livenessTimer !== null) {
+      clearInterval(livenessTimer);
+      livenessTimer = null;
+    }
+    lastInboundAt = Date.now();
+    livenessTimer = setInterval(() => {
+      if (cancelled || terminated || endReceived || !ws) {
+        if (livenessTimer !== null) {
+          clearInterval(livenessTimer);
+          livenessTimer = null;
+        }
+        return;
+      }
+      const now = Date.now();
+      if (!checkWsSendBackpressure(now)) return;
+      if (now - lastInboundAt >= pongTimeoutMs) {
+        handlePostReadyFailure('ws_heartbeat_timeout');
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          handlePostReadyFailure('ws_send_failed');
+        }
+      }
+    }, pingIntervalMs);
   };
 
   const cancelOrStopEarly = () => {
@@ -1908,15 +2029,7 @@ export async function startRemoteVoiceSession(
         const didTerminate = beginTermination('stop_drain_timeout');
         cleanupWs();
         if (didTerminate) {
-          if (!hasDeliveredTranscript) {
-            const bufferedPcm = consumeFallbackPcm();
-            const handled = opts.onFallback?.('stop_drain_timeout', { bufferedPcm, stoppedByCaller: true });
-            if (!opts.onFallback || handled === false) {
-              opts.onError?.('stop_drain_timeout');
-            }
-          } else {
-            opts.onError?.('stop_drain_timeout');
-          }
+          dispatchPostReadyFailure('stop_drain_timeout');
         }
         return;
       }
@@ -2035,7 +2148,7 @@ export async function startRemoteVoiceSession(
         if (adoptedPrime === prime) {
           return;
         }
-        if (!hasDeliveredTranscript && prime.pcmQueue.length > 0) {
+        if (prime.pcmQueue.length > 0) {
           const primeSamples = Int16Array.from(prime.pcmQueue);
           appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
           appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
@@ -2069,7 +2182,7 @@ export async function startRemoteVoiceSession(
       if (prime.pcmQueue.length > 0) {
         const primeSamples = Int16Array.from(prime.pcmQueue);
         appendBoundedSamples(pcmQueue, primeSamples, readyReceived ? Number.MAX_SAFE_INTEGER : MAX_PRE_READY_PCM_SAMPLES);
-        if (!hasDeliveredTranscript && !cancelled) {
+        if (!cancelled) {
           appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
         }
         prime.pcmQueue.length = 0;
@@ -2182,14 +2295,44 @@ export async function startRemoteVoiceSession(
       micPromise = startWebFallbackCapture();
     }
 
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onOffline = () => {
+        if (cancelled || terminated || endReceived) return;
+        if (!readyReceived) {
+          handlePreReadyFailure('network_offline');
+        } else {
+          handlePostReadyFailure('network_offline');
+        }
+      };
+      window.addEventListener('offline', onOffline);
+      offlineCleanup = () => {
+        window.removeEventListener('offline', onOffline);
+      };
+    }
+
+    if (nav?.onLine === false) {
+      handlePreReadyFailure('network_offline');
+    }
+
+    readyTimer = setTimeout(() => {
+      const timeoutReason = connectPhase === 'ticket'
+        ? 'ws_ticket_timeout'
+        : connectPhase === 'ws_open'
+          ? 'ws_open_timeout'
+          : 'ready_timeout';
+      if (!beginTermination(timeoutReason)) return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: 'voice.session.abort', sessionId })); } catch { /* ignore */ }
+      }
+      runAfterDrain(false, () => {
+        cleanupWs();
+        settleReady({ ok: false, reason: timeoutReason });
+      });
+    }, readyTimeoutMs);
+
     const ticketPromise = fetchTicketFn().catch((err) => {
       const reason = err instanceof Error ? err.message : 'ws_ticket_failed';
-      if (beginTermination(reason)) {
-        runAfterDrain(cancelled, () => {
-          cleanupWs();
-          settleReady({ ok: false, reason });
-        });
-      }
+      handlePreReadyFailure(reason);
       throw err;
     });
 
@@ -2215,6 +2358,7 @@ export async function startRemoteVoiceSession(
     const ticketRes = ticketRace.res;
     if (cancelled) {
       drainOrAbortAudio(true);
+      cleanupWs();
       fallbackPcmQueue.length = 0;
       return { ok: false, cancelled: true, reason: 'cancelled' };
     }
@@ -2243,25 +2387,13 @@ export async function startRemoteVoiceSession(
       return { ok: false, cancelled: true, reason: 'auth_scope_changed' };
     }
 
+    connectPhase = 'ws_open';
     const wsBase = opts.getWsBaseUrl ? opts.getWsBaseUrl() : getApiBaseUrlSafe();
     const wsUrl = `${wsBase.replace(/^http/, 'ws').replace(/\/$/, '')}${REMOTE_VOICE_WS_PATH}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
     ws = opts.createSocket ? opts.createSocket(wsUrl) : new WebSocket(wsUrl);
-    let wsOpened = false;
-
-    readyTimer = setTimeout(() => {
-      const timeoutReason = wsOpened ? 'ready_timeout' : 'ws_open_timeout';
-      if (!beginTermination(timeoutReason)) return;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify({ type: 'voice.session.abort', sessionId })); } catch { /* ignore */ }
-      }
-      runAfterDrain(false, () => {
-        cleanupWs();
-        settleReady({ ok: false, reason: timeoutReason });
-      });
-    }, readyTimeoutMs);
 
     ws.addEventListener('open', () => {
-      wsOpened = true;
+      connectPhase = 'ws_ready';
       if (cancelled || terminated || !ws) return;
       const livePayload = opts.resolveStartPayload?.();
       if (livePayload && !livePayload.valid) {
@@ -2305,12 +2437,16 @@ export async function startRemoteVoiceSession(
       } catch {
         return;
       }
-      if (!frame || typeof frame !== 'object' || !('sessionId' in frame) || frame.sessionId !== sessionId) {
+      if (!frame || typeof frame !== 'object') return;
+      lastInboundAt = Date.now();
+      if (frame.type === 'pong') return;
+      if (!('sessionId' in frame) || frame.sessionId !== sessionId) {
         return;
       }
       if (frame.type === 'voice.session.ready') {
         if (terminated || cancelled) return;
         readyReceived = true;
+        startPostReadyLiveness();
         flushPcmChunks(true);
         settleReady({ ok: true });
         return;
@@ -2323,7 +2459,9 @@ export async function startRemoteVoiceSession(
         }
         if (resolved.text.trim()) {
           hasDeliveredTranscript = true;
-          fallbackPcmQueue.length = 0;
+          if (frame.isFinal) {
+            fallbackPcmQueue.length = 0;
+          }
         }
         opts.onResult(resolved.text, frame.isFinal);
         return;
@@ -2358,26 +2496,17 @@ export async function startRemoteVoiceSession(
             settleReady({ ok: false, reason: frame.code });
             return;
           }
-          if (!hasDeliveredTranscript && !cancelled) {
-            const bufferedPcm = consumeFallbackPcm();
-            const handled = opts.onFallback?.(frame.code, { bufferedPcm, stoppedByCaller });
-            if (!opts.onFallback || handled === false) {
-              opts.onError?.(frame.code);
-            }
-          } else {
-            opts.onError?.(frame.code);
-          }
+          dispatchPostReadyFailure(frame.code);
         });
       }
     });
 
     ws.addEventListener('error', () => {
-      if (!readyReceived && beginTermination('ws_error')) {
-        runAfterDrain(false, () => {
-          cleanupWs();
-          settleReady({ ok: false, reason: 'ws_error' });
-        });
+      if (!readyReceived) {
+        handlePreReadyFailure('ws_error');
+        return;
       }
+      handlePostReadyFailure('ws_error');
     });
 
     ws.addEventListener('close', () => {
@@ -2385,20 +2514,13 @@ export async function startRemoteVoiceSession(
       endReceived = true;
       if (!beginTermination('ws_closed')) return;
       runAfterDrain(cancelled, () => {
+        cleanupWs();
         resolveEnd?.();
         if (!readyReceived) {
           settleReady({ ok: false, reason: 'ws_closed' });
           return;
         }
-        if (!hasDeliveredTranscript && !cancelled) {
-          const bufferedPcm = consumeFallbackPcm();
-          const handled = opts.onFallback?.('ws_closed', { bufferedPcm, stoppedByCaller });
-          if (!opts.onFallback || handled === false) {
-            opts.onError?.('ws_closed');
-          }
-        } else {
-          opts.onError?.('ws_closed');
-        }
+        dispatchPostReadyFailure('ws_closed');
       });
     });
 

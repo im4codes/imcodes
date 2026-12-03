@@ -1829,7 +1829,8 @@
     "shared_provider_offline_option": "共享桌面端（离线 · 暂用本机）",
     "remote_fallback_notice": "主共享语音服务器暂不可用，已自动回退为本机识别（恢复在线后将自动切回）。",
     "engine_web": "浏览器语音",
-    "service_fallback_tag": "回退"
+    "service_fallback_tag": "回退",
+    "network_error_stopped": "网络异常，语音输入已自动停止，已识别文字已保留。"
   },
   "p2p": {
     "final_original_request_reminder": "在完成讨论综合后，务必直接落实并完整回应用户的原始请求，不要只停留在讨论总结。\n用户的原始请求是：\"{{request}}\"",

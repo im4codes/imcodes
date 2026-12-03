@@ -2782,7 +2782,7 @@ function startWebListening(
           }
           clearWebStartConfirmTimer(session);
           reportOwnerError(session.owner, mapped);
-          void stopListening();
+          void stopListening({ abort: true });
         }
       }
     };
@@ -3970,11 +3970,11 @@ export async function startListening(
               _activeRemoteSession?.generation === generation
               || (generation === _generation && isOwnerCurrent(owner))
             ) {
-              const preFallbackText = owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '';
+              const isPermissionOrAuthErr = /permission_denied|not-allowed|auth_scope_changed/i.test(code);
               const canMidHoldHandoff = !owner.normalStopRequested
                 && !owner.retired
                 && isOwnerCurrent(owner)
-                && Boolean(preFallbackText)
+                && !isPermissionOrAuthErr
                 && isLocalAvailable()
                 && isVoiceHotwordsScopeValid(sessionCtx.scope);
               if (canMidHoldHandoff) {
@@ -4482,7 +4482,6 @@ async function startLocalListening(
   if (preFallbackText) {
     owner.preFallbackText = preFallbackText;
     owner.fallbackReason = fallbackReason;
-    owner.replacePreFallbackOnNonEmpty = isNative() && Boolean(initialPcm && initialPcm.length > 0);
   }
   if (alreadyNotifiedListening) {
     owner.notifiedListening = true;

@@ -1972,6 +1972,70 @@ function detachInlineVoiceRobotHost(host: HTMLSpanElement | null): void {
   }
 }
 
+function scrollComposerToInlineVoiceTail(
+  root: HTMLElement,
+  targetNode?: Node | null,
+  caretOffsetInNode = 0,
+  atEnd = true,
+  caretTextOffset?: number,
+): void {
+  if (atEnd) {
+    root.scrollTop = root.scrollHeight;
+    return;
+  }
+  let targetRect: DOMRect | null = null;
+  if (targetNode && targetNode.isConnected) {
+    if (targetNode.nodeType === Node.ELEMENT_NODE) {
+      const rect = (targetNode as HTMLElement).getBoundingClientRect?.();
+      if (rect && rect.height > 0.5) targetRect = rect;
+    } else if (typeof document !== 'undefined' && typeof document.createRange === 'function') {
+      try {
+        const range = document.createRange();
+        const maxLen = (targetNode.textContent ?? '').length;
+        range.setStart(targetNode, Math.max(0, Math.min(caretOffsetInNode, maxLen)));
+        range.collapse(true);
+        targetRect = getRangeClientRects(range)[0] ?? null;
+      } catch {
+        targetRect = null;
+      }
+    }
+  } else if (caretTextOffset !== undefined && typeof document !== 'undefined' && typeof document.createRange === 'function') {
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      if (root.contains(range.startContainer)) {
+        targetRect = getRangeClientRects(range)[0] ?? null;
+      }
+    }
+  }
+  const rootRect = root.getBoundingClientRect?.();
+  if (rootRect && rootRect.height > 0 && targetRect && targetRect.height > 0) {
+    if (targetRect.bottom > rootRect.bottom - 4) {
+      root.scrollTop += targetRect.bottom - rootRect.bottom + 8;
+    } else if (targetRect.top < rootRect.top + 4) {
+      root.scrollTop = Math.max(0, root.scrollTop - (rootRect.top - targetRect.top + 8));
+    }
+    return;
+  }
+  if (root.scrollHeight > root.clientHeight) {
+    root.scrollTop = root.scrollHeight;
+  }
+}
+
+const INLINE_VOICE_NETWORK_ERROR_RE = /^(?:network|network_offline|ws_closed|ws_error|ws_ticket_timeout|ws_ticket_failed|ws_open_timeout|ready_timeout|ws_heartbeat_timeout|ws_send_stalled|ws_send_failed|provider_offline|stop_drain_timeout|connect_failed|Speech recognition timed out)$/i;
+
+function formatInlineVoiceError(
+  err: string,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  const trimmed = err.trim();
+  if (!trimmed) return '';
+  if (INLINE_VOICE_NETWORK_ERROR_RE.test(trimmed)) {
+    return t('voice.network_error_stopped');
+  }
+  return trimmed;
+}
+
 function writeInlineVoiceSegmentDom(
   root: HTMLElement,
   before: string,
@@ -2019,6 +2083,12 @@ function writeInlineVoiceSegmentDom(
       /* ignore */
     }
   }
+  scrollComposerToInlineVoiceTail(
+    root,
+    robotHost ?? beforeNode,
+    beforeNode ? Math.min(cleanBefore.length, beforeNode.data.length) : 0,
+    cleanAfter.length === 0,
+  );
 }
 
 const COMPOSER_LINE_RECT_TOLERANCE_PX = 3;
@@ -3172,6 +3242,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [voiceOverlayInitialText, setVoiceOverlayInitialText] = useState<string | null>(null);
   const [voiceOverlayAutoStart, setVoiceOverlayAutoStart] = useState(true);
   const [inlineVoiceActive, setInlineVoiceActive] = useState(false);
+  const [inlineVoiceExpanded, setInlineVoiceExpanded] = useState(false);
   const [inlineVoiceRecognizing, setInlineVoiceRecognizing] = useState(false);
   const [voiceModelLoading, setVoiceModelLoading] = useState(false);
   const [inlineVoiceLevel, setInlineVoiceLevel] = useState(0);
@@ -3941,6 +4012,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (event.button !== 0 || window.innerWidth <= 640) return;
     event.preventDefault();
     stopComposerResize();
+    setInlineVoiceExpanded(false);
 
     const startY = event.clientY;
     const startHeight = clampComposerHeight(
@@ -3983,6 +4055,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (event.key === 'End') next = COMPOSER_HEIGHT_MAX_PX;
     if (next === null) return;
     event.preventDefault();
+    setInlineVoiceExpanded(false);
     persistComposerHeight(next);
   }, [sharedComposerHeight]);
 
@@ -4424,6 +4497,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setHasText(!!saved.trim());
       publishComposerText(saved);
     } else {
+      setInlineVoiceExpanded(false);
       publishComposerText('');
     }
     syncMobileComposerMetrics();
@@ -5721,6 +5795,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       writeComposerManualText(divRef.current, text);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
+    if (!text.trim()) setInlineVoiceExpanded(false);
     setHasText(!!text.trim());
     publishComposerText(text);
     syncMobileComposerMetrics();
@@ -7056,6 +7131,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       lastComposerSelectionRef.current = null;
       hasTextRef.current = false;
       setHasText(false);
+      setInlineVoiceExpanded(false);
       publishComposerText('');
       setMobileComposerExpanded(false);
       setMobileComposerMultiline(false);
@@ -7194,6 +7270,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       lastComposerSelectionRef.current = null;
       hasTextRef.current = false;
       setHasText(false);
+      setInlineVoiceExpanded(false);
       publishComposerText('');
       setMobileComposerExpanded(false);
       setMobileComposerMultiline(false);
@@ -7515,6 +7592,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ) {
         setComposerCaretOffset(divRef.current, clampedCaret);
       }
+      if (!stoppedText.trim()) {
+        setInlineVoiceExpanded(false);
+      } else {
+        scrollComposerToInlineVoiceTail(
+          divRef.current,
+          null,
+          0,
+          clampedCaret >= stoppedText.length,
+          clampedCaret,
+        );
+      }
     }
     if (wasActive) {
       void Promise.resolve(VoiceInput.stopListening({ abort }))
@@ -7794,6 +7882,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     inlineVoiceDrainingTokenRef.current = null;
     inlineVoiceActiveRef.current = true;
     setInlineVoiceActive(true);
+    setInlineVoiceExpanded(true);
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
@@ -7815,6 +7904,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
 
     let started = false;
+    let errorReported = false;
     void Promise.resolve(VoiceInput.startListening(
       (partial) => {
         const isCurrentToken = inlineVoiceTokenRef.current === token;
@@ -7898,6 +7988,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (inlineVoiceActiveRef.current) {
           pulseInlineRecognizing();
         }
+        scrollComposerToInlineVoiceTail(
+          target,
+          inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
+          0,
+          seg.suffix.length === 0,
+        );
       },
       (listening) => {
         if (inlineVoiceTokenRef.current !== token) return;
@@ -7914,6 +8010,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       },
       (err) => {
         if (inlineVoiceTokenRef.current !== token) return;
+        errorReported = true;
         stopInlineVoice({
           abort: true,
           restoreCaret: typeof document !== 'undefined' && document.activeElement === divRef.current,
@@ -7922,7 +8019,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (trimmedErr && /permission_denied|not-allowed/i.test(trimmedErr)) {
           setInlineVoicePermissionTarget(VoiceInput.getPcAppPermissionDeniedTarget?.() ?? 'mic');
         } else if (trimmedErr) {
-          showSendWarning(trimmedErr);
+          showSendWarning(formatInlineVoiceError(trimmedErr, t));
         }
       },
       { projectKey: resolvedVoiceHotwordProjectKey, interruptPendingStop: true },
@@ -7933,6 +8030,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           abort: true,
           restoreCaret: typeof document !== 'undefined' && document.activeElement === divRef.current,
         });
+        if (!errorReported) {
+          showSendWarning(t('voice.network_error_stopped'));
+        }
       }
     }).catch(() => {
       if (inlineVoiceTokenRef.current !== token) return;
@@ -7941,6 +8041,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           abort: true,
           restoreCaret: typeof document !== 'undefined' && document.activeElement === divRef.current,
         });
+        if (!errorReported) {
+          showSendWarning(t('voice.network_error_stopped'));
+        }
       }
     });
 
@@ -7957,6 +8060,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     stopInlineVoice,
     syncHistoryEditOrDraft,
     syncMobileComposerMetrics,
+    t,
   ]);
 
   const handleQuickGrantVoicePermission = useCallback(async () => {
@@ -9354,6 +9458,38 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     };
   }, [clearComposerVoiceWindowListeners, clearVoiceHoldTimers, disarmTouchTapCompatMouseShield]);
+
+  useLayoutEffect(() => {
+    if (!inlineVoiceActive && !inlineVoiceExpanded) return;
+    const target = divRef.current;
+    if (!target) return;
+    const seg = inlineVoiceSegmentRef.current;
+    const atEnd = seg.suffix.length === 0;
+    scrollComposerToInlineVoiceTail(
+      target,
+      inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
+      0,
+      atEnd,
+      seg.caretAfterSegment,
+    );
+    if (typeof requestAnimationFrame !== 'function') return;
+    const rafId = requestAnimationFrame(() => {
+      if (!mountedRef.current || !divRef.current) return;
+      const liveSeg = inlineVoiceSegmentRef.current;
+      scrollComposerToInlineVoiceTail(
+        divRef.current,
+        inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
+        0,
+        liveSeg.suffix.length === 0,
+        liveSeg.caretAfterSegment,
+      );
+    });
+    return () => {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [inlineVoiceActive, inlineVoiceExpanded]);
 
   useLayoutEffect(() => {
     if (!voiceHoldHudActive || voiceHoldPhase === 'dropping') return;
@@ -13242,7 +13378,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           )}
           <div
             ref={attachComposerDomRef}
-            class={`controls-input${inputDisabled ? ' controls-input-disabled' : ''}${p2pMode !== 'solo' ? ' controls-input-p2p' : ''}${embeddedComposerActionCount > 0 ? ` controls-input-with-trailing controls-input-with-trailing-${embeddedComposerActionCount}` : ''}${fileDragActive ? ' controls-input-file-drag-over' : ''}`}
+            class={`controls-input${inputDisabled ? ' controls-input-disabled' : ''}${p2pMode !== 'solo' ? ' controls-input-p2p' : ''}${embeddedComposerActionCount > 0 ? ` controls-input-with-trailing controls-input-with-trailing-${embeddedComposerActionCount}` : ''}${inlineVoiceActive || inlineVoiceExpanded ? ' controls-input-inline-voice-expanded' : ''}${fileDragActive ? ' controls-input-file-drag-over' : ''}`}
             data-onboarding="chat-input"
             contenteditable={inputDisabled || voiceHoldActive || (voiceHoldReady && !(composerFocused || composerFocusedRef.current)) ? 'false' : 'true'}
             role="textbox"
@@ -13253,11 +13389,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             enterkeyhint={isMobileLayout ? 'send' : undefined}
             style={{
               ...(p2pMode !== 'solo' ? { borderColor: getP2pModeColor(p2pMode), boxShadow: `0 0 0 1px ${getP2pModeColor(p2pMode)}40` } : {}),
-              ...(sharedComposerHeight !== null && !isMobileLayout && !compact ? {
-                height: `${sharedComposerHeight}px`,
-                minHeight: `${sharedComposerHeight}px`,
-                maxHeight: `${sharedComposerHeight}px`,
-              } : {}),
+              ...(sharedComposerHeight !== null && !isMobileLayout && !compact ? (
+                inlineVoiceActive || inlineVoiceExpanded
+                  ? {
+                      height: 'auto',
+                      minHeight: `${sharedComposerHeight}px`,
+                      maxHeight: `${Math.max(sharedComposerHeight, 240)}px`,
+                    }
+                  : {
+                      height: `${sharedComposerHeight}px`,
+                      minHeight: `${sharedComposerHeight}px`,
+                      maxHeight: `${sharedComposerHeight}px`,
+                    }
+              ) : {}),
             }}
             onFocus={handleFocus}
             onBlur={handleBlur}
@@ -13339,6 +13483,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const nextHasText = !!currentText.trim();
               hasTextRef.current = nextHasText;
               setHasText(nextHasText);
+              if (!nextHasText) {
+                setInlineVoiceExpanded(false);
+              }
               if (divRef.current && !programmaticVoiceWriteRef.current) {
                 const liveSel = getComposerSelectionOffsets(divRef.current);
                 if (liveSel) {

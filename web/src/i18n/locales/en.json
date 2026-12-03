@@ -1829,7 +1829,8 @@
     "shared_provider_offline_option": "Shared PC (Offline · using local)",
     "remote_fallback_notice": "Primary shared voice server is unavailable — using local recognition for now (will switch back when online).",
     "engine_web": "Browser Speech",
-    "service_fallback_tag": "Fallback"
+    "service_fallback_tag": "Fallback",
+    "network_error_stopped": "Voice input stopped due to a network error — dictated text has been kept."
   },
   "p2p": {
     "final_original_request_reminder": "After synthesizing the discussion, directly address and fulfill the user's original request instead of stopping at a discussion summary.\nThe original user request is: \"{{request}}\"",

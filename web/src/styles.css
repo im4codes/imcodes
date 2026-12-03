@@ -3578,6 +3578,9 @@ html.native-ios-mac .chat-dl-btn {
   .p2p-settings-label { display: none; }
   .session-ctx-wrap { gap: 3px; padding: 4px 5px 4px 0; }
   .session-ctx-bar { width: 44px; }
+  .controls-input.controls-input-inline-voice-expanded {
+    max-height: min(220px, 38vh);
+  }
   .controls-composer-mobile-expanded {
     position: fixed;
     /* Anchor the bottom to the VISUAL viewport: `--vvh` shrinks when the soft
@@ -10661,6 +10664,7 @@ html.mobile-nav-gesture-active .chat-view {
    retain their resizable multi-line composer; compact cards never inherit its
    saved height or resize affordance. Overflow scrolls rather than expanding. */
 .subcard .controls-input { min-height: calc(1.45em + 10px); max-height: calc(1.45em + 10px); }
+.subcard .controls-input.controls-input-inline-voice-expanded { min-height: calc(1.45em + 10px); max-height: min(160px, 35vh); }
 /* A phone user can still explicitly open the existing full-screen composer. */
 .subcard .controls-composer-mobile-expanded .controls-input { min-height: 100%; max-height: none; }
 /* Only used by the plain-input fallback. Cards with SessionControls reuse the

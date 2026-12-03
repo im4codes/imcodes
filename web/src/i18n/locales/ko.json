@@ -1829,7 +1829,8 @@
     "shared_provider_offline_option": "공유 PC (오프라인 · 로컬 사용 중)",
     "remote_fallback_notice": "기본 공유 음성 서버를 사용할 수 없어 로컬 인식으로 전환했습니다 (온라인 복구 시 자동으로 되돌아갑니다).",
     "engine_web": "브라우저 음성",
-    "service_fallback_tag": "대체"
+    "service_fallback_tag": "대체",
+    "network_error_stopped": "네트워크 오류로 음성 입력이 자동 중지되었습니다. 인식된 텍스트는 유지됩니다."
   },
   "p2p": {
     "final_original_request_reminder": "토론 요약으로 끝내지 말고, 논의를 종합한 뒤에는 반드시 원래 사용자 요청을 직접 완전히 처리하세요.\n원래 사용자 요청: \"{{request}}\"",

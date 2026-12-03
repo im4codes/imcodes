@@ -1829,7 +1829,8 @@
     "shared_provider_offline_option": "共有PC（オフライン・ローカル使用中）",
     "remote_fallback_notice": "プライマリ共有音声サーバーが利用できないため、ローカル認識に切り替えました（オンライン復帰時に自動で戻ります）。",
     "engine_web": "ブラウザ音声",
-    "service_fallback_tag": "フォールバック"
+    "service_fallback_tag": "フォールバック",
+    "network_error_stopped": "ネットワークエラーにより音声入力を自動停止しました。認識済みのテキストは保持されています。"
   },
   "p2p": {
     "final_original_request_reminder": "議論の要約だけで終わらせず、議論を統合した後は必ず元のユーザー依頼に直接対応してください。\n元のユーザー依頼: \"{{request}}\"",

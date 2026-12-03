@@ -280,6 +280,10 @@ describe('shared native voice bridge', () => {
     const { formatRemoteVoiceFallbackReason } = await import('../src/voice-recognition-backend.js');
     expect(formatRemoteVoiceFallbackReason('ws_open_timeout')).toBe('ws_open_timeout');
     expect(formatRemoteVoiceFallbackReason('ready_timeout')).toBe('ready_timeout');
+    expect(formatRemoteVoiceFallbackReason('ws_ticket_timeout')).toBe('ws_ticket_timeout');
+    expect(formatRemoteVoiceFallbackReason('ws_heartbeat_timeout')).toBe('ws_heartbeat_timeout');
+    expect(formatRemoteVoiceFallbackReason('ws_send_stalled')).toBe('ws_send_stalled');
+    expect(formatRemoteVoiceFallbackReason('network_offline')).toBe('network_offline');
   });
 
   it.each(['ios', 'android'] as const)(

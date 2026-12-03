@@ -13707,4 +13707,136 @@ afterEach(() => {
       }
     });
   });
+
+  describe('inline voice auto-expand, tail scroll, and network error auto-stop', () => {
+    it('auto-expands desktop composer past sharedComposerHeight during/after inline dictation, scrolls to tail, and restores height on clear or manual resize', () => {
+      localStorage.setItem(COMPOSER_HEIGHT_STORAGE_KEY, '72');
+      let onErrorCb: ((err: string) => void) | undefined;
+      voiceOverlayMock.startListening = vi.fn(async (onResult, onListeningChange, onError) => {
+        voiceOverlayMock.onResult = onResult;
+        voiceOverlayMock.onListeningChange = onListeningChange ?? null;
+        onErrorCb = onError;
+        onListeningChange?.(true);
+        return true;
+      });
+      const ws = makeWs();
+      render(
+        <SessionControls
+          ws={ws as any}
+          connected
+          activeSession={makeSession({ name: 'deck_brain', state: 'idle' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      expect(input.style.height).toBe('72px');
+      expect(input.style.maxHeight).toBe('72px');
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(false);
+
+      let fakeScrollHeight = 72;
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => fakeScrollHeight });
+      Object.defineProperty(input, 'clientHeight', { configurable: true, get: () => 240 });
+
+      act(() => input.focus());
+      const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+      expect(mic).toBeTruthy();
+      fireEvent.click(mic);
+      expect(mic.classList.contains('btn-voice-inline-active')).toBe(true);
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+      expect(input.style.height).toBe('auto');
+      expect(input.style.minHeight).toBe('72px');
+      expect(input.style.maxHeight).toBe('240px');
+
+      fakeScrollHeight = 320;
+      act(() => {
+        voiceOverlayMock.onResult?.('line1\nline2\nline3\nline4\nline5', false);
+      });
+      expect(input.scrollTop).toBe(320);
+
+      // Network failure auto-stops inline voice cleanly, preserves dictated text + expanded state + scroll position, and shows clear warning
+      fakeScrollHeight = 360;
+      act(() => {
+        onErrorCb?.('ws_heartbeat_timeout');
+      });
+      expect(mic.classList.contains('btn-voice-inline-active')).toBe(false);
+      expect(mic.getAttribute('aria-pressed')).toBe('false');
+      expect(input.textContent).toBe('line1\nline2\nline3\nline4\nline5');
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+      expect(input.style.height).toBe('auto');
+      expect(input.scrollTop).toBe(360);
+      expect(document.body.textContent).toContain('network_error_stopped');
+
+      // Manual resize restores explicit sharedComposerHeight lock
+      const resizeEdge = screen.getByRole('separator', { name: 'Resize message input from top edge' });
+      fireEvent.keyDown(resizeEdge, { key: 'ArrowUp' });
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(false);
+      expect(input.style.height).not.toBe('auto');
+
+      // Re-start and send -> clearing composer resets expanded class back to stored sharedComposerHeight
+      fireEvent.click(mic);
+      act(() => {
+        voiceOverlayMock.onResult?.('after resize dictation', true);
+      });
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+      fireEvent.click(screen.getByRole('button', { name: /send/i }));
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(false);
+      expect(input.style.maxHeight).toBe(input.style.height);
+    });
+
+    it('expands compact subcard and mobile composers for inline voice, keeps tail scrolled even when unfocused, and warns if startListening returns false', async () => {
+      const ws = makeWs();
+      const view = render(
+        <SessionControls
+          ws={ws as any}
+          compact
+          activeSession={makeSession({ name: 'deck_sub_1', state: 'idle' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      let subScrollHeight = 40;
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => subScrollHeight });
+      Object.defineProperty(input, 'clientHeight', { configurable: true, get: () => 160 });
+
+      act(() => input.focus());
+      const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+      expect(mic).toBeTruthy();
+      fireEvent.click(mic);
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+
+      act(() => input.blur());
+      subScrollHeight = 280;
+      act(() => {
+        voiceOverlayMock.onResult?.('compact line 1\ncompact line 2\ncompact line 3', false);
+      });
+      expect(input.scrollTop).toBe(280);
+
+      // Stopping while unfocused still scrolls to tail and keeps expanded class
+      subScrollHeight = 310;
+      fireEvent.click(mic);
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+      expect(input.scrollTop).toBe(310);
+      view.unmount();
+
+      // Mobile startListening returning false without onError -> auto-stops and surfaces clear warning
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      voiceOverlayMock.startListening = vi.fn(async () => false);
+      render(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeSession({ name: 'deck_brain', state: 'idle' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      const mobileInput = screen.getByRole('textbox') as HTMLDivElement;
+      act(() => mobileInput.focus());
+      const mobileMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+      expect(mobileMic).toBeTruthy();
+      fireEvent.click(mobileMic);
+      await waitFor(() => expect(mobileMic.classList.contains('btn-voice-inline-active')).toBe(false));
+      expect(document.body.textContent).toContain('network_error_stopped');
+    });
+  });
 });
