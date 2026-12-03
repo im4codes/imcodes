@@ -283,6 +283,64 @@ describe('loadConfig()', () => {
     expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(true);
   });
 
+  it('retries and picks up the new value after a transient readFileSync error even when stat metadata does not change', async () => {
+    const configPath = join(tempDir, '.imcodes', 'config.yaml');
+    mkdirSync(join(tempDir, '.imcodes'), { recursive: true });
+    writeFileSync(configPath, 'daemon:\n  autoUpgrade: true\n', 'utf8');
+
+    const actualNodeFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    let failNextReadOnce = false;
+    let configReadCalls = 0;
+
+    vi.resetModules();
+    vi.doMock('node:fs', () => ({
+      ...actualNodeFs,
+      readFileSync: ((path: Parameters<typeof actualNodeFs.readFileSync>[0], options?: any) => {
+        if (String(path) === configPath) {
+          configReadCalls += 1;
+          if (failNextReadOnce) {
+            failNextReadOnce = false;
+            const err = new Error('resource busy or locked') as NodeJS.ErrnoException;
+            err.code = 'EBUSY';
+            throw err;
+          }
+        }
+        return actualNodeFs.readFileSync(path, options);
+      }) as typeof actualNodeFs.readFileSync,
+    }));
+
+    try {
+      const { isDaemonAutoUpgradeDisabledByConfigSync } = await import('../src/config.js');
+
+      // Warm cache on enabled (`false` = not disabled).
+      expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(false);
+      expect(configReadCalls).toBe(1);
+
+      // Update file to off, then inject a single transient EBUSY while stat metadata changes once.
+      writeFileSync(configPath, 'daemon:\n  autoUpgrade: false\n', 'utf8');
+      failNextReadOnce = true;
+
+      // First check hits EBUSY: preserves last valid value (false = enabled), must NOT cache broken statKey.
+      expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(false);
+      expect(configReadCalls).toBe(2);
+
+      // Next check with UNCHANGED ino/size/mtimeNs/ctimeNs retries readFileSync and sees off (`true`).
+      expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(true);
+      expect(configReadCalls).toBe(3);
+
+      // Same resilience in the reverse direction (off -> transient EBUSY on new on -> recovers on).
+      writeFileSync(configPath, 'daemon:\n  autoUpgrade: true\n', 'utf8');
+      failNextReadOnce = true;
+      expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(true);
+      expect(configReadCalls).toBe(4);
+      expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(false);
+      expect(configReadCalls).toBe(5);
+    } finally {
+      vi.doUnmock('node:fs');
+      vi.resetModules();
+    }
+  });
+
   it('reports IMCODES_DISABLE_AUTO_UPGRADE precedence in status even when config sets true', async () => {
     vi.stubEnv('IMCODES_DISABLE_AUTO_UPGRADE', '1');
     const { setDaemonAutoUpgrade, getDaemonAutoUpgradeStatus } = await import('../src/config.js');

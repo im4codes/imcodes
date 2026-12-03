@@ -123,6 +123,7 @@ function deepMerge(base: Record<string, unknown>, override: Record<string, unkno
 
 let cachedConfig: Config | null = null;
 let liveAutoUpgradeCache: { path: string; statKey: string; configDisabled: boolean } | null = null;
+let invalidAutoUpgradeStatCache: { path: string; statKey: string } | null = null;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -291,8 +292,10 @@ export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus 
       statKey: `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
       configDisabled: !enabled,
     };
+    invalidAutoUpgradeStatCache = null;
   } catch {
     liveAutoUpgradeCache = null;
+    invalidAutoUpgradeStatCache = null;
   }
 
   return getDaemonAutoUpgradeStatus();
@@ -320,6 +323,7 @@ export function isDaemonAutoUpgradeDisabledByConfigSync(): boolean {
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
       liveAutoUpgradeCache = null;
+      invalidAutoUpgradeStatCache = null;
       return false;
     }
     return fallbackDisabled();
@@ -328,16 +332,27 @@ export function isDaemonAutoUpgradeDisabledByConfigSync(): boolean {
   if (liveAutoUpgradeCache && liveAutoUpgradeCache.path === configPath && liveAutoUpgradeCache.statKey === statKey) {
     return liveAutoUpgradeCache.configDisabled;
   }
+  if (invalidAutoUpgradeStatCache && invalidAutoUpgradeStatCache.path === configPath && invalidAutoUpgradeStatCache.statKey === statKey) {
+    return fallbackDisabled();
+  }
+
+  let raw: string;
+  try {
+    raw = readFileSync(configPath, 'utf8');
+  } catch {
+    // Transient read failure (e.g. EBUSY/EAGAIN) must not stamp this statKey
+    // into the cache; preserve the last valid value and retry on the next check.
+    return fallbackDisabled();
+  }
 
   try {
-    const raw = readFileSync(configPath, 'utf8');
     const configDisabled = !readConfiguredAutoUpgradeFromYaml(raw, configPath);
     liveAutoUpgradeCache = { path: configPath, statKey, configDisabled };
+    invalidAutoUpgradeStatCache = null;
     return configDisabled;
   } catch {
-    const preserved = fallbackDisabled();
-    liveAutoUpgradeCache = { path: configPath, statKey, configDisabled: preserved };
-    return preserved;
+    invalidAutoUpgradeStatCache = { path: configPath, statKey };
+    return fallbackDisabled();
   }
 }
 
@@ -376,6 +391,7 @@ export async function loadConfig(): Promise<Config> {
 export function resetConfigCache(): void {
   cachedConfig = null;
   liveAutoUpgradeCache = null;
+  invalidAutoUpgradeStatCache = null;
 }
 
 /**
