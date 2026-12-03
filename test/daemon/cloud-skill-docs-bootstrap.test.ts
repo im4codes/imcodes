@@ -168,11 +168,18 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
   });
 
   afterEach(async () => {
-    skillIndexGate = null;
-    configureSharedContextRuntime(null);
-    vi.restoreAllMocks();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    rmSync(tempDir, { recursive: true, force: true });
+    try {
+      vi.useRealTimers();
+      skillIndexGate = null;
+      configureSharedContextRuntime(null);
+      __clearCloudSkillDocsIndexCacheForTests();
+      __clearOriginUrlCacheForTests();
+      vi.restoreAllMocks();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+    }
   });
 
   it('binds owner cache to token identity, skips cache/in-flight for delegated actors, invalidates across epochs, and blocks pre-write stale GET refill', async () => {
@@ -2449,6 +2456,8 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(seq).toBe(2);
 
       // Turn 5 is an owner DEDUP turn (`startupMemory` has NO cloudSkillDocsIndex). Suspend during recall prep!
+      let markDedupRecallEntered!: () => void;
+      const dedupRecallEnteredP = new Promise<void>((res) => { markDedupRecallEntered = res; });
       let releaseDedupRecall!: () => void;
       const dedupRecallGate = new Promise<void>((res) => { releaseDedupRecall = res; });
       const origRecall = (rt as unknown as { buildTransportMessageRecallResultWithinBudget: (...args: unknown[]) => Promise<unknown> }).buildTransportMessageRecallResultWithinBudget.bind(rt);
@@ -2457,20 +2466,24 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         .mockImplementation(async (...args: unknown[]) => {
           if (holdDedupOnce) {
             holdDedupOnce = false;
+            markDedupRecallEntered();
             await dedupRecallGate;
           }
           return origRecall(...args);
         });
 
       const sendCountBeforeDedup = (provider.send as ReturnType<typeof vi.fn>).mock.calls.length;
-      rt.send('Turn 5 dedup invalidated mid-prepare', 'r4-m5');
-      // Allow flush() to advance past reconcile (dedup) and enter buildTransportMessageRecallResultWithinBudget
-      await new Promise((r) => setTimeout(r, 30));
-      invalidateCloudSkillDocsIndexCache('srv-1');
-      skillIndexPayload = {
-        docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
-      };
-      releaseDedupRecall();
+      try {
+        rt.send('Turn 5 dedup invalidated mid-prepare', 'r4-m5');
+        // Deterministically wait until Turn 5 advances past reconcile (dedup) and enters buildTransportMessageRecallResultWithinBudget.
+        await dedupRecallEnteredP;
+        invalidateCloudSkillDocsIndexCache('srv-1');
+        skillIndexPayload = {
+          docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+        };
+      } finally {
+        releaseDedupRecall();
+      }
 
       await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(sendCountBeforeDedup + 1), { timeout: 5_000 });
       expect(seq).toBe(3);
