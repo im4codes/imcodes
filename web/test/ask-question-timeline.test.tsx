@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { h, render as preactRender } from 'preact';
 import type { TimelineEvent } from '../src/ws-client.js';
 import {
@@ -1300,6 +1300,72 @@ describe('ask.question timeline card option clickability & indicators', () => {
       submitBtn.click();
       expect(onAskAnswer).toHaveBeenCalledTimes(1);
       expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-inline', '[Mode] (Recommended) Safe');
+    } finally {
+      preactRender(null, host);
+      host.remove();
+    }
+  });
+
+  it('keeps a manual clear made before delayed post-paint useEffect flushes in AskQuestionTimelineCard', async () => {
+    const onAskAnswer = vi.fn(() => true);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    try {
+      preactRender(
+        <ChatView
+          events={[
+            makeAskEvent('ask-pre-clear', [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: '(Recommended) Fast' }, { label: 'Safe' }],
+              },
+            ], 'tu-pre-clear-inline', 1_700_000_008_000),
+          ]}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />,
+        host,
+      );
+
+      preactRender(
+        <ChatView
+          events={[
+            makeAskEvent('ask-pre-clear', [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: 'Fast' }, { label: '(Recommended) Safe' }],
+              },
+            ], 'tu-pre-clear-inline', 1_700_000_008_000),
+          ]}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />,
+        host,
+      );
+
+      const cardBefore = host.querySelector('[data-event-id="ask-pre-clear"]')!;
+      const clearBtn = cardBefore.querySelector('button.ask-btn-clear') as HTMLButtonElement;
+      expect(clearBtn).not.toBeNull();
+      clearBtn.click();
+      fireEvent.input(cardBefore.querySelector('input.ask-custom-input') as HTMLInputElement, {
+        target: { value: 'inline custom only' },
+      });
+
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      const cardAfter = host.querySelector('[data-event-id="ask-pre-clear"]')!;
+      expect(
+        Array.from(cardAfter.querySelectorAll('input[type="radio"]')).every((r) => !(r as HTMLInputElement).checked),
+      ).toBe(true);
+      expect(cardAfter.querySelector('button.ask-btn-clear')).toBeNull();
+
+      (cardAfter.querySelector('button.ask-btn-submit') as HTMLButtonElement).click();
+      expect(onAskAnswer).toHaveBeenCalledTimes(1);
+      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-clear-inline', '[Mode] inline custom only');
     } finally {
       preactRender(null, host);
       host.remove();

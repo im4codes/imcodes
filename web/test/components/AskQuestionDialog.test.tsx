@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { h, render as preactRender } from 'preact';
-import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AskQuestionDialog, resolveAskQuestionSource, type PendingQuestion } from '../../src/components/AskQuestionDialog.js';
 
@@ -482,6 +482,77 @@ describe('AskQuestionDialog', () => {
       submitBtn.click();
       expect(onSubmit).toHaveBeenCalledTimes(1);
       expect(onSubmit).toHaveBeenCalledWith('[Mode] (Recommended) Safe');
+    } finally {
+      preactRender(null, host);
+      host.remove();
+    }
+  });
+
+  it('keeps a manual clear and custom input made before delayed post-paint useEffect flushes across effect and re-render', async () => {
+    const onSubmit = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    try {
+      preactRender(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_sub_1',
+            toolUseId: 'tu-pre-clear-effect',
+            waitMs: 60_000,
+            questions: [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: '(Recommended) Fast' }, { label: 'Safe' }],
+              },
+            ],
+          }}
+          onDismiss={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+        host,
+      );
+
+      // Update options under same toolUseId + question count WITHOUT flushing post-paint useEffect
+      preactRender(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_sub_1',
+            toolUseId: 'tu-pre-clear-effect',
+            waitMs: 60_000,
+            questions: [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: 'Fast' }, { label: '(Recommended) Safe' }],
+              },
+            ],
+          }}
+          onDismiss={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+        host,
+      );
+
+      // Clear selection and type custom text BEFORE delayed post-paint useEffect executes
+      const clearBtn = host.querySelector('button.ask-btn-clear') as HTMLButtonElement;
+      expect(clearBtn).not.toBeNull();
+      clearBtn.click();
+      const input = host.querySelector('input.ask-custom-input') as HTMLInputElement;
+      fireEvent.input(input, { target: { value: 'custom only' } });
+
+      // Flush delayed post-paint useEffect + re-render
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      const radiosAfterEffect = Array.from(host.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+      expect(radiosAfterEffect.every((r) => !r.checked)).toBe(true);
+      expect(host.querySelector('button.ask-btn-clear')).toBeNull();
+
+      (host.querySelector('button.ask-btn-submit') as HTMLButtonElement).click();
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      expect(onSubmit).toHaveBeenCalledWith('[Mode] custom only');
     } finally {
       preactRender(null, host);
       host.remove();

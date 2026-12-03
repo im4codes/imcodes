@@ -221,13 +221,15 @@ export function useAskQuestionFormState(
   const texts = isFresh ? formState.texts : displayQuestions.map(() => '');
 
   useEffect(() => {
-    if (formState.resetKey === resetKey) return;
-    setFormState({
-      resetKey,
-      selections: getDefaultAskQuestionSelections(displayQuestions),
-      texts: displayQuestions.map(() => ''),
+    setFormState((prev) => {
+      if (prev.resetKey === resetKey) return prev;
+      return {
+        resetKey,
+        selections: getDefaultAskQuestionSelections(displayQuestions),
+        texts: displayQuestions.map(() => ''),
+      };
     });
-  }, [resetKey, formState.resetKey, displayQuestions]);
+  }, [resetKey, displayQuestions]);
 
   function resolveBase(prev: AskQuestionFormState): { baseSelections: Array<Set<number>>; baseTexts: string[] } {
     if (prev.resetKey === resetKey) {
