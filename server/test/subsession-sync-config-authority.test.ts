@@ -56,6 +56,7 @@ function createStatefulSubSessionDb(
   opts?: {
     dropSingleReturning?: () => boolean;
     omitBatchReturningId?: () => string | null;
+    onBeforeUpdateSubSession?: (args: { id: string; sql: string }) => Promise<void> | void;
   },
 ): {
   db: Database;
@@ -192,10 +193,11 @@ function createStatefulSubSessionDb(
       if (sql.startsWith('UPDATE sub_sessions SET ') && sql.includes('RETURNING updated_at')) {
         const id = String(params[params.length - 2]);
         const srv = String(params[params.length - 1]);
+        await opts?.onBeforeUpdateSubSession?.({ id, sql });
         const existing = rows.get(id);
         if (!existing || existing.server_id !== srv) return null;
         const setClause = sql.slice('UPDATE sub_sessions SET '.length, sql.indexOf(' WHERE '));
-        const assignments = setClause.split(',').map((s) => s.trim());
+        const assignments = setClause.split(/,\s*(?=[a-z_]+\s*=)/i).map((s) => s.trim());
         const next: DbSubSession = { ...existing };
         for (const a of assignments) {
           const match = a.match(/\$(\d+)/);
@@ -207,6 +209,12 @@ function createStatefulSubSessionDb(
             next.updated_at = Math.max(existing.updated_at + 1, Number(val));
           } else if (a.startsWith('label')) {
             next.label = val as string | null;
+          } else if (a.startsWith('cc_preset_id')) {
+            next.cc_preset_id = val as string | null;
+          } else if (a.startsWith('requested_model')) {
+            next.requested_model = val as string | null;
+          } else if (a.startsWith('active_model')) {
+            next.active_model = val as string | null;
           }
         }
         rows.set(id, next);
@@ -723,5 +731,167 @@ describe('sub-session config authority across HTTP PATCH, delayed sync/batch, br
     expect(missingItem.state).toBe('idle');
     expect('transportConfig' in missingItem).toBe(false);
     expect('transportConfigVersion' in missingItem).toBe(false);
+  });
+
+  it('never pairs stale upsert config A with newer metadata-clear updated_at when HTTP PATCH interleaves before metadata clear (single and batch)', async () => {
+    const serverId = `srv-interleave-${Date.now()}`;
+    const tokenHash = createHash('sha256').update('tok-interleave').digest('hex');
+    let onClearHook: ((args: { id: string; sql: string }) => Promise<void> | void) | undefined;
+    const { db, rows } = createStatefulSubSessionDb(serverId, tokenHash, {
+      onBeforeUpdateSubSession: async (args) => {
+        await onClearHook?.(args);
+      },
+    });
+    const bridge = WsBridge.get(serverId);
+    const env = {
+      DB: db,
+      JWT_SIGNING_KEY: 'test-signing-key-32chars-padding!!',
+      BOT_ENCRYPTION_KEY: 'abcdef0123456789'.repeat(2),
+      SERVER_URL: 'https://app.im.codes',
+      ALLOWED_ORIGINS: '',
+      TRUSTED_PROXIES: '',
+      BIND_HOST: '127.0.0.1',
+      PORT: '3000',
+      NODE_ENV: 'test',
+      GITHUB_CLIENT_ID: '',
+      GITHUB_CLIENT_SECRET: '',
+      DATABASE_URL: '',
+    } as Env;
+
+    const app = new Hono();
+    app.use('/api/server/*', async (c, next) => {
+      (c as any).env = { DB: db };
+      return next();
+    });
+    app.route('/api/server', subSessionRoutes);
+
+    const daemonWs = new MockWs();
+    bridge.handleDaemonConnection(daemonWs as never, db, env);
+    daemonWs.emit('message', Buffer.from(JSON.stringify({ type: 'auth', token: 'tok-interleave', serverId })));
+    await new Promise((r) => setTimeout(r, 25));
+
+    const browserWs = new MockWs();
+    bridge.handleBrowserConnection(browserWs as never, 'owner-1', db);
+    browserWs.emit('message', Buffer.from(JSON.stringify({
+      type: 'subsession.rebuild_all',
+      subSessions: [],
+      supportsCreatedBatch: true,
+    })));
+
+    const createSub = async (label: string) => {
+      const res = await app.request(`/api/server/${serverId}/sub-sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'claude-code-sdk',
+          cwd: '/proj',
+          label,
+          parent_session: 'deck_proj_brain',
+          cc_preset_id: 'PresetA',
+          requested_model: 'model-a',
+          transport_config: { customFlag: 'config-A' },
+        }),
+      });
+      expect(res.status).toBe(201);
+      return (await res.json() as { id: string }).id;
+    };
+
+    const singleId = await createSub('interleave-single');
+    const batchId = await createSub('interleave-batch');
+    const interleavedPatchVersions = new Map<string, number>();
+
+    const patchDuringClear = async (id: string) => {
+      const res = await app.request(`/api/server/${serverId}/sub-sessions/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transportConfig: { customFlag: 'concurrent-patch-B' } }),
+      });
+      expect(res.status).toBe(200);
+      interleavedPatchVersions.set(id, rows.get(id)!.updated_at);
+    };
+
+    // 1) Single subsession.sync with explicit metadata clear (ccPresetId: null).
+    // Between upsert RETURNING (which saw A/vUpsert) and explicitClear UPDATE, run concurrent PATCH (B/vPatch > vUpsert).
+    browserWs.sentFrames = [];
+    let singleHookFired = false;
+    onClearHook = async ({ id, sql }) => {
+      if (id === singleId && sql.includes('cc_preset_id =') && !singleHookFired) {
+        singleHookFired = true;
+        await patchDuringClear(singleId);
+      }
+    };
+    daemonWs.emit('message', Buffer.from(JSON.stringify({
+      type: 'subsession.sync',
+      id: singleId,
+      sessionType: 'claude-code-sdk',
+      cwd: '/proj',
+      label: 'interleave-single',
+      parentSession: 'deck_proj_brain',
+      ccPresetId: null,
+      transportConfig: { customFlag: 'config-A' },
+      state: 'idle',
+    })));
+
+    await vi.waitFor(() => {
+      const created = browserWs.sentFrames
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .find((f) => f.type === 'subsession.created' && f.id === singleId);
+      expect(created).toBeDefined();
+    });
+    expect(singleHookFired).toBe(true);
+    const singleBroadcast = browserWs.sentFrames
+      .map((s) => JSON.parse(s) as Record<string, unknown>)
+      .find((f) => f.type === 'subsession.created' && f.id === singleId)!;
+    const patchVerSingle = interleavedPatchVersions.get(singleId)!;
+    const clearVerSingle = rows.get(singleId)!.updated_at;
+    expect(clearVerSingle).toBeGreaterThan(patchVerSingle);
+    expect(singleBroadcast.transportConfig).toEqual({ customFlag: 'config-A' });
+    expect(Number(singleBroadcast.transportConfigVersion)).toBeLessThan(patchVerSingle);
+    expect(rows.get(singleId)!.transport_config).toEqual({ customFlag: 'concurrent-patch-B' });
+    expect(rows.get(singleId)!.cc_preset_id).toBeNull();
+
+    // 2) Batch subsession.sync.batch with explicit metadata clear (requestedModel: null).
+    browserWs.sentFrames = [];
+    let batchHookFired = false;
+    onClearHook = async ({ id, sql }) => {
+      if (id === batchId && sql.includes('requested_model =') && !batchHookFired) {
+        batchHookFired = true;
+        await patchDuringClear(batchId);
+      }
+    };
+    daemonWs.emit('message', Buffer.from(JSON.stringify({
+      type: SUBSESSION_SYNC_BATCH_MSG,
+      items: [
+        {
+          id: batchId,
+          sessionType: 'claude-code-sdk',
+          cwd: '/proj',
+          label: 'interleave-batch',
+          parentSession: 'deck_proj_brain',
+          requestedModel: null,
+          transportConfig: { customFlag: 'config-A' },
+          state: 'idle',
+        },
+      ],
+    })));
+
+    await vi.waitFor(() => {
+      const batch = browserWs.sentFrames
+        .map((s) => JSON.parse(s) as { type: string; items?: Array<Record<string, unknown>> })
+        .find((f) => f.type === SUBSESSION_CREATED_BATCH_MSG && f.items?.some((i) => i.id === batchId));
+      expect(batch).toBeDefined();
+    });
+    expect(batchHookFired).toBe(true);
+    const batchItem = browserWs.sentFrames
+      .map((s) => JSON.parse(s) as { type: string; items?: Array<Record<string, unknown>> })
+      .find((f) => f.type === SUBSESSION_CREATED_BATCH_MSG)!
+      .items!.find((i) => i.id === batchId)!;
+    const patchVerBatch = interleavedPatchVersions.get(batchId)!;
+    const clearVerBatch = rows.get(batchId)!.updated_at;
+    expect(clearVerBatch).toBeGreaterThan(patchVerBatch);
+    expect(batchItem.transportConfig).toEqual({ customFlag: 'config-A' });
+    expect(Number(batchItem.transportConfigVersion)).toBeLessThan(patchVerBatch);
+    expect(rows.get(batchId)!.transport_config).toEqual({ customFlag: 'concurrent-patch-B' });
+    expect(rows.get(batchId)!.requested_model).toBeNull();
   });
 });

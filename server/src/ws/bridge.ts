@@ -10937,15 +10937,9 @@ export class WsBridge {
               resolved.row.transportConfig ?? null,
               resolved.row.executionCloneMetadata ?? null,
             );
-            let confirmedTransport = upsertResult.confirmedTransport;
+            const confirmedTransport = upsertResult.confirmedTransport;
             if (Object.keys(resolved.explicitClearFields).length > 0) {
-              const clearRes = await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
-              if (confirmedTransport && clearRes.transportConfigVersion !== undefined) {
-                confirmedTransport = {
-                  ...confirmedTransport,
-                  transportConfigVersion: clearRes.transportConfigVersion,
-                };
-              }
+              await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
             }
             if (confirmedTransport) {
               resolved.frame.transportConfig = confirmedTransport.transportConfig;
@@ -10971,15 +10965,9 @@ export class WsBridge {
             const confirmedById = await createSubSessionsBatch(db, chunk.map((entry) => entry.resolved.row));
             for (const entry of chunk) {
               this.registerActiveSubSessionFromSync(entry.item);
-              let confirmed = confirmedById.get(entry.resolved.row.id);
+              const confirmed = confirmedById.get(entry.resolved.row.id);
               if (Object.keys(entry.resolved.explicitClearFields).length > 0) {
-                const clearRes = await updateSubSession(db, entry.resolved.row.id, this.serverId, entry.resolved.explicitClearFields);
-                if (confirmed && clearRes.transportConfigVersion !== undefined) {
-                  confirmed = {
-                    ...confirmed,
-                    transportConfigVersion: clearRes.transportConfigVersion,
-                  };
-                }
+                await updateSubSession(db, entry.resolved.row.id, this.serverId, entry.resolved.explicitClearFields);
               }
               if (confirmed) {
                 entry.resolved.frame.transportConfig = confirmed.transportConfig;
