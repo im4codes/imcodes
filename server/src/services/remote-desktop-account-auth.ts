@@ -4,7 +4,6 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import { verifyJwt } from '../security/crypto.js';
 import { COOKIE_SESSION } from '../../../shared/cookie-names.js';
-import { SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
 import { isAccountSessionJwt } from '../security/account-session-jwt.js';
 
 export const REMOTE_DESKTOP_NATIVE_CLIENT = Object.freeze({
@@ -304,7 +303,7 @@ export async function isBrowserSessionRevoked(
        FROM remote_desktop_web_session_revocations
       WHERE session_hash = $1 AND user_id = $2 AND expires_at > $3`,
     [sessionHash, userId, now],
-  ).catch(() => null);
+  );
   return Boolean(row && ('revoked' in row ? row.revoked : '1' in row));
 }
 
@@ -315,14 +314,11 @@ export async function isRequestAccountWebSessionRevoked(
   auth?: { keyId?: string; serverId?: string },
 ): Promise<boolean> {
   if (auth?.keyId || auth?.serverId) return false;
-  const authHeader = c.req.header('Authorization')?.trim();
+  const rawAuthHeader = c.req.header('Authorization');
   let token: string | undefined;
-  if (authHeader) {
-    if (authHeader.startsWith('Bearer ')) {
-      const bearer = authHeader.slice(7).trim();
-      if (bearer && !bearer.startsWith('deck_') && !c.req.header(SERVER_ID_HEADER)) {
-        token = bearer;
-      }
+  if (rawAuthHeader && rawAuthHeader.trim().length > 0) {
+    if (rawAuthHeader.startsWith('Bearer ')) {
+      token = rawAuthHeader.slice(7);
     }
   } else {
     token = parseCookie(c.req.header('Cookie'), COOKIE_SESSION) ?? undefined;

@@ -46,12 +46,17 @@ import { buildApp, setupWebSocketUpgrade } from '../src/index.js';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { AUTH_IDENTITY_ERRORS } from '../../shared/auth-identity.js';
-import { EXPECTED_USER_ID_HEADER } from '../../shared/http-header-names.js';
+import { EXPECTED_USER_ID_HEADER, SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 import { COOKIE_ACCOUNTS, COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from '../../shared/cookie-names.js';
 import { R2_RELAY_MSG, R2_RELAY_PHASE } from '../../shared/r2-relay.js';
 import { REMOTE_VOICE_SAMPLE_RATE, REMOTE_VOICE_WS_PATH, REMOTE_VOICE_WS_TICKET_TYPE } from '../../shared/remote-voice.js';
-import { REMOTE_DESKTOP_NATIVE_CLIENT } from '../src/services/remote-desktop-account-auth.js';
+import {
+  isBrowserSessionRevoked,
+  isRequestAccountWebSessionRevoked,
+  REMOTE_DESKTOP_NATIVE_CLIENT,
+  revokeBrowserAccountSession,
+} from '../src/services/remote-desktop-account-auth.js';
 import { resolveAuthOutcome, resolveAuthOutcomeFresh } from '../src/security/authorization.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../src/security/crypto.js';
 import { writeAccountSlotsCookie } from '../src/routes/account-slots.js';
@@ -1546,5 +1551,217 @@ describe('security audit wave1 P2 remediation', () => {
     expect(joinedSetCookies).not.toContain(`${COOKIE_SESSION}=;`);
     expect(joinedSetCookies).not.toContain('rcc_refresh=;');
     expect(joinedSetCookies).toContain(`${COOKIE_ACCOUNTS}=`);
+  });
+
+  it('fails closed on web-session revocation DB errors, ignores spoofed X-Server-Id hints on account JWTs, and preserves genuine API-key and daemon paths', async () => {
+    const store = createWave1Db();
+    store.seedUser('user-a');
+    const daemonToken = 'daemon-tok-full-valid';
+    store.servers.set('srv-rev-r4', {
+      id: 'srv-rev-r4',
+      user_id: 'user-a',
+      name: 'Rev R4',
+      token_hash: sha256Hex(daemonToken),
+      node_role: 'full',
+      revoked_at: null,
+      created_at: Date.now(),
+    });
+    const apiKeyA = store.seedApiKey('key-rev-r4', 'user-a');
+    const revokedJwt = makeSessionJwt('user-a');
+    const validJwt = makeSessionJwt('user-a');
+
+    await revokeBrowserAccountSession(store.db, JWT_KEY, `${COOKIE_SESSION}=${revokedJwt}`);
+
+    // 1. Direct helper checks: routing hint X-Server-Id on an account JWT must NOT bypass revocation check
+    const hintReq = (token: string, serverId?: string) => ({
+      req: {
+        header(name: string) {
+          const lower = name.toLowerCase();
+          if (lower === 'authorization') return `Bearer ${token}`;
+          if (lower === 'x-server-id') return serverId;
+          return undefined;
+        },
+      },
+      env: { DB: store.db },
+    });
+    expect(await isBrowserSessionRevoked(store.db, revokedJwt, 'user-a')).toBe(true);
+    expect(await isRequestAccountWebSessionRevoked(hintReq(revokedJwt), 'user-a')).toBe(true);
+    expect(await isRequestAccountWebSessionRevoked(hintReq(revokedJwt, 'srv-rev-r4'), 'user-a')).toBe(true);
+    expect(await isRequestAccountWebSessionRevoked(hintReq(revokedJwt, 'srv-rev-r4'), 'user-a', Date.now(), { serverId: 'srv-rev-r4' })).toBe(false);
+    expect(await isRequestAccountWebSessionRevoked(hintReq(apiKeyA), 'user-a', Date.now(), { keyId: 'key-rev-r4' })).toBe(false);
+
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(WsBridge, 'get').mockReturnValue({
+      hasDaemonCapability: () => true,
+      isDaemonConnected: () => true,
+      sendFileTransferRequest: vi.fn(async () => ({ type: R2_RELAY_MSG.DONE, filename: 'r4.txt', size: 12 })),
+    } as never);
+
+    const r2Env = {
+      USE_R2_RELAY: 'true',
+      R2_ACCOUNT_ID: 'a'.repeat(32),
+      R2_BUCKET: 'private-staging',
+      R2_ACCESS_KEY_ID: 'acc-test',
+      R2_SECRET_ACCESS_KEY: 'sec-test',
+    };
+    const app = buildApp(makeEnv(store.db, r2Env));
+
+    // Seed an active existing-account passkey registration challenge while validJwt is active
+    const seedBegin = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${validJwt}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(seedBegin.status).toBe(200);
+    const { challengeId: chR4Hint } = await seedBegin.json() as { challengeId: string };
+
+    // 2. End-to-end revoked account Bearer JWT + spoofed X-Server-Id routing hint fails closed on Passkey & R2
+    const chBefore = store.passkeyChallenges.size;
+    const hintBegin = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${revokedJwt}`,
+        [SERVER_ID_HEADER]: 'srv-rev-r4',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(hintBegin.status).toBe(401);
+    expect(store.passkeyChallenges.size).toBe(chBefore);
+
+    const hintComplete = await app.request('/api/auth/passkey/register/complete', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${revokedJwt}`,
+        [SERVER_ID_HEADER]: 'srv-rev-r4',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ challengeId: chR4Hint, response: { id: 'cred-hint-bypass' } }),
+    });
+    expect(hintComplete.status).toBe(401);
+    expect(store.passkeyCreds.has('cred-hint-bypass')).toBe(false);
+
+    fetchMock.mockClear();
+    const r2HintRes = await app.request(`/api/server/srv-rev-r4/r2-relay/downloads/${'a'.repeat(32)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${revokedJwt}`,
+        [SERVER_ID_HEADER]: 'srv-rev-r4',
+      },
+    });
+    expect(r2HintRes.status).toBe(200);
+    const r2HintLines = (await r2HintRes.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(r2HintLines).toEqual([{ phase: R2_RELAY_PHASE.ERROR, error: 'forbidden' }]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fetchMock).toHaveBeenCalled();
+
+    // 3. Revocation table DB failure propagates (never returns false) and fails closed on Passkey + R2 with R2 cleanup
+    const seedBeginDbErr = await app.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${validJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(seedBeginDbErr.status).toBe(200);
+    const { challengeId: chDbErr } = await seedBeginDbErr.json() as { challengeId: string };
+
+    const brokenRevocationDb: Database = {
+      ...store.db,
+      async queryOne<T>(sql: string, params?: unknown[]) {
+        if (sql.toLowerCase().includes('from remote_desktop_web_session_revocations')) {
+          throw new Error('revocation_db_unavailable');
+        }
+        return store.db.queryOne<T>(sql, params);
+      },
+    };
+
+    await expect(isBrowserSessionRevoked(brokenRevocationDb, validJwt, 'user-a')).rejects.toThrow('revocation_db_unavailable');
+    await expect(isRequestAccountWebSessionRevoked({ ...hintReq(validJwt), env: { DB: brokenRevocationDb } }, 'user-a')).rejects.toThrow('revocation_db_unavailable');
+
+    const brokenApp = buildApp(makeEnv(brokenRevocationDb, r2Env));
+    const chBeforeDbErr = store.passkeyChallenges.size;
+    const dbErrBegin = await brokenApp.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${validJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(dbErrBegin.status).toBe(500);
+    expect(store.passkeyChallenges.size).toBe(chBeforeDbErr);
+
+    const dbErrComplete = await brokenApp.request('/api/auth/passkey/register/complete', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${validJwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: chDbErr, response: { id: 'cred-db-err' } }),
+    });
+    expect(dbErrComplete.status).toBe(500);
+    expect(store.passkeyCreds.has('cred-db-err')).toBe(false);
+
+    fetchMock.mockClear();
+    const r2DbErrRes = await brokenApp.request(`/api/server/srv-rev-r4/r2-relay/downloads/${'b'.repeat(32)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${validJwt}` },
+    });
+    expect(r2DbErrRes.status).toBe(200);
+    const r2DbErrLines = (await r2DbErrRes.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(r2DbErrLines.some((e) => e.phase === R2_RELAY_PHASE.READY)).toBe(false);
+    expect(r2DbErrLines.some((e) => e.phase === R2_RELAY_PHASE.ERROR)).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fetchMock).toHaveBeenCalled();
+
+    // 4. Legitimate API key and legitimate full daemon token bypass web-session revocation lookup cleanly
+    const apiKeyBegin = await brokenApp.request('/api/auth/passkey/register/begin', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKeyA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Alice' }),
+    });
+    expect(apiKeyBegin.status).toBe(200);
+    const { challengeId: chApiKey } = await apiKeyBegin.json() as { challengeId: string };
+
+    const apiKeyComplete = await brokenApp.request('/api/auth/passkey/register/complete', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKeyA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: chApiKey, response: { id: 'cred-api-key-ok' } }),
+    });
+    expect(apiKeyComplete.status).toBe(200);
+    expect(store.passkeyCreds.has('cred-api-key-ok')).toBe(true);
+
+    const apiKeyR2 = await brokenApp.request(`/api/server/srv-rev-r4/r2-relay/downloads/${'c'.repeat(32)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKeyA}` },
+    });
+    const apiKeyR2Lines = (await apiKeyR2.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(apiKeyR2Lines.some((e) => e.phase === R2_RELAY_PHASE.READY && typeof e.url === 'string')).toBe(true);
+
+    const daemonAllowedRes = await brokenApp.request('/api/server/srv-rev-r4/sub-sessions', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${daemonToken}`,
+        [SERVER_ID_HEADER]: 'srv-rev-r4',
+      },
+    });
+    expect(daemonAllowedRes.status).toBe(200);
+    const daemonOutcome = await resolveAuthOutcomeFresh({
+      req: {
+        method: 'GET',
+        path: '/api/server/srv-rev-r4/sub-sessions',
+        header(name: string) {
+          const lower = name.toLowerCase();
+          if (lower === 'authorization') return `Bearer ${daemonToken}`;
+          if (lower === 'x-server-id') return 'srv-rev-r4';
+          return undefined;
+        },
+      } as never,
+      env: makeEnv(brokenRevocationDb),
+    });
+    expect(daemonOutcome.auth?.serverId).toBe('srv-rev-r4');
+    await expect(isRequestAccountWebSessionRevoked(
+      { ...hintReq(daemonToken, 'srv-rev-r4'), env: { DB: brokenRevocationDb } },
+      'user-a',
+      Date.now(),
+      daemonOutcome.auth ?? undefined,
+    )).resolves.toBe(false);
   });
 });

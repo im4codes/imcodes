@@ -3021,37 +3021,42 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:at
         }
         // Re-verify fresh credentials AND resource access after daemon staging completes,
         // before signing or returning an R2 GET URL, so mid-staging revocation/role loss fails closed.
-        const freshAuth = await resolveAuthOutcomeFresh(c);
-        if (
-          !freshAuth.auth
-          || freshAuth.auth.userId !== access.userId
-          || freshAuth.auth.nodeRole === NODE_ROLE.CONTROLLED
-          || freshAuth.auth.scope === 'doc_collaborator'
-          || await isRequestAccountWebSessionRevoked(c, freshAuth.auth.userId, undefined, freshAuth.auth)
-        ) {
-          void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
-          write({
-            phase: R2_RELAY_PHASE.ERROR,
-            error: freshAuth.identityChanged ? AUTH_IDENTITY_ERRORS.CHANGED : 'forbidden',
+        let cleanupStaged = true;
+        try {
+          const freshAuth = await resolveAuthOutcomeFresh(c);
+          if (
+            !freshAuth.auth
+            || freshAuth.auth.userId !== access.userId
+            || freshAuth.auth.nodeRole === NODE_ROLE.CONTROLLED
+            || freshAuth.auth.scope === 'doc_collaborator'
+            || await isRequestAccountWebSessionRevoked(c, freshAuth.auth.userId, undefined, freshAuth.auth)
+          ) {
+            write({
+              phase: R2_RELAY_PHASE.ERROR,
+              error: freshAuth.identityChanged ? AUTH_IDENTITY_ERRORS.CHANGED : 'forbidden',
+            });
+            return;
+          }
+          const freshControl = await r2ControlPlaneAccess(c, 'read');
+          if ('response' in freshControl || !isR2DownloadAuthorityPreserved(access.sharedActor, freshControl.sharedActor)) {
+            write({ phase: R2_RELAY_PHASE.ERROR, error: 'forbidden' });
+            return;
+          }
+          if (canceled) {
+            return;
+          }
+          cleanupStaged = false;
+          // Include a signed disposition so cross-origin native/browser navigation saves, not renders, the file.
+          const filename = String(result.filename || 'download');
+          const url = presignR2(freshControl.config, 'GET', key, {
+            'response-content-disposition': attachmentContentDisposition('attachment', filename),
           });
-          return;
+          write({ phase: R2_RELAY_PHASE.READY, url });
+        } finally {
+          if (cleanupStaged) {
+            void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
+          }
         }
-        const freshControl = await r2ControlPlaneAccess(c, 'read');
-        if ('response' in freshControl || !isR2DownloadAuthorityPreserved(access.sharedActor, freshControl.sharedActor)) {
-          void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
-          write({ phase: R2_RELAY_PHASE.ERROR, error: 'forbidden' });
-          return;
-        }
-        if (canceled) {
-          void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
-          return;
-        }
-        // Include a signed disposition so cross-origin native/browser navigation saves, not renders, the file.
-        const filename = String(result.filename || 'download');
-        const url = presignR2(freshControl.config, 'GET', key, {
-          'response-content-disposition': attachmentContentDisposition('attachment', filename),
-        });
-        write({ phase: R2_RELAY_PHASE.READY, url });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const code = (err as { code?: unknown } | null)?.code;
