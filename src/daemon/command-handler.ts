@@ -1547,10 +1547,7 @@ async function finalizeConversationReset(
   }, { source: 'daemon', confidence: 'high' });
   timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
   if (serverLink) {
-    await Promise.all([
-      handleGetSessions(serverLink).catch(() => {}),
-      syncSubSessionIfNeeded(sessionName, serverLink),
-    ]);
+    await syncSessionMetadataAfterChange(sessionName, serverLink);
   }
 }
 
@@ -1812,10 +1809,7 @@ async function applyTransportEffortSwitch(
   upsertSession(nextRecord);
   persistSessionRecord(nextRecord, sessionName);
   if (serverLink) {
-    await Promise.all([
-      handleGetSessions(serverLink).catch(() => {}),
-      syncSubSessionIfNeeded(sessionName, serverLink),
-    ]);
+    await syncSessionMetadataAfterChange(sessionName, serverLink);
   }
   timelineEmitter.emit(sessionName, 'assistant.text', {
     ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.THINKING_LEVEL_SWITCHED, `Switched thinking level to ${requested}`, { level: requested }),
@@ -1841,6 +1835,12 @@ async function syncSubSessionIfNeeded(sessionName: string, serverLink: ServerLin
   if (!sessionName.startsWith('deck_sub_')) return;
   const subId = sessionName.slice('deck_sub_'.length);
   try { await sendSubSessionSync(serverLink, subId, undefined, getSubSessionSyncOptions(sessionName)); } catch { /* ignore */ }
+}
+
+/** Refresh server metadata after a model/effort/reset change without blocking on main-list quota probes. */
+async function syncSessionMetadataAfterChange(sessionName: string, serverLink: ServerLink): Promise<void> {
+  void handleGetSessions(serverLink).catch(() => {});
+  await syncSubSessionIfNeeded(sessionName, serverLink);
 }
 
 /** Push converged session model projection over the active daemon ServerLink. */
@@ -4275,10 +4275,7 @@ async function applyTransportModelSwitch(
   upsertSession(nextRecord);
   persistSessionRecord(nextRecord, sessionName);
   if (serverLink) {
-    await Promise.all([
-      handleGetSessions(serverLink).catch(() => {}),
-      syncSubSessionIfNeeded(sessionName, serverLink),
-    ]);
+    await syncSessionMetadataAfterChange(sessionName, serverLink);
   }
   if (requiresConfirmedOwner && !currentOwner()) return modelOwnerChanged(sessionName);
   if (!deferred) timelineEmitter.emit(sessionName, 'usage.update', { model: requestedModel, contextWindow }, { source: 'daemon', confidence: 'high' });
@@ -6531,10 +6528,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
         const nextRecord = { ...record, serviceTier: requestedServiceTier, updatedAt: Date.now() };
         upsertSession(nextRecord);
         persistSessionRecord(nextRecord, sessionName);
-        await Promise.all([
-          handleGetSessions(serverLink).catch(() => {}),
-          syncSubSessionIfNeeded(sessionName, serverLink),
-        ]);
+        await syncSessionMetadataAfterChange(sessionName, serverLink);
         emitTransportUserMessage(text);
         timelineEmitter.emit(sessionName, 'assistant.text', {
           ...attachDaemonUserNotice(
