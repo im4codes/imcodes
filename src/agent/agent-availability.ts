@@ -17,6 +17,7 @@ import {
   MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
   isEmbeddedOpenCodeRuntimeSupported,
   parseNodeMajorVersion,
+  resolveOpenCodeCliAsyncForSdk,
 } from './providers/opencode-cli.js';
 import { PI_BINARY_ENV, PI_DEFAULT_BINARY } from './providers/pi/runtime.js';
 import {
@@ -420,37 +421,76 @@ async function probeCursorHeadless(deps: AgentAvailabilityProbeDeps): Promise<Ag
 }
 
 async function probeOpenCode(deps: AgentAvailabilityProbeDeps, requireSdkPackage: boolean): Promise<AgentAvailabilityEntry> {
+  if (!requireSdkPackage) {
+    const resolved = await resolveOpenCodeCliAsync({
+      platform: deps.platform,
+      env: deps.env,
+      homeDir: deps.homeDir,
+      ...(deps.isElevated !== undefined ? { isElevated: deps.isElevated } : {}),
+      isExecutableFile: deps.isExecutableFile,
+    });
+    return resolved.source === 'missing'
+      ? { installed: false, reason: 'opencode CLI not found' }
+      : { installed: true };
+  }
+
   const nodeVersion = deps.nodeVersion ?? process.versions.node;
   const nodeMajor = parseNodeMajorVersion(nodeVersion);
-  const rootMain = requireSdkPackage ? deps.resolvePackageRoot('@opencode/sdk', '@opencode/sdk') : null;
-  if (requireSdkPackage && isEmbeddedOpenCodeRuntimeSupported({
+  const rootMain = deps.resolvePackageRoot('@opencode/sdk', '@opencode/sdk');
+  const explicitBin = deps.env.OPENCODE_BIN?.trim();
+  const explicitTransport = deps.env.IMCODES_OPENCODE_TRANSPORT?.trim().toLowerCase();
+  const cliForced = Boolean(
+    explicitBin
+    || explicitTransport === 'cli'
+    || explicitTransport === 'v1-cli'
+    || explicitTransport === 'v2-cli',
+  );
+
+  // Authoritative explicit OPENCODE_BIN / CLI transport: match resolveOpenCodeTransport() directly.
+  if (cliForced) {
+    const resolvedExplicit = await resolveOpenCodeCliAsyncForSdk({
+      env: deps.env,
+      platform: deps.platform,
+      homeDir: deps.homeDir,
+      ...(deps.isElevated !== undefined ? { isElevated: deps.isElevated } : {}),
+      isExecutableFile: deps.isExecutableFile,
+    });
+    if (resolvedExplicit) return { installed: true };
+    return {
+      installed: false,
+      reason: explicitBin
+        ? `Configured OPENCODE_BIN was not found or is not executable: ${explicitBin}`
+        : 'opencode CLI transport requested, but opencode CLI not found',
+    };
+  }
+
+  if (isEmbeddedOpenCodeRuntimeSupported({
     nodeVersion,
     resolvePackageRoot: deps.resolvePackageRoot,
   })) {
     return { installed: true };
   }
 
-  if (requireSdkPackage) {
-    const explicitBin = deps.env.OPENCODE_BIN?.trim();
-    if (explicitBin && (await deps.isExecutableFile(explicitBin))) {
-      return { installed: true };
-    }
+  if (explicitTransport === 'embedded') {
+    return {
+      installed: false,
+      reason: !rootMain
+        ? '@opencode/sdk package not installed'
+        : `Embedded @opencode/sdk requires Node.js >= ${MIN_EMBEDDED_OPENCODE_NODE_MAJOR} (current: v${nodeVersion})`,
+    };
   }
 
-  const resolved = await resolveOpenCodeCliAsync({
-    platform: deps.platform,
+  const resolvedCli = await resolveOpenCodeCliAsyncForSdk({
     env: deps.env,
+    platform: deps.platform,
     homeDir: deps.homeDir,
     ...(deps.isElevated !== undefined ? { isElevated: deps.isElevated } : {}),
     isExecutableFile: deps.isExecutableFile,
   });
-  if (resolved.source !== 'missing') {
+  if (resolvedCli) {
     return { installed: true };
   }
 
-  if (!requireSdkPackage) {
-    return { installed: false, reason: 'opencode CLI not found' };
-  }
   if (!rootMain) {
     return { installed: false, reason: '@opencode/sdk package not installed and opencode CLI not found' };
   }

@@ -2061,6 +2061,28 @@ export async function runWelcomeBootstrapNonBlocking(
   if (!options?.allowInTest && (process.env.VITEST || process.env.NODE_ENV === 'test')) return undefined;
   const bootstrap = options?.bootstrapFn ?? maybeBootstrapWelcomeSession;
   const readSessions = options?.listSessionsFn ?? listSessions;
+  const scheduleDelayedRetry = () => {
+    if (
+      options?.allowRetry === false
+      || welcomeRetryAttempted
+      || welcomeRetryTimer
+      || readSessions().length > 0
+    ) {
+      return;
+    }
+    welcomeRetryAttempted = true;
+    const delayMs = options?.retryDelayMs ?? WELCOME_RETRY_DELAY_MS;
+    logger.info({ delayMs, serverId: serverId ?? null }, 'welcome bootstrap: scheduling one delayed retry after no_available_sdk');
+    welcomeRetryTimer = setTimeout(() => {
+      welcomeRetryTimer = null;
+      if (readSessions().length > 0) return;
+      void runWelcomeBootstrapNonBlocking(serverLink, hasWorkerCreds, workerSyncOutcome, serverId, {
+        ...options,
+        allowRetry: false,
+      });
+    }, delayMs);
+    welcomeRetryTimer.unref?.();
+  };
   try {
     const result = await bootstrap({
       ...(options?.allowInTest ? { allowInTest: true } : {}),
@@ -2080,7 +2102,9 @@ export async function runWelcomeBootstrapNonBlocking(
         }
       },
       onBackgroundBootstrapResult: (bgResult) => {
-        if (bgResult.status !== 'no_available_sdk' && bgResult.status !== 'deferred_worker_sync') {
+        if (bgResult.status === 'no_available_sdk' && !bgResult.backgroundInstallActive) {
+          scheduleDelayedRetry();
+        } else if (bgResult.status !== 'no_available_sdk' && bgResult.status !== 'deferred_worker_sync') {
           if (welcomeRetryTimer) {
             clearTimeout(welcomeRetryTimer);
             welcomeRetryTimer = null;
@@ -2101,25 +2125,8 @@ export async function runWelcomeBootstrapNonBlocking(
         }
       },
     });
-    if (
-      result.status === 'no_available_sdk'
-      && options?.allowRetry !== false
-      && !welcomeRetryAttempted
-      && !welcomeRetryTimer
-      && readSessions().length === 0
-    ) {
-      welcomeRetryAttempted = true;
-      const delayMs = options?.retryDelayMs ?? WELCOME_RETRY_DELAY_MS;
-      logger.info({ delayMs, serverId: serverId ?? null }, 'welcome bootstrap: scheduling one delayed retry after no_available_sdk');
-      welcomeRetryTimer = setTimeout(() => {
-        welcomeRetryTimer = null;
-        if (readSessions().length > 0) return;
-        void runWelcomeBootstrapNonBlocking(serverLink, hasWorkerCreds, workerSyncOutcome, serverId, {
-          ...options,
-          allowRetry: false,
-        });
-      }, delayMs);
-      welcomeRetryTimer.unref?.();
+    if (result.status === 'no_available_sdk' && !result.backgroundInstallActive) {
+      scheduleDelayedRetry();
     } else if (result.status !== 'no_available_sdk' && result.status !== 'deferred_worker_sync') {
       if (welcomeRetryTimer) {
         clearTimeout(welcomeRetryTimer);

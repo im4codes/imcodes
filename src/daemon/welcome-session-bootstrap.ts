@@ -134,7 +134,7 @@ export type WelcomeBootstrapResult =
   | { status: 'already_bootstrapped' }
   | { status: 'deferred_worker_sync' }
   | { status: 'skipped_existing_sessions' }
-  | { status: 'no_available_sdk' }
+  | { status: 'no_available_sdk'; backgroundInstallActive?: true }
   | {
     status: 'created';
     sessionName: string;
@@ -362,6 +362,7 @@ function scheduleBackgroundOpenCodeInstall(
   });
   let bgTask!: Promise<void>;
   bgTask = (async () => {
+    let installSucceeded = false;
     try {
       const installRes = await installFn();
       if (installRes.status !== 'installed' && installRes.status !== 'existing') {
@@ -371,6 +372,7 @@ function scheduleBackgroundOpenCodeInstall(
         );
         return;
       }
+      installSucceeded = true;
 
       let refreshedAgents: Partial<AgentAvailabilityMap>;
       let checkedAt: number;
@@ -384,9 +386,20 @@ function scheduleBackgroundOpenCodeInstall(
       }
       await deps?.onAgentsRefreshed?.(refreshedAgents, checkedAt);
 
+      // Drain any stale in-flight bootstrap using an older availability snapshot so our refreshed
+      // snapshot is guaranteed an actual probe instead of joining a pre-install single-flight promise.
+      let inFlight = singleFlightBySentinel.get(sentinelPath);
+      while (inFlight) {
+        await inFlight.catch(() => undefined);
+        inFlight = singleFlightBySentinel.get(sentinelPath);
+      }
+
       const readSessions = deps?.listSessions ?? (() => listSessions());
       const localCount = readSessions().length;
-      if (localCount > 0) return;
+      if (localCount > 0) {
+        await deps?.onBackgroundBootstrapResult?.({ status: 'skipped_existing_sessions' });
+        return;
+      }
 
       const sentinel = readSentinelRecord(sentinelPath);
       const blocking = resolveSentinelBlockingStatus(
@@ -396,7 +409,10 @@ function scheduleBackgroundOpenCodeInstall(
         deps?.hasWorkerCreds ?? false,
         deps?.workerSyncOutcome,
       );
-      if (blocking) return;
+      if (blocking) {
+        await deps?.onBackgroundBootstrapResult?.({ status: blocking });
+        return;
+      }
 
       const followUpResult = await maybeBootstrapWelcomeSession({
         ...deps,
@@ -411,6 +427,9 @@ function scheduleBackgroundOpenCodeInstall(
     } finally {
       if (openCodeInstallInFlight.get(stateDir) === bgTask) {
         openCodeInstallInFlight.delete(stateDir);
+      }
+      if (!installSucceeded) {
+        await deps?.onBackgroundBootstrapResult?.({ status: 'no_available_sdk' })?.catch?.(() => undefined);
       }
     }
   })();
@@ -554,16 +573,19 @@ async function runBootstrap(
   }
 
   if (!selected) {
+    const backgroundInstallActive = openCodeInstallInFlight.has(stateDir);
     logger.info(
       {
         serverId: currentServerId ?? null,
         candidatesTried: candidatesTried.filter((c) => c.outcome !== 'not_installed'),
         fallbackError,
-        backgroundOpenCodeInstallActive: openCodeInstallInFlight.has(stateDir),
+        backgroundOpenCodeInstallActive: backgroundInstallActive,
       },
       'welcome bootstrap: no installed and authenticated SDK or OpenCode fallback available; skipping',
     );
-    return { status: 'no_available_sdk' };
+    return backgroundInstallActive
+      ? { status: 'no_available_sdk', backgroundInstallActive: true }
+      : { status: 'no_available_sdk' };
   }
 
   // Re-check guards after asynchronous SDK probing in case sessions arrived mid-probe.

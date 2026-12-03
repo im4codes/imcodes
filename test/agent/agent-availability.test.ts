@@ -12,6 +12,11 @@ import {
   resolveExecutableForSpawn,
   resolveNodePackageRoot,
 } from '../../src/agent/transport-paths.js';
+import {
+  resolveOpenCodeCliBinary,
+  resolveOpenCodeTransport,
+} from '../../src/agent/providers/opencode-cli.js';
+import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import { SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
@@ -159,12 +164,12 @@ describe('detectInstalledAgents()', () => {
     expect(result['codex']?.installed).toBe(false);
     expect(result['claude-code']?.installed).toBe(false);
     expect(result['opencode']?.installed).toBe(false);
-    expect(result['opencode-sdk']?.installed).toBe(false);
     expect(result['deepseek-harness']?.installed).toBe(false);
     expect(result['pi']?.installed).toBe(false);
     expect(result['qwen']?.installed).toBe(false);
 
     // Providers whose real launch path checks ~/.local/bin / candidate dirs must report true:
+    expect(result['opencode-sdk']?.installed).toBe(true);
     expect(result['claude-code-sdk']?.installed).toBe(true);
     expect(result['cursor-headless']?.installed).toBe(true);
     expect(result[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
@@ -831,5 +836,88 @@ describe('detectInstalledAgents()', () => {
       }),
     });
     expect(missingBoth['opencode-sdk']?.installed).toBe(false);
+
+    // 5) Real FS parity on sparse service PATH omitting ~/.local/bin (Node 22): availability & runtime agree cleanly
+    tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-opencode-parity-'));
+    const localBinDir = path.join(tempRoot, '.local', 'bin');
+    const pathDir = path.join(tempRoot, 'path-bin');
+    await mkdir(localBinDir, { recursive: true });
+    await mkdir(pathDir, { recursive: true });
+    const localOpencode = path.join(localBinDir, 'opencode');
+    await writeFile(localOpencode, '#!/bin/sh\necho "opencode v2.4.2"\n', 'utf8');
+    await chmod(localOpencode, 0o755);
+
+    const sparseAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '22.12.0',
+        env: { PATH: '/usr/bin' },
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: false,
+        resolvePackageRoot: () => null,
+        isProviderConnected: () => false,
+      },
+    });
+    const runtimeLocal = resolveOpenCodeCliBinary({
+      env: { PATH: '/usr/bin' },
+      homeDir: tempRoot,
+      isElevated: false,
+      includeSystemFallback: false,
+    });
+    expect(runtimeLocal).toBe(localOpencode);
+    expect(sparseAvail['opencode-sdk']?.installed).toBe(true);
+    expect(sparseAvail['opencode']?.installed).toBe(false);
+
+    // Elevation restriction parity: elevated non-root ignores ~/.local/bin on both availability and runtime
+    const elevatedAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '22.12.0',
+        env: { PATH: '/usr/bin' },
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: true,
+        resolvePackageRoot: () => null,
+        isProviderConnected: () => false,
+      },
+    });
+    const elevatedRuntime = resolveOpenCodeCliBinary({
+      env: { PATH: '/usr/bin' },
+      homeDir: tempRoot,
+      isElevated: true,
+      includeSystemFallback: false,
+    });
+    expect(elevatedRuntime).toBeNull();
+    expect(elevatedAvail['opencode-sdk']?.installed).toBe(false);
+
+    // 6) Invalid OPENCODE_BIN overrides valid PATH opencode and Node 24 embedded SDK: both availability & runtime reject it
+    const pathOpencode = path.join(pathDir, 'opencode');
+    await writeFile(pathOpencode, '#!/bin/sh\necho "opencode v2.4.2"\n', 'utf8');
+    await chmod(pathOpencode, 0o755);
+    const invalidExplicit = path.join(tempRoot, 'missing-opencode');
+    const brokenBinAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '24.16.0',
+        env: { PATH: pathDir, OPENCODE_BIN: invalidExplicit },
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: false,
+        isProviderConnected: () => false,
+      },
+    });
+    expect(brokenBinAvail['opencode-sdk']?.installed).toBe(false);
+    expect(brokenBinAvail['opencode-sdk']?.reason).toContain('OPENCODE_BIN');
+    expect(resolveOpenCodeCliBinary({
+      env: { PATH: pathDir, OPENCODE_BIN: invalidExplicit },
+      homeDir: tempRoot,
+      isElevated: false,
+    })).toBeNull();
+    await expect(resolveOpenCodeTransport({
+      hookOverridden: false,
+      env: { PATH: pathDir, OPENCODE_BIN: invalidExplicit },
+      homeDir: tempRoot,
+    })).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CONFIG_ERROR });
   });
 });

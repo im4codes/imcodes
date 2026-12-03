@@ -131,5 +131,27 @@ describe('lifecycle welcome bootstrap test-mode guard', () => {
     });
     await new Promise((r) => setTimeout(r, 70));
     expect(persistentFailBootstrap).toHaveBeenCalledTimes(2);
+
+    // When backgroundInstallActive is true, lifecycle MUST NOT schedule an overlapping delayed retry
+    __resetWelcomeBootstrapRetryForTests();
+    let triggerBgDone!: (r: { status: 'created'; sessionName: string; agentType: 'opencode-sdk'; model: string; fallbackUsed: boolean } | { status: 'no_available_sdk' }) => void;
+    const activeInstallBootstrap = vi.fn(async (deps) => {
+      triggerBgDone = (res) => { void deps?.onBackgroundBootstrapResult?.(res); };
+      return { status: 'no_available_sdk' as const, backgroundInstallActive: true as const };
+    });
+    const bgActiveRes = await runWelcomeBootstrapNonBlocking(null, false, null, 'srv-bg-active', {
+      allowInTest: true,
+      retryDelayMs: 15,
+      bootstrapFn: activeInstallBootstrap,
+      listSessionsFn: () => [],
+    });
+    expect(bgActiveRes).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(activeInstallBootstrap).toHaveBeenCalledTimes(1);
+
+    // If background install eventually fails (no_available_sdk without backgroundInstallActive), delayed retry schedules once afterwards
+    triggerBgDone({ status: 'no_available_sdk' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(activeInstallBootstrap).toHaveBeenCalledTimes(2);
   });
 });

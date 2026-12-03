@@ -648,7 +648,7 @@ describe('welcome-session-bootstrap', () => {
     const result = await maybeBootstrapWelcomeSession({
       stateDir,
       allowInTest: true,
-      env: {},
+      env: { IMCODES_SKIP_OPENCODE: '1' },
       probeTimeoutMs: 25,
       listSessions: () => [],
       detectInstalledAgents: async () => ({
@@ -922,7 +922,7 @@ describe('welcome-session-bootstrap', () => {
       onSessionCreated,
     });
     expect(Date.now() - startedAt).toBeLessThan(100);
-    expect(firstCall).toEqual({ status: 'no_available_sdk' });
+    expect(firstCall).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
     expect(installMock).toHaveBeenCalledTimes(1);
 
     // Second trigger while background install is still running MUST NOT block or launch duplicate install
@@ -936,7 +936,7 @@ describe('welcome-session-bootstrap', () => {
       installOpenCodeCli: installMock,
       launchSession,
     });
-    expect(secondCall).toEqual({ status: 'no_available_sdk' });
+    expect(secondCall).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
     expect(installMock).toHaveBeenCalledTimes(1);
 
     // Finish background install -> availability refresh -> fallback probe -> Welcome session created!
@@ -980,9 +980,103 @@ describe('welcome-session-bootstrap', () => {
       installOpenCodeCli: offlineInstall,
       launchSession: vi.fn(async () => {}),
     });
-    expect(offlineRes).toEqual({ status: 'no_available_sdk' });
+    expect(offlineRes).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
     await offlineBgPromise;
     await new Promise((r) => setTimeout(r, 10));
     expect(existsSync(join(offlineDir, WELCOME_SENTINEL_FILENAME))).toBe(false);
+  });
+
+  it('drains concurrent stale bootstrap in-flight when background install completes so refreshed OpenCode snapshot still probes and creates Welcome once', async () => {
+    const stateDir = makeStateDir();
+    let openCodeInstalled = false;
+    let resolveStalePrimaryProbe!: () => void;
+    const stalePrimaryProbeGate = new Promise<void>((resolve) => {
+      resolveStalePrimaryProbe = resolve;
+    });
+    let resolveInstall!: (v: { status: string; path?: string }) => void;
+    const installGate = new Promise<{ status: string; path?: string }>((resolve) => {
+      resolveInstall = resolve;
+    });
+    let bgDoneResolve!: () => void;
+    const bgDone = new Promise<void>((resolve) => { bgDoneResolve = resolve; });
+
+    let primaryProbeCalls = 0;
+    let openCodeProbeCalls = 0;
+    const createdSessions: Array<{ name: string }> = [];
+    const launchSession = vi.fn(async () => {
+      createdSessions.push({ name: WELCOME_SESSION_NAME });
+    });
+
+    // 1) Initial startup call sees primary unauthenticated & OpenCode missing -> starts background install and returns immediately
+    const startupRes = await maybeBootstrapWelcomeSession({
+      stateDir,
+      serverId: 'srv-interleave',
+      allowInTest: true,
+      env: {},
+      listSessions: () => createdSessions,
+      detectInstalledAgents: async () => ({
+        'codex-sdk': { installed: false },
+        'opencode-sdk': { installed: openCodeInstalled },
+      }),
+      installOpenCodeCli: async () => await installGate,
+      onBackgroundBootstrapResult: () => { bgDoneResolve(); },
+      ensureProviderConnected: async (id) => {
+        if (id === 'opencode-sdk') {
+          openCodeProbeCalls += 1;
+          return {
+            listModels: async () => ({
+              isAuthenticated: true,
+              models: [{ id: 'opencode/big-pickle', name: 'Big Pickle' }],
+            }),
+          };
+        }
+        throw new Error(`unexpected ${id}`);
+      },
+      launchSession,
+    });
+    expect(startupRes).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
+    expect(launchSession).not.toHaveBeenCalled();
+    expect(openCodeProbeCalls).toBe(0);
+
+    // 2) Concurrent stale bootstrap (e.g. post-sync or manual call) reads pre-install snapshot and stalls in primary SDK probe
+    const staleInFlight = maybeBootstrapWelcomeSession({
+      stateDir,
+      serverId: 'srv-interleave',
+      allowInTest: true,
+      env: {},
+      listSessions: () => createdSessions,
+      detectInstalledAgents: async () => ({
+        'codex-sdk': { installed: true },
+        'opencode-sdk': { installed: false },
+      }),
+      ensureProviderConnected: async (id) => {
+        if (id === 'codex-sdk') {
+          primaryProbeCalls += 1;
+          await stalePrimaryProbeGate;
+          return { listModels: async () => ({ isAuthenticated: false, models: [] }) };
+        }
+        throw new Error(`stale flight should not probe ${id}`);
+      },
+      launchSession,
+    });
+
+    // Wait briefly so staleInFlight enters singleFlightBySentinel and pauses inside codex-sdk probe
+    await new Promise((r) => setTimeout(r, 15));
+    expect(primaryProbeCalls).toBe(1);
+
+    // 3) Background install finishes WHILE staleInFlight is still running in singleFlightBySentinel!
+    openCodeInstalled = true;
+    resolveInstall({ status: 'installed', path: '/home/u/.opencode/bin/opencode' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Stale flight still blocked -> release it now; background callback MUST wait for it, then re-probe OpenCode once
+    resolveStalePrimaryProbe();
+    const staleRes = await staleInFlight;
+    expect(staleRes).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
+
+    await bgDone;
+    expect(openCodeProbeCalls).toBe(1);
+    expect(launchSession).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(join(stateDir, WELCOME_SENTINEL_FILENAME), 'utf8')).serverId).toBe('srv-interleave');
   });
 });

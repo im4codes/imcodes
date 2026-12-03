@@ -2,7 +2,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { delimiter, dirname, extname, isAbsolute, join, normalize, posix as posixPath, resolve, sep, win32 as win32Path } from 'node:path';
+import { canUseOpenCodeHomeFallbackAsync, canUseOpenCodeHomeFallbackSync } from '../opencode-cli-path.js';
 import { bindSharedProviderProcessResource, type AgentProcessResource } from './agent-process-resource.js';
 import { parseNpmCmdShim, resolveBinaryOnWindows, resolveNodePackageRoot } from '../transport-paths.js';
 import { PROVIDER_ERROR_CODES, type ProviderConfig, type ProviderError } from '../transport-provider.js';
@@ -137,21 +138,42 @@ function windowsPathExtensions(env: NodeJS.ProcessEnv): string[] {
   return list.length > 0 ? list : ['.EXE', '.CMD', '.BAT', '.COM'];
 }
 
-function resolveCandidateFile(candidate: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | null {
-  if (!candidate) return null;
+function joinTargetPath(platform: NodeJS.Platform, base: string, ...parts: string[]): string {
+  return platform === 'win32' && !base.startsWith('/') ? win32Path.join(base, ...parts) : posixPath.join(base, ...parts);
+}
+
+function isTargetAbsolute(platform: NodeJS.Platform, candidate: string): boolean {
+  return platform === 'win32' ? win32Path.isAbsolute(candidate) : isAbsolute(candidate);
+}
+
+function targetExtname(platform: NodeJS.Platform, candidate: string): string {
+  return platform === 'win32' ? win32Path.extname(candidate) : extname(candidate);
+}
+
+function expandCandidatePaths(candidate: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  if (!candidate) return [];
   if (platform === 'win32') {
-    if (extname(candidate)) {
-      return isExecutableFile(candidate, platform) ? resolve(candidate) : null;
+    if (targetExtname(platform, candidate)) {
+      return [candidate];
     }
+    const out: string[] = [];
     for (const ext of windowsPathExtensions(env)) {
       const withExt = `${candidate}${ext.toLowerCase()}`;
-      if (isExecutableFile(withExt, platform)) return resolve(withExt);
+      out.push(withExt);
       const withUpperExt = `${candidate}${ext}`;
-      if (withUpperExt !== withExt && isExecutableFile(withUpperExt, platform)) return resolve(withUpperExt);
+      if (withUpperExt !== withExt) out.push(withUpperExt);
     }
-    return isExecutableFile(candidate, platform) ? resolve(candidate) : null;
+    out.push(candidate);
+    return out;
   }
-  return isExecutableFile(candidate, platform) ? resolve(candidate) : null;
+  return [candidate];
+}
+
+function resolveCandidateFile(candidate: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | null {
+  for (const variant of expandCandidatePaths(candidate, env, platform)) {
+    if (isExecutableFile(variant, platform)) return resolve(variant);
+  }
+  return null;
 }
 
 function resolveCommandInDirs(
@@ -163,25 +185,101 @@ function resolveCommandInDirs(
   for (const dir of dirs) {
     const trimmedDir = dir.trim().replace(/^"(.*)"$/, '$1');
     if (!trimmedDir) continue;
-    const resolved = resolveCandidateFile(join(trimmedDir, name), env, platform);
+    const resolved = resolveCandidateFile(joinTargetPath(platform, trimmedDir, name), env, platform);
     if (resolved) return resolved;
   }
   return null;
 }
 
-function resolveExplicitCandidate(
-  spec: string | undefined,
+function listExplicitCandidatePaths(
+  spec: string,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
-): string | null {
-  const trimmed = safeString(spec);
-  if (!trimmed) return null;
-  if (isAbsolute(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) {
-    return resolveCandidateFile(trimmed, env, platform);
+): string[] {
+  if (isTargetAbsolute(platform, spec) || spec.includes('/') || spec.includes('\\')) {
+    return expandCandidatePaths(spec, env, platform);
   }
   const pathVar = env.PATH ?? env.Path ?? '';
   const pathDirs = pathVar.split(platform === 'win32' ? ';' : delimiter).filter(Boolean);
-  return resolveCommandInDirs(trimmed, pathDirs, env, platform);
+  const out: string[] = [];
+  for (const dir of pathDirs) {
+    const trimmedDir = dir.trim().replace(/^"(.*)"$/, '$1');
+    if (!trimmedDir) continue;
+    out.push(...expandCandidatePaths(joinTargetPath(platform, trimmedDir, spec), env, platform));
+  }
+  return out;
+}
+
+interface OpenCodeSdkCliCandidatePlan {
+  authoritative: boolean;
+  pathCandidates: string[];
+  fallbackCandidates: string[];
+}
+
+function buildOpenCodeSdkCliCandidatePlan(options: {
+  binaryPath?: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  homeDir: string;
+  allowHomeFallback: boolean;
+  includeSystemFallback?: boolean;
+}): OpenCodeSdkCliCandidatePlan {
+  const { env, platform, homeDir, allowHomeFallback } = options;
+  const explicitBinary = safeString(options.binaryPath);
+  if (explicitBinary) {
+    return {
+      authoritative: true,
+      pathCandidates: listExplicitCandidatePaths(explicitBinary, env, platform),
+      fallbackCandidates: [],
+    };
+  }
+  const envBinary = safeString(env.OPENCODE_BIN);
+  if (envBinary) {
+    return {
+      authoritative: true,
+      pathCandidates: listExplicitCandidatePaths(envBinary, env, platform),
+      fallbackCandidates: [],
+    };
+  }
+
+  const pathVar = env.PATH ?? env.Path ?? '';
+  const pathDirs = pathVar.split(platform === 'win32' ? ';' : delimiter).filter(Boolean);
+  const pathCandidates: string[] = [];
+  for (const dir of pathDirs) {
+    const trimmedDir = dir.trim().replace(/^"(.*)"$/, '$1');
+    if (!trimmedDir) continue;
+    pathCandidates.push(...expandCandidatePaths(joinTargetPath(platform, trimmedDir, 'opencode'), env, platform));
+  }
+
+  const includeSystem = platform === process.platform && options.includeSystemFallback !== false;
+  const fallbackCandidates: string[] = [];
+  if (platform === 'win32') {
+    if (allowHomeFallback) {
+      fallbackCandidates.push(joinTargetPath(platform, homeDir, '.opencode', 'bin', 'opencode.exe'));
+      const localAppData = safeString(env.LOCALAPPDATA) ?? safeString(env.LocalAppData);
+      if (localAppData) {
+        fallbackCandidates.push(joinTargetPath(platform, localAppData, 'opencode', 'opencode.exe'));
+      }
+      fallbackCandidates.push(joinTargetPath(platform, homeDir, 'AppData', 'Local', 'opencode', 'opencode.exe'));
+    }
+  } else {
+    if (allowHomeFallback) {
+      fallbackCandidates.push(joinTargetPath(platform, homeDir, '.opencode', 'bin', 'opencode'));
+      fallbackCandidates.push(joinTargetPath(platform, homeDir, '.local', 'bin', 'opencode'));
+    }
+    if (includeSystem && platform === 'darwin') {
+      fallbackCandidates.push('/opt/homebrew/bin/opencode');
+    }
+    if (includeSystem) {
+      fallbackCandidates.push('/usr/local/bin/opencode');
+    }
+  }
+
+  return {
+    authoritative: false,
+    pathCandidates,
+    fallbackCandidates,
+  };
 }
 
 /** Parse additional Windows .cmd/.bat shim variants referencing %~dp0 / %dp0% script entrypoints. */
@@ -269,6 +367,7 @@ export function resolveOpenCodeCliBinary(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   homeDir?: string;
+  isElevated?: boolean;
   includeSystemFallback?: boolean;
   resolveCandidate?: (candidate: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) => string | null;
 } = {}): string | null {
@@ -278,23 +377,36 @@ export function resolveOpenCodeCliBinary(options: {
     ?? safeString(platform === 'win32' ? (env.USERPROFILE ?? env.HOME) : env.HOME)
     ?? homedir();
 
-  // If explicit binaryPath is provided, it is authoritative (do not silently fall back to another binary).
-  const explicitBinary = safeString(options.binaryPath);
-  if (explicitBinary) {
-    return resolveExplicitCandidate(explicitBinary, env, platform);
+  const allowHomeFallback = options.isElevated !== undefined || platform === process.platform
+    ? canUseOpenCodeHomeFallbackSync(platform, home, {
+        env,
+        ...(options.isElevated !== undefined ? { isElevated: options.isElevated } : {}),
+      })
+    : true;
+
+  const plan = buildOpenCodeSdkCliCandidatePlan({
+    binaryPath: options.binaryPath,
+    env,
+    platform,
+    homeDir: home,
+    allowHomeFallback,
+    includeSystemFallback: options.includeSystemFallback,
+  });
+
+  if (plan.authoritative) {
+    const explicitSpec = safeString(options.binaryPath) ?? safeString(env.OPENCODE_BIN);
+    if (!explicitSpec) return null;
+    if (isTargetAbsolute(platform, explicitSpec) || explicitSpec.includes('/') || explicitSpec.includes('\\')) {
+      return resolveCandidateFile(explicitSpec, env, platform);
+    }
+    const pathVar = env.PATH ?? env.Path ?? '';
+    const pathDirs = pathVar.split(platform === 'win32' ? ';' : delimiter).filter(Boolean);
+    return resolveCommandInDirs(explicitSpec, pathDirs, env, platform);
   }
 
-  // If OPENCODE_BIN is explicitly provided, it is authoritative over PATH/defaults.
-  const envBinary = safeString(env.OPENCODE_BIN);
-  if (envBinary) {
-    return resolveExplicitCandidate(envBinary, env, platform);
+  for (const candidate of plan.pathCandidates) {
+    if (isExecutableFile(candidate, platform)) return resolve(candidate);
   }
-
-  // 3. PATH lookup (with Windows PATHEXT support)
-  const pathVar = env.PATH ?? env.Path ?? '';
-  const pathDirs = pathVar.split(platform === 'win32' ? ';' : delimiter).filter(Boolean);
-  const fromPath = resolveCommandInDirs('opencode', pathDirs, env, platform);
-  if (fromPath) return fromPath;
 
   if (platform === 'win32' && !options.env && !options.platform) {
     const winResolved = resolveBinaryOnWindows('opencode');
@@ -303,25 +415,47 @@ export function resolveOpenCodeCliBinary(options: {
     }
   }
 
-  // 4. Per-user / common install locations for sparse launchd / systemd PATHs
-  const includeSystem = platform === process.platform && options.includeSystemFallback !== false;
-  const fallbackCandidates = platform === 'win32'
-    ? [
-        join(home, '.opencode', 'bin', 'opencode.exe'),
-        ...(safeString(env.LOCALAPPDATA) ? [join(env.LOCALAPPDATA!.trim(), 'opencode', 'opencode.exe')] : []),
-        join(home, 'AppData', 'Local', 'opencode', 'opencode.exe'),
-      ]
-    : [
-        join(home, '.opencode', 'bin', 'opencode'),
-        join(home, '.local', 'bin', 'opencode'),
-        ...(includeSystem && platform === 'darwin' ? ['/opt/homebrew/bin/opencode'] : []),
-        ...(includeSystem ? ['/usr/local/bin/opencode'] : []),
-      ];
-
   const candidateResolver = options.resolveCandidate ?? resolveCandidateFile;
-  for (const candidate of fallbackCandidates) {
+  for (const candidate of plan.fallbackCandidates) {
     const found = candidateResolver(candidate, env, platform);
     if (found) return found;
+  }
+  return null;
+}
+
+export async function resolveOpenCodeCliAsyncForSdk(options: {
+  binaryPath?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  isElevated?: boolean;
+  includeSystemFallback?: boolean;
+  isExecutableFile: (filePath: string) => Promise<boolean>;
+}): Promise<string | null> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = safeString(options.homeDir)
+    ?? safeString(platform === 'win32' ? (env.USERPROFILE ?? env.HOME) : env.HOME)
+    ?? '';
+  const allowHomeFallback = home
+    ? await canUseOpenCodeHomeFallbackAsync(platform, home, {
+        env,
+        ...(options.isElevated !== undefined ? { isElevated: options.isElevated } : {}),
+      })
+    : false;
+  const plan = buildOpenCodeSdkCliCandidatePlan({
+    binaryPath: options.binaryPath,
+    env,
+    platform,
+    homeDir: home,
+    allowHomeFallback,
+    includeSystemFallback: options.includeSystemFallback,
+  });
+
+  for (const candidate of [...plan.pathCandidates, ...plan.fallbackCandidates]) {
+    if (await options.isExecutableFile(candidate)) {
+      return candidate;
+    }
   }
   return null;
 }
