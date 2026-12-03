@@ -14,11 +14,15 @@ import {
 const {
   listPasskeysMock,
   passkeyRegisterBeginMock,
+  passkeyRegisterCompleteMock,
   startRegistrationMock,
+  cancelCeremonyMock,
 } = vi.hoisted(() => ({
   listPasskeysMock: vi.fn(),
   passkeyRegisterBeginMock: vi.fn(),
+  passkeyRegisterCompleteMock: vi.fn(),
   startRegistrationMock: vi.fn(),
+  cancelCeremonyMock: vi.fn(),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -27,13 +31,14 @@ vi.mock('react-i18next', () => ({
 
 vi.mock('@simplewebauthn/browser', () => ({
   startRegistration: (...args: unknown[]) => startRegistrationMock(...args),
+  WebAuthnAbortService: { cancelCeremony: (...args: unknown[]) => cancelCeremonyMock(...args) },
 }));
 
 vi.mock('../src/api.js', () => ({
   listPasskeys: (...args: unknown[]) => listPasskeysMock(...args),
   deletePasskey: vi.fn(),
   passkeyRegisterBegin: (...args: unknown[]) => passkeyRegisterBeginMock(...args),
-  passkeyRegisterComplete: vi.fn(),
+  passkeyRegisterComplete: (...args: unknown[]) => passkeyRegisterCompleteMock(...args),
 }));
 
 import { PasskeyManager } from '../src/components/PasskeyManager.js';
@@ -183,6 +188,37 @@ describe('PasskeyManager error reporting', () => {
 
     resolveReg({ id: 'new-cred' });
     await vi.waitFor(() => expect(screen.queryByText('login.passkey_slow_prompt')).toBeNull());
+    view.unmount();
+  });
+
+  it('cancels hung PasskeyManager registration and ignores late resolution', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    cancelCeremonyMock.mockClear();
+    passkeyRegisterCompleteMock.mockClear();
+
+    let resolveStale!: (v: unknown) => void;
+    passkeyRegisterBeginMock.mockResolvedValueOnce({ challengeId: 'c-mgr-1', challenge: 'abc' });
+    startRegistrationMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveStale = resolve;
+    }));
+
+    const view = render(<PasskeyManager />);
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'passkey.add' })).toBeDefined());
+    fireEvent.click(screen.getByRole('button', { name: 'passkey.add' }));
+    await vi.waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(1));
+
+    vi.advanceTimersByTime(7000);
+    const cancelBtn = await screen.findByTestId('passkey-manager-cancel-pending');
+    fireEvent.click(cancelBtn);
+
+    expect(cancelCeremonyMock).toHaveBeenCalledTimes(1);
+    const addBtn = screen.getByRole('button', { name: 'passkey.add' }) as HTMLButtonElement;
+    expect(addBtn.disabled).toBe(false);
+
+    resolveStale({ id: 'stale-cred' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passkeyRegisterCompleteMock).not.toHaveBeenCalled();
     view.unmount();
   });
 });

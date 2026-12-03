@@ -1,4 +1,22 @@
+import * as simplewebauthnBrowser from '@simplewebauthn/browser';
+
 export const PASSKEY_SLOW_PROMPT_MS = 7000;
+
+/**
+ * Safely abort an in-flight `@simplewebauthn/browser` WebAuthn ceremony so a
+ * subsequent WebAuthn request or fallback login flow is never blocked.
+ */
+export function cancelWebAuthnCeremony(): void {
+  try {
+    (
+      simplewebauthnBrowser as {
+        WebAuthnAbortService?: { cancelCeremony?: () => void };
+      }
+    ).WebAuthnAbortService?.cancelCeremony?.();
+  } catch {
+    // Ignore abort errors in restricted environments or partial mocks
+  }
+}
 
 export type PasskeyErrorTranslationKey =
   | 'login.passkey_https_required'

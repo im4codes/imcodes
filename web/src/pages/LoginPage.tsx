@@ -34,6 +34,7 @@ import {
 import { LOGIN_SESSION_NOT_STUCK_KEY } from '../login-session-not-stuck.js';
 import {
   PASSKEY_SLOW_PROMPT_MS,
+  cancelWebAuthnCeremony,
   checkBrowserWebAuthnSupport,
   classifyPasskeyError,
   isNativeAuthSheetCancellation,
@@ -254,7 +255,9 @@ export function LoginPage({
     () => (isNative() || getPcAppAuthBridge()) ? null : checkBrowserWebAuthnSupport(),
   );
   const [passkeySlowNotice, setPasskeySlowNotice] = useState<string | null>(null);
+  const [passkeyPromptPending, setPasskeyPromptPending] = useState(false);
   const passkeySlowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingPasskeyRef = useRef<{ attempt: LoginAuthAttempt & { cancel: () => void } } | null>(null);
   const clearPasskeySlowWatchdog = (clearNotice = true) => {
     if (passkeySlowTimerRef.current !== null) {
       clearTimeout(passkeySlowTimerRef.current);
@@ -271,9 +274,26 @@ export function LoginPage({
       }
     }, PASSKEY_SLOW_PROMPT_MS);
   };
+  const cancelPendingPasskeyCeremony = (options?: { nextMode?: 'buttons' | 'password'; unmount?: boolean }) => {
+    const pending = pendingPasskeyRef.current;
+    pendingPasskeyRef.current = null;
+    if (!options?.unmount) {
+      setPasskeyPromptPending(false);
+      clearPasskeySlowWatchdog(true);
+      setLoading(false);
+      setError(null);
+      if (options?.nextMode) {
+        setMode(options.nextMode);
+      }
+    } else {
+      clearPasskeySlowWatchdog(false);
+    }
+    pending?.attempt.cancel();
+    cancelWebAuthnCeremony();
+  };
   const desktopPasskeyInFlightRef = useRef(false);
   useEffect(() => () => {
-    clearPasskeySlowWatchdog(false);
+    cancelPendingPasskeyCeremony({ unmount: true });
     if (desktopPasskeyInFlightRef.current) {
       desktopPasskeyInFlightRef.current = false;
       void getPcAppAuthBridge()?.cancelPasskeyAuth?.().catch(() => {});
@@ -315,7 +335,7 @@ export function LoginPage({
   // Serialize every auth ceremony with a synchronous ref so an older attempt
   // is never superseded while it may own a credential write.
   const authAttemptInFlightRef = useRef(false);
-  const startAuthAttempt = (): LoginAuthAttempt | null => {
+  const startAuthAttempt = (): (LoginAuthAttempt & { cancel: () => void }) | null => {
     if (authAttemptInFlightRef.current) return null;
     authAttemptInFlightRef.current = true;
     let parentAttempt: LoginAuthAttempt;
@@ -329,8 +349,13 @@ export function LoginPage({
       throw error;
     }
     let finished = false;
-    const wrapped: LoginAuthAttempt = {
-      isCurrent: parentAttempt.isCurrent,
+    let cancelled = false;
+    const wrapped: LoginAuthAttempt & { cancel: () => void } = {
+      isCurrent: () => !cancelled && parentAttempt.isCurrent(),
+      cancel: () => {
+        cancelled = true;
+        wrapped.finish();
+      },
       finish: () => {
         if (finished) return;
         finished = true;
@@ -375,6 +400,7 @@ export function LoginPage({
   }, [resendCooldown]);
 
   const handleOAuthProvider = (provider: 'github' | 'google') => {
+    if (pendingPasskeyRef.current) cancelPendingPasskeyCeremony();
     const attempt = startAuthAttempt();
     if (!attempt) return;
     const params = new URLSearchParams({ reauth: '1', origin: window.location.origin });
@@ -400,6 +426,7 @@ export function LoginPage({
     // performs the authority cleanup), but it shares the same local admission
     // boundary. This closes the same-render window where a native credential
     // write and Change Server could otherwise start concurrently.
+    if (pendingPasskeyRef.current) cancelPendingPasskeyCeremony();
     if (authAttemptInFlightRef.current || !onChangeServer) return;
     authAttemptInFlightRef.current = true;
     setLoading(true);
@@ -573,9 +600,14 @@ export function LoginPage({
       const beginRes = await passkeyLoginBegin();
       const { challengeId, ...options } = beginRes;
       if (!attempt.isCurrent()) return;
+      pendingPasskeyRef.current = { attempt };
+      setPasskeyPromptPending(true);
       startPasskeySlowWatchdog(attempt);
       const authResponse = await startAuthentication(options as never);
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
       clearPasskeySlowWatchdog(true);
+      if (attempt.isCurrent()) setPasskeyPromptPending(false);
+      if (!attempt.isCurrent()) return;
       await passkeyLoginComplete(challengeId, authResponse);
       if (!attempt.isCurrent()) return;
       completeWebLogin();
@@ -590,9 +622,14 @@ export function LoginPage({
         setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
-      clearPasskeySlowWatchdog(attempt.isCurrent());
+      const stillCurrent = attempt.isCurrent();
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
       attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      if (stillCurrent) {
+        clearPasskeySlowWatchdog(true);
+        setPasskeyPromptPending(false);
+        setLoading(false);
+      }
     }
   };
 
@@ -615,9 +652,14 @@ export function LoginPage({
       const beginRes = await passkeyRegisterBegin(displayName.trim());
       const { challengeId, ...options } = beginRes;
       if (!attempt.isCurrent()) return;
+      pendingPasskeyRef.current = { attempt };
+      setPasskeyPromptPending(true);
       startPasskeySlowWatchdog(attempt);
       const regResponse = await startRegistration(options as never);
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
       clearPasskeySlowWatchdog(true);
+      if (attempt.isCurrent()) setPasskeyPromptPending(false);
+      if (!attempt.isCurrent()) return;
       await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
       if (!attempt.isCurrent()) return;
       completeWebLogin();
@@ -625,9 +667,14 @@ export function LoginPage({
       if (!attempt.isCurrent()) return;
       setError(t(classifyPasskeyError(err, 'login.passkey_error')));
     } finally {
-      clearPasskeySlowWatchdog(attempt.isCurrent());
+      const stillCurrent = attempt.isCurrent();
+      if (pendingPasskeyRef.current?.attempt === attempt) pendingPasskeyRef.current = null;
       attempt.finish();
-      if (attempt.isCurrent()) setLoading(false);
+      if (stillCurrent) {
+        clearPasskeySlowWatchdog(true);
+        setPasskeyPromptPending(false);
+        setLoading(false);
+      }
     }
   };
 
@@ -976,7 +1023,18 @@ export function LoginPage({
             data-testid="passkey-slow-prompt-notice"
             style={{ color: '#fbbf24', marginBottom: 16, textAlign: 'center', fontSize: 13, lineHeight: 1.5 }}
           >
-            {passkeySlowNotice}
+            <div>{passkeySlowNotice}</div>
+            {passkeyPromptPending && (
+              <button
+                type="button"
+                class="btn btn-ghost"
+                data-testid="passkey-cancel-pending"
+                style={{ marginTop: 8, fontSize: 13, padding: '6px 12px', textDecoration: 'underline' }}
+                onClick={() => cancelPendingPasskeyCeremony({ nextMode: mode === 'register' ? 'buttons' : 'password' })}
+              >
+                {mode === 'register' ? t('common.cancel') : t('login.password_signin')}
+              </button>
+            )}
           </div>
         )}
         {resetSuccessMsg && (
@@ -1025,8 +1083,12 @@ export function LoginPage({
                 <button
                   class="btn btn-secondary"
                   style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 16 }}
-                  onClick={() => { setMode('register'); setError(null); }}
-                  disabled={loading}
+                  onClick={() => {
+                    if (pendingPasskeyRef.current) cancelPendingPasskeyCeremony();
+                    setMode('register');
+                    setError(null);
+                  }}
+                  disabled={loading && !passkeyPromptPending}
                 >
                   {t('login.passkey_create')}
                 </button>
@@ -1045,7 +1107,7 @@ export function LoginPage({
                   class="btn btn-ghost"
                   style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
                   onClick={handleGithub}
-                  disabled={loading}
+                  disabled={loading && !passkeyPromptPending}
                 >
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
                     <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/>
@@ -1057,7 +1119,7 @@ export function LoginPage({
                   class="btn btn-ghost"
                   style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
                   onClick={handleGoogle}
-                  disabled={loading}
+                  disabled={loading && !passkeyPromptPending}
                 >
                   <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
                     <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
@@ -1073,7 +1135,14 @@ export function LoginPage({
             <button
               class="btn btn-ghost"
               style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}
-              onClick={() => { setMode('password'); setError(null); }}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'password' });
+                } else {
+                  setMode('password');
+                  setError(null);
+                }
+              }}
             >
               {t('login.password_signin')}
             </button>
@@ -1425,8 +1494,15 @@ export function LoginPage({
             <button
               class="btn btn-ghost"
               style={{ width: '100%' }}
-              onClick={() => { setMode('buttons'); setError(null); }}
-              disabled={loading}
+              onClick={() => {
+                if (pendingPasskeyRef.current) {
+                  cancelPendingPasskeyCeremony({ nextMode: 'buttons' });
+                } else {
+                  setMode('buttons');
+                  setError(null);
+                }
+              }}
+              disabled={loading && !passkeyPromptPending}
             >
               {t('common.cancel')}
             </button>
@@ -1440,7 +1516,7 @@ export function LoginPage({
           <button
             style={{ background: 'none', border: 'none', color: '#64748b', fontSize: 12, cursor: 'pointer', textDecoration: 'underline', padding: 0 }}
             onClick={handleChangeServerClick}
-            disabled={loading}
+            disabled={loading && !passkeyPromptPending}
           >
             {t('serverSetup.changeServer')}
           </button>

@@ -3,7 +3,12 @@ import { useTranslation } from 'react-i18next';
 import { startRegistration } from '@simplewebauthn/browser';
 import { listPasskeys, deletePasskey, passkeyRegisterBegin, passkeyRegisterComplete } from '../api.js';
 import type { PasskeyCredential } from '../api.js';
-import { PASSKEY_SLOW_PROMPT_MS, checkBrowserWebAuthnSupport, classifyPasskeyError } from '../passkey-errors.js';
+import {
+  PASSKEY_SLOW_PROMPT_MS,
+  cancelWebAuthnCeremony,
+  checkBrowserWebAuthnSupport,
+  classifyPasskeyError,
+} from '../passkey-errors.js';
 
 export function PasskeyManager() {
   const { t } = useTranslation();
@@ -13,8 +18,10 @@ export function PasskeyManager() {
   const [deviceName, setDeviceName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [slowNotice, setSlowNotice] = useState<string | null>(null);
+  const [promptPending, setPromptPending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeCeremonyIdRef = useRef(0);
   const mountedRef = useRef(true);
 
   const clearSlowWatchdog = (clearNotice = true) => {
@@ -23,6 +30,19 @@ export function PasskeyManager() {
       slowTimerRef.current = null;
     }
     if (clearNotice && mountedRef.current) setSlowNotice(null);
+  };
+
+  const cancelPendingAdd = (unmounting = false) => {
+    activeCeremonyIdRef.current += 1;
+    if (!unmounting && mountedRef.current) {
+      setPromptPending(false);
+      setAdding(false);
+      setError(null);
+      clearSlowWatchdog(true);
+    } else {
+      clearSlowWatchdog(false);
+    }
+    cancelWebAuthnCeremony();
   };
 
   const load = async () => {
@@ -40,7 +60,7 @@ export function PasskeyManager() {
     void load();
     return () => {
       mountedRef.current = false;
-      clearSlowWatchdog(false);
+      cancelPendingAdd(true);
     };
   }, []);
 
@@ -50,27 +70,37 @@ export function PasskeyManager() {
       setError(t(supportError));
       return;
     }
+    const ceremonyId = ++activeCeremonyIdRef.current;
+    const isActive = () => mountedRef.current && activeCeremonyIdRef.current === ceremonyId;
     setAdding(true);
     setError(null);
     clearSlowWatchdog(true);
     try {
       const beginRes = await passkeyRegisterBegin();
       const { challengeId, ...options } = beginRes;
-      if (!mountedRef.current) return;
+      if (!isActive()) return;
+      setPromptPending(true);
       slowTimerRef.current = setTimeout(() => {
         slowTimerRef.current = null;
-        if (mountedRef.current) setSlowNotice(t('login.passkey_slow_prompt'));
+        if (isActive()) setSlowNotice(t('login.passkey_slow_prompt'));
       }, PASSKEY_SLOW_PROMPT_MS);
       const regResponse = await startRegistration(options as never);
+      if (!isActive()) return;
       clearSlowWatchdog(true);
+      setPromptPending(false);
       await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
+      if (!isActive()) return;
       setDeviceName('');
       await load();
     } catch (err: unknown) {
-      if (mountedRef.current) setError(t(classifyPasskeyError(err, 'passkey.add_error')));
+      if (!isActive()) return;
+      setError(t(classifyPasskeyError(err, 'passkey.add_error')));
     } finally {
-      clearSlowWatchdog(true);
-      if (mountedRef.current) setAdding(false);
+      if (isActive()) {
+        clearSlowWatchdog(true);
+        setPromptPending(false);
+        setAdding(false);
+      }
     }
   };
 
@@ -101,7 +131,18 @@ export function PasskeyManager() {
       )}
       {slowNotice && (
         <div role="status" class="dashboard-muted" style={{ color: '#fbbf24', marginBottom: 10 }}>
-          {slowNotice}
+          <span>{slowNotice}</span>
+          {promptPending && (
+            <button
+              type="button"
+              class="btn btn-ghost"
+              data-testid="passkey-manager-cancel-pending"
+              style={{ marginLeft: 8, padding: '2px 8px', fontSize: 12, textDecoration: 'underline' }}
+              onClick={() => cancelPendingAdd(false)}
+            >
+              {t('common.cancel')}
+            </button>
+          )}
         </div>
       )}
 
