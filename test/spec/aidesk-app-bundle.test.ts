@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { NATIVE_COMPILE_TEST_TIMEOUT_MS } from './support/native-exec.js';
 
 import {
@@ -19,6 +19,7 @@ import {
   aideskAgentCompileArgs,
   aideskSigningOrder,
   buildAideskAgent,
+  buildAideskDmg,
   buildAideskInfoPlist,
   machoMinimumSystemVersion,
   resolveAideskMinimumSystemVersion,
@@ -244,6 +245,73 @@ describe('aiDesk application bundle', () => {
  */
 describe('aiDesk disk image', () => {
   const source = readSource('scripts/build-aidesk-app.mjs');
+
+  function withDmgPaths(check: (paths: { appPath: string; outPath: string }) => void) {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-test-aidesk-dmg-'));
+    try {
+      const appPath = join(dir, AIDESK_APP_NAME);
+      mkdirSync(appPath);
+      check({ appPath, outPath: join(dir, 'Resource busy.dmg') });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('removes partial images and retries resource-busy failures from hdiutil diagnostics', () => {
+    withDmgPaths(({ appPath, outPath }) => {
+      const busy = 'hdiutil: create failed - Resource busy';
+      const failures = [
+        Object.assign(new Error('command failed'), { stderr: Buffer.from(busy) }),
+        Object.assign(new Error('command failed'), { stdout: busy }),
+        new Error(busy),
+      ];
+      let attempts = 0;
+      const sleep = vi.fn((_ms: number) => expect(existsSync(outPath)).toBe(false));
+      const runCommand = (file: string) => {
+        if (file !== '/usr/bin/hdiutil') return;
+        expect(existsSync(outPath)).toBe(false);
+        const failure = failures[attempts];
+        attempts += 1;
+        writeFileSync(outPath, failure ? 'partial' : 'complete');
+        if (failure) throw failure;
+      };
+
+      expect(buildAideskDmg({ appPath, outPath }, { runCommand, sleep })).toBe(outPath);
+      expect(attempts).toBe(4);
+      expect(sleep.mock.calls).toEqual([[2000], [4000], [6000]]);
+      expect(readFileSync(outPath, 'utf8')).toBe('complete');
+    });
+  });
+
+  it('rethrows the last resource-busy failure after four attempts', () => {
+    withDmgPaths(({ appPath, outPath }) => {
+      const sleep = vi.fn();
+      let attempts = 0;
+      const runCommand = (file: string) => {
+        if (file !== '/usr/bin/hdiutil') return;
+        attempts += 1;
+        throw new Error(`Attempt ${attempts}\nhdiutil: create failed - Resource busy`);
+      };
+
+      expect(() => buildAideskDmg({ appPath, outPath }, { runCommand, sleep })).toThrow('Attempt 4');
+      expect(attempts).toBe(4);
+      expect(sleep).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it('rethrows non-transient hdiutil failures without waiting', () => {
+    withDmgPaths(({ appPath, outPath }) => {
+      const sleep = vi.fn();
+      const error = new Error(`Command failed: hdiutil create ${outPath}\nhdiutil: create failed - Permission denied`);
+      const runCommand = vi.fn((file: string) => {
+        if (file === '/usr/bin/hdiutil') throw error;
+      });
+
+      expect(() => buildAideskDmg({ appPath, outPath }, { runCommand, sleep })).toThrow(error);
+      expect(runCommand.mock.calls.filter(([file]) => file === '/usr/bin/hdiutil')).toHaveLength(1);
+      expect(sleep).not.toHaveBeenCalled();
+    });
+  });
 
   it('is a format that can carry its notarization ticket', () => {
     // UDZO is a UDIF image, which `stapler` accepts. A sparse or raw image

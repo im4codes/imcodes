@@ -394,25 +394,44 @@ export function publishAideskHelperSidecar(input) {
   return sidecarPath;
 }
 
-export function buildAideskDmg(input) {
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function buildAideskDmg(input, { runCommand = sh, sleep = sleepSync } = {}) {
   const { appPath, outPath, volumeName = product.displayName } = input;
   if (!existsSync(appPath)) throw new Error(`app bundle not found: ${appPath}`);
   const staging = mkdtempSync(join(tmpdir(), 'imcodes-aidesk-dmg-'));
   try {
     cpSync(appPath, join(staging, AIDESK_APP_NAME), { recursive: true, verbatimSymlinks: true });
-    sh('/bin/ln', ['-s', '/Applications', join(staging, 'Applications')]);
+    runCommand('/bin/ln', ['-s', '/Applications', join(staging, 'Applications')]);
     rmSync(outPath, { force: true });
     mkdirSync(dirname(outPath), { recursive: true });
     // UDZO is a UDIF image, which is the format `stapler` accepts; a raw or
     // sparse image would notarize and then refuse the ticket.
-    sh('/usr/bin/hdiutil', [
+    const args = [
       'create',
       '-volname', volumeName,
       '-srcfolder', staging,
       '-ov',
       '-format', 'UDZO',
       outPath,
-    ]);
+    ];
+    const maxAttempts = 4;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        // Capture stderr so hdiutil's failure reason is available to the retry check.
+        runCommand('/usr/bin/hdiutil', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        break;
+      } catch (error) {
+        const diagnostics = [error?.message, error?.stderr, error?.stdout].join('\n');
+        if (attempt === maxAttempts || !/(?:^| - )Resource busy[ \t]*$/imu.test(diagnostics)) {
+          throw error;
+        }
+        rmSync(outPath, { force: true });
+        sleep(2000 * attempt);
+      }
+    }
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
