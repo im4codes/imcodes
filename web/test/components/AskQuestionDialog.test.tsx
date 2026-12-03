@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { h } from 'preact';
+import { h, render as preactRender } from 'preact';
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AskQuestionDialog, resolveAskQuestionSource, type PendingQuestion } from '../../src/components/AskQuestionDialog.js';
@@ -425,6 +425,66 @@ describe('AskQuestionDialog', () => {
       ).toEqual([false, true]);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('immediately submits the updated recommendation and text defaults on the first render BEFORE post-paint useEffect flushes', () => {
+    const onSubmit = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    try {
+      preactRender(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_sub_1',
+            toolUseId: 'tu-pre-effect',
+            waitMs: 60_000,
+            questions: [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: '(Recommended) Fast' }, { label: 'Safe' }],
+              },
+            ],
+          }}
+          onDismiss={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+        host,
+      );
+
+      // Update options under same toolUseId + question count WITHOUT flushing Preact post-paint useEffect
+      preactRender(
+        <AskQuestionDialog
+          pending={{
+            sessionName: 'deck_sub_1',
+            toolUseId: 'tu-pre-effect',
+            waitMs: 60_000,
+            questions: [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: 'Fast' }, { label: '(Recommended) Safe' }],
+              },
+            ],
+          }}
+          onDismiss={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+        host,
+      );
+
+      // Synchronously verify new label is in DOM, new recommended radio is checked, and click Answer immediately
+      expect(host.textContent).toContain('(Recommended) Safe');
+      const radios = Array.from(host.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+      expect(radios.map((r) => r.checked)).toEqual([false, true]);
+      const submitBtn = host.querySelector('button.ask-btn-submit') as HTMLButtonElement;
+      submitBtn.click();
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      expect(onSubmit).toHaveBeenCalledWith('[Mode] (Recommended) Safe');
+    } finally {
+      preactRender(null, host);
+      host.remove();
     }
   });
 });

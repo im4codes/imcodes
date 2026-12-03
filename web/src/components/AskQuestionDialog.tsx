@@ -195,6 +195,98 @@ export function AskQuestionClearButton({
   );
 }
 
+interface AskQuestionFormState {
+  resetKey: string;
+  selections: Array<Set<number>>;
+  texts: string[];
+}
+
+/**
+ * Shared render-synchronized form state for AskQuestionDialog and AskQuestionTimelineCard.
+ * Resolves fresh recommended defaults and empty texts synchronously on render whenever
+ * `resetKey` changes, eliminating stale-index submits before post-paint effects run.
+ */
+export function useAskQuestionFormState(
+  resetKey: string,
+  displayQuestions: readonly AskQuestionItem[],
+) {
+  const [formState, setFormState] = useState<AskQuestionFormState>(() => ({
+    resetKey,
+    selections: getDefaultAskQuestionSelections(displayQuestions),
+    texts: displayQuestions.map(() => ''),
+  }));
+
+  const isFresh = formState.resetKey === resetKey;
+  const selections = isFresh ? formState.selections : getDefaultAskQuestionSelections(displayQuestions);
+  const texts = isFresh ? formState.texts : displayQuestions.map(() => '');
+
+  useEffect(() => {
+    if (formState.resetKey === resetKey) return;
+    setFormState({
+      resetKey,
+      selections: getDefaultAskQuestionSelections(displayQuestions),
+      texts: displayQuestions.map(() => ''),
+    });
+  }, [resetKey, formState.resetKey, displayQuestions]);
+
+  function resolveBase(prev: AskQuestionFormState): { baseSelections: Array<Set<number>>; baseTexts: string[] } {
+    if (prev.resetKey === resetKey) {
+      return { baseSelections: prev.selections, baseTexts: prev.texts };
+    }
+    return {
+      baseSelections: getDefaultAskQuestionSelections(displayQuestions),
+      baseTexts: displayQuestions.map(() => ''),
+    };
+  }
+
+  function clearQuestionSelection(qi: number) {
+    setFormState((prev) => {
+      const { baseSelections, baseTexts } = resolveBase(prev);
+      const nextSelections = displayQuestions.map((_, idx) => new Set(baseSelections[idx] ?? []));
+      if (nextSelections[qi]) nextSelections[qi] = new Set();
+      return { resetKey, selections: nextSelections, texts: baseTexts };
+    });
+  }
+
+  function selectSingleOption(qi: number, oi: number) {
+    setFormState((prev) => {
+      const { baseSelections, baseTexts } = resolveBase(prev);
+      const nextSelections = displayQuestions.map((_, idx) => new Set(baseSelections[idx] ?? []));
+      if (nextSelections[qi]) nextSelections[qi] = new Set([oi]);
+      return { resetKey, selections: nextSelections, texts: baseTexts };
+    });
+  }
+
+  function toggleMultiOption(qi: number, oi: number) {
+    setFormState((prev) => {
+      const { baseSelections, baseTexts } = resolveBase(prev);
+      const nextSelections = displayQuestions.map((_, idx) => new Set(baseSelections[idx] ?? []));
+      if (nextSelections[qi]) {
+        if (nextSelections[qi].has(oi)) nextSelections[qi].delete(oi);
+        else nextSelections[qi].add(oi);
+      }
+      return { resetKey, selections: nextSelections, texts: baseTexts };
+    });
+  }
+
+  function setQuestionText(qi: number, value: string) {
+    setFormState((prev) => {
+      const { baseSelections, baseTexts } = resolveBase(prev);
+      const nextTexts = displayQuestions.map((_, idx) => (idx === qi ? value : (baseTexts[idx] ?? '')));
+      return { resetKey, selections: baseSelections, texts: nextTexts };
+    });
+  }
+
+  return {
+    selections,
+    texts,
+    clearQuestionSelection,
+    selectSingleOption,
+    toggleMultiOption,
+    setQuestionText,
+  };
+}
+
 export function AskQuestionDialog({
   pending,
   onSubmit,
@@ -247,37 +339,15 @@ export function AskQuestionDialog({
   const waitRemainSec = Math.max(0, Math.ceil((waitMs - elapsed) / 1000));
   const retentionRemainSec = Math.max(0, Math.ceil((totalMs - elapsed) / 1000));
 
-  // State: for each question, either selected indices (multiSelect) or text value
-  const [selections, setSelections] = useState<Array<Set<number>>>(() =>
-    getDefaultAskQuestionSelections(displayQuestions)
-  );
-  const [texts, setTexts] = useState<string[]>(() => displayQuestions.map(() => ''));
   const resetKey = `${pending.toolUseId}\0${questionsSignature}`;
-  const lastResetKeyRef = useRef(resetKey);
-
-  useEffect(() => {
-    if (lastResetKeyRef.current === resetKey) return;
-    lastResetKeyRef.current = resetKey;
-    setSelections(getDefaultAskQuestionSelections(displayQuestions));
-    setTexts(displayQuestions.map(() => ''));
-  }, [resetKey, displayQuestions]);
-
-  function clearQuestionSelection(qi: number) {
-    setSelections((prev) => {
-      const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-      next[qi] = new Set();
-      return next;
-    });
-  }
-
-  function toggleOption(qi: number, oi: number) {
-    setSelections((prev) => {
-      const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-      if (next[qi].has(oi)) next[qi].delete(oi);
-      else next[qi].add(oi);
-      return next;
-    });
-  }
+  const {
+    selections,
+    texts,
+    clearQuestionSelection,
+    selectSingleOption,
+    toggleMultiOption,
+    setQuestionText,
+  } = useAskQuestionFormState(resetKey, displayQuestions);
 
   function buildAnswer(): string {
     return buildAskQuestionAnswer(displayQuestions, selections, texts);
@@ -334,15 +404,8 @@ export function AskQuestionDialog({
                       name={`ask-modal-${pending.toolUseId}-${qi}`}
                       selected={Boolean(selections[qi]?.has(oi))}
                       onChange={() => {
-                        if (q.multiSelect) {
-                          toggleOption(qi, oi);
-                        } else {
-                          setSelections((prev) => {
-                            const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-                            next[qi] = new Set([oi]);
-                            return next;
-                          });
-                        }
+                        if (q.multiSelect) toggleMultiOption(qi, oi);
+                        else selectSingleOption(qi, oi);
                       }}
                     />
                   ))}
@@ -362,8 +425,7 @@ export function AskQuestionDialog({
                 : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
               value={texts[qi] ?? ''}
               onInput={(e) => {
-                const v = (e.target as HTMLInputElement).value;
-                setTexts((prev) => prev.map((t, i) => i === qi ? v : t));
+                setQuestionText(qi, (e.target as HTMLInputElement).value);
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {

@@ -105,11 +105,10 @@ import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { AgentTodoList } from './AgentTodoList.js';
 import { DelegationClaimBadge, readDelegationClaimMetadata } from './DelegationClaimBadge.js';
 import { DelegationReplyInstructionCardView, DelegationSenderCardView } from './DelegationProtocolCard.js';
-import { AskQuestionClearButton, AskQuestionOption, buildAskQuestionAnswer, localizeAskQuestionItem, type AskQuestionItem } from './AskQuestionDialog.js';
+import { AskQuestionClearButton, AskQuestionOption, buildAskQuestionAnswer, localizeAskQuestionItem, useAskQuestionFormState, type AskQuestionItem } from './AskQuestionDialog.js';
 import {
   extractAskQuestionsFromToolCallPayload,
   getAskQuestionSignature,
-  getDefaultAskQuestionSelections,
   isAskQuestionToolName,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
@@ -8718,36 +8717,18 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
     () => getAskQuestionSignature(displayQuestions),
     [displayQuestions],
   );
-  const [selections, setSelections] = useState<Array<Set<number>>>(() =>
-    getDefaultAskQuestionSelections(displayQuestions),
-  );
-  const [texts, setTexts] = useState<string[]>(() => displayQuestions.map(() => ''));
-  const [submitted, setSubmitted] = useState(false);
-  const [submittedAnswer, setSubmittedAnswer] = useState<string | null>(null);
   const resetKey = `${event.eventId}\0${questionsSignature}`;
-  const lastResetKeyRef = useRef(resetKey);
-  const lastEventIdRef = useRef(event.eventId);
-
-  useEffect(() => {
-    if (lastEventIdRef.current !== event.eventId) {
-      lastEventIdRef.current = event.eventId;
-      setSubmitted(false);
-      setSubmittedAnswer(null);
-    }
-    if (lastResetKeyRef.current !== resetKey) {
-      lastResetKeyRef.current = resetKey;
-      setSelections(getDefaultAskQuestionSelections(displayQuestions));
-      setTexts(displayQuestions.map(() => ''));
-    }
-  }, [event.eventId, resetKey, displayQuestions]);
-
-  function clearQuestionSelection(qi: number) {
-    setSelections((prev) => {
-      const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-      next[qi] = new Set();
-      return next;
-    });
-  }
+  const {
+    selections,
+    texts,
+    clearQuestionSelection,
+    selectSingleOption,
+    toggleMultiOption,
+    setQuestionText,
+  } = useAskQuestionFormState(resetKey, displayQuestions);
+  const [submittedState, setSubmittedState] = useState<{ eventId: string; answer: string } | null>(null);
+  const submitted = submittedState?.eventId === event.eventId;
+  const submittedAnswer = submitted ? submittedState.answer : null;
 
   const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
   const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0 && !submitted;
@@ -8759,8 +8740,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
     const answer = buildAskQuestionAnswer(displayQuestions, selections, texts);
     const result = onAskAnswer(toolUseId, answer);
     if (result !== false) {
-      setSubmittedAnswer(answer);
-      setSubmitted(true);
+      setSubmittedState({ eventId: event.eventId, answer });
     }
   }
 
@@ -8793,16 +8773,8 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
                         selected={Boolean(selections[qi]?.has(oi))}
                         optionClassName="ask-question-timeline-option"
                         onChange={() => {
-                          setSelections((prev) => {
-                            const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-                            if (q.multiSelect) {
-                              if (next[qi].has(oi)) next[qi].delete(oi);
-                              else next[qi].add(oi);
-                            } else {
-                              next[qi] = new Set([oi]);
-                            }
-                            return next;
-                          });
+                          if (q.multiSelect) toggleMultiOption(qi, oi);
+                          else selectSingleOption(qi, oi);
                         }}
                       />
                     ))}
@@ -8822,8 +8794,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
                   : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
                 value={texts[qi] ?? ''}
                 onInput={(e) => {
-                  const value = (e.target as HTMLInputElement).value;
-                  setTexts((prev) => displayQuestions.map((_, idx) => (idx === qi ? value : (prev[idx] ?? ''))));
+                  setQuestionText(qi, (e.target as HTMLInputElement).value);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {

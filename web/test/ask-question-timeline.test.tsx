@@ -3,7 +3,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
-import { h } from 'preact';
+import { h, render as preactRender } from 'preact';
 import type { TimelineEvent } from '../src/ws-client.js';
 import {
   isAskQuestionSessionVisible,
@@ -1250,5 +1250,59 @@ describe('ask.question timeline card option clickability & indicators', () => {
       Array.from(container.querySelectorAll('[data-event-id="ask-same-unrec"] input[type="radio"]'))
         .map((r) => (r as HTMLInputElement).checked),
     ).toEqual([false, true]);
+  });
+
+  it('immediately submits updated recommendation on the first render BEFORE post-paint useEffect flushes in AskQuestionTimelineCard', () => {
+    const onAskAnswer = vi.fn(() => true);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    try {
+      preactRender(
+        <ChatView
+          events={[
+            makeAskEvent('ask-pre-effect', [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: '(Recommended) Fast' }, { label: 'Safe' }],
+              },
+            ], 'tu-pre-inline', 1_700_000_007_000),
+          ]}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />,
+        host,
+      );
+
+      // Update options under same eventId + question count WITHOUT flushing Preact post-paint useEffect
+      preactRender(
+        <ChatView
+          events={[
+            makeAskEvent('ask-pre-effect', [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: 'Fast' }, { label: '(Recommended) Safe' }],
+              },
+            ], 'tu-pre-inline', 1_700_000_007_000),
+          ]}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />,
+        host,
+      );
+
+      const card = host.querySelector('[data-event-id="ask-pre-effect"]')!;
+      expect(card.textContent).toContain('(Recommended) Safe');
+      const radios = Array.from(card.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+      expect(radios.map((r) => r.checked)).toEqual([false, true]);
+      const submitBtn = card.querySelector('button.ask-btn-submit') as HTMLButtonElement;
+      submitBtn.click();
+      expect(onAskAnswer).toHaveBeenCalledTimes(1);
+      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-inline', '[Mode] (Recommended) Safe');
+    } finally {
+      preactRender(null, host);
+      host.remove();
+    }
   });
 });
