@@ -117,6 +117,14 @@ function makeDb(
   const discussionComments = new Map<string, Record<string, unknown>>();
   const db = {
     queryOne: async (sql: string, params?: unknown[]) => {
+      if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+        return {
+          id: params?.[0],
+          server_id: params?.[1],
+          transport_config: typeof params?.[19] === 'string' ? JSON.parse(params[19] as string) : {},
+          updated_at: Number(params?.[14] ?? 1000),
+        };
+      }
       if (sql.includes('SELECT token_hash')) return { token_hash: sha256Hex('t'), owner_status: 'active', ...(options.ownerUserId ? { user_id: options.ownerUserId } : {}) };
       if (sql.includes('runtime_type')) return { runtime_type: runtimeType };
       if (sql.includes('SELECT 1 FROM sessions')) return { exists: 1 };
@@ -132,6 +140,16 @@ function makeDb(
       return null;
     },
     query: async (sql: string, params?: unknown[]) => {
+      if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING') && params) {
+        return Array.from({ length: Math.floor(params.length / 21) }, (_, idx) => {
+          const offset = idx * 21;
+          return {
+            id: params[offset],
+            transport_config: typeof params[offset + 19] === 'string' ? JSON.parse(params[offset + 19] as string) : {},
+            updated_at: Number(params[offset + 14] ?? 1000),
+          };
+        });
+      }
       if (sql.includes('FROM sub_sessions')) {
         const serverIdParam = params?.[0];
         const parentSessionParam = params?.[1];

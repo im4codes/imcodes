@@ -58,9 +58,32 @@ function makeTrackedDb() {
     ['sub-race-1', { type: 'claude-code-sdk', cc_preset_id: 'InitPreset', requested_model: 'init', active_model: 'init' }],
   ]);
   const updates: Array<{ table: 'sessions' | 'sub_sessions'; key: string; patch: Record<string, unknown> }> = [];
+  const applySubSessionUpdate = (sql: string, params: unknown[]) => {
+    const id = String(params[params.length - 2]);
+    const row = subSessions.get(id) ?? {};
+    const setClause = sql.slice('UPDATE sub_sessions SET '.length, sql.indexOf(' WHERE '));
+    const cols = setClause.split(',').map((s) => s.trim().split(' = ')[0]);
+    const patch: Record<string, unknown> = {};
+    let updatedAt = Number((row as Record<string, unknown>).updated_at ?? 0) + 1;
+    cols.forEach((col, i) => {
+      if (col && col !== 'updated_at') {
+        patch[col] = params[i];
+        (row as Record<string, unknown>)[col] = params[i];
+      } else if (col === 'updated_at') {
+        updatedAt = Math.max(updatedAt, Number(params[i] ?? 0));
+      }
+    });
+    (row as Record<string, unknown>).updated_at = updatedAt;
+    subSessions.set(id, row);
+    updates.push({ table: 'sub_sessions', key: id, patch });
+    return { updated_at: updatedAt };
+  };
 
   const db = {
     queryOne: async (sql: string, params: unknown[] = []) => {
+      if (sql.startsWith('UPDATE sub_sessions SET')) {
+        return applySubSessionUpdate(sql, params);
+      }
       if (sql.includes('FROM servers')) {
         return { token_hash: 'valid-hash', owner_status: 'active', node_role: 'full', revoked_at: null };
       }
@@ -93,19 +116,7 @@ function makeTrackedDb() {
         mainSessions.set(name, row);
         updates.push({ table: 'sessions', key: name, patch });
       } else if (sql.startsWith('UPDATE sub_sessions SET')) {
-        const id = String(params[params.length - 2]);
-        const row = subSessions.get(id) ?? {};
-        const setClause = sql.slice('UPDATE sub_sessions SET '.length, sql.indexOf(' WHERE '));
-        const cols = setClause.split(',').map((s) => s.trim().split(' = ')[0]);
-        const patch: Record<string, unknown> = {};
-        cols.forEach((col, i) => {
-          if (col && col !== 'updated_at') {
-            patch[col] = params[i];
-            (row as Record<string, unknown>)[col] = params[i];
-          }
-        });
-        subSessions.set(id, row);
-        updates.push({ table: 'sub_sessions', key: id, patch });
+        applySubSessionUpdate(sql, params);
       }
       return { changes: 1 };
     },
