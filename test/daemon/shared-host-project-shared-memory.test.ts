@@ -65,6 +65,8 @@ import {
 } from '../../src/store/context-store.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 import { registerMemoryShortRef } from '../../src/context/memory-short-ref.js';
+import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
+import { serializeContextNamespace } from '../../src/context/context-keys.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
@@ -1253,5 +1255,101 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
     expect(testServer.projections.get(hostBProjId)?.server_id).toBe(SERVER_ID_PEER);
     expect(testServer.projections.get(hostAProjId)?.status).toBe('active');
     expect(testServer.projections.get(hostBProjId)?.status).toBe('active');
+
+    // 5. Concurrent first-publish on the same host with varying idempotencyKeys & casing/whitespace converges cleanly
+    const [concE2e1, concE2e2] = await Promise.all([
+      postRpc(ownerSession, {
+        tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+        input: { content: '  Concurrent E2E Rule  ', targetScope: 'project_shared', idempotencyKey: 'conc-e2e-1' },
+      }),
+      postRpc(ownerSession, {
+        tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+        input: { content: 'concurrent e2e rule', targetScope: 'project_shared', idempotencyKey: 'conc-e2e-2' },
+      }),
+    ]);
+    expect(concE2e1.body).toMatchObject({ ok: true, result: { status: 'ok', scope: 'project_shared', state: 'active' } });
+    expect(concE2e2.body).toMatchObject({ ok: true, result: { status: 'ok', scope: 'project_shared', state: 'active' } });
+    const concId1 = String((concE2e1.body.result as { projectionId: string }).projectionId);
+    const concId2 = String((concE2e2.body.result as { projectionId: string }).projectionId);
+    expect(concId1).toBe(concId2);
+    expect(listProcessedProjections(legacyNs).filter((p) => p.id === concId1)).toHaveLength(1);
+    expect(getProcessedProjectionById(concId1)?.sourceEventIds).toEqual(expect.arrayContaining(['conc-e2e-1', 'conc-e2e-2']));
+
+    // 6. Upgrade retry boundary: atomic supersede committed with pre-upgrade `supersede:<target>:<fingerprint>` formula
+    // and lost ACK retries cleanly through upgraded daemon (no 409 target_not_active).
+    const preUpgradeTargetRes = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: { content: 'Pre-upgrade target observation', targetScope: 'project_shared' },
+    });
+    expect(preUpgradeTargetRes.body).toMatchObject({ ok: true, result: { status: 'ok' } });
+    const oldTargetId = String((preUpgradeTargetRes.body.result as { projectionId: string }).projectionId);
+    const oldTargetRef = registerMemoryShortRef({
+      kind: 'projection',
+      id: oldTargetId,
+      namespace: { scope: 'project_shared', projectId: PROJECT_REPO, userId: OWNER_ID },
+    });
+
+    const replacementContent = 'Post-upgrade retried supersede content';
+    const supersedeNs = { scope: 'project_shared' as const, projectId: PROJECT_REPO, userId: OWNER_ID };
+    const supersedeScopeKey = serializeContextNamespace(supersedeNs);
+    const replacementFp = computeMemoryFingerprint({ kind: 'note', content: replacementContent, scopeKey: supersedeScopeKey });
+    const preUpgradeSupersedeId = `proj:${computeMemoryFingerprint({
+      kind: 'note',
+      content: `supersede:${oldTargetId}:${replacementFp}`,
+      scopeKey: supersedeScopeKey,
+    })}`;
+
+    // Simulate pre-upgrade commit directly on /shared-context/supersede with lost ACK (nothing saved locally)
+    const preUpgradeCommit = await fetch(`${cloudUrl}/api/server/${SERVER_ID}/shared-context/supersede`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${DAEMON_TOKEN}`,
+        [SHARED_MACHINE_AUTHORITY_HEADER]: ownerToken!,
+      },
+      body: JSON.stringify({
+        namespace: supersedeNs,
+        projection: {
+          id: preUpgradeSupersedeId,
+          namespace: supersedeNs,
+          class: 'durable_memory_candidate',
+          origin: 'user_note',
+          sourceEventIds: [`obs:${replacementFp}`],
+          summary: replacementContent,
+          content: { text: replacementContent },
+          contentHash: '',
+          createdAt: 5000,
+          updatedAt: 5000,
+        },
+        supersedeTargetId: oldTargetId,
+      }),
+    });
+    expect(preUpgradeCommit.status).toBe(200);
+    expect(testServer.projections.get(oldTargetId)?.status).toBe('archived');
+    expect(testServer.projections.get(oldTargetId)?.superseded_by_id).toBe(preUpgradeSupersedeId);
+    expect(getProcessedProjectionById(preUpgradeSupersedeId)).toBeUndefined();
+
+    // Retry through upgraded daemon entry with same replacesRef & content -> idempotent 200 ok!
+    const upgradeRetryRes = await postRpc(ownerSession, {
+      tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+      input: {
+        content: replacementContent,
+        targetScope: 'project_shared',
+        replacesRef: oldTargetRef,
+      },
+    });
+    expect(upgradeRetryRes.status).toBe(200);
+    expect(upgradeRetryRes.body).toMatchObject({
+      ok: true,
+      result: {
+        status: 'ok',
+        projectionId: preUpgradeSupersedeId,
+        retiredIds: [oldTargetId],
+        scope: 'project_shared',
+        state: 'active',
+      },
+    });
+    expect(getProcessedProjectionById(oldTargetId)).toBeUndefined();
+    expect(getProcessedProjectionById(preUpgradeSupersedeId)).toBeDefined();
   });
 });

@@ -359,6 +359,71 @@ describe('memory MCP write tools', () => {
     expect((hostAExplicit as { projectionId: string }).projectionId).not.toBe(
       (hostBExplicit as { projectionId: string }).projectionId,
     );
+
+    // 4. Concurrent first-publish on same host with different idempotencyKey & casing/whitespace:
+    // both read-only lookups see null before first confirm, yet derive the exact same projection ID and merge sources.
+    const concurrentStore = new Map<string, any>();
+    let lookupArrivals = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+    const concurrentFind = vi.fn(async () => {
+      lookupArrivals += 1;
+      if (lookupArrivals === 2) releaseBarrier();
+      await barrier;
+      return null;
+    });
+    const concurrentWrite = vi.fn((input) => {
+      const existing = concurrentStore.get(input.id);
+      const merged = existing
+        ? Array.from(new Set([...existing.sourceEventIds, ...input.sourceEventIds]))
+        : input.sourceEventIds;
+      const row = {
+        id: input.id,
+        namespace: input.namespace,
+        scope: input.namespace.scope,
+        class: input.class,
+        sourceEventIds: merged,
+        summary: input.summary,
+        content: input.content,
+        createdAt: existing?.createdAt ?? input.createdAt ?? 100,
+        updatedAt: input.updatedAt ?? 100,
+        hitCount: 0,
+      };
+      concurrentStore.set(row.id, row);
+      return row;
+    });
+    const concurrentReplicateIds: string[] = [];
+    const concurrentReplicate = vi.fn(async (_creds: any, payload: any) => {
+      concurrentReplicateIds.push(payload.projection.id);
+      return { acceptedIds: [payload.projection.id], retiredIds: [] };
+    });
+    const [conc1, conc2] = await Promise.all([
+      saveObservation(
+        { content: '  Concurrent First Rule  ', targetScope: 'project_shared', idempotencyKey: 'conc-k1' },
+        callerHostA,
+        {
+          writeProcessedProjection: concurrentWrite,
+          findPriorSharedProjection: concurrentFind,
+          replicateSharedDirect: concurrentReplicate,
+          loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-host-a', token: 'tok-a' }),
+        },
+      ),
+      saveObservation(
+        { content: 'concurrent first rule', targetScope: 'project_shared', idempotencyKey: 'conc-k2' },
+        callerHostA,
+        {
+          writeProcessedProjection: concurrentWrite,
+          findPriorSharedProjection: concurrentFind,
+          replicateSharedDirect: concurrentReplicate,
+          loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-host-a', token: 'tok-a' }),
+        },
+      ),
+    ]);
+    expect(conc1).toMatchObject({ status: 'ok', scope: 'project_shared', state: 'active' });
+    expect(conc2).toMatchObject({ status: 'ok', scope: 'project_shared', state: 'active' });
+    expect(concurrentReplicateIds[0]).toBe(concurrentReplicateIds[1]);
+    expect(concurrentStore.size).toBe(1);
+    expect(concurrentStore.get(concurrentReplicateIds[0]!)?.sourceEventIds).toEqual(['conc-k1', 'conc-k2']);
   });
 
   it('saves preferences through explicit observation writes without @pref parsing authority', async () => {

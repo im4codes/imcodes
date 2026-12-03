@@ -92,14 +92,16 @@ function deriveSharedProjectionId(params: {
   serverId: string;
   scopeKey: string;
   fingerprint: string;
-  idempotencyKey?: string;
+  normSummary: string;
   supersedeTargetId?: string;
 }): string {
+  // Preserve the exact pre-upgrade `supersede:<target>:<fingerprint>` formula so an
+  // atomic replace committed before upgrade whose ACK was lost remains idempotently
+  // retryable; isolate non-supersede first writes by publishing server, scope+author,
+  // and normalized summary so concurrent writes converge and hosts do not collide.
   const key = params.supersedeTargetId
-    ? `supersede:v1:${params.serverId}:${params.supersedeTargetId}:${params.fingerprint}`
-    : params.idempotencyKey
-      ? `shared:v1:${params.serverId}:${params.idempotencyKey}:${params.fingerprint}`
-      : `shared:v1:${params.serverId}:${params.fingerprint}`;
+    ? `supersede:${params.supersedeTargetId}:${params.fingerprint}`
+    : `shared:v1:${params.serverId}:${params.normSummary}`;
   return `proj:${computeMemoryFingerprint({
     kind: 'note',
     content: key,
@@ -246,6 +248,8 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
       ...(resolvedSharedMachineAuthority !== undefined ? { sharedMachineAuthority: resolvedSharedMachineAuthority } : {}),
     };
 
+    const normSummary = normalizeSummaryForFingerprint(content);
+
     if (deps.supersedeTargetId) {
       // Single-op atomic shared supersede via dedicated `/shared-context/supersede` endpoint:
       // bypasses pendingProjectionIds, fails closed (e.g. 404 on older servers) before any write,
@@ -255,6 +259,7 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
         serverId: effectiveCreds.serverId,
         scopeKey,
         fingerprint,
+        normSummary,
         supersedeTargetId: deps.supersedeTargetId,
       });
       const directSupersedeFn = deps.replicateSharedSupersede ?? replicateSupersedeProjectionDirect;
@@ -307,7 +312,6 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
     }
 
     const ts = now ?? Date.now();
-    const normSummary = normalizeSummaryForFingerprint(content);
     let priorProjection: ProcessedContextProjection | null = null;
     if (deps.findPriorSharedProjection) {
       const candidate = await deps.findPriorSharedProjection(sharedNamespace, content).catch(() => null);
@@ -334,7 +338,7 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
       serverId: effectiveCreds.serverId,
       scopeKey,
       fingerprint,
-      idempotencyKey,
+      normSummary,
     });
     const outboundSourceIds = priorProjection
       ? Array.from(new Set([...priorProjection.sourceEventIds, sourceEventId]))
