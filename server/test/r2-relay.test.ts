@@ -1,6 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { presignR2, r2RelayConfig, r2StagingKey, sweepR2Staging, startR2RelayCleanup } from '../src/services/r2-relay.js';
-import { createR2Progress, R2_RELAY_LIMITS } from '../../shared/r2-relay.js';
+import {
+  presignR2,
+  presignR2PartUpload,
+  createR2MultipartUpload,
+  listR2MultipartParts,
+  completeR2MultipartUpload,
+  abortR2MultipartUpload,
+  r2RelayConfig,
+  r2StagingKey,
+  sweepR2Staging,
+  startR2RelayCleanup,
+} from '../src/services/r2-relay.js';
+import { createR2Progress, computeR2MultipartPartSize, expectedR2PartSize, R2_RELAY_LIMITS } from '../../shared/r2-relay.js';
 const config = { accountId: 'a'.repeat(32), bucket: 'private-staging', accessKeyId: 'access-test', secretAccessKey: 'secret-test' };
 const env = { USE_R2_RELAY: 'true', R2_ACCOUNT_ID: config.accountId, R2_BUCKET: config.bucket,
   R2_ACCESS_KEY_ID: config.accessKeyId, R2_SECRET_ACCESS_KEY: config.secretAccessKey };
@@ -50,36 +61,89 @@ describe('R2 signing and lifecycle', () => {
     expect(unicodeUrl.searchParams.get('X-Amz-SignedHeaders')?.split(';')).toEqual(['content-length', 'host']);
     expect(unicodeUrl.searchParams.get('X-Amz-Signature')).toMatch(/^[a-f0-9]{64}$/);
   });
-  it('sweeps at exactly 12h, survives restart by listing storage and paginates only staging', async () => {
+  it('sweeps at exactly 12h (objects + incomplete multipart uploads), survives restart and paginates only staging', async () => {
     const fresh = key.replace('hello', 'fresh'); const other = 'durable/keep';
+    const mpExpired = `staging/2026-11-12/${'c'.repeat(32)}-stale.zip`;
+    const mpFresh = `staging/2026-11-13/${'d'.repeat(32)}-active.zip`;
     const block = (k: string, date: number) => `<Contents><Key>${k.replace(/&/g, '&amp;').replace('世界', '&#x4e16;&#30028;')}</Key><LastModified>${new Date(date).toISOString()}</LastModified></Contents>`;
-    const fetch = vi.fn().mockResolvedValueOnce(new Response(`<ListBucketResult>${block(key, now - R2_RELAY_LIMITS.OBJECT_TTL_MS)}${block(fresh, now - R2_RELAY_LIMITS.OBJECT_TTL_MS + 1)}${block(other, 0)}<NextContinuationToken>next&amp;page</NextContinuationToken></ListBucketResult>`))
+    const mpBlock = (k: string, id: string, date: number) => `<Upload><Key>${k}</Key><UploadId>${id}</UploadId><Initiated>${new Date(date).toISOString()}</Initiated></Upload>`;
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(`<ListBucketResult>${block(key, now - R2_RELAY_LIMITS.OBJECT_TTL_MS)}${block(fresh, now - R2_RELAY_LIMITS.OBJECT_TTL_MS + 1)}${block(other, 0)}<NextContinuationToken>next&amp;page</NextContinuationToken></ListBucketResult>`))
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(new Response('<ListBucketResult></ListBucketResult>'));
+      .mockResolvedValueOnce(new Response('<ListBucketResult></ListBucketResult>'))
+      .mockResolvedValueOnce(new Response(`<ListMultipartUploadsResult>${mpBlock(mpExpired, 'up-stale', now - R2_RELAY_LIMITS.OBJECT_TTL_MS)}${mpBlock(mpFresh, 'up-fresh', now - 1000)}<IsTruncated>true</IsTruncated><NextKeyMarker>k2</NextKeyMarker><NextUploadIdMarker>u2</NextUploadIdMarker></ListMultipartUploadsResult>`))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response('<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'));
     vi.stubGlobal('fetch', fetch);
-    expect(await sweepR2Staging(config, now)).toBe(1);
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(await sweepR2Staging(config, now)).toBe(2);
+    expect(fetch).toHaveBeenCalledTimes(6);
     const urls = fetch.mock.calls.map((call) => new URL(call[0]));
     expect(urls[0]!.searchParams.get('prefix')).toBe('staging/');
     expect(decodeURIComponent(urls[1]!.pathname)).toContain(key);
     expect(fetch.mock.calls[1]![1].method).toBe('DELETE');
     expect(urls[2]!.searchParams.get('continuation-token')).toBe('next&page');
+    expect(urls[3]!.searchParams.has('uploads')).toBe(true);
+    expect(urls[4]!.searchParams.get('uploadId')).toBe('up-stale');
+    expect(fetch.mock.calls[4]![1].method).toBe('DELETE');
+    expect(urls[5]!.searchParams.get('key-marker')).toBe('k2');
+    expect(urls[5]!.searchParams.get('upload-id-marker')).toBe('u2');
   });
   it('does not let one failed deletion strand other expired objects, and retries storage inventory next sweep', async () => {
     const other = key.replace('hello', 'other');
     const xml = `<ListBucketResult>${[key, other].map((k) => `<Contents><Key>${k.replace(/&/g, '&amp;').replace('世界', '&#x4e16;&#30028;')}</Key><LastModified>${new Date(now - R2_RELAY_LIMITS.OBJECT_TTL_MS).toISOString()}</LastModified></Contents>`).join('')}</ListBucketResult>`;
+    const emptyMp = '<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>';
     const fetch = vi.fn().mockResolvedValueOnce(new Response(xml)).mockResolvedValueOnce(new Response(null, { status: 503 }))
-      .mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(new Response(xml))
-      .mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(new Response(null, { status: 204 }));
+      .mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(new Response(emptyMp))
+      .mockResolvedValueOnce(new Response(xml))
+      .mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(emptyMp));
     vi.stubGlobal('fetch', fetch);
     expect(await sweepR2Staging(config, now)).toBe(1);
     expect(await sweepR2Staging(config, now)).toBe(2);
-    expect(fetch).toHaveBeenCalledTimes(6);
+    expect(fetch).toHaveBeenCalledTimes(8);
   });
 
   it('surfaces failed sweeps for retry rather than treating an HTTP error as an empty listing', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('denied', { status: 403 })));
     await expect(sweepR2Staging(config, now)).rejects.toThrow('r2_status_403');
+  });
+  it('handles S3 multipart upload creation, part signing, paginated ListParts, XML completion, and abort', async () => {
+    const mpKey = `staging/2026-11-13/${'e'.repeat(32)}-bundle.zip`;
+    const partUrl = new URL(presignR2PartUpload(config, mpKey, 'mp-id-1', 2, 1024, now));
+    expect(partUrl.searchParams.get('partNumber')).toBe('2');
+    expect(partUrl.searchParams.get('uploadId')).toBe('mp-id-1');
+    expect(partUrl.searchParams.get('X-Amz-SignedHeaders')?.split(';')).toEqual(['content-length', 'host']);
+    expect(() => presignR2PartUpload(config, mpKey, 'mp-id-1', 0, 1024, now)).toThrow('invalid_part_number');
+    expect(() => presignR2PartUpload(config, '../evil', 'mp-id-1', 1, 1024, now)).toThrow('invalid_staging_key');
+
+    const hugeSize = 100 * 1024 * 1024 * 1024; // 100 GiB keeps <= 10,000 parts
+    const scaledPartSize = computeR2MultipartPartSize(hugeSize);
+    expect(Math.ceil(hugeSize / scaledPartSize)).toBeLessThanOrEqual(R2_RELAY_LIMITS.MULTIPART_MAX_PARTS);
+    expect(expectedR2PartSize(8 * 1024 * 1024 + 1, 8 * 1024 * 1024, 1, 2)).toBe(8 * 1024 * 1024);
+    expect(expectedR2PartSize(8 * 1024 * 1024 + 1, 8 * 1024 * 1024, 2, 2)).toBe(1);
+
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>s3-mp-99</UploadId></InitiateMultipartUploadResult>'))
+      .mockResolvedValueOnce(new Response('<ListPartsResult><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber><ETag>&quot;e1&quot;</ETag><Size>8388608</Size></Part></ListPartsResult>'))
+      .mockResolvedValueOnce(new Response('<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>2</PartNumber><ETag>&quot;e2&quot;</ETag><Size>5</Size></Part></ListPartsResult>'))
+      .mockResolvedValueOnce(new Response('<CompleteMultipartUploadResult><ETag>"final"</ETag></CompleteMultipartUploadResult>'))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetch);
+
+    expect(await createR2MultipartUpload(config, mpKey)).toBe('s3-mp-99');
+    const parts = await listR2MultipartParts(config, mpKey, 's3-mp-99');
+    expect(parts).toEqual([
+      { partNumber: 1, etag: '"e1"', size: 8388608 },
+      { partNumber: 2, etag: '"e2"', size: 5 },
+    ]);
+    await completeR2MultipartUpload(config, mpKey, 's3-mp-99', [parts[1]!, parts[0]!]);
+    const completeInit = fetch.mock.calls[3]![1] as RequestInit;
+    expect(completeInit.method).toBe('POST');
+    expect(String(completeInit.body)).toBe(
+      '<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;e1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;e2&quot;</ETag></Part></CompleteMultipartUpload>',
+    );
+    await abortR2MultipartUpload(config, mpKey, 's3-mp-99');
+    expect(fetch.mock.calls[4]![1]).toMatchObject({ method: 'DELETE' });
   });
   it('uses EWMA, clamps monotonic byte counts, handles zero-size and unknown initial ETA', () => {
     const progress = createR2Progress(1000, 0);

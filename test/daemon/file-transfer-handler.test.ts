@@ -561,11 +561,16 @@ describe('file-transfer local handle hardening', () => {
       expect(done.sent.some((m) => (m as { type?: string }).type === 'file.upload_done')).toBe(false);
     });
 
-    it('keeps the original three-attempt policy for HTTP failures (no pre-connect retry)', async () => {
+    it('retries transient HTTP 503 across the expanded 5-attempt budget without multiplying pre-connect waits, and fails fast on 404', async () => {
       const fetchMock = vi.fn().mockImplementation(async () => new Response('', { status: 503 }));
       const done = await runUploadFetch(fetchMock, 'relay-503');
-      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock).toHaveBeenCalledTimes(5);
       expect(done.sent.filter((m) => (m as { type?: string }).type === 'file.upload_error')).toHaveLength(1);
+
+      const notFoundMock = vi.fn().mockImplementation(async () => new Response('', { status: 404 }));
+      const done404 = await runUploadFetch(notFoundMock, 'relay-404');
+      expect(notFoundMock).toHaveBeenCalledTimes(1);
+      expect(done404.sent.filter((m) => (m as { type?: string }).type === 'file.upload_error')).toHaveLength(1);
     });
   });
 
@@ -1797,5 +1802,56 @@ describe('file-transfer local handle hardening', () => {
     } finally {
       vi.doUnmock('node:fs/promises');
     }
+  });
+
+  it('reconciles flushed disk size on mid-stream relay drop and resumes exact Range bytes to produce byte-identical file', async () => {
+    const transfer = await import('../../src/daemon/file-transfer-handler.js');
+    await transfer.initFileTransfer();
+    const { serverLink, sent } = createServerLinkMock();
+
+    const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    const splitAt = 24;
+    let attempt = 0;
+    const seenRanges: Array<string | null> = [];
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      attempt += 1;
+      const reqHeaders = new Headers(init?.headers);
+      seenRanges.push(reqHeaders.get('range'));
+      if (attempt === 1) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(payload.subarray(0, splitAt));
+            setTimeout(() => controller.error(new Error('mid_stream_reset')), 10);
+          },
+        }), { status: 200, headers: { 'content-length': String(payload.length) } });
+      }
+      return new Response(payload.subarray(splitAt), {
+        status: 206,
+        headers: {
+          'content-length': String(payload.length - splitAt),
+          'content-range': `bytes ${splitAt}-${payload.length - 1}/${payload.length}`,
+        },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await transfer.handleFileUploadFetch({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      uploadId: 'up-range-reconcile',
+      clientUploadId: 'cid-range-reconcile',
+      filename: `${'9'.repeat(32)}.bin`,
+      originalName: 'reconcile.bin',
+      mime: 'application/octet-stream',
+      size: payload.length,
+      downloadUrl: 'https://r2.example/staged.bin',
+    }, serverLink);
+
+    expect(attempt).toBe(2);
+    expect(seenRanges).toEqual([null, `bytes=${splitAt}-`]);
+    const done = sent.find((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_DONE) as { attachment: { daemonPath: string; size: number } } | undefined;
+    expect(done?.attachment.size).toBe(payload.length);
+    const written = await readFile(done!.attachment.daemonPath);
+    expect(written.equals(payload)).toBe(true);
   });
 });

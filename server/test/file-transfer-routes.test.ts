@@ -2429,4 +2429,145 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
       vi.unstubAllGlobals();
     }
   });
+
+  it('supports resumable R2 multipart uploads, part batch signing, 409 missingParts, idempotent commit, NDJSON progress, and delete abort', async () => {
+    const app = makeApp('http://localhost', true);
+    const largeSize = R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 123; // 2 parts: 8 MiB + 123 bytes
+    const part1Size = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const part2Size = 123;
+
+    // 1) Boundary check: exact threshold stays single-PUT even with multipart: true
+    const thresholdStage = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test' },
+      body: JSON.stringify({ filename: 'exact.bin', size: R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES, multipart: true }),
+    });
+    expect(thresholdStage.status).toBe(200);
+    expect(await thresholdStage.json()).toMatchObject({ url: expect.any(String) });
+
+    const fetchMock = vi.fn()
+      // CreateMultipartUpload
+      .mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>s3-mp-route-1</UploadId></InitiateMultipartUploadResult>'))
+      // Resume ListParts (returns only part 1)
+      .mockResolvedValueOnce(new Response(`<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part></ListPartsResult>`))
+      // Commit #1 ListParts (part 2 missing -> 409)
+      .mockResolvedValueOnce(new Response(`<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part></ListPartsResult>`))
+      // Commit #2 ListParts (both parts present) + CompleteMultipartUpload
+      .mockResolvedValueOnce(new Response(`<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`))
+      .mockResolvedValueOnce(new Response('<CompleteMultipartUploadResult><ETag>"final"</ETag></CompleteMultipartUploadResult>'));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      // 2) Multipart init for >8 MiB
+      const stage1 = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'big.zip', size: largeSize, clientUploadId: 'cid-mp-1', multipart: true }),
+      });
+      expect(stage1.status).toBe(200);
+      const s1Body = await stage1.json() as { id: string; mode: string; partSize: number; totalParts: number; uploadedParts: number[]; resumed: boolean };
+      expect(s1Body).toEqual({
+        id: expect.any(String),
+        mode: 'multipart',
+        partSize: part1Size,
+        totalParts: 2,
+        uploadedParts: [],
+        resumed: false,
+      });
+
+      // 3) Part batch signing + bounds + cross-session 403
+      expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/parts?sessionName=deck_other_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ partNumbers: [1] }),
+      })).status).toBe(403);
+      for (const badBody of [{ partNumbers: [] }, { partNumbers: [0] }, { partNumbers: [3] }, { partNumbers: [1, 1] }]) {
+        expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/parts?sessionName=deck_project_brain`, {
+          method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify(badBody),
+        })).status).toBe(400);
+      }
+      const partsRes = await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/parts?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ partNumbers: [1, 2] }),
+      });
+      expect(partsRes.status).toBe(200);
+      const partsJson = await partsRes.json() as { parts: Array<{ partNumber: number; url: string; contentLength: number }> };
+      expect(partsJson.parts).toHaveLength(2);
+      expect(partsJson.parts[0]).toMatchObject({ partNumber: 1, contentLength: part1Size });
+      expect(partsJson.parts[1]).toMatchObject({ partNumber: 2, contentLength: part2Size });
+
+      // 4) Resume reuses existing multipart ticket and skips already-uploaded part 1
+      const stageResume = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'big.zip', size: largeSize, clientUploadId: 'cid-mp-1', multipart: true, resumeUploadId: s1Body.id }),
+      });
+      expect(stageResume.status).toBe(200);
+      expect(await stageResume.json()).toEqual({
+        id: s1Body.id,
+        mode: 'multipart',
+        partSize: part1Size,
+        totalParts: 2,
+        uploadedParts: [1],
+        resumed: true,
+      });
+
+      // 5) Commit with missing part 2 returns 409 incomplete without touching daemon
+      const incompleteCommit = await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test', Accept: 'application/x-ndjson' },
+      });
+      expect(incompleteCommit.status).toBe(409);
+      expect(await incompleteCommit.json()).toEqual({ error: 'r2_relay_incomplete', missingParts: [2] });
+      expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+
+      // 6) Streaming NDJSON commit completes via R2 ListParts ETags and emits progress -> done
+      sendFileTransferRequestMock.mockImplementationOnce(async (_id, _cmd, _timeout, onProgress) => {
+        onProgress?.({ type: 'file.upload_progress', loaded: 4_000_000, total: largeSize });
+        return {
+          type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+          attachment: {
+            id: 'att-mp-1', source: 'upload', serverId: '', daemonPath: '/uploads/big.zip',
+            originalName: 'big.zip', size: largeSize, createdAt: new Date().toISOString(), downloadable: true,
+          },
+        };
+      });
+      const streamCommit = await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test', Accept: 'application/x-ndjson' },
+      });
+      expect(streamCommit.status).toBe(200);
+      expect(streamCommit.headers.get('content-type')).toContain('application/x-ndjson');
+      const frames = (await streamCommit.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(frames[0]).toMatchObject({ phase: R2_RELAY_PHASE.PREPARING, loadedBytes: 0, totalBytes: largeSize });
+      expect(frames.some((f) => f.phase === R2_RELAY_PHASE.PREPARING && f.loadedBytes === 4_000_000)).toBe(true);
+      expect(frames.at(-1)).toMatchObject({
+        phase: R2_RELAY_PHASE.DONE,
+        ok: true,
+        attachment: { id: 'att-mp-1', serverId: 'srv-1' },
+      });
+
+      // 7) Idempotent repeat commit returns cached attachment without a second daemon pull
+      const repeatCommit = await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      expect(repeatCommit.status).toBe(200);
+      expect(await repeatCommit.json()).toMatchObject({ ok: true, attachment: { id: 'att-mp-1' } });
+      expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1);
+
+      // 8) Explicit DELETE aborts incomplete multipart upload (with cross-session 403 check)
+      fetchMock
+        .mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>s3-mp-del</UploadId></InitiateMultipartUploadResult>'))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      const stageDel = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'cancel.zip', size: largeSize, clientUploadId: 'cid-mp-del', multipart: true }),
+      });
+      const { id: delId } = await stageDel.json() as { id: string };
+      expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${delId}?sessionName=deck_other_brain`, {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      })).status).toBe(403);
+      const delRes = await app.request(`/api/server/srv-1/r2-relay/uploads/${delId}?sessionName=deck_project_brain`, {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      });
+      expect(delRes.status).toBe(200);
+      expect(fetchMock.mock.calls.at(-1)![1]).toMatchObject({ method: 'DELETE' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

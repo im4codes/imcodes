@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FILE_RELAY_MODE, R2_RELAY_PHASE } from '@shared/r2-relay.js';
+import { FILE_RELAY_MODE, R2_RELAY_LIMITS, R2_RELAY_PHASE } from '@shared/r2-relay.js';
 
 const capacitorState = vi.hoisted(() => ({
   isNative: false,
@@ -838,5 +838,235 @@ describe('auditor round 2 R2 resume boundaries', () => {
     } finally {
       unsub();
     }
+  });
+
+  it('uploads large files via multipart chunks, retries failed/stalled parts with fresh URLs, repairs 409 missingParts, and streams NDJSON commit', async () => {
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+    const partSize = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const totalSize = partSize * 2 + 123;
+    const bigBytes = new Uint8Array(totalSize);
+    bigBytes[0] = 11;
+    bigBytes[partSize] = 22;
+    bigBytes[partSize * 2] = 33;
+    const file = new File([bigBytes], 'big.zip', { type: 'application/zip', lastModified: 1700000000000 });
+
+    const seenPartUrls: string[] = [];
+    let part2UrlSeq = 0;
+    let part2FailedOnce = false;
+    let part3StalledOnce = false;
+    let commitReturned409Once = false;
+
+    fetchMock.mockImplementation(async (input: string, init?: RequestInit) => {
+      if (input.endsWith('/r2-relay/uploads') || input.includes('/r2-relay/uploads?')) {
+        return Response.json({
+          id: 'mp-ticket-1',
+          mode: 'multipart',
+          partSize,
+          totalParts: 3,
+          uploadedParts: [],
+          resumed: false,
+        });
+      }
+      if (input.includes('/r2-relay/uploads/mp-ticket-1/parts')) {
+        const { partNumbers } = JSON.parse(String(init?.body)) as { partNumbers: number[] };
+        return Response.json({
+          parts: partNumbers.map((n) => {
+            if (n === 2) part2UrlSeq += 1;
+            const url = n === 2
+              ? `https://r2.example/part-2-v${part2UrlSeq}`
+              : `https://r2.example/part-${n}`;
+            return { partNumber: n, url, contentLength: n < 3 ? partSize : 123 };
+          }),
+        });
+      }
+      if (input.includes('/r2-relay/uploads/mp-ticket-1/commit')) {
+        if (!commitReturned409Once) {
+          commitReturned409Once = true;
+          return Response.json({ error: 'r2_relay_incomplete', missingParts: [1] }, { status: 409 });
+        }
+        const streamBody =
+          JSON.stringify({ phase: R2_RELAY_PHASE.PREPARING, loadedBytes: Math.floor(totalSize / 2), totalBytes: totalSize, speedBps: 1000, etaSeconds: 5 }) + '\n'
+          + JSON.stringify({ phase: R2_RELAY_PHASE.DONE, ok: true, attachment: { id: 'att-big', size: totalSize } }) + '\n';
+        return new Response(streamBody, {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson' },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    });
+
+    class MockPartXhr {
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void } = {};
+      status = 200;
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      private currentUrl = '';
+      open(_method: string, url: string) {
+        this.currentUrl = url;
+        seenPartUrls.push(url);
+      }
+      setRequestHeader = vi.fn();
+      abort = vi.fn();
+      send(blob: Blob) {
+        if (this.currentUrl === 'https://r2.example/part-2-v1' && !part2FailedOnce) {
+          part2FailedOnce = true;
+          this.status = 503;
+          setTimeout(() => this.onload?.(), 1);
+          return;
+        }
+        if (this.currentUrl === 'https://r2.example/part-3' && !part3StalledOnce) {
+          part3StalledOnce = true;
+          // Hang without progress to trigger the stall watchdog!
+          return;
+        }
+        setTimeout(() => {
+          this.upload.onprogress?.({ lengthComputable: true, loaded: blob.size, total: blob.size });
+          this.status = 200;
+          this.onload?.();
+        }, 1);
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', MockPartXhr);
+
+    const pcts: number[] = [];
+    const res = await tryUploadR2File(
+      'srv',
+      file,
+      (p) => pcts.push(p),
+      'cid-multipart-1',
+      undefined,
+      'deck_s1',
+      undefined,
+      { partStallTimeoutMs: 25, retryBaseDelayMs: 1 },
+    );
+
+    expect(res).toMatchObject({ ok: true, attachment: { id: 'att-big' } });
+    // Part 2 failed on v1 and retried on freshly signed v2 URL:
+    expect(seenPartUrls).toContain('https://r2.example/part-2-v1');
+    expect(seenPartUrls).toContain('https://r2.example/part-2-v2');
+    // Part 3 stalled once and retried cleanly:
+    expect(seenPartUrls.filter((u) => u === 'https://r2.example/part-3').length).toBeGreaterThanOrEqual(2);
+    // 409 missingParts:[1] re-uploaded ONLY part 1 cleanly:
+    expect(seenPartUrls.filter((u) => u === 'https://r2.example/part-1')).toHaveLength(2);
+    // Monotonic progress covers 0 -> 50 -> NDJSON preparing -> 100:
+    expect(pcts.some((p) => p > 50 && p < 100)).toBe(true);
+    expect(pcts.at(-1)).toBe(100);
+    // Saved localStorage resume record cleared after completion:
+    expect(Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).some((k) => k?.startsWith('imcodes.r2-upload:'))).toBe(false);
+  });
+
+  it('resumes across failed retry/reload skipping uploadedParts and sends DELETE on user cancel', async () => {
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+    const partSize = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const totalSize = partSize + 50; // 2 parts
+    const file = new File([new Uint8Array(totalSize)], 'resume.zip', { lastModified: 1700000001234 });
+
+    let failAll = true;
+    const seenUrlsAttempt1: string[] = [];
+    const seenUrlsAttempt2: string[] = [];
+    let activeUrls = seenUrlsAttempt1;
+
+    fetchMock.mockImplementation(async (input: string, init?: RequestInit) => {
+      if (input.endsWith('/r2-relay/uploads')) {
+        const body = JSON.parse(String(init?.body)) as { resumeUploadId?: string };
+        if (!body.resumeUploadId) {
+          return Response.json({ id: 'mp-resume-9', mode: 'multipart', partSize, totalParts: 2, uploadedParts: [], resumed: false });
+        }
+        return Response.json({ id: 'mp-resume-9', mode: 'multipart', partSize, totalParts: 2, uploadedParts: [1], resumed: true });
+      }
+      if (input.includes('/r2-relay/uploads/mp-resume-9/parts')) {
+        const { partNumbers } = JSON.parse(String(init?.body)) as { partNumbers: number[] };
+        return Response.json({
+          parts: partNumbers.map((n) => ({ partNumber: n, url: `https://r2.example/res-part-${n}`, contentLength: n === 1 ? partSize : 50 })),
+        });
+      }
+      if (input.includes('/r2-relay/uploads/mp-resume-9/commit')) {
+        return Response.json({ ok: true, attachment: { id: 'att-resumed' } });
+      }
+      if (init?.method === 'DELETE' && input.includes('/r2-relay/uploads/')) {
+        return Response.json({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${input}`);
+    });
+
+    class ResumeXhr {
+      upload: { onprogress?: (e: { lengthComputable: boolean; loaded: number; total: number }) => void } = {};
+      status = 200;
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      private currentUrl = '';
+      open(_method: string, url: string) {
+        this.currentUrl = url;
+        activeUrls.push(url);
+      }
+      setRequestHeader = vi.fn();
+      abort = vi.fn(() => { this.onabort?.(); });
+      send(blob: Blob) {
+        if (failAll && this.currentUrl.endsWith('/res-part-2')) {
+          this.status = 502;
+          setTimeout(() => this.onload?.(), 1);
+          return;
+        }
+        setTimeout(() => {
+          this.upload.onprogress?.({ lengthComputable: true, loaded: blob.size, total: blob.size });
+          this.status = 200;
+          this.onload?.();
+        }, 1);
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', ResumeXhr);
+
+    // Attempt 1 fails permanently on part 2 -> localStorage keeps mp-resume-9!
+    await expect(tryUploadR2File(
+      'srv', file, undefined, 'cid-resume-test', undefined, undefined, undefined, { retryBaseDelayMs: 1 },
+    )).rejects.toMatchObject({ status: 502 });
+    expect(seenUrlsAttempt1).toContain('https://r2.example/res-part-1');
+
+    // Attempt 2 passes saved resumeUploadId and uploads ONLY part 2 (skipping part 1)!
+    failAll = false;
+    activeUrls = seenUrlsAttempt2;
+    const pcts: number[] = [];
+    const ok = await tryUploadR2File(
+      'srv', file, (p) => pcts.push(p), 'cid-resume-test', undefined, undefined, undefined, { retryBaseDelayMs: 1 },
+    );
+    expect(ok).toMatchObject({ ok: true, attachment: { id: 'att-resumed' } });
+    expect(seenUrlsAttempt2).toEqual(['https://r2.example/res-part-2']);
+    expect(pcts[0]).toBeGreaterThan(45);
+
+    // Verify AbortSignal triggers DELETE cleanup + clears resume metadata
+    const abortCtrl = new AbortController();
+    fetchMock.mockClear();
+    fetchMock.mockImplementation(async (input: string, init?: RequestInit) => {
+      if (input.endsWith('/r2-relay/uploads')) {
+        return Response.json({ id: 'mp-abort-1', mode: 'multipart', partSize, totalParts: 2, uploadedParts: [], resumed: false });
+      }
+      if (input.includes('/parts')) {
+        const { partNumbers } = JSON.parse(String(init?.body ?? '{}')) as { partNumbers: number[] };
+        return Response.json({
+          parts: partNumbers.map((partNumber) => ({
+            partNumber,
+            url: `https://r2.example/abort-p${partNumber}`,
+            contentLength: partSize,
+          })),
+        });
+      }
+      if (init?.method === 'DELETE') return Response.json({ ok: true });
+      return Response.json({});
+    });
+    class HangingXhr {
+      upload = {};
+      abort = vi.fn(() => { this.onabort?.(); });
+      onabort?: () => void;
+      open = vi.fn();
+      setRequestHeader = vi.fn();
+      send() { setTimeout(() => abortCtrl.abort(), 5); }
+    }
+    vi.stubGlobal('XMLHttpRequest', HangingXhr);
+    await expect(tryUploadR2File('srv', file, undefined, 'cid-abort-1', abortCtrl.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => {
+      expect(fetchMock.mock.calls.some(([u, init]) => String(u).includes('/r2-relay/uploads/mp-abort-1') && init?.method === 'DELETE')).toBe(true);
+    });
   });
 });

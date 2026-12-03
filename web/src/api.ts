@@ -40,6 +40,7 @@ import {
 import { FILE_RELAY_MODE, R2_RELAY_API, R2_RELAY_PHASE, R2_RELAY_ERROR, type R2RelayProgress, type R2RelayReady } from '@shared/r2-relay.js';
 import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
 import { isServerR2RelayEnabled, readFileRelayMode, setFileRelayUser } from './r2-relay-preference.js';
+import { executeResumableR2Upload } from './r2-resumable-upload.js';
 import {
   registerVoiceHotwordsSyncClient,
   setVoiceHotwordsAuthScope,
@@ -4955,50 +4956,31 @@ async function runR2StepWithLifecycleRecovery<T>(
 
 export async function tryUploadR2File(serverId: string, file: File, onProgress?: (pct: number) => void,
   clientUploadId?: string, signal?: AbortSignal, sessionName?: string, destinationDirectory?: string,
-  options?: { allowServerR2?: boolean },
+  options?: { allowServerR2?: boolean; partStallTimeoutMs?: number; retryBaseDelayMs?: number },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> {
   const allowed = options?.allowServerR2 ? isServerR2RelayEnabled() : isR2RelaySelected();
   if (!allowed || destinationDirectory) return null;
   if (signal?.aborted) throw new DOMException('upload_canceled', 'AbortError');
   const lifecycleState = createUploadLifecycleRecoveryState();
-  const root = withSessionName(`/api/server/${encodeURIComponent(serverId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, sessionName);
-  const stage = await runR2StepWithLifecycleRecovery(lifecycleState, signal, async () => {
-    const response = await rawFetch(root, { method: 'POST', signal, body: JSON.stringify({
-      filename: file.name, size: file.size, clientUploadId, destinationDirectory,
-    }) });
-    if (response.status === 204 || response.status === 404) return null;
-    if (!response.ok) throw new ApiError(response.status, await response.text());
-    return await response.json() as { id: string; url: string };
+  return executeResumableR2Upload<AttachmentRefResponse>({
+    serverId,
+    file,
+    onProgress,
+    clientUploadId,
+    signal,
+    sessionName,
+    destinationDirectory,
+    deps: {
+      rawFetch,
+      withSessionName,
+      createError: (status, message) => new ApiError(status, message),
+      isRetryableError: isRetryableR2NetworkError,
+      runWithLifecycleRecovery: (stepSignal, run) => runR2StepWithLifecycleRecovery(lifecycleState, stepSignal, run),
+      getExpectedUserId,
+      partStallTimeoutMs: options?.partStallTimeoutMs,
+      retryBaseDelayMs: options?.retryBaseDelayMs,
+    },
   });
-  if (!stage) return null;
-  await runR2StepWithLifecycleRecovery(lifecycleState, signal, async () => {
-    await new Promise<void>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      const abort = () => { xhr.abort(); reject(new DOMException('upload_canceled', 'AbortError')); };
-      const cleanup = () => signal?.removeEventListener('abort', abort);
-      xhr.open('PUT', stage.url); // no app credentials or authorization headers on the R2 request
-      xhr.upload.onprogress = (event) => { if (event.lengthComputable) onProgress?.(event.loaded * 50 / event.total); };
-      xhr.onload = () => { cleanup(); if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new ApiError(xhr.status, R2_RELAY_ERROR.FAILED)); };
-      xhr.onerror = () => { cleanup(); reject(new ApiError(0, R2_RELAY_ERROR.FAILED)); };
-      xhr.onabort = () => {
-        cleanup();
-        if (signal?.aborted) reject(new DOMException('upload_canceled', 'AbortError'));
-        else reject(new ApiError(0, R2_RELAY_ERROR.FAILED));
-      };
-      signal?.addEventListener('abort', abort, { once: true });
-      if (signal?.aborted) { abort(); return; }
-      xhr.send(file);
-    });
-  });
-  onProgress?.(50);
-  const commitUrl = withSessionName(`/api/server/${encodeURIComponent(serverId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/${encodeURIComponent(stage.id)}/commit`, sessionName);
-  const result = await runR2StepWithLifecycleRecovery(lifecycleState, signal, async () => {
-    const commit = await rawFetch(commitUrl, { method: 'POST', signal });
-    if (!commit.ok) throw new ApiError(commit.status, await commit.text());
-    return await commit.json() as { ok: boolean; attachment: AttachmentRefResponse };
-  });
-  onProgress?.(100);
-  return result;
 }
 export async function prepareR2AttachmentDownload(serverId: string, attachmentId: string, sessionName?: string,
   signal?: AbortSignal, onProgress?: (progress: R2RelayProgress) => void,

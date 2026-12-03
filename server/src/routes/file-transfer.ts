@@ -1,6 +1,29 @@
 import { sniffAttachmentFileMime as sniffStagedUploadMime } from '../../../shared/attachment-mime-file.js';
-import { FILE_RELAY_MODE, R2_RELAY_API, R2_RELAY_MSG, R2_RELAY_CAPABILITY, R2_RELAY_LIMITS, R2_RELAY_PHASE, R2_RELAY_ERROR } from '../../../shared/r2-relay.js';
-import { r2RelayConfig, r2StagingKey, presignR2, r2Request } from '../services/r2-relay.js';
+import {
+  FILE_RELAY_MODE,
+  R2_RELAY_API,
+  R2_RELAY_MSG,
+  R2_RELAY_CAPABILITY,
+  R2_RELAY_LIMITS,
+  R2_RELAY_PHASE,
+  R2_RELAY_ERROR,
+  R2_RELAY_UPLOAD_MODE,
+  computeR2MultipartPartSize,
+  expectedR2PartSize,
+  createR2Progress,
+} from '../../../shared/r2-relay.js';
+import {
+  r2RelayConfig,
+  r2StagingKey,
+  presignR2,
+  presignR2PartUpload,
+  r2Request,
+  createR2MultipartUpload,
+  listR2MultipartParts,
+  completeR2MultipartUpload,
+  abortR2MultipartUpload,
+  type R2MultipartPartInfo,
+} from '../services/r2-relay.js';
 /**
  * File transfer routes: upload and download via HTTP, relayed to daemon over WS.
  */
@@ -2162,10 +2185,79 @@ fileTransferRoutes.get('/:id/uploads/:attachmentId/download', async (c) => {
 });
 
 // R2 is a metadata/control plane only. No file bytes pass through this server.
-type R2UploadTicket = { serverId: string; userId: string; key: string; filename: string; size: number;
-  expiresAt: number; sessionName?: string; clientUploadId?: string; destinationDirectory?: string; sharedActor?: SharedActorEnvelope };
+type R2UploadTicket = {
+  serverId: string;
+  userId: string;
+  key: string;
+  filename: string;
+  size: number;
+  expiresAt: number;
+  sessionName?: string;
+  clientUploadId?: string;
+  destinationDirectory?: string;
+  sharedActor?: SharedActorEnvelope;
+  mode: 'single' | 'multipart';
+  s3UploadId?: string;
+  partSize?: number;
+  totalParts?: number;
+  completedInR2?: boolean;
+  committedAttachment?: AttachmentRef;
+  commitPromise?: Promise<AttachmentRef>;
+  progressListeners?: Set<(loaded: number, total: number) => void>;
+  aborted?: boolean;
+};
 const r2UploadTickets = new Map<string, R2UploadTicket>();
 fileTransferRoutes.use(`/:id/${R2_RELAY_API.ROOT}/*`, authMiddleware);
+
+function isOwnedR2UploadTicket(
+  ticket: R2UploadTicket | undefined,
+  access: { serverId: string; userId: string; sessionName?: string },
+  now = Date.now(),
+): ticket is R2UploadTicket {
+  return Boolean(
+    ticket
+    && !ticket.aborted
+    && ticket.serverId === access.serverId
+    && ticket.userId === access.userId
+    && ticket.sessionName === access.sessionName
+    && ticket.expiresAt > now,
+  );
+}
+
+function findReusableMultipartTicket(
+  access: { serverId: string; userId: string; sessionName?: string },
+  filename: string,
+  size: number,
+  clientUploadId: unknown,
+  resumeUploadId: unknown,
+  now = Date.now(),
+): [string, R2UploadTicket] | null {
+  if (typeof resumeUploadId === 'string' && resumeUploadId) {
+    const candidate = r2UploadTickets.get(resumeUploadId);
+    if (
+      isOwnedR2UploadTicket(candidate, access, now)
+      && candidate.mode === R2_RELAY_UPLOAD_MODE.MULTIPART
+      && candidate.filename === filename
+      && candidate.size === size
+    ) {
+      return [resumeUploadId, candidate];
+    }
+  }
+  if (typeof clientUploadId === 'string' && clientUploadId) {
+    for (const [id, candidate] of r2UploadTickets) {
+      if (
+        isOwnedR2UploadTicket(candidate, access, now)
+        && candidate.mode === R2_RELAY_UPLOAD_MODE.MULTIPART
+        && candidate.clientUploadId === clientUploadId
+        && candidate.filename === filename
+        && candidate.size === size
+      ) {
+        return [id, candidate];
+      }
+    }
+  }
+  return null;
+}
 
 async function r2RouteAccess(c: Context, mode: SharedFileAccessMode) {
   const serverId = c.req.param('id')!;
@@ -2192,66 +2284,304 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
   const access = await r2RouteAccess(c, 'write'); if ('response' in access) return access.response;
   const body = await readBoundedJsonObject(c.req.raw, 8192);
   if (!body.ok) return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
-  const { filename, size, clientUploadId, destinationDirectory } = body.value;
+  const { filename, size, clientUploadId, destinationDirectory, multipart, resumeUploadId } = body.value;
   if (typeof filename !== 'string' || filename.length > 255 || !Number.isSafeInteger(size)
     || (size as number) < 0 || (size as number) > FILE_TRANSFER_LIMITS.MAX_FILE_SIZE
     || (clientUploadId !== undefined && !isDirectFileTransferClientUploadId(clientUploadId))
-    || (destinationDirectory !== undefined && (typeof destinationDirectory !== 'string' || destinationDirectory.length > 4096))) {
+    || (destinationDirectory !== undefined && (typeof destinationDirectory !== 'string' || destinationDirectory.length > 4096))
+    || (multipart !== undefined && typeof multipart !== 'boolean')
+    || (resumeUploadId !== undefined && (typeof resumeUploadId !== 'string' || resumeUploadId.length === 0 || resumeUploadId.length > 64))) {
     return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
   }
   if (destinationDirectory) {
     return c.json({ error: 'capability_unavailable' }, 409);
   }
-  for (const [id, ticket] of r2UploadTickets) if (ticket.expiresAt <= Date.now()) r2UploadTickets.delete(id);
+  const now = Date.now();
+  for (const [id, ticket] of r2UploadTickets) if (ticket.expiresAt <= now || ticket.aborted) r2UploadTickets.delete(id);
+
+  const fileSize = size as number;
+  if (multipart === true && fileSize > R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES) {
+    const reusable = findReusableMultipartTicket(access, filename, fileSize, clientUploadId, resumeUploadId, now);
+    if (reusable) {
+      const [existingId, existing] = reusable;
+      const partSize = existing.partSize!;
+      const totalParts = existing.totalParts!;
+      if (existing.completedInR2) {
+        existing.expiresAt = now + R2_RELAY_LIMITS.OBJECT_TTL_MS;
+        return c.json({
+          id: existingId,
+          mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
+          partSize,
+          totalParts,
+          uploadedParts: Array.from({ length: totalParts }, (_, i) => i + 1),
+          resumed: true,
+          completed: true,
+        });
+      }
+      try {
+        const parts = await listR2MultipartParts(access.config, existing.key, existing.s3UploadId!);
+        const uploadedParts = parts
+          .filter((p) => p.size === expectedR2PartSize(fileSize, partSize, p.partNumber, totalParts))
+          .map((p) => p.partNumber);
+        existing.expiresAt = now + R2_RELAY_LIMITS.OBJECT_TTL_MS;
+        return c.json({
+          id: existingId,
+          mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
+          partSize,
+          totalParts,
+          uploadedParts,
+          resumed: true,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message === 'r2_status_404') {
+          r2UploadTickets.delete(existingId);
+        } else {
+          return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+        }
+      }
+    }
+
+    if (r2UploadTickets.size >= 1000) return c.json({ error: R2_RELAY_ERROR.FAILED }, 429);
+    const id = randomHex(16);
+    const key = r2StagingKey(filename);
+    const partSize = computeR2MultipartPartSize(fileSize);
+    const totalParts = Math.ceil(fileSize / partSize);
+    try {
+      const s3UploadId = await createR2MultipartUpload(access.config, key);
+      r2UploadTickets.set(id, {
+        serverId: access.serverId,
+        userId: access.userId,
+        key,
+        filename,
+        size: fileSize,
+        expiresAt: now + R2_RELAY_LIMITS.OBJECT_TTL_MS,
+        sessionName: access.sessionName,
+        mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
+        s3UploadId,
+        partSize,
+        totalParts,
+        completedInR2: false,
+        ...(access.sharedActor ? { sharedActor: access.sharedActor } : {}),
+        ...(typeof clientUploadId === 'string' ? { clientUploadId } : {}),
+      });
+      return c.json({
+        id,
+        mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
+        partSize,
+        totalParts,
+        uploadedParts: [],
+        resumed: false,
+      });
+    } catch {
+      return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+    }
+  }
+
   if (r2UploadTickets.size >= 1000) return c.json({ error: R2_RELAY_ERROR.FAILED }, 429);
   const id = randomHex(16); const key = r2StagingKey(filename);
-  r2UploadTickets.set(id, { serverId: access.serverId, userId: access.userId, key, filename, size: size as number,
-    expiresAt: Date.now() + R2_RELAY_LIMITS.OBJECT_TTL_MS, sessionName: access.sessionName,
+  r2UploadTickets.set(id, { serverId: access.serverId, userId: access.userId, key, filename, size: fileSize,
+    expiresAt: now + R2_RELAY_LIMITS.OBJECT_TTL_MS, sessionName: access.sessionName, mode: R2_RELAY_UPLOAD_MODE.SINGLE,
     ...(access.sharedActor ? { sharedActor: access.sharedActor } : {}),
     ...(typeof clientUploadId === 'string' ? { clientUploadId } : {}),
     ...(typeof destinationDirectory === 'string' ? { destinationDirectory } : {}) });
-  return c.json({ id, url: presignR2(access.config, 'PUT', key, {}, Date.now(), { 'content-length': String(size) }) });
+  return c.json({ id, url: presignR2(access.config, 'PUT', key, {}, now, { 'content-length': String(fileSize) }) });
+});
+fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uploadId/parts`, async (c) => {
+  const access = await r2RouteAccess(c, 'write'); if ('response' in access) return access.response;
+  const ticket = r2UploadTickets.get(c.req.param('uploadId')!);
+  if (!isOwnedR2UploadTicket(ticket, access)) {
+    return c.json({ error: R2_RELAY_ERROR.EXPIRED }, 403);
+  }
+  if (ticket.mode !== R2_RELAY_UPLOAD_MODE.MULTIPART || !ticket.s3UploadId || !ticket.partSize || !ticket.totalParts) {
+    return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+  }
+  const body = await readBoundedJsonObject(c.req.raw, 4096);
+  if (!body.ok) return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+  const rawParts = body.value.partNumbers;
+  if (!Array.isArray(rawParts) || rawParts.length === 0 || rawParts.length > R2_RELAY_LIMITS.MULTIPART_PART_BATCH_MAX) {
+    return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+  }
+  const seen = new Set<number>();
+  const parts: Array<{ partNumber: number; url: string; contentLength: number }> = [];
+  const now = Date.now();
+  for (const partNum of rawParts) {
+    if (typeof partNum !== 'number' || !Number.isSafeInteger(partNum) || partNum < 1 || partNum > ticket.totalParts || seen.has(partNum)) {
+      return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+    }
+    seen.add(partNum);
+    const contentLength = expectedR2PartSize(ticket.size, ticket.partSize, partNum, ticket.totalParts);
+    parts.push({
+      partNumber: partNum,
+      url: presignR2PartUpload(access.config, ticket.key, ticket.s3UploadId, partNum, contentLength, now),
+      contentLength,
+    });
+  }
+  ticket.expiresAt = now + R2_RELAY_LIMITS.OBJECT_TTL_MS;
+  return c.json({ parts });
+});
+fileTransferRoutes.delete(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uploadId`, async (c) => {
+  const access = await r2RouteAccess(c, 'write'); if ('response' in access) return access.response;
+  const uploadIdParam = c.req.param('uploadId')!;
+  const ticket = r2UploadTickets.get(uploadIdParam);
+  if (ticket) {
+    if (ticket.serverId !== access.serverId || ticket.userId !== access.userId || ticket.sessionName !== access.sessionName) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    ticket.aborted = true;
+    r2UploadTickets.delete(uploadIdParam);
+    if (ticket.mode === R2_RELAY_UPLOAD_MODE.MULTIPART && ticket.s3UploadId && !ticket.completedInR2) {
+      await abortR2MultipartUpload(access.config, ticket.key, ticket.s3UploadId).catch(() => {});
+    } else {
+      await r2Request(access.config, 'DELETE', ticket.key).then((res) => res.body?.cancel()).catch(() => {});
+    }
+  }
+  return c.json({ ok: true });
 });
 fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uploadId/commit`, async (c) => {
   const access = await r2RouteAccess(c, 'write'); if ('response' in access) return access.response;
-  const ticket = r2UploadTickets.get(c.req.param('uploadId'));
-  if (!ticket || ticket.serverId !== access.serverId || ticket.userId !== access.userId
-    || ticket.sessionName !== access.sessionName || ticket.expiresAt <= Date.now()) {
+  const uploadIdParam = c.req.param('uploadId')!;
+  const ticket = r2UploadTickets.get(uploadIdParam);
+  if (!isOwnedR2UploadTicket(ticket, access)) {
     return c.json({ error: R2_RELAY_ERROR.EXPIRED }, 403);
   }
   if (ticket.destinationDirectory) {
     return c.json({ error: 'capability_unavailable' }, 409);
   }
+  const wantsStream = (c.req.header('accept') ?? '').toLowerCase().includes('application/x-ndjson');
+
   try {
-    const head = await r2Request(access.config, 'HEAD', ticket.key);
-    if (Number(head.headers.get('content-length')) !== ticket.size) return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
-    const uploadId = randomHex(16);
-    const sharedActor = access.sharedActor ?? ticket.sharedActor;
-    const result = await access.bridge.sendFileTransferRequest(uploadId, {
-      type: FILE_TRANSFER_MSG.UPLOAD_FETCH, relayMode: FILE_RELAY_MODE.R2, uploadId, filename: fileTransferLegacyFilename(uploadId, ticket.filename),
-      originalName: ticket.filename, mime: 'application/octet-stream', size: ticket.size,
-      downloadUrl: presignR2(access.config, 'GET', ticket.key),
-      clientUploadId: ticket.clientUploadId ?? c.req.param('uploadId'),
-      ...(ticket.destinationDirectory ? { destinationDirectory: ticket.destinationDirectory } : {}),
-      ...(ticket.sessionName ? { sessionName: ticket.sessionName } : {}),
-      ...(sharedActor ? { sharedActor } : {}),
-    }, fileTransferUploadTimeoutMs(ticket.size));
-    if (result.type !== FILE_TRANSFER_MSG.UPLOAD_DONE) {
-      const errCode = typeof (result as { code?: unknown }).code === 'string'
-        ? (result as { code: string }).code
-        : undefined;
-      const errMsg = typeof (result as { message?: unknown }).message === 'string'
-        ? (result as { message: string }).message
-        : (typeof (result as { error?: unknown }).error === 'string' ? (result as { error: string }).error : undefined);
-      if (errCode === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN || errMsg === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN) {
-        return c.json({ error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }, 403);
+    if (!ticket.committedAttachment) {
+      if (ticket.mode === R2_RELAY_UPLOAD_MODE.MULTIPART) {
+        if (!ticket.s3UploadId || !ticket.partSize || !ticket.totalParts) {
+          return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+        }
+        if (!ticket.completedInR2) {
+          const listed = await listR2MultipartParts(access.config, ticket.key, ticket.s3UploadId);
+          const byPart = new Map<number, R2MultipartPartInfo>();
+          for (const part of listed) byPart.set(part.partNumber, part);
+          const missingParts: number[] = [];
+          const verifiedParts: R2MultipartPartInfo[] = [];
+          for (let partNumber = 1; partNumber <= ticket.totalParts; partNumber++) {
+            const expectedLen = expectedR2PartSize(ticket.size, ticket.partSize, partNumber, ticket.totalParts);
+            const found = byPart.get(partNumber);
+            if (!found || found.size !== expectedLen) {
+              missingParts.push(partNumber);
+            } else {
+              verifiedParts.push(found);
+            }
+          }
+          if (missingParts.length > 0) {
+            return c.json({ error: R2_RELAY_ERROR.INCOMPLETE, missingParts }, 409);
+          }
+          await completeR2MultipartUpload(access.config, ticket.key, ticket.s3UploadId, verifiedParts);
+          ticket.completedInR2 = true;
+        }
+      } else {
+        const head = await r2Request(access.config, 'HEAD', ticket.key);
+        if (Number(head.headers.get('content-length')) !== ticket.size) return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
       }
-      throw new Error(R2_RELAY_ERROR.FAILED);
     }
-    const attachment = result.attachment as AttachmentRef;
-    attachment.serverId = access.serverId;
-    r2UploadTickets.delete(c.req.param('uploadId'));
-    return c.json({ ok: true, attachment });
+
+    const startOrJoinDaemonPull = (): Promise<AttachmentRef> => {
+      if (ticket.committedAttachment) return Promise.resolve(ticket.committedAttachment);
+      if (ticket.commitPromise) return ticket.commitPromise;
+      const wsUploadId = randomHex(16);
+      const sharedActor = access.sharedActor ?? ticket.sharedActor;
+      const promise = (async () => {
+        const result = await access.bridge.sendFileTransferRequest(wsUploadId, {
+          type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+          relayMode: FILE_RELAY_MODE.R2,
+          uploadId: wsUploadId,
+          filename: fileTransferLegacyFilename(wsUploadId, ticket.filename),
+          originalName: ticket.filename,
+          mime: 'application/octet-stream',
+          size: ticket.size,
+          downloadUrl: presignR2(access.config, 'GET', ticket.key),
+          clientUploadId: ticket.clientUploadId ?? uploadIdParam,
+          ...(ticket.destinationDirectory ? { destinationDirectory: ticket.destinationDirectory } : {}),
+          ...(ticket.sessionName ? { sessionName: ticket.sessionName } : {}),
+          ...(sharedActor ? { sharedActor } : {}),
+        }, fileTransferUploadTimeoutMs(ticket.size), (msg) => {
+          if (msg.type === 'file.upload_progress' && typeof msg.loaded === 'number' && ticket.progressListeners) {
+            const total = typeof msg.total === 'number' && msg.total > 0 ? msg.total : ticket.size;
+            for (const listener of ticket.progressListeners) listener(msg.loaded, total);
+          }
+        });
+        if (result.type !== FILE_TRANSFER_MSG.UPLOAD_DONE) {
+          const errCode = typeof (result as { code?: unknown }).code === 'string'
+            ? (result as { code: string }).code
+            : undefined;
+          const errMsg = typeof (result as { message?: unknown }).message === 'string'
+            ? (result as { message: string }).message
+            : (typeof (result as { error?: unknown }).error === 'string' ? (result as { error: string }).error : undefined);
+          if (errCode === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN || errMsg === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN) {
+            throw new Error(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
+          }
+          throw new Error(R2_RELAY_ERROR.FAILED);
+        }
+        const attachment = result.attachment as AttachmentRef;
+        attachment.serverId = access.serverId;
+        ticket.committedAttachment = attachment;
+        ticket.expiresAt = Math.min(ticket.expiresAt, Date.now() + 5 * 60_000);
+        return attachment;
+      })().finally(() => {
+        if (ticket.commitPromise === promise) ticket.commitPromise = undefined;
+      });
+      ticket.commitPromise = promise;
+      return promise;
+    };
+
+    if (!wantsStream) {
+      const attachment = await startOrJoinDaemonPull();
+      if (ticket.mode === R2_RELAY_UPLOAD_MODE.SINGLE) r2UploadTickets.delete(uploadIdParam);
+      return c.json({ ok: true, attachment });
+    }
+
+    let canceled = false;
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const write = (payload: unknown) => {
+          if (!canceled) controller.enqueue(encoder.encode(jsonLine(payload)));
+        };
+        const tracker = createR2Progress(ticket.size);
+        let latestLoaded = 0;
+        let lastFrameAt = Date.now();
+        const listener = (loaded: number) => {
+          latestLoaded = Math.max(latestLoaded, loaded);
+          lastFrameAt = Date.now();
+          write(tracker(latestLoaded));
+        };
+        ticket.progressListeners ??= new Set();
+        ticket.progressListeners.add(listener);
+        // Send initial NDJSON frame immediately so reverse proxies do not time out waiting for headers/bytes.
+        write(tracker(0));
+        const heartbeat = setInterval(() => {
+          if (Date.now() - lastFrameAt >= R2_RELAY_LIMITS.COMMIT_HEARTBEAT_MS) {
+            lastFrameAt = Date.now();
+            write(tracker(latestLoaded));
+          }
+        }, Math.min(R2_RELAY_LIMITS.COMMIT_HEARTBEAT_MS, 2_000));
+        heartbeat.unref?.();
+        try {
+          const attachment = await startOrJoinDaemonPull();
+          write({ phase: R2_RELAY_PHASE.DONE, ok: true, attachment });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const code = (err as { code?: unknown } | null)?.code;
+          if (msg === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN || code === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN) {
+            write({ phase: R2_RELAY_PHASE.ERROR, error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+          } else {
+            write({ phase: R2_RELAY_PHASE.ERROR, error: R2_RELAY_ERROR.FAILED });
+          }
+        } finally {
+          clearInterval(heartbeat);
+          ticket.progressListeners?.delete(listener);
+          if (!canceled) controller.close();
+        }
+      },
+      cancel() { canceled = true; },
+    }), { headers: { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' } });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const code = (err as { code?: unknown } | null)?.code;

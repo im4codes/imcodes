@@ -1021,6 +1021,10 @@ function sendUploadProgress(serverLink: FileTransferSender, uploadId: string, lo
   serverLink.send(response);
 }
 
+const RELAY_FETCH_MAX_ATTEMPTS = 5;
+const RELAY_FETCH_STALL_TIMEOUT_MS = 60_000;
+const RELAY_FETCH_MAX_BACKOFF_MS = 8_000;
+
 async function fetchRelayUpload(
   downloadUrl: string,
   resolved: string,
@@ -1028,55 +1032,76 @@ async function fetchRelayUpload(
   onProgress?: (loaded: number, total: number) => void,
 ): Promise<number> {
   let lastErr: unknown;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+  let maxReported = 0;
+  for (let attempt = 1; attempt <= RELAY_FETCH_MAX_ATTEMPTS; attempt += 1) {
+    const attemptController = new AbortController();
+    const overallTimer = setTimeout(() => attemptController.abort(new Error('relay_fetch_timeout')), fileTransferUploadTimeoutMs(expectedSize));
+    overallTimer.unref?.();
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    const armStallWatchdog = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        attemptController.abort(new Error('relay_fetch_stalled'));
+      }, RELAY_FETCH_STALL_TIMEOUT_MS);
+      stallTimer.unref?.();
+    };
     try {
+      // Reconcile against actual flushed on-disk bytes before deciding Range offset
+      // so buffered-but-unflushed chunks from a broken stream never create gaps.
       let loaded = await stat(resolved).then((entry) => entry.size).catch(() => 0);
       if (loaded > expectedSize) {
         await unlink(resolved).catch(() => {});
         loaded = 0;
       }
-      // Connect-phase failures (timeout, DNS, TLS dropped before handshake)
-      // sent nothing, so they are retried with spaced backoff here instead of
-      // burning one of the three outer attempts that follow sub-second delays.
+      maxReported = Math.max(maxReported, loaded);
       const resumeFrom = loaded;
       const response = await withPreConnectRetry(() => fetch(downloadUrl, {
         ...(resumeFrom > 0 ? { headers: { Range: formatFileTransferRangeRequest(resumeFrom) } } : {}),
-        signal: AbortSignal.timeout(fileTransferUploadTimeoutMs(expectedSize)),
+        signal: attemptController.signal,
       }));
       if (response.status === 416 && loaded === expectedSize) return loaded;
       if (!response.ok) {
-        throw new Error(`relay_fetch_${response.status}`);
+        const err = new Error(`relay_fetch_${response.status}`) as Error & { status?: number };
+        err.status = response.status;
+        throw err;
       }
       if (!response.body) {
         throw new Error('relay_fetch_empty_body');
       }
+      let appendToExisting = false;
       if (loaded > 0) {
         const range = response.status === 206
           ? parseFileTransferContentRange(response.headers.get(FILE_TRANSFER_HTTP_HEADER.CONTENT_RANGE))
           : null;
         if (range) {
           if (range.start !== loaded || range.total !== expectedSize) throw new Error('relay_resume_mismatch');
+          appendToExisting = true;
         } else {
           // Rolling compatibility with an older Server that ignored Range:
           // restart explicitly rather than appending a second whole file.
           loaded = 0;
+          maxReported = 0;
         }
       }
       let lastPct = -1;
       let lastSentAt = 0;
       const reportProgress = (force = false) => {
         const total = Math.max(1, expectedSize);
-        const pct = Math.floor((loaded / total) * 100);
+        const reported = Math.max(maxReported, Math.min(expectedSize, loaded));
+        maxReported = reported;
+        const pct = Math.floor((reported / total) * 100);
         const now = Date.now();
-        if (force || pct !== lastPct && (now - lastSentAt >= 250 || pct >= 100)) {
+        if (force || (pct !== lastPct && (now - lastSentAt >= 250 || pct >= 100))) {
           lastPct = pct;
           lastSentAt = now;
-          onProgress?.(loaded, expectedSize);
+          onProgress?.(reported, expectedSize);
         }
       };
       reportProgress(true);
+      armStallWatchdog();
       const progress = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
+          armStallWatchdog();
           loaded += chunk.length;
           reportProgress();
           callback(null, chunk);
@@ -1085,23 +1110,33 @@ async function fetchRelayUpload(
       await pipeline(
         Readable.fromWeb(response.body as never),
         progress,
-        createWriteStream(resolved, loaded > 0 ? { flags: 'a' } : undefined),
+        createWriteStream(resolved, appendToExisting ? { flags: 'a' } : undefined),
       );
       const fileStat = await stat(resolved);
       if (fileStat.size !== expectedSize) {
         throw new Error('size_mismatch');
       }
       loaded = fileStat.size;
+      maxReported = fileStat.size;
       reportProgress(true);
       return fileStat.size;
     } catch (err) {
       lastErr = err;
-      // withPreConnectRetry already spent its spaced budget on this class;
-      // repeating it here would only multiply the wait on a dead network.
-      if (isPreConnectNetworkError(err)) break;
-      if (attempt < 3) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 250));
+      if (attemptController.signal.aborted && attemptController.signal.reason instanceof Error) {
+        lastErr = attemptController.signal.reason;
       }
+      const status = (err as { status?: number } | null)?.status;
+      if (status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+        break;
+      }
+      if (isPreConnectNetworkError(lastErr)) break;
+      if (attempt < RELAY_FETCH_MAX_ATTEMPTS) {
+        const delayMs = Math.min(RELAY_FETCH_MAX_BACKOFF_MS, 500 * (2 ** (attempt - 1)));
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    } finally {
+      clearTimeout(overallTimer);
+      if (stallTimer) clearTimeout(stallTimer);
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
