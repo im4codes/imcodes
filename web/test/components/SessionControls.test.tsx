@@ -1553,6 +1553,42 @@ afterEach(() => {
     expect(input.classList.contains('controls-input-with-trailing-1')).toBe(false);
   });
 
+  it('hands keyboard focus from unmounting compact inline mic to replacement desktop external mic on Tab blur without stealing unrelated blurs', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const { container } = render(
+      <SessionControls ws={makeWs() as any} serverId="srv-desktop-tab" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    // Focus empty desktop composer -> transient compact inline mic mounts
+    act(() => input.focus());
+    const compactMic = container.querySelector('.controls-composer .btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).toBeTruthy();
+
+    // Tabbing from empty composer blurs input with relatedTarget === compactMic ->
+    // focus hands off to replacement desktop external mic (never dropped to document.body)
+    fireEvent(input, new FocusEvent('blur', { relatedTarget: compactMic }));
+    fireEvent(input, new FocusEvent('focusout', { bubbles: true, relatedTarget: compactMic }));
+    const externalMic = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    expect(externalMic).toBeTruthy();
+    expect(container.querySelector('.btn-voice-embedded')).toBeNull();
+    expect(document.activeElement).toBe(externalMic);
+
+    // Activating the focused desktop mic opens VoiceOverlay
+    fireEvent.click(externalMic);
+    expect(screen.getByText('voice-overlay-send')).toBeTruthy();
+    fireEvent.click(screen.getByText('voice-overlay-close'));
+
+    // Normal blur without relatedTarget (e.g. clicking outside) does NOT focus the external mic
+    act(() => input.focus());
+    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+    fireEvent(input, new FocusEvent('blur', { relatedTarget: null }));
+    fireEvent(input, new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    const externalMicAfterBlur = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    expect(externalMicAfterBlur).toBeTruthy();
+    expect(document.activeElement).not.toBe(externalMicAfterBlur);
+  });
+
   it('keeps the compact inline mic inside mobile composer alongside stacked multiline attachment', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     const { container } = render(

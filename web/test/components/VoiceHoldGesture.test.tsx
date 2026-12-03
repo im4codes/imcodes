@@ -5123,4 +5123,149 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     dispatchPointer(input, 'pointerup', 180, 500, 94);
     await vi.advanceTimersByTimeAsync(300);
   });
+
+  it('preserves Tab keyboard navigation from empty desktop composer onto replacement external voice button and activates via Enter/Space in 1280px chromium', { timeout: 60000 }, async () => {
+    vi.useRealTimers();
+    const require = createRequire(import.meta.url);
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const webDir = resolve(testDir, '../..');
+    const stylesCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+
+    const entrySource = `
+      import { h, render } from 'preact';
+      (globalThis as any).preactH = h;
+      import { SessionControls } from './src/components/SessionControls.tsx';
+      const ws = { connected: true, send: () => {}, sendSessionCommand: () => {}, onMessage: () => () => {} };
+      const session = { name: 'deck_main', project: 'main', role: 'main', agentType: 'claude-code-sdk', state: 'idle', runtimeType: 'transport', projectDir: '/tmp/project' };
+      const quickData = { data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, loaded: true, recordHistory: () => {}, addCommand: () => {}, addPhrase: () => {}, removeCommand: () => {}, removePhrase: () => {}, removeHistory: () => {}, removeSessionHistory: () => {}, clearHistory: () => {}, clearSessionHistory: () => {} };
+      render(<SessionControls ws={ws} activeSession={session} quickData={quickData} sessions={[]} subSessions={[]} />, document.getElementById('app'));
+    `;
+
+    const bundleCode = execFileSync(
+      process.execPath,
+      [
+        '-e',
+        `
+        const esbuild = require(require('path').resolve(process.cwd(), 'node_modules/esbuild'));
+        const entry = process.env.BUILD_ENTRY;
+        const stubPlugin = {
+          name: 'chromium-desktop-tab-stubs',
+          setup(build) {
+            build.onResolve({ filter: /^\\.\\/VoiceInput\\.js$/ }, (args) =>
+              args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-input-stub', namespace: 'stub' } : null,
+            );
+            build.onResolve({ filter: /^\\.\\/VoiceOverlay\\.js$/ }, (args) =>
+              args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-overlay-stub', namespace: 'stub' } : null,
+            );
+            build.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n-stub', namespace: 'stub' }));
+            build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+              if (args.path === 'voice-input-stub') {
+                return {
+                  contents: 'export const isAvailable=()=>true;export const prewarm=()=>{};export const primeVoiceGesture=()=>false;export const cancelVoiceGesturePrime=()=>{};export const triggerHapticFeedback=()=>Promise.resolve();export const primeWebGesture=()=>false;export const cancelWebGesturePrime=()=>{};export const startListening=()=>Promise.resolve(true);export const stopListening=()=>Promise.resolve();export const onAudioLevel=()=>()=>{};export const onModelLoading=()=>()=>{};',
+                  loader: 'js',
+                };
+              }
+              if (args.path === 'voice-overlay-stub') {
+                return {
+                  contents: 'export const VoiceOverlay = (p) => p.open ? globalThis.preactH?.("div", { class: "mock-voice-overlay" }, globalThis.preactH?.("button", { class: "mock-voice-close", onClick: p.onClose }, "close")) : null;',
+                  loader: 'js',
+                };
+              }
+              return { contents: 'export const useTranslation = () => ({ t: (k) => k, i18n: { language: "en" } });', loader: 'js' };
+            });
+          },
+        };
+        esbuild.build({
+          stdin: { contents: entry, resolveDir: process.cwd(), loader: 'tsx' },
+          absWorkingDir: process.cwd(),
+          bundle: true,
+          format: 'iife',
+          write: false,
+          jsx: 'automatic',
+          jsxImportSource: 'preact',
+          tsconfig: require('path').resolve(process.cwd(), 'tsconfig.json'),
+          plugins: [stubPlugin],
+        }).then((built) => {
+          process.stdout.write(built.outputFiles[0].text);
+        }).catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        `,
+      ],
+      {
+        cwd: webDir,
+        env: { ...process.env, BUILD_ENTRY: entrySource },
+        encoding: 'utf8',
+        maxBuffer: 20 * 1024 * 1024,
+      },
+    );
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      await page.route('https://imcodes.test/**', async (route) => {
+        if (route.request().url() === 'https://imcodes.test/') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><style>${stylesCss}</style></head><body><div id="app"></div></body></html>`,
+          });
+          return;
+        }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+      });
+
+      await page.goto('https://imcodes.test/');
+      await page.addScriptTag({ content: bundleCode });
+      await page.waitForSelector('button[data-voice-trigger="desktop"]');
+
+      // Focus empty desktop composer -> compact inline mic renders
+      await page.click('.controls-input');
+      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+
+      // Press Tab -> focus must land on replacement desktop external mic (never drop to body),
+      // and Enter must activate VoiceOverlay
+      await page.keyboard.press('Tab');
+      const afterTab = await page.evaluate(() => ({
+        activeTrigger: (document.activeElement as HTMLElement | null)?.getAttribute('data-voice-trigger') ?? null,
+        activeTag: document.activeElement?.tagName ?? null,
+        embeddedCount: document.querySelectorAll('.btn-voice-embedded').length,
+      }));
+      expect(afterTab).toEqual({
+        activeTrigger: 'desktop',
+        activeTag: 'BUTTON',
+        embeddedCount: 0,
+      });
+
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('.mock-voice-overlay');
+      await page.click('.mock-voice-close');
+
+      // Repeat with Space activation
+      await page.click('.controls-input');
+      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+      await page.keyboard.press('Tab');
+      expect(await page.evaluate(() => (document.activeElement as HTMLElement | null)?.getAttribute('data-voice-trigger'))).toBe('desktop');
+      await page.keyboard.press('Space');
+      await page.waitForSelector('.mock-voice-overlay');
+      await page.click('.mock-voice-close');
+
+      // Normal blur outside (click body) must restore external mic without stealing focus to it
+      await page.click('.controls-input');
+      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+      await page.evaluate(() => {
+        (document.querySelector('.controls-input') as HTMLElement).blur();
+      });
+      await page.waitForSelector('button[data-voice-trigger="desktop"]');
+      expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    } finally {
+      await browser.close();
+    }
+  });
 });

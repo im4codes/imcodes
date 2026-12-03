@@ -2897,6 +2897,7 @@ interface ComposerTrailingActionsSectionProps {
   inlineVoiceActive: boolean;
   composerFocusedRef: { current: boolean };
   subscribeFocus: (listener: (focused: boolean) => void) => () => void;
+  embeddedVoiceButtonRef: { current: HTMLButtonElement | null };
   inputDisabled: boolean;
   hasVoiceNotepadDraft: boolean;
   onPointerDownVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
@@ -2912,6 +2913,7 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
   inlineVoiceActive,
   composerFocusedRef,
   subscribeFocus,
+  embeddedVoiceButtonRef,
   inputDisabled,
   hasVoiceNotepadDraft,
   onPointerDownVoice,
@@ -2934,6 +2936,7 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
     <div class="controls-composer-trailing-actions">
       {showEmbeddedVoiceButton && (
         <button
+          ref={embeddedVoiceButtonRef}
           class={`btn btn-voice btn-voice-embedded${useCompactInlineVoiceButton ? ' btn-voice-embedded-compact' : ''}${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
           // Open on pointerdown (fires synchronously at touch-start) so the
           // tap is never lost to the ~300ms click delay or to a re-render
@@ -2966,6 +2969,8 @@ interface ComposerDesktopVoiceTriggerProps {
   inlineVoiceActive: boolean;
   composerFocusedRef: { current: boolean };
   subscribeFocus: (listener: (focused: boolean) => void) => () => void;
+  desktopVoiceButtonRef: { current: HTMLButtonElement | null };
+  pendingDesktopVoiceFocusRef: { current: boolean };
   inputDisabled: boolean;
   hasVoiceNotepadDraft: boolean;
   onActivate: () => void;
@@ -2979,6 +2984,8 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   inlineVoiceActive,
   composerFocusedRef,
   subscribeFocus,
+  desktopVoiceButtonRef,
+  pendingDesktopVoiceFocusRef,
   inputDisabled,
   hasVoiceNotepadDraft,
   onActivate,
@@ -2993,9 +3000,32 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
     inlineDesktopVoice,
     isMobileLayout,
   });
+  useLayoutEffect(() => {
+    if (isMobileLayout || !voiceAvailable || useCompactInlineVoiceButton || inputDisabled) {
+      pendingDesktopVoiceFocusRef.current = false;
+      return;
+    }
+    if (!pendingDesktopVoiceFocusRef.current) return;
+    pendingDesktopVoiceFocusRef.current = false;
+    const btn = desktopVoiceButtonRef.current;
+    if (!btn || !btn.isConnected || btn.disabled) return;
+    try {
+      btn.focus({ preventScroll: true });
+    } catch {
+      btn.focus();
+    }
+  }, [
+    isMobileLayout,
+    voiceAvailable,
+    useCompactInlineVoiceButton,
+    inputDisabled,
+    pendingDesktopVoiceFocusRef,
+    desktopVoiceButtonRef,
+  ]);
   if (isMobileLayout || !voiceAvailable || useCompactInlineVoiceButton) return null;
   return (
     <button
+      ref={desktopVoiceButtonRef}
       class={`btn btn-voice${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
       onPointerDown={(e) => e.preventDefault()}
       onClick={onActivate}
@@ -3045,6 +3075,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const lastComposerSelectionRef = useRef<{ start: number; end: number; textSnapshot: string } | null>(null);
   const [composerFocused, setComposerFocused] = useState(false);
   const composerFocusListenersRef = useRef<Set<(focused: boolean) => void>>(new Set());
+  const embeddedVoiceButtonRef = useRef<HTMLButtonElement | null>(null);
+  const desktopVoiceButtonRef = useRef<HTMLButtonElement | null>(null);
+  const pendingDesktopVoiceFocusRef = useRef(false);
   const subscribeComposerFocus = useCallback((listener: (focused: boolean) => void) => {
     composerFocusListenersRef.current.add(listener);
     return () => {
@@ -4080,6 +4113,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, [syncDesktopTrailingClasses]);
 
+  const handleComposerBlur = useCallback((relatedTarget: EventTarget | null) => {
+    const embeddedBtn = embeddedVoiceButtonRef.current;
+    const shouldHandoffDesktopVoiceFocus = !mobileLayoutRef.current
+      && VoiceInput.isAvailable()
+      && !inlineDesktopVoiceRef.current
+      && !hasTextRef.current
+      && !inlineVoiceActiveRef.current
+      && !!embeddedBtn
+      && relatedTarget === embeddedBtn
+      && embeddedBtn.getAttribute('data-voice-mode') === 'inline-compact';
+    if (shouldHandoffDesktopVoiceFocus) {
+      pendingDesktopVoiceFocusRef.current = true;
+    } else if (relatedTarget !== desktopVoiceButtonRef.current) {
+      pendingDesktopVoiceFocusRef.current = false;
+    }
+    updateComposerFocused(false);
+  }, [updateComposerFocused]);
+
   /**
    * Intentionally transition the composer out of unfocused read-only voice lock
    * into an editable `contenteditable="true"` state and focus it for typing.
@@ -4171,8 +4222,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     const el = divRef.current;
     if (!el) return;
-    const handleNativeBlur = () => {
-      updateComposerFocused(false);
+    const handleNativeBlur = (event: FocusEvent) => {
+      handleComposerBlur(event.relatedTarget);
       closeQuickSuggestions();
       closeCloudDocPicker();
     };
@@ -4197,7 +4248,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         document.removeEventListener('selectionchange', handleSelectionChange);
       }
     };
-  }, [closeQuickSuggestions, closeCloudDocPicker, updateComposerFocused]);
+  }, [closeQuickSuggestions, closeCloudDocPicker, handleComposerBlur]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -7901,6 +7952,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   useEffect(() => {
     if (inputDisabled) {
+      pendingDesktopVoiceFocusRef.current = false;
       updateComposerFocused(false);
     }
     if (inputDisabled && (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null)) {
@@ -9445,6 +9497,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   // On mobile, focusing contenteditable can scroll the document body — force it back
   const handleFocus = () => {
+    pendingDesktopVoiceFocusRef.current = false;
     if (inputDisabledRef.current) {
       updateComposerFocused(false);
       return;
@@ -9455,11 +9508,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (document.body.scrollTop !== 0) document.body.scrollTop = 0;
   };
 
-  const handleBlur = () => {
+  const handleBlur = (event: JSX.TargetedFocusEvent<HTMLDivElement>) => {
     pendingMobileInitialEndFocusRef.current = null;
     composerTapStateRef.current = null;
     skipZoomCaretOnNextClickRef.current = false;
-    updateComposerFocused(false);
+    handleComposerBlur(event.relatedTarget);
     closeQuickSuggestions();
   };
 
@@ -13328,6 +13381,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             inlineVoiceActive={inlineVoiceActive}
             composerFocusedRef={composerFocusedRef}
             subscribeFocus={subscribeComposerFocus}
+            embeddedVoiceButtonRef={embeddedVoiceButtonRef}
             inputDisabled={inputDisabled}
             hasVoiceNotepadDraft={hasVoiceNotepadDraft}
             onPointerDownVoice={(e) => {
@@ -13434,6 +13488,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           inlineVoiceActive={inlineVoiceActive}
           composerFocusedRef={composerFocusedRef}
           subscribeFocus={subscribeComposerFocus}
+          desktopVoiceButtonRef={desktopVoiceButtonRef}
+          pendingDesktopVoiceFocusRef={pendingDesktopVoiceFocusRef}
           inputDisabled={inputDisabled}
           hasVoiceNotepadDraft={hasVoiceNotepadDraft}
           onActivate={() => handleVoiceButtonActivate()}
