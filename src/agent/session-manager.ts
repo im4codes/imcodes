@@ -110,7 +110,7 @@ import {
   isSubSessionRecord,
   unsupportedAgentTypeError,
 } from '../../shared/agent-types.js';
-import { CUSTOM_PROVIDER_SDK_AGENT_TYPES, type KimiLlmConfig } from '../../shared/cc-presets.js';
+import { CUSTOM_PROVIDER_SDK_AGENT_TYPES, normalizeCcPresetName, type KimiLlmConfig } from '../../shared/cc-presets.js';
 import { detectLocalAuthContext, hasLocalAuthCandidate, isExplicitlyUnsupportedLocalAuthProvider, localAuthContextEnv, type LocalAuthContext } from './local-auth-context.js';
 import { providerQuotaMetaEquals } from '../../shared/provider-quota.js';
 import { DEFAULT_CODEX_SESSION_MODEL } from '../shared/models/options.js';
@@ -1377,6 +1377,8 @@ export interface LaunchOpts extends SessionIncognitoConfig {
   expectedProvider?: TransportProvider;
   /** Internal: preflight-validated preset snapshot & resolved ConPTY target reused by relaunch without re-reading mutable config post-teardown. */
   preparedProcessLaunch?: PreparedProcessPresetLaunch;
+  /** Internal: preflight-validated Codex SDK preset snapshot resolved before teardown and reused on launch. */
+  preparedCodexPresetLaunch?: PreparedCodexPresetLaunch;
 }
 
 export class RestartBeforeStartTimeoutError extends Error {
@@ -1400,6 +1402,17 @@ export interface PreparedProcessPresetLaunch {
   contextWindow?: number;
   availableCodexModels?: string[];
   preparedWinTargets?: import('./win-launch.js').ResolvedWinTargetPlan;
+}
+
+export interface PreparedCodexPresetLaunch {
+  ccPreset: string;
+  requestedModel: string | null;
+  env: Record<string, string>;
+  model?: string;
+  contextWindow?: number;
+  systemPrompt?: string;
+  availableModels?: string[];
+  settings?: string | Record<string, unknown>;
 }
 
 async function resolveProcessPresetLaunchState(opts: {
@@ -1518,6 +1531,32 @@ async function prepareProcessLaunchBeforeTeardown(params: {
     ...(launchPresetState.availableCodexModels?.length ? { availableCodexModels: launchPresetState.availableCodexModels } : {}),
     ...(preparedWinTargets ? { preparedWinTargets } : {}),
   };
+}
+
+async function prepareTransportPresetLaunchBeforeTeardown(params: {
+  agentType: AgentType;
+  ccPreset?: string | null;
+  requestedModel?: string | null;
+}): Promise<PreparedCodexPresetLaunch | undefined> {
+  if (!isTransportAgent(params.agentType)) return undefined;
+  const ccPreset = params.ccPreset?.trim();
+  if (params.agentType === 'codex-sdk' && ccPreset) {
+    const applied = await applyCodexPresetConfig({
+      ccPreset,
+      requestedModel: params.requestedModel?.trim() || undefined,
+    });
+    return {
+      ccPreset,
+      requestedModel: params.requestedModel ?? null,
+      env: applied.env ?? {},
+      model: applied.model,
+      contextWindow: applied.contextWindow,
+      systemPrompt: applied.systemPrompt,
+      availableModels: applied.availableModels,
+      settings: applied.settings,
+    };
+  }
+  return undefined;
 }
 
 export interface SessionRelaunchOverrides {
@@ -1684,6 +1723,11 @@ export async function relaunchSessionWithSettings(
     fresh: targetFresh,
     ...compatibleIds,
   });
+  const preparedCodexPresetLaunch = await prepareTransportPresetLaunchBeforeTeardown({
+    agentType: targetAgentType,
+    ccPreset: targetCcPreset,
+    requestedModel: targetRequestedModel,
+  });
   assertSessionOwnership();
   assertBeforeRestartDeadline(options?.deadlineAt);
   const forceHandoff = overrides.handoff === true;
@@ -1775,6 +1819,7 @@ export async function relaunchSessionWithSettings(
       transportConfig: targetTransportConfig ?? undefined,
       ccPreset: targetCcPreset,
       ...(preparedProcessLaunch ? { preparedProcessLaunch } : {}),
+      ...(preparedCodexPresetLaunch ? { preparedCodexPresetLaunch } : {}),
       ...(preserveTransportBinding ? {
         bindExistingKey: record.providerSessionId,
         ...(!targetFresh ? { skipCreate: true } : {}),
@@ -5035,14 +5080,29 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     }
     let availableCodexModels: string[] | undefined;
     if (effectiveCcPreset) {
-      const applied = await applyCodexPresetConfig({
-        ccPreset: effectiveCcPreset,
-        requestedModel: requestedTransportModel,
-        env: transportEnv,
-        contextWindow: presetContextWindow,
-        systemPrompt: transportSystemPrompt,
-        settings: transportSettings,
-      });
+      const prepared = opts.preparedCodexPresetLaunch;
+      const applied = prepared && normalizeCcPresetName(prepared.ccPreset) === normalizeCcPresetName(effectiveCcPreset)
+        ? {
+            env: { ...(transportEnv ?? {}), ...prepared.env },
+            model: prepared.model ?? requestedTransportModel,
+            contextWindow: prepared.contextWindow ?? presetContextWindow,
+            systemPrompt: prepared.systemPrompt ?? transportSystemPrompt,
+            availableModels: prepared.availableModels,
+            settings: prepared.settings
+              ? {
+                  ...(typeof transportSettings === 'object' && transportSettings ? transportSettings : {}),
+                  ...(typeof prepared.settings === 'object' ? prepared.settings : {}),
+                }
+              : transportSettings,
+          }
+        : await applyCodexPresetConfig({
+            ccPreset: effectiveCcPreset,
+            requestedModel: requestedTransportModel,
+            env: transportEnv,
+            contextWindow: presetContextWindow,
+            systemPrompt: transportSystemPrompt,
+            settings: transportSettings,
+          });
       transportEnv = applied.env;
       requestedTransportModel = applied.model;
       presetContextWindow = applied.contextWindow;

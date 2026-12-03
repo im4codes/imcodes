@@ -115,7 +115,7 @@ vi.mock('../../src/daemon/opencode-watcher.js', async (importOriginal) => {
 import { ClaudeCodeDriver } from '../../src/agent/drivers/claude-code.js';
 import { CodexDriver } from '../../src/agent/drivers/codex.js';
 import { launchSession, relaunchSessionWithSettings } from '../../src/agent/session-manager.js';
-import { getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
+import { CodexUnsupportedPresetProtocolError, getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
 import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
 import { stopWatching as stopJsonlWatching } from '../../src/daemon/jsonl-watcher.js';
 import { stopWatching as stopOpenCodeWatching } from '../../src/daemon/opencode-watcher.js';
@@ -300,5 +300,117 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       expect(clearedCodexModels).not.toContain('m1');
       expect(clearedCodexModels).not.toContain('m2');
     }
+  });
+
+  it('rejects a Chat preset before stopping a running source session across codex-sdk and codex switches while allowing Responses/legacy switches', async () => {
+    await savePresets([
+      {
+        name: 'PresetA',
+        env: {
+          ANTHROPIC_BASE_URL: 'https://preset-a.example/anthropic',
+          ANTHROPIC_API_KEY: 'sk-preset-a',
+          ANTHROPIC_MODEL: 'm1',
+        },
+        defaultModel: 'm1',
+        availableModels: [{ id: 'm1' }],
+      },
+      {
+        name: 'ChatBlocked',
+        authType: 'openai',
+        wireApi: 'chat',
+        env: {
+          OPENAI_BASE_URL: 'https://chat.example.com/v1',
+          OPENAI_API_KEY: 'sk-chat',
+          OPENAI_MODEL: 'deepseek-chat',
+        },
+      },
+      {
+        name: 'RespAllowed',
+        authType: 'openai',
+        wireApi: 'responses',
+        env: {
+          OPENAI_BASE_URL: 'https://resp.example.com/v1',
+          OPENAI_API_KEY: 'sk-resp',
+          OPENAI_MODEL: 'gpt-5.4',
+        },
+      },
+      {
+        name: 'LegacyOpenAI',
+        authType: 'openai',
+        env: {
+          OPENAI_BASE_URL: 'https://legacy.example.com/v1',
+          OPENAI_API_KEY: 'sk-legacy',
+          OPENAI_MODEL: 'gpt-5.3',
+        },
+      },
+    ]);
+
+    const name = 'deck_proc_cc_brain';
+    await launchSession({
+      name,
+      projectName: 'proccc',
+      role: 'brain',
+      agentType: 'claude-code',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetA',
+      ccSessionId: 'cc-proc-live',
+    });
+
+    const sourceBefore = storeMocks.records.get(name);
+    expect(tmuxMocks.killSession).not.toHaveBeenCalled();
+
+    // Reject explicit wireApi=chat when switching active claude-code session to codex-sdk BEFORE teardown
+    await expect(
+      relaunchSessionWithSettings(sourceBefore, {
+        agentType: 'codex-sdk',
+        ccPreset: 'ChatBlocked',
+      }),
+    ).rejects.toMatchObject({
+      name: 'CodexUnsupportedPresetProtocolError',
+      code: CodexUnsupportedPresetProtocolError ? 'CODEX_UNSUPPORTED_PRESET_PROTOCOL' : 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+    });
+    expect(tmuxMocks.killSession).not.toHaveBeenCalled();
+    expect(storeMocks.records.get(name)).toMatchObject({
+      agentType: 'claude-code',
+      ccPreset: 'PresetA',
+      ccSessionId: 'cc-proc-live',
+    });
+
+    // Reject explicit wireApi=chat when switching active session to codex CLI BEFORE teardown
+    await expect(
+      relaunchSessionWithSettings(storeMocks.records.get(name), {
+        agentType: 'codex',
+        ccPreset: 'ChatBlocked',
+      }),
+    ).rejects.toBeInstanceOf(CodexUnsupportedPresetProtocolError);
+    expect(tmuxMocks.killSession).not.toHaveBeenCalled();
+    expect(storeMocks.records.get(name)).toMatchObject({
+      agentType: 'claude-code',
+      ccPreset: 'PresetA',
+      ccSessionId: 'cc-proc-live',
+    });
+
+    // Compatible OpenAI Responses and legacy OpenAI presets switch cleanly
+    await relaunchSessionWithSettings(storeMocks.records.get(name), {
+      agentType: 'codex',
+      ccPreset: 'RespAllowed',
+      fresh: true,
+    });
+    expect(tmuxMocks.killSession).toHaveBeenCalledTimes(1);
+    expect(storeMocks.records.get(name)).toMatchObject({
+      agentType: 'codex',
+      ccPreset: 'RespAllowed',
+    });
+
+    await relaunchSessionWithSettings(storeMocks.records.get(name), {
+      agentType: 'codex',
+      ccPreset: 'LegacyOpenAI',
+    });
+    expect(tmuxMocks.killSession).toHaveBeenCalledTimes(2);
+    expect(storeMocks.records.get(name)).toMatchObject({
+      agentType: 'codex',
+      ccPreset: 'LegacyOpenAI',
+    });
   });
 });

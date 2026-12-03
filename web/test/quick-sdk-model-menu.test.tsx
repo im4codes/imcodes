@@ -1413,4 +1413,46 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
       expect(reopenedSplit?.getAttribute('data-preview-preset')).toBe('MiniMax');
     });
   });
+
+  it('blocks switching to codex-sdk or codex when an explicit wireApi=chat preset is chosen while allowing Responses presets', async () => {
+    const { container, ws } = renderSessionControls({
+      agentType: 'claude-code-sdk',
+      ccPreset: 'MiniMax',
+      activeModel: 'MiniMax-M2.7',
+    });
+    const trigger = container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement;
+    fireEvent.click(trigger);
+
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === CC_PRESET_MSG.LIST).at(-1)![0];
+    ws.emitMessage({
+      type: CC_PRESET_MSG.LIST_RESPONSE,
+      requestId: listReq.requestId,
+      presets: [
+        { name: 'ChatPreset', authType: 'openai', wireApi: 'chat', env: { OPENAI_BASE_URL: 'https://chat.example/v1', OPENAI_MODEL: 'deepseek-chat' }, availableModels: [{ id: 'deepseek-chat' }] },
+        { name: 'RespPreset', authType: 'openai', wireApi: 'responses', env: { OPENAI_BASE_URL: 'https://resp.example/v1', OPENAI_MODEL: 'gpt-5.4' }, availableModels: [{ id: 'gpt-5.4' }] },
+      ],
+    });
+
+    const presetSelect = await waitFor(() => {
+      const sel = document.body.querySelector('[data-testid="quick-sdk-preset-select"]') as HTMLSelectElement | null;
+      expect(sel).not.toBeNull();
+      return sel!;
+    });
+    fireEvent.change(presetSelect, { target: { value: 'ChatPreset' } });
+    fireEvent.click(document.body.querySelector('[data-sdk-id="codex-sdk"]') as HTMLButtonElement);
+
+    await waitFor(() => {
+      const alert = document.body.querySelector('[role="alert"]');
+      expect(alert?.textContent).toBe('ccPreset.codexChatIncompatible');
+    });
+    expect(document.body.querySelector('[data-testid="quick-sdk-default-switch"]')).toBeNull();
+    expect(mockApi.patchSession).not.toHaveBeenCalled();
+
+    // Switching to OpenAI Responses preset restores model actions cleanly
+    fireEvent.change(presetSelect, { target: { value: 'RespPreset' } });
+    await waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="quick-sdk-default-switch"]')).not.toBeNull();
+    });
+  });
 });

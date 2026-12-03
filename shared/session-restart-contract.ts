@@ -20,6 +20,7 @@ export interface SessionRestartCommandAck {
   ok: boolean;
   rejected?: boolean;
   error?: string;
+  errorCode?: string;
   restartEpoch?: number;
   previousRuntimeEpoch?: string | null;
   applied?: AppliedSessionRestartState;

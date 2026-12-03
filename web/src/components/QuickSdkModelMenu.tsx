@@ -4,6 +4,7 @@ import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import {
   CUSTOM_PROVIDER_SDK_AGENT_TYPES,
   getCcPresetEffectiveModel,
+  isCodexCompatibleCcPreset,
   normalizeCcPresetName,
   type CcPreset,
 } from '@shared/cc-presets.js';
@@ -345,6 +346,11 @@ export function QuickSdkModelMenu({
       : undefined),
     [ccPresets, effectivePreviewPreset],
   );
+  const isCodexPresetIncompatible = Boolean(
+    (previewSdk === 'codex' || previewSdk === 'codex-sdk')
+    && matchedPreviewPreset
+    && !isCodexCompatibleCcPreset(matchedPreviewPreset),
+  );
   const isCrossSdkPreview = splitAllowed && previewSdk !== currentSdk;
   const isPresetSwitch = splitAllowed && previewSupportsPreset && (effectivePreviewPreset ?? '') !== currentPreset;
   const isRelaunchSwitch = isCrossSdkPreview || isPresetSwitch;
@@ -376,10 +382,17 @@ export function QuickSdkModelMenu({
     if (disabled || switchingRef.current || !activeSession || !serverId?.trim()) return;
     if (byokOnly && !CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(nextSdk)) return;
     if (isQuickSdkUnavailable(nextSdk, currentSdk, agentAvailability)) return;
-    const baseline = captureSessionSwitchBaseline(activeSession);
     const nextEffectivePreset = CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(nextSdk)
       ? (nextPreset?.trim() || null)
       : null;
+    const nextMatchedPreset = nextEffectivePreset
+      ? ccPresets.find((p) => normalizeCcPresetName(p.name) === normalizeCcPresetName(nextEffectivePreset))
+      : undefined;
+    if ((nextSdk === 'codex' || nextSdk === 'codex-sdk') && nextMatchedPreset && !isCodexCompatibleCcPreset(nextMatchedPreset)) {
+      onSwitchError?.(t('ccPreset.codexChatIncompatible'));
+      return;
+    }
+    const baseline = captureSessionSwitchBaseline(activeSession);
     updateSwitching(true);
     onClose();
     try {
@@ -609,6 +622,10 @@ export function QuickSdkModelMenu({
             ) : (
               <div class="quick-sdk-empty-row">{t('session.quickSwitch.noModelsCurrent')}</div>
             )
+          ) : isCodexPresetIncompatible ? (
+            <div role="alert" class="cc-preset-alert" style={{ margin: '6px 8px' }}>
+              {t('ccPreset.codexChatIncompatible')}
+            </div>
           ) : (
             modelOpen && (
               <CrossSdkPreviewCatalog

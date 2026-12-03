@@ -1297,6 +1297,100 @@ describe('cc presets', () => {
       expect(afterNetErr?.modelDiscoveryError).not.toContain('sk-network-leak');
     });
 
+    it('preserves query parameters in URL.pathname during endpoint suffix stripping, Codex URL normalization, and model discovery', async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: 'chat-query-model' }] }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: 'ant-query-model' }] }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: 'catalog-query-model' }] }),
+        });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { parseProviderConfigImport } = await import('../../shared/provider-config-import.js');
+      const { savePresets, discoverPresetModels, getCodexPresetTransportConfig, getPreset } = await import('../../src/daemon/cc-presets.js');
+
+      const importedChat = parseProviderConfigImport(`
+[model_providers.proxy_chat]
+base_url = "https://example.com/proxy/v1/chat/completions?api-version=demo"
+wire_api = "chat"
+experimental_bearer_token = "sk-proxy-chat"
+`);
+      expect(importedChat.baseUrl).toBe('https://example.com/proxy/v1?api-version=demo');
+
+      const importedAnt = parseProviderConfigImport(`
+[model_providers.proxy_ant]
+base_url = "https://example.com/anthropic/v1/messages?api-version=demo"
+wire_api = "anthropic"
+api_key = "sk-proxy-ant"
+`);
+      expect(importedAnt.baseUrl).toBe('https://example.com/anthropic?api-version=demo');
+
+      await savePresets([
+        {
+          name: 'query-chat',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: {
+            OPENAI_BASE_URL: importedChat.baseUrl,
+            OPENAI_API_KEY: importedChat.apiKey,
+          },
+        },
+        {
+          name: 'query-ant',
+          authType: 'anthropic',
+          env: {
+            ANTHROPIC_BASE_URL: importedAnt.baseUrl,
+            ANTHROPIC_API_KEY: importedAnt.apiKey,
+          },
+        },
+        {
+          name: 'query-codex-resp',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: {
+            OPENAI_BASE_URL: 'https://example.com/proxy/responses?api-version=demo',
+            OPENAI_API_KEY: 'sk-codex-q',
+          },
+        },
+        {
+          name: 'query-with-catalog',
+          authType: 'openai',
+          wireApi: 'responses',
+          modelCatalogUrl: 'https://catalog.example.com/custom/models?api-version=2025',
+          env: {
+            OPENAI_BASE_URL: 'https://example.com/proxy/v1/responses?api-version=demo',
+            OPENAI_API_KEY: 'sk-cat-q',
+          },
+        },
+      ]);
+
+      const chatDisc = await discoverPresetModels((await getPreset('query-chat'))!);
+      expect(chatDisc.endpoint).toBe('https://example.com/proxy/v1/models?api-version=demo');
+      const reqUrl1 = new URL(String(fetchMock.mock.calls[0][0]));
+      expect(reqUrl1.pathname).toBe('/proxy/v1/models');
+      expect(reqUrl1.search).toBe('?api-version=demo');
+
+      const antDisc = await discoverPresetModels((await getPreset('query-ant'))!);
+      expect(antDisc.endpoint).toBe('https://example.com/anthropic/v1/models?api-version=demo');
+      const reqUrl2 = new URL(String(fetchMock.mock.calls[1][0]));
+      expect(reqUrl2.pathname).toBe('/anthropic/v1/models');
+      expect(reqUrl2.searchParams.get('api-version')).toBe('demo');
+      expect(reqUrl2.searchParams.get('limit')).toBe('1000');
+
+      const catDisc = await discoverPresetModels((await getPreset('query-with-catalog'))!);
+      expect(catDisc.endpoint).toBe('https://catalog.example.com/custom/models?api-version=2025');
+
+      const codexCfg = await getCodexPresetTransportConfig('query-codex-resp');
+      expect(codexCfg.codexModelProvider?.baseUrl).toBe('https://example.com/proxy/v1?api-version=demo');
+    });
+
     it('prioritizes modelCatalogUrl and attaches custom httpHeaders during discoverPresetModels without clobbering Authorization', async () => {
       const fetchMock = vi.fn().mockResolvedValue({
         ok: true,

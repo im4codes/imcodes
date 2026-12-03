@@ -213,9 +213,9 @@ export function normalizeCcPresetBaseUrlForProtocol(
     }
     if (strippedPath !== cleanPath) {
       parsed.pathname = strippedPath || '/';
-      return parsed.toString().replace(/\/+$/, '');
+      return parsed.search || parsed.hash ? parsed.toString() : parsed.toString().replace(/\/+$/, '');
     }
-    return trimmed;
+    return parsed.search || parsed.hash ? parsed.toString() : trimmed;
   } catch {
     const lower = trimmed.toLowerCase();
     if (protocol === 'openai_compatible' && lower.endsWith('/chat/completions')) {
@@ -336,13 +336,29 @@ export function getCcPresetAvailableModelIds(
 }
 
 export function normalizeCodexBaseUrl(rawUrl: string): string {
-  let url = rawUrl.trim().replace(/\/+$/, '');
-  if (url.endsWith('/anthropic')) {
-    url = `${url.slice(0, -'/anthropic'.length)}/v1`;
-  } else if (!url.endsWith('/v1') && !url.includes('/v1/')) {
-    url = `${url}/v1`;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    const lowerPath = cleanPath.toLowerCase();
+    if (lowerPath.endsWith('/anthropic')) {
+      parsed.pathname = `${cleanPath.slice(0, -'/anthropic'.length)}/v1`;
+    } else if (!lowerPath.endsWith('/v1') && !lowerPath.includes('/v1/')) {
+      parsed.pathname = `${cleanPath}/v1`;
+    } else {
+      parsed.pathname = cleanPath || '/';
+    }
+    return parsed.search || parsed.hash ? parsed.toString() : parsed.toString().replace(/\/+$/, '');
+  } catch {
+    let url = trimmed.replace(/\/+$/, '');
+    if (url.endsWith('/anthropic')) {
+      url = `${url.slice(0, -'/anthropic'.length)}/v1`;
+    } else if (!url.endsWith('/v1') && !url.includes('/v1/')) {
+      url = `${url}/v1`;
+    }
+    return url;
   }
-  return url;
 }
 
 export function normalizeCodexProviderId(presetName: string): string {

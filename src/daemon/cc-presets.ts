@@ -966,6 +966,12 @@ export async function getHermesPresetTransportConfig(presetName: string, request
   };
 }
 
+function appendDiscoveryPath(parsed: URL, pathname: string): string {
+  const next = new URL(parsed.toString());
+  next.pathname = pathname || '/';
+  return next.search || next.hash ? next.toString() : next.toString().replace(/\/+$/, '');
+}
+
 function getDiscoveryCandidates(baseUrl: string, modelCatalogUrl?: string): string[] {
   const candidates = new Set<string>();
   const normalizedCatalog = normalizeCcPresetModelCatalogUrl(modelCatalogUrl);
@@ -974,18 +980,33 @@ function getDiscoveryCandidates(baseUrl: string, modelCatalogUrl?: string): stri
   }
   const trimmed = baseUrl.trim().replace(/\/+$/, '');
   if (!trimmed) return [...candidates];
-  if (trimmed.endsWith('/models')) {
-    candidates.add(trimmed);
-  } else if (/\/v\d+(?:$|\/)/.test(trimmed)) {
-    candidates.add(`${trimmed}/models`);
-  } else {
-    // Anthropic-compatible providers standardize on /v1/models. Try that
-    // first so MiniMax and the official Claude API do not pay a guaranteed
-    // 404 round-trip through the unversioned path.
-    candidates.add(`${trimmed}/v1/models`);
-    candidates.add(`${trimmed}/models`);
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    const lowerPath = cleanPath.toLowerCase();
+    if (lowerPath.endsWith('/models')) {
+      candidates.add(appendDiscoveryPath(parsed, cleanPath));
+    } else if (/\/v\d+(?:$|\/)/i.test(cleanPath)) {
+      candidates.add(appendDiscoveryPath(parsed, `${cleanPath}/models`));
+    } else {
+      // Anthropic-compatible providers standardize on /v1/models. Try that
+      // first so MiniMax and the official Claude API do not pay a guaranteed
+      // 404 round-trip through the unversioned path.
+      candidates.add(appendDiscoveryPath(parsed, `${cleanPath}/v1/models`));
+      candidates.add(appendDiscoveryPath(parsed, `${cleanPath}/models`));
+    }
+    return [...candidates];
+  } catch {
+    if (trimmed.endsWith('/models')) {
+      candidates.add(trimmed);
+    } else if (/\/v\d+(?:$|\/)/.test(trimmed)) {
+      candidates.add(`${trimmed}/models`);
+    } else {
+      candidates.add(`${trimmed}/v1/models`);
+      candidates.add(`${trimmed}/models`);
+    }
+    return [...candidates];
   }
-  return [...candidates];
 }
 
 function buildDiscoveryHeaders(

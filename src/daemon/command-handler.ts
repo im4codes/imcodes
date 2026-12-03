@@ -3682,8 +3682,15 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
   } catch (err) {
     logger.error({ project, err }, 'session.start failed');
     const message = describeTransportSendError(err);
-    try { serverLink.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+    const errorCode = extractErrorCode(err);
+    try { serverLink.send({ type: 'session.error', project, message, ...(errorCode ? { errorCode } : {}) }); } catch { /* ignore */ }
   }
+}
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object' || !('code' in err)) return undefined;
+  const raw = (err as { code?: unknown }).code;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
 }
 
 function sendRestartResponse(
@@ -3692,7 +3699,7 @@ function sendRestartResponse(
   requestId: unknown,
   result:
     | { ok: true; applied?: AppliedSessionRestartState; restartEpoch?: number; previousRuntimeEpoch?: string | null }
-    | { ok: false; rejected?: boolean; error: string; restartEpoch?: number },
+    | { ok: false; rejected?: boolean; error: string; errorCode?: string; restartEpoch?: number },
 ): void {
   if (typeof requestId !== 'string' || !requestId) return;
   try {
@@ -3711,7 +3718,11 @@ function sendRestartResponse(
             ...(previousRuntimeEpoch ? { previousRuntimeEpoch } : {}),
             ...(result.applied ? { applied: result.applied } : {}),
           }
-        : { ...(result.rejected ? { rejected: true } : {}), error: result.error }),
+        : {
+            ...(result.rejected ? { rejected: true } : {}),
+            error: result.error,
+            ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          }),
     });
   } catch {
     // Link not connected; server late-ack / sync tracker handles disconnect.
@@ -3794,6 +3805,7 @@ async function handleRestart(cmd: Record<string, unknown>, serverLink: ServerLin
           }
           logger.error({ sessionName, err }, 'session.restart(sessionName) failed');
           const message = describeTransportSendError(err);
+          const errorCode = extractErrorCode(err);
           emitSessionInlineError(sessionName, message);
           try {
             serverLink.send({
@@ -3802,9 +3814,10 @@ async function handleRestart(cmd: Record<string, unknown>, serverLink: ServerLin
               session: sessionName,
               sessionName,
               message,
+              ...(errorCode ? { errorCode } : {}),
             });
           } catch { /* ignore */ }
-          sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, restartEpoch });
+          sendRestartResponse(serverLink, 'session.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, ...(errorCode ? { errorCode } : {}), restartEpoch });
           await handleGetSessions(serverLink);
           throw err;
         }
@@ -9221,6 +9234,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
   } catch (e: unknown) {
     logger.error({ err: e, id }, 'subsession.start failed');
     const message = describeTransportSendError(e);
+    const errorCode = extractErrorCode(e);
     try {
       serverLink.send({
         type: 'session.error',
@@ -9228,6 +9242,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
         session: sessionName,
         sessionName,
         message,
+        ...(errorCode ? { errorCode } : {}),
       });
     } catch { /* ignore */ }
   }
@@ -9321,6 +9336,7 @@ async function handleSubSessionRestart(cmd: Record<string, unknown>, serverLink:
         }
         logger.error({ err: e, sessionName: sName }, 'subsession.restart failed');
         const message = describeTransportSendError(e);
+        const errorCode = extractErrorCode(e);
         emitSessionInlineError(sName, message);
         const liveAfter = getSession(sName) ?? record;
         try {
@@ -9330,9 +9346,10 @@ async function handleSubSessionRestart(cmd: Record<string, unknown>, serverLink:
             session: sName,
             sessionName: sName,
             message,
+            ...(errorCode ? { errorCode } : {}),
           });
         } catch { /* ignore */ }
-        sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, restartEpoch });
+        sendRestartResponse(serverLink, 'subsession.restart_response', cmd.requestId, { ok: false, rejected: true, error: message, ...(errorCode ? { errorCode } : {}), restartEpoch });
         try {
           await sendSubSessionSync(serverLink, id, undefined, getSubSessionSyncOptions(sName));
         } catch { /* not connected */ }
