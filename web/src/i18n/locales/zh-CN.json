@@ -4591,7 +4591,7 @@
     "revoke_install_link_error": "无法撤销安装链接，请重试。",
     "stale_links_title": "已删除或已失权分组的存续链接",
     "stale_link_deleted": "{{platform}} · 已删除的分组",
-    "stale_link_unauthorized": "{{platform}} · {{group}}（无管理权限）",
+    "stale_link_unauthorized": "{{platform}} · 无权访问的分组",
     "stale_link_hint": "撤销前仍可无分组注册新节点。",
     "copy_install_command": "复制安装命令",
     "copy_install_command_hint": "复制一条命令,粘贴到目标机器的终端里即可安装。适合那台机器有终端但不方便开浏览器的情况。",

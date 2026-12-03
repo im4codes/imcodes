@@ -4591,7 +4591,7 @@
     "revoke_install_link_error": "Could not revoke the install link. Please try again.",
     "stale_links_title": "Links from deleted or inaccessible groups",
     "stale_link_deleted": "{{platform}} · Deleted group",
-    "stale_link_unauthorized": "{{platform}} · {{group}} (no access)",
+    "stale_link_unauthorized": "{{platform}} · Inaccessible group",
     "stale_link_hint": "Enrolls nodes ungrouped until revoked.",
     "copy_install_command": "Copy install command",
     "copy_install_command_hint": "Copy a one-line command to paste into a terminal on the machine being enrolled. Useful when that machine has a shell but no convenient browser.",

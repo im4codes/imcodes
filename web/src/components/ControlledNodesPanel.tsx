@@ -1809,9 +1809,9 @@ export function ControlledNodesPanel({
                 const platformName = platformOs
                   ? `${PLATFORM_PRESENTATION[platformOs].name} (${link.arch})`
                   : `${link.os} (${link.arch})`;
-                const label = link.teamStatus === CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.DELETED || !link.teamName
+                const label = link.teamStatus === CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.DELETED
                   ? t('controlled_nodes.stale_link_deleted', { platform: platformName })
-                  : t('controlled_nodes.stale_link_unauthorized', { platform: platformName, group: link.teamName });
+                  : t('controlled_nodes.stale_link_unauthorized', { platform: platformName });
                 const isBusy = revokingStaleTicketId === link.ticketId;
                 return (
                   <div key={link.ticketId} class="controlled-nodes-stale-link-row">

@@ -4591,7 +4591,7 @@
     "revoke_install_link_error": "No se pudo revocar el enlace de instalación. Inténtalo de nuevo.",
     "stale_links_title": "Enlaces de grupos eliminados o inaccesibles",
     "stale_link_deleted": "{{platform}} · Grupo eliminado",
-    "stale_link_unauthorized": "{{platform}} · {{group}} (sin acceso)",
+    "stale_link_unauthorized": "{{platform}} · Grupo inaccesible",
     "stale_link_hint": "Inscribe nodos sin grupo hasta que se revoque.",
     "copy_install_command": "Copiar comando de instalación",
     "copy_install_command_hint": "Copia un comando de una línea para pegarlo en una terminal de la máquina que vas a registrar. Útil cuando esa máquina tiene shell pero no un navegador a mano.",

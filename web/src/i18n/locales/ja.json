@@ -4591,7 +4591,7 @@
     "revoke_install_link_error": "インストールリンクを取り消せませんでした。もう一度お試しください。",
     "stale_links_title": "削除済み・アクセス不可グループのリンク",
     "stale_link_deleted": "{{platform}} · 削除されたグループ",
-    "stale_link_unauthorized": "{{platform}} · {{group}}（アクセス権なし）",
+    "stale_link_unauthorized": "{{platform}} · アクセス権のないグループ",
     "stale_link_hint": "取り消すまでグループ未設定として登録されます。",
     "copy_install_command": "インストールコマンドをコピー",
     "copy_install_command_hint": "登録する端末のターミナルに貼り付けるだけの1行コマンドをコピーします。その端末にシェルはあるがブラウザが使いにくい場合に便利です。",
