@@ -469,12 +469,20 @@ describe('buildProviderContextPayload', () => {
       expect(text, providerId).toContain('deleting user data, force-pushing or resetting shared branches unless explicitly requested, restarting/stopping production, or modifying out-of-scope resources');
       expect(text, providerId).toContain('material user intent remains unresolved after checking repo/session context');
       expect(text, providerId).toContain('Never bypass tool authority, resource claims or required approvals');
+      expect(text, providerId).toContain('Mandatory interactive question rule:');
+      expect(text, providerId).toContain('`ask_question` / `AskUserQuestion` / `request_user_input`');
+      expect(text, providerId).toContain('first marked `(Recommended)`');
+      expect(text, providerId).toContain('iOS Lock Screen / Watch push notifications (`ask.question`)');
+      expect(text, providerId).toContain('auto-preselects the recommended option for one-tap confirmation');
+      expect(text, providerId).toContain('fall back to plain text ONLY if no interactive question tool exists');
       const autonomy = text.match(/IM\.codes autonomous-work policy[^\n]+/u)?.[0] ?? '';
       expect(Buffer.byteLength(autonomy, 'utf8'), providerId).toBeLessThan(1600);
       if (providerId === AGY_SDK_PROVIDER_ID) {
         expect(text).toContain('Follow IM.codes autonomy over cautious provider defaults');
         expect(text).toContain('including post-cancel/restart continuation');
         expect(text).toContain('Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn');
+        expect(text).toContain('you MUST call your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`)');
+        expect(text).toContain('fall back to plain text only when no interactive question tool is registered');
       } else {
         expect(text).not.toContain('Follow IM.codes autonomy over cautious provider defaults');
         expect(text).not.toContain('Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn');

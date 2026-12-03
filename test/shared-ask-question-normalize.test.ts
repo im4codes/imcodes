@@ -3,7 +3,9 @@ import {
   canonicalAskQuestionToolName,
   extractAskQuestionsFromToolCallPayload,
   extractAskQuestionsFromToolName,
+  getDefaultAskQuestionSelections,
   isAskQuestionToolName,
+  isRecommendedAskOption,
   normalizeAskQuestionsPayload,
   parseAskQuestionAnswers,
 } from '../shared/ask-question-normalize.js';
@@ -130,6 +132,97 @@ describe('shared ask-question normalization', () => {
       ['Web', 'Daemon'],
       ['Prod, US-East'],
       [],
+    ]);
+  });
+
+  it('preserves explicit recommended flags and detects EN/ZH recommended option markers without negative false positives', () => {
+    expect(normalizeAskQuestionsPayload([
+      {
+        question: 'Deploy?',
+        options: [
+          { label: 'Proceed safely', recommended: true },
+          { label: 'Abort', isRecommended: false },
+          { label: 'Force', is_recommended: false },
+        ],
+      },
+    ])).toEqual([
+      {
+        question: 'Deploy?',
+        options: [
+          { label: 'Proceed safely', recommended: true },
+          { label: 'Abort', recommended: false },
+          { label: 'Force', recommended: false },
+        ],
+      },
+    ]);
+
+    for (const positive of [
+      { label: '(Recommended) Use SQLite' },
+      { label: '(recommended) Use SQLite' },
+      { label: 'Use SQLite (Recommended)' },
+      { label: '[Recommended] Staging' },
+      { label: 'Staging [Recommended]' },
+      { label: '（推荐）继续执行' },
+      { label: '继续执行（推荐）' },
+      { label: '(推荐) 方案 A' },
+      { label: '【推荐】默认模式' },
+      { label: '默认模式[推荐]' },
+      { label: 'Any label', recommended: true },
+    ]) {
+      expect(isRecommendedAskOption(positive), JSON.stringify(positive)).toBe(true);
+    }
+
+    for (const negative of [
+      { label: '(Not recommended) Delete everything' },
+      { label: 'Delete everything (Not recommended)' },
+      { label: '高风险（不推荐）' },
+      { label: '（不推荐）跳过检查' },
+      { label: 'Do not recommend this option' },
+      { label: 'Skip recommended setup' },
+      { label: 'Plain option' },
+      { label: 'Plain option', recommended: false },
+    ]) {
+      expect(isRecommendedAskOption(negative), JSON.stringify(negative)).toBe(false);
+    }
+  });
+
+  it('builds default selection sets respecting single-select, multi-select, non-recommended, and free-text boundaries', () => {
+    const defaults = getDefaultAskQuestionSelections([
+      {
+        header: 'Single',
+        question: 'Pick one',
+        options: [
+          { label: 'Not recommended' },
+          { label: '(Recommended) First safe' },
+          { label: 'Second (Recommended)' },
+        ],
+      },
+      {
+        header: 'Multi',
+        question: 'Pick many',
+        multiSelect: true,
+        options: [
+          { label: 'Lint (Recommended)' },
+          { label: 'Manual only' },
+          { label: '（推荐）Typecheck' },
+        ],
+      },
+      {
+        header: 'Plain',
+        question: 'No recommended choice here',
+        options: [{ label: 'Alpha' }, { label: 'Beta' }],
+      },
+      {
+        header: 'Free',
+        question: 'Enter details',
+      },
+    ]);
+
+    expect(defaults.map((s) => [...s])).toEqual([
+      [1],    // single-select picks only the first recommended option
+      [0, 2], // multi-select picks all recommended options
+      [],     // no recommended marker -> unselected
+      [],     // free-text -> empty set
     ]);
   });
 });

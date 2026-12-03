@@ -12,6 +12,7 @@ export type AskQuestionToolName = (typeof ASK_QUESTION_TOOL_NAMES)[number];
 export interface AskOption {
   label: string;
   description?: string;
+  recommended?: boolean;
 }
 
 export interface AskQuestionItem {
@@ -19,6 +20,45 @@ export interface AskQuestionItem {
   header?: string;
   multiSelect?: boolean;
   options?: AskOption[];
+}
+
+const RECOMMENDED_OPTION_TOKEN_SOURCE =
+  '(?:\\(\\s*recommended\\s*\\)|\\[\\s*recommended\\s*\\]|[（(]\\s*推荐\\s*[)）]|[【\\[]\\s*推荐\\s*[】\\]])';
+const RECOMMENDED_OPTION_START_RE = new RegExp(`^${RECOMMENDED_OPTION_TOKEN_SOURCE}`, 'iu');
+const RECOMMENDED_OPTION_END_RE = new RegExp(`${RECOMMENDED_OPTION_TOKEN_SOURCE}$`, 'iu');
+
+/**
+ * Detect whether an ask-question option is explicitly marked as recommended
+ * (either via boolean `recommended: true` or via explicit start/end markers
+ * such as `(Recommended)`, `[Recommended]`, `（推荐）`, `(推荐)`, `【推荐】`, `[推荐]`).
+ * Avoids false-positives on negative or mid-sentence prose.
+ */
+export function isRecommendedAskOption(option: AskOption): boolean {
+  if (option.recommended === true) return true;
+  const label = typeof option.label === 'string' ? option.label.trim() : '';
+  if (!label) return false;
+  return RECOMMENDED_OPTION_START_RE.test(label) || RECOMMENDED_OPTION_END_RE.test(label);
+}
+
+/**
+ * Build initial selection Sets for each question, pre-selecting recommended option(s)
+ * when present (first recommended for single-select; all recommended for multi-select),
+ * and leaving questions without recommended options unselected.
+ */
+export function getDefaultAskQuestionSelections(questions: readonly AskQuestionItem[]): Array<Set<number>> {
+  return questions.map((q) => {
+    const options = q.options;
+    if (!options || options.length === 0) return new Set<number>();
+    const recommendedIndices: number[] = [];
+    for (let i = 0; i < options.length; i++) {
+      if (isRecommendedAskOption(options[i]!)) {
+        recommendedIndices.push(i);
+      }
+    }
+    if (recommendedIndices.length === 0) return new Set<number>();
+    if (q.multiSelect) return new Set(recommendedIndices);
+    return new Set([recommendedIndices[0]!]);
+  });
 }
 
 export function canonicalAskQuestionToolName(name: unknown): AskQuestionToolName | null {
@@ -79,7 +119,18 @@ export function normalizeAskQuestionsPayload(raw: unknown): AskQuestionItem[] {
         const description = typeof optRecord.description === 'string' && optRecord.description.trim()
           ? optRecord.description.trim()
           : undefined;
-        parsedOptions.push(description ? { label, description } : { label });
+        const recommended = typeof optRecord.recommended === 'boolean'
+          ? optRecord.recommended
+          : typeof optRecord.isRecommended === 'boolean'
+            ? optRecord.isRecommended
+            : typeof optRecord.is_recommended === 'boolean'
+              ? optRecord.is_recommended
+              : undefined;
+        parsedOptions.push({
+          label,
+          ...(description ? { description } : {}),
+          ...(recommended !== undefined ? { recommended } : {}),
+        });
       }
       if (parsedOptions.length > 0) options = parsedOptions;
     }

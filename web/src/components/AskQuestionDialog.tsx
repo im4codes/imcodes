@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { ASK_QUESTION_WAIT_MS, ASK_QUESTION_RETENTION_MS } from '@shared/ask-question-timing.js';
-import type { AskOption, AskQuestionItem } from '@shared/ask-question-normalize.js';
+import { getDefaultAskQuestionSelections, type AskOption, type AskQuestionItem } from '@shared/ask-question-normalize.js';
 import { fallbackReadableSessionDisplay, isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
 import { isSubSessionName } from '../session-list-merge.js';
 
@@ -95,12 +95,14 @@ export function localizeAskQuestionItem(q: AskQuestionItem, t: (key: string, opt
     options: q.options?.map((opt) => {
       if (opt.label === 'Review the failure and continue manually') {
         return {
+          ...opt,
           label: t('openspec.auto.ask.review_continue', { defaultValue: opt.label }),
           description: t('openspec.auto.ask.review_continue_desc', { defaultValue: opt.description ?? '' }),
         };
       }
       if (opt.label === 'Stop here and summarize the current state') {
         return {
+          ...opt,
           label: t('openspec.auto.ask.stop_summarize', { defaultValue: opt.label }),
           description: t('openspec.auto.ask.stop_summarize_desc', { defaultValue: opt.description ?? '' }),
         };
@@ -225,18 +227,18 @@ export function AskQuestionDialog({
 
   // State: for each question, either selected indices (multiSelect) or text value
   const [selections, setSelections] = useState<Array<Set<number>>>(() =>
-    displayQuestions.map(() => new Set<number>())
+    getDefaultAskQuestionSelections(displayQuestions)
   );
   const [texts, setTexts] = useState<string[]>(() => displayQuestions.map(() => ''));
 
   useEffect(() => {
-    setSelections(displayQuestions.map(() => new Set<number>()));
+    setSelections(getDefaultAskQuestionSelections(displayQuestions));
     setTexts(displayQuestions.map(() => ''));
   }, [pending.toolUseId, displayQuestions.length]);
 
   function toggleOption(qi: number, oi: number) {
     setSelections((prev) => {
-      const next = prev.map((s) => new Set(s));
+      const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
       if (next[qi].has(oi)) next[qi].delete(oi);
       else next[qi].add(oi);
       return next;
@@ -295,13 +297,13 @@ export function AskQuestionDialog({
                     description={opt.description}
                     multiSelect={q.multiSelect}
                     name={`ask-modal-${pending.toolUseId}-${qi}`}
-                    selected={selections[qi].has(oi)}
+                    selected={Boolean(selections[qi]?.has(oi))}
                     onChange={() => {
                       if (q.multiSelect) {
                         toggleOption(qi, oi);
                       } else {
                         setSelections((prev) => {
-                          const next = prev.map((s) => new Set(s));
+                          const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
                           next[qi] = new Set([oi]);
                           return next;
                         });
@@ -317,7 +319,7 @@ export function AskQuestionDialog({
               placeholder={q.options && q.options.length > 0
                 ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
                 : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
-              value={texts[qi]}
+              value={texts[qi] ?? ''}
               onInput={(e) => {
                 const v = (e.target as HTMLInputElement).value;
                 setTexts((prev) => prev.map((t, i) => i === qi ? v : t));

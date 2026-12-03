@@ -108,6 +108,7 @@ import { DelegationReplyInstructionCardView, DelegationSenderCardView } from './
 import { AskQuestionOption, buildAskQuestionAnswer, localizeAskQuestionItem, type AskQuestionItem } from './AskQuestionDialog.js';
 import {
   extractAskQuestionsFromToolCallPayload,
+  getDefaultAskQuestionSelections,
   isAskQuestionToolName,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
@@ -8713,14 +8714,14 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
     [rawQuestions, t],
   );
   const [selections, setSelections] = useState<Array<Set<number>>>(() =>
-    displayQuestions.map(() => new Set<number>()),
+    getDefaultAskQuestionSelections(displayQuestions),
   );
   const [texts, setTexts] = useState<string[]>(() => displayQuestions.map(() => ''));
   const [submitted, setSubmitted] = useState(false);
   const [submittedAnswer, setSubmittedAnswer] = useState<string | null>(null);
 
   useEffect(() => {
-    setSelections(displayQuestions.map(() => new Set<number>()));
+    setSelections(getDefaultAskQuestionSelections(displayQuestions));
     setTexts(displayQuestions.map(() => ''));
     setSubmitted(false);
     setSubmittedAnswer(null);

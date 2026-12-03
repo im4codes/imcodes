@@ -233,4 +233,94 @@ describe('AskQuestionDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: '回答' }));
     expect(onSubmit).toHaveBeenCalledWith('[Single] Two\n[Multi] Blue');
   });
+
+  it('auto-preselects recommended options on mount and toolUseId reset, supports immediate submit, and preserves manual changes across countdown ticks', async () => {
+    vi.useFakeTimers();
+    try {
+      const onSubmit = vi.fn();
+      const pendingRecommended: PendingQuestion = {
+        sessionName: 'deck_sub_1',
+        toolUseId: 'tu-rec-1',
+        waitMs: 60_000,
+        questions: [
+          {
+            header: 'Deploy',
+            question: 'Which environment?',
+            options: [
+              { label: 'Not recommended' },
+              { label: '(Recommended) Staging' },
+              { label: 'Production (Recommended)' },
+            ],
+          },
+          {
+            header: 'Checks',
+            question: 'Include checks?',
+            multiSelect: true,
+            options: [
+              { label: 'Unit tests (Recommended)' },
+              { label: 'Skip checks' },
+              { label: '（推荐）Typecheck' },
+            ],
+          },
+          {
+            header: 'Plain',
+            question: 'No recommendation here',
+            options: [{ label: 'Alpha' }, { label: 'Beta' }],
+          },
+        ],
+      };
+
+      const { container, rerender } = render(
+        <AskQuestionDialog pending={pendingRecommended} onDismiss={vi.fn()} onSubmit={onSubmit} />,
+      );
+
+      const radios = Array.from(container.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+      expect(radios.map((r) => r.checked)).toEqual([false, true, false, false, false]);
+
+      const checkboxes = Array.from(container.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+      expect(checkboxes.map((c) => c.checked)).toEqual([true, false, true]);
+
+      // One-click Answer immediately submits the auto-preselected recommended choices
+      fireEvent.click(screen.getByRole('button', { name: '回答' }));
+      expect(onSubmit).toHaveBeenLastCalledWith(
+        '[Deploy] (Recommended) Staging\n[Checks] Unit tests (Recommended), （推荐）Typecheck\n[Plain] skip',
+      );
+
+      // User manually overrides selection; 1s countdown ticks must NOT reset user choice
+      fireEvent.click(radios[0]!);
+      fireEvent.click(checkboxes[0]!); // toggle off first multi-select option
+      await vi.advanceTimersByTimeAsync(3500);
+      expect((container.querySelectorAll('input[type="radio"]')[0] as HTMLInputElement).checked).toBe(true);
+      expect((container.querySelectorAll('input[type="checkbox"]')[0] as HTMLInputElement).checked).toBe(false);
+      expect((container.querySelectorAll('input[type="checkbox"]')[2] as HTMLInputElement).checked).toBe(true);
+
+      // Switching to a new toolUseId resets cleanly to the new question's recommended default
+      const pendingNext: PendingQuestion = {
+        sessionName: 'deck_sub_1',
+        toolUseId: 'tu-rec-2',
+        waitMs: 60_000,
+        questions: [
+          {
+            header: 'Cleanup',
+            question: 'Confirm?',
+            options: [{ label: '继续（推荐）' }, { label: '取消' }],
+          },
+        ],
+      };
+      rerender(<AskQuestionDialog pending={pendingNext} onDismiss={vi.fn()} onSubmit={onSubmit} />);
+      const nextRadios = Array.from(container.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+      expect(nextRadios.map((r) => r.checked)).toEqual([true, false]);
+
+      // Pressing Enter on custom input submits the recommended selection immediately
+      fireEvent.keyDown(screen.getByPlaceholderText('自定义/补充（可选）'), {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        isComposing: false,
+      });
+      expect(onSubmit).toHaveBeenLastCalledWith('[Cleanup] 继续（推荐）');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

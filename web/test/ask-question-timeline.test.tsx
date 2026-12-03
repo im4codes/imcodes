@@ -1034,4 +1034,95 @@ describe('ask.question timeline card option clickability & indicators', () => {
       window.matchMedia = origMatchMedia;
     }
   });
+
+  it('auto-preselects recommended options in inline AskQuestionTimelineCard, supports direct one-click submit, and preserves manual edits across re-renders', () => {
+    const onAskAnswer = vi.fn(() => true);
+    const events1 = [
+      makeAskEvent('ask-rec-1', [
+        {
+          header: 'Action',
+          question: 'Proceed with migration?',
+          options: [
+            { label: 'Not recommended' },
+            { label: '（推荐）安全迁移' },
+            { label: 'Skip migration' },
+          ],
+        },
+        {
+          header: 'Flags',
+          question: 'Select flags',
+          multiSelect: true,
+          options: [
+            { label: '(Recommended) Backup' },
+            { label: 'Dry run' },
+            { label: 'Verify [Recommended]' },
+          ],
+        },
+        {
+          header: 'Plain',
+          question: 'Optional pick',
+          options: [{ label: 'One' }, { label: 'Two' }],
+        },
+      ], 'tu-rec-inline-1', 1_700_000_001_000),
+    ];
+
+    const { container, rerender } = render(
+      <ChatView
+        events={events1}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+
+    const card1 = container.querySelector('[data-event-id="ask-rec-1"]')!;
+    const radios1 = Array.from(card1.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(radios1.map((r) => r.checked)).toEqual([false, true, false, false, false]);
+
+    const checkboxes1 = Array.from(card1.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+    expect(checkboxes1.map((c) => c.checked)).toEqual([true, false, true]);
+
+    // User changes selection, then parent re-renders with identical eventId -> user selection stays intact
+    fireEvent.click(radios1[2]!);
+    fireEvent.click(checkboxes1[0]!);
+    rerender(
+      <ChatView
+        events={[...events1]}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const card1After = container.querySelector('[data-event-id="ask-rec-1"]')!;
+    expect((card1After.querySelectorAll('input[type="radio"]')[2] as HTMLInputElement).checked).toBe(true);
+    expect((card1After.querySelectorAll('input[type="checkbox"]')[0] as HTMLInputElement).checked).toBe(false);
+    expect((card1After.querySelectorAll('input[type="checkbox"]')[2] as HTMLInputElement).checked).toBe(true);
+
+    // New inline ask.question eventId initializes directly to its recommended option and submits cleanly on click
+    const events2 = [
+      ...events1,
+      makeTextEvent('u-rec-1', 'user.message', 'Skip migration', false, 1_700_000_002_000),
+      makeAskEvent('ask-rec-2', [
+        {
+          header: 'Restart',
+          question: 'Restart worker?',
+          options: [
+            { label: 'Restart now', recommended: true },
+            { label: 'Later' },
+          ],
+        },
+      ], 'tu-rec-inline-2', 1_700_000_003_000),
+    ];
+    rerender(
+      <ChatView
+        events={events2}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const card2 = container.querySelector('[data-event-id="ask-rec-2"]')!;
+    const radios2 = Array.from(card2.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(radios2.map((r) => r.checked)).toEqual([true, false]);
+
+    fireEvent.click(card2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-rec-inline-2', '[Restart] Restart now');
+  });
 });

@@ -202,7 +202,7 @@ export const TASK_PAIR_BRAIN_HEARTBEAT_REASON = 'brain-heartbeat' as const;
  */
 export const TASK_PAIR_NEEDS_DECISION_VERB = 'NEEDS_DECISION' as const;
 export const TASK_PAIR_NEEDS_DECISION_RULE =
-  'Brain: when you are idle, have nothing to do, and are stuck on a problem only the user can decide, write '
+  'Brain: when you are idle, have nothing to do, and are stuck on a problem only the user can decide (or need explicit user authorization), you MUST invoke your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`, whichever is available in your tool list) with concrete options and the recommended choice first marked `(Recommended)` rather than asking in plain-text chat alone (which triggers iOS Lock Screen / Watch prompts and auto-preselects the recommended option for one-tap confirmation); fall back to plain text only if no interactive question tool exists. When pausing the Brain heartbeat, write '
   + `<!-- ${TASK_PAIR_MARKER_TAG} ${TASK_PAIR_NEEDS_DECISION_VERB} - note="..." --> `
   + 'on its own line in your final reply, with the options and a recommendation. The daemon then stops the Brain heartbeat until the user replies. '
   + 'This is the sole Brain-only heartbeat-pause marker exception; never use it for a pair wait: participant BLOCKED/NEEDS_INPUT and pair_* tools are the pair channel.';
