@@ -132,6 +132,8 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
   beforeEach(() => {
     vi.useFakeTimers();
+    sessionStorage.clear();
+    localStorage.clear();
     instances = [];
     inUserGesture = false;
     origTouchPoints = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints');
@@ -1583,5 +1585,45 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       results: { length: 1, 0: { 0: { transcript: 'Hi,' }, isFinal: true } },
     });
     expect(input.textContent).toBe('Hi,hello there world');
+  });
+
+  it('switches to compact inline dictation immediately upon focusing an empty mobile composer and dictates cleanly inside gesture', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLDivElement;
+    expect(document.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
+
+    // Focusing empty composer immediately reveals compact inline mic without any text typed
+    fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).not.toBeNull();
+    expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 40, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(document.querySelector('.voice-overlay')).toBeNull();
+    expect(instances).toHaveLength(1);
+    expect(instances[0].start).toHaveBeenCalledTimes(1);
+    expect(instances[0].startCallDepthInsideGesture).toBe(true);
+
+    instances[0].onstart?.();
+    instances[0].onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'hello' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('hello');
   });
 });

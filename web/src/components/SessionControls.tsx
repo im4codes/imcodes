@@ -2815,6 +2815,38 @@ function extractManualP2pTargets(
   return { orderedTargets, cleanText };
 }
 
+function useComposerFocusSubscription(
+  composerFocusedRef: { current: boolean },
+  subscribeFocus: (listener: (focused: boolean) => void) => () => void,
+): boolean {
+  const [focused, setFocused] = useState(() => composerFocusedRef.current);
+  useEffect(() => {
+    setFocused(composerFocusedRef.current);
+    return subscribeFocus(setFocused);
+  }, [composerFocusedRef, subscribeFocus]);
+  return focused;
+}
+
+function computeUseCompactInlineVoiceButton({
+  voiceAvailable,
+  hasText,
+  focused,
+  inlineVoiceActive,
+  inlineDesktopVoice,
+  isMobileLayout,
+}: {
+  voiceAvailable: boolean;
+  hasText: boolean;
+  focused: boolean;
+  inlineVoiceActive: boolean;
+  inlineDesktopVoice: boolean;
+  isMobileLayout: boolean;
+}): boolean {
+  return voiceAvailable
+    && (hasText || focused || inlineVoiceActive)
+    && (!inlineDesktopVoice || isMobileLayout);
+}
+
 interface ComposerTargetBubbleProps {
   visibleBase: boolean;
   composerFocusedRef: { current: boolean };
@@ -2833,11 +2865,7 @@ const ComposerTargetBubble = memo(function ComposerTargetBubble({
   composerTargetName,
 }: ComposerTargetBubbleProps) {
   const { t } = useTranslation();
-  const [focused, setFocused] = useState(() => composerFocusedRef.current);
-  useEffect(() => {
-    setFocused(composerFocusedRef.current);
-    return subscribeFocus(setFocused);
-  }, [composerFocusedRef, subscribeFocus]);
+  const focused = useComposerFocusSubscription(composerFocusedRef, subscribeFocus);
   if (!visibleBase || !focused) return null;
   return (
     <div
@@ -2858,6 +2886,129 @@ const ComposerTargetBubble = memo(function ComposerTargetBubble({
         <span class="controls-target-child">{composerTargetName}</span>
       </span>
     </div>
+  );
+});
+
+interface ComposerTrailingActionsSectionProps {
+  isMobileLayout: boolean;
+  voiceAvailable: boolean;
+  inlineDesktopVoice: boolean;
+  hasText: boolean;
+  inlineVoiceActive: boolean;
+  composerFocusedRef: { current: boolean };
+  subscribeFocus: (listener: (focused: boolean) => void) => () => void;
+  inputDisabled: boolean;
+  hasVoiceNotepadDraft: boolean;
+  onPointerDownVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
+  onClickVoice: () => void;
+  embeddedAttachmentNode: ComponentChildren;
+}
+
+const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSection({
+  isMobileLayout,
+  voiceAvailable,
+  inlineDesktopVoice,
+  hasText,
+  inlineVoiceActive,
+  composerFocusedRef,
+  subscribeFocus,
+  inputDisabled,
+  hasVoiceNotepadDraft,
+  onPointerDownVoice,
+  onClickVoice,
+  embeddedAttachmentNode,
+}: ComposerTrailingActionsSectionProps) {
+  const { t } = useTranslation();
+  const focused = useComposerFocusSubscription(composerFocusedRef, subscribeFocus);
+  const useCompactInlineVoiceButton = computeUseCompactInlineVoiceButton({
+    voiceAvailable,
+    hasText,
+    focused,
+    inlineVoiceActive,
+    inlineDesktopVoice,
+    isMobileLayout,
+  });
+  const showEmbeddedVoiceButton = voiceAvailable && (isMobileLayout || useCompactInlineVoiceButton);
+  if (!showEmbeddedVoiceButton && !embeddedAttachmentNode) return null;
+  return (
+    <div class="controls-composer-trailing-actions">
+      {showEmbeddedVoiceButton && (
+        <button
+          class={`btn btn-voice btn-voice-embedded${useCompactInlineVoiceButton ? ' btn-voice-embedded-compact' : ''}${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
+          // Open on pointerdown (fires synchronously at touch-start) so the
+          // tap is never lost to the ~300ms click delay or to a re-render
+          // unmounting this conditionally-rendered button mid-gesture, and
+          // suppress the trailing synthetic click on the same tap.
+          onPointerDown={onPointerDownVoice}
+          onClick={onClickVoice}
+          disabled={inputDisabled}
+          aria-pressed={inlineDesktopVoice || useCompactInlineVoiceButton ? inlineVoiceActive : undefined}
+          data-voice-trigger="embedded"
+          data-voice-mode={useCompactInlineVoiceButton ? 'inline-compact' : undefined}
+          data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
+          data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
+          title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input'))}
+          aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
+        >
+          🎙
+        </button>
+      )}
+      {embeddedAttachmentNode}
+    </div>
+  );
+});
+
+interface ComposerDesktopVoiceTriggerProps {
+  isMobileLayout: boolean;
+  voiceAvailable: boolean;
+  inlineDesktopVoice: boolean;
+  hasText: boolean;
+  inlineVoiceActive: boolean;
+  composerFocusedRef: { current: boolean };
+  subscribeFocus: (listener: (focused: boolean) => void) => () => void;
+  inputDisabled: boolean;
+  hasVoiceNotepadDraft: boolean;
+  onActivate: () => void;
+}
+
+const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
+  isMobileLayout,
+  voiceAvailable,
+  inlineDesktopVoice,
+  hasText,
+  inlineVoiceActive,
+  composerFocusedRef,
+  subscribeFocus,
+  inputDisabled,
+  hasVoiceNotepadDraft,
+  onActivate,
+}: ComposerDesktopVoiceTriggerProps) {
+  const { t } = useTranslation();
+  const focused = useComposerFocusSubscription(composerFocusedRef, subscribeFocus);
+  const useCompactInlineVoiceButton = computeUseCompactInlineVoiceButton({
+    voiceAvailable,
+    hasText,
+    focused,
+    inlineVoiceActive,
+    inlineDesktopVoice,
+    isMobileLayout,
+  });
+  if (isMobileLayout || !voiceAvailable || useCompactInlineVoiceButton) return null;
+  return (
+    <button
+      class={`btn btn-voice${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
+      onPointerDown={(e) => e.preventDefault()}
+      onClick={onActivate}
+      disabled={inputDisabled}
+      aria-pressed={inlineDesktopVoice ? inlineVoiceActive : undefined}
+      data-voice-trigger="desktop"
+      data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
+      data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
+      title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input'))}
+      aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
+    >
+      🎙
+    </button>
   );
 });
 
@@ -3908,15 +4059,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     composerRef.current?.classList.toggle('controls-composer-voice-pending', pending);
   }, []);
 
+  const syncDesktopTrailingClasses = useCallback((focused: boolean) => {
+    if (mobileLayoutRef.current || !VoiceInput.isAvailable() || inlineDesktopVoiceRef.current) return;
+    if (hasTextRef.current || inlineVoiceActiveRef.current) return;
+    composerRef.current?.classList.toggle('controls-composer-with-trailing', focused);
+    const inputEl = divRef.current;
+    if (!inputEl) return;
+    inputEl.classList.toggle('controls-input-with-trailing', focused);
+    inputEl.classList.toggle('controls-input-with-trailing-1', focused);
+  }, []);
+
   const updateComposerFocused = useCallback((focused: boolean) => {
     composerFocusedRef.current = focused;
     for (const listener of composerFocusListenersRef.current) {
       listener(focused);
     }
+    syncDesktopTrailingClasses(focused);
     if (mobileLayoutRef.current || voiceHoldReadyRef.current) {
       setComposerFocused((prev) => (prev === focused ? prev : focused));
     }
-  }, []);
+  }, [syncDesktopTrailingClasses]);
 
   /**
    * Intentionally transition the composer out of unfocused read-only voice lock
@@ -7681,8 +7843,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (inputDisabledRef.current) return;
     const composerHasText = hasTextRef.current
       || !!(divRef.current && readComposerElementText(divRef.current).trim());
+    const composerIsFocused = composerFocusedRef.current
+      || (typeof document !== 'undefined' && !!divRef.current && document.activeElement === divRef.current);
     if (
       composerHasText
+      || composerIsFocused
       || inlineVoiceActiveRef.current
       || inlineDesktopVoiceRef.current
       || isNativeMacDesktop()
@@ -7735,10 +7900,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }), [handleMacVoiceShortcutStopOnly, handleMacVoiceShortcutTrigger]);
 
   useEffect(() => {
+    if (inputDisabled) {
+      updateComposerFocused(false);
+    }
     if (inputDisabled && (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null)) {
       stopInlineVoice({ abort: true, restoreCaret: false });
     }
-  }, [inputDisabled, stopInlineVoice]);
+  }, [inputDisabled, stopInlineVoice, updateComposerFocused]);
 
   useEffect(() => () => {
     if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) {
@@ -9277,6 +9445,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   // On mobile, focusing contenteditable can scroll the document body — force it back
   const handleFocus = () => {
+    if (inputDisabledRef.current) {
+      updateComposerFocused(false);
+      return;
+    }
     updateComposerFocused(true);
     if (window.scrollY !== 0) window.scrollTo(0, 0);
     if (document.documentElement.scrollTop !== 0) document.documentElement.scrollTop = 0;
@@ -10309,11 +10481,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => window.removeEventListener('focus', onWindowFocus);
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
   const voiceAvailable = VoiceInput.isAvailable();
-  const useCompactInlineVoiceButton = voiceAvailable
-    && (hasText || inlineVoiceActive)
-    && (!inlineDesktopVoice || isMobileLayout);
+  const useCompactInlineVoiceButton = computeUseCompactInlineVoiceButton({
+    voiceAvailable,
+    hasText,
+    focused: isMobileLayout ? composerFocused : composerFocusedRef.current,
+    inlineVoiceActive,
+    inlineDesktopVoice,
+    isMobileLayout,
+  });
   const showEmbeddedVoiceButton = voiceAvailable && (isMobileLayout || useCompactInlineVoiceButton);
-  const showDesktopVoiceButton = !isMobileLayout && voiceAvailable && !useCompactInlineVoiceButton;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
     && !!serverId
@@ -13144,62 +13320,50 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onDragLeave={handleFileDragLeave}
             onDrop={handleFileDrop}
           />
-          {embeddedComposerActionCount > 0 && (
-            <div class="controls-composer-trailing-actions">
-              {showEmbeddedVoiceButton && (
-                <button
-                  class={`btn btn-voice btn-voice-embedded${useCompactInlineVoiceButton ? ' btn-voice-embedded-compact' : ''}${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
-                  // Open on pointerdown (fires synchronously at touch-start) so the
-                  // tap is never lost to the ~300ms click delay or to a re-render
-                  // unmounting this conditionally-rendered button mid-gesture, and
-                  // suppress the trailing synthetic click on the same tap.
-                  onPointerDown={(e) => {
-                    if (e.button !== undefined && e.button !== 0) return;
-                    e.preventDefault();
-                    suppressNextVoiceButtonClickRef.current = true;
-                    if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-                      clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-                    }
-                    suppressNextVoiceButtonClickTimerRef.current = setTimeout(() => {
-                      suppressNextVoiceButtonClickTimerRef.current = null;
-                      suppressNextVoiceButtonClickRef.current = false;
-                    }, 400);
-                    handleVoiceButtonActivate();
-                  }}
-                  onClick={() => {
-                    if (suppressNextVoiceButtonClickRef.current) {
-                      suppressNextVoiceButtonClickRef.current = false;
-                      if (suppressNextVoiceButtonClickTimerRef.current !== null) {
-                        clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
-                        suppressNextVoiceButtonClickTimerRef.current = null;
-                      }
-                      return;
-                    }
-                    handleVoiceButtonActivate();
-                  }}
-                  disabled={inputDisabled}
-                  aria-pressed={inlineDesktopVoice || useCompactInlineVoiceButton ? inlineVoiceActive : undefined}
-                  data-voice-trigger="embedded"
-                  data-voice-mode={useCompactInlineVoiceButton ? 'inline-compact' : undefined}
-                  data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
-                  data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
-                  title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input'))}
-                  aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
-                >
-                  🎙
-                </button>
-              )}
-              {showEmbeddedAttachmentButton && (
-                <ComposerUploadAction
-                  buttonClass="btn btn-voice btn-attachment-embedded"
-                  {...sharedUploadActionProps}
-                  uploadingGlyph="…"
-                  preferOpenDown={isMobileLayout && mobileComposerExpanded}
-                  preventPointerBlur
-                />
-              )}
-            </div>
-          )}
+          <ComposerTrailingActionsSection
+            isMobileLayout={isMobileLayout}
+            voiceAvailable={voiceAvailable}
+            inlineDesktopVoice={inlineDesktopVoice}
+            hasText={hasText}
+            inlineVoiceActive={inlineVoiceActive}
+            composerFocusedRef={composerFocusedRef}
+            subscribeFocus={subscribeComposerFocus}
+            inputDisabled={inputDisabled}
+            hasVoiceNotepadDraft={hasVoiceNotepadDraft}
+            onPointerDownVoice={(e) => {
+              if (e.button !== undefined && e.button !== 0) return;
+              e.preventDefault();
+              suppressNextVoiceButtonClickRef.current = true;
+              if (suppressNextVoiceButtonClickTimerRef.current !== null) {
+                clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
+              }
+              suppressNextVoiceButtonClickTimerRef.current = setTimeout(() => {
+                suppressNextVoiceButtonClickTimerRef.current = null;
+                suppressNextVoiceButtonClickRef.current = false;
+              }, 400);
+              handleVoiceButtonActivate();
+            }}
+            onClickVoice={() => {
+              if (suppressNextVoiceButtonClickRef.current) {
+                suppressNextVoiceButtonClickRef.current = false;
+                if (suppressNextVoiceButtonClickTimerRef.current !== null) {
+                  clearTimeout(suppressNextVoiceButtonClickTimerRef.current);
+                  suppressNextVoiceButtonClickTimerRef.current = null;
+                }
+                return;
+              }
+              handleVoiceButtonActivate();
+            }}
+            embeddedAttachmentNode={showEmbeddedAttachmentButton ? (
+              <ComposerUploadAction
+                buttonClass="btn btn-voice btn-attachment-embedded"
+                {...sharedUploadActionProps}
+                uploadingGlyph="…"
+                preferOpenDown={isMobileLayout && mobileComposerExpanded}
+                preventPointerBlur
+              />
+            ) : null}
+          />
         </div>
         {isMobileLayout && isTransport && (
           <div class="composer-mobile-side-actions">
@@ -13262,22 +13426,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </>
         )}
-        {showDesktopVoiceButton && (
-          <button
-            class={`btn btn-voice${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => handleVoiceButtonActivate()}
-            disabled={inputDisabled}
-            aria-pressed={inlineDesktopVoice ? inlineVoiceActive : undefined}
-            data-voice-trigger="desktop"
-            data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
-            data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
-            title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input'))}
-            aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
-          >
-            🎙
-          </button>
-        )}
+        <ComposerDesktopVoiceTrigger
+          isMobileLayout={isMobileLayout}
+          voiceAvailable={voiceAvailable}
+          inlineDesktopVoice={inlineDesktopVoice}
+          hasText={hasText}
+          inlineVoiceActive={inlineVoiceActive}
+          composerFocusedRef={composerFocusedRef}
+          subscribeFocus={subscribeComposerFocus}
+          inputDisabled={inputDisabled}
+          hasVoiceNotepadDraft={hasVoiceNotepadDraft}
+          onActivate={() => handleVoiceButtonActivate()}
+        />
         {showPcVoiceMicSelect && (() => {
           const resolvedAutoPhysical = pcVoiceDevices.find((d) => d.isDefault && d.isPhysical)
             ?? pcVoiceDevices.find((d) => d.isPhysical)
