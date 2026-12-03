@@ -1526,6 +1526,7 @@ afterEach(() => {
     // Focusing empty composer (no typing) swaps external mic -> compact embedded inline mic
     act(() => input.focus());
     expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeNull();
+    expect(container.querySelector('[data-composer-send="mobile-compact"]')).toBeNull();
     expect(input.classList.contains('controls-input-with-trailing-1')).toBe(true);
     const compactMic = container.querySelector('.controls-composer .btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
     expect(compactMic).toBeTruthy();
@@ -1606,13 +1607,129 @@ afterEach(() => {
     fireEvent.input(input);
 
     expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
-    expect(input.classList.contains('controls-input-with-trailing-1')).toBe(true);
+    expect(input.classList.contains('controls-input-with-trailing-2')).toBe(true);
     const trailing = container.querySelector('.controls-composer-trailing-actions');
     expect(trailing).toBeTruthy();
     expect(Array.from(trailing!.children).map((node) => (node as HTMLElement).className)).toEqual([
       expect.stringContaining('btn-voice-embedded-compact'),
+      expect.stringContaining('btn-send-embedded-compact'),
     ]);
     expect(container.querySelector('.composer-mobile-side-actions .btn-attachment-mobile-stacked')).toBeTruthy();
+  });
+
+  it('shows compact circular mobile Send button beside compact inline mic, stops active dictation on tap, sends after blur, and hides on desktop', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    const ws = makeWs();
+    const view = render(
+      <SessionControls
+        ws={ws as any}
+        serverId="srv-mob-send"
+        activeSession={makeTransportSession({ name: 'transport-mob-send' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    // 1. Idle unfocused empty mobile composer: NO compact send button
+    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    expect(screen.queryByRole('button', { name: /send/i })).toBeNull();
+
+    // 2. Focusing empty mobile composer: shows [compact mic, +, compact send(disabled)]
+    fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+    const trailingFocused = view.container.querySelector('.controls-composer-trailing-actions')!;
+    expect(Array.from(trailingFocused.children).map((node) => (node as HTMLElement).className)).toEqual([
+      expect.stringContaining('btn-voice-embedded-compact'),
+      expect.stringContaining('btn-attachment-embedded'),
+      expect.stringContaining('btn-send-embedded-compact'),
+    ]);
+    expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
+    const sendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(sendBtn).toBeTruthy();
+    expect(sendBtn.getAttribute('data-composer-send')).toBe('mobile-compact');
+    expect(sendBtn.disabled).toBe(true);
+
+    // 3. Dictating into empty composer enables Send; pointerdown prevents blur, and tapping Send stops active dictation & sends
+    const compactMic = view.container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
+    fireEvent.click(compactMic);
+    act(() => {
+      voiceOverlayMock.onResult?.('dictated command', false);
+    });
+    expect(input.textContent).toBe('dictated command');
+    expect(sendBtn.disabled).toBe(false);
+    const pointerDownCancelled = !fireEvent.pointerDown(sendBtn, { button: 0, cancelable: true });
+    expect(pointerDownCancelled).toBe(true);
+
+    // Disconnected / uploading disables Send
+    view.rerender(
+      <SessionControls
+        ws={ws as any}
+        connected={false}
+        serverId="srv-mob-send"
+        activeSession={makeTransportSession({ name: 'transport-mob-send' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    expect((view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement).disabled).toBe(true);
+    view.rerender(
+      <SessionControls
+        ws={ws as any}
+        connected={true}
+        serverId="srv-mob-send"
+        activeSession={makeTransportSession({ name: 'transport-mob-send' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    expect((view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement).disabled).toBe(false);
+
+    // Tap compact Send while dictation active -> stops dictation (abort=true) & sends immediately
+    fireEvent.click(view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement);
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: true });
+    expectSendPayload(ws, { sessionName: 'transport-mob-send', text: 'dictated command' });
+    // Late trailing interim after send must not repopulate cleared input
+    voiceOverlayMock.onResult?.('phantom tail', false);
+    expect(input.textContent).toBe('');
+
+    // 4. Typed/dictated text persists after blur (keyboard dismissed) -> compact Send remains enabled, sends cleanly & reverts to idle
+    input.textContent = 'send without keyboard';
+    fireEvent.input(input);
+    act(() => input.blur());
+    const dismissedSendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(dismissedSendBtn).toBeTruthy();
+    expect(dismissedSendBtn.disabled).toBe(false);
+    fireEvent.click(dismissedSendBtn);
+    expectSendPayload(ws, { sessionName: 'transport-mob-send', text: 'send without keyboard' });
+    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    expect(view.container.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
+
+    // 5. Attachment-only while focused on mobile enables compact Send and sends cleanly
+    uploadFileMock.mockResolvedValue({ attachment: { daemonPath: '/tmp/att.txt' } });
+    const file = new File(['hello'], 'att.txt', { type: 'text/plain' });
+    fireEvent.drop(input, { dataTransfer: { files: [file], types: ['Files'], dropEffect: 'copy' } });
+    await waitFor(() => {
+      expect(view.container.querySelector('.attachment-badge')).toBeTruthy();
+    });
+    fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+    const attSendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(attSendBtn).toBeTruthy();
+    expect(attSendBtn.disabled).toBe(false);
+    fireEvent.click(attSendBtn);
+    expect(gatherSendCalls(ws).some((p) => /\/tmp\/att\.txt/.test(String(p.text ?? '')))).toBe(true);
+
+    // 6. Desktop (1280px) never renders .btn-send-embedded-compact when idle, focused, or typing
+    cleanup();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const desktop = render(
+      <SessionControls ws={makeWs() as any} serverId="srv-desktop-no-mob-send" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+    );
+    const desktopInput = screen.getByRole('textbox') as HTMLDivElement;
+    expect(desktop.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    act(() => desktopInput.focus());
+    expect(desktop.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    desktopInput.textContent = 'desktop text';
+    fireEvent.input(desktopInput);
+    expect(desktop.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    expect(desktop.container.querySelectorAll('.btn.btn-primary')).toHaveLength(1);
   });
 
   it('sends on Enter on mobile without a send button', () => {

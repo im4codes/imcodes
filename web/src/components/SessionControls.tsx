@@ -2899,9 +2899,11 @@ interface ComposerTrailingActionsSectionProps {
   subscribeFocus: (listener: (focused: boolean) => void) => () => void;
   embeddedVoiceButtonRef: { current: HTMLButtonElement | null };
   inputDisabled: boolean;
+  sendDisabled: boolean;
   hasVoiceNotepadDraft: boolean;
   onPointerDownVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
   onClickVoice: () => void;
+  onSend: () => void;
   embeddedAttachmentNode: ComponentChildren;
 }
 
@@ -2915,9 +2917,11 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
   subscribeFocus,
   embeddedVoiceButtonRef,
   inputDisabled,
+  sendDisabled,
   hasVoiceNotepadDraft,
   onPointerDownVoice,
   onClickVoice,
+  onSend,
   embeddedAttachmentNode,
 }: ComposerTrailingActionsSectionProps) {
   const { t } = useTranslation();
@@ -2931,7 +2935,8 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
     isMobileLayout,
   });
   const showEmbeddedVoiceButton = voiceAvailable && (isMobileLayout || useCompactInlineVoiceButton);
-  if (!showEmbeddedVoiceButton && !embeddedAttachmentNode) return null;
+  const showEmbeddedMobileSendButton = isMobileLayout && useCompactInlineVoiceButton;
+  if (!showEmbeddedVoiceButton && !embeddedAttachmentNode && !showEmbeddedMobileSendButton) return null;
   return (
     <div class="controls-composer-trailing-actions">
       {showEmbeddedVoiceButton && (
@@ -2957,6 +2962,26 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
         </button>
       )}
       {embeddedAttachmentNode}
+      {showEmbeddedMobileSendButton && (
+        <button
+          type="button"
+          class="btn btn-primary btn-send-embedded-compact"
+          data-composer-send="mobile-compact"
+          disabled={sendDisabled}
+          aria-label={t('common.send')}
+          title={t('common.send')}
+          onPointerDown={(e) => {
+            if (e.button !== undefined && e.button !== 0) return;
+            e.preventDefault();
+          }}
+          onClick={onSend}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 19V5" />
+            <path d="M5 12l7-7 7 7" />
+          </svg>
+        </button>
+      )}
     </div>
   );
 });
@@ -5598,9 +5623,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     const hasEmbeddedVoice = VoiceInput.isAvailable();
-    const singleLineTrailingCount = serverId
-      ? (hasEmbeddedVoice ? 2 : 1)
-      : (hasEmbeddedVoice ? 1 : 0);
+    const compactInlineActive = hasEmbeddedVoice
+      && (hasTextRef.current || composerFocusedRef.current || inlineVoiceActiveRef.current);
+    const singleLineTrailingCount = (serverId ? 1 : 0)
+      + (hasEmbeddedVoice ? 1 : 0)
+      + (compactInlineActive ? 1 : 0);
     // Require real second-line clearance beyond single-line font/ascender/subpixel
     // variance (mobile 16px * 1.45 = 23.2px + 14px padding = 37.2px for 1 line vs
     // 60.4px for 2 lines; ~52.3px avoids both false positives and late flips).
@@ -5613,14 +5640,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const desiredClass = `controls-input-with-trailing-${singleLineTrailingCount}`;
       const hasTrailing = root.classList.contains('controls-input-with-trailing');
       const hasDesired = root.classList.contains(desiredClass);
-      const otherClass = singleLineTrailingCount === 1
-        ? 'controls-input-with-trailing-2'
-        : 'controls-input-with-trailing-1';
-      const hasOther = root.classList.contains(otherClass);
+      const hasOther = [1, 2, 3].some(
+        (n) => n !== singleLineTrailingCount && root.classList.contains(`controls-input-with-trailing-${n}`),
+      );
       if (!hasTrailing || !hasDesired || hasOther) {
         const prevClassName = root.className;
-        root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2');
-        root.classList.add('controls-input-with-trailing', desiredClass);
+        root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2', 'controls-input-with-trailing-3');
+        root.classList.add('controls-input', 'controls-input-with-trailing', desiredClass);
         try {
           measuredScrollHeight = root.scrollHeight;
         } finally {
@@ -10543,6 +10569,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     isMobileLayout,
   });
   const showEmbeddedVoiceButton = voiceAvailable && (isMobileLayout || useCompactInlineVoiceButton);
+  const showEmbeddedMobileSendButton = isMobileLayout && useCompactInlineVoiceButton;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
     && !!serverId
@@ -10552,7 +10579,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && !!serverId
     && !showMobileStackedAttachmentButton;
   const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
-    + Number(showEmbeddedAttachmentButton);
+    + Number(showEmbeddedAttachmentButton)
+    + Number(showEmbeddedMobileSendButton);
+  const sendDisabled = inputDisabled || uploading || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected;
   const uploadDisabled = inputDisabled || uploading;
   const activePendingUploadChoice = (
     pendingUploadChoice
@@ -13383,6 +13412,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             subscribeFocus={subscribeComposerFocus}
             embeddedVoiceButtonRef={embeddedVoiceButtonRef}
             inputDisabled={inputDisabled}
+            sendDisabled={sendDisabled}
             hasVoiceNotepadDraft={hasVoiceNotepadDraft}
             onPointerDownVoice={(e) => {
               if (e.button !== undefined && e.button !== 0) return;
@@ -13408,6 +13438,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               }
               handleVoiceButtonActivate();
             }}
+            onSend={handleSend}
             embeddedAttachmentNode={showEmbeddedAttachmentButton ? (
               <ComposerUploadAction
                 buttonClass="btn btn-voice btn-attachment-embedded"
@@ -13533,7 +13564,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <button
             class="btn btn-primary"
             onClick={handleSend}
-            disabled={inputDisabled || uploading || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected}
+            disabled={sendDisabled}
           >
             {t('common.send')}
           </button>

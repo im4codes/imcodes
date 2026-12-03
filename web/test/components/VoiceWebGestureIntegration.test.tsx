@@ -1624,6 +1624,28 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     instances[0].onresult?.({
       results: { length: 1, 0: { 0: { transcript: 'hello' }, isFinal: true } },
     });
+    await vi.advanceTimersByTimeAsync(0);
     expect(input.textContent).toBe('hello');
+
+    // Compact mobile Send button appears alongside compact mic and sends while stopping active dictation cleanly
+    const compactSend = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(compactSend).not.toBeNull();
+    expect(compactSend.disabled).toBe(false);
+    fireEvent.click(compactSend);
+    expect(instances[0].abort).toHaveBeenCalled();
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+      sessionName: 'deck_main',
+      text: 'hello',
+    }));
+    // Late recognizer callbacks after send must not overwrite the cleared composer
+    instances[0].onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'stale after send' }, isFinal: true } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('');
+    // Blurring empty composer reverts both compact mic and compact send button back to idle
+    fireEvent(input, new FocusEvent('focusout', { bubbles: true }));
+    expect(document.querySelector('.btn-send-embedded-compact')).toBeNull();
+    expect(document.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
   });
 });
