@@ -11164,6 +11164,7 @@ export class WsBridge {
     // until the next full frame. It goes out as its own frame instead.
     if (type === 'heartbeat' && !hasAnyDaemonSystemStats(msg) && hasDaemonLiveness(msg)) {
       if (typeof msg.daemonVersion === 'string') this.daemonVersion = msg.daemonVersion;
+      this.syncDaemonAutoUpgradeLiveOptOut(msg);
       this.broadcastToBrowsers(JSON.stringify({
         type: DAEMON_LIVENESS_MSG,
         daemonVersion: typeof msg.daemonVersion === 'string' ? msg.daemonVersion : this.daemonVersion,
@@ -11173,6 +11174,7 @@ export class WsBridge {
     }
     if (type === DAEMON_STATS_MSG || (type === 'heartbeat' && hasAnyDaemonSystemStats(msg))) {
       if (typeof msg.daemonVersion === 'string') this.daemonVersion = msg.daemonVersion;
+      this.syncDaemonAutoUpgradeLiveOptOut(msg);
       this.broadcastToBrowsers(JSON.stringify({
         type: DAEMON_STATS_MSG,
         daemonVersion: typeof msg.daemonVersion === 'string' ? msg.daemonVersion : this.daemonVersion,
@@ -13869,6 +13871,55 @@ export class WsBridge {
       retryInMs,
     }, 'daemon upgrade failed; the same target is retried after a backoff');
     this.scheduleAutoUpgradeRetry(retryInMs);
+  }
+
+  /**
+   * Synchronize the server's per-connection auto-upgrade latch with live
+   * `autoUpgradeEnabled` telemetry from the daemon so `imcodes config
+   * auto-upgrade off|on` takes effect on the same WebSocket without a restart
+   * or reconnect. Legacy daemons omit `autoUpgradeEnabled`, preserving the
+   * connection-scoped latch until reconnect.
+   */
+  private syncDaemonAutoUpgradeLiveOptOut(msg: Record<string, unknown>): void {
+    if (this.daemonNodeRole !== NODE_ROLE.FULL) return;
+    if (typeof msg.autoUpgradeEnabled !== 'boolean') return;
+
+    if (msg.autoUpgradeEnabled === false) {
+      const wasLatched = this.autoUpgradeDisabledOnDaemon;
+      this.autoUpgradeDisabledOnDaemon = true;
+      this.clearAutoUpgradeRetryTimer();
+      const targetVersion = process.env.APP_VERSION;
+      if (
+        !wasLatched
+        && !isDaemonAutoUpgradeDisabledByEnv()
+        && this.autoUpgradeStatus !== CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING
+        && this.autoUpgradeStatus !== CONTROLLED_NODE_UPGRADE_STATUS.FAILED
+        && targetVersion
+        && targetVersion !== '0.0.0'
+        && isDaemonAutoUpgradeAvailable(this.daemonVersion, targetVersion)
+      ) {
+        this.setAutoUpgradeState(
+          CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+          targetVersion,
+          DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED,
+        );
+      }
+      return;
+    }
+
+    if (!this.autoUpgradeDisabledOnDaemon) return;
+    this.autoUpgradeDisabledOnDaemon = false;
+    this.lastLoggedAutoUpgradeWait = null;
+    if (
+      this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+      && this.autoUpgradeReason === DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED
+    ) {
+      this.setAutoUpgradeState(CONTROLLED_NODE_UPGRADE_STATUS.CURRENT, null, null);
+    }
+    this.maybeAutoUpgradeDaemon();
+    if (this.daemonWs && this.authenticated) {
+      this.flushPendingDaemonUpgrade(this.daemonWs);
+    }
   }
 
   private scheduleAutoUpgradeRetry(delayMs: number): void {

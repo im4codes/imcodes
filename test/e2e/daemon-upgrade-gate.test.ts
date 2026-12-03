@@ -29,7 +29,11 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { resetConfigCache, setDaemonAutoUpgrade } from '../../src/config.js';
 import {
   DAEMON_STARTUP_PHASES,
   DAEMON_UPGRADE_BLOCK_REASON,
@@ -161,7 +165,12 @@ vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
-    writeFileSync: vi.fn(captureWriteFileSync),
+    writeFileSync: vi.fn((path: any, data: any, options?: any) => {
+      if (typeof path === 'string' && path.includes('imcodes-upgrade-gate-cfg-')) {
+        return actual.writeFileSync(path, data, options);
+      }
+      return captureWriteFileSync(path, data);
+    }),
     // The staged POSIX upgrade copies its installer into the (mocked, never created) script dir.
     copyFileSync: vi.fn(),
     mkdtempSync: vi.fn(() => '/tmp/imcodes-upgrade-gate-test'),
@@ -779,6 +788,58 @@ describe('daemon.upgrade: forced manual upgrade skips only the busy gates', () =
       disabledBy: 'env',
     });
     expect(mocks.spawnCalls).toEqual([]);
+  });
+
+  it('picks up live config.yaml autoUpgrade toggles without restarting, leaves manual upgrades open, and keeps env override', async () => {
+    const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const isolatedHome = realFs.mkdtempSync(join(tmpdir(), 'imcodes-upgrade-gate-cfg-'));
+    process.env.IMCODES_HOME = isolatedHome;
+    resetConfigCache();
+    cleanups.push(() => {
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      resetConfigCache();
+      rmSync(isolatedHome, { recursive: true, force: true });
+    });
+
+    setDaemonAutoUpgrade(false);
+    const blockedLink = await run({ source: 'auto' });
+    expect(getBlockedMessage(blockedLink)).toEqual({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED,
+      disabledBy: 'config',
+    });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    // Manual forced upgrades remain unaffected while config.yaml disables auto-upgrade.
+    const manualLink = await run({ source: 'manual', [DAEMON_UPGRADE_FORCE_FIELD]: true });
+    await waitForCondition(() => mocks.spawnCalls.length > 0, 5000);
+    expect(getBlockedMessage(manualLink)).toBeUndefined();
+    expect(mocks.spawnCalls).toHaveLength(1);
+    mocks.spawnedChildren[0]?.emit('exit', 1, null);
+    mocks.spawnCalls.length = 0;
+    mocks.spawnedChildren.length = 0;
+
+    // IMCODES_DISABLE_AUTO_UPGRADE still overrides config.yaml true -> disabledBy: 'env'.
+    setDaemonAutoUpgrade(true);
+    process.env.IMCODES_DISABLE_AUTO_UPGRADE = '1';
+    const envBlockedLink = await run({ source: 'auto' });
+    expect(getBlockedMessage(envBlockedLink)).toEqual({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED,
+      disabledBy: 'env',
+    });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    // Clearing the env var with config.yaml=true unblocks source:auto live without restarting.
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    const resumedLink = await run({ source: 'auto' });
+    await waitForCondition(() => mocks.spawnCalls.length > 0, 5000);
+    expect(getBlockedMessage(resumedLink)).toBeUndefined();
+    expect(mocks.spawnCalls).toHaveLength(1);
+    mocks.spawnedChildren[0]?.emit('exit', 1, null);
+    resumeAcceptingMasterCompactions();
   });
 
   it('keeps the safety pre-flights for a forced upgrade: it never downgrades', async () => {

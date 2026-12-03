@@ -77,6 +77,8 @@ import {
 } from './latency-tracer.js';
 import { getDaemonBuildInfo } from './build-info.js';
 import { CLOCK_SYNC_FIELD } from '../../shared/clock-sync.js';
+import { isDaemonAutoUpgradeDisabledByEnv } from '../../shared/daemon-upgrade.js';
+import { isDaemonAutoUpgradeDisabledByConfigSync } from '../config.js';
 import { daemonRemoteDesktopCapabilities, refreshDaemonRemoteDesktop } from './remote-desktop-registry.js';
 import { incrementCounter } from '../util/metrics.js';
 import { CoreLaneSocket, coreLaneWorkerEnabled, type CoreLaneConnectionToken } from './core-lane-socket.js';
@@ -107,6 +109,8 @@ interface SystemStats {
   shortRefHealth?: MemoryShortRefHealth;
   /** Optional WebRTC addon state; distinct from ICE/network reachability. */
   directConnectivity: DirectConnectivityRuntimeStatus;
+  /** Live automatic-upgrade opt-in status after checking env and config.yaml. */
+  autoUpgradeEnabled: boolean;
 }
 
 /**
@@ -169,6 +173,7 @@ function collectSystemStats(): SystemStats {
     embedding: getEmbeddingStatus(),
     disks: getDiskUsage(),
     directConnectivity: getDirectConnectivityRuntimeStatus(),
+    autoUpgradeEnabled: !isDaemonAutoUpgradeDisabledByEnv() && !isDaemonAutoUpgradeDisabledByConfigSync(),
     ...(shortRefHealth ? { shortRefHealth } : {}),
   };
 }

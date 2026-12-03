@@ -1,10 +1,14 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readFile } from 'fs/promises';
 import { homedir } from 'os';
-import { join } from 'path';
-import yaml from 'yaml';
+import { dirname, join } from 'path';
+import yaml, { isMap, isScalar } from 'yaml';
 import { PROJECT_ROOT } from './util/project-root.js';
 import { resolveImcodesHome } from './util/windows-daemon-lock.js';
 import { IMCODES_STATE_DIR_NAME, imcodesStateDir } from './util/imcodes-state-dir.js';
+import { assertNotRealImcodesPathInTests } from './util/test-home-guard.js';
+import { isDaemonAutoUpgradeDisabledByEnv } from '../shared/daemon-upgrade.js';
 
 const DEFAULT_CONFIG_PATH = join(PROJECT_ROOT, 'config', 'default.yaml');
 function userConfigPath(): string {
@@ -118,6 +122,182 @@ function deepMerge(base: Record<string, unknown>, override: Record<string, unkno
 }
 
 let cachedConfig: Config | null = null;
+let liveAutoUpgradeCache: { path: string; statKey: string; configDisabled: boolean } | null = null;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseConfigMapping(raw: string, configPath: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = yaml.parse(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid YAML in ${configPath}: ${message}`);
+  }
+  if (parsed === null || parsed === undefined) return {};
+  if (!isPlainRecord(parsed)) {
+    throw new Error(`Refusing to use ${configPath}: root YAML value must be a mapping`);
+  }
+  return parsed;
+}
+
+export interface DaemonAutoUpgradeStatus {
+  /** Effective state after combining config.yaml and IMCODES_DISABLE_AUTO_UPGRADE. */
+  enabled: boolean;
+  /** Value configured in user config.yaml (`daemon.autoUpgrade`, defaults to true). */
+  configured: boolean;
+  /** True when IMCODES_DISABLE_AUTO_UPGRADE overrides config.yaml to off. */
+  disabledByEnv: boolean;
+  /** Resolved path to user config.yaml. */
+  configPath: string;
+}
+
+/**
+ * Inspect whether daemon automatic upgrades are enabled in user config.yaml and
+ * whether `IMCODES_DISABLE_AUTO_UPGRADE` overrides it. Fails on malformed YAML.
+ */
+export function getDaemonAutoUpgradeStatus(): DaemonAutoUpgradeStatus {
+  const configPath = userConfigPath();
+  const disabledByEnv = isDaemonAutoUpgradeDisabledByEnv();
+  let configured = true;
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const parsed = parseConfigMapping(raw, configPath);
+    const daemon = parsed.daemon;
+    if (daemon !== undefined && daemon !== null) {
+      if (!isPlainRecord(daemon)) {
+        throw new Error(`Invalid YAML in ${configPath}: "daemon" must be a mapping`);
+      }
+      if (daemon.autoUpgrade === false) {
+        configured = false;
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  return {
+    enabled: configured && !disabledByEnv,
+    configured,
+    disabledByEnv,
+    configPath,
+  };
+}
+
+/**
+ * Atomically update `daemon.autoUpgrade` in user config.yaml while preserving
+ * unrelated keys and comments. Refuses malformed or non-mapping YAML files.
+ */
+export function setDaemonAutoUpgrade(enabled: boolean): DaemonAutoUpgradeStatus {
+  const configPath = userConfigPath();
+  assertNotRealImcodesPathInTests(configPath, 'config.yaml');
+
+  let raw = '';
+  try {
+    raw = readFileSync(configPath, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const doc = raw.length > 0 ? yaml.parseDocument(raw) : new yaml.Document({});
+  if (doc.errors.length > 0) {
+    throw new Error(`Invalid YAML in ${configPath}: ${doc.errors[0]!.message}`);
+  }
+  if (doc.contents === null || doc.contents === undefined) {
+    doc.contents = doc.createNode({ daemon: { autoUpgrade: enabled } });
+  } else {
+    if (!isMap(doc.contents)) {
+      throw new Error(`Refusing to modify ${configPath}: root YAML value must be a mapping`);
+    }
+    const daemonNode = doc.get('daemon', true);
+    const isEmptyDaemonScalar = isScalar(daemonNode) && daemonNode.value === null;
+    if (daemonNode !== undefined && !isEmptyDaemonScalar && !isMap(daemonNode)) {
+      throw new Error(`Refusing to modify ${configPath}: "daemon" must be a YAML mapping`);
+    }
+    if (isEmptyDaemonScalar) {
+      doc.set('daemon', doc.createNode({ autoUpgrade: enabled }));
+    } else {
+      doc.setIn(['daemon', 'autoUpgrade'], enabled);
+    }
+  }
+
+  const nextText = doc.toString();
+  mkdirSync(dirname(configPath), { recursive: true });
+  const tmpPath = `${configPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmpPath, nextText, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, configPath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* best-effort cleanup */ }
+    throw err;
+  }
+
+  if (cachedConfig) {
+    cachedConfig = {
+      ...cachedConfig,
+      daemon: {
+        ...cachedConfig.daemon,
+        autoUpgrade: enabled,
+      },
+    };
+  }
+  try {
+    const stat = statSync(configPath, { bigint: true });
+    liveAutoUpgradeCache = {
+      path: configPath,
+      statKey: `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+      configDisabled: !enabled,
+    };
+  } catch {
+    liveAutoUpgradeCache = null;
+  }
+
+  return getDaemonAutoUpgradeStatus();
+}
+
+/**
+ * Synchronously check whether `daemon.autoUpgrade` is disabled in user
+ * config.yaml, caching by file inode/size/nanosecond timestamps so daemon hot
+ * paths pick up live CLI toggles without restarting or paying repeated parses.
+ */
+export function isDaemonAutoUpgradeDisabledByConfigSync(): boolean {
+  const configPath = userConfigPath();
+  let statKey: string;
+  try {
+    const stat = statSync(configPath, { bigint: true });
+    statKey = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      liveAutoUpgradeCache = null;
+      return false;
+    }
+    return liveAutoUpgradeCache?.path === configPath
+      ? liveAutoUpgradeCache.configDisabled
+      : getLoadedConfig()?.daemon?.autoUpgrade === false;
+  }
+
+  if (liveAutoUpgradeCache && liveAutoUpgradeCache.path === configPath && liveAutoUpgradeCache.statKey === statKey) {
+    return liveAutoUpgradeCache.configDisabled;
+  }
+
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const parsed = yaml.parse(raw);
+    const daemon = isPlainRecord(parsed) && isPlainRecord(parsed.daemon) ? parsed.daemon : null;
+    const configDisabled = daemon?.autoUpgrade === false;
+    liveAutoUpgradeCache = { path: configPath, statKey, configDisabled };
+    return configDisabled;
+  } catch {
+    return liveAutoUpgradeCache?.path === configPath
+      ? liveAutoUpgradeCache.configDisabled
+      : getLoadedConfig()?.daemon?.autoUpgrade === false;
+  }
+}
 
 export async function loadConfig(): Promise<Config> {
   if (cachedConfig) return cachedConfig;
@@ -153,6 +333,7 @@ export async function loadConfig(): Promise<Config> {
 
 export function resetConfigCache(): void {
   cachedConfig = null;
+  liveAutoUpgradeCache = null;
 }
 
 /**

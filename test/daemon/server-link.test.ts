@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resetConfigCache, setDaemonAutoUpgrade } from '../../src/config.js';
 
 const upgradeBlockedOutboxMock = vi.hoisted(() => ({
   flushOnReconnect: vi.fn(async () => false),
@@ -1140,5 +1144,54 @@ describe('ServerLink', () => {
     mockWsInstance.send.mockClear();
     expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.consume_response', requestId: 'r-stale-reopen', ok: true })).toBe(false);
     expect(mockWsInstance.send).not.toHaveBeenCalled();
+  });
+
+  it('reports live autoUpgradeEnabled changes in heartbeat and daemon.stats frames without restarting', async () => {
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const prevDisableEnv = process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-server-link-autoupgrade-'));
+    process.env.IMCODES_HOME = isolatedHome;
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    resetConfigCache();
+    vi.useFakeTimers();
+    try {
+      link.connect();
+      const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+        | (() => void)
+        | undefined;
+      openHandler?.();
+      mockWsInstance.send.mockClear();
+
+      setDaemonAutoUpgrade(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentOff = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      const hbOff = sentOff.find((frame) => frame.type === 'heartbeat');
+      const statsOff = sentOff.find((frame) => frame.type === 'daemon.stats');
+      expect(hbOff?.autoUpgradeEnabled).toBe(false);
+      expect(statsOff?.autoUpgradeEnabled).toBe(false);
+
+      mockWsInstance.send.mockClear();
+      setDaemonAutoUpgrade(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentOn = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      const hbOn = sentOn.find((frame) => frame.type === 'heartbeat');
+      const statsOn = sentOn.find((frame) => frame.type === 'daemon.stats');
+      expect(hbOn?.autoUpgradeEnabled).toBe(true);
+      expect(statsOn?.autoUpgradeEnabled).toBe(true);
+
+      mockWsInstance.send.mockClear();
+      process.env.IMCODES_DISABLE_AUTO_UPGRADE = '1';
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentEnvOff = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      expect(sentEnvOff.find((frame) => frame.type === 'daemon.stats')?.autoUpgradeEnabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      if (prevDisableEnv === undefined) delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+      else process.env.IMCODES_DISABLE_AUTO_UPGRADE = prevDisableEnv;
+      resetConfigCache();
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
   });
 });

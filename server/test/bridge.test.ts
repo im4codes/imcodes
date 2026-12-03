@@ -2001,6 +2001,72 @@ describe('WsBridge', () => {
         expect(frames(reconnected).filter((frame) => frame.source === 'auto')).toHaveLength(1);
       });
 
+      it('unlatches AUTO_UPGRADE_DISABLED on the same connection when live stats report autoUpgradeEnabled: true', async () => {
+        boot();
+        const ws = new MockWs();
+        await authFull(ws);
+        await advance(FIRST_SEND);
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(1);
+
+        await blocked(ws, DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED, { disabledBy: 'config' });
+        expect(autoView()).toMatchObject({ status: 'deferred', reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED });
+
+        // Steady disabled telemetry keeps the latch closed and asks nothing.
+        ws.emit('message', JSON.stringify({
+          type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 1,
+          autoUpgradeEnabled: false,
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(1);
+
+        // Live toggle back on (`imcodes config auto-upgrade on`): same connection unlatches and re-asks.
+        ws.emit('message', JSON.stringify({
+          type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 2,
+          autoUpgradeEnabled: true,
+        }));
+        await flushAsync();
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(2);
+        expect(autoView()).toMatchObject({ status: 'upgrading', targetVersion: TARGET });
+
+        // Steady subsequent stats frames with autoUpgradeEnabled: true do NOT re-trigger once unlatched.
+        ws.emit('message', JSON.stringify({
+          type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 3,
+          autoUpgradeEnabled: true,
+        }));
+        await flushAsync();
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(2);
+      });
+
+      it('keeps legacy daemons (omitting autoUpgradeEnabled) latched until reconnect and respects server env disable', async () => {
+        boot();
+        const ws = new MockWs();
+        await authFull(ws);
+        await advance(FIRST_SEND);
+        await blocked(ws, DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED, { disabledBy: 'config' });
+
+        // Legacy stats frame without autoUpgradeEnabled leaves the per-connection latch intact.
+        ws.emit('message', JSON.stringify({
+          type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 1,
+        }));
+        await flushAsync();
+        expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(1);
+        expect(autoView()).toMatchObject({ status: 'deferred', reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED });
+
+        // Even if stats report autoUpgradeEnabled: true later, server-side IMCODES_DISABLE_AUTO_UPGRADE still blocks auto.
+        process.env.IMCODES_DISABLE_AUTO_UPGRADE = '1';
+        try {
+          ws.emit('message', JSON.stringify({
+            type: DAEMON_STATS_MSG, cpu: 1, memUsed: 1, memTotal: 2, load1: 0, load5: 0, load15: 0, uptime: 2,
+            autoUpgradeEnabled: true,
+          }));
+          await flushAsync();
+          expect(frames(ws).filter((frame) => frame.source === 'auto')).toHaveLength(1);
+        } finally {
+          delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+        }
+      });
+
       it('an automatic gate receipt is shown on the card, not toasted; a manual one is relayed', async () => {
         boot();
         const browser = new MockWs();

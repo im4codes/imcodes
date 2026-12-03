@@ -270,7 +270,7 @@ import {
 } from '../../shared/p2p-modes.js';
 import type { P2pAdvancedRound, P2pContextReducerConfig, P2pRoundPreset } from '../../shared/p2p-advanced.js';
 import { CRON_MSG } from '../../shared/cron-types.js';
-import { getLoadedConfig } from '../config.js';
+import { isDaemonAutoUpgradeDisabledByConfigSync } from '../config.js';
 import {
   INSTALLER_CONFIG_BASENAME,
   INSTALLER_OFFICIAL_NPM_REGISTRY,
@@ -10482,10 +10482,10 @@ async function handleDaemonUpgrade(
   // Explicitly confirmed manual upgrades and replay of an existing manual
   // lifecycle remain allowed; only legacy source:auto is gated here.
   const envDisabled = isDaemonAutoUpgradeDisabledByEnv();
-  // Read the already-cached config synchronously — no await before the
-  // active-turn / cooldown checks below (an extra async hop would delay them
-  // past their awaiters). Null (config not yet loaded) is treated as enabled.
-  const configDisabled = getLoadedConfig()?.daemon?.autoUpgrade === false;
+  // Read config.yaml synchronously with an inode/stat cache so live
+  // `imcodes config auto-upgrade on|off` toggles take effect without restarting
+  // the daemon or adding an async hop before the busy gates.
+  const configDisabled = isDaemonAutoUpgradeDisabledByConfigSync();
   if (source === DAEMON_UPGRADE_SOURCE.AUTO && (envDisabled || configDisabled)) {
     logger.info(
       { targetVersion, reason: envDisabled ? 'env' : 'config' },

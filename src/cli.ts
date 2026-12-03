@@ -61,7 +61,7 @@ process.on('warning', (warning) => {
 });
 
 import { sendCommandText, validateSendCommandRequest } from '../shared/send-command-mode.js';
-import { Command } from 'commander';
+import { Argument, Command } from 'commander';
 // These modules are imported lazily to avoid eager tmux backend detection on Windows.
 // Commands like `bind` don't need tmux/conpty and shouldn't crash when node-pty is missing.
 // Use dynamic import() at point of use instead of top-level imports.
@@ -1507,6 +1507,56 @@ memoryCmd
       console.log(`Recent summaries:   ${stats.recentSummaryCount}`);
       console.log(`Durable candidates: ${stats.durableCandidateCount}`);
       console.log(`Projects:           ${stats.projectCount}`);
+    }
+  });
+
+const configCmd = program
+  .command('config')
+  .description('Inspect or update local ~/.imcodes/config.yaml settings');
+
+configCmd
+  .command('auto-upgrade')
+  .addArgument(new Argument('[mode]', 'Auto-upgrade mode: on, off, or status').choices(['on', 'off', 'status']))
+  .allowExcessArguments(false)
+  .description('Turn daemon automatic upgrades on or off, or inspect current status (respects IMCODES_DISABLE_AUTO_UPGRADE)')
+  .option('--json', 'Output structured status as JSON')
+  .addHelpText('after', `
+Examples:
+  imcodes config auto-upgrade status   Show effective status and config.yaml value
+  imcodes config auto-upgrade off      Disable automatic daemon upgrades in config.yaml
+  imcodes config auto-upgrade on       Enable automatic daemon upgrades in config.yaml
+
+Note: IMCODES_DISABLE_AUTO_UPGRADE=1/true/yes/on in the environment overrides config.yaml to off.`)
+  .action(async (mode: 'on' | 'off' | 'status' | undefined, opts: { json?: boolean }) => {
+    const { getDaemonAutoUpgradeStatus, setDaemonAutoUpgrade } = await import('./config.js');
+    const resolvedMode = mode ?? 'status';
+    const status = resolvedMode === 'on'
+      ? setDaemonAutoUpgrade(true)
+      : resolvedMode === 'off'
+        ? setDaemonAutoUpgrade(false)
+        : getDaemonAutoUpgradeStatus();
+
+    if (opts.json) {
+      console.log(JSON.stringify(status));
+      return;
+    }
+
+    const effectiveLabel = status.enabled ? 'on' : 'off';
+    const configLabel = status.configured ? 'true' : 'false';
+    if (resolvedMode === 'status') {
+      console.log(`Auto-upgrade: ${effectiveLabel}`);
+      console.log(`Config:       ${status.configPath} (daemon.autoUpgrade: ${configLabel})`);
+      if (status.disabledByEnv) {
+        console.log('Warning:      overridden to off by IMCODES_DISABLE_AUTO_UPGRADE environment variable.');
+      }
+      return;
+    }
+
+    console.log(`Updated ${status.configPath}: daemon.autoUpgrade = ${configLabel} (effective: ${effectiveLabel}).`);
+    if (status.disabledByEnv) {
+      console.log('Warning: automatic upgrades remain off because IMCODES_DISABLE_AUTO_UPGRADE is set.');
+    } else if (resolvedMode === 'on') {
+      console.log('Running daemons pick up this change automatically without restarting.');
     }
   });
 
