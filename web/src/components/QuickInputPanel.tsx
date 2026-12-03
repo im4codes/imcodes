@@ -1912,11 +1912,15 @@ function applyFetchedQuickDataSnapshot(
     const consolidated = pendingSlots.length > 0
       ? consolidatePendingSlots(syncedServer, pendingSlots, fetchBinding.scope)
       : { merged: syncedServer, removedAllTexts: [] as string[], hasUnconfirmedSync: false };
-    let mergedSync = consolidated.merged;
+    const syncedBeforePreOps = consolidated.merged;
+    let mergedSync = syncedBeforePreOps;
     const syncPreOps = preOps.filter(isSyncHistoryClearOrSyncOp);
     if (syncPreOps.length > 0) {
       mergedSync = sanitizeQuickDataForSync(applyPreHydrationOps(mergedSync, syncPreOps));
     }
+    const hasPreHydrationSyncDelta = syncPreOps.length > 0
+      && mergedSync !== syncedBeforePreOps
+      && JSON.stringify(mergedSync) !== JSON.stringify(syncedBeforePreOps);
     const localOnly = replayPendingLocalOnlySlots(
       fetchBinding.scope,
       pendingSlots,
@@ -1963,7 +1967,12 @@ function applyFetchedQuickDataSnapshot(
         // All slots already had their sync delta confirmed; clean up any whose local-only
         // payload is now confirmed persisted on disk without firing a redundant PUT.
         settleConsolidatedPendingSlotsAfterSync(fetchBinding.scope, pendingSlots);
+        if (hasPreHydrationSyncDelta) {
+          scheduleSave(mergedSync, true);
+        }
       }
+    } else if (hasPreHydrationSyncDelta) {
+      scheduleSave(mergedSync, true);
     }
     return composedView;
   }
