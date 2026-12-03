@@ -7,6 +7,7 @@
  * - P0 #8: Cloud Docs team discovery & share target merge
  * - P0 #10: Raw source gates rejecting archived/superseded/deleted & plugin read_sources denials across owner, sources, and offline fallback
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/index.js';
@@ -953,6 +954,8 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
     );
 
     const podBNotifications: Array<{ payload: Record<string, unknown>; serverDelivered: string[] }> = [];
+    // Keep Pod B's sockets scoped to its async delivery, including during startup recovery.
+    const podBBridgeContext = new AsyncLocalStorage<Map<string, InstanceType<typeof WsBridge>>>();
     const podBRebalancer = new DaemonPodRebalancer({
       podId: () => `pod-b-${tag}`,
       deliverSharedContextAcl: async (targetDb, payload, extraUserIds, extraTeamIds) => {
@@ -968,58 +971,34 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
             sentToServers.push(`${srvId}:${msg}`);
           },
         });
-        const origGetAll = WsBridge.getAll;
-        const origBroadcastUser = WsBridge.broadcastToUserDaemonsStrict;
-        const origBroadcastServer = WsBridge.broadcastToServerDaemonsStrict;
         const podBridges = new Map([
           [SRV_REMOTE_POD_MEMBER, makeMockBridge(SRV_REMOTE_POD_MEMBER, MEMBER)],
           [SRV_REMOTE_POD_3P_SHARED, makeMockBridge(SRV_REMOTE_POD_3P_SHARED, THIRD_PARTY)],
         ]);
-        (WsBridge as unknown as { getAll: () => unknown }).getAll = () => podBridges;
-        (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = async (uid, ev, data) => {
-          const msg = JSON.stringify({ ...(data as Record<string, unknown>), type: ev });
-          let count = 0;
-          for (const br of podBridges.values()) {
-            if (br.daemonOwnerUserId === uid) {
-              br.sendToDaemon(msg);
-              count += 1;
-            }
-          }
-          return count;
-        };
-        (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = (sids, ev, data) => {
-          const msg = JSON.stringify({ ...(data as Record<string, unknown>), type: ev });
-          let count = 0;
-          for (const sid of sids) {
-            const br = podBridges.get(sid);
-            if (br) {
-              br.sendToDaemon(msg);
-              count += 1;
-            }
-          }
-          return count;
-        };
-        try {
-          await deliverSharedContextAclInvalidatedLocally(targetDb, payload as never, extraUserIds, extraTeamIds);
-        } finally {
-          (WsBridge as unknown as { getAll: typeof WsBridge.getAll }).getAll = origGetAll;
-          (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = origBroadcastUser;
-          (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = origBroadcastServer;
-        }
+        await podBBridgeContext.run(podBridges as unknown as ReturnType<typeof WsBridge.getAll>, () =>
+          deliverSharedContextAclInvalidatedLocally(targetDb, payload as never, extraUserIds, extraTeamIds),
+        );
         podBNotifications.push({ payload, serverDelivered: sentToServers });
       },
     });
-    await podBRebalancer.start(process.env.TEST_DATABASE_URL!, db);
-    expect(podBRebalancer.isPgListening()).toBe(true);
 
     const entBroadcasts: Array<{ userId: string; type: string; payload: Record<string, unknown> }> = [];
+    const getAllBridges = WsBridge.getAll.bind(WsBridge);
+    const bridgeListSpy = vi.spyOn(WsBridge, 'getAll').mockImplementation(
+      () => podBBridgeContext.getStore() ?? getAllBridges(),
+    );
+    const broadcastToUser = WsBridge.broadcastToUserDaemonsStrict.bind(WsBridge);
     const bridgeSpy = vi.spyOn(WsBridge, 'broadcastToUserDaemonsStrict').mockImplementation(
       async (userId: string, type: string, payload: unknown) => {
+        if (podBBridgeContext.getStore()) return broadcastToUser(userId, type, payload);
         entBroadcasts.push({ userId, type, payload: (payload ?? {}) as Record<string, unknown> });
         return 1;
       },
     );
     try {
+      await podBRebalancer.start(process.env.TEST_DATABASE_URL!, db);
+      expect(podBRebalancer.isPgListening()).toBe(true);
+
       const delRes = await app.request(`/api/shared-context/enterprises/${ENT_ID}/memory/${lockB}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${ownerJwt}` },
@@ -1035,11 +1014,10 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         && !('actorUserId' in b.payload)
       ))).toBe(true);
 
-      // Wait briefly for real PG NOTIFY -> LISTEN delivery on Pod B
-      for (let i = 0; i < 30 && podBNotifications.length < 1; i++) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(podBNotifications.length).toBeGreaterThanOrEqual(1);
+      // Startup recovery may deliver earlier events before this DELETE reaches Pod B.
+      await vi.waitFor(() => {
+        expect(podBNotifications.some((n) => n.payload.memoryId === lockB)).toBe(true);
+      }, { timeout: 5_000 });
       const podBDel = podBNotifications.find((n) => n.payload.memoryId === lockB);
       expect(podBDel).toBeDefined();
       expect(podBDel!.payload.actorUserId).toBeUndefined();
@@ -1068,8 +1046,12 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         && b.payload.projectId === `${REPO_KEY}-null-ws`
       ))).toBe(true);
     } finally {
-      bridgeSpy.mockRestore();
-      await podBRebalancer.stop();
+      try {
+        await podBRebalancer.stop();
+      } finally {
+        bridgeSpy.mockRestore();
+        bridgeListSpy.mockRestore();
+      }
     }
   }, 30_000);
 

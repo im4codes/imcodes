@@ -598,8 +598,10 @@ describe('remote desktop worker quick install', () => {
         daemonVersion: '2026.8.4000-dev.1',
         capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
       })));
-      await new Promise((r) => setTimeout(r, 150));
-      expect(capUpdateAttempts).toBe(1);
+      await vi.waitFor(() => {
+        expect(bridge.isDaemonConnected()).toBe(true);
+        expect(capUpdateAttempts).toBe(1);
+      }, { timeout: 5_000 });
 
       // Stale DB still holds configuring after the failed auth write.
       const beforeHb = await db.queryOne<{ controlled_capabilities: string | string[] }>(
@@ -622,17 +624,17 @@ describe('remote desktop worker quick install', () => {
 
       // Plain heartbeat (no capabilities field) backfills Postgres controlled_capabilities to INSTALLABLE.
       ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', seq: 1 })));
-      await new Promise((r) => setTimeout(r, 150));
+      await vi.waitFor(async () => {
+        const afterHb = await db.queryOne<{ controlled_capabilities: string | string[] }>(
+          'SELECT controlled_capabilities FROM servers WHERE id = $1',
+          [controlledId],
+        );
+        const afterCaps = typeof afterHb?.controlled_capabilities === 'string'
+          ? JSON.parse(afterHb.controlled_capabilities)
+          : afterHb?.controlled_capabilities;
+        expect(afterCaps).toEqual([REMOTE_DESKTOP_INSTALLABLE_CAPABILITY]);
+      }, { timeout: 5_000 });
       expect(capUpdateAttempts).toBe(2);
-
-      const afterHb = await db.queryOne<{ controlled_capabilities: string | string[] }>(
-        'SELECT controlled_capabilities FROM servers WHERE id = $1',
-        [controlledId],
-      );
-      const afterCaps = typeof afterHb?.controlled_capabilities === 'string'
-        ? JSON.parse(afterHb.controlled_capabilities)
-        : afterHb?.controlled_capabilities;
-      expect(afterCaps).toEqual([REMOTE_DESKTOP_INSTALLABLE_CAPABILITY]);
     } finally {
       ws.close();
       if (originalAppVersion === undefined) delete process.env.APP_VERSION;
@@ -678,6 +680,7 @@ describe('remote desktop worker quick install', () => {
     };
 
     const configuringWs = makeWs();
+    const readyWs = makeWs();
     const readOnlyDb = new Proxy(db, {
       get(target, prop, receiver) {
         if (prop === 'execute') {
@@ -693,7 +696,8 @@ describe('remote desktop worker quick install', () => {
     }) as Database;
 
     try {
-      bridge.handleDaemonConnection(configuringWs as never, readOnlyDb, {} as never);
+      const configuringAuthenticated = vi.fn();
+      bridge.handleDaemonConnection(configuringWs as never, readOnlyDb, {} as never, configuringAuthenticated);
       configuringWs.emit('message', Buffer.from(JSON.stringify({
         type: 'auth',
         serverId: controlledId,
@@ -701,7 +705,7 @@ describe('remote desktop worker quick install', () => {
         daemonVersion: '2026.8.4000-dev.1',
         capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY],
       })));
-      await new Promise((r) => setTimeout(r, 120));
+      await vi.waitFor(() => expect(configuringAuthenticated).toHaveBeenCalledOnce(), { timeout: 5_000 });
 
       // DB still holds stale READY, then empty [] — live bridge is CONFIGURING -> must return 202 without sending REQUEST.
       const staleReadyResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
@@ -723,15 +727,19 @@ describe('remote desktop worker quick install', () => {
       expect(configuringWs.sentStrings.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_INSTALL_MSG.REQUEST)).toBe(false);
       configuringWs.close();
 
-      // Re-mark online with stale empty DB capabilities while a fresh bridge connection authenticates as READY (not_installable).
+      // Wait for the close handler's offline write before resetting presence for the fresh socket.
+      await vi.waitFor(async () => {
+        const row = await db.queryOne<{ status: string }>('SELECT status FROM servers WHERE id = $1', [controlledId]);
+        expect(row?.status).toBe('offline');
+      }, { timeout: 5_000 });
       await db.execute(
         'UPDATE servers SET status = $2, last_heartbeat_at = $3 WHERE id = $1',
         [controlledId, 'online', Date.now()],
       );
 
       // When live bridge also reports READY/unsupported (not_installable), route returns 409.
-      const readyWs = makeWs();
-      bridge.handleDaemonConnection(readyWs as never, readOnlyDb, {} as never);
+      const readyAuthenticated = vi.fn();
+      bridge.handleDaemonConnection(readyWs as never, readOnlyDb, {} as never, readyAuthenticated);
       readyWs.emit('message', Buffer.from(JSON.stringify({
         type: 'auth',
         serverId: controlledId,
@@ -739,7 +747,7 @@ describe('remote desktop worker quick install', () => {
         daemonVersion: '2026.8.4000-dev.1',
         capabilities: [REMOTE_DESKTOP_CAPABILITY],
       })));
-      await new Promise((r) => setTimeout(r, 120));
+      await vi.waitFor(() => expect(readyAuthenticated).toHaveBeenCalledOnce(), { timeout: 5_000 });
 
       const notInstallableResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
         method: 'POST', headers,
@@ -747,8 +755,9 @@ describe('remote desktop worker quick install', () => {
       expect(notInstallableResp.status).toBe(409);
       expect(await notInstallableResp.json()).toEqual({ error: 'remote_desktop_worker_not_installable' });
       expect(readyWs.sentStrings.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_INSTALL_MSG.REQUEST)).toBe(false);
-      readyWs.close();
     } finally {
+      if (readyWs.readyState === 1) readyWs.close();
+      if (configuringWs.readyState === 1) configuringWs.close();
       if (originalAppVersion === undefined) delete process.env.APP_VERSION;
       else process.env.APP_VERSION = originalAppVersion;
     }

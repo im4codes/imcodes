@@ -983,11 +983,14 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
           && f.reason === 'role_downgraded',
         )).toBe(true);
       }, { timeout: 10_000 });
-      const liveDirectAfter1 = await adminDb.queryOne<{ mode: string }>(
-        'SELECT mode FROM cloud_doc_live_sockets WHERE doc_id = $1',
-        [docDirect],
-      );
-      expect(liveDirectAfter1?.mode).toBe('view');
+      // The access-change frame can arrive before the live socket row is updated.
+      await vi.waitFor(async () => {
+        const liveDirectAfter1 = await adminDb.queryOne<{ mode: string }>(
+          'SELECT mode FROM cloud_doc_live_sockets WHERE doc_id = $1',
+          [docDirect],
+        );
+        expect(liveDirectAfter1?.mode).toBe('view');
+      }, { timeout: 5_000 });
 
       // ── Case 2: Nested ancestor folder share (rootFolder -> childFolder -> docNested) holds FOR SHARE on rootFolder; revoke rootFolder waits on PG lock ──
       let enterBarrier2!: () => void;
@@ -1062,11 +1065,13 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
           && f.reason === 'share_revoked',
         )).toBe(true);
       }, { timeout: 10_000 });
-      const liveNestedRows = await adminDb.query<{ doc_id: string }>(
-        'SELECT doc_id FROM cloud_doc_live_sockets WHERE doc_id = $1',
-        [docNested],
-      );
-      expect(liveNestedRows).toHaveLength(0);
+      await vi.waitFor(async () => {
+        const liveNestedRows = await adminDb.query<{ doc_id: string }>(
+          'SELECT doc_id FROM cloud_doc_live_sockets WHERE doc_id = $1',
+          [docNested],
+        );
+        expect(liveNestedRows).toHaveLength(0);
+      }, { timeout: 5_000 });
 
       // ── Case 3: Reverse race — share downgrade holds FOR UPDATE before COMMIT while subscribe starts; notify suppressed/delayed -> ZERO edit ever committed or ACKed ──
       let enterWriteBarrier3!: () => void;
@@ -1124,11 +1129,13 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
         )).toBe(true);
       }, { timeout: 10_000 });
       expect(bobFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK && f.docId === docReverse)).toBe(false);
-      const liveRevAfter3 = await adminDb.queryOne<{ mode: string }>(
-        'SELECT mode FROM cloud_doc_live_sockets WHERE doc_id = $1',
-        [docReverse],
-      );
-      expect(liveRevAfter3?.mode).toBe('view');
+      await vi.waitFor(async () => {
+        const liveRevAfter3 = await adminDb.queryOne<{ mode: string }>(
+          'SELECT mode FROM cloud_doc_live_sockets WHERE doc_id = $1',
+          [docReverse],
+        );
+        expect(liveRevAfter3?.mode).toBe('view');
+      }, { timeout: 5_000 });
       releaseNotify3();
       notifyGate = null;
       const write3Res = await write3Promise;
