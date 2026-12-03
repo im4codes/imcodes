@@ -11,6 +11,7 @@ import {
   isCapacitorAndroid,
   resetAndroidApkUpdaterForTests,
   setAndroidApkUpdaterPluginForTests,
+  startAndroidApkDownload,
   type AndroidApkDownloadProgress,
   type AndroidApkUpdaterPlugin,
 } from '../src/android-apk-updater.js';
@@ -54,7 +55,12 @@ function setAndroidBridge(available = true) {
   };
 }
 
-function makeManifestPayload(overrides?: { version?: string; versionCode?: number }) {
+function makeManifestPayload(overrides?: {
+  version?: string;
+  versionCode?: number;
+  withFcmDownloadPath?: string;
+  withoutFcmDownloadPath?: string;
+}) {
   return {
     schemaVersion: 1,
     version: overrides?.version ?? '1.2',
@@ -65,12 +71,12 @@ function makeManifestPayload(overrides?: { version?: string; versionCode?: numbe
       withFcm: {
         sha256: WITH_FCM_SHA,
         sizeBytes: 10_000,
-        downloadPath: '/api/downloads/latest/android-with-fcm',
+        downloadPath: overrides?.withFcmDownloadPath ?? '/api/downloads/latest/android-with-fcm',
       },
       withoutFcm: {
         sha256: WITHOUT_FCM_SHA,
         sizeBytes: 9_000,
-        downloadPath: '/api/downloads/latest/android-without-fcm',
+        downloadPath: overrides?.withoutFcmDownloadPath ?? '/api/downloads/latest/android-without-fcm',
       },
     },
   };
@@ -92,7 +98,7 @@ describe('android-apk-updater', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('matches exact installed flavor (withoutFcm never installs withFcm), resolves R2 URL, tracks progress, and installs', async () => {
+  it('checks without auto-downloading, downloads only on explicit user action, and transitions permission_required back to downloaded without auto-launching installer', async () => {
     setAndroidBridge(true);
     let progressListener: ((data: AndroidApkDownloadProgress) => void) | null = null;
     const downloadApk = vi.fn(async (opts: { url: string; expectedSha256: string; expectedSizeBytes: number; version?: string }) => {
@@ -148,10 +154,17 @@ describe('android-apk-updater', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const done = await checkForAndroidApkUpdates();
+    // 1. Check only transitions to `available` and NEVER invokes downloadApk automatically
+    const checked = await checkForAndroidApkUpdates();
+    expect(checked.state).toBe('available');
+    expect(checked.flavor).toBe('withoutFcm');
+    expect(checked.availableVersion).toBe('1.2');
+    expect(downloadApk).not.toHaveBeenCalled();
+
+    // 2. Explicit user action triggers download + verification
+    const done = await startAndroidApkDownload();
     expect(done.state).toBe('downloaded');
-    expect(done.flavor).toBe('withoutFcm');
-    expect(done.availableVersion).toBe('1.2');
+    expect(downloadApk).toHaveBeenCalledTimes(1);
     expect(downloadApk).toHaveBeenCalledWith({
       url: 'https://dl.im.codes/master/android/imcodes-without-fcm-latest.apk',
       expectedSha256: WITHOUT_FCM_SHA,
@@ -159,15 +172,145 @@ describe('android-apk-updater', () => {
       version: '1.2',
     });
 
-    // Permission missing initially -> permission_required
+    // 3. Install attempt without unknown-sources permission returns permission_required
     expect(await installDownloadedAndroidApk()).toBe('permission_required');
     expect(getAndroidApkUpdateStatus().state).toBe('permission_required');
 
-    // User grants unknown-sources permission and returns to foreground -> auto-launches installer
+    // 4. Returning from Settings with permission granted transitions to `downloaded` WITHOUT calling installDownloadedApk automatically
     permissionGranted = true;
     await handleAndroidApkForegroundResume();
-    expect(installDownloadedApkMock).toHaveBeenCalledTimes(2);
+    expect(installDownloadedApkMock).toHaveBeenCalledTimes(1);
     expect(getAndroidApkUpdateStatus().state).toBe('downloaded');
+
+    // 5. Explicit Install Now confirmation launches installer
+    expect(await installDownloadedAndroidApk()).toBe('installer_launched');
+    expect(installDownloadedApkMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('aborts download permanently when cancelled during URL resolution, ignores late resolve responses, and allows retrying download cleanly', async () => {
+    setAndroidBridge(true);
+    const downloadApk = vi.fn(async (opts: { expectedSha256: string; expectedSizeBytes: number }) => ({
+      filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.2.apk',
+      sha256: opts.expectedSha256,
+      sizeBytes: opts.expectedSizeBytes,
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+      }),
+      downloadApk,
+      cancelDownload: vi.fn(async () => ({ cancelled: false })),
+      installDownloadedApk: async () => ({ status: 'installer_launched' }),
+      addListener: async () => ({ remove: async () => {} }),
+    });
+
+    let releaseFirstResolve!: (res: Response) => void;
+    let resolveAttempt = 0;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/manifest')) {
+        return Promise.resolve(new Response(JSON.stringify(makeManifestPayload()), { status: 200 }));
+      }
+      resolveAttempt += 1;
+      if (resolveAttempt === 1) {
+        return new Promise<Response>((resolve) => {
+          releaseFirstResolve = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({
+        ok: true,
+        mode: 'redirect',
+        url: 'https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk',
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }));
+    }));
+
+    const checked = await checkForAndroidApkUpdates();
+    expect(checked.state).toBe('available');
+
+    // Start download -> pauses inside resolve ?resolve=json fetch
+    const firstDownloadPromise = startAndroidApkDownload();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(getAndroidApkUpdateStatus().state).toBe('downloading');
+
+    // Cancel while resolve ?resolve=json is still pending
+    await cancelAndroidApkDownload();
+    expect(getAndroidApkUpdateStatus().state).toBe('available');
+
+    // Now release the late HTTP resolve response -> downloadApk MUST NOT be invoked!
+    releaseFirstResolve(new Response(JSON.stringify({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk',
+    }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }));
+    const firstFinal = await firstDownloadPromise;
+    expect(firstFinal.state).toBe('available');
+    expect(downloadApk).not.toHaveBeenCalled();
+
+    // User clicks Update Now again -> fresh download proceeds normally
+    const secondFinal = await startAndroidApkDownload();
+    expect(secondFinal.state).toBe('downloaded');
+    expect(downloadApk).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects swapped flavor downloadPath and cross-flavor resolved URL before calling native downloadApk', async () => {
+    setAndroidBridge(true);
+    const downloadApk = vi.fn();
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withoutFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+      }),
+      downloadApk,
+      cancelDownload: async () => ({ cancelled: false }),
+      installDownloadedApk: async () => ({ status: 'installer_launched' }),
+      addListener: async () => ({ remove: async () => {} }),
+    });
+
+    // Case 1: manifest swaps withoutFcm variant downloadPath to android-with-fcm
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(makeManifestPayload({
+      withoutFcmDownloadPath: '/api/downloads/latest/android-with-fcm',
+    })), { status: 200 })));
+
+    const badManifestCheck = await checkForAndroidApkUpdates({ force: true });
+    expect(badManifestCheck.state).toBe('error');
+    expect(badManifestCheck.error).toBe('flavor_mismatch');
+    expect(downloadApk).not.toHaveBeenCalled();
+
+    // Case 2: manifest path matches withoutFcm, but ?resolve=json redirect returns withFcm APK URL
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/manifest')) {
+        return new Response(JSON.stringify(makeManifestPayload()), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        mode: 'redirect',
+        url: 'https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk',
+      }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }));
+
+    const validCheck = await checkForAndroidApkUpdates({ force: true });
+    expect(validCheck.state).toBe('available');
+    const badRedirectDownload = await startAndroidApkDownload();
+    expect(badRedirectDownload.state).toBe('error');
+    expect(badRedirectDownload.error).toBe('flavor_mismatch');
+    expect(downloadApk).not.toHaveBeenCalled();
   });
 
   it('matches withFcm flavor exclusively and respects up_to_date when remote versionCode is not newer', async () => {
@@ -197,10 +340,9 @@ describe('android-apk-updater', () => {
     expect(downloadApk).not.toHaveBeenCalled();
   });
 
-  it('transitions to error on SHA-256 verification failure and resets to available without error on user cancel', async () => {
+  it('transitions to error on SHA-256 verification failure', async () => {
     setAndroidBridge(true);
-    let rejectDownload: ((reason?: unknown) => void) | null = null;
-    const plugin: AndroidApkUpdaterPlugin = {
+    setAndroidApkUpdaterPluginForTests({
       getAppInfo: async () => ({
         versionCode: 2,
         versionName: '1.1',
@@ -208,42 +350,32 @@ describe('android-apk-updater', () => {
         packageName: 'com.im.codes',
         canRequestPackageInstalls: true,
       }),
-      downloadApk: vi.fn(() => new Promise((_, reject) => {
-        rejectDownload = reject;
-      })),
-      cancelDownload: vi.fn(async () => {
-        rejectDownload?.(Object.assign(new Error('APK download cancelled'), { code: 'cancelled' }));
-        return { cancelled: true };
+      downloadApk: vi.fn(async () => {
+        throw new Error('sha256_mismatch');
       }),
+      cancelDownload: vi.fn(async () => ({ cancelled: false })),
       installDownloadedApk: async () => ({ status: 'installer_launched' }),
       addListener: async () => ({ remove: async () => {} }),
-    };
-    setAndroidApkUpdaterPluginForTests(plugin);
+    });
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url.endsWith('/manifest')) {
         return new Response(JSON.stringify(makeManifestPayload()), { status: 200 });
       }
-      return new Response(JSON.stringify({ ok: true, mode: 'redirect', url: 'https://dl.im.codes/with-fcm.apk' }), {
+      return new Response(JSON.stringify({
+        ok: true,
+        mode: 'redirect',
+        url: 'https://dl.im.codes/master/android/imcodes-with-fcm-latest.apk',
+      }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
     }));
 
-    const checkPromise = checkForAndroidApkUpdates();
-    await new Promise((r) => setTimeout(r, 10));
-    expect(getAndroidApkUpdateStatus().state).toBe('downloading');
-    await cancelAndroidApkDownload();
-    const cancelledState = await checkPromise;
-    expect(cancelledState.state).toBe('available');
-    expect(cancelledState.error).toBeNull();
-
-    // Now test forced retry failing with sha256_mismatch
-    plugin.downloadApk = vi.fn(async () => {
-      throw new Error('sha256_mismatch');
-    });
-    const errorState = await checkForAndroidApkUpdates({ force: true });
+    const checked = await checkForAndroidApkUpdates();
+    expect(checked.state).toBe('available');
+    const errorState = await startAndroidApkDownload();
     expect(errorState.state).toBe('error');
     expect(errorState.error).toBe('sha256_mismatch');
   });

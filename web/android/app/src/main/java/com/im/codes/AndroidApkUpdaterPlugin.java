@@ -6,8 +6,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.provider.Settings;
 
 import androidx.core.content.FileProvider;
@@ -20,15 +22,15 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.BufferedInputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.nio.file.Files;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -39,8 +41,9 @@ import java.util.regex.Pattern;
 /**
  * Native Android APK auto-updater bridge:
  * - Exposes installed versionCode/versionName, flavor (withFcm/withoutFcm), and install permission state
- * - Downloads APK updates in the background with progress events, redirect safety, and strict SHA-256 + byte-size verification
- * - Launches the Android system package installer via FileProvider with unknown-sources permission handling
+ * - Downloads APK updates in the background with progress events, redirect safety, cancellation gating,
+ *   SHA-256 + byte-size verification, and APK package/flavor inspection
+ * - Launches the Android system package installer via FileProvider ONLY for the verified downloaded APK
  */
 @CapacitorPlugin(name = "AndroidApkUpdater")
 public class AndroidApkUpdaterPlugin extends Plugin {
@@ -60,6 +63,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     private volatile long activeDownloadId = 0L;
     private volatile AtomicBoolean activeCancelFlag = null;
     private volatile HttpURLConnection activeConnection = null;
+    private volatile ApkUpdateVerifier.VerifiedApkRecord verifiedApkRecord = null;
 
     @PluginMethod
     public void getAppInfo(PluginCall call) {
@@ -94,7 +98,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("versionCode", versionCode);
         ret.put("versionName", versionName);
-        ret.put("flavor", BuildConfig.HAS_FCM ? "withFcm" : "withoutFcm");
+        ret.put("flavor", currentFlavor());
         ret.put("packageName", packageName);
         ret.put("canRequestPackageInstalls", canInstall);
         call.resolve(ret);
@@ -148,12 +152,14 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 } catch (Exception ignored) {
                 }
             }
+            verifiedApkRecord = null;
             activeDownloadId = taskId;
             activeCancelFlag = cancelFlag;
             activeConnection = null;
         }
 
         executor.execute(() -> runDownloadTask(
+                context,
                 call,
                 cacheDir,
                 finalFile,
@@ -169,10 +175,11 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     public void cancelDownload(PluginCall call) {
         boolean hadActive;
         synchronized (downloadLock) {
-            hadActive = activeCancelFlag != null;
+            hadActive = activeCancelFlag != null || activeDownloadId != 0L;
             if (activeCancelFlag != null) {
                 activeCancelFlag.set(true);
             }
+            activeDownloadId = 0L;
             if (activeConnection != null) {
                 try {
                     activeConnection.disconnect();
@@ -199,23 +206,30 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             return;
         }
 
-        File targetFile;
+        final File cacheDir;
         try {
-            File cacheDir = new File(context.getCacheDir(), APK_CACHE_SUBDIR).getCanonicalFile();
-            targetFile = new File(filePath).getCanonicalFile();
-            String cachePrefix = cacheDir.getPath().endsWith(File.separator)
-                    ? cacheDir.getPath()
-                    : cacheDir.getPath() + File.separator;
-            if (!targetFile.getPath().startsWith(cachePrefix)
-                    || !targetFile.getName().endsWith(".apk")
-                    || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Files.isSymbolicLink(targetFile.toPath()))) {
-                call.reject("APK path is outside allowed update cache", "invalid_file_path");
-                return;
-            }
-            if (!targetFile.isFile() || targetFile.length() <= 0L) {
-                call.reject("Downloaded APK file not found", "file_not_found");
-                return;
-            }
+            cacheDir = new File(context.getCacheDir(), APK_CACHE_SUBDIR).getCanonicalFile();
+        } catch (IOException e) {
+            call.reject("Invalid APK cache directory", "invalid_file_path", e);
+            return;
+        }
+
+        File targetFile = new File(filePath);
+        ApkUpdateVerifier.VerificationResult installCheck = ApkUpdateVerifier.verifyFileForInstall(
+                cacheDir,
+                targetFile,
+                verifiedApkRecord,
+                apkFile -> verifyApkArchive(context, apkFile)
+        );
+        if (!installCheck.ok) {
+            verifiedApkRecord = null;
+            call.reject(installCheck.message, installCheck.errorCode);
+            return;
+        }
+
+        final File canonicalTarget;
+        try {
+            canonicalTarget = targetFile.getCanonicalFile();
         } catch (IOException e) {
             call.reject("Invalid APK file path", "invalid_file_path", e);
             return;
@@ -241,7 +255,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         String authority = context.getPackageName() + ".fileprovider";
         Uri contentUri;
         try {
-            contentUri = FileProvider.getUriForFile(context, authority, targetFile);
+            contentUri = FileProvider.getUriForFile(context, authority, canonicalTarget);
         } catch (IllegalArgumentException e) {
             call.reject("Failed to share APK via FileProvider", "fileprovider_error", e);
             return;
@@ -267,6 +281,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             if (activeCancelFlag != null) {
                 activeCancelFlag.set(true);
             }
+            activeDownloadId = 0L;
             if (activeConnection != null) {
                 try {
                     activeConnection.disconnect();
@@ -278,7 +293,12 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         super.handleOnDestroy();
     }
 
+    private boolean isCancelledOrSuperseded(long taskId, AtomicBoolean cancelFlag) {
+        return cancelFlag.get() || activeDownloadId != taskId;
+    }
+
     private void runDownloadTask(
+            Context context,
             PluginCall call,
             File cacheDir,
             File finalFile,
@@ -291,26 +311,42 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         File partFile = new File(cacheDir, finalFile.getName() + "." + taskId + ".part");
         HttpURLConnection conn = null;
         try {
-            cleanupStaleFiles(cacheDir, finalFile.getName());
+            if (isCancelledOrSuperseded(taskId, cancelFlag)) {
+                call.reject("APK download cancelled", "cancelled");
+                return;
+            }
 
-            if (finalFile.isFile() && finalFile.length() == expectedSizeBytes) {
-                String existingHash = computeFileSha256(finalFile);
-                if (expectedSha256.equals(existingHash)) {
-                    emitProgress(expectedSizeBytes, expectedSizeBytes, 100);
-                    JSObject cachedRet = new JSObject();
-                    cachedRet.put("filePath", finalFile.getCanonicalPath());
-                    cachedRet.put("sha256", existingHash);
-                    cachedRet.put("sizeBytes", expectedSizeBytes);
-                    call.resolve(cachedRet);
-                    return;
+            boolean cacheHit = ApkUpdateVerifier.prepareCacheAndCheckHit(
+                    cacheDir,
+                    finalFile,
+                    expectedSizeBytes,
+                    expectedSha256,
+                    apkFile -> verifyApkArchive(context, apkFile)
+            );
+            if (isCancelledOrSuperseded(taskId, cancelFlag)) {
+                call.reject("APK download cancelled", "cancelled");
+                return;
+            }
+            if (cacheHit) {
+                String canonicalPath = finalFile.getCanonicalPath();
+                synchronized (downloadLock) {
+                    if (isCancelledOrSuperseded(taskId, cancelFlag)) {
+                        call.reject("APK download cancelled", "cancelled");
+                        return;
+                    }
+                    verifiedApkRecord = new ApkUpdateVerifier.VerifiedApkRecord(canonicalPath, expectedSha256, expectedSizeBytes);
                 }
-                // Corrupt cached APK — discard before re-downloading.
-                //noinspection ResultOfMethodCallIgnored
-                finalFile.delete();
+                emitProgress(expectedSizeBytes, expectedSizeBytes, 100);
+                JSObject cachedRet = new JSObject();
+                cachedRet.put("filePath", canonicalPath);
+                cachedRet.put("sha256", expectedSha256);
+                cachedRet.put("sizeBytes", expectedSizeBytes);
+                call.resolve(cachedRet);
+                return;
             }
 
             conn = openWithRedirects(rawUrl, taskId, cancelFlag);
-            if (cancelFlag.get()) {
+            if (isCancelledOrSuperseded(taskId, cancelFlag)) {
                 call.reject("APK download cancelled", "cancelled");
                 return;
             }
@@ -338,7 +374,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                  OutputStream out = new FileOutputStream(partFile, false)) {
                 int read;
                 while ((read = in.read(buffer)) != -1) {
-                    if (cancelFlag.get()) {
+                    if (isCancelledOrSuperseded(taskId, cancelFlag)) {
                         call.reject("APK download cancelled", "cancelled");
                         return;
                     }
@@ -363,7 +399,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 out.flush();
             }
 
-            if (cancelFlag.get()) {
+            if (isCancelledOrSuperseded(taskId, cancelFlag)) {
                 call.reject("APK download cancelled", "cancelled");
                 return;
             }
@@ -372,38 +408,54 @@ public class AndroidApkUpdaterPlugin extends Plugin {
                 return;
             }
 
-            String actualSha256 = toHex(digest.digest());
+            String actualSha256 = ApkUpdateVerifier.toHex(digest.digest());
             if (!expectedSha256.equals(actualSha256)) {
                 call.reject("Downloaded APK SHA-256 verification failed", "sha256_mismatch");
                 return;
             }
 
-            if (finalFile.exists() && !finalFile.delete()) {
-                call.reject("Failed to replace cached APK", "file_error");
+            ApkUpdateVerifier.VerificationResult identityResult = verifyApkArchive(context, partFile);
+            if (!identityResult.ok) {
+                call.reject(identityResult.message, identityResult.errorCode);
                 return;
             }
+
+            if (isCancelledOrSuperseded(taskId, cancelFlag)) {
+                call.reject("APK download cancelled", "cancelled");
+                return;
+            }
+
+            ApkUpdateVerifier.deleteQuietly(finalFile);
             if (!partFile.renameTo(finalFile)) {
                 call.reject("Failed to finalize downloaded APK", "file_error");
                 return;
             }
 
+            String canonicalPath = finalFile.getCanonicalPath();
+            synchronized (downloadLock) {
+                if (isCancelledOrSuperseded(taskId, cancelFlag)) {
+                    ApkUpdateVerifier.deleteQuietly(finalFile);
+                    call.reject("APK download cancelled", "cancelled");
+                    return;
+                }
+                verifiedApkRecord = new ApkUpdateVerifier.VerifiedApkRecord(canonicalPath, actualSha256, loadedBytes);
+            }
+
             emitProgress(expectedSizeBytes, expectedSizeBytes, 100);
             JSObject ret = new JSObject();
-            ret.put("filePath", finalFile.getCanonicalPath());
+            ret.put("filePath", canonicalPath);
             ret.put("sha256", actualSha256);
             ret.put("sizeBytes", loadedBytes);
             call.resolve(ret);
         } catch (Exception e) {
-            if (cancelFlag.get()) {
+            ApkUpdateVerifier.deleteQuietly(finalFile);
+            if (isCancelledOrSuperseded(taskId, cancelFlag)) {
                 call.reject("APK download cancelled", "cancelled");
             } else {
                 call.reject("APK download failed: " + e.getMessage(), "download_failed", e);
             }
         } finally {
-            if (partFile.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                partFile.delete();
-            }
+            ApkUpdateVerifier.deleteQuietly(partFile);
             if (conn != null) {
                 conn.disconnect();
             }
@@ -417,6 +469,43 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         }
     }
 
+    private ApkUpdateVerifier.VerificationResult verifyApkArchive(Context context, File apkFile) {
+        String expectedPackageName = context.getPackageName();
+        String expectedFlavor = currentFlavor();
+        try {
+            PackageManager pm = context.getPackageManager();
+            int rawFlags = PackageManager.GET_SERVICES | PackageManager.GET_META_DATA;
+            PackageInfo archiveInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    ? pm.getPackageArchiveInfo(apkFile.getPath(), PackageManager.PackageInfoFlags.of(rawFlags))
+                    : pm.getPackageArchiveInfo(apkFile.getPath(), rawFlags);
+            if (archiveInfo == null) {
+                return ApkUpdateVerifier.VerificationResult.fail("archive_unreadable", "Unable to parse APK package archive");
+            }
+            String metaFlavor = null;
+            if (archiveInfo.applicationInfo != null && archiveInfo.applicationInfo.metaData != null) {
+                Bundle meta = archiveInfo.applicationInfo.metaData;
+                metaFlavor = meta.getString(ApkUpdateVerifier.META_PUSH_FLAVOR);
+            }
+            List<String> services = new ArrayList<>();
+            if (archiveInfo.services != null) {
+                for (ServiceInfo svc : archiveInfo.services) {
+                    if (svc != null && svc.name != null) {
+                        services.add(svc.name);
+                    }
+                }
+            }
+            return ApkUpdateVerifier.verifyParsedApkIdentity(
+                    expectedPackageName,
+                    expectedFlavor,
+                    archiveInfo.packageName,
+                    metaFlavor,
+                    services
+            );
+        } catch (Exception e) {
+            return ApkUpdateVerifier.VerificationResult.fail("archive_unreadable", "Failed to inspect APK archive");
+        }
+    }
+
     private HttpURLConnection openWithRedirects(
             String initialUrl,
             long taskId,
@@ -424,7 +513,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
     ) throws IOException {
         String currentUrl = initialUrl;
         for (int hops = 0; hops <= MAX_REDIRECTS; hops++) {
-            if (cancelFlag.get()) {
+            if (isCancelledOrSuperseded(taskId, cancelFlag)) {
                 throw new IOException("Cancelled");
             }
             URL url = new URL(currentUrl);
@@ -436,7 +525,7 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             conn.setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*");
 
             synchronized (downloadLock) {
-                if (activeDownloadId != taskId || cancelFlag.get()) {
+                if (isCancelledOrSuperseded(taskId, cancelFlag)) {
                     conn.disconnect();
                     throw new IOException("Cancelled");
                 }
@@ -478,6 +567,12 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         notifyListeners(EVENT_PROGRESS, data);
     }
 
+    private static String currentFlavor() {
+        return BuildConfig.HAS_FCM
+                ? ApkUpdateVerifier.FLAVOR_WITH_FCM
+                : ApkUpdateVerifier.FLAVOR_WITHOUT_FCM;
+    }
+
     private static boolean canRequestPackageInstalls(Context context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return true;
@@ -506,37 +601,6 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             throw new IOException("Cannot create cache dir: " + dir.getAbsolutePath());
         }
         return dir.getCanonicalFile();
-    }
-
-    private static void cleanupStaleFiles(File cacheDir, String keepFileName) {
-        File[] files = cacheDir.listFiles();
-        if (files == null) return;
-        for (File child : files) {
-            if (child != null && child.isFile() && !child.getName().equals(keepFileName)) {
-                //noinspection ResultOfMethodCallIgnored
-                child.delete();
-            }
-        }
-    }
-
-    private static String computeFileSha256(File file) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] buf = new byte[BUFFER_BYTES];
-        try (InputStream in = new FileInputStream(file)) {
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                digest.update(buf, 0, n);
-            }
-        }
-        return toHex(digest.digest());
-    }
-
-    private static String toHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            sb.append(String.format(Locale.US, "%02x", b & 0xff));
-        }
-        return sb.toString();
     }
 
     private static Long readPositiveLong(PluginCall call, String key) {

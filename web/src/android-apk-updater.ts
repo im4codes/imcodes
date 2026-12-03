@@ -80,6 +80,15 @@ export interface AndroidApkUpdateStatus {
   error: string | null;
 }
 
+interface PendingAndroidRelease {
+  baseOrigin: string;
+  flavor: AndroidFlavor;
+  version: string;
+  versionCode: number | null;
+  variant: AndroidReleaseVariant;
+  versionKey: string;
+}
+
 type GlobalCapacitorBridge = {
   isNativePlatform?: () => boolean;
   getPlatform?: () => string;
@@ -90,6 +99,10 @@ const MANIFEST_FETCH_TIMEOUT_MS = 10_000;
 const RESOLVE_URL_TIMEOUT_MS = 8_000;
 const CHECK_THROTTLE_MS = 60 * 60 * 1000;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+const EXPECTED_FLAVOR_DOWNLOAD_PATH: Readonly<Record<AndroidFlavor, string>> = {
+  withFcm: '/api/downloads/latest/android-with-fcm',
+  withoutFcm: '/api/downloads/latest/android-without-fcm',
+};
 
 const INITIAL_STATUS: AndroidApkUpdateStatus = {
   state: 'idle',
@@ -109,9 +122,11 @@ let cachedPlugin: AndroidApkUpdaterPlugin | null = null;
 let lastCheckedAt = 0;
 let checkInFlight: Promise<AndroidApkUpdateStatus> | null = null;
 let generation = 0;
+let downloadRequestSeq = 0;
+let activeDownloadRequestId = 0;
+let activeResolveAbortController: AbortController | null = null;
 let downloadedSha256: string | null = null;
-let activeDownloadingVersionKey: string | null = null;
-let cancelledVersionKey: string | null = null;
+let pendingRelease: PendingAndroidRelease | null = null;
 const listeners = new Set<(next: AndroidApkUpdateStatus) => void>();
 
 export function isCapacitorAndroid(): boolean {
@@ -194,19 +209,52 @@ export function setAndroidApkUpdaterPluginForTests(plugin: AndroidApkUpdaterPlug
 
 export function resetAndroidApkUpdaterForTests(): void {
   generation += 1;
+  downloadRequestSeq += 1;
+  activeDownloadRequestId = 0;
+  if (activeResolveAbortController) {
+    activeResolveAbortController.abort();
+    activeResolveAbortController = null;
+  }
   pluginOverrideForTests = null;
   cachedPlugin = null;
   lastCheckedAt = 0;
   checkInFlight = null;
   downloadedSha256 = null;
-  activeDownloadingVersionKey = null;
-  cancelledVersionKey = null;
+  pendingRelease = null;
   status = { ...INITIAL_STATUS };
   listeners.clear();
 }
 
 function isAndroidFlavor(value: unknown): value is AndroidFlavor {
   return value === ANDROID_FLAVORS.WITH_FCM || value === ANDROID_FLAVORS.WITHOUT_FCM;
+}
+
+export function isExpectedFlavorDownloadPath(
+  downloadPath: string,
+  flavor: AndroidFlavor,
+  baseOrigin: string,
+): boolean {
+  try {
+    const parsed = new URL(downloadPath, baseOrigin);
+    if (parsed.origin !== new URL(baseOrigin).origin) return false;
+    if (parsed.pathname !== EXPECTED_FLAVOR_DOWNLOAD_PATH[flavor]) return false;
+    for (const [key, val] of parsed.searchParams.entries()) {
+      if (key !== 'channel') return false;
+      if (val !== 'master' && val !== 'dev') return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeFlavorResolvedUrl(url: string, flavor: AndroidFlavor): boolean {
+  if (!isSafeHttpDownloadUrl(url)) return false;
+  const lower = url.toLowerCase();
+  if (flavor === ANDROID_FLAVORS.WITH_FCM) {
+    return !lower.includes('android-without-fcm') && !lower.includes('imcodes-without-fcm');
+  }
+  return !lower.includes('android-with-fcm') && !lower.includes('imcodes-with-fcm');
 }
 
 function parseManifestVariant(value: unknown): AndroidReleaseVariant | null {
@@ -290,41 +338,67 @@ async function fetchManifestFromServer(baseOrigin: string): Promise<AndroidRelea
   }
 }
 
-async function resolveApkDownloadUrl(baseOrigin: string, downloadPath: string): Promise<string> {
+async function resolveApkDownloadUrl(
+  baseOrigin: string,
+  downloadPath: string,
+  flavor: AndroidFlavor,
+  externalSignal: AbortSignal,
+): Promise<string> {
   const directEndpoint = new URL(downloadPath, baseOrigin);
   const fallbackUrl = directEndpoint.toString();
   const resolveEndpoint = new URL(downloadPath, baseOrigin);
   resolveEndpoint.searchParams.set(CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM, CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE);
 
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), RESOLVE_URL_TIMEOUT_MS) : null;
+  const timeoutController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const onExternalAbort = () => timeoutController?.abort();
+  if (externalSignal.aborted) {
+    throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+  }
+  externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = timeoutController ? setTimeout(() => timeoutController.abort(), RESOLVE_URL_TIMEOUT_MS) : null;
+
   try {
     const res = await fetch(resolveEndpoint.toString(), {
       method: 'GET',
-      signal: controller?.signal,
+      signal: timeoutController?.signal ?? externalSignal,
       headers: { accept: 'application/json' },
     });
+    if (externalSignal.aborted) {
+      throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+    }
     const contentType = typeof res.headers?.get === 'function' ? (res.headers.get('content-type') ?? '') : '';
     if (!res.ok || (contentType && !contentType.toLowerCase().includes('json'))) {
       return fallbackUrl;
     }
     const payload = (await res.json()) as Partial<ClientDownloadResolveResponse> | null;
-    if (
-      payload?.ok === true &&
-      payload.mode === CLIENT_DOWNLOAD_RESOLVE_MODES.REDIRECT &&
-      typeof payload.url === 'string' &&
-      isSafeHttpDownloadUrl(payload.url)
-    ) {
+    if (externalSignal.aborted) {
+      throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+    }
+    if (payload?.ok === true && payload.mode === CLIENT_DOWNLOAD_RESOLVE_MODES.REDIRECT && typeof payload.url === 'string') {
+      if (!isSafeFlavorResolvedUrl(payload.url, flavor)) {
+        throw Object.assign(new Error('flavor_mismatch'), { code: 'flavor_mismatch' });
+      }
       return payload.url;
     }
     return fallbackUrl;
-  } catch {
+  } catch (err) {
+    if (externalSignal.aborted) {
+      throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+    }
+    if (extractErrorCode(err) === 'flavor_mismatch') {
+      throw err;
+    }
     return fallbackUrl;
   } finally {
+    externalSignal.removeEventListener('abort', onExternalAbort);
     if (timer !== null) clearTimeout(timer);
   }
 }
 
+/**
+ * Checks whether a newer APK exists on the configured server and updates status
+ * to `available` (or `up_to_date`), WITHOUT automatically downloading the APK.
+ */
 export async function checkForAndroidApkUpdates(options?: { force?: boolean }): Promise<AndroidApkUpdateStatus> {
   const force = options?.force === true;
   if (!isUpdaterPluginSupported()) {
@@ -409,7 +483,7 @@ export async function checkForAndroidApkUpdates(options?: { force?: boolean }): 
     if (runGen !== generation) return status;
     lastCheckedAt = Date.now();
 
-    // Strict flavor isolation: never cross-install withFcm onto withoutFcm or vice versa.
+    // Strict flavor isolation: never cross-select withFcm onto withoutFcm or vice versa.
     const variant = appInfo.flavor === ANDROID_FLAVORS.WITH_FCM
       ? manifest.variants.withFcm
       : manifest.variants.withoutFcm;
@@ -423,6 +497,7 @@ export async function checkForAndroidApkUpdates(options?: { force?: boolean }): 
 
     if (!updateAvailable) {
       downloadedSha256 = null;
+      pendingRelease = null;
       setStatus({
         ...baseStatus,
         state: 'up_to_date',
@@ -435,7 +510,30 @@ export async function checkForAndroidApkUpdates(options?: { force?: boolean }): 
       return status;
     }
 
+    if (!isExpectedFlavorDownloadPath(variant.downloadPath, appInfo.flavor, baseOrigin)) {
+      pendingRelease = null;
+      setStatus({
+        ...baseStatus,
+        state: 'error',
+        availableVersion: manifest.version,
+        availableVersionCode: manifest.versionCode ?? null,
+        downloadedFilePath: null,
+        progress: null,
+        error: 'flavor_mismatch',
+      });
+      return status;
+    }
+
     const versionKey = `${manifest.versionCode ?? ''}:${manifest.version}:${variant.sha256}`;
+    pendingRelease = {
+      baseOrigin,
+      flavor: appInfo.flavor,
+      version: manifest.version,
+      versionCode: manifest.versionCode ?? null,
+      variant,
+      versionKey,
+    };
+
     if (
       status.downloadedFilePath &&
       downloadedSha256 === variant.sha256 &&
@@ -444,104 +542,15 @@ export async function checkForAndroidApkUpdates(options?: { force?: boolean }): 
       return status;
     }
 
-    if (!force && cancelledVersionKey === versionKey) {
-      setStatus({
-        ...baseStatus,
-        state: 'available',
-        availableVersion: manifest.version,
-        availableVersionCode: manifest.versionCode ?? null,
-        downloadedFilePath: null,
-        progress: null,
-        error: null,
-      });
-      return status;
-    }
-
-    if (force) {
-      cancelledVersionKey = null;
-    }
-
-    activeDownloadingVersionKey = versionKey;
     setStatus({
       ...baseStatus,
-      state: 'downloading',
+      state: 'available',
       availableVersion: manifest.version,
       availableVersionCode: manifest.versionCode ?? null,
       downloadedFilePath: null,
-      progress: { percent: 0, loadedBytes: 0, totalBytes: variant.sizeBytes },
+      progress: null,
       error: null,
     });
-
-    let listenerHandle: { remove: () => Promise<void> } | null = null;
-    try {
-      listenerHandle = await plugin.addListener('apkDownloadProgress', (progress) => {
-        if (runGen !== generation || status.state !== 'downloading') return;
-        const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : variant.sizeBytes;
-        const loadedBytes = Math.max(0, progress.loadedBytes);
-        const percent = Math.max(0, Math.min(100, Math.round(progress.percent)));
-        setStatus({
-          ...status,
-          progress: { percent, loadedBytes, totalBytes },
-        });
-      });
-
-      const downloadUrl = await resolveApkDownloadUrl(baseOrigin, variant.downloadPath);
-      if (runGen !== generation) return status;
-
-      const downloaded = await plugin.downloadApk({
-        url: downloadUrl,
-        expectedSha256: variant.sha256,
-        expectedSizeBytes: variant.sizeBytes,
-        version: manifest.version,
-      });
-
-      if (runGen !== generation) return status;
-      if (!downloaded?.filePath || downloaded.sha256.toLowerCase() !== variant.sha256.toLowerCase()) {
-        throw new Error('sha256_mismatch');
-      }
-
-      downloadedSha256 = downloaded.sha256.toLowerCase();
-      setStatus({
-        ...baseStatus,
-        state: 'downloaded',
-        availableVersion: manifest.version,
-        availableVersionCode: manifest.versionCode ?? null,
-        downloadedFilePath: downloaded.filePath,
-        progress: { percent: 100, loadedBytes: variant.sizeBytes, totalBytes: variant.sizeBytes },
-        error: null,
-      });
-    } catch (err) {
-      if (runGen !== generation) return status;
-      const code = extractErrorCode(err);
-      const msg = extractErrorMessage(err);
-      if (code === 'cancelled' || msg.toLowerCase().includes('cancelled')) {
-        cancelledVersionKey = versionKey;
-        setStatus({
-          ...baseStatus,
-          state: 'available',
-          availableVersion: manifest.version,
-          availableVersionCode: manifest.versionCode ?? null,
-          downloadedFilePath: null,
-          progress: null,
-          error: null,
-        });
-      } else {
-        setStatus({
-          ...baseStatus,
-          state: 'error',
-          availableVersion: manifest.version,
-          availableVersionCode: manifest.versionCode ?? null,
-          downloadedFilePath: null,
-          progress: null,
-          error: msg,
-        });
-      }
-    } finally {
-      if (listenerHandle) {
-        await listenerHandle.remove().catch(() => {});
-      }
-    }
-
     return status;
   })().finally(() => {
     checkInFlight = null;
@@ -550,25 +559,191 @@ export async function checkForAndroidApkUpdates(options?: { force?: boolean }): 
   return checkInFlight;
 }
 
-export async function cancelAndroidApkDownload(): Promise<void> {
-  if (activeDownloadingVersionKey) {
-    cancelledVersionKey = activeDownloadingVersionKey;
-  } else if (status.availableVersion) {
-    cancelledVersionKey = `${status.availableVersionCode ?? ''}:${status.availableVersion}`;
+/**
+ * Starts downloading the currently available APK update after explicit user consent.
+ */
+export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus> {
+  if (!isUpdaterPluginSupported()) {
+    return status;
   }
+
+  if (!pendingRelease) {
+    const checked = await checkForAndroidApkUpdates({ force: true });
+    if (checked.state !== 'available' || !pendingRelease) {
+      return checked;
+    }
+  }
+
+  const release = pendingRelease;
   const plugin = await getUpdaterPlugin();
-  if (!plugin) return;
+  if (!plugin) {
+    setStatus({ ...INITIAL_STATUS, state: 'unavailable' });
+    return status;
+  }
+
+  if (!isExpectedFlavorDownloadPath(release.variant.downloadPath, release.flavor, release.baseOrigin)) {
+    setStatus({
+      ...status,
+      state: 'error',
+      downloadedFilePath: null,
+      progress: null,
+      error: 'flavor_mismatch',
+    });
+    return status;
+  }
+
+  if (activeResolveAbortController) {
+    activeResolveAbortController.abort();
+    activeResolveAbortController = null;
+  }
+
+  const runGen = generation;
+  const requestId = ++downloadRequestSeq;
+  activeDownloadRequestId = requestId;
+  const resolveController = typeof AbortController !== 'undefined'
+    ? new AbortController()
+    : ({
+        signal: {
+          aborted: false,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        } as unknown as AbortSignal,
+        abort() {
+          (this.signal as { aborted: boolean }).aborted = true;
+        },
+      } as AbortController);
+  activeResolveAbortController = resolveController;
+
+  const isStaleOrCancelled = (): boolean =>
+    runGen !== generation || requestId !== activeDownloadRequestId || resolveController.signal.aborted;
+
+  setStatus({
+    ...status,
+    state: 'downloading',
+    availableVersion: release.version,
+    availableVersionCode: release.versionCode,
+    downloadedFilePath: null,
+    progress: { percent: 0, loadedBytes: 0, totalBytes: release.variant.sizeBytes },
+    error: null,
+  });
+
+  let listenerHandle: { remove: () => Promise<void> } | null = null;
   try {
-    await plugin.cancelDownload();
-  } finally {
-    if (status.state === 'downloading') {
+    const downloadUrl = await resolveApkDownloadUrl(
+      release.baseOrigin,
+      release.variant.downloadPath,
+      release.flavor,
+      resolveController.signal,
+    );
+    if (isStaleOrCancelled()) {
+      return status;
+    }
+
+    if (!isSafeFlavorResolvedUrl(downloadUrl, release.flavor)) {
+      throw Object.assign(new Error('flavor_mismatch'), { code: 'flavor_mismatch' });
+    }
+
+    listenerHandle = await plugin.addListener('apkDownloadProgress', (progress) => {
+      if (isStaleOrCancelled() || status.state !== 'downloading') return;
+      const totalBytes = progress.totalBytes > 0 ? progress.totalBytes : release.variant.sizeBytes;
+      const loadedBytes = Math.max(0, progress.loadedBytes);
+      const percent = Math.max(0, Math.min(100, Math.round(progress.percent)));
       setStatus({
         ...status,
-        state: 'available',
+        progress: { percent, loadedBytes, totalBytes },
+      });
+    });
+
+    if (isStaleOrCancelled()) {
+      return status;
+    }
+
+    const downloaded = await plugin.downloadApk({
+      url: downloadUrl,
+      expectedSha256: release.variant.sha256,
+      expectedSizeBytes: release.variant.sizeBytes,
+      version: release.version,
+    });
+
+    if (isStaleOrCancelled()) {
+      return status;
+    }
+
+    if (!downloaded?.filePath || downloaded.sha256.toLowerCase() !== release.variant.sha256.toLowerCase()) {
+      throw new Error('sha256_mismatch');
+    }
+
+    downloadedSha256 = downloaded.sha256.toLowerCase();
+    setStatus({
+      ...status,
+      state: 'downloaded',
+      availableVersion: release.version,
+      availableVersionCode: release.versionCode,
+      downloadedFilePath: downloaded.filePath,
+      progress: { percent: 100, loadedBytes: release.variant.sizeBytes, totalBytes: release.variant.sizeBytes },
+      error: null,
+    });
+  } catch (err) {
+    if (runGen !== generation) return status;
+    const code = extractErrorCode(err);
+    const msg = extractErrorMessage(err);
+    if (isStaleOrCancelled() || code === 'cancelled' || msg.toLowerCase().includes('cancelled')) {
+      if (status.state === 'downloading') {
+        setStatus({
+          ...status,
+          state: 'available',
+          availableVersion: release.version,
+          availableVersionCode: release.versionCode,
+          downloadedFilePath: null,
+          progress: null,
+          error: null,
+        });
+      }
+    } else {
+      setStatus({
+        ...status,
+        state: 'error',
+        availableVersion: release.version,
+        availableVersionCode: release.versionCode,
+        downloadedFilePath: null,
         progress: null,
-        error: null,
+        error: msg,
       });
     }
+  } finally {
+    if (activeResolveAbortController === resolveController) {
+      activeResolveAbortController = null;
+    }
+    if (listenerHandle) {
+      await listenerHandle.remove().catch(() => {});
+    }
+  }
+
+  return status;
+}
+
+export async function cancelAndroidApkDownload(): Promise<void> {
+  activeDownloadRequestId = 0;
+  if (activeResolveAbortController) {
+    activeResolveAbortController.abort();
+    activeResolveAbortController = null;
+  }
+  const plugin = await getUpdaterPlugin();
+  if (plugin) {
+    try {
+      await plugin.cancelDownload();
+    } catch {
+      // Best-effort cancellation of native transfer.
+    }
+  }
+  if (status.state === 'downloading') {
+    setStatus({
+      ...status,
+      state: pendingRelease ? 'available' : 'idle',
+      downloadedFilePath: null,
+      progress: null,
+      error: null,
+    });
   }
 }
 
@@ -595,6 +770,12 @@ export async function installDownloadedAndroidApk(): Promise<'installer_launched
   }
 }
 
+/**
+ * Handles Capacitor foreground resume:
+ * - If returning from install-permission Settings with permission now granted,
+ *   updates status back to `downloaded` so the user explicitly taps Install Now.
+ * - Otherwise performs a throttled metadata-only update check (`available` only).
+ */
 export async function handleAndroidApkForegroundResume(): Promise<void> {
   if (!isUpdaterPluginSupported()) return;
   if (status.state === 'permission_required' && status.downloadedFilePath) {
@@ -603,8 +784,7 @@ export async function handleAndroidApkForegroundResume(): Promise<void> {
     try {
       const info = await plugin.getAppInfo();
       if (info.canRequestPackageInstalls) {
-        await installDownloadedAndroidApk();
-        return;
+        setStatus({ ...status, state: 'downloaded', error: null });
       }
     } catch {
       // Keep waiting in permission_required state.
@@ -622,16 +802,47 @@ export function startAndroidApkUpdateMonitoring(): () => void {
   let disposed = false;
   let appListenerHandle: { remove: () => Promise<void> } | null = null;
 
+  type CapacitorRuntimeWithApp = {
+    registerPlugin?: unknown;
+    Plugins?: {
+      App?: {
+        addListener?: (
+          eventName: 'appStateChange',
+          cb: (state: { isActive: boolean }) => void,
+        ) => Promise<{ remove: () => Promise<void> }>;
+      };
+    };
+  };
+
   void checkForAndroidApkUpdates();
 
-  void import('@capacitor/app')
-    .then(async ({ App }) => {
-      if (disposed) return;
-      const handle = await App.addListener('appStateChange', ({ isActive }) => {
+  const runtimeCap = (globalThis as { Capacitor?: CapacitorRuntimeWithApp }).Capacitor;
+  const injectedApp = runtimeCap?.Plugins?.App;
+  const hasFullCapacitorRuntime = typeof runtimeCap?.registerPlugin === 'function';
+
+  const attachAppListener = async () => {
+    if (injectedApp && typeof injectedApp.addListener === 'function') {
+      return injectedApp.addListener('appStateChange', ({ isActive }) => {
         if (!disposed && isActive) {
           void handleAndroidApkForegroundResume();
         }
       });
+    }
+    if (!hasFullCapacitorRuntime) {
+      return null;
+    }
+    const { App } = await import('@capacitor/app');
+    if (disposed) return null;
+    return App.addListener('appStateChange', ({ isActive }) => {
+      if (!disposed && isActive) {
+        void handleAndroidApkForegroundResume();
+      }
+    });
+  };
+
+  void attachAppListener()
+    .then(async (handle) => {
+      if (!handle) return;
       if (disposed) {
         await handle.remove().catch(() => {});
       } else {

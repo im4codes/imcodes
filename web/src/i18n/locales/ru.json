@@ -6283,6 +6283,9 @@
     "dismiss": "Закрыть"
   },
   "android_app_update": {
+    "available_title": "Доступна версия IM.codes v{{version}}",
+    "available_body": "Новая версия Android APK (v{{version}}) готова к загрузке.",
+    "update_now": "Обновить сейчас",
     "downloading_title": "Обновление IM.codes до v{{version}}",
     "downloading_body": "Загрузка обновления APK в фоновом режиме ({{percent}}%)…",
     "downloaded_title": "IM.codes v{{version}} готово к установке",

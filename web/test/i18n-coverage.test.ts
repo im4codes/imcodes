@@ -1289,6 +1289,9 @@ describe('generic i18n coverage guard', () => {
     });
 
     const keys = [
+      'android_app_update.available_title',
+      'android_app_update.available_body',
+      'android_app_update.update_now',
       'android_app_update.downloading_title',
       'android_app_update.downloading_body',
       'android_app_update.downloaded_title',
@@ -1313,6 +1316,8 @@ describe('generic i18n coverage guard', () => {
         expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
         expect(i18nInstance.getFixedT(locale)(key), `${locale}:i18n(${key})`).toBe(val);
       }
+      expect(String(readPath(messages, 'android_app_update.available_title'))).toContain('{{version}}');
+      expect(String(readPath(messages, 'android_app_update.available_body'))).toContain('{{version}}');
       expect(String(readPath(messages, 'android_app_update.downloading_title'))).toContain('{{version}}');
       expect(String(readPath(messages, 'android_app_update.downloading_body'))).toContain('{{percent}}');
       expect(String(readPath(messages, 'android_app_update.downloaded_title'))).toContain('{{version}}');

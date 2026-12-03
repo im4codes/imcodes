@@ -86,5 +86,9 @@ describe('Android FCM package split contract', () => {
     expect(dataExtractionRules).toContain('<cloud-backup>');
     expect(dataExtractionRules).toContain('<device-transfer>');
     expect(dataExtractionRules).toContain('imcodes_bg_push_prefs.xml');
+    expect(withFcmManifest).toContain('com.im.codes.PUSH_FLAVOR');
+    expect(withFcmManifest).toContain('withFcm');
+    expect(withoutFcmManifest).toContain('com.im.codes.PUSH_FLAVOR');
+    expect(withoutFcmManifest).toContain('withoutFcm');
   });
 });

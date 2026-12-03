@@ -23,6 +23,8 @@
 -keep class com.im.codes.BackgroundPushPlugin { *; }
 -keep class com.im.codes.BackgroundPushBootReceiver { *; }
 -keep class com.im.codes.AndroidApkUpdaterPlugin { *; }
+-keep class com.im.codes.ApkUpdateVerifier { *; }
+-keep class com.im.codes.ApkUpdateVerifier$* { *; }
 
 # If you keep the line number information, uncomment this to
 # hide the original source file name.

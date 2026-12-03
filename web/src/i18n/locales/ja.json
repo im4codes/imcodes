@@ -6283,6 +6283,9 @@
     "dismiss": "閉じる"
   },
   "android_app_update": {
+    "available_title": "IM.codes v{{version}} が利用可能です",
+    "available_body": "新しい Android APK（v{{version}}）をダウンロードできます。",
+    "update_now": "今すぐ更新",
     "downloading_title": "IM.codes を v{{version}} に更新中",
     "downloading_body": "APK 更新をバックグラウンドでダウンロード中（{{percent}}%）…",
     "downloaded_title": "IM.codes v{{version}} のインストール準備が整いました",

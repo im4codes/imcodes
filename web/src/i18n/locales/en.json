@@ -6283,6 +6283,9 @@
     "dismiss": "Dismiss"
   },
   "android_app_update": {
+    "available_title": "IM.codes v{{version}} is available",
+    "available_body": "A new Android APK version (v{{version}}) is ready to download.",
+    "update_now": "Update Now",
     "downloading_title": "Updating IM.codes to v{{version}}",
     "downloading_body": "Downloading APK update in the background ({{percent}}%)…",
     "downloaded_title": "IM.codes v{{version}} is ready to install",

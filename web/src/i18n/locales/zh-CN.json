@@ -6283,6 +6283,9 @@
     "dismiss": "关闭"
   },
   "android_app_update": {
+    "available_title": "发现新版本 IM.codes v{{version}}",
+    "available_body": "Android 安装包 v{{version}} 已发布，是否立即下载更新？",
+    "update_now": "立即更新",
     "downloading_title": "正在更新 IM.codes 至 v{{version}}",
     "downloading_body": "后台正在自动下载 APK 更新包（{{percent}}%）…",
     "downloaded_title": "IM.codes v{{version}} 已下载完成",

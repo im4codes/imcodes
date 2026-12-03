@@ -6,13 +6,41 @@ import {
   getAndroidApkUpdateStatus,
   installDownloadedAndroidApk,
   isCapacitorAndroid,
+  startAndroidApkDownload,
   startAndroidApkUpdateMonitoring,
   subscribeAndroidApkUpdateStatus,
   type AndroidApkUpdateStatus,
 } from '../android-apk-updater.js';
 
+const LATER_DISMISSED_STORAGE_KEY = 'imcodes_android_app_update_later_version';
+
 interface Props {
   onOpenDownloads: () => void;
+}
+
+function readDeferredVersion(): string | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    return sessionStorage.getItem(LATER_DISMISSED_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeDeferredVersion(version: string): void {
+  try {
+    sessionStorage?.setItem(LATER_DISMISSED_STORAGE_KEY, version);
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
+
+function clearDeferredVersion(): void {
+  try {
+    sessionStorage?.removeItem(LATER_DISMISSED_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
 }
 
 export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
@@ -20,10 +48,15 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
   const isAndroid = isCapacitorAndroid();
 
   const [status, setStatus] = useState<AndroidApkUpdateStatus>(() => getAndroidApkUpdateStatus());
-  const [deferredVersion, setDeferredVersion] = useState<string | null>(null);
+  const [deferredVersion, setDeferredVersion] = useState<string | null>(() => readDeferredVersion());
   const [dismissedDownloadVersion, setDismissedDownloadVersion] = useState<string | null>(null);
   const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
   const [installing, setInstalling] = useState(false);
+
+  const deferVersion = (version: string) => {
+    writeDeferredVersion(version);
+    setDeferredVersion(version);
+  };
 
   useEffect(() => {
     if (!isAndroid) return;
@@ -42,6 +75,52 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
   }, [isAndroid]);
 
   if (!isAndroid) return null;
+
+  if (status.state === 'available') {
+    const version = status.availableVersion ?? 'latest';
+    if (deferredVersion === version) return null;
+    return (
+      <aside
+        class="pc-app-update-banner android-app-update-banner is-available"
+        role="status"
+        aria-live="polite"
+        data-testid="android-app-update-banner"
+        data-update-state="available"
+      >
+        <div class="pc-app-update-copy">
+          <div class="pc-app-update-title">
+            {t('android_app_update.available_title', { version })}
+          </div>
+          <div class="pc-app-update-body">
+            {t('android_app_update.available_body', { version })}
+          </div>
+        </div>
+        <div class="pc-app-update-actions">
+          <button
+            type="button"
+            class="btn btn-primary pc-app-update-primary"
+            data-testid="android-app-update-start"
+            onClick={() => {
+              clearDeferredVersion();
+              setDeferredVersion(null);
+              setDismissedDownloadVersion(null);
+              void startAndroidApkDownload();
+            }}
+          >
+            {t('android_app_update.update_now')}
+          </button>
+          <button
+            type="button"
+            class="btn pc-app-update-secondary"
+            data-testid="android-app-update-later"
+            onClick={() => deferVersion(version)}
+          >
+            {t('android_app_update.later')}
+          </button>
+        </div>
+      </aside>
+    );
+  }
 
   if (status.state === 'permission_required') {
     const version = status.availableVersion ?? 'latest';
@@ -78,7 +157,7 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
             type="button"
             class="btn pc-app-update-secondary"
             data-testid="android-app-update-later"
-            onClick={() => setDeferredVersion(version)}
+            onClick={() => deferVersion(version)}
           >
             {t('android_app_update.later')}
           </button>
@@ -126,7 +205,7 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
             type="button"
             class="btn pc-app-update-secondary"
             data-testid="android-app-update-later"
-            onClick={() => setDeferredVersion(version)}
+            onClick={() => deferVersion(version)}
           >
             {t('android_app_update.later')}
           </button>
@@ -170,7 +249,7 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
             class="btn pc-app-update-secondary"
             data-testid="android-app-update-cancel"
             onClick={() => {
-              setDismissedDownloadVersion(version);
+              setDismissedDownloadVersion(null);
               void cancelAndroidApkDownload();
             }}
           >
@@ -209,6 +288,8 @@ export function AndroidUpdateBanner({ onOpenDownloads }: Props) {
             class="btn btn-primary pc-app-update-primary"
             data-testid="android-app-update-retry"
             onClick={() => {
+              clearDeferredVersion();
+              setDeferredVersion(null);
               setDismissedErrorText(null);
               void checkForAndroidApkUpdates({ force: true });
             }}
