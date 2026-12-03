@@ -3152,4 +3152,114 @@ describe('SubSessionBar', () => {
     expect(view.container.querySelectorAll('.subcard-preview-placeholder')).toHaveLength(2);
     view.unmount();
   });
+
+  it('positions the shared badge straddling the top-right corner outside card bounds across horizontal bar and vertical rail', () => {
+    const sharedOutSub = makeSubSession({ id: 'shared-out-1', sessionName: 'deck_sub_shared_out', label: 'out' });
+    const sharedAccessSub = makeSubSession({ id: 'shared-acc-2', sessionName: 'deck_sub_shared_acc', label: 'in' });
+    const sharedStates = new Map([
+      [sharedOutSub.id, { outgoing: true, effectiveRole: 'participant', status: 'active' } as any],
+      [sharedAccessSub.id, { outgoing: false, effectiveRole: 'viewer', status: 'active' } as any],
+    ]);
+    const p2pSet = new Set([sharedOutSub.sessionName, sharedAccessSub.sessionName]);
+    const pinnedSet = new Set([sharedOutSub.id, sharedAccessSub.id]);
+
+    const cssPath = join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css');
+    const css = readFileSync(cssPath, 'utf8');
+    const cardCssRules = [
+      css.match(/\.share-state-indicator\s*\{[^}]*\}/)?.[0],
+      css.match(/\.share-state-indicator-icon-only\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-seq\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-team\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-pin\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-rail\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-rail\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0],
+    ].filter(Boolean).join('\n');
+    const styleEl = document.createElement('style');
+    styleEl.textContent = cardCssRules;
+    document.head.appendChild(styleEl);
+
+    try {
+      const barView = render(
+        <SubSessionBar
+          subSessions={[sharedOutSub, sharedAccessSub]}
+          openIds={new Set([sharedOutSub.id])}
+          focusedSubId={sharedOutSub.id}
+          collapsed
+          desktopLayoutCapable={false}
+          onOpen={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          p2pSessionLabels={p2pSet}
+          pinnedSubSessionIds={pinnedSet}
+          sharedSubSessionStates={sharedStates}
+        />,
+      );
+
+      for (const sub of [sharedOutSub, sharedAccessSub]) {
+        const card = barView.container.querySelector(`.subsession-card[data-sub-id="${sub.id}"]`) as HTMLButtonElement;
+        const shareBadge = card.querySelector(':scope > .share-state-indicator') as HTMLElement;
+        expect(shareBadge).toBeTruthy();
+        expect(shareBadge.classList.contains('share-state-indicator-icon-only')).toBe(true);
+        const shareStyle = window.getComputedStyle(shareBadge);
+        expect(shareStyle.position).toBe('absolute');
+        expect(shareStyle.top).toBe('-8px');
+        expect(shareStyle.right).toBe('-6px');
+        expect(shareStyle.zIndex).toBe('4');
+        expect(shareStyle.marginLeft).toBe('0px');
+        expect(shareStyle.width).toBe('14px');
+        expect(shareStyle.height).toBe('14px');
+        expect(card.querySelector(':scope > .subsession-card-pin')).toBeTruthy();
+        expect(card.querySelector(':scope > .subsession-card-seq')).toBeTruthy();
+        expect(card.querySelector(':scope > .subsession-card-team')).toBeTruthy();
+        expect(window.getComputedStyle(card).minHeight).toBe('54px');
+      }
+      expect(barView.container.querySelector('[data-sub-id="shared-out-1"] > .share-state-indicator-shared-out')).toBeTruthy();
+      barView.unmount();
+
+      const railHost = document.createElement('aside');
+      document.body.append(railHost);
+      try {
+        const railView = render(
+          <SubSessionBar
+            subSessions={[sharedOutSub, sharedAccessSub]}
+            openIds={new Set([sharedOutSub.id])}
+            collapsed
+            desktopLayoutCapable
+            desktopLayout={SUBSESSION_DESKTOP_LAYOUT.VERTICAL}
+            verticalRailHost={railHost}
+            onOpen={vi.fn()}
+            onClose={vi.fn()}
+            onRestart={vi.fn()}
+            ws={null}
+            connected
+            onDiff={vi.fn()}
+            onHistory={vi.fn()}
+            p2pSessionLabels={p2pSet}
+            pinnedSubSessionIds={pinnedSet}
+            sharedSubSessionStates={sharedStates}
+          />,
+        );
+        const railCard = railHost.querySelector(`.subsession-card-rail[data-sub-id="${sharedOutSub.id}"]`) as HTMLButtonElement;
+        const railShare = railCard.querySelector(':scope > .share-state-indicator') as HTMLElement;
+        expect(railShare).toBeTruthy();
+        const railShareStyle = window.getComputedStyle(railShare);
+        expect(railShareStyle.position).toBe('absolute');
+        expect(railShareStyle.top).toBe('-7px');
+        expect(railShareStyle.right).toBe('-6px');
+        expect(railShareStyle.zIndex).toBe('4');
+        expect(window.getComputedStyle(railCard).minHeight).toBe('48px');
+        railView.unmount();
+      } finally {
+        railHost.remove();
+      }
+    } finally {
+      styleEl.remove();
+    }
+  });
 });
