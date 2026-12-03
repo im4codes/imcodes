@@ -9,6 +9,7 @@ import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
 import { DAEMON_LIVENESS_MSG, DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import type { CallbackTaskRecord } from '@shared/callback-types.js';
+import type { QuickDataUpdatedMessage } from '@shared/quick-data.js';
 import { REPO_MSG } from '@shared/repo-types.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { DAEMON_UPGRADE_BLOCK_REASON } from '@shared/daemon-upgrade.js';
@@ -187,6 +188,7 @@ export type SessionEventReason =
 
 export type ServerMessage =
   | ResourceChangedMessage
+  | QuickDataUpdatedMessage
   | DirectFileTransferServerMessage
   | ControlledNodeWorkerRefreshStatusMessage
   | { type: 'terminal.diff'; diff: TerminalDiff }

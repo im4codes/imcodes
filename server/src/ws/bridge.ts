@@ -17921,6 +17921,30 @@ export class WsBridge {
     });
   }
 
+  /**
+   * Broadcast an account-scoped frame ONLY to open browser sockets authenticated
+   * as `userId` (including owner, shared-session participant, and controlled sockets).
+   * Strictly checks `browserUserIds.get(ws) === userId` to prevent cross-user leakage.
+   */
+  static broadcastToUserBrowsers(
+    userId: string,
+    payload: Record<string, unknown>,
+    bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
+  ): number {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return 0;
+    const serialized = JSON.stringify(payload);
+    let sent = 0;
+    for (const bridge of bridges) {
+      for (const ws of bridge.browserSockets) {
+        if (bridge.browserUserIds.get(ws) !== cleanUserId) continue;
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        if (safeSend(ws, serialized)) sent += 1;
+      }
+    }
+    return sent;
+  }
+
   static broadcastToServerDaemons(
     serverIds: Iterable<string>,
     event: string,

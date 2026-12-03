@@ -13,6 +13,7 @@ import {
   QUICK_DATA_HISTORY_MAX,
   isSyncableQuickDataEntry,
 } from '../../../shared/quick-data.js';
+import { globalTaskHub } from '../services/global-task-hub.js';
 
 export const quickDataRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
@@ -264,9 +265,14 @@ quickDataRoutes.put('/', async (c) => {
         409,
       );
     }
+    void globalTaskHub.notifyQuickDataUpdated(c.env.DB, userId, result.version).catch(() => {});
     return c.json({ ok: true, version: result.version });
   }
 
-  await upsertQuickData(c.env.DB, userId, next);
-  return c.json({ ok: true });
+  const upsertResult = (await upsertQuickData(c.env.DB, userId, next)) as { version?: string } | void;
+  const version = upsertResult && typeof upsertResult === 'object' && typeof upsertResult.version === 'string'
+    ? upsertResult.version
+    : undefined;
+  void globalTaskHub.notifyQuickDataUpdated(c.env.DB, userId, version).catch(() => {});
+  return version ? c.json({ ok: true, version }) : c.json({ ok: true });
 });

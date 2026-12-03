@@ -12,6 +12,7 @@ import {
   type GlobalTaskSummaryRow,
 } from '@shared/global-task-mode.js';
 import { SESSION_SEND_DELIVERY_MODES } from '@shared/session-send-delivery.js';
+import { registerQuickDataSyncListeners } from '../src/stores/quick-data-sync.js';
 import { configure as configureApi, configureApiKey, clearApiKey } from '../src/api.js';
 import {
   brainKey,
@@ -1970,6 +1971,48 @@ describe('task mode open-state persistence', () => {
     });
     expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_allowed_unmuted', 'tsk_kept']);
 
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('forwards quick_data.updated frames over global-task WS to quick-data sync listeners', async () => {
+    const receivedVersions: Array<string | null | undefined> = [];
+    registerQuickDataSyncListeners({
+      onServerUpdate: (version) => {
+        receivedVersions.push(version);
+      },
+      onReconnect: () => {},
+    });
+
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      ts: 1000,
+      servers: [],
+      brains: [],
+      tasks: [],
+      stats: null,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })));
+    configureApi('https://hub.example');
+    configureApiKey('tok-qd-ws');
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws.simulateOpen();
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED,
+      version: 'qd-ver-123',
+    });
+
+    expect(receivedVersions).toEqual(['qd-ver-123']);
+
+    registerQuickDataSyncListeners({
+      onServerUpdate: () => {},
+      onReconnect: () => {},
+    });
     release();
     store.stop();
     clearApiKey();

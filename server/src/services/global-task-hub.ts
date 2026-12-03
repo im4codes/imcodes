@@ -352,6 +352,7 @@ type GlobalTaskNotifyEnvelope =
   }
   | { kind: 'cloud_doc_access_changed'; docIds: string[]; ts: number }
   | { kind: 'cloud_skill_docs_invalidated'; userIds: string[]; ts: number }
+  | { kind: 'quick_data_updated'; userId: string; version?: string; ts: number }
   | ({ kind: 'server_doc_updated' } & ServerDocUpdatedEvent);
 
 export const CLOUD_DOC_ACCESS_REVALIDATE_MAX_INTERVAL_MS = 60_000;
@@ -2262,6 +2263,11 @@ export class GlobalTaskHub {
 
     if (parsed.kind === 'server_doc_updated' && parsed.serverId && parsed.path) {
       await this.broadcastServerDocUpdated(parsed, dbOverride);
+      return;
+    }
+
+    if (parsed.kind === 'quick_data_updated' && parsed.userId) {
+      this.broadcastQuickDataUpdatedLocal(parsed.userId, parsed.version);
     }
   }
 
@@ -2294,6 +2300,44 @@ export class GlobalTaskHub {
     await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
     if (!this.pgListening) {
       await this.broadcastCloudDocUpdated(envelope, activeDb ?? undefined);
+    }
+  }
+
+  private broadcastQuickDataUpdatedLocal(userId: string, version?: string): void {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return;
+    const payload = version
+      ? { type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED, version }
+      : { type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED };
+    if (typeof WsBridge.broadcastToUserBrowsers === 'function') {
+      WsBridge.broadcastToUserBrowsers(cleanUserId, payload);
+    }
+    const frame: GlobalTaskServerFrame = version
+      ? { type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED, version }
+      : { type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED };
+    for (const sub of this.clients.values()) {
+      if (sub.userId !== cleanUserId || sub.ws.readyState !== WebSocket.OPEN) continue;
+      safeSendWs(sub.ws, frame);
+    }
+  }
+
+  async notifyQuickDataUpdated(
+    db: Database | null,
+    userId: string,
+    version?: string,
+  ): Promise<void> {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return;
+    const activeDb = db ?? this.db ?? null;
+    const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'quick_data_updated' }> = {
+      kind: 'quick_data_updated',
+      userId: cleanUserId,
+      ...(version ? { version } : {}),
+      ts: Date.now(),
+    };
+    await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
+    if (!this.pgListening) {
+      this.broadcastQuickDataUpdatedLocal(cleanUserId, version);
     }
   }
 

@@ -1,4 +1,5 @@
 import type { PushNotificationType } from './push-notifications.js';
+import { QUICK_DATA_UPDATED_MSG, type QuickDataUpdatedMessage } from './quick-data.js';
 import { isUsableTaskPairTitle } from './supervision-task-identity.js';
 
 export const GLOBAL_TASK_WS_PATH = '/api/global-tasks/ws' as const;
@@ -59,6 +60,7 @@ export const GLOBAL_TASK_MODE_MSG = {
   SERVER_DOC_UPDATED: 'server_doc.updated',
   DOC_RESYNC: 'doc.resync',
   DOC_WS_OPEN: 'doc_ws.open',
+  QUICK_DATA_UPDATED: QUICK_DATA_UPDATED_MSG,
   SNAPSHOT: 'global_tasks.snapshot',
   UPSERT: 'global_tasks.upsert',
   BRAIN_TEXT: 'global_tasks.brain_text',
@@ -301,6 +303,7 @@ export type GlobalTaskServerFrame =
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.SERVER_DOC_UPDATED } & ServerDocUpdatedEvent)
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_WS_OPEN; serverId: string; path: string; ts: number }
+  | QuickDataUpdatedMessage
   | { type: typeof GLOBAL_TASK_MODE_MSG.PONG };
 
 const TERMINAL_STATUSES = new Set(['done', 'cancelled']);

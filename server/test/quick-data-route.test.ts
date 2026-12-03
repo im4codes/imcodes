@@ -1,5 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
+import { WsBridge } from '../src/ws/bridge.js';
+import { QUICK_DATA_UPDATED_MSG } from '../../shared/quick-data.js';
 
 const getQuickDataSnapshotMock = vi.fn();
 const upsertQuickDataMock = vi.fn();
@@ -40,6 +43,10 @@ describe('quick-data routes', () => {
       },
       version: 'v1:initial',
     });
+  });
+
+  afterEach(() => {
+    WsBridge.disposeAll();
   });
 
   it('replaces removed custom phrases instead of merging them back', async () => {
@@ -507,5 +514,88 @@ describe('quick-data routes', () => {
     expect(saved.sessionHistory.deck_a).toEqual(valid199);
     expect(saved.historyTimestamps).toEqual({ 'v-0': 100 });
     expect(saved.sessionHistoryTimestamps).toEqual({ deck_a: { 'v-0': 100 } });
+  });
+
+  it('broadcasts quick_data.updated over WS ONLY to sockets of the saving userId (owner & shared participant), never to other users', async () => {
+    class FakeBrowserWs extends EventEmitter {
+      sent: string[] = [];
+      readyState = 1;
+      send(data: string | Buffer, _opts?: unknown, cb?: (err?: Error) => void): void {
+        if (typeof data === 'string') this.sent.push(data);
+        cb?.();
+      }
+      close(): void {
+        this.readyState = 3;
+        this.emit('close');
+      }
+    }
+
+    const dbStub = {
+      queryOne: async () => null,
+      query: async () => [],
+      execute: async () => ({ changes: 0 }),
+    } as never;
+
+    const ownedBridge = WsBridge.get('srv-owned-qd');
+    const sharedHostBridge = WsBridge.get('srv-host-other-qd');
+
+    const userOwnSocket = new FakeBrowserWs();
+    const userParticipantSocket = new FakeBrowserWs();
+    const otherUserSocketSameBridge = new FakeBrowserWs();
+    const otherUserOwnerSocket = new FakeBrowserWs();
+    const closedUserSocket = new FakeBrowserWs();
+    closedUserSocket.readyState = 3;
+
+    ownedBridge.handleBrowserConnection(userOwnSocket as never, 'test-user', dbStub, false);
+    ownedBridge.handleBrowserConnection(otherUserSocketSameBridge as never, 'other-user', dbStub, false);
+    ownedBridge.handleBrowserConnection(closedUserSocket as never, 'test-user', dbStub, false);
+
+    // Participant `test-user` connected to another owner's shared server bridge alongside that host owner
+    sharedHostBridge.handleBrowserConnection(userParticipantSocket as never, 'test-user', dbStub, false);
+    sharedHostBridge.handleBrowserConnection(otherUserOwnerSocket as never, 'host-owner', dbStub, false);
+
+    const payload = {
+      history: ['shared-prompt'],
+      sessionHistory: { deck_shared_brain: ['shared-prompt'] },
+      historyTimestamps: { 'shared-prompt': 1700000100000 },
+      sessionHistoryTimestamps: { deck_shared_brain: { 'shared-prompt': 1700000100000 } },
+      commands: [],
+      phrases: [],
+    };
+    upsertQuickDataConditionalMock.mockResolvedValueOnce({
+      ok: true,
+      data: payload,
+      version: 'v1:cas-ws',
+    });
+
+    const casRes = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: payload, expectedVersion: 'v1:initial' }),
+    });
+    expect(casRes.status).toBe(200);
+    expect(await casRes.json()).toEqual({ ok: true, version: 'v1:cas-ws' });
+
+    const expectedFrame = JSON.stringify({ type: QUICK_DATA_UPDATED_MSG, version: 'v1:cas-ws' });
+    expect(userOwnSocket.sent).toEqual([expectedFrame]);
+    expect(userParticipantSocket.sent).toEqual([expectedFrame]);
+    expect(otherUserSocketSameBridge.sent).toEqual([]);
+    expect(otherUserOwnerSocket.sent).toEqual([]);
+    expect(closedUserSocket.sent).toEqual([]);
+
+    // Unversioned PUT returning version also notifies only test-user sockets
+    upsertQuickDataMock.mockResolvedValueOnce({ version: 'v1:unversioned-ws' });
+    const unvRes = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: payload }),
+    });
+    expect(unvRes.status).toBe(200);
+    expect(await unvRes.json()).toEqual({ ok: true, version: 'v1:unversioned-ws' });
+    const expectedFrame2 = JSON.stringify({ type: QUICK_DATA_UPDATED_MSG, version: 'v1:unversioned-ws' });
+    expect(userOwnSocket.sent).toEqual([expectedFrame, expectedFrame2]);
+    expect(userParticipantSocket.sent).toEqual([expectedFrame, expectedFrame2]);
+    expect(otherUserSocketSameBridge.sent).toEqual([]);
+    expect(otherUserOwnerSocket.sent).toEqual([]);
   });
 });

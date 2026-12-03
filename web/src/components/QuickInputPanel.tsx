@@ -5,6 +5,11 @@ import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import * as apiModule from '../api.js';
 import { createSharedResource, type SharedResource } from '../stores/shared-resource.js';
+import {
+  notifyQuickDataReconnect,
+  notifyQuickDataUpdatedFromServer,
+  registerQuickDataSyncListeners,
+} from '../stores/quick-data-sync.js';
 import { FileBrowser } from './file-browser-lazy.js';
 import { useAliases } from '../hooks/useAliases.js';
 import { AliasApiError } from '../api/aliases.js';
@@ -309,10 +314,13 @@ let _hasHydratedFromServer = false;
 let _mutatedBeforeHydration = false;
 let _visibilityInstalled = false;
 let _visibilityHandler: (() => void) | null = null;
+let _focusHandler: (() => void) | null = null;
 let _pageHideHandler: (() => void) | null = null;
 let _authUnsubscribe: (() => void) | null = null;
 let _saveRevision = 0;
 let _inFlightSaves = 0;
+let _deferredInvalidationVersion: string | null = null;
+let _needsPostSaveRevalidate = false;
 let _baseline: QuickData | null = null;
 let _syncedData: QuickData = EMPTY_QUICK_DATA;
 let _inMemoryLocalOnly: QuickData = EMPTY_QUICK_DATA;
@@ -1018,6 +1026,8 @@ function resetInMemoryQuickDataForAuthChange(revalidateSubscribers: boolean): vo
   _mutatedBeforeHydration = false;
   _lastPermanent4xxWarnAt = 0;
   _saveRevision += 1;
+  _deferredInvalidationVersion = null;
+  _needsPostSaveRevalidate = false;
   _baseline = null;
   _syncedData = EMPTY_QUICK_DATA;
   _inMemoryLocalOnly = EMPTY_QUICK_DATA;
@@ -1580,6 +1590,10 @@ function runSave(
           _baseline = sanitizeQuickDataForSync(currTarget);
           if (typeof putRes?.version === 'string' && putRes.version) {
             _serverVersion = putRes.version;
+            if (_deferredInvalidationVersion === putRes.version) {
+              _deferredInvalidationVersion = null;
+              _needsPostSaveRevalidate = false;
+            }
           }
           if (_saveRevision === opts.revision && _pendingSaveTuple === null) {
             _syncedData = _baseline;
@@ -1664,6 +1678,17 @@ function runSave(
     } finally {
       _inFlightControllers.delete(ctrl);
       _inFlightSaves = Math.max(0, _inFlightSaves - 1);
+      if (
+        _inFlightSaves === 0
+        && _pendingSaveTuple === null
+        && (_needsPostSaveRevalidate || (_deferredInvalidationVersion !== null && _deferredInvalidationVersion !== _serverVersion))
+      ) {
+        _needsPostSaveRevalidate = false;
+        _deferredInvalidationVersion = null;
+        if (isBindingCurrent(opts.binding) && quickDataResource.hasSubscribers()) {
+          quickDataResource.invalidate();
+        }
+      }
     }
   })();
 }
@@ -1826,6 +1851,9 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
         return rebasedView;
       }
       if (hadPriorHydration && _inFlightSaves > 0) {
+        if (serverVersion && serverVersion !== _serverVersion) {
+          _deferredInvalidationVersion = serverVersion;
+        }
         const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
         return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
       }
@@ -1921,12 +1949,46 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
   },
 });
 
+function invalidateQuickData(): void {
+  if (!quickDataResource.hasSubscribers()) return;
+  if (_inFlightSaves > 0) {
+    _needsPostSaveRevalidate = true;
+    return;
+  }
+  quickDataResource.invalidate();
+}
+
+function handleQuickDataUpdatedFromServer(version?: string | null): void {
+  const cleanVersion = typeof version === 'string' && version ? version : null;
+  if (cleanVersion && cleanVersion === _serverVersion) {
+    return;
+  }
+  if (_inFlightSaves > 0) {
+    _needsPostSaveRevalidate = true;
+    if (cleanVersion) _deferredInvalidationVersion = cleanVersion;
+    return;
+  }
+  invalidateQuickData();
+}
+
+function handleQuickDataReconnect(): void {
+  if (!_hasHydratedFromServer) return;
+  invalidateQuickData();
+}
+
+registerQuickDataSyncListeners({
+  onServerUpdate: handleQuickDataUpdatedFromServer,
+  onReconnect: handleQuickDataReconnect,
+});
+
+export { notifyQuickDataUpdatedFromServer, notifyQuickDataReconnect };
+
 function installQuickDataVisibilityListener(): void {
   ensureAuthChangeSubscription();
   if (_visibilityInstalled || typeof document === 'undefined') return;
   _visibilityHandler = () => {
-    if (document.visibilityState === 'visible' && quickDataResource.hasSubscribers()) {
-      quickDataResource.invalidate();
+    if (document.visibilityState === 'visible') {
+      invalidateQuickData();
     } else if (document.visibilityState === 'hidden') {
       // Tab is going away (mobile background, window minimize, switch
       // tabs) — flush any pending debounced save synchronously so a
@@ -1940,6 +2002,12 @@ function installQuickDataVisibilityListener(): void {
   // skips beforeunload on swipe-away). Pair it with the visibility
   // hook above for full coverage.
   if (typeof window !== 'undefined') {
+    _focusHandler = () => {
+      if (document.visibilityState === 'visible') {
+        invalidateQuickData();
+      }
+    };
+    window.addEventListener('focus', _focusHandler);
     _pageHideHandler = flushPendingSave;
     window.addEventListener('pagehide', _pageHideHandler);
   }
@@ -2152,6 +2220,8 @@ export function __simulateReloadForTests(opts?: { clientId?: string }): void {
   _lastPermanent4xxWarnAt = 0;
   _saveRevision = 0;
   _inFlightSaves = 0;
+  _deferredInvalidationVersion = null;
+  _needsPostSaveRevalidate = false;
   _baseline = null;
   _syncedData = EMPTY_QUICK_DATA;
   _inMemoryLocalOnly = EMPTY_QUICK_DATA;
@@ -2170,6 +2240,10 @@ export function __simulateReloadForTests(opts?: { clientId?: string }): void {
     document.removeEventListener('visibilitychange', _visibilityHandler);
   }
   _visibilityHandler = null;
+  if (_focusHandler && typeof window !== 'undefined') {
+    window.removeEventListener('focus', _focusHandler);
+  }
+  _focusHandler = null;
   if (_pageHideHandler && typeof window !== 'undefined') {
     window.removeEventListener('pagehide', _pageHideHandler);
   }
@@ -2347,6 +2421,17 @@ export function QuickInputPanel({
 
   // Reset page when scope, session, or history search filter changes
   useEffect(() => { setHistoryPage(0); }, [historyScope, sessionName, historySearch]);
+
+  // Revalidate quick-data whenever the panel opens so history/phrases sent from
+  // other devices appear without a manual page reload or visibilitychange.
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    const becameOpen = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (becameOpen) {
+      invalidateQuickData();
+    }
+  }, [open]);
 
   // Refetch server aliases whenever the alias tab becomes visible (or the panel
   // opens on it), so aliases created elsewhere — e.g. by an agent via the

@@ -82,6 +82,8 @@ vi.mock('../../src/api.js', () => ({
 import {
   QuickInputPanel,
   useQuickData,
+  notifyQuickDataUpdatedFromServer,
+  notifyQuickDataReconnect,
   __resetQuickDataForTests,
   __simulateReloadForTests,
   recordHistoryEntry,
@@ -3617,5 +3619,358 @@ describe('useQuickData oversized entry filtering & sync resilience', () => {
     } finally {
       globalSetSpy.mockRestore();
     }
+  });
+});
+
+describe('QuickInputPanel cross-device & shared-session sync revalidation', () => {
+  const flushMicrotasks = async () => {
+    await act(async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+  };
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    vi.useFakeTimers();
+    apiFetchMock.mockReset();
+    localStorage.clear();
+    setMockAuthIdentity('participant-1', 'https://im.test');
+    __resetQuickDataForTests();
+  });
+
+  afterEach(() => {
+    cleanup();
+    __resetQuickDataForTests();
+    vi.useRealTimers();
+  });
+
+  it('revalidates on QuickInputPanel open, window focus, and WS reconnect while preserving unsaved local edits', async () => {
+    const sharedSession = 'deck_shared_proj_brain';
+    let serverSnapshot: QuickData = {
+      history: ['old-12-01'],
+      sessionHistory: { [sharedSession]: ['old-12-01'] },
+      historyTimestamps: { 'old-12-01': 1000 },
+      sessionHistoryTimestamps: { [sharedSession]: { 'old-12-01': 1000 } },
+      commands: [],
+      phrases: [],
+    };
+    let serverVersion = 'v1:0';
+    let getCalls = 0;
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        getCalls += 1;
+        return Promise.resolve({ data: serverSnapshot, version: serverVersion });
+      }
+      if (url === '/api/quick-data' && init?.method === 'PUT') {
+        const parsed = JSON.parse(String(init.body)) as { data: QuickData };
+        serverSnapshot = parsed.data;
+        serverVersion = `v1:${getCalls + 10}`;
+        return Promise.resolve({ ok: true, version: serverVersion });
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    let quick!: ReturnType<typeof useQuickData>;
+    function OpenPanelHarness({ open }: { open: boolean }) {
+      quick = useQuickData();
+      return (
+        <QuickInputPanel
+          open={open}
+          onClose={() => {}}
+          onSelect={() => {}}
+          onSend={() => {}}
+          agentType="claude-code"
+          sessionName={sharedSession}
+          data={quick.data}
+          loaded={quick.loaded}
+          onAddCommand={quick.addCommand}
+          onAddPhrase={quick.addPhrase}
+          onRemoveCommand={quick.removeCommand}
+          onRemovePhrase={quick.removePhrase}
+          onRemoveHistory={quick.removeHistory}
+          onRemoveSessionHistory={quick.removeSessionHistory}
+          onClearHistory={quick.clearHistory}
+          onClearSessionHistory={quick.clearSessionHistory}
+          quickOnly
+        />
+      );
+    }
+
+    const view = render(<OpenPanelHarness open={false} />);
+    await flushMicrotasks();
+    expect(quick.loaded).toBe(true);
+    expect(getCalls).toBe(1);
+
+    // Local device records an unsaved prompt (inside 2s debounce window) while Device A writes a newer entry
+    vi.setSystemTime(1500);
+    act(() => { quick.recordHistory('unsaved-local', sharedSession); });
+    serverSnapshot = {
+      history: ['from-device-A', 'old-12-01'],
+      sessionHistory: { [sharedSession]: ['from-device-A', 'old-12-01'] },
+      historyTimestamps: { 'from-device-A': 2000, 'old-12-01': 1000 },
+      sessionHistoryTimestamps: { [sharedSession]: { 'from-device-A': 2000, 'old-12-01': 1000 } },
+      commands: [],
+      phrases: [],
+    };
+    serverVersion = 'v1:deviceA';
+
+    // Opening QuickInputPanel MUST trigger invalidation and three-way rebase WITHOUT reload or visibilitychange
+    view.rerender(<OpenPanelHarness open={true} />);
+    await flushMicrotasks();
+    expect(getCalls).toBe(2);
+    expect(screen.getByText('from-device-A')).toBeTruthy();
+    expect(screen.getByText('unsaved-local')).toBeTruthy();
+
+    // Flush local save so debounce finishes cleanly
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    // Another edit on Device A -> window focus must pull it
+    serverSnapshot = {
+      history: ['focus-synced', 'from-device-A', 'unsaved-local', 'old-12-01'],
+      sessionHistory: { [sharedSession]: ['focus-synced', 'from-device-A', 'unsaved-local', 'old-12-01'] },
+      historyTimestamps: { 'focus-synced': 3000, 'from-device-A': 2000, 'unsaved-local': 1500, 'old-12-01': 1000 },
+      sessionHistoryTimestamps: { [sharedSession]: { 'focus-synced': 3000, 'from-device-A': 2000, 'unsaved-local': 1500, 'old-12-01': 1000 } },
+      commands: [],
+      phrases: [],
+    };
+    serverVersion = 'v1:focus';
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await flushMicrotasks();
+    expect(getCalls).toBe(3);
+    expect(screen.getByText('focus-synced')).toBeTruthy();
+
+    // Another edit while disconnected -> WS reconnect signal must pull it
+    serverSnapshot = {
+      ...serverSnapshot,
+      history: ['reconnect-synced', ...serverSnapshot.history],
+      sessionHistory: { [sharedSession]: ['reconnect-synced', ...serverSnapshot.sessionHistory[sharedSession]!] },
+      historyTimestamps: { ...serverSnapshot.historyTimestamps, 'reconnect-synced': 4000 },
+      sessionHistoryTimestamps: {
+        [sharedSession]: { ...serverSnapshot.sessionHistoryTimestamps![sharedSession], 'reconnect-synced': 4000 },
+      },
+    };
+    serverVersion = 'v1:reconnect';
+    act(() => { notifyQuickDataReconnect(); });
+    await flushMicrotasks();
+    expect(getCalls).toBe(4);
+    expect(screen.getByText('reconnect-synced')).toBeTruthy();
+  });
+
+  it('refreshes on WS quick_data.updated, ignores self-originated version echo, and defers mid-save updates safely', async () => {
+    const sharedSubSession = 'deck_sub_participant_1';
+    let serverSnapshot: QuickData = {
+      history: ['initial-entry'],
+      sessionHistory: { [sharedSubSession]: ['initial-entry'] },
+      historyTimestamps: { 'initial-entry': 1000 },
+      sessionHistoryTimestamps: { [sharedSubSession]: { 'initial-entry': 1000 } },
+      commands: [],
+      phrases: [],
+    };
+    let serverVersion = 'v1:10';
+    let getCalls = 0;
+    let releasePut: ((res: unknown) => void) | null = null;
+    let holdNextPut = false;
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        getCalls += 1;
+        return Promise.resolve({ data: serverSnapshot, version: serverVersion });
+      }
+      if (url === '/api/quick-data' && init?.method === 'PUT') {
+        const parsed = JSON.parse(String(init.body)) as { data: QuickData };
+        const commit = () => {
+          serverSnapshot = parsed.data;
+          serverVersion = 'v1:self-11';
+          return { ok: true, version: serverVersion };
+        };
+        if (holdNextPut) {
+          holdNextPut = false;
+          return new Promise((resolve) => {
+            releasePut = (overrideRes?: unknown) => resolve(overrideRes ?? commit());
+          });
+        }
+        return Promise.resolve(commit());
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    let quick!: ReturnType<typeof useQuickData>;
+    function WsSyncHarness() {
+      quick = useQuickData();
+      return (
+        <QuickInputPanel
+          open={true}
+          onClose={() => {}}
+          onSelect={() => {}}
+          onSend={() => {}}
+          agentType="codex"
+          sessionName={sharedSubSession}
+          data={quick.data}
+          loaded={quick.loaded}
+          onAddCommand={quick.addCommand}
+          onAddPhrase={quick.addPhrase}
+          onRemoveCommand={quick.removeCommand}
+          onRemovePhrase={quick.removePhrase}
+          onRemoveHistory={quick.removeHistory}
+          onRemoveSessionHistory={quick.removeSessionHistory}
+          onClearHistory={quick.clearHistory}
+          onClearSessionHistory={quick.clearSessionHistory}
+          quickOnly
+        />
+      );
+    }
+
+    render(<WsSyncHarness />);
+    await flushMicrotasks();
+    expect(quick.loaded).toBe(true);
+    const getsAfterMount = getCalls;
+
+    // 1. Self-originated version echo -> zero extra GET
+    act(() => { notifyQuickDataUpdatedFromServer('v1:10'); });
+    await flushMicrotasks();
+    expect(getCalls).toBe(getsAfterMount);
+
+    // 2. Remote version arrived over WS -> immediately invalidates and shows new entry under shared sub-session
+    serverSnapshot = {
+      history: ['ws-from-other-device', 'initial-entry'],
+      sessionHistory: { [sharedSubSession]: ['ws-from-other-device', 'initial-entry'] },
+      historyTimestamps: { 'ws-from-other-device': 2000, 'initial-entry': 1000 },
+      sessionHistoryTimestamps: { [sharedSubSession]: { 'ws-from-other-device': 2000, 'initial-entry': 1000 } },
+      commands: [],
+      phrases: [],
+    };
+    serverVersion = 'v1:remote-10b';
+    act(() => { notifyQuickDataUpdatedFromServer('v1:remote-10b'); });
+    await flushMicrotasks();
+    expect(getCalls).toBe(getsAfterMount + 1);
+    expect(screen.getByText('ws-from-other-device')).toBeTruthy();
+
+    // 3. In-flight PUT self-echo arriving BEFORE HTTP response -> skipped cleanly once PUT resolves with matching version
+    holdNextPut = true;
+    vi.setSystemTime(3000);
+    act(() => { quick.recordHistory('my-local-send', sharedSubSession); });
+    act(() => { vi.advanceTimersByTime(2100); });
+    expect(typeof releasePut).toBe('function');
+
+    act(() => { notifyQuickDataUpdatedFromServer('v1:self-11'); });
+    await act(async () => {
+      releasePut!(undefined);
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(getCalls).toBe(getsAfterMount + 1);
+
+    // 4. Different remote version arriving while PUT is in flight -> deferred GET runs after save settles
+    holdNextPut = true;
+    releasePut = null;
+    vi.setSystemTime(4000);
+    act(() => { quick.recordHistory('second-local-send', sharedSubSession); });
+    act(() => { vi.advanceTimersByTime(2100); });
+    expect(typeof releasePut).toBe('function');
+
+    serverSnapshot = {
+      history: ['newer-after-put', 'second-local-send', 'ws-from-other-device', 'initial-entry'],
+      sessionHistory: { [sharedSubSession]: ['newer-after-put', 'second-local-send', 'ws-from-other-device', 'initial-entry'] },
+      historyTimestamps: { 'newer-after-put': 5000, 'second-local-send': 4000, 'ws-from-other-device': 2000, 'initial-entry': 1000 },
+      sessionHistoryTimestamps: {
+        [sharedSubSession]: { 'newer-after-put': 5000, 'second-local-send': 4000, 'ws-from-other-device': 2000, 'initial-entry': 1000 },
+      },
+      commands: [],
+      phrases: [],
+    };
+    act(() => { notifyQuickDataUpdatedFromServer('v1:newer-12'); });
+    // Still 0 GETs mid-flight
+    expect(getCalls).toBe(getsAfterMount + 1);
+    serverVersion = 'v1:newer-12';
+    await act(async () => {
+      releasePut!({ ok: true, version: 'v1:self-12' });
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(getCalls).toBe(getsAfterMount + 2);
+    expect(screen.getByText('newer-after-put')).toBeTruthy();
+  });
+
+  it('keeps >500-char local entries intact and preserves __proto__/canonical session keys during cross-device refresh', async () => {
+    const longEntry = 'P'.repeat(505);
+    let serverSnapshot: QuickData = {
+      history: ['__proto__', 'constructor'],
+      sessionHistory: Object.fromEntries([
+        ['__proto__', ['proto-remote-1']],
+        ['deck_shared_main', ['shared-remote-1']],
+      ]),
+      historyTimestamps: Object.fromEntries([['__proto__', 1000], ['constructor', 900]]),
+      sessionHistoryTimestamps: Object.fromEntries([
+        ['__proto__', Object.fromEntries([['proto-remote-1', 1000]])],
+        ['deck_shared_main', Object.fromEntries([['shared-remote-1', 1000]])],
+      ]),
+      commands: [],
+      phrases: [],
+    };
+    let serverVersion = 'v1:p0';
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        return Promise.resolve({ data: serverSnapshot, version: serverVersion });
+      }
+      if (url === '/api/quick-data' && init?.method === 'PUT') {
+        const parsed = JSON.parse(String(init.body)) as { data: QuickData };
+        for (const h of parsed.data.history) expect(h.length).toBeLessThanOrEqual(500);
+        serverSnapshot = parsed.data;
+        serverVersion = 'v1:p2';
+        return Promise.resolve({ ok: true, version: serverVersion });
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    let quick!: ReturnType<typeof useQuickData>;
+    function ProtoHarness() {
+      quick = useQuickData();
+      return <div data-testid="proto-hist">{(Object.getOwnPropertyDescriptor(quick.data.sessionHistory, '__proto__')?.value as string[] | undefined)?.join(',') ?? ''}</div>;
+    }
+
+    render(<ProtoHarness />);
+    await flushMicrotasks();
+    expect(quick.loaded).toBe(true);
+    expect(screen.getByTestId('proto-hist').textContent).toBe('proto-remote-1');
+
+    // Mix >500 local-only entry and <=500 entry, then trigger remote WS update
+    vi.setSystemTime(2000);
+    act(() => {
+      quick.recordHistory(longEntry, 'deck_shared_main');
+      quick.recordHistory('short-sync', 'deck_shared_main');
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(quick.data.sessionHistory['deck_shared_main']).toContain(longEntry);
+    expect(quick.data.sessionHistory['deck_shared_main']).toContain('short-sync');
+
+    serverSnapshot = {
+      ...serverSnapshot,
+      history: ['proto-remote-2', ...serverSnapshot.history],
+      sessionHistory: Object.fromEntries([
+        ['__proto__', ['proto-remote-2', 'proto-remote-1']],
+        ['deck_shared_main', serverSnapshot.sessionHistory['deck_shared_main'] ?? []],
+      ]),
+      historyTimestamps: Object.fromEntries([
+        ...Object.entries(serverSnapshot.historyTimestamps ?? {}),
+        ['proto-remote-2', 3000],
+      ]),
+      sessionHistoryTimestamps: Object.fromEntries([
+        ['__proto__', Object.fromEntries([['proto-remote-2', 3000], ['proto-remote-1', 1000]])],
+        ['deck_shared_main', serverSnapshot.sessionHistoryTimestamps?.['deck_shared_main'] ?? {}],
+      ]),
+    };
+    serverVersion = 'v1:p3';
+    act(() => { notifyQuickDataUpdatedFromServer('v1:p3'); });
+    await flushMicrotasks();
+    expect(screen.getByTestId('proto-hist').textContent).toBe('proto-remote-2,proto-remote-1');
+    expect(quick.data.sessionHistory['deck_shared_main']).toContain(longEntry);
+    expect(quick.data.sessionHistory['deck_shared_main']).toContain('short-sync');
   });
 });

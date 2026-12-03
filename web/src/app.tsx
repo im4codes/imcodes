@@ -209,7 +209,12 @@ import {
   getActiveCssZoom,
   useUiScale,
 } from './ui-scale.js';
-import { useQuickData } from './components/QuickInputPanel.js';
+import { QUICK_DATA_UPDATED_MSG } from '@shared/quick-data.js';
+import {
+  notifyQuickDataReconnect,
+  notifyQuickDataUpdatedFromServer,
+  useQuickData,
+} from './components/QuickInputPanel.js';
 import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import {
@@ -7454,6 +7459,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const unsub = ws.onMessage((msg) => {
       if (isStaleSocket()) return;
       askAnswerTrackerRef.current?.handle(msg);
+      if (msg.type === QUICK_DATA_UPDATED_MSG) {
+        notifyQuickDataUpdatedFromServer(msg.version);
+        return;
+      }
+      if (msg.type === 'session.event' && msg.event === 'connected' && msg.reason === 'socket_open') {
+        notifyQuickDataReconnect();
+      }
       if (msg.type === 'share.role_changed') {
         const currentTarget = selectedShareTargetRef.current;
         const incomingTarget = msg.target;

@@ -1738,11 +1738,14 @@ export async function getQuickData(db: Database, userId: string): Promise<QuickD
   return snapshot.data;
 }
 
-export async function upsertQuickData(db: Database, userId: string, data: QuickData): Promise<void> {
+export async function upsertQuickData(db: Database, userId: string, data: QuickData): Promise<{ version: string }> {
+  const nextRaw = JSON.stringify(data);
+  const updatedAt = Date.now();
   await db.execute(
     'INSERT INTO user_quick_data (user_id, data, updated_at) VALUES ($1, $2, $3) ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
-    [userId, JSON.stringify(data), Date.now()],
+    [userId, nextRaw, updatedAt],
   );
+  return { version: computeQuickDataVersion(nextRaw, updatedAt) };
 }
 
 export async function upsertQuickDataConditional(

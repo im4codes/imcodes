@@ -27,6 +27,7 @@ import { TASK_PAIR_CLOSE_ERROR, type TaskPairCloseAction, type TaskPairCloseResp
 import { fallbackReadableSessionDisplay, pickReadableSessionDisplay } from '@shared/session-display.js';
 import { parseSyncedPreference, type SyncedPreferencePayload } from '@shared/synced-preference.js';
 import { formatLabel } from './format-label.js';
+import { notifyQuickDataUpdatedFromServer } from './stores/quick-data-sync.js';
 import { ApiError, apiFetch, closeServerTaskPair, getApiBaseUrl, getUserPref, saveUserPref, sendSessionViaHttp } from './api.js';
 import { isNative } from './native.js';
 import { isPcAppDesktop } from './native-platform.js';
@@ -2110,6 +2111,11 @@ export class GlobalTaskModeStore {
           // isolate subscriber failures
         }
       }
+      return;
+    }
+
+    if (frame.type === GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED) {
+      notifyQuickDataUpdatedFromServer(frame.version);
       return;
     }
 
