@@ -859,9 +859,9 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
           bridge.invalidateSessionAgentTypeCache?.(sessionName);
         }
       };
-      let restartResult: SessionRestartRelayResult | { status?: undefined; ok?: boolean; error?: string };
+      let restartResult: SessionRestartRelayResult | { status?: undefined; ok?: boolean; error?: string; errorCode?: string };
       try {
-        restartResult = await bridge.sendSessionRestartCommand(restartFrame, { persistApplied }) as SessionRestartRelayResult | { status?: undefined; ok?: boolean; error?: string };
+        restartResult = await bridge.sendSessionRestartCommand(restartFrame, { persistApplied }) as SessionRestartRelayResult | { status?: undefined; ok?: boolean; error?: string; errorCode?: string };
       } catch (err) {
         logger.error({ serverId, sessionName, err }, 'WsBridge session settings relay failed');
         return c.json({ error: 'relay_failed' }, 502);
@@ -873,7 +873,10 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
         return c.json({ ok: false, superseded: true }, 200);
       }
       if (restartResult.status === 'rejected' || (restartResult.status === undefined && restartResult.ok === false)) {
-        return c.json({ error: restartResult.error || 'relaunch_rejected' }, 422);
+        return c.json({
+          error: restartResult.error || 'relaunch_rejected',
+          ...(restartResult.errorCode ? { errorCode: restartResult.errorCode } : {}),
+        }, 422);
       }
       if (restartResult.status === 'committed') {
         return c.json({ ok: true, ...(restartResult.applied ? { applied: restartResult.applied } : {}) });

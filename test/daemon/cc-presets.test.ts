@@ -1391,6 +1391,60 @@ api_key = "sk-proxy-ant"
       expect(codexCfg.codexModelProvider?.baseUrl).toBe('https://example.com/proxy/v1?api-version=demo');
     });
 
+    it('preserves the final slash in a provider URL query value across import, normalization, and discovery', async () => {
+      const fetchMock = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data: [{ id: 'resource-slash-model' }] }),
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { parseProviderConfigImport } = await import('../../shared/provider-config-import.js');
+      const { normalizeCcPresetBaseUrlForProtocol } = await import('../../shared/cc-presets.js');
+      const { savePresets, discoverPresetModels, getCodexPresetTransportConfig, getPreset } = await import('../../src/daemon/cc-presets.js');
+
+      const imported = parseProviderConfigImport(`
+[model_providers.query_slash]
+base_url = "https://example.com/proxy/v1/chat/completions?api-version=demo&resource=https://resource.example.com/"
+wire_api = "chat"
+experimental_bearer_token = "sk-slash-1"
+`);
+      expect(imported.baseUrl).toBe('https://example.com/proxy/v1?api-version=demo&resource=https://resource.example.com/');
+      expect(
+        normalizeCcPresetBaseUrlForProtocol(
+          'https://example.com/proxy/v1/?api-version=demo&resource=https://resource.example.com/',
+          'openai_compatible',
+        ),
+      ).toBe('https://example.com/proxy/v1?api-version=demo&resource=https://resource.example.com/');
+
+      await savePresets([
+        {
+          name: 'query-slash-chat',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: {
+            OPENAI_BASE_URL: imported.baseUrl,
+            OPENAI_API_KEY: imported.apiKey,
+          },
+        },
+        {
+          name: 'query-slash-codex',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: {
+            OPENAI_BASE_URL: 'https://example.com/proxy/responses?resource=https://resource.example.com/',
+            OPENAI_API_KEY: 'sk-slash-2',
+          },
+        },
+      ]);
+
+      const discovered = await discoverPresetModels((await getPreset('query-slash-chat'))!);
+      expect(discovered.endpoint).toBe('https://example.com/proxy/v1/models?api-version=demo&resource=https://resource.example.com/');
+      expect(String(fetchMock.mock.calls[0][0])).toBe('https://example.com/proxy/v1/models?api-version=demo&resource=https://resource.example.com/');
+
+      const codexCfg = await getCodexPresetTransportConfig('query-slash-codex');
+      expect(codexCfg.codexModelProvider?.baseUrl).toBe('https://example.com/proxy/v1?resource=https://resource.example.com/');
+    });
+
     it('prioritizes modelCatalogUrl and attaches custom httpHeaders during discoverPresetModels without clobbering Authorization', async () => {
       const fetchMock = vi.fn().mockResolvedValue({
         ok: true,

@@ -2226,22 +2226,31 @@ export async function exchangeNonceWithRetry(serverUrl: string, nonce: string, m
 
 export class ApiError extends Error {
   public code: string | null;
+  public errorCode: string | null;
 
   constructor(public status: number, public body: string) {
-    const code = parseApiErrorCode(body);
+    const { code, errorCode } = parseApiErrorDetails(body);
     super(`API ${status}: ${code ?? body}`);
     this.name = 'ApiError';
     this.code = code;
+    this.errorCode = errorCode;
+  }
+}
+
+function parseApiErrorDetails(body: string): { code: string | null; errorCode: string | null } {
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown; errorCode?: unknown };
+    return {
+      code: typeof parsed.error === 'string' ? parsed.error : null,
+      errorCode: typeof parsed.errorCode === 'string' ? parsed.errorCode : null,
+    };
+  } catch {
+    return { code: null, errorCode: null };
   }
 }
 
 function parseApiErrorCode(body: string): string | null {
-  try {
-    const parsed = JSON.parse(body) as { error?: unknown };
-    return typeof parsed.error === 'string' ? parsed.error : null;
-  } catch {
-    return null;
-  }
+  return parseApiErrorDetails(body).code;
 }
 
 // ── Sub-session API ───────────────────────────────────────────────────────
@@ -2421,6 +2430,8 @@ export async function patchSubSession(
   ok?: boolean;
   pending?: boolean;
   superseded?: boolean;
+  error?: string;
+  errorCode?: string;
   requestId?: string;
   applied?: import('../../shared/session-restart-contract.js').AppliedSessionRestartState | null;
 }> {
@@ -2448,6 +2459,8 @@ export async function patchSession(
   ok?: boolean;
   pending?: boolean;
   superseded?: boolean;
+  error?: string;
+  errorCode?: string;
   requestId?: string;
   applied?: import('../../shared/session-restart-contract.js').AppliedSessionRestartState | null;
 }> {

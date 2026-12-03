@@ -112,6 +112,42 @@ vi.mock('../../src/daemon/opencode-watcher.js', async (importOriginal) => {
   };
 });
 
+const codexSdkMockState = vi.hoisted(() => ({
+  createdConfigs: [] as Array<Record<string, unknown>>,
+}));
+
+vi.mock('../../src/agent/provider-registry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/provider-registry.js')>();
+  const fakeCodexProvider = {
+    id: 'codex-sdk',
+    connectionMode: 'persistent',
+    capabilities: { streaming: true, reasoning: true },
+    connect: vi.fn(async () => {}),
+    disconnect: vi.fn(async () => {}),
+    createSession: vi.fn(async (cfg: Record<string, unknown>) => {
+      codexSdkMockState.createdConfigs.push(cfg);
+      return cfg.sessionKey;
+    }),
+    endSession: vi.fn(async () => {}),
+    send: vi.fn(async () => {}),
+    onDelta: vi.fn(() => () => {}),
+    onComplete: vi.fn(() => () => {}),
+    onError: vi.fn(() => () => {}),
+    onStatus: vi.fn(() => () => {}),
+    onSessionInfo: vi.fn(() => () => {}),
+  };
+  return {
+    ...actual,
+    ensureProviderConnected: vi.fn(async (id: string) => {
+      if (id === 'codex-sdk') return fakeCodexProvider as never;
+      return actual.ensureProviderConnected(id as never);
+    }),
+    getProvider: vi.fn((id: string) => (id === 'codex-sdk' ? (fakeCodexProvider as never) : actual.getProvider(id))),
+  };
+});
+
+import { DEFAULT_CODEX_SESSION_MODEL } from '../../src/shared/models/options.js';
+
 import { ClaudeCodeDriver } from '../../src/agent/drivers/claude-code.js';
 import { CodexDriver } from '../../src/agent/drivers/codex.js';
 import { launchSession, relaunchSessionWithSettings } from '../../src/agent/session-manager.js';
@@ -128,6 +164,7 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    codexSdkMockState.createdConfigs.length = 0;
     pendingPostLaunches.length = 0;
     storeMocks.records.clear();
     tmuxMocks.sessionExists.mockResolvedValue(false);
@@ -412,5 +449,61 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       agentType: 'codex',
       ccPreset: 'LegacyOpenAI',
     });
+  });
+
+  it('sanitizes Claude-family model IDs identically across direct launchSession and relaunchSessionWithSettings for legacy Codex SDK presets', async () => {
+    await savePresets([
+      {
+        name: 'LegacyNoModels',
+        authType: 'openai',
+        env: {
+          OPENAI_BASE_URL: 'https://legacy-nomodel.example/v1',
+          OPENAI_API_KEY: 'sk-legacy-nomodel',
+        },
+      },
+    ]);
+
+    const directName = 'deck_sdk_direct_brain';
+    await launchSession({
+      name: directName,
+      projectName: 'sdkdirect',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'LegacyNoModels',
+      requestedModel: 'claude-sonnet-4-6',
+    });
+
+    const sourceName = 'deck_sdk_switch_brain';
+    await launchSession({
+      name: sourceName,
+      projectName: 'sdkswitch',
+      role: 'brain',
+      agentType: 'claude-code',
+      projectDir: stateDir,
+      fresh: true,
+      ccSessionId: 'cc-switch-src',
+    });
+
+    await relaunchSessionWithSettings(storeMocks.records.get(sourceName), {
+      agentType: 'codex-sdk',
+      ccPreset: 'LegacyNoModels',
+      requestedModel: 'claude-sonnet-4-6',
+      fresh: true,
+    });
+
+    expect(codexSdkMockState.createdConfigs).toHaveLength(2);
+    const [directCfg, relaunchCfg] = codexSdkMockState.createdConfigs as Array<{
+      agentId?: string;
+      env?: Record<string, string>;
+      systemPrompt?: string;
+    }>;
+    expect(directCfg.agentId).toBe(DEFAULT_CODEX_SESSION_MODEL);
+    expect(relaunchCfg.agentId).toBe(DEFAULT_CODEX_SESSION_MODEL);
+    expect(directCfg.env?.OPENAI_MODEL).toBe(DEFAULT_CODEX_SESSION_MODEL);
+    expect(relaunchCfg.env?.OPENAI_MODEL).toBe(DEFAULT_CODEX_SESSION_MODEL);
+    expect(relaunchCfg.systemPrompt).not.toContain('claude-sonnet-4-6');
+    expect(relaunchCfg.systemPrompt).toContain(DEFAULT_CODEX_SESSION_MODEL);
   });
 });

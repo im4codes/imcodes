@@ -1,4 +1,5 @@
 import {
+  CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
   DEFAULT_CC_PRESET_CONTEXT_WINDOW as DEFAULT_CC_PRESET_CONTEXT_WINDOW_VALUE,
   getCcPresetEffectiveModel,
   normalizeCcPresetBaseUrlForProtocol,
@@ -10,6 +11,24 @@ import {
 } from '@shared/cc-presets.js';
 import type { CcPreset, CcPresetAuthType, CcPresetModelInfo, CcPresetProtocol, CcPresetWireApi } from '@shared/cc-presets.js';
 import type { ProviderConfigImportResult } from '@shared/provider-config-import.js';
+
+export function isCodexUnsupportedPresetError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { errorCode?: unknown; code?: unknown };
+  return record.errorCode === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE
+    || record.code === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE;
+}
+
+export function formatCodexPresetError(
+  err: unknown,
+  t: (key: string) => string,
+  fallback: string,
+): string {
+  if (isCodexUnsupportedPresetError(err)) {
+    return t('ccPreset.codexChatIncompatible');
+  }
+  return fallback;
+}
 
 export type CcPresetEntry = CcPreset;
 

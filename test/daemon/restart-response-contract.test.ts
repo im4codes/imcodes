@@ -315,4 +315,41 @@ describe('command-handler session/subsession restart ack + error/sync parity', (
     });
     expect(relaunchSessionWithSettingsMock).not.toHaveBeenCalled();
   });
+
+  it('forwards errorCode on rejected session.restart and subsession.restart responses and session.error events', async () => {
+    const rec = makeRecord({ name: 'deck_sub_codex_err', role: 'w1' });
+    getSessionMock.mockReturnValue(rec);
+    const err = Object.assign(new Error('Preset "Chat" is unsupported by Codex'), {
+      code: 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+    });
+    relaunchSessionWithSettingsMock.mockRejectedValueOnce(err);
+    const sent: Array<Record<string, unknown>> = [];
+    const serverLink = { send: (m: Record<string, unknown>) => sent.push(m) };
+
+    handleWebCommand({
+      type: 'subsession.restart',
+      requestId: 'req-codex-reject',
+      restartEpoch: 9,
+      sessionName: 'deck_sub_codex_err',
+      agentType: 'codex-sdk',
+      ccPreset: 'Chat',
+    }, serverLink as never);
+
+    await vi.waitFor(() => {
+      expect(sent).toContainEqual({
+        type: 'subsession.restart_response',
+        requestId: 'req-codex-reject',
+        ok: false,
+        rejected: true,
+        restartEpoch: 9,
+        error: 'Preset "Chat" is unsupported by Codex',
+        errorCode: 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+      });
+    });
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'session.error',
+      sessionName: 'deck_sub_codex_err',
+      errorCode: 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+    }));
+  });
 });

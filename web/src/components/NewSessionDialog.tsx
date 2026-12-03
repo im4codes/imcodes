@@ -37,6 +37,7 @@ import {
 } from "../hooks/useTransportModels.js";
 import { useCcPresets } from "../hooks/useCcPresets.js";
 import { CcPresetEditorPanel } from "./CcPresetManager.js";
+import { formatCodexPresetError } from "./cc-preset-form.js";
 import { ModelCombobox } from "./ModelCombobox.js";
 import { usePresetModelSelection } from "../hooks/usePresetModelSelection.js";
 import { QwenCodingPlanHint } from "./QwenCodingPlanHint.js";
@@ -634,8 +635,11 @@ export function NewSessionDialog({
         if (!matchesPendingProject(msg.project, pending)) return;
         pendingStartRef.current = null;
         setError(
-          (msg as unknown as { message: string }).message ||
-            "Failed to start session",
+          formatCodexPresetError(
+            msg,
+            t,
+            (msg as unknown as { message: string }).message || "Failed to start session",
+          ),
         );
         setStarting(false);
       }

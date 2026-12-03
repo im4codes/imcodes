@@ -32,6 +32,8 @@ export const CUSTOM_PROVIDER_SDK_AGENT_TYPES: ReadonlySet<string> = new Set([
   'codex',
 ]);
 
+export const CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE = 'CODEX_UNSUPPORTED_PRESET_PROTOCOL' as const;
+
 export interface KimiLlmModelConfig {
   id: string;
   name?: string;
@@ -193,7 +195,7 @@ export function normalizeCcPresetBaseUrlForProtocol(
   rawBaseUrl: string,
   protocol: CcPresetProtocol,
 ): string {
-  const trimmed = rawBaseUrl.trim().replace(/\/+$/, '');
+  const trimmed = rawBaseUrl.trim();
   if (!trimmed) return '';
   try {
     const parsed = new URL(trimmed);
@@ -211,24 +213,22 @@ export function normalizeCcPresetBaseUrlForProtocol(
         strippedPath = cleanPath.slice(0, -'/messages'.length);
       }
     }
-    if (strippedPath !== cleanPath) {
-      parsed.pathname = strippedPath || '/';
-      return parsed.search || parsed.hash ? parsed.toString() : parsed.toString().replace(/\/+$/, '');
-    }
-    return parsed.search || parsed.hash ? parsed.toString() : trimmed;
+    parsed.pathname = strippedPath || '/';
+    return parsed.search || parsed.hash ? parsed.toString() : parsed.toString().replace(/\/+$/, '');
   } catch {
-    const lower = trimmed.toLowerCase();
+    const noTrailing = trimmed.replace(/\/+$/, '');
+    const lower = noTrailing.toLowerCase();
     if (protocol === 'openai_compatible' && lower.endsWith('/chat/completions')) {
-      return trimmed.slice(0, -'/chat/completions'.length).replace(/\/+$/, '');
+      return noTrailing.slice(0, -'/chat/completions'.length).replace(/\/+$/, '');
     }
     if (protocol === 'openai_responses' && lower.endsWith('/responses')) {
-      return trimmed.slice(0, -'/responses'.length).replace(/\/+$/, '');
+      return noTrailing.slice(0, -'/responses'.length).replace(/\/+$/, '');
     }
     if (protocol === 'anthropic') {
-      if (lower.endsWith('/v1/messages')) return trimmed.slice(0, -'/v1/messages'.length).replace(/\/+$/, '');
-      if (lower.endsWith('/messages')) return trimmed.slice(0, -'/messages'.length).replace(/\/+$/, '');
+      if (lower.endsWith('/v1/messages')) return noTrailing.slice(0, -'/v1/messages'.length).replace(/\/+$/, '');
+      if (lower.endsWith('/messages')) return noTrailing.slice(0, -'/messages'.length).replace(/\/+$/, '');
     }
-    return trimmed;
+    return noTrailing;
   }
 }
 

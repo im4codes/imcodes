@@ -16099,7 +16099,10 @@ export class WsBridge {
       const error = typeof reply.error === 'string' && reply.error.trim()
         ? reply.error.trim()
         : 'relaunch_rejected';
-      return { status: 'rejected', error };
+      const errorCode = typeof reply.errorCode === 'string' && reply.errorCode.trim()
+        ? reply.errorCode.trim()
+        : undefined;
+      return { status: 'rejected', error, ...(errorCode ? { errorCode } : {}) };
     }
     const applied = this.parseAppliedRestartState(reply.applied);
     const previousRuntimeEpoch = typeof reply.previousRuntimeEpoch === 'string' && reply.previousRuntimeEpoch

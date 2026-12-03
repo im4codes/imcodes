@@ -314,9 +314,20 @@ describe('real WsBridge + HTTP route session restart race & confirmation scoping
       expect(daemon.sentJson.filter((m) => m.type === 'subsession.restart')).toHaveLength(2);
     });
     const [sv, sr] = daemon.sentJson.filter((m) => m.type === 'subsession.restart');
-    daemon.emit('message', JSON.stringify({ type: 'subsession.restart_response', requestId: sr!.requestId, ok: false, rejected: true, error: 'preflight_bad' }));
+    daemon.emit('message', JSON.stringify({
+      type: 'subsession.restart_response',
+      requestId: sr!.requestId,
+      ok: false,
+      rejected: true,
+      error: 'preflight_bad',
+      errorCode: 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+    }));
     const rejectedRes = await rejectedReq;
     expect(rejectedRes.status).toBe(422);
+    expect(await rejectedRes.json()).toEqual({
+      error: 'preflight_bad',
+      errorCode: 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+    });
 
     const appliedKeep = { ...subAppliedOld, agentType: 'claude-code', ccPreset: 'PresetKeep', requestedModel: 'm-keep', activeModel: 'm-keep', runtimeEpoch: 'ep-sub-3' };
     daemon.emit('message', JSON.stringify({ type: 'subsession.restart_response', requestId: sv!.requestId, ok: true, applied: appliedKeep }));
@@ -324,5 +335,30 @@ describe('real WsBridge + HTTP route session restart race & confirmation scoping
     expect(validRes.status).toBe(200);
     expect(await validRes.json()).toEqual({ ok: true, applied: appliedKeep });
     expect(subSessions.get('sub-race-1')).toMatchObject({ type: 'claude-code', cc_preset_id: 'PresetKeep', requested_model: 'm-keep' });
+
+    // Main session PATCH rejection also forwards errorCode 422 cleanly
+    const mainRejectReq = app.request(`/api/server/${serverId}/sessions/deck_proj_brain`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentType: 'codex-sdk', ccPreset: 'Chat', requestedModel: null, activeModel: null }),
+    });
+    await vi.waitFor(() => {
+      expect(daemon.sentJson.filter((m) => m.type === 'session.restart')).toHaveLength(1);
+    });
+    const m3 = daemon.sentJson.filter((m) => m.type === 'session.restart').at(-1);
+    daemon.emit('message', JSON.stringify({
+      type: 'session.restart_response',
+      requestId: m3!.requestId,
+      ok: false,
+      rejected: true,
+      error: 'codex chat blocked',
+      errorCode: 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+    }));
+    const mainRejectRes = await mainRejectReq;
+    expect(mainRejectRes.status).toBe(422);
+    expect(await mainRejectRes.json()).toEqual({
+      error: 'codex chat blocked',
+      errorCode: 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+    });
   });
 });

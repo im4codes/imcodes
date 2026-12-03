@@ -1541,13 +1541,14 @@ async function prepareTransportPresetLaunchBeforeTeardown(params: {
   if (!isTransportAgent(params.agentType)) return undefined;
   const ccPreset = params.ccPreset?.trim();
   if (params.agentType === 'codex-sdk' && ccPreset) {
+    const sanitizedRequestedModel = sanitizeCodexSdkStartupModel(params.requestedModel?.trim() || undefined);
     const applied = await applyCodexPresetConfig({
       ccPreset,
-      requestedModel: params.requestedModel?.trim() || undefined,
+      requestedModel: sanitizedRequestedModel,
     });
     return {
       ccPreset,
-      requestedModel: params.requestedModel ?? null,
+      requestedModel: sanitizedRequestedModel ?? null,
       env: applied.env ?? {},
       model: applied.model,
       contextWindow: applied.contextWindow,
@@ -5109,6 +5110,13 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       transportSystemPrompt = applied.systemPrompt;
       availableCodexModels = applied.availableModels;
       transportSettings = applied.settings;
+      if (transportSettings && typeof transportSettings === 'object' && 'codexModelProvider' in transportSettings) {
+        const providerCfg = (transportSettings as { codexModelProvider?: { wireApi?: string; providerId?: string } }).codexModelProvider;
+        if (providerCfg?.wireApi === 'chat') {
+          const { CodexUnsupportedPresetProtocolError } = await import('../daemon/cc-presets.js');
+          throw new CodexUnsupportedPresetProtocolError(effectiveCcPreset);
+        }
+      }
     }
     const rawSdkDisplay = mergeCodexDisplayMetadata(
       await getCodexRuntimeConfig({ probe: false }).catch(() => ({})),

@@ -8024,7 +8024,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           void watchProjectionStore.pushDurableEvent({
             type: 'session.error',
             project: msg.project ?? '',
-            message: msg.message,
+            message: msg.errorCode === 'CODEX_UNSUPPORTED_PRESET_PROTOCOL'
+              ? trans('ccPreset.codexChatIncompatible')
+              : msg.message,
           });
         }
       }

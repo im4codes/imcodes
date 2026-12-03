@@ -37,6 +37,7 @@ import {
   resolveCrossSdkModels,
   resolveEffectiveCrossSdkPreset,
 } from './quick-sdk-model.js';
+import { formatCodexPresetError, isCodexUnsupportedPresetError } from './cc-preset-form.js';
 
 export interface QuickSdkSavedFields {
   type: string;
@@ -414,6 +415,9 @@ export function QuickSdkModelMenu({
         return;
       }
       if (response?.superseded || response?.ok === false) {
+        if (isCodexUnsupportedPresetError(response)) {
+          onSwitchError?.(t('ccPreset.codexChatIncompatible'));
+        }
         return;
       }
       const applied = response?.applied;
@@ -440,7 +444,7 @@ export function QuickSdkModelMenu({
       onAfterAction?.();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      onSwitchError?.(t('session.quickSwitch.switchFailed', { error: detail }));
+      onSwitchError?.(formatCodexPresetError(err, t, t('session.quickSwitch.switchFailed', { error: detail })));
     } finally {
       updateSwitching(false);
     }

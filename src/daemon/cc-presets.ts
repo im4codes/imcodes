@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
+  CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
   getCcPresetAvailableModelIds,
   getCcPresetEffectiveModel,
   hasCcPresetDiscoveryCredentials,
@@ -66,7 +67,7 @@ export class CcPresetDiscoveryStaleError extends Error {
 }
 
 export class CodexUnsupportedPresetProtocolError extends Error {
-  readonly code = 'CODEX_UNSUPPORTED_PRESET_PROTOCOL';
+  readonly code = CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE;
   constructor(presetName: string) {
     super(`Preset "${presetName}" uses OpenAI Compatible (/chat/completions), which is not supported by Codex. Choose an OpenAI Responses (/responses) or Anthropic Compatible preset instead.`);
     this.name = 'CodexUnsupportedPresetProtocolError';
@@ -978,7 +979,7 @@ function getDiscoveryCandidates(baseUrl: string, modelCatalogUrl?: string): stri
   if (normalizedCatalog) {
     candidates.add(normalizedCatalog);
   }
-  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  const trimmed = baseUrl.trim();
   if (!trimmed) return [...candidates];
   try {
     const parsed = new URL(trimmed);
@@ -997,13 +998,14 @@ function getDiscoveryCandidates(baseUrl: string, modelCatalogUrl?: string): stri
     }
     return [...candidates];
   } catch {
-    if (trimmed.endsWith('/models')) {
-      candidates.add(trimmed);
-    } else if (/\/v\d+(?:$|\/)/.test(trimmed)) {
-      candidates.add(`${trimmed}/models`);
+    const noTrailing = trimmed.replace(/\/+$/, '');
+    if (noTrailing.endsWith('/models')) {
+      candidates.add(noTrailing);
+    } else if (/\/v\d+(?:$|\/)/.test(noTrailing)) {
+      candidates.add(`${noTrailing}/models`);
     } else {
-      candidates.add(`${trimmed}/v1/models`);
-      candidates.add(`${trimmed}/models`);
+      candidates.add(`${noTrailing}/v1/models`);
+      candidates.add(`${noTrailing}/models`);
     }
     return [...candidates];
   }

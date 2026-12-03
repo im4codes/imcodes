@@ -29,7 +29,7 @@ export interface SessionRestartCommandAck {
 export type SessionRestartRelayResult =
   | { status: 'committed'; applied: AppliedSessionRestartState | null }
   | { status: 'superseded' }
-  | { status: 'rejected'; error: string }
+  | { status: 'rejected'; error: string; errorCode?: string }
   | { status: 'pending'; requestId: string; restartEpoch: number }
   | { status: 'legacy_sent' };
 

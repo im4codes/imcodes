@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_AVAILABILITY_MSG } from '@shared/agent-availability.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CC_PRESET_MSG, CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '@shared/cc-presets.js';
+import { ApiError } from '../src/api.js';
 import { TRANSPORT_MSG } from '@shared/transport-events.js';
 import type { UseQuickDataResult } from '../src/components/QuickInputPanel.js';
 
@@ -1453,6 +1454,52 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     await waitFor(() => {
       expect(document.body.querySelector('[role="alert"]')).toBeNull();
       expect(document.body.querySelector('[data-testid="quick-sdk-default-switch"]')).not.toBeNull();
+    });
+  });
+
+  it('maps daemon errorCode CODEX_UNSUPPORTED_PRESET_PROTOCOL to localized ccPreset.codexChatIncompatible when cached preset metadata is stale', async () => {
+    mockApi.patchSubSession.mockRejectedValueOnce(
+      new ApiError(422, JSON.stringify({
+        error: 'Preset "StalePreset" uses OpenAI Compatible (/chat/completions), which is not supported by Codex.',
+        errorCode: 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+      })),
+    );
+
+    const { container, ws } = renderSessionControls(
+      {
+        name: 'deck_sub_stale-1',
+        project: 'proj',
+        role: 'w1',
+        agentType: 'claude-code-sdk',
+        ccPreset: 'StalePreset',
+        activeModel: 'm1',
+      },
+      { subSessionId: 'stale-1' },
+    );
+    fireEvent.click(container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === CC_PRESET_MSG.LIST).at(-1)![0];
+    ws.emitMessage({
+      type: CC_PRESET_MSG.LIST_RESPONSE,
+      requestId: listReq.requestId,
+      presets: [
+        // Stale browser cache thinks StalePreset is compatible Anthropic, whereas daemon has updated it to chat
+        { name: 'StalePreset', authType: 'anthropic', env: { ANTHROPIC_BASE_URL: 'https://x.test', ANTHROPIC_MODEL: 'm1' }, availableModels: [{ id: 'm1' }] },
+      ],
+    });
+
+    fireEvent.click(document.body.querySelector('[data-sdk-id="codex-sdk"]') as HTMLButtonElement);
+    const switchBtn = await waitFor(() => {
+      const btn = document.body.querySelector('[data-testid="quick-sdk-default-switch"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+    fireEvent.click(switchBtn);
+
+    await waitFor(() => {
+      expect(mockApi.patchSubSession).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain('ccPreset.codexChatIncompatible');
+      expect(container.textContent).not.toContain('session.quickSwitch.switchFailed');
     });
   });
 });
