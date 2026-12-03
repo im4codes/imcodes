@@ -1206,9 +1206,7 @@ export class TransportQueueStore {
     delete parsed.providerText;
     delete parsed.messagePreamble;
     delete parsed.aliasAudit;
-    delete parsed[OWNER_MACHINE_AUTHORITY_FIELD];
-    delete parsed[SHARED_MACHINE_AUTHORITY_FIELD];
-    delete parsed[AUTHORITY_ISSUE_SEQ_FIELD];
+    this.stripRamAuthorityFields(parsed);
     parsed.text = text;
     if (replacement?.providerText != null) parsed.providerText = replacement.providerText;
     if (replacement?.aliasAudit) parsed.aliasAudit = replacement.aliasAudit;
@@ -1354,21 +1352,31 @@ export class TransportQueueStore {
     return raw;
   }
 
-  /** Projection-only policy change after a definitive native refusal. */
-  markAppendFallback(
-    sessionName: string, clientMessageId: string, reason: TransportAppendFallbackReason,
-    recipient: QueueRecipientIdentity | null = null,
+  private stripRamAuthorityFields(parsed: Record<string, unknown>): void {
+    delete parsed[OWNER_MACHINE_AUTHORITY_FIELD];
+    delete parsed[SHARED_MACHINE_AUTHORITY_FIELD];
+    delete parsed[AUTHORITY_ISSUE_SEQ_FIELD];
+  }
+
+  private updatePrivateDispatchPolicy(
+    sessionName: string,
+    clientMessageId: string,
+    recipient: QueueRecipientIdentity | null,
+    mutate: (parsed: Record<string, unknown>) => boolean,
   ): void {
     const gate = this.recipientPredicate(normalizeQueueRecipient(recipient));
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const material = this.readPrivateDispatchMaterial(sessionName, clientMessageId, recipient);
+      const row = this.db.prepare(`
+        SELECT material_json AS materialJson
+        FROM queue_private_material
+        WHERE session_name = ? AND client_message_id = ? AND ${gate.sql}
+      `).get(sessionName, clientMessageId, ...gate.params) as { materialJson?: string } | undefined;
+      const material = readString(row?.materialJson);
       const parsed = material ? JSON.parse(material) as Record<string, unknown> : undefined;
-      if (parsed && parsed.appendFallbackReason !== reason) {
-        parsed.appendFallbackReason = reason;
-        delete parsed[OWNER_MACHINE_AUTHORITY_FIELD];
-        delete parsed[SHARED_MACHINE_AUTHORITY_FIELD];
-        delete parsed[AUTHORITY_ISSUE_SEQ_FIELD];
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && mutate(parsed)) {
+        // Defense in depth: RAM-only authority JWTs and sequence counters must never reach SQLite disk.
+        this.stripRamAuthorityFields(parsed);
         this.db.prepare(`UPDATE queue_private_material SET material_json = ? WHERE session_name = ? AND client_message_id = ? AND ${gate.sql}`)
           .run(JSON.stringify(parsed), sessionName, clientMessageId, ...gate.params);
         this.bumpVersion(sessionName);
@@ -1378,6 +1386,18 @@ export class TransportQueueStore {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  /** Projection-only policy change after a definitive native refusal. */
+  markAppendFallback(
+    sessionName: string, clientMessageId: string, reason: TransportAppendFallbackReason,
+    recipient: QueueRecipientIdentity | null = null,
+  ): void {
+    this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
+      if (parsed.appendFallbackReason === reason) return false;
+      parsed.appendFallbackReason = reason;
+      return true;
+    });
   }
 
   /**
@@ -1390,24 +1410,15 @@ export class TransportQueueStore {
     clientMessageId: string,
     recipient: QueueRecipientIdentity | null = null,
   ): void {
-    const gate = this.recipientPredicate(normalizeQueueRecipient(recipient));
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const material = this.readPrivateDispatchMaterial(sessionName, clientMessageId, recipient);
-      const parsed = material ? JSON.parse(material) as Record<string, unknown> : undefined;
-      if (parsed && (parsed.askQuestionBlocked !== true || parsed.deliveryMode !== undefined || parsed.activeTurnDeliveryKind !== undefined)) {
-        parsed.askQuestionBlocked = true;
-        delete parsed.deliveryMode;
-        delete parsed.activeTurnDeliveryKind;
-        this.db.prepare(`UPDATE queue_private_material SET material_json = ? WHERE session_name = ? AND client_message_id = ? AND ${gate.sql}`)
-          .run(JSON.stringify(parsed), sessionName, clientMessageId, ...gate.params);
-        this.bumpVersion(sessionName);
+    this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
+      if (parsed.askQuestionBlocked === true && parsed.deliveryMode === undefined && parsed.activeTurnDeliveryKind === undefined) {
+        return false;
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+      parsed.askQuestionBlocked = true;
+      delete parsed.deliveryMode;
+      delete parsed.activeTurnDeliveryKind;
+      return true;
+    });
   }
 
   /**

@@ -1923,10 +1923,27 @@ describe('dropTaskPairEntries', () => {
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!).ownerMachineAuthority).toBe(ownerSentinel);
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!).sharedMachineAuthority).toBe(sharedSentinel);
 
-    // markAppendFallback keeps SQLite scrubbed.
+    // markAppendFallback and markAskQuestionDeferred keep SQLite scrubbed while keeping live RAM authorities readable.
     ramStore.markAppendFallback('launch-owner', 'msg-launch-owner', 'unsupported', recipient2);
-    const afterFallback = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-owner') as { material_json: string };
-    expect(afterFallback.material_json).not.toContain('ownerMachineAuthority');
+    ramStore.markAskQuestionDeferred('launch-owner', 'msg-launch-owner', recipient2);
+    ramStore.markAskQuestionDeferred('launch-part', 'msg-launch-part', recipient2);
+    const afterDeferredOwner = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-owner') as { material_json: string };
+    const afterDeferredPart = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-part') as { material_json: string };
+    expect(afterDeferredOwner.material_json).not.toContain('ownerMachineAuthority');
+    expect(afterDeferredOwner.material_json).not.toContain(ownerSentinel);
+    expect(afterDeferredPart.material_json).not.toContain('sharedMachineAuthority');
+    expect(afterDeferredPart.material_json).not.toContain(sharedSentinel);
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!)).toMatchObject({
+      ownerMachineAuthority: ownerSentinel,
+      askQuestionBlocked: true,
+    });
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!)).toMatchObject({
+      sharedMachineAuthority: sharedSentinel,
+      askQuestionBlocked: true,
+    });
+    ramStore.scrubAllMemoryAuthorities();
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!).ownerMachineAuthority).toBeUndefined();
+    expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!).sharedMachineAuthority).toBeUndefined();
     ramStore.close();
 
     // Seed legacy SQLite + WAL rows containing plaintext tokens (with secure_delete=OFF) and deleted freelist pages.
