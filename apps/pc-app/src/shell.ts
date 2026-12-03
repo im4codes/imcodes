@@ -286,10 +286,20 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
   };
 
+  const selectTrustedServer = async (origin: string): Promise<string> => {
+    localNodeControllerRef?.invalidateOriginContext();
+    try {
+      return await controller.selectServer(origin);
+    } finally {
+      localNodeControllerRef?.invalidateOriginContext();
+    }
+  };
+
   const loadWelcomeScreen = async (
     win: ShellWindowLike,
     extra?: Pick<WelcomeDataUrlOptions, 'initialUrl' | 'initialLabel' | 'errorMessage'>,
   ) => {
+    localNodeControllerRef?.invalidateOriginContext();
     controller.clearActiveOrigin();
     await win.loadURL(
       buildWelcomeDataUrl({
@@ -347,7 +357,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const loadWelcomeOrLastServer = async (win: ShellWindowLike) => {
     const lastOrigin = store.getLastOrigin();
     if (lastOrigin && store.trustedOrigins().has(lastOrigin)) {
-      await controller.selectServer(lastOrigin);
+      await selectTrustedServer(lastOrigin);
       return;
     }
     await loadWelcomeScreen(win);
@@ -367,14 +377,14 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     const input = await promptFn();
     if (!input) return;
     const saved = store.addServer(input.origin, input.label);
-    await controller.selectServer(saved.origin);
+    await selectTrustedServer(saved.origin);
     rebuildMenu();
     void win;
   };
 
   const handleSelectServer = async (origin: string): Promise<string> => {
     await ensureWindow();
-    const selected = await controller.selectServer(origin);
+    const selected = await selectTrustedServer(origin);
     rebuildMenu();
     return selected;
   };
@@ -403,7 +413,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (wasActive && mainWindow && !mainWindow.isDestroyed()) {
       const next = store.getLastOrigin();
       if (next && store.trustedOrigins().has(next)) {
-        await controller.selectServer(next);
+        await selectTrustedServer(next);
       } else {
         await loadWelcomeScreen(mainWindow);
       }
@@ -796,7 +806,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
               const label = detected?.origin === origin ? detected.label : undefined;
               store.addServer(origin, label);
             }
-            await controller.selectServer(origin);
+            await selectTrustedServer(origin);
             rebuildMenu();
           } catch (err) {
             const errorMessage = err instanceof Error ? err.message : String(err);
@@ -814,7 +824,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
           try {
             const origin = normalizeServerOrigin(rawUrl);
             store.addServer(origin, cleanLabel);
-            await controller.selectServer(origin);
+            await selectTrustedServer(origin);
             rebuildMenu();
           } catch (err) {
             const errorMessage = err instanceof Error ? err.message : String(err);
@@ -854,7 +864,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
       void authController.dispose('navigation');
       void tcpTunnelController.closeAll();
-      localNodeController.notifyChanged();
+      localNodeController.invalidateOriginContext();
       rebuildMenu();
     });
 

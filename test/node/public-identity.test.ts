@@ -9,11 +9,14 @@ import {
 import {
   defaultPublicIdentityCandidatePaths,
   defaultPublicIdentityPath,
+  hasPendingPublicIdentitySync,
   loadCredential,
   persistCredential,
   persistPublicIdentity,
   readPublicIdentity,
   removePublicIdentity,
+  syncPublicIdentityProjection,
+  clearPendingPublicIdentitySyncForTests,
 } from '../../src/node/enrollment.js';
 import {
   windowsPublicReadableDirAclCommands,
@@ -62,6 +65,7 @@ describe.skipIf(isWin)('public-identity persistence & credential isolation (POSI
   });
 
   afterEach(async () => {
+    clearPendingPublicIdentitySyncForTests();
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -142,6 +146,104 @@ describe.skipIf(isWin)('public-identity persistence & credential isolation (POSI
 
     await removePublicIdentity(oversized);
     await expect(lstat(oversized)).rejects.toThrow();
+  });
+
+  it('commits authoritative credential even when public-identity projection fails, and clears pending state on recovery', async () => {
+    const targetDir = join(dir, 'outside');
+    await writeFile(join(dir, 'outside-file'), 'placeholder');
+    await mkdtemp(join(dir, 'nested-'));
+    // Force symlink refusal on pubPath so persistCredential's best-effort projection rejects.
+    const symlinkTarget = join(dir, 'outside-file');
+    const nestedCred = join(dir, 'nested', 'credential.json');
+    const nestedPub = defaultPublicIdentityPath(nestedCred);
+    await persistCredential(
+      {
+        serverId: 'srv-initial',
+        token: 'tok-initial',
+        serverUrl: 'https://a.example',
+        nodeRole: NODE_ROLE.HOST,
+      },
+      nestedCred,
+    );
+    await symlink(symlinkTarget, nestedPub);
+
+    await persistCredential(
+      {
+        serverId: 'srv-ctrl',
+        token: 'tok-ctrl',
+        serverUrl: 'https://a.example',
+        nodeRole: NODE_ROLE.CONTROLLED,
+        nodeId: '1234567890',
+      },
+      nestedCred,
+    );
+
+    const committed = await loadCredential(nestedCred);
+    expect(committed).toMatchObject({ serverId: 'srv-ctrl', token: 'tok-ctrl', nodeId: '1234567890' });
+    expect(hasPendingPublicIdentitySync(nestedCred)).toBe(true);
+
+    await rm(nestedPub, { force: true });
+    const recovered = await syncPublicIdentityProjection(
+      { nodeId: '1234567890', serverUrl: 'https://a.example' },
+      nestedCred,
+    );
+    expect(recovered.ok).toBe(true);
+    expect(recovered.dirty).toBe(false);
+    expect(hasPendingPublicIdentitySync(nestedCred)).toBe(false);
+    expect(await readPublicIdentity(nestedPub)).toEqual({
+      version: 1,
+      nodeId: '1234567890',
+      serverUrl: 'https://a.example',
+    });
+  });
+
+  it('invalidates stale mirror identity on origin switch when mirror write fails and converges cleanly on retry', async () => {
+    const mirrorPath = join(dir, 'mirror', 'public-identity.json');
+    await syncPublicIdentityProjection(
+      { nodeId: '1111111111', serverUrl: 'https://old.example' },
+      credPath,
+      { mirrorPath },
+    );
+    expect(await readPublicIdentity(mirrorPath)).toEqual({
+      version: 1,
+      nodeId: '1111111111',
+      serverUrl: 'https://old.example',
+    });
+
+    const partial = await syncPublicIdentityProjection(
+      { nodeId: '2222222222', serverUrl: 'https://new.example' },
+      credPath,
+      {
+        mirrorPath,
+        writeTarget: async (targetPath, payload, dirMode, opts) => {
+          if (targetPath === mirrorPath) throw new Error('EACCES');
+          await persistPublicIdentity(payload, targetPath, dirMode, opts);
+        },
+      },
+    );
+    expect(partial.ok).toBe(false);
+    expect(partial.dirty).toBe(true);
+    expect(hasPendingPublicIdentitySync(credPath)).toBe(true);
+    expect(await readPublicIdentity(pubPath)).toEqual({
+      version: 1,
+      nodeId: '2222222222',
+      serverUrl: 'https://new.example',
+    });
+    expect(await readPublicIdentity(mirrorPath)).toBeNull();
+
+    const healed = await syncPublicIdentityProjection(
+      { nodeId: '2222222222', serverUrl: 'https://new.example' },
+      credPath,
+      { mirrorPath },
+    );
+    expect(healed.ok).toBe(true);
+    expect(healed.dirty).toBe(false);
+    expect(hasPendingPublicIdentitySync(credPath)).toBe(false);
+    expect(await readPublicIdentity(mirrorPath)).toEqual({
+      version: 1,
+      nodeId: '2222222222',
+      serverUrl: 'https://new.example',
+    });
   });
 });
 

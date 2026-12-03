@@ -92,6 +92,7 @@
     "this_computer_agent_node": "This Computer · Agent Node",
     "enable_this_computer": "Enable control for this computer",
     "enabling": "Enabling…",
+    "waiting_online": "Installed; waiting for this computer to come online…",
     "different_server": "Local node linked to another server ({{origin}})",
     "unsupported_platform": "One-click setup unavailable on this platform",
     "pure_daemon_hint": "Agent host (no remote desktop)",
@@ -108,7 +109,8 @@
       "admin_required": "Administrator privileges are required to install.",
       "elevation_declined": "Administrator authorization was canceled.",
       "install_failed": "Installation failed. Try again or install manually.",
-      "in_flight": "Installation is already in progress."
+      "in_flight": "Installation is already in progress.",
+      "online_timeout": "Installed, but this computer did not come online in time. Select it once it appears."
     }
   },
   "common": {

@@ -3537,6 +3537,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const isPcAppRuntime = Boolean(pcAppLocalNodeBridge);
   const [localNodeStatus, setLocalNodeStatus] = useState<PcAppLocalNodeStatus | null>(null);
   const [localNodeInstallError, setLocalNodeInstallError] = useState<string | null>(null);
+  const [pendingLocalNodeActivation, setPendingLocalNodeActivation] = useState<{
+    mode: 'target' | 'inline';
+    sessionKey: string | null;
+    origin: string;
+    serverId: string | null;
+    nodeId: string | null;
+    localBoundServerId: string | null;
+    deadlineAt: number;
+  } | null>(null);
   const currentTaskPairReferences = () => {
     const snapshot = (window as Window & { __imcodesTaskPairSnapshot?: { serverId?: string } }).__imcodesTaskPairSnapshot;
     return snapshot?.serverId && snapshot.serverId !== serverId ? [] : openTaskPairReferences(snapshot);
@@ -4170,7 +4179,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       });
     }
   }, [liveSelectedTargetMachine, machineLoaded, selectedTargetMachineRaw, targetMachineSessionKey]);
-  const setCurrentTargetMachine = useCallback((next: { nodeId: string; displayName: string } | null) => {
+  const applyTargetMachineSelection = useCallback((next: { nodeId: string; displayName: string } | null) => {
     if (!targetMachineSessionKey) return;
     setTargetMachineSelections((prev) => {
       const copy = { ...prev };
@@ -4179,6 +4188,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return copy;
     });
   }, [targetMachineSessionKey]);
+  const setCurrentTargetMachine = useCallback((next: { nodeId: string; displayName: string } | null) => {
+    setPendingLocalNodeActivation(null);
+    setLocalNodeInstallError(null);
+    applyTargetMachineSelection(next);
+  }, [applyTargetMachineSelection]);
+  const currentWindowOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const latestTargetContextRef = useRef({
+    sessionKey: targetMachineSessionKey,
+    origin: currentWindowOrigin,
+    serverId: serverId ?? null,
+  });
+  latestTargetContextRef.current = {
+    sessionKey: targetMachineSessionKey,
+    origin: currentWindowOrigin,
+    serverId: serverId ?? null,
+  };
 
   const resolvedAgentServerName = useMemo(() => {
     const direct = serverName?.trim();
@@ -4236,14 +4261,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     },
     [inlineMachinePinned.pinnedServerIds, machineGroupFiltered, machineQuery],
   );
+  const inlinePinnedCount = inlineMachinePinned.pinned.length;
+  const totalInlineMachineItems = inlinePinnedCount + visibleMachines.length;
+  const inlineMachineSelectableIndices = useMemo(() => {
+    const indices: number[] = [];
+    inlineMachinePinned.pinned.forEach((entry, idx) => {
+      const isMerged = entry.kind === 'this_computer_agent_node';
+      const isAgent = entry.kind === 'agent_node';
+      if (entry.nodeId || ((isAgent || isMerged) && entry.agentServerName) || (entry.kind === 'this_computer' && entry.needsInstall)) {
+        indices.push(idx);
+      }
+    });
+    visibleMachines.forEach((_, idx) => {
+      indices.push(inlinePinnedCount + idx);
+    });
+    return indices;
+  }, [inlineMachinePinned.pinned, inlinePinnedCount, visibleMachines]);
   const {
     activeIndex: activeMachineIndex,
     handleNavigationKey: handleMachineNavigationKey,
   } = useListboxNavigation({
     activeIndex: machineHighlightIdx,
     containerRef: machinePickerRef,
-    itemCount: visibleMachines.length,
+    itemCount: totalInlineMachineItems,
     open: machinePickerOpen,
+    selectableIndices: inlineMachineSelectableIndices,
     setActiveIndex: setMachineHighlightIdx,
   });
   const publishComposerText = useCallback((text: string) => {
@@ -6104,6 +6146,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
+    setPendingLocalNodeActivation(null);
     insertMachineMarkerAtCaret(nodeId, displayName);
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
@@ -6119,6 +6162,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
+    setPendingLocalNodeActivation(null);
     insertPlainTextAtCaret(t('target_machine.agent_host_insert', { name: agentHostName }));
     const nextText = el ? readComposerElementText(el) : '';
     setHasText(!!nextText.trim());
@@ -6137,9 +6181,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const handleEnableThisComputer = useCallback(async (mode: 'target' | 'inline') => {
     if (!pcAppLocalNodeBridge?.installThisComputer) return;
+    const initiated = {
+      sessionKey: targetMachineSessionKey,
+      origin: typeof window !== 'undefined' ? window.location.origin : '',
+      serverId: serverId ?? null,
+    };
+    setPendingLocalNodeActivation(null);
     setLocalNodeInstallError(null);
     try {
       const res = await pcAppLocalNodeBridge.installThisComputer();
+      const afterInstall = latestTargetContextRef.current;
+      if (
+        afterInstall.sessionKey !== initiated.sessionKey
+        || afterInstall.origin !== initiated.origin
+        || afterInstall.serverId !== initiated.serverId
+      ) {
+        return;
+      }
       if (!res.ok) {
         setLocalNodeInstallError(t(`target_machine.error.${res.errorCode}`));
         refreshLocalNodeStatus();
@@ -6147,25 +6205,152 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       refreshLocalNodeStatus();
       const refreshed = await refetchMachines();
+      const afterRefetch = latestTargetContextRef.current;
+      if (
+        afterRefetch.sessionKey !== initiated.sessionKey
+        || afterRefetch.origin !== initiated.origin
+        || afterRefetch.serverId !== initiated.serverId
+      ) {
+        return;
+      }
       const list = refreshed ?? machineAll;
       const matched = (res.nodeId ? list.find((m) => m.nodeId === res.nodeId) : undefined)
         ?? (res.localBoundServerId ? list.find((m) => m.hostServerId === res.localBoundServerId) : undefined);
-      const resolvedNodeId = matched?.nodeId ?? res.nodeId;
-      const resolvedName = matched?.displayName ?? t('target_machine.this_computer');
-      if (resolvedNodeId) {
+      if (matched?.nodeId && matched.online === true) {
         if (mode === 'target') {
-          setCurrentTargetMachine({ nodeId: resolvedNodeId, displayName: resolvedName });
+          applyTargetMachineSelection({ nodeId: matched.nodeId, displayName: matched.displayName });
           setTargetMachineOpen(false);
         } else {
           setMachinePickerOpen(false);
           setMachineQuery('');
-          insertMachineMarker(resolvedNodeId, resolvedName);
+          insertMachineMarker(matched.nodeId, matched.displayName);
         }
+        return;
       }
+      setPendingLocalNodeActivation({
+        mode,
+        sessionKey: initiated.sessionKey,
+        origin: initiated.origin,
+        serverId: initiated.serverId,
+        nodeId: res.nodeId ?? matched?.nodeId ?? null,
+        localBoundServerId: res.localBoundServerId ?? null,
+        deadlineAt: Date.now() + 45_000,
+      });
     } catch {
       setLocalNodeInstallError(t('target_machine.error.install_failed'));
     }
-  }, [insertMachineMarker, machineAll, pcAppLocalNodeBridge, refetchMachines, refreshLocalNodeStatus, setCurrentTargetMachine, t]);
+  }, [applyTargetMachineSelection, insertMachineMarker, machineAll, pcAppLocalNodeBridge, refetchMachines, refreshLocalNodeStatus, serverId, t, targetMachineSessionKey]);
+
+  useEffect(() => {
+    if (!pendingLocalNodeActivation) return;
+    if (
+      pendingLocalNodeActivation.sessionKey !== targetMachineSessionKey
+      || pendingLocalNodeActivation.origin !== currentWindowOrigin
+      || pendingLocalNodeActivation.serverId !== (serverId ?? null)
+    ) {
+      setPendingLocalNodeActivation(null);
+      return;
+    }
+    const targetNodeId = pendingLocalNodeActivation.nodeId ?? localNodeStatus?.nodeId ?? null;
+    const targetBoundServerId = pendingLocalNodeActivation.localBoundServerId ?? localNodeStatus?.localBoundServerId ?? null;
+    const matched = (targetNodeId ? machineAll.find((m) => m.nodeId === targetNodeId) : undefined)
+      ?? (targetBoundServerId ? machineAll.find((m) => m.hostServerId === targetBoundServerId) : undefined);
+    if (matched?.nodeId && matched.online === true) {
+      const completedMode = pendingLocalNodeActivation.mode;
+      setPendingLocalNodeActivation(null);
+      if (completedMode === 'target') {
+        applyTargetMachineSelection({ nodeId: matched.nodeId, displayName: matched.displayName });
+        setTargetMachineOpen(false);
+      } else {
+        setMachinePickerOpen(false);
+        setMachineQuery('');
+        insertMachineMarker(matched.nodeId, matched.displayName);
+      }
+      return;
+    }
+    if (Date.now() >= pendingLocalNodeActivation.deadlineAt) {
+      setPendingLocalNodeActivation(null);
+      setLocalNodeInstallError(t('target_machine.error.online_timeout'));
+      return;
+    }
+    const pendingSnapshot = pendingLocalNodeActivation;
+    const timer = window.setInterval(() => {
+      if (Date.now() >= pendingSnapshot.deadlineAt) {
+        setPendingLocalNodeActivation(null);
+        setLocalNodeInstallError(t('target_machine.error.online_timeout'));
+        return;
+      }
+      refreshLocalNodeStatus();
+      void refetchMachines().then((nextList) => {
+        if (!nextList) return;
+        const ctx = latestTargetContextRef.current;
+        if (
+          ctx.sessionKey !== pendingSnapshot.sessionKey
+          || ctx.origin !== pendingSnapshot.origin
+          || ctx.serverId !== pendingSnapshot.serverId
+        ) {
+          setPendingLocalNodeActivation(null);
+          return;
+        }
+        const pollNodeId = pendingSnapshot.nodeId ?? localNodeStatus?.nodeId ?? null;
+        const pollBoundServerId = pendingSnapshot.localBoundServerId ?? localNodeStatus?.localBoundServerId ?? null;
+        const onlineMatch = (pollNodeId ? nextList.find((m) => m.nodeId === pollNodeId) : undefined)
+          ?? (pollBoundServerId ? nextList.find((m) => m.hostServerId === pollBoundServerId) : undefined);
+        if (onlineMatch?.nodeId && onlineMatch.online === true) {
+          setPendingLocalNodeActivation(null);
+          if (pendingSnapshot.mode === 'target') {
+            applyTargetMachineSelection({ nodeId: onlineMatch.nodeId, displayName: onlineMatch.displayName });
+            setTargetMachineOpen(false);
+          } else {
+            setMachinePickerOpen(false);
+            setMachineQuery('');
+            insertMachineMarker(onlineMatch.nodeId, onlineMatch.displayName);
+          }
+        }
+      }).catch(() => {});
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [
+    applyTargetMachineSelection,
+    currentWindowOrigin,
+    insertMachineMarker,
+    localNodeStatus?.localBoundServerId,
+    localNodeStatus?.nodeId,
+    machineAll,
+    pendingLocalNodeActivation,
+    refetchMachines,
+    refreshLocalNodeStatus,
+    serverId,
+    t,
+    targetMachineSessionKey,
+  ]);
+
+  const activateInlinePinnedEntry = useCallback((entry: PinnedMachineEntry): boolean => {
+    const isMerged = entry.kind === 'this_computer_agent_node';
+    const isAgent = entry.kind === 'agent_node';
+    const label = entry.kind === 'this_computer'
+      ? t('target_machine.this_computer')
+      : isMerged
+        ? t('target_machine.this_computer_agent_node')
+        : t('target_machine.agent_node');
+    if (entry.nodeId) {
+      setMachinePickerOpen(false);
+      setMachineQuery('');
+      insertMachineMarker(entry.nodeId, entry.displayName || label);
+      return true;
+    }
+    if ((isAgent || isMerged) && entry.agentServerName) {
+      setMachinePickerOpen(false);
+      setMachineQuery('');
+      insertAgentHostLabel(entry.agentServerName);
+      return true;
+    }
+    if (entry.kind === 'this_computer' && entry.needsInstall) {
+      void handleEnableThisComputer('inline');
+      return true;
+    }
+    return false;
+  }, [handleEnableThisComputer, insertAgentHostLabel, insertMachineMarker, t]);
 
   const toComposerReference = useCallback((path: string) => {
     const cwd = activeSession?.projectDir;
@@ -9841,14 +10026,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // When the inline `^` machine picker is open, it owns Enter/Tab/Arrow/Escape,
     // mirroring the alias picker. Online state never changes selectability.
     if (machinePickerOpen) {
-      const count = visibleMachines.length;
+      const selectableCount = inlineMachineSelectableIndices.length;
       if (handleMachineNavigationKey(e)) return;
       if (machineGroups.length > 0 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
         e.preventDefault();
         e.stopPropagation();
         const delta = e.key === 'ArrowLeft' ? -1 : 1;
-        setMachineGroup(stepMachineGroupTab(machineAll, activeMachineGroup, delta));
-        setMachineHighlightIdx(0);
+        const nextGroup = stepMachineGroupTab(machineAll, activeMachineGroup, delta);
+        const nextGroupVisibleCount = filterMachines(
+          machinesInGroup(machineAll, nextGroup),
+          machineQuery,
+        ).filter((m) => !inlineMachinePinned.pinnedServerIds.has(m.serverId)).length;
+        setMachineGroup(nextGroup);
+        setMachineHighlightIdx(nextGroupVisibleCount > 0 ? inlinePinnedCount : 0);
         return;
       }
       if (e.key === 'Escape') {
@@ -9858,15 +10048,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setMachineQuery('');
         return;
       }
-      if ((e.key === 'Tab' || e.key === 'Enter') && count > 0) {
+      if ((e.key === 'Tab' || e.key === 'Enter') && selectableCount > 0 && inlineMachineSelectableIndices.includes(activeMachineIndex)) {
         e.preventDefault();
         e.stopPropagation();
-        const chosen = visibleMachines[activeMachineIndex];
-        setMachinePickerOpen(false);
-        setMachineQuery('');
         machineJustClosedRef.current = true;
         setTimeout(() => { machineJustClosedRef.current = false; }, 150);
-        if (chosen?.nodeId) insertMachineMarker(chosen.nodeId, chosen.displayName);
+        if (activeMachineIndex < inlinePinnedCount) {
+          const pinnedEntry = inlineMachinePinned.pinned[activeMachineIndex];
+          if (pinnedEntry) activateInlinePinnedEntry(pinnedEntry);
+        } else {
+          const chosen = visibleMachines[activeMachineIndex - inlinePinnedCount];
+          setMachinePickerOpen(false);
+          setMachineQuery('');
+          if (chosen?.nodeId) insertMachineMarker(chosen.nodeId, chosen.displayName);
+        }
         return;
       }
     }
@@ -11675,7 +11870,255 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       )}
       {/* Header control row — compact mode keeps meta controls and the
           queue-aware transport Stop, but hides terminal shortcuts. */}
-      {!hideShortcuts && (!compact || showCompactMetaControls || isTransport) && <div class="shortcuts-row">
+      {!hideShortcuts && (!compact || showCompactMetaControls || isTransport) && (() => {
+        const targetMachineControl = !isShellLike ? (
+          <>
+            <div class="shortcuts-target-machine" ref={targetMachineRef}>
+              <button
+                ref={targetMachineButtonRef}
+                type="button"
+                class={`shortcut-btn shortcut-btn-target-machine${liveSelectedTargetMachine ? ' is-locked' : ''}`}
+                data-testid="target-machine-btn"
+                aria-haspopup="menu"
+                aria-expanded={targetMachineOpen}
+                disabled={disabled}
+                title={liveSelectedTargetMachine
+                  ? `${t('target_machine.menu_title')}: ${liveSelectedTargetMachine.displayName}`
+                  : t('target_machine.button_title')}
+                aria-label={liveSelectedTargetMachine
+                  ? `${t('target_machine.menu_title')}: ${liveSelectedTargetMachine.displayName}`
+                  : t('target_machine.button_title')}
+                onClick={() => {
+                  setTargetMachineOpen((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setLocalNodeInstallError(null);
+                      void refetchMachines();
+                      refreshLocalNodeStatus();
+                    }
+                    return next;
+                  });
+                }}
+              >
+                <span class="shortcut-btn-target-machine-icon" aria-hidden="true">
+                  {liveSelectedTargetMachine ? '💻' : '🤖'}
+                </span>
+                <span class="shortcut-btn-target-machine-label">
+                  {liveSelectedTargetMachine ? liveSelectedTargetMachine.displayName : t('target_machine.agent_badge')}
+                </span>
+                <span class="shortcut-btn-auto-caret" aria-hidden="true">▾</span>
+              </button>
+              {liveSelectedTargetMachine && (
+                <button
+                  type="button"
+                  class="shortcut-btn-target-machine-clear"
+                  data-testid="target-machine-reset"
+                  title={t('target_machine.reset_to_agent')}
+                  aria-label={t('target_machine.reset_to_agent')}
+                  onClick={() => setCurrentTargetMachine(null)}
+                >×</button>
+              )}
+            </div>
+            {targetMachineOpen && typeof document !== 'undefined' && createPortal(
+              <div
+                ref={targetMachineDropdownRef}
+                class="menu-dropdown target-machine-dropdown"
+                role="menu"
+                data-testid="target-machine-menu"
+                aria-label={t('target_machine.menu_title')}
+                style={targetMachineDropdownStyle}
+              >
+                <div class="target-machine-menu-header">{t('target_machine.menu_title')}</div>
+                {targetMenuPinned.pinned.length > 0 && (
+                  <div class="controls-machine-pinned">
+                    {targetMenuPinned.pinned.map((entry) => {
+                      const isMerged = entry.kind === 'this_computer_agent_node';
+                      const isAgent = entry.kind === 'agent_node';
+                      const isSelected = isAgent || isMerged
+                        ? liveSelectedTargetMachine === null
+                        : Boolean(entry.nodeId && liveSelectedTargetMachine?.nodeId === entry.nodeId);
+                      const rowLabel = entry.kind === 'this_computer'
+                        ? t('target_machine.this_computer')
+                        : isMerged
+                          ? t('target_machine.this_computer_agent_node')
+                          : t('target_machine.agent_node');
+                      const subLabel = entry.boundToDifferentServer
+                        ? t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
+                        : entry.unsupportedPlatform
+                          ? t('target_machine.unsupported_platform')
+                          : entry.machine
+                            ? `${entry.machine.displayName} · ${entry.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}`
+                            : entry.nodeId
+                              ? entry.nodeId
+                              : (isAgent || isMerged)
+                                ? (entry.agentServerName ? `${entry.agentServerName} · ${t('target_machine.pure_daemon_hint')}` : t('target_machine.pure_daemon_hint'))
+                                : null;
+                      const canSelect = isAgent || isMerged || Boolean(entry.nodeId);
+                      const rdMachine = entry.machine && canOpenRemoteDesktopMachine(entry.machine) ? entry.machine : null;
+                      return (
+                        <div key={entry.kind} class="target-machine-row-wrap">
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            class={`menu-item target-machine-row${isSelected ? ' menu-item-active' : ''}`}
+                            data-testid={`target-machine-pinned-${entry.kind}`}
+                            disabled={!canSelect && !entry.needsInstall}
+                            onClick={() => {
+                              if (isAgent || isMerged) {
+                                setCurrentTargetMachine(null);
+                                setTargetMachineOpen(false);
+                              } else if (entry.nodeId) {
+                                setCurrentTargetMachine({
+                                  nodeId: entry.nodeId,
+                                  displayName: entry.displayName || rowLabel,
+                                });
+                                setTargetMachineOpen(false);
+                              } else if (entry.needsInstall) {
+                                void handleEnableThisComputer('target');
+                              }
+                            }}
+                          >
+                            <span class="target-machine-row-main">
+                              <span class="target-machine-row-title">
+                                <span aria-hidden="true">{entry.kind === 'this_computer' ? '💻 ' : isMerged ? '💻 · 🤖 ' : '🤖 '}</span>
+                                <span>{rowLabel}</span>
+                                {entry.online !== null && (
+                                  <span
+                                    class="target-machine-status-dot"
+                                    style={{ background: entry.online ? '#22c55e' : '#64748b' }}
+                                    title={entry.online ? t('machine.online') : t('machine.offline')}
+                                  />
+                                )}
+                              </span>
+                              {subLabel && <span class="target-machine-row-sub">{subLabel}</span>}
+                              {!isMerged && entry.needsInstall && (
+                                <span class="target-machine-install-cta">
+                                  {localNodeStatus?.installing
+                                    ? t('target_machine.enabling')
+                                    : pendingLocalNodeActivation
+                                      ? t('target_machine.waiting_online')
+                                      : t('target_machine.enable_this_computer')}
+                                </span>
+                              )}
+                            </span>
+                            <span class="target-machine-row-check" aria-hidden="true">{isSelected ? '✓' : ''}</span>
+                          </button>
+                          {isMerged && entry.needsInstall && (
+                            <button
+                              type="button"
+                              class="target-machine-inline-install-btn"
+                              data-testid="target-machine-enable-this-computer"
+                              disabled={Boolean(localNodeStatus?.installing || pendingLocalNodeActivation)}
+                              onClick={() => { void handleEnableThisComputer('target'); }}
+                            >
+                              {localNodeStatus?.installing
+                                ? t('target_machine.enabling')
+                                : pendingLocalNodeActivation
+                                  ? t('target_machine.waiting_online')
+                                  : t('target_machine.enable_this_computer')}
+                            </button>
+                          )}
+                          {rdMachine && (
+                            <button
+                              type="button"
+                              class="target-machine-rd-btn"
+                              title={t('target_machine.open_remote_desktop')}
+                              aria-label={`${t('target_machine.open_remote_desktop')}: ${rdMachine.displayName}`}
+                              onClick={() => {
+                                setTargetMachineOpen(false);
+                                handleOpenMachineRemoteDesktop(rdMachine);
+                              }}
+                            >🖥</button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {pendingLocalNodeActivation && (
+                      <div class="target-machine-install-status" role="status" data-testid="target-machine-waiting-online">
+                        {t('target_machine.waiting_online')}
+                      </div>
+                    )}
+                    {localNodeInstallError && (
+                      <div class="target-machine-install-error" role="alert">{localNodeInstallError}</div>
+                    )}
+                  </div>
+                )}
+                {machineGroups.length > 0 && (
+                  <div class="controlled-nodes-group-filter controls-machine-group-filter" role="tablist" aria-label={t('controlled_nodes.group_filter_label')}>
+                    <MachineGroupTabs
+                      machines={machineAll}
+                      group={activeMachineGroup}
+                      onSelect={(nextGroup) => setMachineGroup(nextGroup)}
+                      testIdPrefix="target-machine-group"
+                    />
+                  </div>
+                )}
+                {targetMenuMachines.length > 0 ? (
+                  <>
+                    <div class="target-machine-section-label">{t('target_machine.other_machines')}</div>
+                    {targetMenuMachines.map((m) => {
+                      const isSelected = Boolean(m.nodeId && liveSelectedTargetMachine?.nodeId === m.nodeId);
+                      const rdMachine = canOpenRemoteDesktopMachine(m) ? m : null;
+                      return (
+                        <div key={m.serverId} class="target-machine-row-wrap">
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            class={`menu-item target-machine-row${isSelected ? ' menu-item-active' : ''}`}
+                            data-target-machine-node-id={m.nodeId}
+                            disabled={!m.nodeId}
+                            onClick={() => {
+                              if (!m.nodeId) return;
+                              setCurrentTargetMachine({ nodeId: m.nodeId, displayName: m.displayName });
+                              setTargetMachineOpen(false);
+                            }}
+                          >
+                            <span class="target-machine-row-main">
+                              <span class="target-machine-row-title">
+                                <span
+                                  class="target-machine-status-dot"
+                                  style={{ background: m.online ? '#22c55e' : '#64748b' }}
+                                  title={m.online ? t('machine.online') : t('machine.offline')}
+                                />
+                                <span>{m.displayName}</span>
+                              </span>
+                              <span class="target-machine-row-sub">
+                                {m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}{!m.online ? ` · ${t('machine.offline')}` : ''}
+                              </span>
+                            </span>
+                            <span class="target-machine-row-check" aria-hidden="true">{isSelected ? '✓' : ''}</span>
+                          </button>
+                          {rdMachine && (
+                            <button
+                              type="button"
+                              class="target-machine-rd-btn"
+                              title={t('target_machine.open_remote_desktop')}
+                              aria-label={`${t('target_machine.open_remote_desktop')}: ${rdMachine.displayName}`}
+                              onClick={() => {
+                                setTargetMachineOpen(false);
+                                handleOpenMachineRemoteDesktop(rdMachine);
+                              }}
+                            >🖥</button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </>
+                ) : (
+                  machineAll.length === 0 && targetMenuPinned.pinned.length === 0 && (
+                    <div class="target-machine-empty">{t('machine.empty')}</div>
+                  )
+                )}
+              </div>,
+              (document.fullscreenElement && targetMachineRef.current && document.fullscreenElement.contains(targetMachineRef.current))
+                ? document.fullscreenElement
+                : document.body,
+            )}
+          </>
+        ) : null;
+        return (<div class="shortcuts-row">
         {(!compact || isTransport) && <div class={`shortcuts${isTransport ? ' shortcuts-transport' : ''}`}>
           {/* Quick input trigger — shown here (before Esc) when shell terminal hides input row */}
           {isShellLike && (
@@ -11748,240 +12191,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               </button>
             );
           })}
-          {/* Target Machine selector — directly right of Stop button on transport,
-              and beside terminal shortcuts on terminal sessions (omitted for shell/script). */}
-          {!isShellLike && (
-          <div class="shortcuts-target-machine" ref={targetMachineRef}>
-            <button
-              ref={targetMachineButtonRef}
-              type="button"
-              class={`shortcut-btn shortcut-btn-target-machine${liveSelectedTargetMachine ? ' is-locked' : ''}`}
-              data-testid="target-machine-btn"
-              aria-haspopup="menu"
-              aria-expanded={targetMachineOpen}
-              disabled={disabled}
-              title={liveSelectedTargetMachine
-                ? `${t('target_machine.menu_title')}: ${liveSelectedTargetMachine.displayName}`
-                : t('target_machine.button_title')}
-              aria-label={liveSelectedTargetMachine
-                ? `${t('target_machine.menu_title')}: ${liveSelectedTargetMachine.displayName}`
-                : t('target_machine.button_title')}
-              onClick={() => {
-                setTargetMachineOpen((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    setLocalNodeInstallError(null);
-                    void refetchMachines();
-                    refreshLocalNodeStatus();
-                  }
-                  return next;
-                });
-              }}
-            >
-              <span class="shortcut-btn-target-machine-icon" aria-hidden="true">
-                {liveSelectedTargetMachine ? '💻' : '🤖'}
-              </span>
-              <span class="shortcut-btn-target-machine-label">
-                {liveSelectedTargetMachine ? liveSelectedTargetMachine.displayName : t('target_machine.agent_badge')}
-              </span>
-              <span class="shortcut-btn-auto-caret" aria-hidden="true">▾</span>
-            </button>
-            {liveSelectedTargetMachine && (
-              <button
-                type="button"
-                class="shortcut-btn-target-machine-clear"
-                data-testid="target-machine-reset"
-                title={t('target_machine.reset_to_agent')}
-                aria-label={t('target_machine.reset_to_agent')}
-                onClick={() => setCurrentTargetMachine(null)}
-              >×</button>
-            )}
-          </div>
-          )}
-          {!isShellLike && targetMachineOpen && typeof document !== 'undefined' && createPortal(
-            <div
-              ref={targetMachineDropdownRef}
-              class="menu-dropdown target-machine-dropdown"
-              role="menu"
-              data-testid="target-machine-menu"
-              aria-label={t('target_machine.menu_title')}
-              style={targetMachineDropdownStyle}
-            >
-              <div class="target-machine-menu-header">{t('target_machine.menu_title')}</div>
-              {targetMenuPinned.pinned.length > 0 && (
-                <div class="controls-machine-pinned">
-                  {targetMenuPinned.pinned.map((entry) => {
-                    const isMerged = entry.kind === 'this_computer_agent_node';
-                    const isAgent = entry.kind === 'agent_node';
-                    const isSelected = isAgent || isMerged
-                      ? liveSelectedTargetMachine === null
-                      : Boolean(entry.nodeId && liveSelectedTargetMachine?.nodeId === entry.nodeId);
-                    const rowLabel = entry.kind === 'this_computer'
-                      ? t('target_machine.this_computer')
-                      : isMerged
-                        ? t('target_machine.this_computer_agent_node')
-                        : t('target_machine.agent_node');
-                    const subLabel = entry.boundToDifferentServer
-                      ? t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
-                      : entry.unsupportedPlatform
-                        ? t('target_machine.unsupported_platform')
-                        : entry.machine
-                          ? `${entry.machine.displayName} · ${entry.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}`
-                          : entry.nodeId
-                            ? entry.nodeId
-                            : (isAgent || isMerged)
-                              ? (entry.agentServerName ? `${entry.agentServerName} · ${t('target_machine.pure_daemon_hint')}` : t('target_machine.pure_daemon_hint'))
-                              : null;
-                    const canSelect = isAgent || isMerged || Boolean(entry.nodeId);
-                    const rdMachine = entry.machine && canOpenRemoteDesktopMachine(entry.machine) ? entry.machine : null;
-                    return (
-                      <div key={entry.kind} class="target-machine-row-wrap">
-                        <button
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={isSelected}
-                          class={`menu-item target-machine-row${isSelected ? ' menu-item-active' : ''}`}
-                          data-testid={`target-machine-pinned-${entry.kind}`}
-                          disabled={!canSelect && !entry.needsInstall}
-                          onClick={() => {
-                            if (isAgent || isMerged) {
-                              setCurrentTargetMachine(null);
-                              setTargetMachineOpen(false);
-                            } else if (entry.nodeId) {
-                              setCurrentTargetMachine({
-                                nodeId: entry.nodeId,
-                                displayName: entry.displayName || rowLabel,
-                              });
-                              setTargetMachineOpen(false);
-                            } else if (entry.needsInstall) {
-                              void handleEnableThisComputer('target');
-                            }
-                          }}
-                        >
-                          <span class="target-machine-row-main">
-                            <span class="target-machine-row-title">
-                              <span aria-hidden="true">{entry.kind === 'this_computer' ? '💻 ' : isMerged ? '💻 · 🤖 ' : '🤖 '}</span>
-                              <span>{rowLabel}</span>
-                              {entry.online !== null && (
-                                <span
-                                  class="target-machine-status-dot"
-                                  style={{ background: entry.online ? '#22c55e' : '#64748b' }}
-                                  title={entry.online ? t('machine.online') : t('machine.offline')}
-                                />
-                              )}
-                            </span>
-                            {subLabel && <span class="target-machine-row-sub">{subLabel}</span>}
-                            {!isMerged && entry.needsInstall && (
-                              <span class="target-machine-install-cta">
-                                {localNodeStatus?.installing ? t('target_machine.enabling') : t('target_machine.enable_this_computer')}
-                              </span>
-                            )}
-                          </span>
-                          <span class="target-machine-row-check" aria-hidden="true">{isSelected ? '✓' : ''}</span>
-                        </button>
-                        {isMerged && entry.needsInstall && (
-                          <button
-                            type="button"
-                            class="target-machine-inline-install-btn"
-                            data-testid="target-machine-enable-this-computer"
-                            disabled={Boolean(localNodeStatus?.installing)}
-                            onClick={() => { void handleEnableThisComputer('target'); }}
-                          >
-                            {localNodeStatus?.installing ? t('target_machine.enabling') : t('target_machine.enable_this_computer')}
-                          </button>
-                        )}
-                        {rdMachine && (
-                          <button
-                            type="button"
-                            class="target-machine-rd-btn"
-                            title={t('target_machine.open_remote_desktop')}
-                            aria-label={`${t('target_machine.open_remote_desktop')}: ${rdMachine.displayName}`}
-                            onClick={() => {
-                              setTargetMachineOpen(false);
-                              handleOpenMachineRemoteDesktop(rdMachine);
-                            }}
-                          >🖥</button>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {localNodeInstallError && (
-                    <div class="target-machine-install-error" role="alert">{localNodeInstallError}</div>
-                  )}
-                </div>
-              )}
-              {machineGroups.length > 0 && (
-                <div class="controlled-nodes-group-filter controls-machine-group-filter" role="tablist" aria-label={t('controlled_nodes.group_filter_label')}>
-                  <MachineGroupTabs
-                    machines={machineAll}
-                    group={activeMachineGroup}
-                    onSelect={(nextGroup) => setMachineGroup(nextGroup)}
-                    testIdPrefix="target-machine-group"
-                  />
-                </div>
-              )}
-              {targetMenuMachines.length > 0 ? (
-                <>
-                  <div class="target-machine-section-label">{t('target_machine.other_machines')}</div>
-                  {targetMenuMachines.map((m) => {
-                    const isSelected = Boolean(m.nodeId && liveSelectedTargetMachine?.nodeId === m.nodeId);
-                    const rdMachine = canOpenRemoteDesktopMachine(m) ? m : null;
-                    return (
-                      <div key={m.serverId} class="target-machine-row-wrap">
-                        <button
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={isSelected}
-                          class={`menu-item target-machine-row${isSelected ? ' menu-item-active' : ''}`}
-                          data-target-machine-node-id={m.nodeId}
-                          disabled={!m.nodeId}
-                          onClick={() => {
-                            if (!m.nodeId) return;
-                            setCurrentTargetMachine({ nodeId: m.nodeId, displayName: m.displayName });
-                            setTargetMachineOpen(false);
-                          }}
-                        >
-                          <span class="target-machine-row-main">
-                            <span class="target-machine-row-title">
-                              <span
-                                class="target-machine-status-dot"
-                                style={{ background: m.online ? '#22c55e' : '#64748b' }}
-                                title={m.online ? t('machine.online') : t('machine.offline')}
-                              />
-                              <span>{m.displayName}</span>
-                            </span>
-                            <span class="target-machine-row-sub">
-                              {m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}{!m.online ? ` · ${t('machine.offline')}` : ''}
-                            </span>
-                          </span>
-                          <span class="target-machine-row-check" aria-hidden="true">{isSelected ? '✓' : ''}</span>
-                        </button>
-                        {rdMachine && (
-                          <button
-                            type="button"
-                            class="target-machine-rd-btn"
-                            title={t('target_machine.open_remote_desktop')}
-                            aria-label={`${t('target_machine.open_remote_desktop')}: ${rdMachine.displayName}`}
-                            onClick={() => {
-                              setTargetMachineOpen(false);
-                              handleOpenMachineRemoteDesktop(rdMachine);
-                            }}
-                          >🖥</button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </>
-              ) : (
-                machineAll.length === 0 && targetMenuPinned.pinned.length === 0 && (
-                  <div class="target-machine-empty">{t('machine.empty')}</div>
-                )
-              )}
-            </div>,
-            (document.fullscreenElement && targetMachineRef.current && document.fullscreenElement.contains(targetMachineRef.current))
-              ? document.fullscreenElement
-              : document.body,
-          )}
+          {/* Transport sessions keep Target Machine directly right of Stop inside .shortcuts-transport */}
+          {isTransport && targetMachineControl}
           <ComposerTargetBubble
             visibleBase={showComposerTargetBase}
             composerFocusedRef={composerFocusedRef}
@@ -11991,6 +12202,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             composerTargetName={composerTargetName}
           />
         </div>}
+        {/* Terminal agent sessions (full & compact, non-shell) place Target Machine directly in .shortcuts-row */}
+        {!isTransport && targetMachineControl}
 
         {!isShellLike && (
         <div class={`shortcuts-meta-scroll${autoOpen || modelOpen || thinkingOpen ? ' has-open-menu' : ''}`}>
@@ -12815,7 +13028,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>}
         </div>
         )}
-      </div>}
+      </div>); })()}
 
       {pendingTransportApproval && effectiveRuntimeType === 'transport' && (
         <div
@@ -13670,9 +13883,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               </div>
               {inlineMachinePinned.pinned.length > 0 && (
                 <div class="controls-machine-pinned">
-                  {inlineMachinePinned.pinned.map((entry: PinnedMachineEntry) => {
+                  {inlineMachinePinned.pinned.map((entry: PinnedMachineEntry, pinnedIdx: number) => {
                     const isMerged = entry.kind === 'this_computer_agent_node';
-                    const isAgent = entry.kind === 'agent_node';
+                    const isSelectable = inlineMachineSelectableIndices.includes(pinnedIdx);
+                    const hl = isSelectable && pinnedIdx === activeMachineIndex;
                     const label = entry.kind === 'this_computer'
                       ? t('target_machine.this_computer')
                       : isMerged
@@ -13682,25 +13896,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       <div
                         key={entry.kind}
                         class="target-machine-row-wrap"
-                        style={aliasPickerItemStyle}
+                        role={isSelectable ? 'option' : undefined}
+                        aria-selected={isSelectable ? (hl ? 'true' : 'false') : undefined}
+                        data-hl={hl ? 'true' : undefined}
+                        style={hl ? aliasPickerItemHighlightStyle : aliasPickerItemStyle}
                         data-testid={`controls-machine-pinned-${entry.kind}`}
                         onMouseDown={(e) => {
                           e.preventDefault();
-                          if (entry.nodeId) {
-                            setMachinePickerOpen(false);
-                            setMachineQuery('');
-                            insertMachineMarker(entry.nodeId, entry.displayName || label);
-                            return;
-                          }
-                          if ((isAgent || isMerged) && entry.agentServerName) {
-                            setMachinePickerOpen(false);
-                            setMachineQuery('');
-                            insertAgentHostLabel(entry.agentServerName);
-                            return;
-                          }
-                          if (entry.kind === 'this_computer' && entry.needsInstall) {
-                            void handleEnableThisComputer('inline');
-                          }
+                          activateInlinePinnedEntry(entry);
+                        }}
+                        onMouseEnter={() => {
+                          if (isSelectable) setMachineHighlightIdx(pinnedIdx);
                         }}
                       >
                         <span aria-hidden="true">{entry.kind === 'this_computer' ? '💻' : isMerged ? '💻·🤖' : '🤖'}</span>
@@ -13724,12 +13930,44 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                               : entry.nodeId
                                 ? `${entry.displayName ? `${entry.displayName} · ` : ''}${entry.nodeId}`
                                 : entry.needsInstall && !isMerged
-                                  ? (localNodeStatus?.installing ? t('target_machine.enabling') : t('target_machine.enable_this_computer'))
+                                  ? (localNodeStatus?.installing
+                                    ? t('target_machine.enabling')
+                                    : pendingLocalNodeActivation
+                                      ? t('target_machine.waiting_online')
+                                      : t('target_machine.enable_this_computer'))
                                   : (entry.agentServerName ? `${entry.agentServerName}` : t('target_machine.pure_daemon_hint'))}
                         </span>
+                        {isMerged && entry.needsInstall && (
+                          <button
+                            type="button"
+                            class="target-machine-inline-install-btn"
+                            data-testid="controls-machine-enable-this-computer"
+                            disabled={Boolean(localNodeStatus?.installing || pendingLocalNodeActivation)}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              void handleEnableThisComputer('inline');
+                            }}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                          >
+                            {localNodeStatus?.installing
+                              ? t('target_machine.enabling')
+                              : pendingLocalNodeActivation
+                                ? t('target_machine.waiting_online')
+                                : t('target_machine.enable_this_computer')}
+                          </button>
+                        )}
                       </div>
                     );
                   })}
+                  {pendingLocalNodeActivation && (
+                    <div class="target-machine-install-status" role="status" data-testid="target-machine-waiting-online">
+                      {t('target_machine.waiting_online')}
+                    </div>
+                  )}
                   {localNodeInstallError && (
                     <div class="target-machine-install-error" role="alert">{localNodeInstallError}</div>
                   )}
@@ -13741,8 +13979,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     machines={machineAll}
                     group={activeMachineGroup}
                     onSelect={(nextGroup) => {
+                      const nextGroupVisibleCount = filterMachines(
+                        machinesInGroup(machineAll, nextGroup),
+                        machineQuery,
+                      ).filter((m) => !inlineMachinePinned.pinnedServerIds.has(m.serverId)).length;
                       setMachineGroup(nextGroup);
-                      setMachineHighlightIdx(0);
+                      setMachineHighlightIdx(nextGroupVisibleCount > 0 ? inlinePinnedCount : 0);
                     }}
                     testIdPrefix="controls-machine-group"
                     preventBlur
@@ -13755,7 +13997,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 </div>
               )}
               {visibleMachines.map((m, idx) => {
-                const hl = idx === activeMachineIndex;
+                const itemIdx = inlinePinnedCount + idx;
+                const hl = itemIdx === activeMachineIndex;
                 return (
                   <div
                     key={m.serverId}
@@ -13772,7 +14015,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                       setMachineQuery('');
                       if (m.nodeId) insertMachineMarker(m.nodeId, m.displayName);
                     }}
-                    onMouseEnter={() => setMachineHighlightIdx(idx)}
+                    onMouseEnter={() => setMachineHighlightIdx(itemIdx)}
                   >
                     <span
                       style={{

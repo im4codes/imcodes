@@ -19,6 +19,10 @@ import { transportQueueSnapshotToPayload } from '../../shared/transport-queue-wi
 import { TRANSPORT_STOP_QUEUE_OUTCOMES, TRANSPORT_STOP_QUEUE_TIMEOUT_MS } from '../../shared/transport-queue-types.js';
 import { TRANSPORT_APPEND_FALLBACK_REASONS, readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import { isChatMessageOrigin, type ChatMessageOrigin } from '../../shared/chat-message-origin.js';
+import {
+  extractTargetMachineNodeIdFromPreamble,
+  stripTargetMachinePreambles,
+} from '../../shared/machine-reference.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { SessionRecord } from '../store/session-store.js';
@@ -213,6 +217,8 @@ export interface PendingTransportMessage {
   messageOrigin?: ChatMessageOrigin;
   /** Provider-visible per-turn context rendered through the shared context preamble path. */
   messagePreamble?: string;
+  /** Canonical 10-digit controlled nodeId targeted by this queued message (prevents cross-target merging). */
+  targetMachineNodeId?: string;
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
   sharedActor?: SharedActorEnvelope;
@@ -336,6 +342,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   // full material for internal resend preservation only.
   delete publicEntry.providerText;
   delete publicEntry.messagePreamble;
+  delete publicEntry.targetMachineNodeId;
   delete publicEntry.sharedMachineAuthority;
   delete publicEntry.ownerMachineAuthority;
   delete publicEntry.authorityIssueSeq;
@@ -416,6 +423,8 @@ export interface TransportSendMetadata {
     signature: string;
     body: string;
   };
+  /** @internal: canonical 10-digit controlled nodeId for batch-boundary splitting. */
+  targetMachineNodeId?: string;
 }
 
 export interface TransportQueueHandoffOwnership {
@@ -630,12 +639,20 @@ function isTransportSlashControl(message: string | undefined): boolean {
   return isSlashControlCommandText(message);
 }
 
+function pendingTargetMachineKey(
+  entry: Pick<PendingTransportMessage, 'targetMachineNodeId' | 'messagePreamble'> | undefined,
+): string | null {
+  if (!entry) return null;
+  return entry.targetMachineNodeId?.trim()
+    || extractTargetMachineNodeIdFromPreamble(entry.messagePreamble)
+    || null;
+}
+
 /**
  * The entries one drained turn takes from the pending FIFO. Ordinary messages
  * are merged into a single turn; a command-mode entry must reach the provider as
- * exactly its own text, so it is never merged with a neighbour: the turn is the
- * run of ordinary entries before the first command entry, or that command entry
- * alone when it is at the head. Order is preserved; the rest drain next turn.
+ * exactly its own text, and entries targeting different controlled nodes (or
+ * default vs locked node) are never merged into one turn.
  */
 function takeDrainBatch(
   entries: PendingTransportMessage[],
@@ -643,10 +660,17 @@ function takeDrainBatch(
     entry.commandMode === true || entry.emergency === true || entry.askAnswer === true
   ),
 ): PendingTransportMessage[] {
-  const firstCommand = entries.findIndex(isolate);
-  if (firstCommand < 0) return entries;
-  if (firstCommand === 0) return [entries[0]!];
-  return entries.slice(0, firstCommand);
+  if (entries.length === 0) return [];
+  if (isolate(entries[0]!)) return [entries[0]!];
+  const headTarget = pendingTargetMachineKey(entries[0]);
+  const splitIndex = entries.findIndex((entry, index) => (
+    index > 0 && (
+      isolate(entry)
+      || pendingTargetMachineKey(entry) !== headTarget
+    )
+  ));
+  if (splitIndex < 0) return entries;
+  return entries.slice(0, splitIndex);
 }
 
 function makeCancelledProviderError(): ProviderError {
@@ -2502,6 +2526,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             aliasAudit?: unknown;
             messageOrigin?: unknown;
             messagePreamble?: unknown;
+            targetMachineNodeId?: unknown;
             attachmentRefs?: unknown;
             sharedActorEnvelope?: unknown;
             sharedMachineAuthority?: unknown;
@@ -2533,6 +2558,14 @@ export class TransportSessionRuntime implements SessionRuntime {
                 : {}),
               ...(isChatMessageOrigin(material.messageOrigin) ? { messageOrigin: material.messageOrigin } : {}),
               ...(typeof material.messagePreamble === 'string' && material.messagePreamble ? { messagePreamble: material.messagePreamble } : {}),
+              ...(() => {
+                const resolvedNodeId = typeof material.targetMachineNodeId === 'string' && material.targetMachineNodeId.trim()
+                  ? material.targetMachineNodeId.trim()
+                  : extractTargetMachineNodeIdFromPreamble(
+                      typeof material.messagePreamble === 'string' ? material.messagePreamble : undefined,
+                    );
+                return resolvedNodeId ? { targetMachineNodeId: resolvedNodeId } : {};
+              })(),
               ...(Array.isArray(material.attachmentRefs) && material.attachmentRefs.length ? { attachments: material.attachmentRefs as TransportAttachment[] } : {}),
               ...(material.sharedActorEnvelope ? { sharedActor: material.sharedActorEnvelope as SharedActorEnvelope } : {}),
               ...(rehydratedIssueSeq !== undefined && typeof material.sharedMachineAuthority === 'string' && material.sharedMachineAuthority
@@ -3895,6 +3928,11 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.aliasAudit ? { aliasAudit: metadata.aliasAudit } : {}),
       ...(metadata?.messageOrigin ? { messageOrigin: metadata.messageOrigin } : {}),
       ...(messagePreamble?.trim() ? { messagePreamble: messagePreamble.trim() } : {}),
+      ...(() => {
+        const resolvedNodeId = metadata?.targetMachineNodeId?.trim()
+          || extractTargetMachineNodeIdFromPreamble(messagePreamble);
+        return resolvedNodeId ? { targetMachineNodeId: resolvedNodeId } : {};
+      })(),
       ...(attachments?.length ? { attachments } : {}),
       ...(metadata?.sharedActor ? { sharedActor: metadata.sharedActor } : {}),
       ...(() => {
@@ -4883,6 +4921,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       : undefined;
     entry.aliasAudit = expansion?.aliasAudit;
     entry.messagePreamble = undefined;
+    entry.targetMachineNodeId = undefined;
     try {
       getTransportQueueStore().edit(this.sessionKey, clientMessageId, nextText, undefined, {
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
@@ -5753,6 +5792,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
         ...(entry.messageOrigin ? { messageOrigin: entry.messageOrigin } : {}),
         ...(entry.messagePreamble ? { messagePreamble: entry.messagePreamble } : {}),
+        ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
         ...(entry.attachments?.length ? { attachmentRefs: entry.attachments } : {}),
         ...(entry.sharedActor ? { sharedActorEnvelope: entry.sharedActor } : {}),
         ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
@@ -7241,11 +7281,11 @@ export class TransportSessionRuntime implements SessionRuntime {
         );
       } else {
         // The user removed the whole retried turn during backoff. Its timer no
-        // longer owns the queue; drain every currently authorized ordinary
-        // entry while leaving transient supervision rows durable in place.
-        messages = authorizedIds
+        // longer owns the queue; drain the next target-consistent batch while
+        // preserving target-machine boundaries across queued entries.
+        messages = takeDrainBatch(authorizedIds
           ? this._pendingMessages.filter((entry) => authorizedIds!.has(entry.clientMessageId))
-          : [...this._pendingMessages];
+          : [...this._pendingMessages]);
         const messageIds = new Set(messages.map((entry) => entry.clientMessageId));
         this._pendingMessages = this._pendingMessages.filter((entry) => !messageIds.has(entry.clientMessageId));
       }
@@ -7524,7 +7564,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (extracted.blocks.length > 0) {
         lastSupervisionContractBlock = extracted.blocks.at(-1);
       }
-      const retained = extracted.withoutBlocks;
+      const retained = isControlMessage
+        ? stripTargetMachinePreambles(extracted.withoutBlocks)
+        : extracted.withoutBlocks;
       if (!retained || seen.has(retained)) continue;
       seen.add(retained);
       parts.push(retained);

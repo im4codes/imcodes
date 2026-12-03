@@ -92,6 +92,7 @@
     "this_computer_agent_node": "這台電腦 · Agent 節點",
     "enable_this_computer": "啟用本機控制",
     "enabling": "正在啟用…",
+    "waiting_online": "已安裝，正在等待本機上線…",
     "different_server": "本機節點已綁定到其他伺服器（{{origin}}）",
     "unsupported_platform": "目前平台不支援一鍵啟用本機控制",
     "pure_daemon_hint": "Agent 所在主機（無遠端桌面）",
@@ -108,7 +109,8 @@
       "admin_required": "需要管理員權限才能安裝。",
       "elevation_declined": "已取消管理員授權。",
       "install_failed": "安裝失敗，請重試或手動安裝。",
-      "in_flight": "正在啟用中，請稍候。"
+      "in_flight": "正在啟用中，請稍候。",
+      "online_timeout": "安裝已完成，但本機未在預期時間內上線，請稍後手動選擇。"
     }
   },
   "common": {

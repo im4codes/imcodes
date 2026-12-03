@@ -45,6 +45,7 @@ function buildResendMetadata(
     ...(entry.registeredSystemContract
       ? { registeredSystemContract: entry.registeredSystemContract }
       : {}),
+    ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };
 }

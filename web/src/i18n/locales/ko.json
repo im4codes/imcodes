@@ -92,6 +92,7 @@
     "this_computer_agent_node": "이 컴퓨터 · Agent 노드",
     "enable_this_computer": "이 컴퓨터 제어 활성화",
     "enabling": "활성화 중…",
+    "waiting_online": "설치 완료. 이 컴퓨터가 온라인 상태가 되기를 기다리는 중…",
     "different_server": "로컬 노드가 다른 서버에 연결되어 있습니다({{origin}})",
     "unsupported_platform": "이 플랫폼에서는 원클릭 설정을 사용할 수 없습니다",
     "pure_daemon_hint": "Agent 호스트(원격 데스크톱 없음)",
@@ -108,7 +109,8 @@
       "admin_required": "설치하려면 관리자 권한이 필요합니다.",
       "elevation_declined": "관리자 인증이 취소되었습니다.",
       "install_failed": "설치에 실패했습니다. 다시 시도하거나 수동으로 설치하세요.",
-      "in_flight": "설치가 이미 진행 중입니다."
+      "in_flight": "설치가 이미 진행 중입니다.",
+      "online_timeout": "설치는 완료되었지만 시간 내에 이 컴퓨터가 온라인 상태가 되지 않았습니다. 목록에 나타나면 선택하세요."
     }
   },
   "common": {

@@ -92,6 +92,7 @@
     "this_computer_agent_node": "Este equipo · Nodo Agent",
     "enable_this_computer": "Habilitar control para este equipo",
     "enabling": "Habilitando…",
+    "waiting_online": "Instalado; esperando a que este equipo se conecte…",
     "different_server": "Nodo local vinculado a otro servidor ({{origin}})",
     "unsupported_platform": "La configuración en un clic no está disponible en esta plataforma",
     "pure_daemon_hint": "Host de Agent (sin escritorio remoto)",
@@ -108,7 +109,8 @@
       "admin_required": "Se requieren privilegios de administrador para instalar.",
       "elevation_declined": "Se canceló la autorización de administrador.",
       "install_failed": "Error en la instalación. Inténtalo de nuevo o instala manualmente.",
-      "in_flight": "La instalación ya está en curso."
+      "in_flight": "La instalación ya está en curso.",
+      "online_timeout": "Instalado, pero este equipo no se conectó a tiempo. Selecciónalo cuando aparezca."
     }
   },
   "common": {

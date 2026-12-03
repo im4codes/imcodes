@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { constants as fsConstants, lstatSync, readFileSync } from 'node:fs';
+import { chmod, mkdtemp, open, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from './bind.js';
@@ -15,6 +15,7 @@ export const PC_APP_LOCAL_NODE_CHANNELS = Object.freeze({
 
 const CONTROLLED_NODE_ID_RE = /^[1-9][0-9]{9}$/;
 const INSTALL_CODE_RE = /^[0-9A-HJKMNPQRSTVWXYZ]{12}$/;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const EXPECTED_USER_ID_HEADER = 'X-IMCodes-Expected-User-Id';
 const PUBLIC_IDENTITY_FILE = 'public-identity.json';
 const MAX_PUBLIC_IDENTITY_BYTES = 4096;
@@ -90,6 +91,7 @@ export interface PcAppLocalNodeControllerDeps {
 export interface PcAppLocalNodeController {
   getStatus: () => PcAppLocalNodeStatus;
   installThisComputer: () => Promise<PcAppLocalNodeInstallResult>;
+  invalidateOriginContext: () => void;
   notifyChanged: () => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
@@ -207,17 +209,25 @@ async function runElevatedInstallScript(
   env: NodeJS.ProcessEnv,
 ): Promise<'ok' | 'admin_required' | 'declined' | 'failed'> {
   if (platform === 'win32') {
+    if (scriptPath.includes('"') || scriptPath.includes('\r') || scriptPath.includes('\n')) {
+      return 'failed';
+    }
     const psExe = windowsPowerShellExe(env);
     const launcherScript = [
       '$ErrorActionPreference = "Stop"',
-      `$ps = "${psExe.replaceAll('"', '`"')}"`,
-      '$p = Start-Process -FilePath $ps -ArgumentList @("-NoProfile","-ExecutionPolicy","Bypass","-File",$env:IMCODES_NODE_INSTALL_SCRIPT) -Verb RunAs -PassThru -Wait',
+      '$ps = $env:IMCODES_POWERSHELL_EXE',
+      '$script = $env:IMCODES_NODE_INSTALL_SCRIPT',
+      'if ([string]::IsNullOrWhiteSpace($ps) -or [string]::IsNullOrWhiteSpace($script)) { exit 2 }',
+      'if (-not (Test-Path -LiteralPath $script)) { exit 2 }',
+      '$argLine = \'-NoProfile -ExecutionPolicy Bypass -File "\' + $script + \'"\'',
+      '$p = Start-Process -FilePath $ps -ArgumentList $argLine -Verb RunAs -PassThru -Wait',
       'if (-not $p) { exit 1 }',
       'exit $p.ExitCode',
     ].join('; ');
     const encoded = Buffer.from(launcherScript, 'utf16le').toString('base64');
     try {
       await run(psExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], INSTALL_TIMEOUT_MS, {
+        IMCODES_POWERSHELL_EXE: psExe,
         IMCODES_NODE_INSTALL_SCRIPT: scriptPath,
       });
       return 'ok';
@@ -280,12 +290,15 @@ export function createPcAppLocalNodeController(
   const pollAttempts = deps.pollAttempts ?? 25;
   const pollIntervalMs = deps.pollIntervalMs ?? 300;
   let installing = false;
+  let originEpoch = 0;
   let registeredIpc: PcAppIpcMainLike | null = null;
 
   const getCandidatePaths = () => deps.identityPaths ?? defaultPublicIdentityCandidatePaths(platform, env);
 
-  const getStatus = (): PcAppLocalNodeStatus => {
-    const currentOrigin = normalizeHttpOrigin(deps.getCurrentTrustedOrigin());
+  const getStatusForOrigin = (originOverride?: string | null): PcAppLocalNodeStatus => {
+    const currentOrigin = originOverride !== undefined
+      ? normalizeHttpOrigin(originOverride)
+      : normalizeHttpOrigin(deps.getCurrentTrustedOrigin());
     const identity = readLocalNodePublicIdentity(getCandidatePaths());
     const identityServerOrigin = identity?.serverUrl ?? null;
     const sameServer = Boolean(currentOrigin && identityServerOrigin && identityServerOrigin === currentOrigin);
@@ -304,6 +317,8 @@ export function createPcAppLocalNodeController(
     };
   };
 
+  const getStatus = (): PcAppLocalNodeStatus => getStatusForOrigin();
+
   const notifyChanged = (): void => {
     try {
       if (deps.getCurrentTrustedOrigin()) {
@@ -314,17 +329,29 @@ export function createPcAppLocalNodeController(
     }
   };
 
+  const invalidateOriginContext = (): void => {
+    originEpoch += 1;
+    notifyChanged();
+  };
+
   const installThisComputer = async (): Promise<PcAppLocalNodeInstallResult> => {
     if (installing) return { ok: false, errorCode: 'in_flight' };
-    const origin = normalizeHttpOrigin(deps.getCurrentTrustedOrigin());
-    if (!origin) return { ok: false, errorCode: 'untrusted_origin' };
+    const initiatedOrigin = normalizeHttpOrigin(deps.getCurrentTrustedOrigin());
+    const initiatedEpoch = originEpoch;
+    if (!initiatedOrigin) return { ok: false, errorCode: 'untrusted_origin' };
     const target = resolvePcAppLocalNodeArtifactTarget(platform, arch);
     if (!target) return { ok: false, errorCode: 'unsupported_platform' };
+
+    const isSameTrustedContext = () => (
+      originEpoch === initiatedEpoch
+      && normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) === initiatedOrigin
+    );
 
     installing = true;
     notifyChanged();
     try {
-      const cookies = await deps.getSessionCookies(origin);
+      const cookies = await deps.getSessionCookies(initiatedOrigin);
+      if (!isSameTrustedContext()) return { ok: false, errorCode: 'untrusted_origin' };
       const sessionValue = cookies.sessionValue?.trim() ?? '';
       const csrfValue = cookies.csrfValue?.trim() ?? '';
       if (!sessionValue || !csrfValue) {
@@ -332,7 +359,7 @@ export function createPcAppLocalNodeController(
       }
 
       const authHeaders: Record<string, string> = {
-        origin,
+        origin: initiatedOrigin,
         cookie: `${COOKIE_SESSION}=${sessionValue}; ${COOKIE_CSRF}=${csrfValue}`,
         [HEADER_CSRF]: csrfValue,
       };
@@ -343,7 +370,7 @@ export function createPcAppLocalNodeController(
         const meCtrl = new AbortController();
         const meTimer = setTimeout(() => meCtrl.abort(), HTTP_TIMEOUT_MS);
         try {
-          const meRes = await fetchFn(`${origin}/api/auth/user/me`, {
+          const meRes = await fetchFn(`${initiatedOrigin}/api/auth/user/me`, {
             method: 'GET',
             headers: authHeaders,
             redirect: 'error',
@@ -361,15 +388,17 @@ export function createPcAppLocalNodeController(
       } catch {
         return { ok: false, errorCode: 'mint_failed' };
       }
+      if (!isSameTrustedContext()) return { ok: false, errorCode: 'untrusted_origin' };
       if (!expectedUserId) return { ok: false, errorCode: 'not_authenticated' };
 
-      const hostServerId = deps.getLocalBoundServerId(origin);
+      const hostServerId = deps.getLocalBoundServerId(initiatedOrigin);
       let installCode = '';
+      let expectedScriptSha256 = '';
       try {
         const mintCtrl = new AbortController();
         const mintTimer = setTimeout(() => mintCtrl.abort(), HTTP_TIMEOUT_MS);
         try {
-          const mintRes = await fetchFn(`${origin}/api/enroll/v2/ticket`, {
+          const mintRes = await fetchFn(`${initiatedOrigin}/api/enroll/v2/ticket`, {
             method: 'POST',
             headers: {
               ...authHeaders,
@@ -390,21 +419,25 @@ export function createPcAppLocalNodeController(
             return { ok: false, errorCode: 'not_authenticated' };
           }
           if (!mintRes.ok) return { ok: false, errorCode: 'mint_failed' };
-          const minted = await mintRes.json() as { installCode?: unknown };
+          const minted = await mintRes.json() as { installCode?: unknown; installScriptSha256?: unknown };
           installCode = typeof minted?.installCode === 'string' ? minted.installCode.trim() : '';
+          expectedScriptSha256 = typeof minted?.installScriptSha256 === 'string'
+            ? minted.installScriptSha256.trim().toLowerCase()
+            : '';
         } finally {
           clearTimeout(mintTimer);
         }
       } catch {
         return { ok: false, errorCode: 'mint_failed' };
       }
-      if (!INSTALL_CODE_RE.test(installCode)) {
+      if (!isSameTrustedContext()) return { ok: false, errorCode: 'untrusted_origin' };
+      if (!INSTALL_CODE_RE.test(installCode) || !SHA256_HEX_RE.test(expectedScriptSha256)) {
         return { ok: false, errorCode: 'mint_failed' };
       }
 
-      let scriptText = '';
+      let scriptBytes: Buffer;
       try {
-        const scriptUrl = new URL(`/i/${installCode}`, origin);
+        const scriptUrl = new URL(`/i/${installCode}`, initiatedOrigin);
         if (scriptUrl.protocol !== 'https:' && !(scriptUrl.protocol === 'http:' && isLoopbackHost(scriptUrl.hostname))) {
           return { ok: false, errorCode: 'download_failed' };
         }
@@ -418,10 +451,14 @@ export function createPcAppLocalNodeController(
           });
           if (dlRes.redirected) return { ok: false, errorCode: 'download_failed' };
           const respOrigin = normalizeHttpOrigin(dlRes.url || scriptUrl.toString());
-          if (!respOrigin || respOrigin !== origin || !dlRes.ok) {
+          if (!respOrigin || respOrigin !== initiatedOrigin || !dlRes.ok) {
             return { ok: false, errorCode: 'download_failed' };
           }
-          scriptText = await dlRes.text();
+          const rawBuf = Buffer.from(await dlRes.arrayBuffer());
+          if (rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_SCRIPT_BYTES) {
+            return { ok: false, errorCode: 'download_failed' };
+          }
+          scriptBytes = rawBuf;
         } finally {
           clearTimeout(dlTimer);
         }
@@ -429,33 +466,65 @@ export function createPcAppLocalNodeController(
         return { ok: false, errorCode: 'download_failed' };
       }
 
-      if (Buffer.byteLength(scriptText, 'utf8') > MAX_SCRIPT_BYTES) {
+      const actualDigest = createHash('sha256').update(scriptBytes).digest();
+      const expectedDigest = Buffer.from(expectedScriptSha256, 'hex');
+      if (actualDigest.length !== expectedDigest.length || !timingSafeEqual(actualDigest, expectedDigest)) {
         return { ok: false, errorCode: 'download_failed' };
       }
+      const scriptText = scriptBytes.toString('utf8');
       const validScript = target.os === 'win'
         ? scriptText.includes('Invoke-ImcodesInstall')
         : scriptText.startsWith('#!/bin/sh');
       if (!validScript) {
         return { ok: false, errorCode: 'download_failed' };
       }
+      if (!isSameTrustedContext()) {
+        return { ok: false, errorCode: 'untrusted_origin' };
+      }
 
-      const workDir = path.join(deps.tempRoot ?? os.tmpdir(), 'imcodes-pc-app-node-install');
-      await mkdir(workDir, { recursive: true, mode: 0o700 });
-      const digest = createHash('sha256').update(scriptText, 'utf8').digest('hex').slice(0, 16);
-      const ext = target.os === 'win' ? 'ps1' : 'sh';
-      const scriptPath = path.join(workDir, `install-${digest}.${ext}`);
-      await writeFile(scriptPath, scriptText, { encoding: 'utf8', mode: 0o700 });
+      const tempBase = deps.tempRoot ?? os.tmpdir();
+      let privateDir: string;
+      let scriptPath: string;
       try {
+        privateDir = await mkdtemp(path.join(tempBase, 'imcodes-pc-node-'));
+        if (platform !== 'win32') await chmod(privateDir, 0o700);
+        const ext = target.os === 'win' ? 'ps1' : 'sh';
+        scriptPath = path.join(privateDir, `install.${ext}`);
+        const handle = await open(
+          scriptPath,
+          fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+          0o700,
+        );
+        try {
+          await handle.writeFile(scriptBytes);
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+      } catch {
+        return { ok: false, errorCode: 'install_failed' };
+      }
+      try {
+        if (!isSameTrustedContext()) {
+          return { ok: false, errorCode: 'untrusted_origin' };
+        }
         const outcome = await runElevatedInstallScript(platform, scriptPath, runCmd, checkIsRoot(), env);
         if (outcome === 'admin_required') return { ok: false, errorCode: 'admin_required' };
         if (outcome === 'declined') return { ok: false, errorCode: 'elevation_declined' };
         if (outcome !== 'ok') return { ok: false, errorCode: 'install_failed' };
       } finally {
-        await rm(scriptPath, { force: true }).catch(() => {});
+        await rm(privateDir, { recursive: true, force: true }).catch(() => {});
+      }
+
+      if (!isSameTrustedContext()) {
+        return { ok: false, errorCode: 'untrusted_origin' };
       }
 
       for (let i = 0; i < pollAttempts; i += 1) {
-        const current = getStatus();
+        if (!isSameTrustedContext()) {
+          return { ok: false, errorCode: 'untrusted_origin' };
+        }
+        const current = getStatusForOrigin(initiatedOrigin);
         if (current.nodeId) {
           return { ok: true, nodeId: current.nodeId, localBoundServerId: current.localBoundServerId };
         }
@@ -463,7 +532,10 @@ export function createPcAppLocalNodeController(
           await new Promise((r) => setTimeout(r, pollIntervalMs));
         }
       }
-      const finalStatus = getStatus();
+      if (!isSameTrustedContext()) {
+        return { ok: false, errorCode: 'untrusted_origin' };
+      }
+      const finalStatus = getStatusForOrigin(initiatedOrigin);
       return { ok: true, nodeId: finalStatus.nodeId, localBoundServerId: finalStatus.localBoundServerId };
     } finally {
       installing = false;
@@ -505,6 +577,7 @@ export function createPcAppLocalNodeController(
   return {
     getStatus,
     installThisComputer,
+    invalidateOriginContext,
     notifyChanged,
     registerIpc,
     unregisterIpc,

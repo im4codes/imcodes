@@ -2492,7 +2492,7 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.target-machine-dropdown\s*\{[^}]*overflow-y:\s*auto/);
     expect(cssWithoutComments).toMatch(/\.controls-machine-pinned\s*\{[^}]*display:\s*flex/);
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
-    expect(mobileBlocks).toMatch(/\.shortcut-btn-icon\.shortcut-btn-stop\s*\{[^}]*min-width:\s*48px[^}]*width:\s*48px[^}]*font-size:\s*19px/);
+    expect(mobileBlocks).toMatch(/\.shortcut-btn-icon\.shortcut-btn-stop\s*\{[^}]*min-width:\s*48px[^}]*width:\s*48px[^}]*min-height:\s*44px[^}]*font-size:\s*20px/);
     expect(mobileBlocks).toMatch(/\.shortcut-btn-target-machine\s*\{[^}]*max-width:\s*96px[^}]*padding:\s*0 5px/);
   });
 });

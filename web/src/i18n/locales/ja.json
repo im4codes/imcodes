@@ -92,6 +92,7 @@
     "this_computer_agent_node": "このコンピュータ · Agent ノード",
     "enable_this_computer": "このコンピュータの制御を有効化",
     "enabling": "有効化中…",
+    "waiting_online": "インストール完了。このコンピュータがオンラインになるのを待っています…",
     "different_server": "ローカルノードは別のサーバーにリンクされています（{{origin}}）",
     "unsupported_platform": "このプラットフォームではワンクリック設定を利用できません",
     "pure_daemon_hint": "Agent ホスト（リモートデスクトップなし）",
@@ -108,7 +109,8 @@
       "admin_required": "インストールには管理者権限が必要です。",
       "elevation_declined": "管理者承認がキャンセルされました。",
       "install_failed": "インストールに失敗しました。再試行するか手動でインストールしてください。",
-      "in_flight": "インストールは既に進行中です。"
+      "in_flight": "インストールは既に進行中です。",
+      "online_timeout": "インストールは完了しましたが、このコンピュータが時間内にオンラインになりませんでした。表示されてから選択してください。"
     }
   },
   "common": {

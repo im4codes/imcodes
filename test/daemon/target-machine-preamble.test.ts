@@ -1,4 +1,18 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
+import type { TransportProvider, TransportSendPayload } from '../../src/agent/transport-provider.js';
+import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { deliverTransportResendEntry } from '../../src/agent/transport-resend-delivery.js';
+import {
+  clearAllResend,
+  drainResend,
+  enqueueResend,
+  getFreshResendEntries,
+} from '../../src/daemon/transport-resend-queue.js';
+import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 
 const {
   sendKeysMock,
@@ -202,5 +216,264 @@ describe('daemon targetMachine preamble injection', () => {
     expect(ccCall?.[1]).toContain('check local desktop');
     expect(shCall?.[1]).toBe('uname -a');
     expect(scCall?.[1]).toBe('ls -la');
+  });
+
+  it('suppresses target preamble for /compact on transport and ! shell escapes on process sessions while attaching on follow-ups', async () => {
+    const runtimeSend = vi.fn(() => 'sent' as const);
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_proj_brain') {
+        return { name, projectName: 'proj', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', projectDir: '/tmp/proj', state: 'idle' };
+      }
+      if (name === 'deck_cc_brain') {
+        return { name, projectName: 'proj', role: 'brain', agentType: 'claude-code', runtimeType: 'process', projectDir: '/tmp/proj', state: 'idle' };
+      }
+      return undefined;
+    });
+    getTransportRuntimeMock.mockImplementation((name: string) =>
+      name === 'deck_proj_brain'
+        ? {
+            providerSessionId: 'prov-1',
+            send: runtimeSend,
+            clearSession: vi.fn().mockResolvedValue(undefined),
+            isPending: false,
+            getSendStatus: () => 'idle',
+          }
+        : undefined,
+    );
+
+    handleWebCommand({
+      type: 'session.send',
+      sessionName: 'deck_proj_brain',
+      text: '/compact',
+      commandId: 'cmd-tm-compact',
+      targetMachine: { nodeId: '1000000001', displayName: 'Win Box' },
+    }, serverLink as any);
+    await flushAsync();
+    expect(runtimeSend).toHaveBeenCalledTimes(1);
+    expect(runtimeSend.mock.calls[0]?.[0]).toBe('/compact');
+    expect(String(runtimeSend.mock.calls[0]?.[3] ?? '')).not.toContain('<imcodes-target-machine');
+    expect(runtimeSend.mock.calls[0]?.[4]?.targetMachineNodeId).toBeUndefined();
+
+    runtimeSend.mockClear();
+    handleWebCommand({
+      type: 'session.send',
+      sessionName: 'deck_proj_brain',
+      text: 'check disk',
+      commandId: 'cmd-tm-follow',
+      targetMachine: { nodeId: '1000000001', displayName: 'Win Box' },
+    }, serverLink as any);
+    await flushAsync();
+    expect(runtimeSend).toHaveBeenCalledTimes(1);
+    expect(runtimeSend.mock.calls[0]?.[0]).toBe('check disk');
+    expect(String(runtimeSend.mock.calls[0]?.[3] ?? '')).toContain('<imcodes-target-machine nodeId="1000000001" name="Win Box">');
+    expect(runtimeSend.mock.calls[0]?.[4]).toMatchObject({ targetMachineNodeId: '1000000001' });
+
+    // Process `!ls -la` must stay completely free of <imcodes-target-machine>.
+    sendKeysDelayedEnterMock.mockClear();
+    handleWebCommand({
+      type: 'session.send',
+      sessionName: 'deck_cc_brain',
+      text: '!ls -la',
+      commandId: 'cmd-tm-bang',
+      targetMachine: { nodeId: '1000000001', displayName: 'Win Box' },
+    }, serverLink as any);
+    await vi.waitFor(() => {
+      const texts = sendKeysDelayedEnterMock.mock.calls.filter((c) => c[0] === 'deck_cc_brain').map((c) => c[1]);
+      expect(texts).toEqual(['!', 'ls -la']);
+    }, { timeout: 2_000 });
+    for (const c of sendKeysDelayedEnterMock.mock.calls) {
+      expect(String(c[1])).not.toContain('<imcodes-target-machine');
+    }
+
+    // Normal process prompt on same session attaches <imcodes-target-machine>.
+    sendKeysDelayedEnterMock.mockClear();
+    handleWebCommand({
+      type: 'session.send',
+      sessionName: 'deck_cc_brain',
+      text: 'inspect logs',
+      commandId: 'cmd-tm-proc-next',
+      targetMachine: { nodeId: '1000000001', displayName: 'Win Box' },
+    }, serverLink as any);
+    await vi.waitFor(() => {
+      expect(sendKeysDelayedEnterMock.mock.calls.some((c) => c[0] === 'deck_cc_brain')).toBe(true);
+    }, { timeout: 2_000 });
+    const normProcCall = sendKeysDelayedEnterMock.mock.calls.find((c) => c[0] === 'deck_cc_brain');
+    expect(String(normProcCall?.[1])).toContain('<imcodes-target-machine nodeId="1000000001" name="Win Box">');
+    expect(String(normProcCall?.[1])).toContain('inspect logs');
+  });
+});
+
+function makeQueuedProvider() {
+  const completeCbs = new Set<(sessionId: string, msg: AgentMessage) => void>();
+  const statusCbs = new Set<(sessionId: string, status: { status: string }) => void>();
+  const resolvers: Array<() => void> = [];
+  const sentPayloads: TransportSendPayload[] = [];
+
+  const provider: TransportProvider = {
+    id: 'test-transport',
+    connectionMode: 'persistent',
+    sessionOwnership: 'provider',
+    capabilities: {
+      streaming: true,
+      toolCalling: false,
+      approval: false,
+      sessionRestore: false,
+      multiTurn: true,
+      attachments: false,
+      contextSupport: 'full-normalized-context-injection',
+    },
+    connect: vi.fn().mockResolvedValue(undefined),
+    disconnect: vi.fn().mockResolvedValue(undefined),
+    createSession: vi.fn().mockResolvedValue('provider-session-1'),
+    endSession: vi.fn().mockResolvedValue(undefined),
+    cancel: vi.fn().mockResolvedValue(undefined),
+    respondApproval: vi.fn().mockResolvedValue(undefined),
+    send: vi.fn(async (_sid: string, payload: TransportSendPayload) => {
+      sentPayloads.push(payload);
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+    }),
+    onDelta: (_cb: (sid: string, d: MessageDelta) => void) => () => undefined,
+    onComplete: (cb: (sid: string, msg: AgentMessage) => void) => {
+      completeCbs.add(cb);
+      return () => { completeCbs.delete(cb); };
+    },
+    onError: () => () => undefined,
+    onApprovalRequest: () => undefined,
+    onStatus: (cb: (sid: string, status: { status: string }) => void) => {
+      statusCbs.add(cb);
+      return () => { statusCbs.delete(cb); };
+    },
+    onUsage: () => () => undefined,
+    onToolCall: () => () => undefined,
+  } as unknown as TransportProvider;
+
+  const finishTurn = async () => {
+    const res = resolvers.shift();
+    if (res) res();
+    await new Promise((r) => setTimeout(r, 5));
+    for (const cb of completeCbs) {
+      cb('provider-session-1', { id: 'a1', sessionId: 'provider-session-1', role: 'assistant', text: 'ok' } as unknown as AgentMessage);
+    }
+    for (const cb of statusCbs) cb('provider-session-1', { status: 'idle' });
+    await new Promise((r) => setTimeout(r, 10));
+  };
+
+  return { provider, sentPayloads, finishTurn };
+}
+
+describe('Target Machine queue splitting & durable resend isolation', () => {
+  let queueDbDir: string;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    queueDbDir = mkdtempSync(join(tmpdir(), 'imcodes-tm-queue-'));
+    resetTransportQueueStoreForTests(join(queueDbDir, 'queue.db'));
+    clearAllResend();
+  });
+
+  afterEach(() => {
+    clearAllResend();
+    resetTransportQueueStoreForTests();
+    rmSync(queueDbDir, { recursive: true, force: true });
+  });
+
+  it('splits TransportSessionRuntime queued batches across target machines and keeps publicPendingEntries target-free', async () => {
+    const { provider, sentPayloads, finishTurn } = makeQueuedProvider();
+    const runtime = new TransportSessionRuntime(provider, 'deck_tm_split');
+    await runtime.initialize({ sessionName: 'deck_tm_split', agentType: 'claude-code' } as any);
+
+    expect(runtime.send('initial turn', 'm0')).toBe('sent');
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(1));
+
+    const p1 = '<imcodes-target-machine nodeId="1000000001">Win</imcodes-target-machine>';
+    const p2 = '<imcodes-target-machine nodeId="1000000002">Mac</imcodes-target-machine>';
+    expect(runtime.send('run win check', 'm1', undefined, p1, { targetMachineNodeId: '1000000001' })).toBe('queued');
+    expect(runtime.send('run mac check', 'm2', undefined, p2, { targetMachineNodeId: '1000000002' })).toBe('queued');
+    expect(runtime.send('run agent check', 'm3')).toBe('queued');
+    expect(runtime.send('mac followup A', 'm4', undefined, p2, { targetMachineNodeId: '1000000002' })).toBe('queued');
+    expect(runtime.send('mac followup B', 'm5', undefined, p2, { targetMachineNodeId: '1000000002' })).toBe('queued');
+
+    for (const entry of runtime.pendingEntries) {
+      expect(entry).not.toHaveProperty('targetMachineNodeId');
+    }
+
+    await finishTurn();
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(2));
+    expect(sentPayloads[1].assembledMessage).toContain('nodeId="1000000001"');
+    expect(sentPayloads[1].assembledMessage).toContain('run win check');
+    expect(sentPayloads[1].assembledMessage).not.toContain('run mac check');
+
+    await finishTurn();
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(3));
+    expect(sentPayloads[2].assembledMessage).toContain('nodeId="1000000002"');
+    expect(sentPayloads[2].assembledMessage).toContain('run mac check');
+    expect(sentPayloads[2].assembledMessage).not.toContain('run agent check');
+
+    await finishTurn();
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(4));
+    expect(sentPayloads[3].assembledMessage).not.toContain('<imcodes-target-machine');
+    expect(sentPayloads[3].assembledMessage).toContain('run agent check');
+
+    await finishTurn();
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(5));
+    expect(sentPayloads[4].assembledMessage).toContain('nodeId="1000000002"');
+    expect(sentPayloads[4].assembledMessage).toContain('mac followup A');
+    expect(sentPayloads[4].assembledMessage).toContain('mac followup B');
+    await finishTurn();
+    await runtime.kill();
+  });
+
+  it('keeps /compact raw inside TransportSessionRuntime.send even when targetMachineNodeId and target preamble are passed', async () => {
+    const { provider, sentPayloads, finishTurn } = makeQueuedProvider();
+    const runtime = new TransportSessionRuntime(provider, 'deck_tm_slash');
+    await runtime.initialize({ sessionName: 'deck_tm_slash', agentType: 'claude-code' } as any);
+
+    const p1 = '<imcodes-target-machine nodeId="1000000001">Win</imcodes-target-machine>';
+    expect(runtime.send('/compact', 's1', undefined, p1, { targetMachineNodeId: '1000000001' })).toBe('sent');
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(1));
+    expect(sentPayloads[0].assembledMessage).toBe('/compact');
+    expect(sentPayloads[0].assembledMessage).not.toContain('<imcodes-target-machine');
+    await finishTurn();
+    await runtime.kill();
+  });
+
+  it('preserves per-entry targetMachineNodeId across resend enqueue and deliverTransportResendEntry', async () => {
+    enqueueResend('deck_resend_tm', {
+      commandId: 'r1',
+      clientMessageId: 'r1',
+      text: 'on node 1',
+      queuedAt: Date.now(),
+      targetMachineNodeId: '1000000001',
+    });
+    enqueueResend('deck_resend_tm', {
+      commandId: 'r2',
+      clientMessageId: 'r2',
+      text: 'on node 2',
+      queuedAt: Date.now(),
+      targetMachineNodeId: '1000000002',
+    });
+    enqueueResend('deck_resend_tm', {
+      commandId: 'r3',
+      clientMessageId: 'r3',
+      text: 'on agent host',
+      queuedAt: Date.now(),
+    });
+
+    const entries = getFreshResendEntries('deck_resend_tm');
+    expect(entries.map((e) => e.targetMachineNodeId)).toEqual(['1000000001', '1000000002', undefined]);
+
+    const runtimeSend = vi.fn(() => 'sent' as const);
+    const fakeRuntime = {
+      send: runtimeSend,
+      appendExternalMessageToActiveTurn: vi.fn(),
+    } as any;
+
+    await drainResend('deck_resend_tm', async (entry) => deliverTransportResendEntry(fakeRuntime, entry));
+    expect(runtimeSend).toHaveBeenCalledTimes(3);
+    expect(runtimeSend.mock.calls[0]?.[4]).toMatchObject({ targetMachineNodeId: '1000000001' });
+    expect(runtimeSend.mock.calls[1]?.[4]).toMatchObject({ targetMachineNodeId: '1000000002' });
+    expect(runtimeSend.mock.calls[2]?.[4]?.targetMachineNodeId).toBeUndefined();
   });
 });

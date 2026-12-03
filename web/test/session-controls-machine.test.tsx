@@ -43,6 +43,7 @@ const groupedMachines: MachineListItem[] = [
 
 let activeMachines: MachineListItem[] = groupedMachines;
 let activeMachinesLoaded = true;
+let refetchMachinesSpy = vi.fn(async () => activeMachines);
 
 vi.mock('../src/hooks/useMachines.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../src/hooks/useMachines.js')>();
@@ -55,7 +56,7 @@ vi.mock('../src/hooks/useMachines.js', async (importOriginal) => {
       loading: false,
       error: null,
       stale: false,
-      refetch: vi.fn(),
+      refetch: (...args: unknown[]) => refetchMachinesSpy(...args),
     }),
   };
 });
@@ -75,6 +76,7 @@ function renderControls(overrides?: {
   activeSession?: Record<string, unknown>;
   serverId?: string;
   serverName?: string;
+  compact?: boolean;
 }) {
   const onSend = vi.fn();
   const ws = {
@@ -100,6 +102,7 @@ function renderControls(overrides?: {
       connected={true}
       activeSession={activeSession as any}
       quickData={quickData}
+      compact={overrides?.compact}
       serverId={overrides?.serverId ?? 'srv1'}
       serverName={overrides?.serverName}
       sessions={[]}
@@ -117,11 +120,13 @@ function typeInto(editor: HTMLElement, text: string) {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   localStorage.clear();
   sessionStorage.clear();
   activeMachines = groupedMachines;
   activeMachinesLoaded = true;
+  refetchMachinesSpy = vi.fn(async () => activeMachines);
   delete (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
   vi.clearAllMocks();
 });
@@ -430,5 +435,209 @@ describe('Target Machine button & pinned entries', () => {
     });
     fireEvent.mouseDown(agentPinned);
     expect(execCommandMock).toHaveBeenCalledWith('insertText', false, 'target_machine.agent_host_insert');
+  });
+
+  it('exposes Target Machine selector on full and compact terminal agent sessions while hiding it on shell/script', () => {
+    const fullTerm = renderControls({
+      activeSession: { name: 'deck_app_term', runtimeType: 'process', agentType: 'claude-code' },
+    });
+    expect(fullTerm.container.querySelector('[data-testid="target-machine-btn"]')).toBeTruthy();
+    cleanup();
+
+    const compactTerm = renderControls({
+      compact: true,
+      activeSession: { name: 'deck_app_term_compact', runtimeType: 'process', agentType: 'claude-code' },
+    });
+    expect(compactTerm.container.querySelector('.shortcuts')).toBeNull();
+    expect(compactTerm.container.querySelector('[data-testid="target-machine-btn"]')).toBeTruthy();
+    cleanup();
+
+    const shellTerm = renderControls({
+      activeSession: { name: 'deck_app_shell', runtimeType: 'process', agentType: 'shell' },
+    });
+    expect(shellTerm.container.querySelector('[data-testid="target-machine-btn"]')).toBeNull();
+    cleanup();
+
+    const scriptTerm = renderControls({
+      activeSession: { name: 'deck_app_script', runtimeType: 'process', agentType: 'script' },
+    });
+    expect(scriptTerm.container.querySelector('[data-testid="target-machine-btn"]')).toBeNull();
+  });
+
+  it('traverses pinned ^ rows via ArrowDown/ArrowUp/Enter and preserves both Agent Host insert and Enable Control on merged row', async () => {
+    activeMachines = ungroupedMachines;
+    const installThisComputer = vi.fn(async () => ({ ok: false as const, errorCode: 'mint_failed' as const }));
+    const getStatus = vi.fn(async () => ({
+      currentOrigin: 'https://im.example',
+      nodeId: null,
+      identityServerOrigin: null,
+      boundToDifferentServer: false,
+      localBoundServerId: 'srv-agent-host',
+      canInstallThisComputer: true,
+      installing: false,
+    }));
+    (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localNode: {
+        getStatus,
+        installThisComputer,
+        onChanged: () => () => {},
+      },
+    };
+
+    const { container, editor } = renderControls({ serverId: 'srv-agent-host', serverName: 'Agent Host Box' });
+    await waitFor(() => expect(getStatus).toHaveBeenCalled());
+    await Promise.resolve();
+    editor.focus();
+    typeInto(editor, '^');
+
+    const mergedRow = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controls-machine-pinned-this_computer_agent_node"]');
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    expect(mergedRow.getAttribute('data-hl')).toBe('true');
+
+    // Explicit Enable control button on merged row works independently without inserting Agent Host label.
+    const enableBtn = mergedRow.querySelector('[data-testid="controls-machine-enable-this-computer"]') as HTMLButtonElement;
+    expect(enableBtn).toBeTruthy();
+    fireEvent.mouseDown(enableBtn);
+    await waitFor(() => expect(installThisComputer).toHaveBeenCalledTimes(1));
+    expect(execCommandMock).not.toHaveBeenCalled();
+
+    // Pressing ArrowDown moves highlight from pinned merged row into visibleMachines[0]; ArrowUp returns to pinned row; Enter inserts Agent Host label.
+    fireEvent.keyDown(editor, { key: 'ArrowDown' });
+    await waitFor(() => {
+      const firstVisible = container.querySelector('[data-machine-node-id="1000000001"]');
+      expect(firstVisible?.getAttribute('data-hl')).toBe('true');
+    });
+    fireEvent.keyDown(editor, { key: 'ArrowUp' });
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="controls-machine-pinned-this_computer_agent_node"]')?.getAttribute('data-hl')).toBe('true');
+    });
+    fireEvent.keyDown(editor, { key: 'Enter' });
+    expect(execCommandMock).toHaveBeenCalledWith('insertText', false, 'target_machine.agent_host_insert');
+  });
+
+  it('waits for post-install node online === true before auto-locking, cancels on session switch, and surfaces timeout error', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let machineList: MachineListItem[] = [
+      { serverId: 'srv-self', nodeId: '1000000099', refName: 'this-pc', displayName: 'This PC Ready', os: 'darwin', online: false, execEnabled: true },
+    ];
+    activeMachines = machineList;
+    refetchMachinesSpy = vi.fn(async () => machineList);
+
+    const installThisComputer = vi.fn(async () => ({ ok: true as const, nodeId: '1000000099', localBoundServerId: 'srv-self' }));
+    (window as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      localNode: {
+        getStatus: vi.fn(async () => ({
+          currentOrigin: 'https://im.example',
+          nodeId: null,
+          identityServerOrigin: null,
+          boundToDifferentServer: false,
+          localBoundServerId: 'srv-agent-other',
+          canInstallThisComputer: true,
+          installing: false,
+        })),
+        installThisComputer,
+        onChanged: () => () => {},
+      },
+    };
+
+    const { container, rerender } = renderControls({
+      activeSession: { name: 'deck_app_s1', runtimeType: 'transport', agentType: 'claude-code' },
+      serverId: 'srv-1',
+      serverName: 'Remote Agent',
+    });
+
+    fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]')!);
+    const enablePinned = await waitFor(() => {
+      const btn = document.querySelector('[data-testid="target-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(enablePinned);
+
+    // Must NOT lock while online === false; shows waiting_online state.
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="target-machine-waiting-online"]')).toBeTruthy();
+    });
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).not.toContain('This PC Ready');
+
+    // Bring node online and advance poll tick -> auto-locks cleanly.
+    machineList = [
+      { serverId: 'srv-self', nodeId: '1000000099', refName: 'this-pc', displayName: 'This PC Ready', os: 'darwin', online: true, execEnabled: true },
+    ];
+    activeMachines = machineList;
+    await vi.advanceTimersByTimeAsync(1300);
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).toContain('This PC Ready');
+    });
+
+    // Session switch during waiting cancels auto-lock so new session stays on Agent.
+    machineList = [
+      { serverId: 'srv-self', nodeId: '1000000099', refName: 'this-pc', displayName: 'This PC Ready', os: 'darwin', online: false, execEnabled: true },
+    ];
+    activeMachines = machineList;
+    rerender(
+      <SessionControls
+        ws={{ connected: true, sendSessionCommand: vi.fn(), sendSessionCommandUrgent: vi.fn(), send: vi.fn(), sendInput: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        connected={true}
+        activeSession={{ name: 'deck_app_s2', project: 'app', role: 'w1', agentType: 'claude-code', runtimeType: 'transport', state: 'idle', projectDir: '/work/app' } as any}
+        quickData={quickData}
+        serverId="srv-1"
+        serverName="Remote Agent"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+    fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]')!);
+    fireEvent.click(document.querySelector('[data-testid="target-machine-pinned-this_computer"]')!);
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="target-machine-waiting-online"]')).toBeTruthy();
+    });
+    rerender(
+      <SessionControls
+        ws={{ connected: true, sendSessionCommand: vi.fn(), sendSessionCommandUrgent: vi.fn(), send: vi.fn(), sendInput: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        connected={true}
+        activeSession={{ name: 'deck_app_s3', project: 'app', role: 'w2', agentType: 'claude-code', runtimeType: 'transport', state: 'idle', projectDir: '/work/app' } as any}
+        quickData={quickData}
+        serverId="srv-1"
+        serverName="Remote Agent"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+    machineList = [
+      { serverId: 'srv-self', nodeId: '1000000099', refName: 'this-pc', displayName: 'This PC Ready', os: 'darwin', online: true, execEnabled: true },
+    ];
+    activeMachines = machineList;
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).not.toContain('This PC Ready');
+
+    // Staying on s3 while node never comes online triggers timeout feedback after 45s.
+    machineList = [
+      { serverId: 'srv-self', nodeId: '1000000099', refName: 'this-pc', displayName: 'This PC Ready', os: 'darwin', online: false, execEnabled: true },
+    ];
+    activeMachines = machineList;
+    if (!document.querySelector('[data-testid="target-machine-menu"]')) {
+      fireEvent.click(container.querySelector('[data-testid="target-machine-btn"]')!);
+    }
+    const retryEnableBtn = await waitFor(() => {
+      const btn = document.querySelector('[data-testid="target-machine-pinned-this_computer"]');
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(retryEnableBtn);
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="target-machine-waiting-online"]')).toBeTruthy();
+    });
+    await vi.advanceTimersByTimeAsync(46_000);
+    await waitFor(() => {
+      expect(document.querySelector('[role="alert"]')?.textContent).toContain('target_machine.error.online_timeout');
+    });
   });
 });

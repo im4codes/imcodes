@@ -12,7 +12,7 @@ import {
   isEnterpriseSchemaGuardHttpError,
 } from '../enterprise-host.js';
 import { isAllowedServerUrl } from '../security/server-url.js';
-import { controlledNodeInstallCommand } from '../services/controlled-node-install-command.js';
+import { controlledNodeInstallCommand, renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
 import { compress } from 'hono/compress';
 import { z } from 'zod';
 import { lstat, open, readdir, type FileHandle } from 'node:fs/promises';
@@ -566,6 +566,19 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
     },
   }, c.env.DB).catch(() => {});
 
+  const installScriptSha256 = installCode
+    ? sha256Hex(
+      renderControlledNodeInstallScript({
+        serverUrl,
+        installCode,
+        os,
+        arch,
+        abiProfile,
+        windowsAuthenticodeSignerSha256: os === 'win' ? v.descriptor.authenticodeSignerSha256 : undefined,
+      }).body,
+    )
+    : null;
+
   return c.json({
     ticketId: inserted.id,
     ticket: issuedTicket,
@@ -585,6 +598,7 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
       ? {
         installCode,
         installCommand: controlledNodeInstallCommand(serverUrl, installCode, os),
+        installScriptSha256,
       }
       : {}),
   });

@@ -851,7 +851,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     expect(minted.status).toBe(200);
     const body = await minted.json() as {
       ticketId: string; delivery: string; maxConsumes: number | null;
-      installCode?: string; installCommand?: string;
+      installCode?: string; installCommand?: string; installScriptSha256?: string;
     };
 
     expect(body.delivery).toBe(CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND);
@@ -887,6 +887,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
     const script = await app.request(`/i/${body.installCode}`);
     expect(script.status).toBe(200);
     const scriptBody = await script.text();
+    expect(body.installScriptSha256).toBe(sha256(scriptBody));
     expect(scriptBody).toContain(body.installCode!);
     expect(scriptBody).toContain("imcodes_expect_os='linux'");
     // Rendering must not spend a download slot, or probing would exhaust it.

@@ -42,13 +42,12 @@ import {
 import {
   type ControlledNodeCredential,
   defaultCredentialPath,
-  defaultPublicIdentityPath,
   defaultStagedExecutablePath,
+  hasPendingPublicIdentitySync,
   persistCredential,
-  persistPublicIdentity,
   readEnrollmentBlob,
+  syncPublicIdentityProjection,
 } from './enrollment.js';
-import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { createControlledNodeIdAdopter } from './controlled-node-id-adoption.js';
 import { REMOTE_DESKTOP_LOCAL_MANAGEMENT, type RemoteDesktopLocalPermissionTarget } from '../../shared/remote-desktop-local-management.js';
 import { DESKTOP_SETUP_DEFAULT_RELAY_URL } from '../../shared/desktop-setup-auth.js';
@@ -413,11 +412,22 @@ async function main(): Promise<void> {
     credential = bootstrap.credential;
   }
 
-  if (isControlledNodeId(credential.nodeId)) {
-    await persistPublicIdentity(credential, defaultPublicIdentityPath(defaultCredentialPath())).catch((err) => {
-      logger.warn({ err }, 'failed to persist controlled-node public identity');
-    });
-  }
+  let latestCredential = credential;
+  let publicIdentitySyncInFlight = false;
+  const syncPublicIdentityBestEffort = async (reason: 'startup' | 'heartbeat') => {
+    if (publicIdentitySyncInFlight) return;
+    publicIdentitySyncInFlight = true;
+    try {
+      await syncPublicIdentityProjection(latestCredential, defaultCredentialPath(), {
+        onProjectionError: (err, targetPath) => {
+          logger.warn({ err, targetPath, reason }, 'failed to sync controlled-node public identity');
+        },
+      });
+    } finally {
+      publicIdentitySyncInFlight = false;
+    }
+  };
+  await syncPublicIdentityBestEffort('startup');
 
   // A failing health-signal write repeats every 15 s for as long as it fails: report it once an hour, not 5,760 times a day.
   const reportHealthError = (err: unknown): void => {
@@ -486,7 +496,14 @@ async function main(): Promise<void> {
     ? undefined
     : createControlledNodeIdAdopter({
       credential,
-      persist: (updated) => persistCredential(updated, defaultCredentialPath()),
+      persist: async (updated) => {
+        latestCredential = updated;
+        await persistCredential(updated, defaultCredentialPath(), {
+          onProjectionError: (err, targetPath) => {
+            logger.warn({ err, targetPath, reason: 'adoption' }, 'failed to sync controlled-node public identity after adoption');
+          },
+        });
+      },
       start: (nodeId) => startLocalManagement(nodeId),
       log: logger,
     });
@@ -509,6 +526,9 @@ async function main(): Promise<void> {
     onHeartbeatAck: () => {
       liveness?.recordAuthenticatedHeartbeat();
       healthLease?.recordAuthenticatedHeartbeat();
+      if (hasPendingPublicIdentitySync(defaultCredentialPath())) {
+        void syncPublicIdentityBestEffort('heartbeat');
+      }
     },
     onConnectionActivity: liveness?.recordConnectionActivity,
     endpoints,

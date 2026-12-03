@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -129,7 +130,8 @@ describe('PC App local controlled-node IPC', () => {
         expect(headers.get('origin')).toBe('https://im.example');
         expect(headers.get('x-csrf-token')).toBeTruthy();
         expect(headers.get('x-imcodes-expected-user-id')).toBe('usr_123');
-        return new Response(JSON.stringify({ installCode: '01ABCD2345EF' }), { status: 200 });
+        const installScriptSha256 = createHash('sha256').update('#!/bin/sh\necho installed\n').digest('hex');
+        return new Response(JSON.stringify({ installCode: '01ABCD2345EF', installScriptSha256 }), { status: 200 });
       }
       if (url === 'https://im.example/i/01ABCD2345EF') {
         expect(init?.redirect).toBe('error');
@@ -160,7 +162,10 @@ describe('PC App local controlled-node IPC', () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
-      if (url.endsWith('/api/enroll/v2/ticket')) return new Response(JSON.stringify({ installCode: '01ABCD2345EF' }), { status: 200 });
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        const installScriptSha256 = createHash('sha256').update('Invoke-ImcodesInstall -Code "01ABCD2345EF"').digest('hex');
+        return new Response(JSON.stringify({ installCode: '01ABCD2345EF', installScriptSha256 }), { status: 200 });
+      }
       if (url.endsWith('/i/01ABCD2345EF')) return new Response('Invoke-ImcodesInstall -Code "01ABCD2345EF"', { status: 200 });
       return new Response('', { status: 404 });
     });
@@ -290,5 +295,177 @@ describe('PC App local controlled-node IPC', () => {
     }
     expect(handlers.has(PC_APP_LOCAL_NODE_CHANNELS.getStatus)).toBe(false);
     expect(handlers.has(PC_APP_LOCAL_NODE_CHANNELS.installThisComputer)).toBe(false);
+  });
+
+  it('rejects mint responses missing installScriptSha256 before downloading or elevating', async () => {
+    const tempDir = makeTempDir('pc-app-missing-sha-');
+    const runCommand = vi.fn(async () => {});
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/user/me')) {
+        return new Response(JSON.stringify({ id: 'u-1' }), { status: 200 });
+      }
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        return new Response(JSON.stringify({ installCode: 'code1234', installCommand: 'curl ...' }), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      tempRoot: tempDir,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      runCommand,
+    }));
+
+    const res = await ctrl.installThisComputer();
+    expect(res).toEqual({ ok: false, errorCode: 'mint_failed' });
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(readdirSync(tempDir)).toEqual([]);
+  });
+
+  it('fails closed on installer script SHA-256 mismatch without staging or elevating', async () => {
+    const tempDir = makeTempDir('pc-app-bad-sha-');
+    const runCommand = vi.fn(async () => {});
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/user/me')) {
+        return new Response(JSON.stringify({ id: 'u-1' }), { status: 200 });
+      }
+      if (url.endsWith('/api/enroll/v2/ticket')) {
+        return new Response(JSON.stringify({
+          installCode: '01ABCD2345EF',
+          installScriptSha256: 'a'.repeat(64),
+        }), { status: 200 });
+      }
+      if (url.endsWith('/i/01ABCD2345EF')) {
+        return new Response('#!/bin/sh\necho tampered\n', { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      tempRoot: tempDir,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      runCommand,
+    }));
+
+    const res = await ctrl.installThisComputer();
+    expect(res).toEqual({ ok: false, errorCode: 'download_failed' });
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(readdirSync(tempDir)).toEqual([]);
+  });
+
+  it('stages verified Windows installer privately and quotes space/ampersand paths safely in RunAs', async () => {
+    const baseTmp = makeTempDir('pc-app-win-tmp-');
+    const spacedTemp = join(baseTmp, 'Alice Smith & Co');
+    mkdirSync(spacedTemp, { recursive: true });
+    const scriptBody = 'Invoke-ImcodesInstall -Code "01ABCD2345EF"\r\n';
+    const expectedSha = createHash('sha256').update(Buffer.from(scriptBody, 'utf8')).digest('hex');
+    const seenCmds: Array<{ file: string; args: readonly string[]; env?: Record<string, string> }> = [];
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      platform: 'win32',
+      arch: 'x64',
+      tempRoot: spacedTemp,
+      identityPaths: [join(baseTmp, 'pub-identity.json')],
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/auth/user/me')) {
+          return new Response(JSON.stringify({ id: 'u-1' }), { status: 200 });
+        }
+        if (url.endsWith('/api/enroll/v2/ticket')) {
+          return new Response(JSON.stringify({
+            installCode: '01ABCD2345EF',
+            installScriptSha256: expectedSha,
+          }), { status: 200 });
+        }
+        if (url.endsWith('/i/01ABCD2345EF')) {
+          return new Response(scriptBody, { status: 200 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      }) as unknown as typeof fetch,
+      runCommand: vi.fn(async (file, args, _timeout, extraEnv) => {
+        seenCmds.push({ file, args, env: extraEnv });
+        writeFileSync(join(baseTmp, 'pub-identity.json'), JSON.stringify({
+          version: 1,
+          nodeId: '9988776655',
+          serverUrl: 'https://im.example',
+        }));
+      }),
+    }));
+
+    const res = await ctrl.installThisComputer();
+    expect(res.ok).toBe(true);
+    expect(seenCmds).toHaveLength(1);
+    expect(seenCmds[0].file).toMatch(/powershell\.exe$/i);
+    expect(seenCmds[0].args[0]).toBe('-NoProfile');
+    expect(seenCmds[0].args[2]).toBe('-EncodedCommand');
+    const psScript = Buffer.from(seenCmds[0].args[3]!, 'base64').toString('utf16le');
+    expect(psScript).toContain('$env:IMCODES_NODE_INSTALL_SCRIPT');
+    expect(psScript).toContain('$argLine =');
+    expect(psScript).toContain('-ArgumentList $argLine');
+    expect(psScript).not.toContain('Alice Smith & Co');
+    expect(seenCmds[0].env?.IMCODES_NODE_INSTALL_SCRIPT).toContain('Alice Smith & Co');
+    expect(seenCmds[0].env?.IMCODES_NODE_INSTALL_SCRIPT).toMatch(/install\.ps1$/);
+    expect(readdirSync(spacedTemp)).toEqual([]);
+  });
+
+  it('aborts installThisComputer when the trusted server origin changes mid-flow or post-elevation', async () => {
+    const baseTmp = makeTempDir('pc-app-origin-switch-');
+    let currentOrigin: string | null = 'https://im.example';
+    const scriptBody = '#!/bin/sh\necho ok\n';
+    const expectedSha = createHash('sha256').update(Buffer.from(scriptBody, 'utf8')).digest('hex');
+
+    // Case 1: switched during download before elevation
+    const runCommandBefore = vi.fn(async () => {});
+    const ctrlBefore = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      tempRoot: baseTmp,
+      getCurrentTrustedOrigin: () => currentOrigin,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'u-1' }), { status: 200 });
+        if (url.endsWith('/api/enroll/v2/ticket')) {
+          return new Response(JSON.stringify({ installCode: '01ABCD2345EF', installScriptSha256: expectedSha }), { status: 200 });
+        }
+        if (url.endsWith('/i/01ABCD2345EF')) {
+          currentOrigin = 'https://other.example.com';
+          return new Response(scriptBody, { status: 200 });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      }) as unknown as typeof fetch,
+      runCommand: runCommandBefore,
+    }));
+    const resBefore = await ctrlBefore.installThisComputer();
+    expect(resBefore).toEqual({ ok: false, errorCode: 'untrusted_origin' });
+    expect(runCommandBefore).not.toHaveBeenCalled();
+
+    // Case 2: switched via invalidateOriginContext() during elevation/post-install
+    currentOrigin = 'https://im.example';
+    const ctrlDuring = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      tempRoot: baseTmp,
+      getCurrentTrustedOrigin: () => currentOrigin,
+      identityPaths: [join(baseTmp, 'pub-id.json')],
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/auth/user/me')) return new Response(JSON.stringify({ id: 'u-1' }), { status: 200 });
+        if (url.endsWith('/api/enroll/v2/ticket')) {
+          return new Response(JSON.stringify({ installCode: '01ABCD2345GH', installScriptSha256: expectedSha }), { status: 200 });
+        }
+        if (url.endsWith('/i/01ABCD2345GH')) return new Response(scriptBody, { status: 200 });
+        throw new Error(`unexpected fetch: ${url}`);
+      }) as unknown as typeof fetch,
+      runCommand: vi.fn(async () => {
+        currentOrigin = 'https://other.example.com';
+        ctrlDuring.invalidateOriginContext();
+      }),
+    }));
+    const resDuring = await ctrlDuring.installThisComputer();
+    expect(resDuring).toEqual({ ok: false, errorCode: 'untrusted_origin' });
   });
 });

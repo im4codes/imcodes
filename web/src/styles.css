@@ -905,6 +905,7 @@ html.native-ios-mac .chat-dl-btn {
 .target-machine-status-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
 .target-machine-install-cta { font-size: 11px; color: #38bdf8; font-weight: 500; margin-top: 2px; }
 .target-machine-inline-install-btn { padding: 3px 6px; border-radius: 5px; border: 1px solid rgba(56, 189, 248, 0.45); background: rgba(14, 116, 144, 0.25); color: #7dd3fc; font-size: 10px; cursor: pointer; flex-shrink: 0; }
+.target-machine-install-status { font-size: 11px; color: #7dd3fc; padding: 2px 6px; }
 .target-machine-install-error { font-size: 11px; color: #fca5a5; padding: 2px 6px; }
 .target-machine-row-check { flex-shrink: 0; font-size: 12px; color: #38bdf8; }
 .target-machine-rd-btn { width: 26px; min-width: 26px; height: 26px; border-radius: 6px; border: 1px solid rgba(148, 163, 184, 0.22); background: rgba(15, 23, 42, 0.55); color: #cbd5e1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 12px; }
@@ -3573,13 +3574,17 @@ html.native-ios-mac .chat-dl-btn {
   .shortcut-btn-icon.shortcut-btn-stop {
     min-width: 48px;
     width: 48px;
-    padding-top: 7px;
-    padding-bottom: 7px;
-    margin-top: -4px;
-    margin-bottom: -4px;
-    font-size: 19px;
+    min-height: 44px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+    margin-top: -8px;
+    margin-bottom: -8px;
+    font-size: 20px;
     line-height: 1;
     border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
   .shortcut-btn-target-machine { max-width: 96px; padding: 0 5px; font-size: 10px; }
   .shortcuts-model { padding: 4px 4px 4px 0; }

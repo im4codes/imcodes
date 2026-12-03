@@ -261,6 +261,22 @@ export function sanitizeTargetMachineDisplayName(raw: unknown): string | undefin
   return [...cleaned].slice(0, MACHINE_DISPLAY_NAME_MAX).join('');
 }
 
+const TARGET_MACHINE_PREAMBLE_RE = /<imcodes-target-machine\b[^>]*\bnodeId="([1-9][0-9]{9})"[^>]*>[\s\S]*?<\/imcodes-target-machine>/g;
+const TARGET_MACHINE_SINGLE_RE = /<imcodes-target-machine\b[^>]*\bnodeId="([1-9][0-9]{9})"[^>]*>[\s\S]*?<\/imcodes-target-machine>/;
+
+/** Extract the canonical 10-digit nodeId from a rendered target-machine preamble, if present. */
+export function extractTargetMachineNodeIdFromPreamble(preamble: string | undefined | null): string | undefined {
+  if (typeof preamble !== 'string' || !preamble) return undefined;
+  const match = TARGET_MACHINE_SINGLE_RE.exec(preamble);
+  return match?.[1] && isControlledNodeId(match[1]) ? match[1] : undefined;
+}
+
+/** Remove any `<imcodes-target-machine>` blocks from a preamble (used when keeping control commands raw). */
+export function stripTargetMachinePreambles(preamble: string | undefined | null): string {
+  if (typeof preamble !== 'string' || !preamble) return '';
+  return preamble.replace(TARGET_MACHINE_PREAMBLE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 /**
  * Build the concise per-turn `<imcodes-target-machine>` agent preamble for a
  * user-selected controlled node. Returns `undefined` if `raw` does not carry a

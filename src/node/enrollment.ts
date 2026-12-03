@@ -4,7 +4,7 @@ import {
 } from '../../shared/controlled-node-abi.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants as fsConstants, type Stats } from 'node:fs';
-import { chmod, chown, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
+import { chmod, chown, lstat, mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { basename, dirname, join, win32 as win32Path } from 'node:path';
 import {
@@ -976,6 +976,122 @@ async function writePublicIdentityFile(
   await fsyncParentDirectory(path);
 }
 
+const pendingPublicIdentitySyncPaths = new Set<string>();
+
+export interface PublicIdentitySyncOptions {
+  mirrorPath?: string | null;
+  onProjectionError?: (error: unknown, targetPath: string) => void;
+  /** Test/fault-injection hook to simulate projection failure cleanly. */
+  writeTarget?: (
+    path: string,
+    payload: ControlledNodePublicIdentity,
+    dirMode: number | undefined,
+    options: { applyPublicDirAclOnWin32?: boolean },
+  ) => Promise<void>;
+}
+
+export interface PublicIdentitySyncResult {
+  ok: boolean;
+  dirty: boolean;
+  errors: Array<{ path: string; message: string }>;
+}
+
+export function hasPendingPublicIdentitySync(credentialPath = defaultCredentialPath()): boolean {
+  return pendingPublicIdentitySyncPaths.has(credentialPath);
+}
+
+export function clearPendingPublicIdentitySyncForTests(): void {
+  pendingPublicIdentitySyncPaths.clear();
+}
+
+async function unlinkSafeNonSymlink(targetPath: string): Promise<void> {
+  try {
+    await assertWritablePathIsNotSymlink(targetPath, 'public_identity_path_is_symlink');
+    await unlink(targetPath);
+  } catch (error) {
+    if (isNotFoundError(error)) return;
+    throw error;
+  }
+}
+
+async function invalidateStalePublicIdentity(targetPath: string): Promise<void> {
+  try {
+    await unlinkSafeNonSymlink(targetPath);
+    return;
+  } catch {
+    // Unlink failed (e.g. directory immutable/missing unlink perm); try overwriting
+    // with an explicit invalid sentinel if it is a regular writable file.
+  }
+  try {
+    await assertWritablePathIsNotSymlink(targetPath, 'public_identity_path_is_symlink');
+    const st = await lstat(targetPath);
+    if (st.isFile()) {
+      await writeFile(targetPath, `${JSON.stringify({ version: 1, invalid: true })}\n`, { encoding: 'utf8', mode: 0o644 });
+    }
+  } catch {
+    // Best-effort invalidation only.
+  }
+}
+
+/**
+ * Synchronize non-sensitive public-identity files (alongside `credential.json`
+ * and optional system mirror) with `credential`. Failures never roll back or
+ * fail an already-committed credential; stale mirrors are invalidated and the
+ * path stays marked dirty so startup/heartbeat retries converge cleanly.
+ */
+export async function syncPublicIdentityProjection(
+  credential: Pick<ControlledNodeCredential, 'nodeId' | 'serverUrl'>,
+  credentialPath = defaultCredentialPath(),
+  options: PublicIdentitySyncOptions = {},
+): Promise<PublicIdentitySyncResult> {
+  const payload = parseControlledNodePublicIdentity({
+    version: 1,
+    nodeId: credential.nodeId,
+    serverUrl: credential.serverUrl,
+  });
+  const alongsidePath = defaultPublicIdentityPath(credentialPath);
+  const mirrorPath = options.mirrorPath !== undefined
+    ? options.mirrorPath
+    : (credentialPath === defaultCredentialPath() ? defaultSystemPublicIdentityMirrorPath() : null);
+  const writeFn = options.writeTarget ?? writePublicIdentityFile;
+  const targets: Array<{ path: string; isMirror: boolean }> = [{ path: alongsidePath, isMirror: false }];
+  if (mirrorPath && mirrorPath !== alongsidePath) {
+    targets.push({ path: mirrorPath, isMirror: true });
+  }
+
+  const errors: Array<{ path: string; message: string }> = [];
+  for (const target of targets) {
+    try {
+      if (payload) {
+        const existing = await readPublicIdentity(target.path);
+        if (existing && existing.nodeId === payload.nodeId && existing.serverUrl === payload.serverUrl) {
+          continue;
+        }
+        await writeFn(
+          target.path,
+          payload,
+          target.isMirror ? 0o755 : undefined,
+          { applyPublicDirAclOnWin32: target.isMirror },
+        );
+      } else {
+        await unlinkSafeNonSymlink(target.path);
+      }
+    } catch (error) {
+      errors.push({ path: target.path, message: error instanceof Error ? error.message : String(error) });
+      options.onProjectionError?.(error, target.path);
+      await invalidateStalePublicIdentity(target.path);
+    }
+  }
+
+  const dirty = errors.length > 0;
+  if (dirty) {
+    pendingPublicIdentitySyncPaths.add(credentialPath);
+  } else {
+    pendingPublicIdentitySyncPaths.delete(credentialPath);
+  }
+  return { ok: !dirty, dirty, errors };
+}
+
 /**
  * Write non-sensitive `{ version: 1, nodeId, serverUrl }` metadata (never any
  * secret) atomically so unprivileged desktop apps can identify this computer.
@@ -998,26 +1114,17 @@ export async function persistPublicIdentity(
   if (path === defaultPublicIdentityPath()) {
     const mirrorPath = defaultSystemPublicIdentityMirrorPath();
     if (mirrorPath) {
-      await writePublicIdentityFile(mirrorPath, payload, 0o755, { applyPublicDirAclOnWin32: true }).catch(() => {});
+      await writePublicIdentityFile(mirrorPath, payload, 0o755, { applyPublicDirAclOnWin32: true });
     }
   }
 }
 
 export async function removePublicIdentity(path = defaultPublicIdentityPath()): Promise<void> {
-  const unlinkSafe = async (targetPath: string) => {
-    try {
-      await assertWritablePathIsNotSymlink(targetPath, 'public_identity_path_is_symlink');
-      await unlink(targetPath);
-    } catch (error) {
-      if (isNotFoundError(error)) return;
-      throw error;
-    }
-  };
-  await unlinkSafe(path);
+  await unlinkSafeNonSymlink(path);
   if (path === defaultPublicIdentityPath()) {
     const mirrorPath = defaultSystemPublicIdentityMirrorPath();
     if (mirrorPath) {
-      await unlinkSafe(mirrorPath).catch(() => {});
+      await unlinkSafeNonSymlink(mirrorPath);
     }
   }
 }
@@ -1035,14 +1142,14 @@ export async function readPublicIdentity(
   }
 }
 
-export async function persistCredential(credential: ControlledNodeCredential, path = defaultCredentialPath()): Promise<void> {
+export async function persistCredential(
+  credential: ControlledNodeCredential,
+  path = defaultCredentialPath(),
+  projectionOptions?: PublicIdentitySyncOptions,
+): Promise<void> {
   await assertWritablePathIsNotSymlink(path, 'credential_path_is_symlink');
   await writeProtectedJson(path, credential);
-  if (isControlledNodeId(credential.nodeId)) {
-    await persistPublicIdentity(credential, defaultPublicIdentityPath(path));
-  } else {
-    await removePublicIdentity(defaultPublicIdentityPath(path));
-  }
+  await syncPublicIdentityProjection(credential, path, projectionOptions);
 }
 
 export function buildEnrollRedeemV2Request(

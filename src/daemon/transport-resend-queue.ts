@@ -81,6 +81,8 @@ export interface ResendEntry {
   messageOrigin?: ChatMessageOrigin;
   /** Provider-visible context to pass through TransportSessionRuntime messagePreamble. */
   messagePreamble?: string;
+  /** Canonical 10-digit controlled nodeId targeted by this queued message (prevents cross-target batching). */
+  targetMachineNodeId?: string;
   /** Original clientMessageId so command.ack correlation survives the resend. */
   commandId: string;
   /** Stable queue identity. Command ids are receipts only and never queue authority ids. */
@@ -234,6 +236,7 @@ function enqueueResendInternal(
     ...(normalizedEntry.aliasAudit ? { aliasAudit: normalizedEntry.aliasAudit } : {}),
     ...(normalizedEntry.messageOrigin ? { messageOrigin: normalizedEntry.messageOrigin } : {}),
     ...(normalizedEntry.messagePreamble ? { messagePreamble: normalizedEntry.messagePreamble } : {}),
+    ...(normalizedEntry.targetMachineNodeId ? { targetMachineNodeId: normalizedEntry.targetMachineNodeId } : {}),
     ...(normalizedEntry.attachments?.length ? { attachmentRefs: normalizedEntry.attachments } : {}),
     ...(normalizedEntry.sharedActor ? { sharedActorEnvelope: normalizedEntry.sharedActor } : {}),
     ...(normalizedEntry.sharedMachineAuthority ? { sharedMachineAuthority: normalizedEntry.sharedMachineAuthority } : {}),

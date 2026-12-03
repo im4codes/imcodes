@@ -90,7 +90,10 @@ import {
   type ChatFileReferenceResolutionResult,
 } from './session-file-reference-resolver.js';
 import { normalizeChatFileReference } from '../../shared/chat-local-path.js';
-import { buildTargetMachinePreamble } from '../../shared/machine-reference.js';
+import {
+  buildTargetMachinePreamble,
+  extractTargetMachineNodeIdFromPreamble,
+} from '../../shared/machine-reference.js';
 import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
@@ -6271,7 +6274,17 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     currentRecords: preferenceIngest.records,
   });
   const attachmentRetentionPreamble = buildAttachmentRetentionPreamble(displayText);
-  const targetMachinePreamble = buildTargetMachinePreamble(cmd.targetMachine);
+  const isShellLikeSendTarget = record?.agentType === 'shell' || record?.agentType === 'script';
+  const isControlOrVerbatimCommand = isSlashControlCommandText(trimmedText)
+    || Boolean((cmd as any).verbatim)
+    || isShellLikeSendTarget
+    || (record?.runtimeType !== 'transport' && trimmedText.startsWith('!'));
+  const targetMachinePreamble = isControlOrVerbatimCommand
+    ? undefined
+    : buildTargetMachinePreamble(cmd.targetMachine);
+  const targetMachineNodeId = targetMachinePreamble
+    ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
+    : undefined;
   const processAgentPreamble = mergeAgentMessagePreambles(targetMachinePreamble, attachmentRetentionPreamble);
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
     ? extractSessionSupervisionSnapshot(record?.transportConfig ?? null)
@@ -6369,6 +6382,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       // reconnect while the timeline records nothing about what was delivered.
       ...(aliasAudit ? { aliasAudit } : {}),
       ...(agentMessagePreamble ? { messagePreamble: agentMessagePreamble } : {}),
+      ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
       commandId: effectiveId,
@@ -6466,6 +6480,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       // the expansion, or this delivery lands unauditable.
       ...(aliasAudit ? { aliasAudit } : {}),
       ...(agentMessagePreamble ? { messagePreamble: agentMessagePreamble } : {}),
+      ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
       commandId: effectiveId,
@@ -6645,13 +6660,14 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       // `aliasAudit` must ride the metadata, not just the immediate emit: a
       // queued/resent message emits its user.message later from session-manager,
       // which can only anchor what the entry carries.
-      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || aliasProviderText || aliasAudit || requestedDeliveryMode)
+      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || aliasProviderText || aliasAudit || requestedDeliveryMode || targetMachineNodeId)
         ? {
             ...(sharedActor ? { sharedActor } : {}),
             ...liveCommandAuthorities(),
             ...(aliasProviderText ? { providerText: aliasProviderText } : {}),
             ...(aliasAudit ? { aliasAudit } : {}),
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
+            ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
           }
         : undefined;
       const result = agentMessagePreamble
@@ -6960,7 +6976,10 @@ async function sendProcessSessionMessage(
   }
 
   const agentMessagePreamble = options?.agentMessagePreamble?.trim();
-  if (agentMessagePreamble && !isVerbatim) {
+  const isControlOrBangTurn = isVerbatim
+    || isSlashControlCommandText(finalText.trim())
+    || finalText.trimStart().startsWith('!');
+  if (agentMessagePreamble && !isControlOrBangTurn) {
     sendText = `${agentMessagePreamble}\n\n${sendText}`;
   }
 
