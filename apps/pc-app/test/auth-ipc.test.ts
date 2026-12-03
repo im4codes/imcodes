@@ -339,6 +339,184 @@ describe('PC App passkey loopback auth IPC', () => {
     expect(handlers.has(PC_APP_AUTH_CHANNELS.startPasskey)).toBe(false);
   });
 
+  it('pins ceremonies to initiating origin/sender across pending bind, callback arrival, navigation, and renderer exit', async () => {
+    // Case A1: Origin changes from server A to server B while prior ceremony cleanup is awaiting before bind
+    const { ipcMain, handlers } = createMockIpcMain();
+    let currentOrigin = 'https://a.im.codes';
+    const openedUrls: string[] = [];
+    let onOpen: ((url: string) => void) | null = null;
+    let unblockFirstOpen: (() => void) | null = null;
+    let openCount = 0;
+
+    const controller = createPcAppAuthController({
+      isTrustedSender: (_event, expectedOrigin) => !expectedOrigin || currentOrigin === expectedOrigin,
+      getCurrentTrustedOrigin: () => currentOrigin,
+      openExternal: async (url) => {
+        openedUrls.push(url);
+        onOpen?.(url);
+        openCount += 1;
+        if (openCount === 1) {
+          await new Promise<void>((resolveOpen) => {
+            unblockFirstOpen = resolveOpen;
+          });
+        }
+      },
+      timeoutMs: 10_000,
+    });
+    controller.registerIpc(ipcMain);
+    const startHandler = handlers.get(PC_APP_AUTH_CHANNELS.startPasskey)!;
+
+    // Start first ceremony on origin A
+    const firstPromise = startHandler({ sender: { id: 1 } }, { action: 'login' });
+    await vi.waitFor(() => expect(openedUrls).toHaveLength(1));
+
+    // Start second ceremony on origin A, then immediately switch trusted origin to B before prevCeremony finishes cancelling
+    const secondPromise = startHandler({ sender: { id: 1 } }, { action: 'login' });
+    currentOrigin = 'https://b.im.codes';
+    unblockFirstOpen?.();
+
+    expect(await firstPromise).toEqual({ ok: false, error: 'cancelled' });
+    expect(await secondPromise).toEqual({ ok: false, error: 'origin_changed' });
+    // Second ceremony must NOT open system browser for origin B (or A) after origin switched
+    expect(openedUrls).toHaveLength(1);
+
+    // Case A2: Origin changes AFTER bind finishes and BEFORE openExternal is invoked
+    let getOriginCalls = 0;
+    const postBindOpened: string[] = [];
+    const postBindCtrl = createPcAppAuthController({
+      isTrustedSender: (_event, expectedOrigin) => !expectedOrigin || getOriginCalls < 3 || expectedOrigin === 'https://b.im.codes',
+      getCurrentTrustedOrigin: () => {
+        getOriginCalls += 1;
+        // Calls 1 & 2 happen before srv.listen; call 3 happens inside srv.listen callback right before openExternal
+        return getOriginCalls >= 3 ? 'https://b.im.codes' : 'https://a.im.codes';
+      },
+      openExternal: (url) => {
+        postBindOpened.push(url);
+      },
+      timeoutMs: 10_000,
+    });
+    const { ipcMain: pbIpc, handlers: pbHandlers } = createMockIpcMain();
+    postBindCtrl.registerIpc(pbIpc);
+    expect(await pbHandlers.get(PC_APP_AUTH_CHANNELS.startPasskey)!({ sender: { id: 1 } }, { action: 'login' })).toEqual({
+      ok: false,
+      error: 'origin_changed',
+    });
+    expect(postBindOpened).toEqual([]);
+    await postBindCtrl.dispose();
+
+    // Case B: Origin changes AFTER openExternal launched browser for origin A, BEFORE callback arrives
+    currentOrigin = 'https://a.im.codes';
+    openedUrls.length = 0;
+    const launchedOnA = new Promise<string>((resolveUrl) => {
+      onOpen = resolveUrl;
+    });
+    const postLaunchPromise = startHandler({ sender: { id: 1 } }, { action: 'login' });
+    const launchUrlA = new URL(await launchedOnA);
+    onOpen = null;
+    const cbInfoA = parseDesktopPasskeyCallbackUrl(launchUrlA.searchParams.get('callback')!)!;
+
+    currentOrigin = 'https://b.im.codes';
+    const lateRes = await httpGet(
+      `${cbInfoA.origin}${DESKTOP_PASSKEY_CALLBACK_PATH}?state=${encodeURIComponent(cbInfoA.state!)}&nonce=stolen_nonce&userId=usr_a`,
+    );
+    expect(lateRes.status).toBe(200);
+    expect(lateRes.body).toMatch(/not completed|未完成/);
+    expect(await postLaunchPromise).toEqual({ ok: false, error: 'origin_changed' });
+    await expect(httpGet(cbInfoA.origin + DESKTOP_PASSKEY_CALLBACK_PATH)).rejects.toThrow();
+
+    await controller.dispose();
+
+    // Case C: Inside createPcAppShell, did-navigate (e.g. switching server) and render-process-gone abort active ceremonies
+    const userDataDir = mkdtempSync(join(tmpdir(), 'pc-app-auth-origin-pin-'));
+    tempDirs.push(userDataDir);
+    const { ipcMain: shellIpc, handlers: shellHandlers } = createMockIpcMain();
+    let mainUrl = 'https://a.im.codes/login';
+    const shellOpenedUrls: string[] = [];
+
+    const topFrame: PcAppIpcFrameLike = {
+      get url() {
+        return mainUrl;
+      },
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    topFrame.top = topFrame;
+
+    const session = Object.assign(new EventEmitter(), {
+      setPermissionRequestHandler: vi.fn(),
+      setPermissionCheckHandler: vi.fn(),
+      clearStorageData: vi.fn(async () => {}),
+      cookies: { on: vi.fn(), get: vi.fn(async () => []) },
+    });
+
+    const fakeWebContents = Object.assign(new EventEmitter(), {
+      id: 1,
+      isDestroyed: () => false,
+      getURL: () => mainUrl,
+      get mainFrame() {
+        return topFrame;
+      },
+      setWindowOpenHandler: vi.fn(),
+      reload: vi.fn(),
+      reloadIgnoringCache: vi.fn(),
+      toggleDevTools: vi.fn(),
+      executeJavaScript: vi.fn(async () => undefined),
+      send: vi.fn(),
+      session,
+    });
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir,
+      ipcMain: shellIpc,
+      createMainWindow: () => Object.assign(new EventEmitter(), {
+        isDestroyed: () => false,
+        webContents: fakeWebContents,
+        loadURL: vi.fn(async (url: string) => {
+          mainUrl = url;
+        }),
+        show: vi.fn(),
+        focus: vi.fn(),
+      }),
+      createPromptWindow: vi.fn() as never,
+      setApplicationMenu: vi.fn(),
+      openExternal: (url) => {
+        shellOpenedUrls.push(url);
+      },
+      showSaveDialogSync: vi.fn(),
+      showMessageBox: vi.fn(async () => ({ response: 0 })),
+    });
+
+    shell.store.addServer('https://a.im.codes', 'Server A');
+    shell.store.addServer('https://b.im.codes', 'Server B');
+    await shell.selectServer('https://a.im.codes');
+
+    const shellStart = shellHandlers.get(PC_APP_AUTH_CHANNELS.startPasskey)!;
+    const navCeremonyPromise = shellStart({ sender: fakeWebContents, senderFrame: topFrame }, { action: 'login' });
+    await vi.waitFor(() => expect(shellOpenedUrls).toHaveLength(1));
+    const navCb = new URL(shellOpenedUrls[0]!).searchParams.get('callback')!;
+
+    // Navigating or switching servers aborts the in-flight ceremony immediately
+    mainUrl = 'https://b.im.codes/login';
+    fakeWebContents.emit('did-navigate', {}, mainUrl);
+    expect(await navCeremonyPromise).toEqual({ ok: false, error: 'navigation' });
+    await expect(httpGet(navCb)).rejects.toThrow();
+
+    // Renderer crash/exit also aborts any in-flight ceremony immediately
+    await shell.selectServer('https://b.im.codes');
+    const crashCeremonyPromise = shellStart({ sender: fakeWebContents, senderFrame: topFrame }, { action: 'login' });
+    await vi.waitFor(() => expect(shellOpenedUrls).toHaveLength(2));
+    const crashCb = new URL(shellOpenedUrls[1]!).searchParams.get('callback')!;
+
+    fakeWebContents.emit('render-process-gone', {}, { reason: 'crashed' });
+    expect(await crashCeremonyPromise).toEqual({ ok: false, error: 'renderer_gone' });
+    await expect(httpGet(crashCb)).rejects.toThrow();
+
+    await shell.dispose();
+  });
+
   it('exposes auth.startPasskeyAuth and auth.cancelPasskeyAuth in preload.cts', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const preloadSrc = readFileSync(resolve(testDir, '../src/preload.cts'), 'utf8');

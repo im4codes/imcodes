@@ -1,15 +1,16 @@
-/**
- * @vitest-environment node
- */
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Hono } from 'hono';
+import { applyPlaywrightBrowsersOverride } from '../util/playwright-browsers-env.js';
 import { passkeyRoutes } from '../../server/src/routes/passkey-auth.js';
 import type { Database } from '../../server/src/db/client.js';
 import type { Env } from '../../server/src/env.js';
+
+const ROOT = path.resolve(import.meta.dirname, '../..');
+const requireWeb = createRequire(path.join(ROOT, 'web/package.json'));
 
 function createCspBrowserTestServer() {
   const users = new Map<string, { id: string; display_name: string | null; status: string; sessions_valid_after: number }>();
@@ -176,39 +177,46 @@ describe('Desktop Passkey /api/auth/passkey/native real Chromium CSP form-action
     }
   });
 
-  it('completes real WebAuthn register and login form submissions across 302 loopback redirect under real Chromium CSP', { timeout: 30000 }, async () => {
-    const require = createRequire(import.meta.url);
-    const { chromium } = require('playwright') as typeof import('playwright');
-    const executablePath = existsSync(chromium.executablePath())
-      ? chromium.executablePath()
-      : (existsSync('/snap/bin/chromium') ? '/snap/bin/chromium' : '');
-    if (!executablePath) return;
-
-    const authSrv = createCspBrowserTestServer();
-    servers.push(authSrv.server);
-    const authPort = await authSrv.start();
-
-    const callbackHits: string[] = [];
-    const loopbackSrv = http.createServer((req, res) => {
-      if ((req.url ?? '').startsWith('/auth/callback')) {
-        callbackHits.push(req.url ?? '');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<html><body>loopback-ok</body></html>');
-        return;
-      }
-      res.writeHead(404);
-      res.end('not found');
-    });
-    servers.push(loopbackSrv);
-    const loopbackPort = await new Promise<number>((resolvePort) => {
-      loopbackSrv.listen(0, '127.0.0.1', () => {
-        const addr = loopbackSrv.address();
-        resolvePort(typeof addr === 'object' && addr ? addr.port : 0);
-      });
-    });
-
-    const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox'] });
+  it('completes real WebAuthn register and login form submissions across 302 loopback redirect under real Chromium CSP', { timeout: 30000 }, async (ctx) => {
+    const restorePlaywrightBrowsersEnv = applyPlaywrightBrowsersOverride();
+    let browser: import('playwright').Browser | null = null;
     try {
+      const { chromium } = requireWeb('playwright') as typeof import('playwright');
+      try {
+        // Launches Chromium or chromium-headless-shell automatically from PLAYWRIGHT_BROWSERS_PATH
+        browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!process.env.CI && /executable doesn't exist|failed to launch/i.test(msg)) {
+          ctx.skip();
+          return;
+        }
+        throw err;
+      }
+
+      const authSrv = createCspBrowserTestServer();
+      servers.push(authSrv.server);
+      const authPort = await authSrv.start();
+
+      const callbackHits: string[] = [];
+      const loopbackSrv = http.createServer((req, res) => {
+        if ((req.url ?? '').startsWith('/auth/callback')) {
+          callbackHits.push(req.url ?? '');
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<html><body>loopback-ok</body></html>');
+          return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+      servers.push(loopbackSrv);
+      const loopbackPort = await new Promise<number>((resolvePort) => {
+        loopbackSrv.listen(0, '127.0.0.1', () => {
+          const addr = loopbackSrv.address();
+          resolvePort(typeof addr === 'object' && addr ? addr.port : 0);
+        });
+      });
+
       const context = await browser.newContext();
       const page = await context.newPage();
       const cdp = await context.newCDPSession(page);
@@ -230,8 +238,6 @@ describe('Desktop Passkey /api/auth/passkey/native real Chromium CSP form-action
         }
       });
 
-      // 1. Real passkey registration (creates passkey on virtual authenticator + user in DB -> 302 to loopback)
-      // 2. Real passkey login using the credential just registered -> 302 to loopback
       for (const action of ['register', 'login'] as const) {
         const verifier = randomBytes(32).toString('base64url');
         const codeChallenge = createHash('sha256').update(verifier, 'utf8').digest('base64url');
@@ -261,7 +267,8 @@ describe('Desktop Passkey /api/auth/passkey/native real Chromium CSP form-action
       expect(authSrv.nonces.size).toBe(2);
       await context.close();
     } finally {
-      await browser.close();
+      await browser?.close();
+      restorePlaywrightBrowsersEnv();
     }
   });
 });

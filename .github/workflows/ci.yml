@@ -694,6 +694,8 @@ jobs:
       - run: ./scripts/ci-npm-ci.sh .
       - name: Install web deps (active timeline refresh e2e wrapper invokes web vitest)
         run: ./scripts/ci-npm-ci.sh web
+      - name: Install server deps (passkey desktop CSP browser e2e imports server auth routes)
+        run: ./scripts/ci-npm-ci.sh server
       - name: Configure shared Playwright browser path
         run: |
           # Test HOME is isolated per file; keep browsers outside it and the checkout.

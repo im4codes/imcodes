@@ -26,7 +26,7 @@ export type PcAppPasskeyResult =
   | { ok: false; error: string };
 
 export interface PcAppAuthControllerDeps {
-  isTrustedSender: (event: PcAppIpcInvokeEventLike) => boolean;
+  isTrustedSender: (event: PcAppIpcInvokeEventLike, expectedOrigin?: string) => boolean;
   getCurrentTrustedOrigin: () => string | null;
   openExternal: (url: string) => Promise<void> | void;
   focusWindow?: () => Promise<unknown> | void;
@@ -37,7 +37,7 @@ export interface PcAppAuthControllerDeps {
 export interface PcAppAuthController {
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
-  dispose: () => Promise<void>;
+  dispose: (error?: string) => Promise<void>;
 }
 
 function timingSafeStringEqual(a: string, b: string): boolean {
@@ -142,6 +142,14 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
     const displayName = typeof opts.displayName === 'string' ? opts.displayName.trim().slice(0, 100) : '';
     const deviceName = typeof opts.deviceName === 'string' ? opts.deviceName.trim().slice(0, 100) : '';
 
+    const isCeremonyOriginAndSenderValid = (): boolean => {
+      const currentOrigin = deps.getCurrentTrustedOrigin();
+      if (!currentOrigin || currentOrigin !== initialTrustedOrigin) {
+        return false;
+      }
+      return deps.isTrustedSender(event, initialTrustedOrigin);
+    };
+
     // Synchronously reserve this generation and invalidate any previous in-flight ceremony
     // BEFORE awaiting anything so concurrent clicks/IPC invokes can never overwrite/leak sockets.
     const ceremonyId = ++latestCeremonyId;
@@ -216,9 +224,8 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
       return resultPromise;
     }
 
-    const trustedOrigin = deps.getCurrentTrustedOrigin();
-    if (!trustedOrigin) {
-      await cleanup({ ok: false, error: 'untrusted_origin' });
+    if (!isCeremonyOriginAndSenderValid()) {
+      await cleanup({ ok: false, error: 'origin_changed' });
       return resultPromise;
     }
 
@@ -245,6 +252,18 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
         if (!timingSafeStringEqual(returnedState, state)) {
           res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Invalid state');
+          return;
+        }
+
+        if (!isCeremonyOriginAndSenderValid() || ceremonyId !== latestCeremonyId) {
+          const html = renderCallbackHtml(deps.getLocale?.(), false);
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+          });
+          res.end(html);
+          void cleanup({ ok: false, error: 'origin_changed' });
           return;
         }
 
@@ -282,7 +301,7 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
         srv.once('error', onBindError);
         srv.listen(0, '127.0.0.1', () => {
           srv.off('error', onBindError);
-          if (settled || ceremonyId !== latestCeremonyId) {
+          if (settled || ceremonyId !== latestCeremonyId || !isCeremonyOriginAndSenderValid()) {
             void closeServer(srv).finally(() => {
               markBindSettled();
               reject(new Error('Ceremony cancelled during bind'));
@@ -306,13 +325,12 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
         void cleanup({ ok: false, error: 'loopback_error' });
       });
 
-      const activeOrigin = deps.getCurrentTrustedOrigin();
       if (settled || ceremonyId !== latestCeremonyId) {
         await cleanup({ ok: false, error: 'cancelled' });
         return resultPromise;
       }
-      if (!activeOrigin) {
-        await cleanup({ ok: false, error: 'untrusted_origin' });
+      if (!isCeremonyOriginAndSenderValid()) {
+        await cleanup({ ok: false, error: 'origin_changed' });
         return resultPromise;
       }
 
@@ -322,7 +340,7 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
       timer.unref?.();
 
       const callbackUrl = `http://127.0.0.1:${port}${DESKTOP_PASSKEY_CALLBACK_PATH}?state=${encodeURIComponent(state)}`;
-      const launchUrl = new URL('/api/auth/passkey/native', activeOrigin);
+      const launchUrl = new URL('/api/auth/passkey/native', initialTrustedOrigin);
       launchUrl.searchParams.set('callback', callbackUrl);
       launchUrl.searchParams.set('action', action);
       launchUrl.searchParams.set('desktop', '1');
@@ -342,7 +360,14 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
           void cleanup({ ok: false, error: 'open_external_failed' });
         });
     } catch {
-      await cleanup({ ok: false, error: settled ? 'cancelled' : 'open_external_failed' });
+      await cleanup({
+        ok: false,
+        error: settled
+          ? 'cancelled'
+          : !isCeremonyOriginAndSenderValid()
+            ? 'origin_changed'
+            : 'open_external_failed',
+      });
     }
 
     return resultPromise;
@@ -375,9 +400,9 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
     registeredIpc = ipcMain;
   };
 
-  const dispose = async (): Promise<void> => {
+  const dispose = async (error = 'cancelled'): Promise<void> => {
     latestCeremonyId += 1;
-    await cancelActive('cancelled');
+    await cancelActive(error);
   };
 
   return {

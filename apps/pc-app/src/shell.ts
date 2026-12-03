@@ -585,7 +585,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     writeText: deps.writeClipboardText,
   });
   const authController = createPcAppAuthController({
-    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    isTrustedSender: (event, expectedOrigin) => {
+      if (!isTrustedMainWindowTopFrameSender(event)) return false;
+      if (expectedOrigin && controller.currentTrustedOrigin() !== expectedOrigin) return false;
+      return true;
+    },
     getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
     openExternal: openExternalSafely,
     focusWindow: async () => {
@@ -737,11 +741,13 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         void voice.stopListening({ abort: true });
       }
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
+      void authController.dispose('navigation');
       rebuildMenu();
     });
 
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
+      void authController.dispose('renderer_gone');
     });
 
     win.webContents.on('did-finish-load', () => {
