@@ -871,6 +871,7 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   /** Messages queued while a turn is in flight. Drained and merged on turn completion. */
   private _pendingMessages: PendingTransportMessage[] = [];
+  private readonly _queuedViaRuntimeIds = new Set<string>();
   /**
    * Monotonic version of the pending-queue, bumped on EVERY mutation
    * (enqueue / drain / edit / remove / kill). The runtime owns the queue,
@@ -2568,6 +2569,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           continue;
         }
       }
+      this._queuedViaRuntimeIds.add(clientMessageId);
       recovered.push(entry);
       liveIds.add(clientMessageId);
     }
@@ -2818,6 +2820,36 @@ export class TransportSessionRuntime implements SessionRuntime {
    * therefore leave the lease quarantined instead of manufacturing a delivery
    * tombstone for text the provider never saw.
    */
+  private emitQueueFailureEvent(
+    clientMessageId: string,
+    dropReason: QueueDropReason,
+    failureReason?: string,
+    snapshot?: QueueSnapshot,
+  ): void {
+    this._queuedViaRuntimeIds.delete(clientMessageId);
+    try {
+      const resolvedSnapshot = snapshot ?? getTransportQueueStore().readSnapshotSafely(this.sessionKey, failureReason ?? dropReason);
+      timelineEmitter.emit(this.sessionKey, 'transport.queue.failure', {
+        type: 'transport.queue.failure',
+        sessionName: this.sessionKey,
+        clientMessageId,
+        queueEpoch: resolvedSnapshot.queueEpoch || 'ephemeral',
+        queueAuthorityId: resolvedSnapshot.queueAuthorityId || 'ephemeral',
+        pendingMessageVersion: resolvedSnapshot.pendingMessageVersion ?? this._pendingVersion,
+        dropReason,
+        ...(failureReason ? { failureReason } : {}),
+      }, { source: 'daemon', confidence: 'high' });
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey, clientMessageId, dropReason }, 'runtime: queue failure event emit failed');
+    }
+  }
+
+  /**
+   * Provider acceptance is irreversible: a reply or queued command can no
+   * longer be lost across restarts or treated as unsent. Emit delivery facts
+   * for finalized queue handoffs AND for queued entries that fell back to
+   * direct delivery (e.g. transient SQLite enqueue outage).
+   */
   private recordAcceptedDispatchDelivery(dispatchId: number): void {
     if (this._activeDispatchId !== dispatchId) return;
     const store = getTransportQueueStore();
@@ -2852,29 +2884,55 @@ export class TransportSessionRuntime implements SessionRuntime {
         );
       }
     }
-    if (queueClientMessageIds.length === 0) return;
-    try {
-      const finalized = store.finalizeSentBatch(
-        this.sessionKey,
-        queueClientMessageIds,
-        deliveryFrameId,
-        undefined,
-        this.queueRecipient ?? null,
-      );
-      for (const fact of finalized.deliveryFacts) {
-        timelineEmitter.emit(this.sessionKey, 'transport.queue.delivery', { ...fact }, {
-          source: 'daemon',
-          confidence: 'high',
-        });
+    const finalizedIds = new Set<string>();
+    if (queueClientMessageIds.length > 0) {
+      try {
+        const finalized = store.finalizeSentBatch(
+          this.sessionKey,
+          queueClientMessageIds,
+          deliveryFrameId,
+          undefined,
+          this.queueRecipient ?? null,
+        );
+        for (const fact of finalized.deliveryFacts) {
+          finalizedIds.add(fact.clientMessageId);
+          timelineEmitter.emit(this.sessionKey, 'transport.queue.delivery', { ...fact }, {
+            source: 'daemon',
+            confidence: 'high',
+          });
+        }
+        this._pendingVersion = Math.max(this._pendingVersion, finalized.snapshot.pendingMessageVersion);
+      } catch (err) {
+        // The tombstones above make the rows non-replayable; a later reconcile
+        // removes any handoff rows left by a crash or transient SQLite failure.
+        logger.warn(
+          { err, sessionKey: this.sessionKey, clientMessageIds, deliveryFrameId },
+          'runtime: queue finalization failed after provider acceptance; tombstone will reconcile later',
+        );
       }
-      this._pendingVersion = Math.max(this._pendingVersion, finalized.snapshot.pendingMessageVersion);
-    } catch (err) {
-      // The tombstones above make the rows non-replayable; a later reconcile
-      // removes any handoff rows left by a crash or transient SQLite failure.
-      logger.warn(
-        { err, sessionKey: this.sessionKey, clientMessageIds, deliveryFrameId },
-        'runtime: queue finalization failed after provider acceptance; tombstone will reconcile later',
-      );
+    }
+    const directQueuedEntries = this._activeDispatchEntries.filter(
+      (entry) => this._queuedViaRuntimeIds.has(entry.clientMessageId) && !finalizedIds.has(entry.clientMessageId),
+    );
+    for (const entry of this._activeDispatchEntries) {
+      if (finalizedIds.has(entry.clientMessageId) || this._queuedViaRuntimeIds.has(entry.clientMessageId)) {
+        this._queuedViaRuntimeIds.delete(entry.clientMessageId);
+      }
+    }
+    if (directQueuedEntries.length > 0) {
+      const snapshot = store.readSnapshotSafely(this.sessionKey, 'direct_queued_delivery');
+      for (const entry of directQueuedEntries) {
+        timelineEmitter.emit(this.sessionKey, 'transport.queue.delivery', {
+          type: 'transport.queue.delivery',
+          sessionName: this.sessionKey,
+          clientMessageId: entry.clientMessageId,
+          queueEpoch: snapshot.queueEpoch || 'ephemeral',
+          queueAuthorityId: snapshot.queueAuthorityId || 'ephemeral',
+          pendingMessageVersion: snapshot.pendingMessageVersion ?? this._pendingVersion,
+          deliveryFrameId,
+          deliveryFrameVersion: snapshot.pendingMessageVersion ?? this._pendingVersion,
+        }, { source: 'daemon', confidence: 'high' });
+      }
     }
   }
 
@@ -2986,8 +3044,16 @@ export class TransportSessionRuntime implements SessionRuntime {
           undefined,
           this.queueRecipient ?? null,
         );
-        if (entry.queueHandoff) {
-          store.markFailed(this.sessionKey, entry.clientMessageId, 'dispatch_failed');
+        const failedSnapshot = entry.queueHandoff
+          ? store.markFailed(this.sessionKey, entry.clientMessageId, 'dispatch_failed')
+          : undefined;
+        if (entry.queueHandoff || this._queuedViaRuntimeIds.has(entry.clientMessageId)) {
+          this.emitQueueFailureEvent(
+            entry.clientMessageId,
+            'expired',
+            options.reason ?? 'dispatch_failed',
+            failedSnapshot,
+          );
         }
       } catch (err) {
         logger.warn(
@@ -3811,11 +3877,23 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (activity.blockingWorkCount > 0 || deferForPendingAskQuestion || this._pendingThreadRotation || this._recoverableRetryTimer !== null) {
       const existing = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
       if (existing) {
+        this._queuedViaRuntimeIds.add(entry.clientMessageId);
         if (deferForPendingAskQuestion && !existing.askAnswer) {
           this.demoteAskQuestionBlockedEntriesToFifo([existing]);
         }
+        if (
+          !this.hasPendingAskQuestion()
+          && activity.blockingWorkCount === 0
+          && this._recoverableRetryTimer === null
+          && !this._sending
+          && !this._activeTurn
+          && !this._pendingThreadRotation
+        ) {
+          this._drainPending();
+        }
         return 'queued';
       }
+      this._queuedViaRuntimeIds.add(entry.clientMessageId);
       if (metadata?.queuePlacement === 'front') {
         this._pendingMessages.unshift(entry);
       } else {
@@ -3834,6 +3912,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             this._pendingMessages = this._pendingMessages.filter(
               (candidate) => candidate.clientMessageId !== entry.clientMessageId,
             );
+            this.emitQueueFailureEvent(entry.clientMessageId, 'user_cleared', 'cancelled_tombstone', persisted.queueSnapshot);
           }
         }
       } catch (err) {
@@ -3855,7 +3934,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           this.scheduleActiveAppendFlush(null);
         }
       } else if (
-        this._pendingThreadRotation
+        (this._pendingThreadRotation || (deferForPendingAskQuestion && !this.hasPendingAskQuestion()))
         && activity.blockingWorkCount === 0
         && this._recoverableRetryTimer === null
         && !this._sending
@@ -4010,6 +4089,16 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (mutated) {
       this._pendingVersion++;
+    }
+    if (
+      !this.hasPendingAskQuestion()
+      && !this.hasActiveTurnWork()
+      && this._recoverableRetryTimer === null
+      && !this._sending
+      && !this._activeTurn
+      && this._pendingMessages.length > 0
+    ) {
+      this.drainPendingIfNoActiveTurn('ask-question-demoted-idle');
     }
   }
 
@@ -4724,6 +4813,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       logger.warn({ err, sessionKey: this.sessionKey, clientMessageId }, 'transport queue sqlite drop failed; preserving runtime-local removal');
     }
     this._pendingVersion++;
+    this.emitQueueFailureEvent(clientMessageId, 'user_cleared', 'removed');
     return removed ?? null;
   }
 
@@ -4782,6 +4872,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       logger.warn({ err, sessionKey: this.sessionKey, reason }, 'transport queue sqlite dropAll failed; preserving runtime-local clear');
     }
     this._pendingVersion++;
+    for (const entry of removed) {
+      this.emitQueueFailureEvent(entry.clientMessageId, reason, reason);
+    }
     return removed;
   }
 
@@ -5141,7 +5234,15 @@ export class TransportSessionRuntime implements SessionRuntime {
           'transport runtime kill cleared pending messages',
         );
         try {
-          getTransportQueueStore().reset(this.sessionKey, 'user_clear');
+          const resetSnapshot = getTransportQueueStore().reset(this.sessionKey, 'user_clear');
+          timelineEmitter.emit(this.sessionKey, 'transport.queue.reset', {
+            type: 'transport.queue.reset',
+            sessionName: this.sessionKey,
+            queueEpoch: resetSnapshot.queueEpoch || 'ephemeral',
+            queueAuthorityId: resetSnapshot.queueAuthorityId || 'ephemeral',
+            pendingMessageVersion: resetSnapshot.pendingMessageVersion ?? this._pendingVersion,
+            resetReason: 'user_clear',
+          }, { source: 'daemon', confidence: 'high' });
         } catch (err) {
           logger.warn({ err, sessionKey: this.sessionKey }, 'transport queue sqlite reset failed during runtime kill');
         }

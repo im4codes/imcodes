@@ -10236,5 +10236,81 @@ ${PREFERENCE_CONTEXT_END}`;
       await waitForProviderSendCount(mock.provider, 2);
       expect(JSON.stringify((mock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('cron wakeup');
     });
+
+    it('drains a protected delegation reply when its original turn already ended before FIFO takeover', async () => {
+      let localPendingQ = false;
+      const notifyActiveDelegation = vi.fn().mockResolvedValue(true);
+      const localMock = makeMockProvider();
+      localMock.provider.capabilities = {
+        ...localMock.provider.capabilities,
+        activeNotificationMode: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.LIVE_ACTIVE_TURN,
+      };
+      localMock.provider.hasPendingQuestion = vi.fn(() => localPendingQ);
+      localMock.provider.notifyActiveDelegation = notifyActiveDelegation;
+      localMock.provider.send = vi.fn().mockResolvedValue(undefined);
+
+      const localRuntime = new TransportSessionRuntime(localMock.provider, 'deck_test_late_takeover');
+      await localRuntime.initialize({ sessionKey: 'deck_test_late_takeover' });
+      try {
+        expect(localRuntime.send('initial turn', 'msg-late-1')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, 1);
+
+        // Question opens while Turn 1 is active, then closes and Turn 1 completes
+        // before the deliverDelegationNotification microtask resumes into FIFO takeover.
+        localPendingQ = true;
+        localMock.fireTool('sess-1', { id: 'ask-late', name: 'ask_question', status: 'running' });
+
+        const deliveryPromise = localRuntime.deliverDelegationNotification({
+          notificationId: 'notif-late-takeover',
+          delegationId: 'del-late-takeover',
+          sourceSessionName: 'deck_sub_worker',
+          text: 'late takeover delegation reply',
+        });
+
+        localPendingQ = false;
+        localMock.fireTool('sess-1', { id: 'ask-late', name: 'ask_question', status: 'complete' });
+        localMock.fireComplete('sess-1');
+
+        await expect(deliveryPromise).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+        expect(notifyActiveDelegation).not.toHaveBeenCalled();
+
+        await waitForProviderSendCount(localMock.provider, 2);
+        expect(JSON.stringify((localMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('late takeover delegation reply');
+        expect(localRuntime.pendingEntries).toEqual([]);
+
+        // Finish Turn 2 before starting the control turn.
+        localMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        // Control: when Turn 1 is still active, a protected delegation reply stays queued until Turn 1 completes.
+        const controlSendCountBefore = (localMock.provider.send as ReturnType<typeof vi.fn>).mock.calls.length;
+        expect(localRuntime.send('control turn', 'msg-late-ctrl')).toBe('sent');
+        await waitForProviderSendCount(localMock.provider, controlSendCountBefore + 1);
+
+        localPendingQ = true;
+        localMock.fireTool('sess-1', { id: 'ask-ctrl', name: 'ask_question', status: 'running' });
+
+        const ctrlDeliveryPromise = localRuntime.deliverDelegationNotification({
+          notificationId: 'notif-late-ctrl',
+          delegationId: 'del-late-ctrl',
+          sourceSessionName: 'deck_sub_worker',
+          text: 'control active turn reply',
+        });
+
+        localPendingQ = false;
+        localMock.fireTool('sess-1', { id: 'ask-ctrl', name: 'ask_question', status: 'complete' });
+
+        await expect(ctrlDeliveryPromise).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.QUEUED);
+        await flushDispatch();
+        expect(localMock.provider.send).toHaveBeenCalledTimes(controlSendCountBefore + 1);
+        expect(localRuntime.pendingEntries.map((m) => m.text)).toContain('control active turn reply');
+
+        localMock.fireComplete('sess-1');
+        await waitForProviderSendCount(localMock.provider, controlSendCountBefore + 2);
+        expect(JSON.stringify((localMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[controlSendCountBefore + 1])).toContain('control active turn reply');
+      } finally {
+        await localRuntime.kill().catch(() => {});
+      }
+    });
   });
 });

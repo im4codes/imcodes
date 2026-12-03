@@ -450,6 +450,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
           retryDelayMs: CRON_TRANSIENT_RETRY_DELAY_MS,
           maxAttempts: CRON_TRANSIENT_MAX_ATTEMPTS,
           maxWaitMs: CRON_COMMAND_ATTEMPT_TIMEOUT_MS,
+          runtime: transportRuntime,
         });
         try {
           await dispatchAttempt(1);
@@ -985,6 +986,7 @@ interface CronCommandResultCollectorOptions {
   retryDelayMs?: number;
   maxAttempts?: number;
   maxWaitMs?: number;
+  runtime?: { pendingEntries?: readonly { clientMessageId: string }[]; providerSessionId?: string | null };
 }
 
 /** Collect assistant output after a cron command until session goes idle, then send result to server. */
@@ -1013,6 +1015,8 @@ function collectCommandResult(
   let finished = false;
   let waitingForQueueDeliveryId: string | null = null;
   const seenQueueDeliveryIds = new Set<string>();
+  const seenQueueFailures = new Map<string, string>();
+  let seenQueueResetReason: string | null = null;
   let attemptTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let unsub = () => {};
@@ -1117,13 +1121,36 @@ function collectCommandResult(
       }
       return;
     }
-    if (waitingForQueueDeliveryId) {
-      if (e.type === 'transport.queue.failure' && e.payload.clientMessageId === waitingForQueueDeliveryId) {
-        finish('error', `Cron queued command failed before delivery to ${sessionId}`);
-        return;
+    if (e.type === 'transport.queue.failure' && typeof e.payload.clientMessageId === 'string') {
+      const detail = `Cron queued command failed (${String(e.payload.failureReason ?? e.payload.dropReason ?? 'dispatch_failed')}) before delivery to ${sessionId}`;
+      seenQueueFailures.set(e.payload.clientMessageId, detail);
+      if (waitingForQueueDeliveryId === e.payload.clientMessageId) {
+        finish('error', detail);
       }
-      if (e.type === 'transport.queue.reset') {
-        finish('error', `Cron queued command reset before delivery to ${sessionId}`);
+      return;
+    }
+    if (e.type === 'transport.queue.reset') {
+      const reason = String(e.payload.resetReason ?? 'reset');
+      seenQueueResetReason = reason;
+      if (waitingForQueueDeliveryId) {
+        finish('error', `Cron queued command reset (${reason}) before delivery to ${sessionId}`);
+      }
+      return;
+    }
+    if (waitingForQueueDeliveryId) {
+      const waitId = waitingForQueueDeliveryId;
+      const matchedPayloadFailed = Array.isArray(e.payload.failedMessageEntries)
+        ? e.payload.failedMessageEntries.find(
+          (entry: unknown): entry is { clientMessageId?: unknown; failureReason?: unknown } => Boolean(
+            entry && typeof entry === 'object' && (entry as { clientMessageId?: unknown }).clientMessageId === waitId,
+          ),
+        )
+        : undefined;
+      if (matchedPayloadFailed) {
+        const failureReason = typeof matchedPayloadFailed.failureReason === 'string' && matchedPayloadFailed.failureReason.trim()
+          ? ` (${matchedPayloadFailed.failureReason.trim()})`
+          : '';
+        finish('error', `Cron queued command failed${failureReason} before delivery to ${sessionId}`);
         return;
       }
       if ((e.type === 'session.state' || e.type === 'transport.queue.snapshot')
@@ -1131,11 +1158,38 @@ function collectCommandResult(
         && (typeof e.payload.dropReason === 'string' || typeof e.payload.resetReason === 'string')) {
         const stillPending = e.payload.pendingMessageEntries.some(
           (entry: unknown) => entry && typeof entry === 'object'
-            && (entry as { clientMessageId?: unknown }).clientMessageId === waitingForQueueDeliveryId,
+            && (entry as { clientMessageId?: unknown }).clientMessageId === waitId,
         );
         if (!stillPending) {
           const reason = String(e.payload.dropReason ?? e.payload.resetReason);
           finish('error', `Cron queued command cancelled (${reason}) before delivery to ${sessionId}`);
+          return;
+        }
+      }
+      if (e.type === 'session.state') {
+        const state = typeof e.payload.state === 'string' ? e.payload.state : '';
+        if (state === 'stopped') {
+          finish('error', `Cron queued command stopped before delivery to ${sessionId}`);
+          return;
+        }
+        const storeSnapshot = getTransportQueueStore().readSnapshotSafely(sessionId, 'cron_queue_wait_probe');
+        const matchedStoreFailed = storeSnapshot.failedMessageEntries.find((entry) => entry.clientMessageId === waitId);
+        if (matchedStoreFailed) {
+          const failureReason = typeof matchedStoreFailed.failureReason === 'string' && matchedStoreFailed.failureReason.trim()
+            ? ` (${matchedStoreFailed.failureReason.trim()})`
+            : '';
+          finish('error', `Cron queued command failed${failureReason} before delivery to ${sessionId}`);
+          return;
+        }
+        if (state === 'idle') {
+          const hasTombstone = getTransportQueueStore().hasDeliveryTombstone(sessionId, waitId);
+          const inStore = storeSnapshot.pendingMessageEntries.some((entry) => entry.clientMessageId === waitId);
+          const inRuntime = Array.isArray(options.runtime?.pendingEntries)
+            && options.runtime.pendingEntries.some((entry) => entry.clientMessageId === waitId);
+          if (!hasTombstone && !inStore && !inRuntime) {
+            finish('error', `Cron queued command dropped before delivery to ${sessionId}`);
+            return;
+          }
         }
       }
       return;
@@ -1173,6 +1227,15 @@ function collectCommandResult(
     },
     waitForQueueDelivery(clientMessageId: string) {
       if (finished || seenQueueDeliveryIds.has(clientMessageId)) return;
+      const recordedFailure = seenQueueFailures.get(clientMessageId);
+      if (recordedFailure) {
+        finish('error', recordedFailure);
+        return;
+      }
+      if (seenQueueResetReason) {
+        finish('error', `Cron queued command reset (${seenQueueResetReason}) before delivery to ${sessionId}`);
+        return;
+      }
       waitingForQueueDeliveryId = clientMessageId;
       retryScheduled = false;
       if (attemptTimer) {
