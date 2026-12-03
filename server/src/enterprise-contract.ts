@@ -143,7 +143,14 @@ export interface EnterpriseServerShareAuthContext {
 
 export type EnterprisePolicyDecision =
   | { allowed: true }
-  | { allowed: false; status: 400 | 403 | 404 | 409; error: string; reason?: string };
+  | {
+      allowed: false;
+      status: 400 | 403 | 404 | 409;
+      error: string;
+      reason?: string;
+      /** When true, anti-enumeration user-target share routes return their unknown-user response verbatim. */
+      hideTarget?: boolean;
+    };
 
 export interface EnterpriseVoiceShareContext {
   action: 'publish' | 'filter_visible' | 'connect';

@@ -20,8 +20,15 @@ import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 import { teamRoutes } from '../src/routes/team.js';
 import { tabSharingRoutes } from '../src/routes/tab-sharing.js';
 import { listActiveSharesForUser, resolveEffectiveShareCoverage } from '../src/db/tab-sharing.js';
-import { documentSharingRoutes } from '../src/routes/document-sharing.js';
-import { redeemMagicInviteShare, resolveEffectiveDocumentAccess } from '../src/db/document-sharing.js';
+import {
+  documentSharingRoutes,
+} from '../src/routes/document-sharing.js';
+import {
+  hasVerifiedExternalSharePin,
+  redeemMagicInviteShare,
+  resolveEffectiveDocumentAccess,
+  verifyAndBindExternalShareDevice,
+} from '../src/db/document-sharing.js';
 import { sharedContextRoutes } from '../src/routes/shared-context.js';
 import { retireSharedContextProjectionInTx } from '../src/util/memory-delete.js';
 import { remoteVoiceRoutes } from '../src/routes/remote-voice.js';
@@ -121,6 +128,7 @@ class P3TestDb implements Database {
   rdBootstraps = new Map<string, Record<string, unknown>>();
   rdGuestLinks = new Map<string, Record<string, unknown>>();
   rdChallenges = new Map<string, Record<string, unknown>>();
+  rdGuestSessions = new Map<string, Record<string, unknown>>();
   rdPasswords = new Map<string, { host_id: string; generation: number; disabled_at: number | null }>();
   rdPublicIds = new Map<string, { public_id: string; host_id: string; status: string }>();
 
@@ -135,7 +143,19 @@ class P3TestDb implements Database {
   }
 
   async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
-    return fn(this);
+    const snapTab = new Map([...this.tabShares.entries()].map(([k, v]) => [k, { ...v }]));
+    const snapDoc = new Map([...this.docShares.entries()].map(([k, v]) => [k, { ...v }]));
+    const snapBoot = new Map([...this.rdBootstraps.entries()].map(([k, v]) => [k, { ...v }]));
+    const snapSess = new Map([...this.rdGuestSessions.entries()].map(([k, v]) => [k, { ...v }]));
+    try {
+      return await fn(this);
+    } catch (err) {
+      this.tabShares = snapTab;
+      this.docShares = snapDoc;
+      this.rdBootstraps = snapBoot;
+      this.rdGuestSessions = snapSess;
+      throw err;
+    }
   }
 
   async queryOne<T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> {
@@ -181,8 +201,64 @@ class P3TestDb implements Database {
       if (s.includes("role in ('owner', 'admin')") && row.role !== 'owner' && row.role !== 'admin') return null;
       return { ...row } as T;
     }
+    if (s.includes('from server_shares') && s.includes('where id = $2 and server_id = $1')) {
+      const sid = String(params[0]);
+      const id = String(params[1]);
+      const row = this.tabShares.get(id);
+      return (row && row.server_id === sid ? { ...row } : null) as T | null;
+    }
+    if (s.includes('from server_shares where id = $1 and server_id = $2')) {
+      const id = String(params[0]);
+      const sid = String(params[1]);
+      const row = this.tabShares.get(id);
+      return (row && row.server_id === sid ? { ...row } : null) as T | null;
+    }
     if (s.includes('from server_shares where id')) {
       return (this.tabShares.get(String(params[0])) ?? null) as T | null;
+    }
+    if (s.includes('update server_shares set role = $1') && s.includes('returning')) {
+      const id = String(params[3]);
+      const sid = String(params[4]);
+      const row = this.tabShares.get(id);
+      if (!row || row.server_id !== sid) return null;
+      row.role = params[0];
+      row.expires_at = params[1];
+      row.updated_at = params[2];
+      if (params.length >= 6) row.exec_granted = params[5] === true;
+      return { ...row } as T;
+    }
+    if (s.includes('from document_shares where id = $1 and server_id = $2')) {
+      const id = String(params[0]);
+      const sid = String(params[1]);
+      const row = this.docShares.get(id);
+      return (row && row.server_id === sid ? { ...row } : null) as T | null;
+    }
+    if (s.includes('from document_shares where id = $1')) {
+      const row = this.docShares.get(String(params[0]));
+      return (row ? { ...row } : null) as T | null;
+    }
+    if (s.includes('update document_shares set role = $1') && s.includes('returning *')) {
+      const id = String(params[9]);
+      const sid = String(params[10]);
+      const row = this.docShares.get(id);
+      if (!row || row.server_id !== sid) return null;
+      row.role = params[0];
+      row.allow_download = params[1];
+      row.participant_label = params[2];
+      row.label = params[3];
+      row.device_lock_enabled = params[4];
+      row.bound_device_hash = params[5];
+      row.access_code_hash = params[6];
+      row.expires_at = params[7];
+      row.updated_at = params[8];
+      return { ...row } as T;
+    }
+    if (s.includes('update document_shares set bound_device_hash = $1') && s.includes('returning *')) {
+      const row = this.docShares.get(String(params[2]));
+      if (!row || row.bound_device_hash !== null) return null;
+      row.bound_device_hash = params[0];
+      row.updated_at = params[1];
+      return { ...row } as T;
     }
     if (s.includes('from document_shares') && s.includes('share_token_hash = $1')) {
       const h = String(params[0]);
@@ -336,6 +412,26 @@ class P3TestDb implements Database {
       }
       return rows as T[];
     }
+    if (s.includes('from document_shares ds') && s.includes('join servers s on s.id = ds.server_id')) {
+      const now = Number(params[0] ?? 0);
+      const uid = String(params[1] ?? '');
+      const out: Array<Record<string, unknown>> = [];
+      for (const r of this.docShares.values()) {
+        if (r.revoked_at !== null) continue;
+        if (r.expires_at !== null && Number(r.expires_at) <= now) continue;
+        if (
+          r.target_user_id === uid
+          || r.redeemed_by_user_id === uid
+          || r.target_user_id === '*'
+          || String(r.target_user_id ?? '').startsWith('team:')
+        ) {
+          const srv = this.servers.get(String(r.server_id));
+          if (!srv) continue;
+          out.push({ ...r, server_name: srv.name, server_owner_user_id: srv.user_id });
+        }
+      }
+      return out as T[];
+    }
     if (s.includes('from document_shares')) {
       let rows = [...this.docShares.values()];
       if (s.includes('server_id = $1') && typeof params[0] === 'string') {
@@ -455,7 +551,12 @@ class P3TestDb implements Database {
         expires_at: params[11],
         redeemed_at: null,
         redeemed_by_server_id: null,
+        actor_user_id: params[13] ?? null,
       });
+      return { changes: 1 };
+    }
+    if (s.includes('insert into remote_desktop_guest_sessions')) {
+      this.rdGuestSessions.set(String(params[0]), { id: params[0], host_id: params[1] });
       return { changes: 1 };
     }
     if (s.includes('update remote_desktop_guest_bootstraps')) {
@@ -559,28 +660,51 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
     expect(calls.map((c) => c.action)).toEqual(['create', 'add_member', 'remove_member']);
   });
 
-  it('tab-sharing: invokes authorizeServerShareInTx at grant & redeem and preserves anti-enumeration 400 target_user_unavailable', async () => {
+  it('tab-sharing: invokes authorizeServerShareInTx at grant (POST & PATCH escalations/renewals) & redeem, hides cross-tenant reasons identically to unknown user', async () => {
     const db = new P3TestDb();
     const app = new Hono<{ Bindings: Env }>();
     app.route('/api', tabSharingRoutes);
     const env = makeEnv(db);
 
     const hookCalls: EnterpriseServerShareAuthContext[] = [];
+    let grantDenyMode: 'none' | 'cross_tenant_with_reason' | 'hide_target_403' | 'policy_403' = 'cross_tenant_with_reason';
+    let denyRedeem = true;
     __setLoadedEnterpriseServerPluginForTests({
       ...makeLegacyPlugin(),
       authorizeServerShareInTx: async (_tx, ctx) => {
         hookCalls.push(ctx);
         if (ctx.stage === 'grant' && ctx.targetUserId === 'other-1') {
-          // Cross-tenant target denial returns 404/400 -> route maps uniformly to 400 target_user_unavailable
-          return { allowed: false, status: 404, error: 'user_not_found' };
+          if (grantDenyMode === 'hide_target_403') {
+            return { allowed: false, status: 403, error: 'tenant_mismatch', reason: 'secret_org', hideTarget: true };
+          }
+          // Cross-tenant target denial returns 404/400 with internal reason -> route must return exact fixed unknown-user JSON
+          return { allowed: false, status: 404, error: 'user_not_found', reason: 'internal_cross_tenant_leak' };
         }
-        if (ctx.stage === 'redeem') {
+        if (ctx.stage === 'grant' && ctx.targetUserId === 'member-1' && grantDenyMode === 'policy_403') {
+          return { allowed: false, status: 403, error: 'enterprise_share_escalation_forbidden', reason: 'locked_down' };
+        }
+        if (ctx.stage === 'redeem' && denyRedeem) {
           return { allowed: false, status: 403, error: 'cross_tenant_denied' };
         }
         return { allowed: true };
       },
     });
 
+    // Baseline unknown user payload
+    const unknownUserRes = await app.request('/api/server/srv-1/shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetUser: 'nonexistent-user',
+        role: 'viewer',
+        target: { kind: 'server', serverId: 'srv-1' },
+      }),
+    }, env);
+    const unknownBody = await unknownUserRes.json();
+    expect(unknownUserRes.status).toBe(400);
+    expect(unknownBody).toEqual({ error: 'invalid_body', reason: 'target_user_unavailable' });
+
+    // Cross-tenant 404 + internal reason must match unknownUserRes status and full JSON identically
     const crossTenantRes = await app.request('/api/server/srv-1/shares', {
       method: 'POST',
       headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
@@ -590,8 +714,22 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
         target: { kind: 'server', serverId: 'srv-1' },
       }),
     }, env);
-    expect(crossTenantRes.status).toBe(400);
-    expect(await crossTenantRes.json()).toEqual({ error: 'invalid_body', reason: 'target_user_unavailable' });
+    expect(crossTenantRes.status).toBe(unknownUserRes.status);
+    expect(await crossTenantRes.json()).toEqual(unknownBody);
+
+    // Explicit hideTarget:true on 403 must also match unknownUserRes status and full JSON identically
+    grantDenyMode = 'hide_target_403';
+    const hidden403Res = await app.request('/api/server/srv-1/shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetUser: 'other1',
+        role: 'viewer',
+        target: { kind: 'server', serverId: 'srv-1' },
+      }),
+    }, env);
+    expect(hidden403Res.status).toBe(unknownUserRes.status);
+    expect(await hidden403Res.json()).toEqual(unknownBody);
 
     const allowedGrantRes = await app.request('/api/server/srv-1/shares', {
       method: 'POST',
@@ -599,10 +737,48 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
       body: JSON.stringify({
         targetUser: 'member1',
         role: 'viewer',
+        expiresAt: NOW + 10_000,
         target: { kind: 'server', serverId: 'srv-1' },
       }),
     }, env);
     expect(allowedGrantRes.status).toBe(201);
+    const createdShare = (await allowedGrantRes.json() as { share: { id: string } }).share;
+
+    // PATCH escalation/renewal must enforce authorizeServerShareInTx when plugin blocks grants
+    grantDenyMode = 'policy_403';
+    const escalateRole = await app.request(`/api/server/srv-1/shares/${createdShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: 'participant' }),
+    }, env);
+    expect(escalateRole.status).toBe(403);
+    expect(await escalateRole.json()).toEqual({ error: 'enterprise_share_escalation_forbidden', reason: 'locked_down' });
+    expect(db.tabShares.get(createdShare.id)?.role).toBe('viewer');
+
+    const renewExpiry = await app.request(`/api/server/srv-1/shares/${createdShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expiresAt: NOW + 99_999 }),
+    }, env);
+    expect(renewExpiry.status).toBe(403);
+    expect(db.tabShares.get(createdShare.id)?.expires_at).toBe(NOW + 10_000);
+
+    const clearExpiry = await app.request(`/api/server/srv-1/shares/${createdShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expiresAt: null }),
+    }, env);
+    expect(clearExpiry.status).toBe(403);
+    expect(db.tabShares.get(createdShare.id)?.expires_at).toBe(NOW + 10_000);
+
+    // Pure tightening (shortening expiry) succeeds even while escalations are denied
+    const tightenRes = await app.request(`/api/server/srv-1/shares/${createdShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expiresAt: NOW + 5_000 }),
+    }, env);
+    expect(tightenRes.status).toBe(200);
+    expect(db.tabShares.get(createdShare.id)?.expires_at).toBe(NOW + 5_000);
 
     // Redeem stage filters GET /api/shares and blocks resolveEffectiveShareCoverage
     const listRes = await app.request('/api/shares', {
@@ -619,25 +795,31 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
     expect(cov).toBeNull();
     expect(hookCalls.some((c) => c.kind === 'tab_share' && c.stage === 'grant')).toBe(true);
     expect(hookCalls.some((c) => c.kind === 'tab_share' && c.stage === 'redeem')).toBe(true);
+    denyRedeem = false;
   });
 
-  it('document-sharing: wires authorizeServerShareInTx across user, external_link, and magic_invite at grant & redeem', async () => {
+  it('document-sharing: enforces authorizeServerShareInTx at grant (POST & PATCH), external verify, shared-with-me list, magic_invite, and access check', async () => {
     const db = new P3TestDb();
     const app = new Hono<{ Bindings: Env }>();
     app.route('/api', documentSharingRoutes);
     const env = makeEnv(db);
 
     const calls: EnterpriseServerShareAuthContext[] = [];
+    let allowExternalGrant = false;
+    let blockUserGrant = true;
     let blockRedeem = false;
     __setLoadedEnterpriseServerPluginForTests({
       ...makeLegacyPlugin(),
       authorizeServerShareInTx: async (_tx, ctx) => {
         calls.push(ctx);
-        if (ctx.stage === 'grant' && ctx.shareMode === 'external_link') {
+        if (ctx.stage === 'grant' && ctx.shareMode === 'external_link' && !allowExternalGrant) {
           return { allowed: false, status: 403, error: 'enterprise_external_share_forbidden' };
         }
         if (ctx.stage === 'grant' && ctx.shareMode === 'user' && ctx.targetUserId === 'other-1') {
-          return { allowed: false, status: 400, error: 'cross_tenant' };
+          return { allowed: false, status: 403, error: 'cross_tenant', reason: 'org_b', hideTarget: true };
+        }
+        if (ctx.stage === 'grant' && ctx.shareMode === 'user' && ctx.targetUserId === 'member-1' && blockUserGrant) {
+          return { allowed: false, status: 403, error: 'enterprise_doc_escalation_forbidden', reason: 'policy_locked' };
         }
         if (ctx.stage === 'redeem' && blockRedeem) {
           return { allowed: false, status: 403, error: 'enterprise_external_share_forbidden' };
@@ -662,6 +844,39 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
     expect(extDeny.status).toBe(403);
     expect(await extDeny.json()).toEqual({ error: 'enterprise_external_share_forbidden' });
 
+    // Create an external_link while grant allowed, then deny at redeem -> POST /verify writes NO bind/pin/cookie
+    allowExternalGrant = true;
+    const extAllow = await app.request('/api/server/srv-1/doc-shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetPath: '/docs/secret-ext.md',
+        shareMode: 'external_link',
+        deviceLockEnabled: true,
+        accessCode: '1234',
+      }),
+    }, env);
+    expect(extAllow.status).toBe(201);
+    const { share: extShare, shareToken: extToken } = await extAllow.json() as { share: { id: string }; shareToken: string };
+    allowExternalGrant = false;
+
+    blockRedeem = true;
+    const verifyDeniedRes = await app.request(`/api/doc-shares/external/${extToken}/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessCode: '1234' }),
+    }, env);
+    expect(verifyDeniedRes.status).toBe(403);
+    expect(verifyDeniedRes.headers.get('set-cookie')).toBeNull();
+    expect(db.docShares.get(extShare.id)?.bound_device_hash).toBeNull();
+    expect(hasVerifiedExternalSharePin(extShare.id, String(db.docShares.get(extShare.id)?.access_code_hash), 'user:member-1')).toBe(false);
+
+    // Same helper called from auth-relay callback writes zero device binding on redeem denial
+    const relayDenied = await verifyAndBindExternalShareDevice(db, { rawToken: extToken, accessCode: '1234', userId: 'member-1', now: NOW });
+    expect(relayDenied).toEqual({ ok: false, status: 403, error: 'enterprise_external_share_forbidden' });
+    expect(db.docShares.get(extShare.id)?.bound_device_hash).toBeNull();
+    blockRedeem = false;
+
     // Allow magic_invite grant, then deny at redeem
     const magicGrant = await app.request('/api/server/srv-1/doc-shares', {
       method: 'POST',
@@ -679,13 +894,77 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
     });
     expect(redeemDenied).toEqual({ ok: false, status: 403, error: 'enterprise_external_share_forbidden' });
 
-    // Also allow user share grant and verify resolveEffectiveDocumentAccess blocks redeem when plugin rejects
+    // Create two user shares while grant allowed -> check shared-with-me filtering + PATCH escalation/renewal denial
+    blockUserGrant = false;
     const userAllow = await app.request('/api/server/srv-1/doc-shares', {
       method: 'POST',
       headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targetPath: '/docs/a.md', shareMode: 'user', targetUser: 'member1' }),
+      body: JSON.stringify({
+        targetPath: '/docs/a.md',
+        shareMode: 'user',
+        targetUser: 'member1',
+        role: 'viewer',
+        allowDownload: false,
+        expiresAt: NOW + 10_000,
+      }),
     }, env);
     expect(userAllow.status).toBe(201);
+    const createdDocShare = (await userAllow.json() as { share: { id: string } }).share;
+
+    const userAllow2 = await app.request('/api/server/srv-1/doc-shares', {
+      method: 'POST',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetPath: '/docs/b.md',
+        shareMode: 'user',
+        targetUser: 'member1',
+        role: 'viewer',
+      }),
+    }, env);
+    expect(userAllow2.status).toBe(201);
+
+    // shared-with-me filters out denied shares and deduplicates per (serverId, shareMode)
+    const beforeListCalls = calls.length;
+    const sharedWithMeDenied = await app.request('/api/doc-shares/shared-with-me', {
+      headers: { Authorization: makeAuthHeader('member-1') },
+    }, env);
+    expect(sharedWithMeDenied.status).toBe(200);
+    expect(await sharedWithMeDenied.json()).toEqual({ shares: [] });
+    expect(calls.slice(beforeListCalls).filter((c) => c.stage === 'redeem')).toHaveLength(1);
+
+    // PATCH escalation / renewal denied atomically without mutating DB row; metadata/tightening allowed
+    blockUserGrant = true;
+    const patchEscalateRole = await app.request(`/api/server/srv-1/doc-shares/${createdDocShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: 'editor' }),
+    }, env);
+    expect(patchEscalateRole.status).toBe(403);
+    expect(db.docShares.get(createdDocShare.id)?.role).toBe('viewer');
+
+    const patchAllowDownload = await app.request(`/api/server/srv-1/doc-shares/${createdDocShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowDownload: true }),
+    }, env);
+    expect(patchAllowDownload.status).toBe(403);
+    expect(db.docShares.get(createdDocShare.id)?.allow_download).toBe(false);
+
+    const patchExtendExpiry = await app.request(`/api/server/srv-1/doc-shares/${createdDocShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expiresAt: NOW + 99_999 }),
+    }, env);
+    expect(patchExtendExpiry.status).toBe(403);
+    expect(db.docShares.get(createdDocShare.id)?.expires_at).toBe(NOW + 10_000);
+
+    const patchTighten = await app.request(`/api/server/srv-1/doc-shares/${createdDocShare.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: makeAuthHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'Restricted A', expiresAt: NOW + 5_000 }),
+    }, env);
+    expect(patchTighten.status).toBe(200);
+    expect(db.docShares.get(createdDocShare.id)?.label).toBe('Restricted A');
 
     const effDenied = await resolveEffectiveDocumentAccess(db, {
       serverId: 'srv-1',
@@ -695,7 +974,7 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
     });
     expect(effDenied.allowed).toBe(false);
     expect(effDenied.reason).toBe('enterprise_external_share_forbidden');
-    expect(calls.filter((c) => c.kind === 'daemon_doc_share').length).toBeGreaterThanOrEqual(5);
+    expect(calls.filter((c) => c.kind === 'daemon_doc_share').length).toBeGreaterThanOrEqual(8);
   });
 
   it('remote-desktop guest & unattended: enforces authorizeServerShareInTx at grant and redeem without leaking pre-proof oracle', async () => {
@@ -855,23 +1134,51 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
     });
     vi.restoreAllMocks();
 
-    // Issue unattended password bootstrap when allowed, then reject redeemBootstrapForRoute when plugin denies
+    // Issue unattended password bootstrap bound to 'member-1', then verify subject-sensitive final redeem & rollback
     denyLinksAndPasswords = false;
+    const allowedUsers = new Set<string>(['member-1', 'owner-1']);
+    __setLoadedEnterpriseServerPluginForTests({
+      ...makeLegacyPlugin(),
+      authorizeServerShareInTx: async (_tx, ctx) => {
+        seen.push(ctx);
+        if (ctx.stage === 'redeem' && ctx.kind === 'remote_desktop_unattended') {
+          if (ctx.shareMode !== 'unattended' || !ctx.actorUserId || !allowedUsers.has(ctx.actorUserId)) {
+            return { allowed: false, status: 403, error: 'enterprise_external_share_forbidden' };
+          }
+        }
+        return { allowed: true };
+      },
+    });
+
+    const issuedForOther = await issueNodePasswordBootstrap(db, {
+      hostId: 'host-ent-1',
+      publicNodeId: '5829417362',
+      credentialGeneration: 1,
+      browserPublicKeySpki: spki,
+      browserKeyThumbprint: thumb,
+      actorUserId: 'other-1',
+      fullEndpointEligible: async () => true,
+      endpointEligible: async () => true,
+      now: NOW,
+    });
+    expect(issuedForOther).toBeNull();
+
     const issuedBoot = await issueNodePasswordBootstrap(db, {
       hostId: 'host-ent-1',
       publicNodeId: '5829417362',
       credentialGeneration: 1,
       browserPublicKeySpki: spki,
       browserKeyThumbprint: thumb,
-      actorUserId: 'owner-1',
+      actorUserId: 'member-1',
       fullEndpointEligible: async () => true,
       endpointEligible: async () => true,
       now: NOW,
     });
     expect(issuedBoot).not.toBeNull();
 
-    denyLinksAndPasswords = true;
-    const redeemCallsBeforeRoute = seen.filter((c) => c.kind === 'remote_desktop_unattended' && c.stage === 'redeem').length;
+    // Revoke member-1 after issue and confirm final route redeem passes actorUserId='member-1', targetUserId='member-1', shareMode='unattended', denies admission, and rolls back
+    allowedUsers.delete('member-1');
+    const seenLenBeforeRoute = seen.length;
     const bootSig = sign(
       'sha256',
       remoteDesktopBootstrapSignaturePreimage(
@@ -893,7 +1200,109 @@ describe('Wave 2 Pair P3 thin optional contract and public route wiring', () => 
       now: NOW,
     });
     expect(routeRedeemResult).toBeNull();
-    expect(seen.filter((c) => c.kind === 'remote_desktop_unattended' && c.stage === 'redeem').length).toBeGreaterThan(redeemCallsBeforeRoute);
+    const finalRouteRedeemCalls = seen.slice(seenLenBeforeRoute).filter((c) => c.kind === 'remote_desktop_unattended' && c.stage === 'redeem');
+    expect(finalRouteRedeemCalls).toHaveLength(1);
+    expect(finalRouteRedeemCalls[0]).toMatchObject({
+      actorUserId: 'member-1',
+      targetUserId: 'member-1',
+      shareMode: 'unattended',
+      serverId: 'srv-1',
+      hostId: 'host-ent-1',
+    });
+    expect(db.rdGuestSessions.size).toBe(0);
+    for (const row of db.rdBootstraps.values()) {
+      expect(row.redeemed_at).toBeNull();
+    }
+
+    // Anonymous guest link keeps actorUserId=null & shareMode='attended' at both resolve & final redeem
+    const anonCalls: EnterpriseServerShareAuthContext[] = [];
+    __setLoadedEnterpriseServerPluginForTests({
+      ...makeLegacyPlugin(),
+      authorizeServerShareInTx: async (_tx, ctx) => {
+        anonCalls.push(ctx);
+        if (ctx.stage === 'redeem' && ctx.serverId === 'srv-1') {
+          return anonCalls.filter((c) => c.stage === 'redeem').length > 1
+            ? { allowed: false, status: 403, error: 'anon_denied_on_final_redeem' }
+            : { allowed: true };
+        }
+        return { allowed: true };
+      },
+    });
+    const anonChallenge = Buffer.alloc(32, 8).toString('base64url');
+    const anonChallengeId = Buffer.alloc(32, 10).toString('base64url');
+    const anonSig = sign(
+      'sha256',
+      remoteDesktopBrowserClaimSignaturePreimage(
+        Buffer.from(anonChallengeId, 'base64url'),
+        Buffer.from(anonChallenge, 'base64url'),
+        Buffer.from(thumb, 'base64url'),
+      ),
+      { key: privateKey, dsaEncoding: 'ieee-p1363' },
+    ).toString('base64url');
+    const anonOrigQueryOne = db.queryOne.bind(db);
+    vi.spyOn(db, 'queryOne').mockImplementation(async (sql, params) => {
+      const s = norm(sql);
+      if (s.includes('update remote_desktop_guest_claim_challenges')) {
+        return {
+          challenge_hash: (await import('../src/services/remote-desktop-guest-crypto.js')).hashChallengeMaterial(CHALLENGE_HASH_DOMAIN.VALUE, anonChallenge),
+          link_id: 'link-1',
+          expires_at: NOW + 60_000,
+        };
+      }
+      if (s.includes('from remote_desktop_guest_links') && s.includes('where id = $1')) {
+        return {
+          id: 'link-1',
+          host_id: 'host-ent-1',
+          access_mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+          attendance: REMOTE_DESKTOP_LINK_KIND.ATTENDED,
+          use_policy: 'reusable',
+          state: 'active',
+          expires_at: null,
+          authority_generation: 1,
+          expiry_revision: 1,
+        };
+      }
+      return anonOrigQueryOne(sql, params);
+    });
+    const anonResolve = await resolveLinkProof(db, {
+      proof: {
+        keyAlgorithm: REMOTE_DESKTOP_BROWSER_CLAIM.KEY_ALGORITHM,
+        challengeId: anonChallengeId,
+        challenge: anonChallenge,
+        browserPublicKeySpki: spki,
+        browserKeyThumbprint: thumb,
+        signature: anonSig,
+      },
+      actorUserId: null,
+      fullEndpointEligible: async () => true,
+      endpointEligible: async () => true,
+      now: NOW,
+    });
+    expect(anonResolve.ok).toBe(true);
+    if (anonResolve.ok) {
+      const anonBootSig = sign(
+        'sha256',
+        remoteDesktopBootstrapSignaturePreimage(
+          Buffer.from(anonResolve.bootstrapTicket, 'base64url'),
+          Buffer.from(thumb, 'base64url'),
+        ),
+        { key: privateKey, dsaEncoding: 'ieee-p1363' },
+      ).toString('base64url');
+      const anonRouteRes = await redeemBootstrapForRoute({
+        db,
+        proof: { ticket: anonResolve.bootstrapTicket, browserKeyThumbprint: thumb, signature: anonBootSig },
+        redeemingServerId: 'srv-1',
+        routeGeneration: 2,
+        clientIp: '192.0.2.10',
+        now: NOW,
+      });
+      expect(anonRouteRes).toBeNull();
+    }
+    expect(anonCalls.filter((c) => c.stage === 'redeem').map((c) => ({ actorUserId: c.actorUserId, shareMode: c.shareMode }))).toEqual([
+      { actorUserId: null, shareMode: 'attended' },
+      { actorUserId: null, shareMode: 'attended' },
+    ]);
+    vi.restoreAllMocks();
 
     expect(seen.some((c) => c.kind === 'remote_desktop_guest' && c.stage === 'grant')).toBe(true);
     expect(seen.some((c) => c.kind === 'remote_desktop_unattended' && c.stage === 'grant' && c.shareMode === 'unattended')).toBe(true);

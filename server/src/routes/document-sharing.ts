@@ -7,8 +7,6 @@ import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js'
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { authFailureResponse, requireAuth, resolveAuthOutcome, resolveServerMembershipRole } from '../security/authorization.js';
 import {
-  assertEnterpriseSchemaGuardInTx,
-  getLoadedEnterpriseServerPlugin,
   isEnterpriseSchemaGuardHttpError,
   withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
@@ -18,7 +16,9 @@ import { createUser, getUserByPlatformId, upsertPlatformIdentity } from '../db/q
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
 import {
+  checkDocumentSharePolicyInTx,
   createDocumentShare,
+  DocumentSharePolicyDeniedError,
   enrichDocumentShareTeamNames,
   getDocumentShareByToken,
   isPathWithinSharedFolder,
@@ -192,6 +192,17 @@ documentSharingRoutes.get('/server/:id/doc-shares', requireAuth(), async (c): Pr
   });
 });
 
+function respondDocumentSharePolicyDenied(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  shareMode: DocumentShareMode,
+  denied: { status: 400 | 403 | 404 | 409; error: string; reason?: string; hideTarget?: boolean },
+): Response {
+  if (shareMode === 'user' && (denied.hideTarget || denied.status === 404 || denied.status === 400)) {
+    return c.json({ error: 'target_user_not_found' }, 404);
+  }
+  return c.json(denied.reason ? { error: denied.error, reason: denied.reason } : { error: denied.error }, denied.status);
+}
+
 // POST /api/server/:id/doc-shares
 documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): Promise<Response> => {
   const serverId = c.req.param('id') ?? '';
@@ -286,28 +297,15 @@ documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): P
 
   try {
     const txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
-      const plugin = getLoadedEnterpriseServerPlugin();
-      if (plugin?.authorizeServerShareInTx) {
-        await assertEnterpriseSchemaGuardInTx(tx, plugin);
-        const serverRow = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [serverId]);
-        if (!serverRow) {
-          return { kind: 'denied' as const, status: 404 as const, error: 'server_not_found' };
-        }
-        const policy = await plugin.authorizeServerShareInTx(tx, {
-          kind: 'daemon_doc_share',
-          stage: 'grant',
-          actorUserId: userId,
-          serverId,
-          serverOwnerUserId: serverRow.user_id,
-          targetUserId: resolvedTargetUserId ?? null,
-          shareMode,
-        });
-        if (!policy.allowed) {
-          if (shareMode === 'user' && (policy.status === 404 || policy.status === 400)) {
-            return { kind: 'denied' as const, status: 404 as const, error: 'target_user_not_found' };
-          }
-          return { kind: 'denied' as const, status: policy.status, error: policy.error, reason: policy.reason };
-        }
+      const policy = await checkDocumentSharePolicyInTx(tx, {
+        stage: 'grant',
+        actorUserId: userId,
+        serverId,
+        targetUserId: resolvedTargetUserId ?? null,
+        shareMode,
+      });
+      if (!policy.allowed) {
+        return { kind: 'denied' as const, policy };
       }
 
       const created = await createDocumentShare(tx, {
@@ -330,10 +328,7 @@ documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): P
     });
 
     if (txResult.kind === 'denied') {
-      return c.json(
-        txResult.reason ? { error: txResult.error, reason: txResult.reason } : { error: txResult.error },
-        txResult.status,
-      );
+      return respondDocumentSharePolicyDenied(c, shareMode, txResult.policy);
     }
 
     const { share: createdShare, rawShareToken } = txResult;
@@ -379,32 +374,48 @@ documentSharingRoutes.patch('/server/:id/doc-shares/:shareId', requireAuth(), as
     return c.json({ error: 'invalid_json' }, 400);
   }
 
-  const updated = await updateDocumentShare(c.env.DB, shareId, serverId, {
-    role: body.role === 'editor' ? 'editor' : body.role === 'viewer' ? 'viewer' : undefined,
-    allowDownload: typeof body.allowDownload === 'boolean' ? body.allowDownload : undefined,
-    participantLabel:
-      body.participantLabel === null || typeof body.participantLabel === 'string'
-        ? (body.participantLabel as string | null)
-        : undefined,
-    label:
-      body.label === null || typeof body.label === 'string'
-        ? (body.label as string | null)
-        : undefined,
-    deviceLockEnabled: typeof body.deviceLockEnabled === 'boolean' ? body.deviceLockEnabled : undefined,
-    resetDeviceLock: Boolean(body.resetDeviceLock),
-    accessCode:
-      body.accessCode === null || typeof body.accessCode === 'string'
-        ? (body.accessCode as string | null)
-        : undefined,
-    ...(Object.prototype.hasOwnProperty.call(body, 'expiresAt')
-      ? {
-          expiresAt:
-            typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt)
-              ? body.expiresAt
-              : null,
-        }
-      : {}),
-  });
+  let updated: DocumentShareRow | null;
+  try {
+    updated = await updateDocumentShare(c.env.DB, shareId, serverId, {
+      role: body.role === 'editor' ? 'editor' : body.role === 'viewer' ? 'viewer' : undefined,
+      allowDownload: typeof body.allowDownload === 'boolean' ? body.allowDownload : undefined,
+      participantLabel:
+        body.participantLabel === null || typeof body.participantLabel === 'string'
+          ? (body.participantLabel as string | null)
+          : undefined,
+      label:
+        body.label === null || typeof body.label === 'string'
+          ? (body.label as string | null)
+          : undefined,
+      deviceLockEnabled: typeof body.deviceLockEnabled === 'boolean' ? body.deviceLockEnabled : undefined,
+      resetDeviceLock: Boolean(body.resetDeviceLock),
+      accessCode:
+        body.accessCode === null || typeof body.accessCode === 'string'
+          ? (body.accessCode as string | null)
+          : undefined,
+      ...(Object.prototype.hasOwnProperty.call(body, 'expiresAt')
+        ? {
+            expiresAt:
+              typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt)
+                ? body.expiresAt
+                : null,
+          }
+        : {}),
+      actorUserId: userId,
+    });
+  } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+    if (err instanceof DocumentSharePolicyDeniedError) {
+      return respondDocumentSharePolicyDenied(c, err.shareMode, {
+        status: err.status,
+        error: err.code,
+        reason: err.reason,
+        hideTarget: err.hideTarget,
+      });
+    }
+    throw err;
+  }
 
   if (!updated) {
     return c.json({ error: 'share_not_found' }, 404);

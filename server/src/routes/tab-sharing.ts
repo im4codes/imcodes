@@ -6,8 +6,6 @@ import type { Database } from '../db/client.js';
 import { randomHex, signJwt } from '../security/crypto.js';
 import { requireAuth, resolveServerMembershipRole } from '../security/authorization.js';
 import {
-  assertEnterpriseSchemaGuardInTx,
-  getLoadedEnterpriseServerPlugin,
   isEnterpriseSchemaGuardHttpError,
   withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
@@ -16,6 +14,7 @@ import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import {
+  authorizeTabShareGrantInTx,
   createOrUpdateShare,
   deriveShareTransitionKey,
   listActiveSharesForUser,
@@ -28,6 +27,7 @@ import {
   InvalidShareExecGrantError,
   shareTargetRef,
   shareTargetSessionName,
+  TabSharePolicyDeniedError,
   updateShare,
   writeShareAuditEvent,
   type ShareRole,
@@ -489,6 +489,16 @@ tabSharingRoutes.get('/server/:serverId/shares', requireAuth(), async (c) => {
   return c.json({ shares: shares.map((share) => managedShareView(share, userById.get(share.targetUserId), execGrants.get(share.id) === true)) });
 });
 
+function respondTabSharePolicyDenied(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  denied: { status: 400 | 403 | 404 | 409; error: string; reason?: string; hideTarget?: boolean },
+): Response {
+  if (denied.hideTarget || denied.status === 400 || denied.status === 404) {
+    return c.json({ error: 'invalid_body', reason: 'target_user_unavailable' }, 400);
+  }
+  return c.json(denied.reason ? { error: denied.error, reason: denied.reason } : { error: denied.error }, denied.status);
+}
+
 tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('serverId') ?? '';
@@ -533,29 +543,16 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
 
   let txResult:
     | { kind: 'ok'; share: Awaited<ReturnType<typeof createOrUpdateShare>> }
-    | { kind: 'target_unavailable' }
-    | { kind: 'denied'; status: 400 | 403 | 404 | 409; error: string; reason?: string };
+    | { kind: 'target_unavailable' };
   try {
     txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
-      const plugin = getLoadedEnterpriseServerPlugin();
-      if (plugin?.authorizeServerShareInTx) {
-        await assertEnterpriseSchemaGuardInTx(tx, plugin);
-        const serverRow = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [serverId]);
-        if (!serverRow) {
-          return { kind: 'target_unavailable' as const };
-        }
-        const policy = await plugin.authorizeServerShareInTx(tx, {
-          kind: 'tab_share',
-          stage: 'grant',
-          actorUserId: userId,
-          serverId,
-          serverOwnerUserId: serverRow.user_id,
-          targetUserId,
-          shareMode: 'user',
-        });
-        if (!policy.allowed) {
-          return { kind: 'denied' as const, status: policy.status, error: policy.error, reason: policy.reason };
-        }
+      const authz = await authorizeTabShareGrantInTx(tx, {
+        actorUserId: userId,
+        serverId,
+        targetUserId,
+      });
+      if (authz === 'target_unavailable') {
+        return { kind: 'target_unavailable' as const };
       }
       // One upsert changes role/expiry/grant together; POST omission revokes a prior grant.
       const created = await createOrUpdateShare(tx, {
@@ -568,18 +565,14 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
   } catch (error) {
     const guardErr = isEnterpriseSchemaGuardHttpError(error);
     if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+    if (error instanceof TabSharePolicyDeniedError) {
+      return respondTabSharePolicyDenied(c, { status: error.status, error: error.code, reason: error.reason, hideTarget: error.hideTarget });
+    }
     if (error instanceof InvalidShareExecGrantError) return c.json({ error: 'invalid_body', reason: error.message }, 400);
     throw error;
   }
   if (txResult.kind === 'target_unavailable') {
     return c.json({ error: 'invalid_body', reason: 'share-target-unavailable' }, 400);
-  }
-  if (txResult.kind === 'denied') {
-    // Anti-enumeration parity: map cross-tenant user-target denials (400/404) to the exact same payload as unknown user (line 510).
-    if (txResult.status === 400 || txResult.status === 404) {
-      return c.json({ error: 'invalid_body', reason: txResult.reason ?? 'target_user_unavailable' }, 400);
-    }
-    return c.json(txResult.reason ? { error: txResult.error, reason: txResult.reason } : { error: txResult.error }, txResult.status);
   }
   const share = txResult.share;
   const wantsExecGrant = share.execGranted;
@@ -609,10 +602,20 @@ tabSharingRoutes.patch('/server/:serverId/shares/:shareId', requireAuth(), async
   let share: Awaited<ReturnType<typeof updateShare>>;
   try {
     share = await updateShare(c.env.DB, {
-      shareId: c.req.param('shareId') ?? '', serverId, role: parsed.data.role,
-      expiresAt: parsed.data.expiresAt, execGranted: parsed.data.execGranted, now,
+      shareId: c.req.param('shareId') ?? '',
+      serverId,
+      role: parsed.data.role,
+      expiresAt: parsed.data.expiresAt,
+      execGranted: parsed.data.execGranted,
+      actorUserId: userId,
+      now,
     });
   } catch (error) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(error);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+    if (error instanceof TabSharePolicyDeniedError) {
+      return respondTabSharePolicyDenied(c, { status: error.status, error: error.code, reason: error.reason, hideTarget: error.hideTarget });
+    }
     if (error instanceof InvalidShareExecGrantError) return c.json({ error: 'invalid_body', reason: error.message }, 400);
     throw error;
   }

@@ -138,6 +138,13 @@ export type RemoteDesktopLinkProofRefusal = typeof REMOTE_DESKTOP_LINK_PROOF_REF
   keyof typeof REMOTE_DESKTOP_LINK_PROOF_REFUSAL
 ];
 
+function resolveRemoteDesktopShareMode(source: RemoteDesktopActorSource): string {
+  if (source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK) {
+    return REMOTE_DESKTOP_LINK_KIND.ATTENDED;
+  }
+  return REMOTE_DESKTOP_LINK_KIND.UNATTENDED;
+}
+
 async function isRemoteDesktopShareAllowedInTx(
   tx: Database,
   params: {
@@ -394,6 +401,7 @@ export async function resolveLinkProof(
       credentialGeneration: link.authority_generation,
       browserKeyHash: browserHash,
       browserPublicKeySpki: proof.browserPublicKeySpki,
+      actorUserId: input.actorUserId ?? null,
       now: input.now,
       ttlMs: input.ttlMs ?? BOOTSTRAP_TICKET.DEFAULT_TTL_MS,
     });
@@ -455,6 +463,7 @@ async function issueBootstrapTx(tx: Database, input: {
   credentialGeneration: number;
   browserKeyHash: string;
   browserPublicKeySpki: string;
+  actorUserId?: string | null;
   now: number;
   ttlMs: number;
 }): Promise<{ raw: string; expiresAt: number }> {
@@ -465,13 +474,13 @@ async function issueBootstrapTx(tx: Database, input: {
        ticket_hash, ticket_hash_version, host_id, link_id, target_server_id,
        actor_source, mode, authority_generation, expiry_revision,
        credential_generation, browser_key_hash, browser_public_key_spki,
-       expires_at, created_at
-     ) VALUES ($1, 'v1', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+       expires_at, created_at, actor_user_id
+     ) VALUES ($1, 'v1', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
     [
       hashBootstrapTicket(raw), input.hostId, input.linkId, input.targetServerId,
       input.actorSource, input.mode, input.authorityGeneration, input.expiryRevision,
       input.credentialGeneration, input.browserKeyHash, input.browserPublicKeySpki,
-      expiresAt, input.now,
+      expiresAt, input.now, input.actorUserId ?? null,
     ],
   );
   return { raw, expiresAt };
@@ -546,6 +555,7 @@ export async function issueNodePasswordBootstrap(db: Database, input: {
       credentialGeneration: credential.generation,
       browserKeyHash: hashBrowserKey(input.browserKeyThumbprint),
       browserPublicKeySpki: input.browserPublicKeySpki,
+      actorUserId: input.actorUserId ?? null,
       now: input.now,
       ttlMs: input.ttlMs ?? BOOTSTRAP_TICKET.DEFAULT_TTL_MS,
     });
@@ -580,6 +590,7 @@ export interface RedeemedBootstrap {
   browserPublicKeySpki: string;
   browserKeyThumbprint: string;
   sessionId: string | null;
+  actorUserId: string | null;
 }
 
 /**
@@ -606,11 +617,12 @@ async function redeemBootstrapTx(
       browser_key_hash: string; resume_session_id: string | null;
       browser_public_key_spki: string;
       expires_at: number; redeemed_at: number | null;
+      actor_user_id?: string | null;
     }>(
       `SELECT host_id, link_id, target_server_id, actor_source, mode,
               authority_generation, expiry_revision, credential_generation,
               browser_key_hash, browser_public_key_spki, resume_session_id,
-              expires_at, redeemed_at
+              expires_at, redeemed_at, actor_user_id
          FROM remote_desktop_guest_bootstraps
         WHERE ticket_hash = $1
         FOR UPDATE`,
@@ -682,6 +694,7 @@ async function redeemBootstrapTx(
       browserPublicKeySpki: row.browser_public_key_spki,
       browserKeyThumbprint: input.proof.browserKeyThumbprint,
       sessionId: row.resume_session_id,
+      actorUserId: row.actor_user_id ?? null,
     };
   })(db);
 }
@@ -736,10 +749,12 @@ export async function redeemBootstrapForRoute(input: {
     if (!await isRemoteDesktopShareAllowedInTx(tx, {
       kind: redeemed.linkId !== null ? 'remote_desktop_guest' : 'remote_desktop_unattended',
       stage: 'redeem',
-      actorUserId: null,
+      actorUserId: redeemed.actorUserId,
       hostId: redeemed.hostId,
       serverId: input.redeemingServerId,
-      shareMode: redeemed.actorSource,
+      shareMode: redeemed.linkId !== null
+        ? resolveRemoteDesktopShareMode(redeemed.actorSource)
+        : REMOTE_DESKTOP_LINK_KIND.UNATTENDED,
     })) {
       throw new GuestAdmissionRefused();
     }
