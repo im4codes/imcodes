@@ -279,7 +279,7 @@ describe('aiDesk disk image', () => {
       expect(buildAideskDmg({ appPath, outPath }, { runCommand, sleep })).toBe(outPath);
       expect(attempts).toBe(4);
       expect(sleep.mock.calls).toEqual([[2000], [4000], [6000]]);
-      expect(readFileSync(outPath, 'utf8')).toBe('complete');
+      expect(readFileSync(outPath)).toEqual(Buffer.from('complete'));
     });
   });
 
