@@ -2414,6 +2414,21 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     });
     return !superseded;
   };
+  const resolveNonRejectedCanonicalEvent = (
+    store: ReturnType<typeof getTaskPairStore>,
+    canonicalEventId: string,
+  ): { eventId: string; replay: boolean } => {
+    let candidateId = canonicalEventId;
+    for (let hop = 0; hop < 8; hop += 1) {
+      const existing = store.getEventById(candidateId);
+      if (!existing) return { eventId: candidateId, replay: false };
+      if (!(existing.unusual && existing.effect === 'recorded')) {
+        return { eventId: candidateId, replay: true };
+      }
+      candidateId = `${canonicalEventId}:after-rejected:${existing.at}${hop > 0 ? `:${hop}` : ''}`;
+    }
+    return { eventId: `${canonicalEventId}:after-rejected:${Date.now()}:${randomUUID()}`, replay: false };
+  };
   const resolveStructuredPairLifecycleEvent = (input: {
     project: string;
     taskId: string;
@@ -2425,8 +2440,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     const store = getTaskPairStore();
     const explicitKey = input.idempotencyKey?.trim();
     if (explicitKey) {
-      const eventId = `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${explicitKey}`;
-      return { eventId, replay: store.hasEvent(eventId) };
+      return resolveNonRejectedCanonicalEvent(
+        store,
+        `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${explicitKey}`,
+      );
     }
     const stableAttrs = Object.entries(input.attrs).sort(([left], [right]) => left.localeCompare(right));
     const attrsKey = JSON.stringify(stableAttrs);
@@ -2474,8 +2491,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       canonicalEventId = `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${attrsKey}`;
     }
 
-    if (store.hasEvent(canonicalEventId)) {
-      return { eventId: canonicalEventId, replay: true };
+    const canonical = resolveNonRejectedCanonicalEvent(store, canonicalEventId);
+    if (canonical.replay) {
+      return canonical;
     }
 
     // Bounded upgrade compatibility: recognize a pre-upgrade default key ONLY when
@@ -2488,7 +2506,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
     }
 
-    return { eventId: canonicalEventId, replay: false };
+    return canonical;
   };
   const applyStructuredPairLifecycle = async (input: {
     project: string;

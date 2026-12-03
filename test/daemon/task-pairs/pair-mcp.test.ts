@@ -1725,6 +1725,68 @@ describe('pair MCP projections', () => {
         taskId: legacyReassignId, executor: altExec,
       })).resolves.toMatchObject({ status: 'ok', effect: 'reassigned', idempotentReplay: false });
       expect(getTaskPairStore().getPair(PROJECT, legacyReassignId)?.state.executor).toBe(altExec);
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: legacyReassignId, action: 'done', force: true, idempotencyKey: 'close-legacy-reassign' });
+
+      // 7. Counterexample (Round 2 P0): pre-upgrade rejected PAIR_CLOSE(done) in SQLite never blocks valid PAIR_CLOSE(done) after PASS, and later retry still replays cleanly.
+      const legacyRejectedCloseId = 'tsk_legacy_rejected_close';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyRejectedCloseId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-legacy-close', head: 'ddd4444', at: 10 },
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-done:${PROJECT}:${legacyRejectedCloseId}:[]`,
+        project: PROJECT,
+        taskId: legacyRejectedCloseId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'DONE',
+        attrs: {},
+        effect: 'recorded',
+        unusual: true,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'in_audit',
+        at: 10,
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyRejectedCloseId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyRejectedCloseId, action: 'done',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', effect: 'status', idempotentReplay: false });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyRejectedCloseId, action: 'done',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', idempotentReplay: true });
+
+      // Also verify output-scoped pre-upgrade rejected PAIR_CLOSE(done, output) replays via successor ID after valid close.
+      const legacyRejectedOutputCloseId = 'tsk_legacy_rejected_output_close';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyRejectedOutputCloseId, 'passed'),
+        auditor: 'none',
+        round: 1,
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-done:${PROJECT}:${legacyRejectedOutputCloseId}:[["output","report.md"]]`,
+        project: PROJECT,
+        taskId: legacyRejectedOutputCloseId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'DONE',
+        attrs: { output: 'report.md' },
+        effect: 'recorded',
+        unusual: true,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'in_audit',
+        at: 15,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyRejectedOutputCloseId, action: 'done', output: 'report.md',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', effect: 'status', idempotentReplay: false });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyRejectedOutputCloseId, action: 'done', output: 'report.md',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', idempotentReplay: true });
     } finally {
       await taskPairService.waitForIdle();
       setTaskPairDeliveryDepsForTests(undefined);
