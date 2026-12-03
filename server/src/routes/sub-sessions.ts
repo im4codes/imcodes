@@ -395,9 +395,25 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
     const lockKey = `${serverId}\0${effectiveParentSession}`;
     return withAutoBootstrapLock(lockKey, async () => {
       const existingList = (await getSubSessionsByServer(c.env.DB, serverId, { includeExecutionClones: false })) ?? [];
-      const existing = findExistingOpenSubSessionForParent(existingList, effectiveParentSession);
+      const bridge = WsBridge.get(serverId);
+      const cleanedIds = new Set<string>();
+      for (const candidate of existingList) {
+        if (candidate.closed_at == null && bridge.isPendingExpiredAutoBootstrapCleanup?.(candidate.id)) {
+          try {
+            await deleteSubSession(c.env.DB, candidate.id, serverId);
+            bridge.clearPendingExpiredAutoBootstrapCleanup?.(candidate.id);
+            cleanedIds.add(candidate.id);
+          } catch (err) {
+            logger.warn({ serverId, id: candidate.id, err }, 'Failed cleaning pending expired auto-bootstrap placeholder during auto_bootstrap POST');
+            return c.json({ error: 'subsession_start_unavailable', retryable: true }, 503);
+          }
+        }
+      }
+      const remainingList = cleanedIds.size > 0
+        ? existingList.filter((row) => !cleanedIds.has(row.id))
+        : existingList;
+      const existing = findExistingOpenSubSessionForParent(remainingList, effectiveParentSession);
       if (existing) {
-        const bridge = WsBridge.get(serverId);
         if (bridge.hasQueuedAutoBootstrapStart?.(existing.id)) {
           return c.json({
             id: existing.id,

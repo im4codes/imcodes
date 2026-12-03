@@ -2776,6 +2776,7 @@ export class WsBridge {
   }> = [];
   private deferredAutoBootstrapStarts = new Map<string, { message: string; queuedAt: number }>();
   private verifyingAutoBootstrapStarts = new Map<string, number>();
+  private pendingExpiredAutoBootstrapCleanupIds = new Set<string>();
   private deliveredAutoBootstrapStarts = new Map<string, number>();
   private cancelledAutoBootstrapIds = new Set<string>();
   private autoBootstrapVerifyRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -6931,7 +6932,10 @@ export class WsBridge {
           logger.warn({ serverId: this.serverId, staleDropped }, 'Dropped stale queued daemon commands instead of replaying them');
         }
         for (const expiredSubId of expiredAutoBootstrapIds) {
-          await this.cleanupExpiredAutoBootstrapPlaceholder(db, expiredSubId);
+          this.pendingExpiredAutoBootstrapCleanupIds.add(expiredSubId);
+        }
+        for (const pendingCleanupId of [...this.pendingExpiredAutoBootstrapCleanupIds]) {
+          await this.cleanupExpiredAutoBootstrapPlaceholder(db, pendingCleanupId);
         }
         if (autoBootstrapEntriesToVerify.length > 0) {
           const stillConnected = await this.verifyAndDispatchAutoBootstrapEntries(
@@ -15207,30 +15211,44 @@ export class WsBridge {
   }
 
   private async cleanupExpiredAutoBootstrapPlaceholder(db: Database | null, subId: string): Promise<void> {
-    if (!db) return;
     if (
       this.cancelledAutoBootstrapIds.has(subId)
       || this.hasRecentDeliveredAutoBootstrapStart(subId)
       || this.hasQueuedAutoBootstrapStart(subId)
-      || this.verifyingAutoBootstrapStarts.has(subId)
     ) {
+      this.pendingExpiredAutoBootstrapCleanupIds.delete(subId);
       return;
     }
+    this.pendingExpiredAutoBootstrapCleanupIds.add(subId);
+    if (!db) return;
     try {
       const row = await getSubSessionById(db, subId, this.serverId);
-      if (!row || row.closed_at != null) return;
+      if (!row || row.closed_at != null) {
+        this.pendingExpiredAutoBootstrapCleanupIds.delete(subId);
+        return;
+      }
       if (
         this.cancelledAutoBootstrapIds.has(subId)
         || this.hasRecentDeliveredAutoBootstrapStart(subId)
         || this.hasQueuedAutoBootstrapStart(subId)
-        || this.verifyingAutoBootstrapStarts.has(subId)
       ) {
+        this.pendingExpiredAutoBootstrapCleanupIds.delete(subId);
         return;
       }
       await deleteSubSession(db, subId, this.serverId);
+      this.pendingExpiredAutoBootstrapCleanupIds.delete(subId);
     } catch (err) {
       logger.warn({ serverId: this.serverId, subId, err }, 'Failed cleaning up expired unstarted auto-bootstrap sub-session placeholder');
     }
+  }
+
+  isPendingExpiredAutoBootstrapCleanup(subSessionId: string): boolean {
+    return this.pendingExpiredAutoBootstrapCleanupIds.has(subSessionId);
+  }
+
+  clearPendingExpiredAutoBootstrapCleanup(subSessionId: string): void {
+    this.pendingExpiredAutoBootstrapCleanupIds.delete(subSessionId);
+    this.maybeCleanup();
   }
 
   async sweepExpiredAutoBootstrapStarts(now = Date.now()): Promise<number> {
@@ -15253,14 +15271,18 @@ export class WsBridge {
         expiredSubIds.add(subId);
       }
     }
+    for (const subId of expiredSubIds) {
+      this.pendingExpiredAutoBootstrapCleanupIds.add(subId);
+    }
+    const pendingCleanupIds = [...this.pendingExpiredAutoBootstrapCleanupIds];
     try {
-      for (const subId of expiredSubIds) {
+      for (const subId of pendingCleanupIds) {
         await this.cleanupExpiredAutoBootstrapPlaceholder(this.db, subId);
       }
     } finally {
       this.maybeCleanup();
     }
-    return expiredSubIds.size;
+    return pendingCleanupIds.length;
   }
 
   private async verifyAndDispatchAutoBootstrapEntries(
@@ -15270,52 +15292,95 @@ export class WsBridge {
     replayedSubSessionStartIds: Set<string>,
     isCurrentAuthConnection: () => boolean,
   ): Promise<boolean> {
-    for (const entry of entries) {
-      this.verifyingAutoBootstrapStarts.set(entry.subId, (this.verifyingAutoBootstrapStarts.get(entry.subId) ?? 0) + 1);
+    if (!this.db) {
+      this.db = db;
     }
+    const unsettledIndexes = new Set<number>();
+    const settleVerifyingEntry = (index: number) => {
+      if (!unsettledIndexes.delete(index)) return;
+      const subId = entries[index]!.subId;
+      const nextCount = (this.verifyingAutoBootstrapStarts.get(subId) ?? 0) - 1;
+      if (nextCount <= 0) {
+        this.verifyingAutoBootstrapStarts.delete(subId);
+      } else {
+        this.verifyingAutoBootstrapStarts.set(subId, nextCount);
+      }
+    };
+    entries.forEach((entry, index) => {
+      unsettledIndexes.add(index);
+      this.verifyingAutoBootstrapStarts.set(entry.subId, (this.verifyingAutoBootstrapStarts.get(entry.subId) ?? 0) + 1);
+    });
+    const handoffRemainderOnDisconnect = async (startIndex: number) => {
+      const expiredRemainder: string[] = [];
+      for (let j = startIndex; j < entries.length; j += 1) {
+        const rem = entries[j]!;
+        settleVerifyingEntry(j);
+        if (this.cancelledAutoBootstrapIds.has(rem.subId)) continue;
+        if (Date.now() - rem.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+          this.pendingExpiredAutoBootstrapCleanupIds.add(rem.subId);
+          expiredRemainder.push(rem.subId);
+        } else if (!this.deferredAutoBootstrapStarts.has(rem.subId)) {
+          this.deferredAutoBootstrapStarts.set(rem.subId, { message: rem.message, queuedAt: rem.queuedAt });
+        }
+      }
+      for (const subId of expiredRemainder) {
+        await this.cleanupExpiredAutoBootstrapPlaceholder(db, subId);
+      }
+    };
     try {
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i]!;
         if (!isCurrentAuthConnection()) {
-          for (let j = i; j < entries.length; j += 1) {
-            const rem = entries[j]!;
-            if (!this.cancelledAutoBootstrapIds.has(rem.subId) && !this.deferredAutoBootstrapStarts.has(rem.subId)) {
-              this.deferredAutoBootstrapStarts.set(rem.subId, { message: rem.message, queuedAt: rem.queuedAt });
-            }
-          }
+          await handoffRemainderOnDisconnect(i);
           return false;
         }
+        if (this.cancelledAutoBootstrapIds.has(entry.subId)) {
+          settleVerifyingEntry(i);
+          continue;
+        }
+        if (replayedSubSessionStartIds.has(entry.subId) || this.hasRecentDeliveredAutoBootstrapStart(entry.subId)) {
+          settleVerifyingEntry(i);
+          continue;
+        }
         if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+          settleVerifyingEntry(i);
           await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
           continue;
         }
-        if (this.cancelledAutoBootstrapIds.has(entry.subId)) continue;
-        if (replayedSubSessionStartIds.has(entry.subId) || this.hasRecentDeliveredAutoBootstrapStart(entry.subId)) continue;
 
         let row: Awaited<ReturnType<typeof getSubSessionById>> | undefined;
         try {
           row = await getSubSessionById(db, entry.subId, this.serverId);
         } catch (err) {
           logger.warn({ serverId: this.serverId, subId: entry.subId, err }, 'DB check failed verifying queued auto-bootstrap start; retaining for retry');
-          if (!this.cancelledAutoBootstrapIds.has(entry.subId) && Date.now() - entry.queuedAt <= DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
-            this.deferredAutoBootstrapStarts.set(entry.subId, { message: entry.message, queuedAt: entry.queuedAt });
+          settleVerifyingEntry(i);
+          if (!this.cancelledAutoBootstrapIds.has(entry.subId)) {
+            if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+              await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
+            } else {
+              this.deferredAutoBootstrapStarts.set(entry.subId, { message: entry.message, queuedAt: entry.queuedAt });
+            }
           }
           continue;
         }
 
         if (!isCurrentAuthConnection()) {
-          for (let j = i; j < entries.length; j += 1) {
-            const rem = entries[j]!;
-            if (!this.cancelledAutoBootstrapIds.has(rem.subId) && !this.deferredAutoBootstrapStarts.has(rem.subId)) {
-              this.deferredAutoBootstrapStarts.set(rem.subId, { message: rem.message, queuedAt: rem.queuedAt });
-            }
-          }
+          await handoffRemainderOnDisconnect(i);
           return false;
         }
 
-        if (this.cancelledAutoBootstrapIds.has(entry.subId)) continue;
+        if (this.cancelledAutoBootstrapIds.has(entry.subId)) {
+          settleVerifyingEntry(i);
+          continue;
+        }
         if (!row || row.closed_at != null) {
           // Row was deleted or closed while daemon was offline — do not send start frame.
+          settleVerifyingEntry(i);
+          continue;
+        }
+        if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+          settleVerifyingEntry(i);
+          await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
           continue;
         }
 
@@ -15323,10 +15388,17 @@ export class WsBridge {
           ws.send(this.adaptOutgoingDaemonMessage(entry.message));
           replayedSubSessionStartIds.add(entry.subId);
           this.recordDeliveredAutoBootstrapStart(entry.subId);
+          this.pendingExpiredAutoBootstrapCleanupIds.delete(entry.subId);
+          settleVerifyingEntry(i);
         } catch (err) {
           logger.warn({ serverId: this.serverId, subId: entry.subId, err }, 'Failed sending verified auto-bootstrap start frame; retaining for retry');
+          settleVerifyingEntry(i);
           if (!this.cancelledAutoBootstrapIds.has(entry.subId)) {
-            this.deferredAutoBootstrapStarts.set(entry.subId, { message: entry.message, queuedAt: entry.queuedAt });
+            if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+              await this.cleanupExpiredAutoBootstrapPlaceholder(db, entry.subId);
+            } else {
+              this.deferredAutoBootstrapStarts.set(entry.subId, { message: entry.message, queuedAt: entry.queuedAt });
+            }
           }
         }
       }
@@ -15335,13 +15407,8 @@ export class WsBridge {
       }
       return true;
     } finally {
-      for (const entry of entries) {
-        const nextCount = (this.verifyingAutoBootstrapStarts.get(entry.subId) ?? 0) - 1;
-        if (nextCount <= 0) {
-          this.verifyingAutoBootstrapStarts.delete(entry.subId);
-        } else {
-          this.verifyingAutoBootstrapStarts.set(entry.subId, nextCount);
-        }
+      for (const index of [...unsettledIndexes]) {
+        settleVerifyingEntry(index);
       }
       this.maybeCleanup();
     }
@@ -15378,7 +15445,8 @@ export class WsBridge {
   private hasPendingAutoBootstrapWork(): boolean {
     return this.queue.some((item) => !item.cancelled && Boolean(item.autoBootstrapSubSessionId))
       || this.deferredAutoBootstrapStarts.size > 0
-      || this.verifyingAutoBootstrapStarts.size > 0;
+      || this.verifyingAutoBootstrapStarts.size > 0
+      || this.pendingExpiredAutoBootstrapCleanupIds.size > 0;
   }
 
   clearAutoBootstrapStartState(subSessionId: string): void {
@@ -15394,6 +15462,7 @@ export class WsBridge {
     }
     this.queue = this.queue.filter((item) => item.autoBootstrapSubSessionId !== subSessionId);
     this.deferredAutoBootstrapStarts.delete(subSessionId);
+    this.pendingExpiredAutoBootstrapCleanupIds.delete(subSessionId);
     this.deliveredAutoBootstrapStarts.delete(subSessionId);
     this.maybeCleanup();
   }
@@ -15413,6 +15482,7 @@ export class WsBridge {
       this.db = db;
     }
     this.cancelledAutoBootstrapIds.delete(sub.id);
+    this.pendingExpiredAutoBootstrapCleanupIds.delete(sub.id);
     const payload = JSON.stringify({
       type: 'subsession.start',
       id: sub.id,
@@ -15445,6 +15515,7 @@ export class WsBridge {
       this.db = options.db;
     }
     this.cancelledAutoBootstrapIds.delete(sub.id);
+    this.pendingExpiredAutoBootstrapCleanupIds.delete(sub.id);
     const payload = JSON.stringify({
       type: 'subsession.start',
       id: sub.id,
@@ -18677,6 +18748,7 @@ export class WsBridge {
     }
     this.clearAutoBootstrapVerifyRetryTimer();
     this.verifyingAutoBootstrapStarts.clear();
+    this.pendingExpiredAutoBootstrapCleanupIds.clear();
     this.clearAutoUpgradeRetryTimer();
     this.clearPendingIdlePushes();
     this.resetHeartbeatDbPersistenceState(null);

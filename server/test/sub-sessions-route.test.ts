@@ -8,6 +8,8 @@ const updateSubSessionMock = vi.fn();
 const sendToDaemonMock = vi.fn();
 const clearAutoBootstrapStateMock = vi.fn();
 const forceRegisterDeferredMock = vi.fn();
+const isPendingExpiredCleanupMock = vi.fn().mockReturnValue(false);
+const clearPendingExpiredCleanupMock = vi.fn();
 const mockResolveServerMemberAccessOrShareDeny = vi.fn();
 const mockResolveHttpShareAccess = vi.fn();
 const mockResolveHttpShareAccessForCoveredSession = vi.fn();
@@ -43,6 +45,8 @@ vi.mock('../src/ws/bridge.js', () => ({
       revalidateShareSocketsForTarget: vi.fn(),
       clearAutoBootstrapStartState: clearAutoBootstrapStateMock,
       forceRegisterDeferredAutoBootstrapStart: forceRegisterDeferredMock,
+      isPendingExpiredAutoBootstrapCleanup: isPendingExpiredCleanupMock,
+      clearPendingExpiredAutoBootstrapCleanup: clearPendingExpiredCleanupMock,
     }),
   },
 }));
@@ -59,6 +63,8 @@ app.route('/api/server', subSessionRoutes);
 describe('sub-session routes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    isPendingExpiredCleanupMock.mockReset();
+    isPendingExpiredCleanupMock.mockReturnValue(false);
     mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
     createSubSessionMock.mockImplementation(async (_db, id, serverId, type) => ({
       id,
@@ -815,5 +821,61 @@ describe('sub-session routes', () => {
       }),
       {},
     );
+  });
+
+  it('cleans up an expired-placeholder open row flagged on WsBridge instead of falsely returning reused, returning 503 if delete fails and creating fresh Sh1 once delete succeeds', async () => {
+    const { getSubSessionsByServer, deleteSubSession } = await import('../src/db/queries.js');
+    const staleRow = {
+      id: 'expstale1',
+      server_id: 'srv1',
+      type: 'shell',
+      shell_bin: '/bin/bash',
+      parent_session: 'deck_pending_brain',
+      closed_at: null,
+    } as any;
+    const dbRows: any[] = [staleRow];
+    vi.mocked(getSubSessionsByServer).mockImplementation(async () => [...dbRows]);
+    isPendingExpiredCleanupMock.mockImplementation((id: string) => id === 'expstale1');
+
+    // First attempt: DELETE fails transiently -> 503 retryable, never reused
+    vi.mocked(deleteSubSession).mockRejectedValueOnce(new Error('transient_delete_error'));
+    const failRes = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_pending_brain',
+        auto_bootstrap: true,
+      }),
+    });
+    expect(failRes.status).toBe(503);
+    expect(clearPendingExpiredCleanupMock).not.toHaveBeenCalled();
+    expect(createSubSessionMock).not.toHaveBeenCalled();
+
+    // Second attempt: DELETE succeeds -> clears pending cleanup, creates & dispatches fresh Sh1
+    vi.mocked(deleteSubSession).mockImplementationOnce(async (_db, id) => {
+      const idx = dbRows.findIndex((r) => r.id === id);
+      if (idx !== -1) dbRows.splice(idx, 1);
+    });
+    sendToDaemonMock.mockReturnValueOnce(true);
+    const okRes = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_pending_brain',
+        auto_bootstrap: true,
+      }),
+    });
+    expect(okRes.status).toBe(201);
+    const okBody = await okRes.json() as any;
+    expect(okBody.reused).toBeUndefined();
+    expect(okBody.startDisposition).toBe('dispatched');
+    expect(clearPendingExpiredCleanupMock).toHaveBeenCalledWith('expstale1');
+    expect(createSubSessionMock).toHaveBeenCalledTimes(1);
   });
 });

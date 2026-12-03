@@ -405,4 +405,114 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
     expect(daemonWs.sent.map((raw) => JSON.parse(String(raw))).filter((m) => m.type === 'subsession.start')).toHaveLength(0);
     expect(deletedIds).toEqual(['subrb1']);
   });
+
+  it('retains bridge + pending cleanup state after transient expired-row DELETE error until next sweep deletes DB row, and cleans expired entries when clock crosses deadline during verification', async () => {
+    // 1. Transient DB DELETE failure during periodic sweep keeps WsBridge registered and cleans up on subsequent sweep
+    const failServerId = `${serverId}-expfail`;
+    const failRows = new Map<string, { id: string; closed_at: number | null } | null>([
+      ['subexpfail', { id: 'subexpfail', closed_at: null }],
+    ]);
+    let deleteAttempts = 0;
+    const deletedFailIds: string[] = [];
+    const failDb = {
+      ...createDb(failRows),
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('DELETE FROM sub_sessions WHERE id =')) {
+          deleteAttempts += 1;
+          if (deleteAttempts === 1) {
+            throw new Error('transient_delete_error');
+          }
+          const id = String(params[0] ?? '');
+          deletedFailIds.push(id);
+          failRows.delete(id);
+        }
+        return { changes: 1 };
+      },
+    };
+    const failBridge = WsBridge.get(failServerId);
+    const failBrowser = new MockWs();
+    failBridge.handleBrowserConnection(failBrowser as never, 'u1', failDb as never);
+    await flushAsync();
+    expect(failBridge.dispatchAutoBootstrapSubSessionStart({
+      id: 'subexpfail',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+    }, { db: failDb as never })).toBe('queued');
+    failBrowser.close();
+    await flushAsync();
+
+    const expiredAt = Date.now() + DAEMON_QUEUE_REPLAY_MAX_AGE_MS + 1_000;
+    await failBridge.sweepExpiredAutoBootstrapStarts(expiredAt);
+    expect(deleteAttempts).toBe(1);
+    expect(deletedFailIds).toEqual([]);
+    expect(failRows.has('subexpfail')).toBe(true);
+    expect(failBridge.hasQueuedAutoBootstrapStart('subexpfail')).toBe(false);
+    expect(failBridge.isPendingExpiredAutoBootstrapCleanup('subexpfail')).toBe(true);
+    expect(WsBridge.getAll().get(failServerId)).toBe(failBridge);
+
+    // Next sweep through WsBridge.get(failServerId) retries cleanup, deletes open DB row, and disposes idle bridge
+    await WsBridge.get(failServerId).sweepExpiredAutoBootstrapStarts(expiredAt + 60_000);
+    expect(deleteAttempts).toBe(2);
+    expect(deletedFailIds).toEqual(['subexpfail']);
+    expect(failRows.has('subexpfail')).toBe(false);
+    expect(failBridge.isPendingExpiredAutoBootstrapCleanup('subexpfail')).toBe(false);
+    expect(WsBridge.getAll().has(failServerId)).toBe(false);
+
+    // 2. Clock crosses DAEMON_QUEUE_REPLAY_MAX_AGE_MS while async DB lookup is in flight during verification
+    const crossServerId = `${serverId}-cross`;
+    const baseNow = Date.now();
+    let currentNow = baseNow;
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNow);
+    const crossRows = new Map<string, { id: string; closed_at: number | null } | null>([
+      ['subcross', { id: 'subcross', closed_at: null }],
+    ]);
+    let crossDeleteAttempts = 0;
+    const deletedCrossIds: string[] = [];
+    const crossDb = {
+      ...createDb(crossRows, async (id) => {
+        if (id === 'subcross') {
+          // Cross deadline mid-verification before DB lookup resolves
+          currentNow = baseNow + DAEMON_QUEUE_REPLAY_MAX_AGE_MS + 500;
+        }
+        return undefined;
+      }),
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('DELETE FROM sub_sessions WHERE id =')) {
+          crossDeleteAttempts += 1;
+          if (crossDeleteAttempts === 1) {
+            throw new Error('transient_cross_delete_error');
+          }
+          const id = String(params[0] ?? '');
+          deletedCrossIds.push(id);
+          crossRows.delete(id);
+        }
+        return { changes: 1 };
+      },
+    };
+    const crossBridge = WsBridge.get(crossServerId);
+    expect(crossBridge.dispatchAutoBootstrapSubSessionStart({
+      id: 'subcross',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+    }, { db: crossDb as never })).toBe('queued');
+
+    const daemonWs = new MockWs();
+    crossBridge.handleDaemonConnection(daemonWs as never, crossDb as never, {} as never);
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId: crossServerId, token: 'secret-token' }));
+    await flushAsync();
+
+    // Never sent expired start frame; verifying lock did not block first cleanup attempt; retained for retry after DELETE error
+    expect(daemonWs.sent.map((raw) => JSON.parse(String(raw))).filter((m) => m.type === 'subsession.start')).toHaveLength(0);
+    expect(crossDeleteAttempts).toBe(1);
+    expect(crossBridge.isPendingExpiredAutoBootstrapCleanup('subcross')).toBe(true);
+    expect(WsBridge.getAll().get(crossServerId)).toBe(crossBridge);
+
+    await crossBridge.sweepExpiredAutoBootstrapStarts(currentNow + 60_000);
+    expect(crossDeleteAttempts).toBe(2);
+    expect(deletedCrossIds).toEqual(['subcross']);
+    expect(crossRows.has('subcross')).toBe(false);
+    expect(crossBridge.isPendingExpiredAutoBootstrapCleanup('subcross')).toBe(false);
+  });
 });
