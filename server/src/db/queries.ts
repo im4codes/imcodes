@@ -1033,6 +1033,20 @@ export async function getDbSessionByName(db: Database, serverId: string, name: s
   );
 }
 
+export interface SessionRowUpdateResult {
+  updated: boolean;
+  transportConfigVersion?: number;
+}
+
+function parseCommittedRowVersion(raw: unknown): number | undefined {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : undefined;
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
 export async function upsertDbSession(
   db: Database,
   id: string,
@@ -1075,7 +1089,7 @@ export async function upsertDbSession(
        effort = excluded.effort,
        transport_config = excluded.transport_config,
        service_tier = excluded.service_tier,
-       updated_at = excluded.updated_at`,
+       updated_at = GREATEST(COALESCE(sessions.updated_at, 0) + 1, excluded.updated_at)`,
     [
       id,
       serverId,
@@ -1108,14 +1122,14 @@ export async function deleteDbSession(db: Database, serverId: string, name: stri
 
 export async function updateSessionLabel(db: Database, serverId: string, name: string, label: string | null): Promise<void> {
   await db.execute(
-    'UPDATE sessions SET label = $1, updated_at = $2 WHERE server_id = $3 AND name = $4',
+    'UPDATE sessions SET label = $1, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2) WHERE server_id = $3 AND name = $4',
     [label, Date.now(), serverId, name],
   );
 }
 
 export async function updateProjectName(db: Database, serverId: string, sessionName: string, projectName: string): Promise<void> {
   await db.execute(
-    'UPDATE sessions SET project_name = $1, updated_at = $2 WHERE server_id = $3 AND name = $4',
+    'UPDATE sessions SET project_name = $1, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2) WHERE server_id = $3 AND name = $4',
     [projectName, Date.now(), serverId, sessionName],
   );
 }
@@ -1134,7 +1148,7 @@ export async function updateSession(
     serviceTier?: string | null;
     transport_config?: Record<string, unknown> | null;
   },
-): Promise<void> {
+): Promise<SessionRowUpdateResult> {
   const parts: string[] = [];
   const vals: unknown[] = [];
   let idx = 1;
@@ -1146,14 +1160,26 @@ export async function updateSession(
   if ('effort' in fields) { parts.push(`effort = $${idx++}`); vals.push(fields.effort ?? null); }
   if ('serviceTier' in fields) { parts.push(`service_tier = $${idx++}`); vals.push(fields.serviceTier ?? null); }
   if ('transport_config' in fields) { parts.push(`transport_config = $${idx++}::jsonb`); vals.push(JSON.stringify(fields.transport_config ?? {})); }
-  if (parts.length === 0) return;
+  if (parts.length === 0) return { updated: false };
   parts.push(`updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $${idx++})`);
   vals.push(Date.now());
   vals.push(serverId, name);
-  await db.execute(
+  if ('transport_config' in fields && typeof db.queryOne === 'function') {
+    const row = await db.queryOne<{ updated_at?: number | string }>(
+      `UPDATE sessions SET ${parts.join(', ')} WHERE server_id = $${idx++} AND name = $${idx++} RETURNING updated_at`,
+      vals,
+    );
+    const transportConfigVersion = parseCommittedRowVersion(row?.updated_at);
+    return {
+      updated: Boolean(row),
+      ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
+    };
+  }
+  const res = await db.execute(
     `UPDATE sessions SET ${parts.join(', ')} WHERE server_id = $${idx++} AND name = $${idx++}`,
     vals,
   );
+  return { updated: (res.changes ?? 0) > 0 };
 }
 
 /**
@@ -1167,20 +1193,37 @@ export async function updateSessionTransportConfigCas(
   expectedUpdatedAt: number,
   expectedTransportConfig: Record<string, unknown> | null,
   nextTransportConfig: Record<string, unknown> | null,
-): Promise<boolean> {
+): Promise<SessionRowUpdateResult> {
   const nextUpdatedAt = Math.max(Date.now(), (Number.isFinite(expectedUpdatedAt) ? expectedUpdatedAt : 0) + 1);
   const nextJson = JSON.stringify(nextTransportConfig ?? {});
   const expectedJson = JSON.stringify(expectedTransportConfig ?? {});
+  if (typeof db.queryOne === 'function') {
+    const row = await db.queryOne<{ updated_at?: number | string }>(
+      `UPDATE sessions
+       SET transport_config = $1::jsonb, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2)
+       WHERE server_id = $3
+         AND name = $4
+         AND updated_at = $5
+         AND COALESCE(transport_config, '{}'::jsonb) = $6::jsonb
+       RETURNING updated_at`,
+      [nextJson, nextUpdatedAt, serverId, name, expectedUpdatedAt, expectedJson],
+    );
+    const transportConfigVersion = parseCommittedRowVersion(row?.updated_at);
+    return {
+      updated: Boolean(row),
+      ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
+    };
+  }
   const res = await db.execute(
     `UPDATE sessions
-     SET transport_config = $1::jsonb, updated_at = $2
+     SET transport_config = $1::jsonb, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2)
      WHERE server_id = $3
        AND name = $4
        AND updated_at = $5
        AND COALESCE(transport_config, '{}'::jsonb) = $6::jsonb`,
     [nextJson, nextUpdatedAt, serverId, name, expectedUpdatedAt, expectedJson],
   );
-  return (res.changes ?? 0) > 0;
+  return { updated: (res.changes ?? 0) > 0 };
 }
 
 const SESSION_TEXT_TAIL_PG_TRIM_CHARS =
@@ -2000,7 +2043,7 @@ export async function createSubSession(
   await db.execute(
     `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
      VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20::jsonb, $21::jsonb)
-     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = EXCLUDED.updated_at, cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN EXCLUDED.transport_config = '{}'::jsonb THEN sub_sessions.transport_config ELSE EXCLUDED.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
+     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN EXCLUDED.transport_config = '{}'::jsonb THEN sub_sessions.transport_config ELSE EXCLUDED.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
     [
       id,
       serverId,
@@ -2122,7 +2165,7 @@ export async function createSubSessionsBatch(
   await db.execute(
     `INSERT INTO sub_sessions (id, server_id, type, shell_bin, cwd, label, closed_at, cc_session_id, gemini_session_id, parent_session, runtime_type, provider_id, provider_session_id, description, created_at, updated_at, cc_preset_id, requested_model, active_model, effort, transport_config, execution_clone_metadata)
      VALUES ${tuples.join(', ')}
-     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = EXCLUDED.updated_at, cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN EXCLUDED.transport_config = '{}'::jsonb THEN sub_sessions.transport_config ELSE EXCLUDED.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
+     ON CONFLICT (id, server_id) DO UPDATE SET type = EXCLUDED.type, shell_bin = EXCLUDED.shell_bin, cwd = EXCLUDED.cwd, label = COALESCE(EXCLUDED.label, sub_sessions.label), closed_at = NULL, cc_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.cc_session_id ELSE COALESCE(EXCLUDED.cc_session_id, sub_sessions.cc_session_id) END, gemini_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.gemini_session_id ELSE COALESCE(EXCLUDED.gemini_session_id, sub_sessions.gemini_session_id) END, parent_session = COALESCE(EXCLUDED.parent_session, sub_sessions.parent_session), runtime_type = COALESCE(EXCLUDED.runtime_type, sub_sessions.runtime_type), provider_id = COALESCE(EXCLUDED.provider_id, sub_sessions.provider_id), provider_session_id = CASE WHEN EXCLUDED.execution_clone_metadata->>'kind' = 'execution_clone' THEN EXCLUDED.provider_session_id ELSE COALESCE(EXCLUDED.provider_session_id, sub_sessions.provider_session_id) END, description = COALESCE(EXCLUDED.description, sub_sessions.description), updated_at = GREATEST(COALESCE(sub_sessions.updated_at, 0) + 1, EXCLUDED.updated_at), cc_preset_id = COALESCE(EXCLUDED.cc_preset_id, sub_sessions.cc_preset_id), requested_model = COALESCE(EXCLUDED.requested_model, sub_sessions.requested_model), active_model = COALESCE(EXCLUDED.active_model, sub_sessions.active_model), effort = COALESCE(EXCLUDED.effort, sub_sessions.effort), transport_config = CASE WHEN EXCLUDED.transport_config = '{}'::jsonb THEN sub_sessions.transport_config ELSE EXCLUDED.transport_config END, execution_clone_metadata = EXCLUDED.execution_clone_metadata`,
     params,
   );
 }
@@ -2145,7 +2188,7 @@ export async function updateSubSession(
     effort?: string | null;
     transport_config?: Record<string, unknown> | null;
   },
-): Promise<void> {
+): Promise<SessionRowUpdateResult> {
   const parts: string[] = [];
   const vals: unknown[] = [];
   let idx = 1;
@@ -2161,14 +2204,26 @@ export async function updateSubSession(
   if ('active_model' in fields) { parts.push(`active_model = $${idx++}`); vals.push(fields.active_model ?? null); }
   if ('effort' in fields) { parts.push(`effort = $${idx++}`); vals.push(fields.effort ?? null); }
   if ('transport_config' in fields) { parts.push(`transport_config = $${idx++}::jsonb`); vals.push(JSON.stringify(fields.transport_config ?? {})); }
-  if (parts.length === 0) return;
-  parts.push(`updated_at = $${idx++}`);
+  if (parts.length === 0) return { updated: false };
+  parts.push(`updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $${idx++})`);
   vals.push(Date.now());
   vals.push(id, serverId);
-  await db.execute(
+  if ('transport_config' in fields && typeof db.queryOne === 'function') {
+    const row = await db.queryOne<{ updated_at?: number | string }>(
+      `UPDATE sub_sessions SET ${parts.join(', ')} WHERE id = $${idx++} AND server_id = $${idx++} RETURNING updated_at`,
+      vals,
+    );
+    const transportConfigVersion = parseCommittedRowVersion(row?.updated_at);
+    return {
+      updated: Boolean(row),
+      ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
+    };
+  }
+  const res = await db.execute(
     `UPDATE sub_sessions SET ${parts.join(', ')} WHERE id = $${idx++} AND server_id = $${idx++}`,
     vals,
   );
+  return { updated: (res.changes ?? 0) > 0 };
 }
 
 export async function reorderSubSessions(db: Database, serverId: string, ids: string[]): Promise<void> {

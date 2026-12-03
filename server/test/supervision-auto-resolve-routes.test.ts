@@ -414,9 +414,14 @@ describe('POST supervision/auto-resolve routes', () => {
     });
 
     expect(res.status).toBe(200);
-    const body = await res.json() as { transportConfig: { supervision: { mode: string; pairEngine?: string } } };
+    const body = await res.json() as {
+      transportConfig: {
+        supervision: { mode: string; pairEngine?: string; nonDeveloperAutoCollaboration?: string };
+      };
+    };
     expect(body.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
-    expect(body.transportConfig.supervision.pairEngine).toBeUndefined();
+    expect(body.transportConfig.supervision.pairEngine).toBe('legacy');
+    expect(body.transportConfig.supervision.nonDeveloperAutoCollaboration).toBe('on');
   });
 
   it('returns 422 pair_engine_disabled when daemon deployment disables task pairs', async () => {
@@ -559,7 +564,7 @@ describe('POST supervision/auto-resolve routes', () => {
     expect(mergeBody.transportConfig.supervision.pairEngine).toBeUndefined();
   });
 
-  it('orders ON->OFF daemon relays with strictly monotonic configVersion when ON delays at buildHttpSharedActor while OFF publishes first, and strips pairEngine on OFF', async () => {
+  it('relays DB commit-time monotonic configVersion verbatim even when two DB commit receipts resolve in reverse order, while preserving pairEngine and Non-Dev intent', async () => {
     const existingDefaults = makeConfiguredDefaults();
     mockGetUserPref.mockResolvedValue(JSON.stringify(existingDefaults));
     const shareCoverage = {
@@ -575,19 +580,15 @@ describe('POST supervision/auto-resolve routes', () => {
       actor: { kind: 'share', effectiveActorRole: 'participant', coverage: shareCoverage },
     });
 
-    // Delay only the first buildHttpSharedActor call (ON commit) so OFF commits and publishes first.
-    let releaseDelayedActor!: () => void;
-    const delayedActorGate = new Promise<void>((resolve) => { releaseDelayedActor = resolve; });
-    buildHttpSharedActorMock
-      .mockImplementationOnce(async (_db, opts) => {
-        await delayedActorGate;
-        return { origin: opts.origin, actionId: opts.actionId, snapshot: { target: opts.coverage.target } };
-      })
-      .mockImplementationOnce(async (_db, opts) => ({
-        origin: opts.origin,
-        actionId: opts.actionId,
-        snapshot: { target: opts.coverage.target },
-      }));
+    // Simulate Commit 1 (ON) committing first at DB version 1000 while its DB
+    // receipt callback resolves late, AFTER Commit 2 (OFF) commits at DB version
+    // 1001 and finishes publishing to the daemon first.
+    let releaseDelayedDbReceipt!: (value: { updated: boolean; transportConfigVersion: number }) => void;
+    const delayedOnDbReceipt = new Promise<{ updated: boolean; transportConfigVersion: number }>((resolve) => {
+      releaseDelayedDbReceipt = resolve;
+    });
+    mockUpdateSessionTransportConfigCas.mockImplementationOnce(() => delayedOnDbReceipt);
+    mockUpdateSession.mockResolvedValueOnce({ updated: true, transportConfigVersion: 1001 });
 
     mockGetDbSessionByName
       .mockResolvedValueOnce({
@@ -595,7 +596,7 @@ describe('POST supervision/auto-resolve routes', () => {
         name: 'deck_app_brain',
         role: 'brain',
         agent_type: 'claude-code-sdk',
-        updated_at: 500,
+        updated_at: 999,
         transport_config: null,
       })
       .mockResolvedValueOnce({
@@ -603,7 +604,7 @@ describe('POST supervision/auto-resolve routes', () => {
         name: 'deck_app_brain',
         role: 'brain',
         agent_type: 'claude-code-sdk',
-        updated_at: 500,
+        updated_at: 999,
         transport_config: null,
       })
       .mockResolvedValueOnce({
@@ -611,11 +612,12 @@ describe('POST supervision/auto-resolve routes', () => {
         name: 'deck_app_brain',
         role: 'brain',
         agent_type: 'claude-code-sdk',
-        updated_at: 501,
+        updated_at: 1000,
         transport_config: {
           supervision: {
             mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
             pairEngine: 'pairs',
+            nonDeveloperAutoCollaboration: 'on',
             backend: 'claude-code-sdk',
             model: 'sonnet',
             timeoutMs: 30_000,
@@ -638,21 +640,34 @@ describe('POST supervision/auto-resolve routes', () => {
     });
 
     await vi.waitFor(() => {
-      expect(buildHttpSharedActorMock).toHaveBeenCalledTimes(1);
+      expect(mockUpdateSessionTransportConfigCas).toHaveBeenCalledTimes(1);
     });
 
     const offRes = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision', {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ supervision: { mode: SUPERVISION_MODE.OFF } }),
+      body: JSON.stringify({
+        supervision: { mode: SUPERVISION_MODE.OFF, nonDeveloperAutoCollaboration: 'off' },
+      }),
     });
     expect(offRes.status).toBe(200);
-    const offBody = await offRes.json() as { transportConfig: { supervision: { mode: string; pairEngine?: string; executionPools: { state: string } } } };
+    const offBody = await offRes.json() as {
+      transportConfig: {
+        supervision: {
+          mode: string;
+          pairEngine?: string;
+          nonDeveloperAutoCollaboration?: string;
+          executionPools: { state: string };
+        };
+      };
+    };
     expect(offBody.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.OFF);
-    expect(offBody.transportConfig.supervision.pairEngine).toBeUndefined();
+    expect(offBody.transportConfig.supervision.pairEngine).toBe('pairs');
+    expect(offBody.transportConfig.supervision.nonDeveloperAutoCollaboration).toBe('off');
     expect(offBody.transportConfig.supervision.executionPools.state).toBe('configured');
 
-    releaseDelayedActor();
+    // Release delayed ON DB commit receipt (version 1000) AFTER OFF (1001) published!
+    releaseDelayedDbReceipt({ updated: true, transportConfigVersion: 1000 });
     const onRes = await pendingOnPromise;
     expect(onRes.status).toBe(200);
 
@@ -660,17 +675,21 @@ describe('POST supervision/auto-resolve routes', () => {
     const offRelay = JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0])) as {
       type: string;
       configVersion: number;
-      transportConfig: { supervision: { mode: string; pairEngine?: string } };
+      transportConfig: { supervision: { mode: string; pairEngine?: string; nonDeveloperAutoCollaboration?: string } };
     };
     const delayedOnRelay = JSON.parse(String(sendToDaemonMock.mock.calls[1]?.[0])) as {
       type: string;
       configVersion: number;
-      transportConfig: { supervision: { mode: string } };
+      transportConfig: { supervision: { mode: string; nonDeveloperAutoCollaboration?: string } };
     };
     expect(offRelay.type).toBe(DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG);
+    expect(offRelay.configVersion).toBe(1001);
     expect(offRelay.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.OFF);
-    expect(offRelay.transportConfig.supervision.pairEngine).toBeUndefined();
+    expect(offRelay.transportConfig.supervision.pairEngine).toBe('pairs');
+    expect(offRelay.transportConfig.supervision.nonDeveloperAutoCollaboration).toBe('off');
     expect(delayedOnRelay.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
+    expect(delayedOnRelay.transportConfig.supervision.nonDeveloperAutoCollaboration).toBe('on');
+    expect(delayedOnRelay.configVersion).toBe(1000);
     expect(delayedOnRelay.configVersion).toBeLessThan(offRelay.configVersion);
   });
 });

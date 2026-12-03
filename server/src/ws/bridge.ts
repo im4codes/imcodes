@@ -8244,6 +8244,7 @@ export class WsBridge {
             type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
             requestId: msg.requestId,
             rows,
+            authoritative: true,
           }));
           return;
         }

@@ -1205,7 +1205,8 @@ export type SessionSupervisionSnapshotIssue =
   | 'invalid_audit_target_name'
   | 'missing_audit_target_fingerprint'
   | 'invalid_audit_target_fingerprint'
-  | 'invalid_peer_audit_prompt_version';
+  | 'invalid_peer_audit_prompt_version'
+  | 'invalid_non_developer_auto_collaboration';
 export interface ParsedTaskRunTerminalState {
   state: TaskRunTerminalState | null;
   markerCount: number;
@@ -1288,6 +1289,12 @@ export interface SessionSupervisionSnapshot extends SupervisorDefaultConfig {
   auditBlockingSeverities?: AuditSeverity[];
   /** Project supervision engine chosen on the Brain (`pairs` default; `legacy` = manual rollback). */
   pairEngine?: TaskPairEngine;
+  /**
+   * Explicit session-level Non-Developer one-click auto-collaboration override (`on` / `off`).
+   * Preserves existing `pairEngine` and per-project settings for Developer Mode while letting the
+   * Non-Developer toggle control actual automatic pair heartbeat on the session.
+   */
+  nonDeveloperAutoCollaboration?: 'on' | 'off';
   /** Brain's maximum of open pairs. */
   pairMaxConcurrency?: number;
   taskRunPromptVersion: string;
@@ -1457,6 +1464,14 @@ export function getSessionSupervisionSnapshotIssues(
   }
   if (record.peerAuditPromptVersion != null && !validTargetName) {
     if (!issues.includes('invalid_peer_audit_prompt_version')) issues.push('invalid_peer_audit_prompt_version');
+  }
+
+  if (
+    record.nonDeveloperAutoCollaboration != null
+    && record.nonDeveloperAutoCollaboration !== 'on'
+    && record.nonDeveloperAutoCollaboration !== 'off'
+  ) {
+    issues.push('invalid_non_developer_auto_collaboration');
   }
 
   // `off` remains a valid persisted state because Quick audit may remember a
@@ -1644,6 +1659,9 @@ export function normalizeSessionSupervisionSnapshot(
       ? { auditBlockingSeverities: normalizeAuditBlockingSeverities(merged.auditBlockingSeverities) }
       : {}),
     ...(merged.pairEngine === 'pairs' || merged.pairEngine === 'legacy' ? { pairEngine: merged.pairEngine } : {}),
+    ...(merged.nonDeveloperAutoCollaboration === 'on' || merged.nonDeveloperAutoCollaboration === 'off'
+      ? { nonDeveloperAutoCollaboration: merged.nonDeveloperAutoCollaboration }
+      : {}),
     ...(typeof merged.pairMaxConcurrency === 'number' && Number.isFinite(merged.pairMaxConcurrency) && merged.pairMaxConcurrency >= 1
       ? { pairMaxConcurrency: Math.floor(merged.pairMaxConcurrency) }
       : {}),
@@ -1806,6 +1824,7 @@ export function buildTransportConfigWithSupervision(
     && (normalized.executionPools.primaryDevelopmentPool.configs.length > 0
       || normalized.executionPools.economyTaskPool.configs.length > 0);
   const hasPairSettings = normalized.pairEngine !== undefined
+    || normalized.nonDeveloperAutoCollaboration !== undefined
     || normalized.pairMaxConcurrency !== undefined;
   const hasAuditSettings = normalized.auditBlockingSeverities !== undefined;
   if (normalized.mode === SUPERVISION_MODE.OFF

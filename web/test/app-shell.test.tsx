@@ -19295,4 +19295,174 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nonDevMockState.set('developer');
     view.unmount();
   }, 20000);
+
+  it('preserves active cross-session Stop buttons and queries participant sessions when an older server rejects a whole-server share targetless LIST_REQUEST with empty rows', async () => {
+    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
+    history.replaceState(null, '', '/#/srv-whole-old/deck_beta_brain?shared=share-srv-old');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const serverShare = {
+      id: 'share-srv-old',
+      serverId: 'srv-whole-old',
+      serverName: 'Whole Shared Old Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Server',
+      target: { kind: 'server' as const, serverId: 'srv-whole-old' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([serverShare]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-whole-old', name: 'Whole Shared Old Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target: serverShare.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-srv-old'],
+        primaryShareId: 'share-srv-old',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_beta_brain', title: 'Beta', state: 'idle', agentType: 'claude-code-sdk' },
+        { sessionName: 'deck_alpha_brain', title: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [],
+    });
+
+    const { App } = await importApp();
+    const { UsageFooter } = await import('../src/components/UsageFooter.js');
+    const view = render(
+      <>
+        <App />
+        <UsageFooter
+          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
+          sessionName="deck_beta_brain"
+          agentType="claude-code-sdk"
+        />
+      </>,
+    );
+
+    await screen.findByTestId('session-pane-deck_beta_brain');
+    const serverWs = await waitFor(() => {
+      const found = wsInstances.find((instance) => (instance.options?.shareTarget as { kind?: string } | undefined)?.kind === 'server' && instance.messageHandlers.length > 0);
+      if (!found) throw new Error('missing whole-server share ws');
+      return found;
+    });
+    await act(async () => {
+      serverWs.emit({ type: 'session.event', event: 'connected' });
+    });
+
+    // 1) Whole-server participant receives active Auto-Deliver projection for session A while on session B
+    await act(async () => {
+      serverWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
+        projection: {
+          visibility: 'full',
+          projectionVersion: 1,
+          runId: 'ad-whole-old-alpha',
+          changeName: 'alpha-change',
+          presetId: 'standard',
+          status: 'implementation_task_loop',
+          stage: 'implementation_task_loop',
+          owningMainSessionName: 'deck_alpha_brain',
+          launchedFromSessionName: 'deck_alpha_brain',
+          targetImplementationSessionName: 'deck_alpha_brain',
+        },
+      });
+    });
+
+    // 2) Switch mode on session B -> browser issues targetless LIST_REQUEST
+    serverWs.send.mockClear();
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+
+    const targetlessListReq = await waitFor(() => {
+      const req = serverWs.send.mock.calls
+        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
+        .find((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && !m.sessionName);
+      if (!req?.requestId) throw new Error('missing targetless list request');
+      return req;
+    });
+
+    // 3) Simulate older bridge (fc79e41a) returning empty rows WITHOUT `authoritative: true`
+    serverWs.send.mockClear();
+    await act(async () => {
+      serverWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        requestId: targetlessListReq.requestId,
+        rows: [],
+      });
+    });
+
+    // Active run A MUST stay visible, AND browser falls back to authorized participant-scoped LIST_REQUESTs
+    expect(await screen.findByTestId('mock-nd-stop-auto-ad-whole-old-alpha')).toBeTruthy();
+    const scopedReqs = await waitFor(() => {
+      const list = serverWs.send.mock.calls
+        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
+        .filter((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && typeof m.sessionName === 'string' && m.sessionName.length > 0);
+      if (!list.some((m) => m.sessionName === 'deck_alpha_brain') || !list.some((m) => m.sessionName === 'deck_beta_brain')) {
+        throw new Error('missing scoped fallback requests');
+      }
+      return list;
+    });
+
+    // 4) Scoped responses arrive: B has rows=[], A has [run-a]; A's Stop button stays interactive
+    const reqB = scopedReqs.find((r) => r.sessionName === 'deck_beta_brain')!;
+    const reqA = scopedReqs.find((r) => r.sessionName === 'deck_alpha_brain')!;
+    await act(async () => {
+      serverWs.emit({ type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE, requestId: reqB.requestId, rows: [] });
+      serverWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        requestId: reqA.requestId,
+        rows: [{
+          visibility: 'full',
+          projectionVersion: 1,
+          runId: 'ad-whole-old-alpha',
+          changeName: 'alpha-change',
+          presetId: 'standard',
+          status: 'implementation_task_loop',
+          stage: 'implementation_task_loop',
+          owningMainSessionName: 'deck_alpha_brain',
+          launchedFromSessionName: 'deck_alpha_brain',
+          targetImplementationSessionName: 'deck_alpha_brain',
+        }],
+      });
+    });
+
+    const alphaStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-whole-old-alpha');
+    fireEvent.click(alphaStopBtn);
+    await waitFor(() => {
+      expect(serverWs.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
+        sessionName: 'deck_alpha_brain',
+        runId: 'ad-whole-old-alpha',
+      }));
+    });
+
+    // 5) Conversely, an explicit `authoritative: true` empty full list from a new server clears completed runs
+    serverWs.send.mockClear();
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    const authTargetlessReq = await waitFor(() => {
+      const req = serverWs.send.mock.calls
+        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
+        .find((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && !m.sessionName);
+      if (!req?.requestId) throw new Error('missing second targetless list request');
+      return req;
+    });
+    await act(async () => {
+      serverWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        requestId: authTargetlessReq.requestId,
+        rows: [],
+        authoritative: true,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('mock-nd-stop-auto-ad-whole-old-alpha')).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    nonDevMockState.set('developer');
+    view.unmount();
+  }, 20000);
 });

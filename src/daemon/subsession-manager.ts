@@ -806,6 +806,9 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         codexSessionId: sub.codexSessionId ?? existing?.codexSessionId,
         effort: sub.effort ?? existing?.effort,
         transportConfig: sub.transportConfig ?? existing?.transportConfig,
+        ...(existing?.transportConfigVersion !== undefined
+          ? { transportConfigVersion: existing.transportConfigVersion }
+          : {}),
         description: sub.description ?? existing?.description,
         ccPreset: rebuildCcPreset,
         ...(isIncognitoSession(existing) || isIncognitoSession(sub) ? { incognito: true } : {}),
@@ -926,6 +929,9 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         transportConfig: sub.transportConfig
           ? { ...(stored?.transportConfig ?? {}), ...sub.transportConfig }
           : stored?.transportConfig,
+        ...(stored?.transportConfigVersion !== undefined
+          ? { transportConfigVersion: stored.transportConfigVersion }
+          : {}),
         // Preserve existing diagnostic fields instead of resetting
         restarts: stored?.restarts ?? 0,
         restartTimestamps: stored?.restartTimestamps ?? [],

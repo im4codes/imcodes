@@ -874,13 +874,14 @@ export function SessionSettingsDialog({
 
   const nextTransportConfig = useMemo(() => {
     if (!canControlAutomaticSupervision) return transportConfig ?? null;
-    // Strip legacy manual-auditor target fields while transparently preserving
-    // hidden legacy snapshot fields (mode, pairEngine, runtime, limits, etc.).
+    // Strip legacy manual-auditor target fields and any Non-Developer quick override
+    // while transparently preserving Developer snapshot fields (mode, pairEngine, runtime, limits, etc.).
     const {
       auditTargetSessionName: _legacyTarget,
       auditTargetFingerprint: _legacyFingerprint,
       peerAuditPromptVersion: _legacyPeerPrompt,
       auditMode: _legacyAuditMode,
+      nonDeveloperAutoCollaboration: _nonDevIntent,
       ...preservedSupervision
     } = supervision;
     // Never replace persisted session pools with an unhydrated fallback while

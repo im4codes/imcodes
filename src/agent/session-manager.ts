@@ -1353,6 +1353,8 @@ export interface LaunchOpts extends SessionIncognitoConfig {
   effort?: TransportEffortLevel;
   /** Provider-specific runtime config persisted outside top-level schema. */
   transportConfig?: Record<string, unknown>;
+  /** Monotonic transportConfig commit version carried from server writes. */
+  transportConfigVersion?: number;
   /** Session description for transport sessions (persona/system prompt injection). */
   description?: string;
   /** Effective synchronized user/project/session identity contract. */
@@ -1573,6 +1575,7 @@ export interface SessionRelaunchOverrides {
   requestedModel?: string | null;
   effort?: TransportEffortLevel | null;
   transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number;
   ccPreset?: string | null;
 }
 
@@ -1711,7 +1714,8 @@ export async function relaunchSessionWithSettings(
     ? (sanitizeAgyStartupModel(rawRequestedModel) ?? null)
     : rawRequestedModel;
   const targetEffort = overrides.effort !== undefined ? overrides.effort : (record.effort ?? null);
-  const targetTransportConfig = overrides.transportConfig !== undefined ? overrides.transportConfig : (record.transportConfig ?? null);
+  const targetTransportConfig = overrides.transportConfig !== undefined ? overrides.transportConfig : undefined;
+  const targetTransportConfigVersion = overrides.transportConfigVersion;
   const compatibleIds = targetFresh ? {} : getCompatibleSessionIds(record, targetAgentType);
   const targetRuntimeType = getSessionRuntimeType(targetAgentType);
   const preparedProcessLaunch = await prepareProcessLaunchBeforeTeardown({
@@ -1819,7 +1823,8 @@ export async function relaunchSessionWithSettings(
       identityPrompt: targetIdentityPrompt ?? undefined,
       requestedModel: targetRequestedModel,
       effort: targetEffort ?? undefined,
-      transportConfig: targetTransportConfig ?? undefined,
+      ...(targetTransportConfig !== undefined ? { transportConfig: targetTransportConfig ?? undefined } : {}),
+      ...(targetTransportConfigVersion !== undefined ? { transportConfigVersion: targetTransportConfigVersion } : {}),
       ccPreset: targetCcPreset,
       ...(preparedProcessLaunch ? { preparedProcessLaunch } : {}),
       ...(preparedCodexPresetLaunch ? { preparedCodexPresetLaunch } : {}),
@@ -5436,6 +5441,11 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   transportRuntimes.set(name, runtime);
   if (providerSid) registerProviderRoute(providerSid, name);
 
+  const liveExistingBeforeRecord = getSession(name) ?? existing;
+  const effectiveRecordTransportConfig = opts.transportConfig !== undefined
+    ? opts.transportConfig
+    : liveExistingBeforeRecord?.transportConfig;
+  const effectiveRecordTransportConfigVersion = opts.transportConfigVersion ?? liveExistingBeforeRecord?.transportConfigVersion;
   try {
     if (!skipStore) {
       const record = markSessionLaunchIdentity<SessionRecord>({
@@ -5481,16 +5491,19 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
         // Only write transportConfig when we actually have one — avoid writing `{}`
         // which would clobber a concurrently-set supervision config on the next
         // load cycle. The existing config is already carried via effectiveTransportConfig.
-        ...(effectiveTransportConfig || (!opts.incognito && latestSessionInfo?.openCodeStorageOwner) || hermesProfileOwnerKey
+        ...(effectiveRecordTransportConfig || (!opts.incognito && latestSessionInfo?.openCodeStorageOwner) || hermesProfileOwnerKey
           ? {
             transportConfig: {
-              ...((opts.fresh ? withoutHermesPendingModelSwitch(effectiveTransportConfig) : effectiveTransportConfig) ?? {}),
+              ...((opts.fresh ? withoutHermesPendingModelSwitch(effectiveRecordTransportConfig) : effectiveRecordTransportConfig) ?? {}),
               ...(!opts.incognito && latestSessionInfo?.openCodeStorageOwner
                 ? { openCodeStorageOwner: latestSessionInfo.openCodeStorageOwner }
                 : {}),
               ...(hermesProfileOwnerKey ? { hermesProfileOwnerKey } : {}),
             },
           }
+          : {}),
+        ...(effectiveRecordTransportConfigVersion !== undefined
+          ? { transportConfigVersion: effectiveRecordTransportConfigVersion }
           : {}),
         ...(requestedTransportModel && agentType === 'qwen' ? { qwenModel: requestedTransportModel } : {}),
         ...(qwenAuthType ? { qwenAuthType } : {}),
@@ -6003,6 +6016,9 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       ...(summarySyncFingerprints.length > 0 ? { summarySyncFingerprints } : {}),
       ...(opts.transportConfig ?? existing?.transportConfig
         ? { transportConfig: opts.transportConfig ?? existing?.transportConfig }
+        : {}),
+      ...(opts.transportConfigVersion ?? existing?.transportConfigVersion !== undefined
+        ? { transportConfigVersion: opts.transportConfigVersion ?? existing?.transportConfigVersion }
         : {}),
       ...(familyDisplay ?? {}),
       ...(launchedNativeAgentFence ? { nativeAgentLaunchFence: launchedNativeAgentFence } : {}),

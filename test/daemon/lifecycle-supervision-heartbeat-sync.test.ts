@@ -28,6 +28,7 @@ describe('lifecycle supervision heartbeat projection sync', () => {
     expect(send).toHaveBeenCalledWith({
       type: 'session_list',
       daemonVersion: 'test',
+      taskPairEngineEnvDisabled: false,
       sessions: [{ name: 'deck_brain' }],
     });
     expect(sendSubSessionSync).toHaveBeenCalledOnce();

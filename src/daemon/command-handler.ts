@@ -3920,6 +3920,9 @@ async function handleRestart(cmd: Record<string, unknown>, serverLink: ServerLin
           }
           const liveRecord = getSession(sessionName) ?? record;
           const previousRuntimeEpoch = liveRecord.runtimeEpoch ?? null;
+          const restartTransportCheck = 'transportConfig' in cmd
+            ? isStaleTransportConfigVersion(liveRecord, cmd)
+            : { stale: false, incomingVersion: undefined };
           await relaunchSessionWithSettings(liveRecord, {
             agentType: (cmd.agentType as any) ?? undefined,
             projectDir: ('cwd' in cmd ? (cmd.cwd as string | undefined) : undefined),
@@ -3927,7 +3930,10 @@ async function handleRestart(cmd: Record<string, unknown>, serverLink: ServerLin
             description: ('description' in cmd ? (cmd.description as string | null) : undefined),
             requestedModel: ('requestedModel' in cmd ? (cmd.requestedModel as string | null) : undefined),
             effort: ('effort' in cmd ? (cmd.effort as any) : undefined),
-            transportConfig: ('transportConfig' in cmd ? (cmd.transportConfig as Record<string, unknown> | null) : undefined),
+            transportConfig: ('transportConfig' in cmd && !restartTransportCheck.stale ? (cmd.transportConfig as Record<string, unknown> | null) : undefined),
+            ...(restartTransportCheck.incomingVersion !== undefined && !restartTransportCheck.stale
+              ? { transportConfigVersion: restartTransportCheck.incomingVersion }
+              : {}),
             ...('ccPreset' in cmd && cmd.ccPreset !== undefined
               ? { ccPreset: typeof cmd.ccPreset === 'string' && cmd.ccPreset.trim() ? cmd.ccPreset.trim() : null }
               : {}),
@@ -9520,6 +9526,9 @@ async function handleSubSessionRestart(cmd: Record<string, unknown>, serverLink:
         const liveRecord = getSession(sName) ?? record;
         const effectiveRecord = (await recoverOpenCodeSessionRecord(liveRecord)) ?? liveRecord;
         const previousRuntimeEpoch = effectiveRecord.runtimeEpoch ?? liveRecord.runtimeEpoch ?? null;
+        const restartTransportCheck = 'transportConfig' in cmd
+          ? isStaleTransportConfigVersion(liveRecord, cmd)
+          : { stale: false, incomingVersion: undefined };
         await relaunchSessionWithSettings(effectiveRecord, {
           agentType: (cmd.agentType as any) ?? undefined,
           projectDir: ('cwd' in cmd ? (cmd.cwd as string | undefined) : undefined),
@@ -9527,7 +9536,10 @@ async function handleSubSessionRestart(cmd: Record<string, unknown>, serverLink:
           description: ('description' in cmd ? (cmd.description as string | null) : undefined),
           requestedModel: ('requestedModel' in cmd ? (cmd.requestedModel as string | null) : undefined),
           effort: ('effort' in cmd ? (cmd.effort as any) : undefined),
-          transportConfig: ('transportConfig' in cmd ? (cmd.transportConfig as Record<string, unknown> | null) : undefined),
+          transportConfig: ('transportConfig' in cmd && !restartTransportCheck.stale ? (cmd.transportConfig as Record<string, unknown> | null) : undefined),
+          ...(restartTransportCheck.incomingVersion !== undefined && !restartTransportCheck.stale
+            ? { transportConfigVersion: restartTransportCheck.incomingVersion }
+            : {}),
           ...('ccPreset' in cmd && cmd.ccPreset !== undefined
             ? { ccPreset: typeof cmd.ccPreset === 'string' && cmd.ccPreset.trim() ? cmd.ccPreset.trim() : null }
             : {}),

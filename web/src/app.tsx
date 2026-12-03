@@ -5968,7 +5968,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   };
   const [machineAutoDeliverRuns, setMachineAutoDeliverRuns] = useState<Map<string, MachineAutoDeliverEntry>>(() => new Map());
   const machineAutoDeliverStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const machineAutoDeliverListRequestsRef = useRef<Map<string, { sessionName: string | null }>>(new Map());
+  const machineAutoDeliverListRequestsRef = useRef<Map<string, { sessionName: string | null; allowScopedFallback?: boolean }>>(new Map());
   const [nonDevStoppingDiscussionIds, setNonDevStoppingDiscussionIds] = useState<Set<string>>(() => new Set());
   const [nonDevFailedStopDiscussionIds, setNonDevFailedStopDiscussionIds] = useState<Set<string>>(() => new Set());
   const discussionStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -6001,31 +6001,39 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowRepoPage(false);
   }, [nonDeveloperMode, closeSupervisionTaskConsole]);
 
-  const sendScopedAutoDeliverListRequests = useCallback((ws: WsClient) => {
+  const sendParticipantScopedAutoDeliverListRequests = useCallback((ws: WsClient) => {
     const shareTarget = selectedShareTargetRef.current;
-    if (!shareTarget || shareTarget.kind === 'server') {
-      const requestId = `openspec-auto-list-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      machineAutoDeliverListRequestsRef.current.set(requestId, { sessionName: null });
-      ws.send({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-        requestId,
-      });
-      return;
-    }
+    const shareRole = selectedShareCoverageRoleRef.current;
     const candidateSessions = new Set<string>();
-    if (shareTarget.kind === 'main' && selectedShareCoverageRoleRef.current === 'participant') {
+    if (shareTarget?.kind === 'main' && shareRole === 'participant') {
       candidateSessions.add(shareTarget.sessionName);
-    } else if (shareTarget.kind === 'subsession' && selectedShareCoverageRoleRef.current === 'participant') {
+    } else if (shareTarget?.kind === 'subsession' && shareRole === 'participant') {
       candidateSessions.add(`deck_sub_${shareTarget.subSessionId}`);
     }
     for (const session of mergedMainSessionsRef.current) {
-      if (session.sharedState?.effectiveRole === 'participant') {
+      if (
+        session.sharedState?.effectiveRole === 'participant'
+        || (shareTarget?.kind === 'server' && shareRole === 'participant' && !session.sharedState?.effectiveRole)
+      ) {
         candidateSessions.add(session.name);
+      }
+    }
+    for (const sub of mergedSubSessionsRef.current) {
+      if (shareTarget?.kind === 'server' && shareRole === 'participant') {
+        candidateSessions.add(sub.sessionName ?? `deck_sub_${sub.id}`);
+      }
+    }
+    for (const entry of sharedEntriesRef.current) {
+      if (entry.serverId !== selectedServerIdRef.current || entry.role !== 'participant') continue;
+      if (entry.target.kind === 'main') {
+        candidateSessions.add(entry.target.sessionName);
+      } else if (entry.target.kind === 'subsession') {
+        candidateSessions.add(`deck_sub_${entry.target.subSessionId}`);
       }
     }
     for (const sessionName of candidateSessions) {
       const requestId = `openspec-auto-list-nd-scoped-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      machineAutoDeliverListRequestsRef.current.set(requestId, { sessionName });
+      machineAutoDeliverListRequestsRef.current.set(requestId, { sessionName, allowScopedFallback: false });
       ws.send({
         type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
         requestId,
@@ -6033,6 +6041,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }
   }, []);
+
+  const sendScopedAutoDeliverListRequests = useCallback((ws: WsClient) => {
+    const shareTarget = selectedShareTargetRef.current;
+    if (!shareTarget || shareTarget.kind === 'server') {
+      const requestId = `openspec-auto-list-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      machineAutoDeliverListRequestsRef.current.set(requestId, {
+        sessionName: null,
+        allowScopedFallback: shareTarget?.kind === 'server',
+      });
+      ws.send({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+        requestId,
+      });
+      return;
+    }
+    sendParticipantScopedAutoDeliverListRequests(ws);
+  }, [sendParticipantScopedAutoDeliverListRequests]);
 
   useEffect(() => {
     if (!nonDeveloperMode || !connected || !wsRef.current || !selectedServerId) return;
@@ -8694,20 +8719,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const activeShareTarget = selectedShareTargetRef.current;
         const activeShareRole = selectedShareCoverageRoleRef.current;
         const canStopFromShare = !activeShareTarget || activeShareRole === 'participant';
-        // Never let a targetless empty LIST_RESPONSE from a scoped share (or an
-        // older server rejecting targetless share reads) wipe active runs from
-        // other authorized sessions.
-        if (
-          (!reqMeta || reqMeta.sessionName === null)
-          && activeShareTarget
-          && activeShareTarget.kind !== 'server'
-          && rows.length === 0
-        ) {
+        const isAuthoritativeList = (msg as { authoritative?: unknown }).authoritative === true;
+        const hasListError = typeof (msg as { error?: unknown }).error === 'string'
+          && Boolean((msg as { error: string }).error.trim());
+        const scopedSession = reqMeta?.sessionName ?? null;
+        if (hasListError) {
           return;
         }
+        // On shared connections (including whole-server shares talking to an older
+        // server that rejects targetless LIST_REQUEST with rows=[] and no
+        // `authoritative: true`), an unconfirmed empty targetless response must
+        // never clear already-projected runs. Preserve active runs and issue
+        // participant-scoped session queries when on a whole-server share.
+        if (scopedSession === null && activeShareTarget && rows.length === 0 && !isAuthoritativeList) {
+          if (activeShareTarget.kind === 'server' && reqMeta?.allowScopedFallback && wsRef.current?.connected) {
+            try {
+              sendParticipantScopedAutoDeliverListRequests(wsRef.current);
+            } catch {
+              // Ignore send errors; keep preserved runs.
+            }
+          }
+          return;
+        }
+        const replaceWholeList = scopedSession === null && (!activeShareTarget || isAuthoritativeList);
         setMachineAutoDeliverRuns((prev) => {
-          const scopedSession = reqMeta?.sessionName ?? null;
-          const next = scopedSession ? new Map(prev) : new Map<string, MachineAutoDeliverEntry>();
+          const next = replaceWholeList ? new Map<string, MachineAutoDeliverEntry>() : new Map(prev);
           if (scopedSession) {
             const activeRunIdsInResponse = new Set(
               rows

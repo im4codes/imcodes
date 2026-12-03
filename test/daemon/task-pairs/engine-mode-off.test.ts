@@ -17,7 +17,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
-import { removeSession, upsertSession } from '../../../src/store/session-store.js';
+import { getSession, removeSession, upsertSession } from '../../../src/store/session-store.js';
 import {
   isPairsEngineProject,
   isPairsEngineSession,
@@ -242,6 +242,80 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
       sent = [];
       await tick(2);
       expect(sent.length).toBeGreaterThan(0);
+    });
+
+    it('lets Non-Developer OFF stop real daemon heartbeat even with existing project engine=pairs, lets Non-Developer ON run with existing engine=legacy, and preserves explicit pairs on Developer OFF', async () => {
+      // 1) Existing project has stored engine='pairs' AND Brain snapshot pairEngine='pairs',
+      //    then Non-Developer toggles OFF -> heartbeat stops immediately while manual pairs stay available.
+      getTaskPairStore().setProjectEngine(PROJECT, 'pairs');
+      upsertSession(brainWithMode(SUPERVISION_MODE.OFF, {
+        pairEngine: 'pairs',
+        nonDeveloperAutoCollaboration: 'off',
+      }));
+      expect(resolveTaskPairEngineState(PROJECT)).toBe('off');
+      expect(isPairsEngineProject(PROJECT)).toBe(false);
+      expect(sent.length).toBe(0);
+      await tick(3);
+      expect(sent).toHaveLength(0);
+      expect(getSession(BRAIN)?.transportConfig?.supervision).toMatchObject({
+        mode: SUPERVISION_MODE.OFF,
+        pairEngine: 'pairs',
+        nonDeveloperAutoCollaboration: 'off',
+      });
+
+      // 2) Existing project has stored engine='legacy' AND Brain snapshot pairEngine='legacy',
+      //    then Non-Developer toggles ON -> daemon actually fires pair heartbeat.
+      getTaskPairStore().setProjectEngine(PROJECT, 'legacy');
+      upsertSession(brainWithMode(SUPERVISION_MODE.SUPERVISED_AUDIT, {
+        pairEngine: 'legacy',
+        nonDeveloperAutoCollaboration: 'on',
+      }));
+      expect(resolveTaskPairEngineState(PROJECT)).toBe('pairs');
+      expect(isPairsEngineProject(PROJECT)).toBe(true);
+      sent = [];
+      await tick(2);
+      expect(sentTo(EXEC, 'nudge-executor').length).toBeGreaterThan(0);
+
+      // Deployment env override=legacy still wins over Non-Developer ON.
+      process.env.IMCODES_SUPERVISION_ENGINE = 'legacy';
+      expect(resolveTaskPairEngineState(PROJECT)).toBe('off');
+      expect(isPairsEngineProject(PROJECT)).toBe(false);
+      sent = [];
+      await tick(2);
+      expect(sent).toHaveLength(0);
+      delete process.env.IMCODES_SUPERVISION_ENGINE;
+
+      // 3) Developer Mode OFF (no nonDeveloperAutoCollaboration override) preserves explicit
+      //    pairEngine='pairs' and keeps automatic pair heartbeat enabled as in baseline.
+      marker(EXEC, '<!-- IMCODES_TASK WORKING offpair -->');
+      getTaskPairStore().setProjectEngine(PROJECT, 'pairs');
+      upsertSession(brainWithMode(SUPERVISION_MODE.OFF, { pairEngine: 'pairs' }));
+      expect(resolveTaskPairEngineState(PROJECT)).toBe('pairs');
+      expect(isPairsEngineProject(PROJECT)).toBe(true);
+      sent = [];
+      await tick(2);
+      expect(sentTo(EXEC, 'nudge-executor').length).toBeGreaterThan(0);
+    });
+
+    it('preserves applied transportConfigVersion in upsertSession across ordinary same-instance SessionRecord rebuilds', () => {
+      const baseBrain = brainWithMode(SUPERVISION_MODE.OFF, { nonDeveloperAutoCollaboration: 'off' });
+      upsertSession({ ...baseBrain, transportConfigVersion: 1001 });
+      const firstInstanceId = getSession(BRAIN)?.sessionInstanceId;
+      expect(getSession(BRAIN)?.transportConfigVersion).toBe(1001);
+
+      // Ordinary transport relaunch / rebuild reconstructs SessionRecord with transportConfig
+      // while omitting transportConfigVersion -> same sessionInstanceId must keep 1001.
+      const rebuilt = brainWithMode(SUPERVISION_MODE.OFF, { nonDeveloperAutoCollaboration: 'off' });
+      delete rebuilt.transportConfigVersion;
+      upsertSession(rebuilt);
+      expect(getSession(BRAIN)?.sessionInstanceId).toBe(firstInstanceId);
+      expect(getSession(BRAIN)?.transportConfigVersion).toBe(1001);
+
+      // A true remove + fresh instance resets the version.
+      removeSession(BRAIN);
+      upsertSession(brainWithMode(SUPERVISION_MODE.OFF));
+      expect(getSession(BRAIN)?.sessionInstanceId).not.toBe(firstInstanceId);
+      expect(getSession(BRAIN)?.transportConfigVersion).toBeUndefined();
     });
   });
 });

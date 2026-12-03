@@ -2380,4 +2380,43 @@ describe('SessionSettingsDialog supervision', () => {
     expect(scriptOption!.disabled).toBe(false);
     expect(select.querySelector('option[value="claude-code"]')).not.toBeNull();
   });
+
+  it('clears prior nonDeveloperAutoCollaboration override when Developer saves supervision settings with explicit pairEngine', async () => {
+    render(
+      <SessionSettingsDialog
+        surface="supervision"
+        canControlAutomaticSupervision
+        serverId="srv-1"
+        sessionName="deck_proj_brain"
+        label="Brain"
+        description="desc"
+        cwd="/proj"
+        type="codex-sdk"
+        activeModel={CODEX_MODEL_IDS[0]}
+        peerAuditSessions={[makePeerAuditSession()]}
+        transportConfig={{
+          supervision: {
+            mode: 'off',
+            pairEngine: 'pairs',
+            nonDeveloperAutoCollaboration: 'off',
+          },
+        }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    const saveButton = screen.getByRole('button', { name: /save/i }) as HTMLButtonElement;
+    await waitFor(() => expect(saveButton.disabled).toBe(false));
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      expect(patchSessionMock).toHaveBeenCalled();
+    });
+    const savedPayload = patchSessionMock.mock.calls.at(-1)?.[2] as {
+      transportConfig?: { supervision?: { pairEngine?: string; nonDeveloperAutoCollaboration?: string } };
+    };
+    expect(savedPayload.transportConfig?.supervision?.pairEngine).toBe('pairs');
+    expect(savedPayload.transportConfig?.supervision?.nonDeveloperAutoCollaboration).toBeUndefined();
+  });
 });

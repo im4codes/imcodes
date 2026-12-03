@@ -122,6 +122,17 @@ describe('session-mgmt persistence routes', () => {
     });
     mockGetDbSessionByName.mockResolvedValue(null);
     mockGetSubSessionById.mockResolvedValue(null);
+    let dbWriteVersionSeq = 100;
+    mockUpdateSession.mockImplementation(async (_db: unknown, _serverId: unknown, _name: unknown, fields: Record<string, unknown>) => (
+      'transport_config' in (fields ?? {})
+        ? { updated: true, transportConfigVersion: ++dbWriteVersionSeq }
+        : { updated: true }
+    ));
+    mockUpdateSubSession.mockImplementation(async (_db: unknown, _id: unknown, _serverId: unknown, fields: Record<string, unknown>) => (
+      'transport_config' in (fields ?? {})
+        ? { updated: true, transportConfigVersion: ++dbWriteVersionSeq }
+        : { updated: true }
+    ));
     mockDbQueryOne.mockResolvedValue(null);
     mockDbQuery.mockResolvedValue([]);
     mockDbExecute.mockResolvedValue({ changes: 1 });
@@ -3074,5 +3085,91 @@ describe('session-mgmt persistence routes', () => {
       commandId: 'cmd_1',
       requireToolUseId: true,
     });
+  });
+
+  it('relays DB commit-time monotonic configVersion verbatim on out-of-order async PATCH /sessions/:name receipts and distinguishes Non-Dev OFF vs Developer OFF', async () => {
+    const pools = {
+      state: 'configured' as const,
+      primaryDevelopmentPool: {
+        configs: [{
+          capabilityId: 'supervision-exec-v1:transport:codex-sdk:openai:gpt-5.6-sol',
+          agentType: 'codex-sdk',
+          providerFamily: 'openai',
+          runtimeType: 'transport',
+          model: 'gpt-5.6-sol',
+        }],
+        controls: {},
+      },
+      economyTaskPool: { configs: [], controls: {} },
+    };
+    const app = await buildApp();
+
+    // 1) Generic PATCH /sessions/:name reverse-order DB receipt release
+    mockGetDbSessionByName.mockReset();
+    mockGetDbSessionByName.mockResolvedValue({
+      name: 'deck_proj_brain',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      transport_config: {
+        supervision: {
+          mode: 'off',
+          pairEngine: 'pairs',
+          nonDeveloperAutoCollaboration: 'off',
+          backend: 'codex-sdk',
+          model: 'gpt-5.6-sol',
+          timeoutMs: 30_000,
+          promptVersion: 'supervision_decision_v1',
+          maxParseRetries: 2,
+          maxAutoContinueStreak: 3,
+          maxAutoContinueTotal: 10,
+          maxAuditLoops: 3,
+          taskRunPromptVersion: 'task_run_status_v1',
+          executionPools: pools,
+        },
+      },
+    });
+    let releaseFirstPatch!: (value: { updated: boolean; transportConfigVersion: number }) => void;
+    mockUpdateSession
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseFirstPatch = resolve; }))
+      .mockResolvedValueOnce({ updated: true, transportConfigVersion: 2001 });
+
+    const firstPatchPromise = app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transportConfig: { provider: { mode: 'first-committed-1000' } } }),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const secondPatchRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transportConfig: { provider: { mode: 'second-committed-2001' } } }),
+    });
+    expect(secondPatchRes.status).toBe(200);
+    releaseFirstPatch({ updated: true, transportConfigVersion: 1000 });
+    const firstPatchRes = await firstPatchPromise;
+    expect(firstPatchRes.status).toBe(200);
+
+    const patchRelay1 = JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0])) as { configVersion: number; transportConfig: { provider: { mode: string } } };
+    const patchRelay2 = JSON.parse(String(sendToDaemonMock.mock.calls[1]?.[0])) as { configVersion: number; transportConfig: { provider: { mode: string } } };
+    expect(patchRelay1).toMatchObject({ configVersion: 2001, transportConfig: { provider: { mode: 'second-committed-2001' } } });
+    expect(patchRelay2).toMatchObject({ configVersion: 1000, transportConfig: { provider: { mode: 'first-committed-1000' } } });
+    expect(patchRelay2.configVersion).toBeLessThan(patchRelay1.configVersion);
+
+    // 2) Developer OFF on /supervision clears stale nonDeveloperAutoCollaboration while keeping pairEngine='pairs'
+    mockUpdateSession.mockResolvedValueOnce({ updated: true, transportConfigVersion: 2002 });
+    const devOffRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ supervision: { mode: 'off' } }),
+    });
+    const devOffBodyText = await devOffRes.clone().text();
+    expect(devOffRes.status, devOffBodyText).toBe(200);
+    const devOffBody = JSON.parse(devOffBodyText) as {
+      transportConfig: { supervision: { mode: string; pairEngine?: string; nonDeveloperAutoCollaboration?: string } };
+    };
+    expect(devOffBody.transportConfig.supervision.mode).toBe('off');
+    expect(devOffBody.transportConfig.supervision.pairEngine).toBe('pairs');
+    expect(devOffBody.transportConfig.supervision.nonDeveloperAutoCollaboration).toBeUndefined();
   });
 });

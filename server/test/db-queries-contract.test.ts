@@ -529,4 +529,42 @@ describe('db queries contracts', () => {
     });
     expect(await queries.getQuickData(db, 'user-1')).toEqual(replayed);
   });
+
+  it('returns commit-time monotonic transportConfigVersion via RETURNING updated_at for session, CAS, and sub-session writes', async () => {
+    const db = makeDb();
+    let seq = 1_000;
+    db.queryOne.mockImplementation(async (sql: string) => {
+      if (sql.includes('RETURNING updated_at')) {
+        seq += 1;
+        return { updated_at: seq };
+      }
+      return null;
+    });
+
+    const mainRes = await queries.updateSession(db, 'srv-1', 'deck_alpha_brain', {
+      transport_config: { supervision: { mode: 'supervised_audit' } },
+    });
+    expect(mainRes).toEqual({ updated: true, transportConfigVersion: 1_001 });
+    expect(db.queryOne.mock.calls.at(-1)?.[0]).toContain('GREATEST(COALESCE(updated_at, 0) + 1');
+    expect(db.queryOne.mock.calls.at(-1)?.[0]).toContain('RETURNING updated_at');
+
+    const casRes = await queries.updateSessionTransportConfigCas(
+      db,
+      'srv-1',
+      'deck_alpha_brain',
+      1_001,
+      { supervision: { mode: 'supervised_audit' } },
+      { supervision: { mode: 'off' } },
+    );
+    expect(casRes).toEqual({ updated: true, transportConfigVersion: 1_002 });
+    expect(db.queryOne.mock.calls.at(-1)?.[0]).toContain('GREATEST(COALESCE(updated_at, 0) + 1');
+    expect(db.queryOne.mock.calls.at(-1)?.[0]).toContain('RETURNING updated_at');
+
+    const subRes = await queries.updateSubSession(db, 'sub-1', 'srv-1', {
+      transport_config: { supervision: { mode: 'off' } },
+    });
+    expect(subRes).toEqual({ updated: true, transportConfigVersion: 1_003 });
+    expect(db.queryOne.mock.calls.at(-1)?.[0]).toContain('GREATEST(COALESCE(updated_at, 0) + 1');
+    expect(db.queryOne.mock.calls.at(-1)?.[0]).toContain('RETURNING updated_at');
+  });
 });

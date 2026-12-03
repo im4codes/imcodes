@@ -327,6 +327,86 @@ describe('handleStart initial supervision transportConfig persistence', () => {
       await vi.waitFor(() => {
         expect(resolveTaskPairEngineState('race')).toBe('pairs');
       });
+
+      // 5) Same-instance SessionRecord rebuild (relaunch omitting transportConfigVersion) keeps version
+      //    so a late stale ON (1000 < 1001) after OFF + rebuild is still discarded for both main and sub-sessions
+      const actualStore = await vi.importActual<typeof import('../../src/store/session-store.js')>('../../src/store/session-store.js');
+      vi.mocked(upsertSession).mockImplementation((record) => {
+        const existing = localStore.get(record.name);
+        const sameInstance = existing && existing.sessionInstanceId && existing.sessionInstanceId === (record.sessionInstanceId ?? existing.sessionInstanceId);
+        const mergedVer = sameInstance
+          ? (record.transportConfigVersion ?? existing.transportConfigVersion)
+          : record.transportConfigVersion;
+        localStore.set(record.name, {
+          ...record,
+          sessionInstanceId: existing?.sessionInstanceId ?? record.sessionInstanceId ?? 'inst-1',
+          ...(mergedVer !== undefined ? { transportConfigVersion: mergedVer } : {}),
+        });
+      });
+      // Establish OFF at configVersion=1001 on both main and sub-session
+      localStore.set('deck_sub_worker1', {
+        name: 'deck_sub_worker1',
+        projectName: 'race',
+        role: 'w1',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        projectDir: '/tmp/race',
+        sessionInstanceId: 'sub-inst-1',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: 100,
+        updatedAt: 100,
+      });
+      const existingBrain = localStore.get('deck_race_brain')!;
+      existingBrain.sessionInstanceId = 'brain-inst-1';
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: 'deck_race_brain',
+        transportConfig: offConfig,
+        configVersion: 1001,
+      }, link as never);
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SUBSESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: 'deck_sub_worker1',
+        transportConfig: { provider: { mode: 'off-1001' } },
+        configVersion: 1001,
+      }, link as never);
+      await vi.waitFor(() => {
+        expect(localStore.get('deck_race_brain')?.transportConfigVersion).toBe(1001);
+        expect(localStore.get('deck_sub_worker1')?.transportConfigVersion).toBe(1001);
+      });
+      // Simulate ordinary transport relaunch rebuilding records without transportConfigVersion
+      upsertSession({
+        ...localStore.get('deck_race_brain')!,
+        transportConfigVersion: undefined,
+      } as never);
+      upsertSession({
+        ...localStore.get('deck_sub_worker1')!,
+        transportConfigVersion: undefined,
+      } as never);
+      expect(typeof actualStore.upsertSession).toBe('function');
+      expect(localStore.get('deck_race_brain')?.transportConfigVersion).toBe(1001);
+      expect(localStore.get('deck_sub_worker1')?.transportConfigVersion).toBe(1001);
+
+      // Late delayed configVersion 1000 arrives after rebuild -> both discarded!
+      applySnapshotUpdateMock.mockClear();
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: 'deck_race_brain',
+        transportConfig: onConfig,
+        configVersion: 1000,
+      }, link as never);
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SUBSESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: 'deck_sub_worker1',
+        transportConfig: { provider: { mode: 'stale-1000' } },
+        configVersion: 1000,
+      }, link as never);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(applySnapshotUpdateMock).not.toHaveBeenCalled();
+      expect(resolveTaskPairEngineState('race')).toBe('off');
+      expect(localStore.get('deck_sub_worker1')?.transportConfig).toEqual({ provider: { mode: 'off-1001' } });
     } finally {
       vi.mocked(listSessions).mockReturnValue([]);
       vi.mocked(getSession).mockReturnValue(undefined as never);

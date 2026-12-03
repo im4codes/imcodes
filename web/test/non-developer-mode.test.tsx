@@ -1307,38 +1307,76 @@ describe('Global Non-Developer UI Mode', () => {
       expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
     });
 
-    // Clicking OFF strips explicit pairEngine='pairs' so the daemon stops pair heartbeat
-    onClickView.rerender(
-      <SessionControls
-        ws={ws as never}
-        connected
-        serverId="srv-1"
-        activeSession={makeBrainSession({
-          taskPairEngineState: 'pairs',
-          transportConfig: buildTransportConfigWithSupervision(null, parseSessionSupervisionSnapshot({
-            mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-            pairEngine: 'pairs',
-            backend: 'claude-code-sdk',
-            model: 'sonnet',
-            timeoutMs: 30_000,
-            promptVersion: 'supervision_decision_v1',
-            executionPools: {
-              state: 'configured',
-              primaryDevelopmentPool: { configs: [{ capabilityId: 'c1', agentType: 'claude-code-sdk', runtimeType: 'transport', providerFamily: 'anthropic', model: 'sonnet' }] },
-              economyTaskPool: { configs: [] },
-            },
-          })!),
-        })}
-        quickData={quickData}
-      />,
+    // Clicking OFF in Non-Developer Mode preserves pairEngine='pairs' for Developer Mode while
+    // stamping explicit nonDeveloperAutoCollaboration='off' so daemon stops automatic heartbeat.
+    const dualSurface = (
+      <>
+        <SessionControls
+          ws={ws as never}
+          connected
+          serverId="srv-1"
+          activeSession={makeBrainSession({
+            taskPairEngineState: 'pairs',
+            transportConfig: buildTransportConfigWithSupervision(null, parseSessionSupervisionSnapshot({
+              mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+              pairEngine: 'pairs',
+              backend: 'claude-code-sdk',
+              model: 'sonnet',
+              timeoutMs: 30_000,
+              promptVersion: 'supervision_decision_v1',
+              executionPools: {
+                state: 'configured',
+                primaryDevelopmentPool: { configs: [{ capabilityId: 'c1', agentType: 'claude-code-sdk', runtimeType: 'transport', providerFamily: 'anthropic', model: 'sonnet' }] },
+                economyTaskPool: { configs: [] },
+              },
+            })!),
+          })}
+          quickData={quickData}
+        />
+        <UsageFooter
+          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
+          sessionName="deck_app_brain"
+          agentType="claude-code-sdk"
+        />
+      </>
     );
+    onClickView.rerender(dualSurface);
+    patchSessionSupervisionMock.mockImplementationOnce(async (_srv: unknown, _name: unknown, snap: unknown) => ({
+      supervision: snap,
+    }));
     fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
     await waitFor(() => {
       expect(patchSessionSupervisionMock).toHaveBeenCalled();
     });
-    const offSnapshotArg = patchSessionSupervisionMock.mock.calls.at(-1)?.[2] as { mode?: string; pairEngine?: string };
+    const offSnapshotArg = patchSessionSupervisionMock.mock.calls.at(-1)?.[2] as {
+      mode?: string;
+      pairEngine?: string;
+      nonDeveloperAutoCollaboration?: string;
+    };
     expect(offSnapshotArg.mode).toBe(SUPERVISION_MODE.OFF);
-    expect(offSnapshotArg.pairEngine).toBeUndefined();
+    expect(offSnapshotArg.pairEngine).toBe('pairs');
+    expect(offSnapshotArg.nonDeveloperAutoCollaboration).toBe('off');
+
+    // In Developer Mode, clicking Quick Auto -> Off preserves explicit pairEngine='pairs' and
+    // omits nonDeveloperAutoCollaboration so Developer engine settings stay in control.
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('nondev-supervision-toggle')).toBeNull();
+    });
+    patchSessionSupervisionMock.mockClear();
+    fireEvent.click(screen.getByTitle('session.supervision.quickTitle'));
+    fireEvent.click(await screen.findByText(/session\.supervision\.mode\.off/));
+    await waitFor(() => {
+      expect(patchSessionSupervisionMock).toHaveBeenCalled();
+    });
+    const devOffSnapshotArg = patchSessionSupervisionMock.mock.calls.at(-1)?.[2] as {
+      mode?: string;
+      pairEngine?: string;
+      nonDeveloperAutoCollaboration?: string;
+    };
+    expect(devOffSnapshotArg.mode).toBe(SUPERVISION_MODE.OFF);
+    expect(devOffSnapshotArg.pairEngine).toBe('pairs');
+    expect(devOffSnapshotArg.nonDeveloperAutoCollaboration).toBeUndefined();
     onClickView.unmount();
 
     // Turning Non-Developer Mode ON closes SessionControls' own OpenSpecAutoDeliverDetailsPanel

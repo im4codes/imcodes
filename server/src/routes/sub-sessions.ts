@@ -16,7 +16,7 @@ import {
   resolveServerMemberAccessOrShareDeny,
 } from './share-http-auth.js';
 import { buildHttpSharedActor, isWholeServerShareAccess } from '../share/http-shared-actor.js';
-import { allocateTransportConfigVersion } from './transport-config-version.js';
+import { extractCommittedTransportConfigVersion } from './transport-config-version.js';
 import { WsBridge } from '../ws/bridge.js';
 import logger from '../util/logger.js';
 import { listActiveSharesForUser } from '../db/tab-sharing.js';
@@ -593,6 +593,7 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
 
   const bridge = WsBridge.get(serverId);
   const shouldRestartSubSession = typeof body.type === 'string' || hasCcPreset;
+  let patchedSubTransportConfigVersion: number | undefined;
   if (shouldRestartSubSession) {
     const restartFrame = {
       type: 'subsession.restart',
@@ -652,26 +653,32 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
         bridge.invalidateSessionAgentTypeCache?.(subSessionName);
       }
     } else {
-      await updateSubSession(c.env.DB, subId, serverId, fields);
+      const writeRes = await updateSubSession(c.env.DB, subId, serverId, fields);
+      const restartConfigVersion = body.transportConfig !== undefined
+        ? extractCommittedTransportConfigVersion(writeRes)
+        : undefined;
       if (typeof body.type === 'string') {
         bridge.invalidateSessionAgentTypeCache?.(subSessionName);
       }
       try {
-        bridge.sendToDaemon(JSON.stringify(restartFrame));
+        bridge.sendToDaemon(JSON.stringify({
+          ...restartFrame,
+          ...(restartConfigVersion !== undefined ? { configVersion: restartConfigVersion } : {}),
+        }));
       } catch (err) {
         logger.error({ serverId, subId, err }, 'WsBridge sub-session settings relay failed');
         return c.json({ error: 'relay_failed' }, 502);
       }
     }
   } else {
-    await updateSubSession(c.env.DB, subId, serverId, fields);
+    const writeRes = await updateSubSession(c.env.DB, subId, serverId, fields);
+    if (body.transportConfig !== undefined) {
+      patchedSubTransportConfigVersion = extractCommittedTransportConfigVersion(writeRes);
+    }
     if (typeof body.type === 'string') {
       bridge.invalidateSessionAgentTypeCache?.(subSessionName);
     }
   }
-  const patchedSubTransportConfigVersion = !shouldRestartSubSession && body.transportConfig !== undefined
-    ? allocateTransportConfigVersion(serverId, subSessionName)
-    : undefined;
   if (!shouldRestartSubSession && body.label !== undefined) {
     try {
       bridge.sendToDaemon(JSON.stringify({
@@ -691,7 +698,7 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
         type: DAEMON_COMMAND_TYPES.SUBSESSION_UPDATE_TRANSPORT_CONFIG,
         sessionName: subSessionName,
         transportConfig: body.transportConfig ?? null,
-        configVersion: patchedSubTransportConfigVersion,
+        ...(patchedSubTransportConfigVersion !== undefined ? { configVersion: patchedSubTransportConfigVersion } : {}),
         ...(sharedActor ? { sharedActor } : {}),
       }));
     } catch (err) {

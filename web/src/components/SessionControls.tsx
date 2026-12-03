@@ -4954,7 +4954,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const daemonTaskPairOffWhileSupposedlyOn = quickSupervisionMode !== SUPERVISION_MODE.OFF
     && activeSession?.taskPairEngineState === 'off'
     && activeDaemonSupervisionMode === quickSupervisionMode;
-  const isPairEngineInactive = (quickSupervisionMode !== SUPERVISION_MODE.OFF && supervisionSnapshot?.pairEngine === 'legacy')
+  const isPairEngineInactive = (quickSupervisionMode !== SUPERVISION_MODE.OFF
+    && supervisionSnapshot?.pairEngine === 'legacy'
+    && supervisionSnapshot?.nonDeveloperAutoCollaboration !== 'on')
     || daemonTaskPairOffWhileSupposedlyOn
     || isPairEngineDisabledByDeployment;
   const isNonDevSupervisionActive = quickSupervisionMode !== SUPERVISION_MODE.OFF
@@ -6049,16 +6051,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               auditTargetSessionName: _legacyTarget,
               auditTargetFingerprint: _legacyFingerprint,
               peerAuditPromptVersion: _legacyPrompt,
-              pairEngine: existingPairEngine,
+              nonDeveloperAutoCollaboration: _previousNonDevIntent,
               ...automaticSnapshot
             } = supervisionSnapshot;
             return {
               ...automaticSnapshot,
-              ...(existingPairEngine === 'legacy' ? { pairEngine: 'legacy' as const } : {}),
+              ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'off' as const } : {}),
               mode: SUPERVISION_MODE.OFF,
             };
           })()
-        : { mode: SUPERVISION_MODE.OFF };
+        : {
+            mode: SUPERVISION_MODE.OFF,
+            ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'off' as const } : {}),
+          };
 
       const runOff = coord.tail.catch(() => undefined).then(async () => {
         if (coord.intentEpoch !== myEpoch) return;
@@ -6168,9 +6173,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         auditTargetSessionName: _legacyTarget,
         auditTargetFingerprint: _legacyFingerprint,
         peerAuditPromptVersion: _legacyPrompt,
+        nonDeveloperAutoCollaboration: _previousNonDevIntent,
         ...automaticSnapshot
       } = supervisionSnapshot;
-      nextSnapshot = { ...automaticSnapshot, mode: nextMode };
+      nextSnapshot = {
+        ...automaticSnapshot,
+        ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
+        mode: nextMode,
+      };
     } else {
       const defaults = supervisorDefaultsPref.value ?? (supervisorDefaultsPref.loaded ? null : await supervisorDefaultsPref.reload());
       if (!defaults) {
@@ -6179,6 +6189,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       nextSnapshot = {
         mode: nextMode,
+        ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
         backend: defaults.backend,
         model: defaults.model,
         timeoutMs: defaults.timeoutMs,

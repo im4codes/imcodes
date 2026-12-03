@@ -755,4 +755,52 @@ describe('sub-session routes', () => {
       sendSpy.mockRestore();
     }
   });
+
+  it('PATCH /sub-sessions/:subId relays DB commit-time configVersion verbatim when two DB receipts resolve out of order', async () => {
+    const { getSubSessionById, updateSubSession } = await import('../src/db/queries.js');
+    const { WsBridge } = await import('../src/ws/bridge.js');
+    const bridge = WsBridge.get('srv-1');
+    const sendSpy = vi.spyOn(bridge, 'sendToDaemon').mockImplementation(() => {});
+    try {
+      vi.mocked(getSubSessionById).mockResolvedValue({
+        id: 'sub-ver-1',
+        server_id: 'srv-1',
+        type: 'claude-code-sdk',
+        transport_config: {},
+      } as never);
+      let releaseFirstCommit!: (value: { updated: boolean; transportConfigVersion: number }) => void;
+      vi.mocked(updateSubSession)
+        .mockImplementationOnce(() => new Promise((resolve) => { releaseFirstCommit = resolve; }))
+        .mockResolvedValueOnce({ updated: true, transportConfigVersion: 502 });
+
+      const app = await buildApp();
+      const firstReq = app.request('/api/server/srv-1/sub-sessions/sub-ver-1', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transportConfig: { provider: { mode: 'old-commit-501' } } }),
+      });
+      await new Promise((r) => setTimeout(r, 0));
+
+      const secondRes = await app.request('/api/server/srv-1/sub-sessions/sub-ver-1', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transportConfig: { provider: { mode: 'new-commit-502' } } }),
+      });
+      expect(secondRes.status).toBe(200);
+
+      releaseFirstCommit({ updated: true, transportConfigVersion: 501 });
+      const firstRes = await firstReq;
+      expect(firstRes.status).toBe(200);
+
+      expect(sendSpy).toHaveBeenCalledTimes(2);
+      const relay1 = JSON.parse(String(sendSpy.mock.calls[0]?.[0])) as { configVersion: number; transportConfig: { provider: { mode: string } } };
+      const relay2 = JSON.parse(String(sendSpy.mock.calls[1]?.[0])) as { configVersion: number; transportConfig: { provider: { mode: string } } };
+      expect(relay1).toMatchObject({ configVersion: 502, transportConfig: { provider: { mode: 'new-commit-502' } } });
+      expect(relay2).toMatchObject({ configVersion: 501, transportConfig: { provider: { mode: 'old-commit-501' } } });
+      expect(relay2.configVersion).toBeLessThan(relay1.configVersion);
+    } finally {
+      sendSpy.mockRestore();
+      vi.mocked(updateSubSession).mockReset();
+    }
+  });
 });

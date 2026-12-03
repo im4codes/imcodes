@@ -1784,6 +1784,26 @@ export function upsertSession(record: SessionRecord): void {
     ?? (isMarkedSessionLaunchIdentity(record) && isUsableSessionIdentity(record.sessionInstanceId)
       ? record.sessionInstanceId
       : createSessionInstanceId());
+  const sameInstanceExisting = existing && existing.sessionInstanceId === sessionInstanceId ? existing : undefined;
+  const incomingTransportConfigVersion = typeof record.transportConfigVersion === 'number' && Number.isFinite(record.transportConfigVersion)
+    ? record.transportConfigVersion
+    : undefined;
+  const existingTransportConfigVersion = sameInstanceExisting
+    && typeof sameInstanceExisting.transportConfigVersion === 'number'
+    && Number.isFinite(sameInstanceExisting.transportConfigVersion)
+    ? sameInstanceExisting.transportConfigVersion
+    : undefined;
+  // Transport relaunches and incidental SessionRecord rebuilds reconstruct the
+  // record from scratch while carrying `transportConfig`, omitting
+  // `transportConfigVersion`. Keep the applied version sticky across the same
+  // session instance so late stale server frames remain fenced after relaunch.
+  const transportConfigVersion = incomingTransportConfigVersion !== undefined && existingTransportConfigVersion !== undefined
+    ? Math.max(incomingTransportConfigVersion, existingTransportConfigVersion)
+    : (incomingTransportConfigVersion ?? existingTransportConfigVersion);
+  const staleIncomingTransportConfig = sameInstanceExisting !== undefined
+    && incomingTransportConfigVersion !== undefined
+    && existingTransportConfigVersion !== undefined
+    && incomingTransportConfigVersion < existingTransportConfigVersion;
   const runtimeAuthorityChanged = existing ? didRuntimeAuthorityChange(existing, record) : false;
   const runtimeEpoch = !existing
     ? isMarkedSessionLaunchIdentity(record) && isUsableSessionIdentity(record.runtimeEpoch)
@@ -1824,6 +1844,8 @@ export function upsertSession(record: SessionRecord): void {
         : undefined));
   const nextSessionRecord: SessionRecord = {
     ...incoming,
+    ...(staleIncomingTransportConfig ? { transportConfig: sameInstanceExisting.transportConfig } : {}),
+    ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
     // Privacy cannot be erased by a metadata rebuild that omits the flag.
     ...(isIncognitoSession(existing) || isIncognitoSession(record) ? { incognito: true } : {}),
     ...(record.agentType === AGY_SDK_PROVIDER_ID ? { providerResumeId: agyResumeId, agyNativeSessionState } : {}),
