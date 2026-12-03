@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
+import { splitSqlStatements } from '../src/db/sql-lexer.js';
 import { createUser as createUserRow, createServer, setControlledNodeTargetGroupRedeemReady } from '../src/db/queries.js';
 import { signJwt, encryptBotConfig, decryptBotConfig } from '../src/security/crypto.js';
 import { redeemEnrollmentV2 } from '../../src/node/enrollment.js';
@@ -3975,8 +3976,9 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       new URL('../src/db/migrations/135_controlled_node_unlimited_install_cmd_and_target_group.sql', import.meta.url),
       'utf8',
     );
-    await db.exec(migration135);
-    await db.exec(migration135);
+    const replayStatements = splitSqlStatements(migration135);
+    for (const stmt of replayStatements) await db.exec(stmt.raw);
+    for (const stmt of replayStatements) await db.exec(stmt.raw);
 
     // Simulate an un-upgraded old replica still inserting max_consumes = 500 after migration 135:
     const oldReplicaCmd = await insertRow(CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND, 500);
