@@ -942,4 +942,92 @@ describe('useSubSessions rebuild gating', () => {
     });
     expect(ws.send).toHaveBeenCalledWith(expect.not.objectContaining({ rethrowRetryable: expect.anything(), autoBootstrap: expect.anything() }));
   });
+
+  it('threads transportConfigVersion on rebuild inputs without leaking client updatedAt clocks and rejects older sync frames', async () => {
+    const handlers: Array<(msg: any) => void> = [];
+    const ws = {
+      subSessionRebuildAll: vi.fn(),
+      onMessage: vi.fn((cb: (msg: any) => void) => {
+        handlers.push(cb);
+        return () => {};
+      }),
+    } as any;
+    const fire = (msg: any) => {
+      for (const h of [...handlers]) h(msg);
+    };
+    listSubSessions.mockResolvedValueOnce([
+      {
+        id: 'ver1',
+        serverId: 'srv1',
+        type: 'qwen',
+        runtimeType: 'transport',
+        providerId: 'qwen',
+        providerSessionId: 'qwen-ver1',
+        shellBin: null,
+        cwd: '/tmp/project',
+        label: 'ver1',
+        parentSession: 'deck_proj_brain',
+        transportConfig: { customFlag: 'db-v1002' },
+        transportConfigVersion: 1002,
+        createdAt: 1000,
+        updatedAt: 9_999_999,
+      },
+      {
+        id: 'unver1',
+        serverId: 'srv1',
+        type: 'qwen',
+        runtimeType: 'transport',
+        providerId: 'qwen',
+        providerSessionId: 'qwen-unver1',
+        shellBin: null,
+        cwd: '/tmp/project',
+        label: 'unver1',
+        parentSession: 'deck_proj_brain',
+        transportConfig: { customFlag: 'legacy' },
+        createdAt: 1000,
+        updatedAt: 9_999_999,
+      },
+    ]);
+
+    let latestState!: ReturnType<typeof useSubSessions>;
+    function Harness() {
+      latestState = useSubSessions('srv1', ws, true, 'deck_proj_brain');
+      return null;
+    }
+
+    render(<Harness />);
+    await waitFor(() => expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(1));
+
+    const rebuiltArgs = ws.subSessionRebuildAll.mock.calls[0]?.[0] as Array<Record<string, unknown>>;
+    expect(rebuiltArgs[0]).toMatchObject({
+      id: 'ver1',
+      transportConfig: { customFlag: 'db-v1002' },
+      transportConfigVersion: 1002,
+    });
+    expect('transportConfigVersion' in rebuiltArgs[1]!).toBe(false);
+
+    // An older subsession.sync frame must not downgrade the newer versioned transportConfig.
+    act(() => {
+      fire({
+        type: 'subsession.sync',
+        id: 'ver1',
+        transportConfig: { customFlag: 'stale-v1001' },
+        transportConfigVersion: 1001,
+      });
+    });
+    expect(latestState.subSessions.find((s) => s.id === 'ver1')?.transportConfig).toEqual({ customFlag: 'db-v1002' });
+    expect(latestState.subSessions.find((s) => s.id === 'ver1')?.transportConfigVersion).toBe(1002);
+
+    // A newer subsession.sync frame advances both config and version cleanly.
+    act(() => {
+      fire({
+        type: 'subsession.sync',
+        id: 'ver1',
+        transportConfig: { customFlag: 'sync-v1004' },
+        transportConfigVersion: 1004,
+      });
+    });
+    expect(latestState.subSessions.find((s) => s.id === 'ver1')?.transportConfig).toEqual({ customFlag: 'sync-v1004' });
+    expect(latestState.subSessions.find((s) => s.id === 'ver1')?.transportConfigVersion).toBe(1004);
+  });
 });

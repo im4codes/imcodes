@@ -1024,4 +1024,99 @@ describe('rebuildSubSessions — never restarts a stopped sub-session watcher', 
 
     expect(getDriverMock).not.toHaveBeenCalled();
   });
+
+  it('keeps versioned local transportConfig across both transport and process rebuildSubSessions branches', async () => {
+    // 1. Process branch: existing record with version 1002 must ignore unversioned & stale rebuilds,
+    //    then accept strictly newer version 1003.
+    getSessionMock.mockReturnValue({
+      name: 'deck_sub_procver',
+      agentType: 'claude-code',
+      state: 'idle',
+      sessionInstanceId: 'inst-proc',
+      transportConfig: { customFlag: 'new-v1002' },
+      transportConfigVersion: 1002,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1000,
+    });
+
+    await rebuildSubSessions([{
+      id: 'procver',
+      type: 'claude-code',
+      cwd: '/proj',
+      transportConfig: { customFlag: 'stale-unversioned', extraOld: true },
+    }]);
+    expect(upsertSessionMock).toHaveBeenLastCalledWith(expect.objectContaining({
+      name: 'deck_sub_procver',
+      transportConfig: { customFlag: 'new-v1002' },
+      transportConfigVersion: 1002,
+    }));
+
+    await rebuildSubSessions([{
+      id: 'procver',
+      type: 'claude-code',
+      cwd: '/proj',
+      transportConfig: { customFlag: 'stale-v1001', extraOld: true },
+      transportConfigVersion: 1001,
+    }]);
+    expect(upsertSessionMock).toHaveBeenLastCalledWith(expect.objectContaining({
+      name: 'deck_sub_procver',
+      transportConfig: { customFlag: 'new-v1002' },
+      transportConfigVersion: 1002,
+    }));
+
+    await rebuildSubSessions([{
+      id: 'procver',
+      type: 'claude-code',
+      cwd: '/proj',
+      transportConfig: { customFlag: 'newer-v1003' },
+      transportConfigVersion: 1003,
+    }]);
+    expect(upsertSessionMock).toHaveBeenLastCalledWith(expect.objectContaining({
+      name: 'deck_sub_procver',
+      transportConfig: { customFlag: 'newer-v1003' },
+      transportConfigVersion: 1003,
+    }));
+
+    // 2. Transport branch: unversioned stale rebuild over versioned local record is a no-op (writes nothing).
+    upsertSessionMock.mockClear();
+    getSessionMock.mockReturnValue({
+      name: 'deck_sub_trver',
+      projectName: 'deck_sub_trver',
+      role: 'w1',
+      agentType: 'qwen',
+      projectDir: '/proj',
+      state: 'idle',
+      runtimeType: 'transport',
+      providerId: 'qwen',
+      transportConfig: { customFlag: 'new-v1002' },
+      transportConfigVersion: 1002,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    await rebuildSubSessions([{
+      id: 'trver',
+      type: 'qwen',
+      cwd: '/proj',
+      transportConfig: { customFlag: 'stale-unversioned' },
+    }]);
+    expect(upsertSessionMock).not.toHaveBeenCalled();
+
+    // Transport branch: strictly newer version updates config & version.
+    await rebuildSubSessions([{
+      id: 'trver',
+      type: 'qwen',
+      cwd: '/proj',
+      transportConfig: { customFlag: 'newer-v1003' },
+      transportConfigVersion: 1003,
+    }]);
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'deck_sub_trver',
+      transportConfig: { customFlag: 'newer-v1003' },
+      transportConfigVersion: 1003,
+    }));
+  });
 });

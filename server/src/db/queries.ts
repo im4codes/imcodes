@@ -2230,7 +2230,7 @@ export async function reorderSubSessions(db: Database, serverId: string, ids: st
   const now = Date.now();
   for (let i = 0; i < ids.length; i++) {
     await db.execute(
-      'UPDATE sub_sessions SET sort_order = $1, updated_at = $2 WHERE id = $3 AND server_id = $4',
+      'UPDATE sub_sessions SET sort_order = $1, updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2) WHERE id = $3 AND server_id = $4',
       [i, now, ids[i], serverId],
     );
   }

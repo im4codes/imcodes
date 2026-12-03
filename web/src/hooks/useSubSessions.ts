@@ -18,7 +18,7 @@ import {
 import type { WsClient } from '../ws-client.js';
 import { isRunningTimelineEvent } from '../timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
-import { mergeTransportConfigPreservingSupervision } from '@shared/supervision-config.js';
+import { mergeTransportConfigPreservingSupervision, normalizeTransportConfigVersion } from '@shared/supervision-config.js';
 import {
   buildTransportQueueEventPatch,
   buildTransportPendingSyncPatch,
@@ -140,7 +140,33 @@ export function buildSubSessionRebuildInputs(
     activeModel: s.activeModel,
     effort: s.effort,
     transportConfig: s.transportConfig,
+    ...(typeof s.transportConfigVersion === 'number' && Number.isFinite(s.transportConfigVersion)
+      ? { transportConfigVersion: s.transportConfigVersion }
+      : {}),
   }));
+}
+
+function mergeWireSubSessionTransportConfig(
+  existing: Pick<SubSession, 'transportConfig' | 'transportConfigVersion'> | undefined,
+  incoming: { transportConfig?: Record<string, unknown> | null; transportConfigVersion?: unknown; configVersion?: unknown },
+): { transportConfig?: Record<string, unknown> | null; transportConfigVersion?: number } {
+  const existingVersion = normalizeTransportConfigVersion(existing?.transportConfigVersion);
+  const incomingVersion = normalizeTransportConfigVersion(incoming.transportConfigVersion ?? incoming.configVersion);
+  if (existingVersion !== undefined && incomingVersion !== undefined && incomingVersion < existingVersion) {
+    return {
+      transportConfig: existing?.transportConfig ?? null,
+      transportConfigVersion: existingVersion,
+    };
+  }
+  const nextVersion = existingVersion !== undefined && incomingVersion !== undefined
+    ? Math.max(existingVersion, incomingVersion)
+    : (incomingVersion ?? existingVersion);
+  return {
+    ...(incoming.transportConfig !== undefined
+      ? { transportConfig: mergeTransportConfigPreservingSupervision(incoming.transportConfig, existing?.transportConfig) }
+      : {}),
+    ...(nextVersion !== undefined ? { transportConfigVersion: nextVersion } : {}),
+  };
 }
 
 function mergeIncognitoSubSessions(
@@ -594,12 +620,7 @@ export function useSubSessions(
                   ...(m.contextNamespaceDiagnostics !== undefined && { contextNamespaceDiagnostics: m.contextNamespaceDiagnostics }),
                   ...(m.executionCloneKind !== undefined && { executionCloneKind: m.executionCloneKind }),
                   ...(m.parentRunId !== undefined && { parentRunId: m.parentRunId }),
-                  ...(m.transportConfig !== undefined && {
-                    transportConfig: mergeTransportConfigPreservingSupervision(
-                      m.transportConfig,
-                      existing.transportConfig,
-                    ),
-                  }),
+                  ...mergeWireSubSessionTransportConfig(existing, m),
                   ...(m.supervisionMode !== undefined && { supervisionMode: m.supervisionMode }),
                   ...(m.supervisionHeartbeat !== undefined && {
                     supervisionHeartbeat: parseSupervisionHeartbeatSnapshot(m.supervisionHeartbeat),
@@ -651,6 +672,9 @@ export function useSubSessions(
                   executionCloneKind: m.executionCloneKind ?? null,
                   parentRunId: m.parentRunId ?? null,
                   transportConfig: m.transportConfig ?? null,
+                  ...(normalizeTransportConfigVersion(m.transportConfigVersion ?? m.configVersion) !== undefined
+                    ? { transportConfigVersion: normalizeTransportConfigVersion(m.transportConfigVersion ?? m.configVersion) }
+                    : {}),
                   supervisionMode: m.supervisionMode ?? null,
                   supervisionHeartbeat: parseSupervisionHeartbeatSnapshot(m.supervisionHeartbeat),
                   ...transportPendingPatch,
@@ -745,12 +769,7 @@ export function useSubSessions(
               ...(m.contextNamespaceDiagnostics !== undefined ? { contextNamespaceDiagnostics: m.contextNamespaceDiagnostics } : {}),
               ...(m.executionCloneKind !== undefined ? { executionCloneKind: m.executionCloneKind } : {}),
               ...(m.parentRunId !== undefined ? { parentRunId: m.parentRunId } : {}),
-              ...(m.transportConfig !== undefined ? {
-                transportConfig: mergeTransportConfigPreservingSupervision(
-                  m.transportConfig,
-                  s.transportConfig,
-                ),
-              } : {}),
+              ...mergeWireSubSessionTransportConfig(s, m),
               ...(m.supervisionMode !== undefined ? { supervisionMode: m.supervisionMode } : {}),
               ...(m.supervisionHeartbeat !== undefined ? {
                 supervisionHeartbeat: parseSupervisionHeartbeatSnapshot(m.supervisionHeartbeat),

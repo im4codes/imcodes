@@ -1899,6 +1899,60 @@ export function mergeTransportConfigPreservingSupervision(
   return incoming;
 }
 
+export function normalizeTransportConfigVersion(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+export interface ResolveVersionedTransportConfigOptions {
+  existingConfig: Record<string, unknown> | undefined;
+  existingVersion: unknown;
+  hasIncomingConfig: boolean;
+  incomingConfig: Record<string, unknown> | null | undefined;
+  incomingVersion: unknown;
+  layerExistingOnUnversionedInit?: boolean;
+}
+
+export interface ResolvedVersionedTransportConfig {
+  transportConfig: Record<string, unknown> | undefined;
+  transportConfigVersion?: number;
+}
+
+/**
+ * Reconcile a record's `transportConfig` and its monotonic `transportConfigVersion`
+ * across rebuilds and reconnect projections so stale/unversioned projections never
+ * overwrite an already-versioned local config or steal its newer version.
+ */
+export function resolveVersionedTransportConfig(
+  opts: ResolveVersionedTransportConfigOptions,
+): ResolvedVersionedTransportConfig {
+  const existingVersion = normalizeTransportConfigVersion(opts.existingVersion);
+  const incomingVersion = normalizeTransportConfigVersion(opts.incomingVersion);
+  const incomingNormalized = opts.incomingConfig ?? undefined;
+
+  if (existingVersion !== undefined) {
+    if (incomingVersion === undefined || incomingVersion <= existingVersion) {
+      return {
+        transportConfig: opts.existingConfig,
+        transportConfigVersion: existingVersion,
+      };
+    }
+    return {
+      transportConfig: opts.hasIncomingConfig ? incomingNormalized : opts.existingConfig,
+      transportConfigVersion: incomingVersion,
+    };
+  }
+
+  const nextConfig = opts.hasIncomingConfig
+    ? (opts.layerExistingOnUnversionedInit
+      ? (opts.incomingConfig ? { ...(opts.existingConfig ?? {}), ...opts.incomingConfig } : opts.existingConfig)
+      : (incomingNormalized ?? opts.existingConfig))
+    : opts.existingConfig;
+  return {
+    transportConfig: nextConfig,
+    ...(incomingVersion !== undefined ? { transportConfigVersion: incomingVersion } : {}),
+  };
+}
+
 export function getSupportedSupervisionBackendOptions(): readonly SupervisionSupportedBackend[] {
   return SUPERVISION_SUPPORTED_BACKENDS;
 }

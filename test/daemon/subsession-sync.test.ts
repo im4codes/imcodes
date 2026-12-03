@@ -380,4 +380,113 @@ describe('subsession-sync transport queue projection', () => {
       rmSync(tempHome, { recursive: true, force: true });
     }
   });
+
+  it('preserves newer versioned transportConfig across unversioned and stale subsession.rebuild_all while initializing unversioned empty records', async () => {
+    upsertSession({
+      name: 'deck_sub_rebv',
+      projectName: 'demo',
+      role: 'w1',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      providerId: 'qwen',
+      providerSessionId: 'prov-rebv',
+      parentSession: 'deck_demo_brain',
+      state: 'idle',
+      transportConfig: { customFlag: 'initial' },
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const link = {
+      send: (m: Record<string, unknown>) => sentFrames.push(m),
+      supportsIncognitoSessions: () => true,
+    } as unknown as ServerLink;
+
+    // 1. Versioned update applies newer config at version 1002.
+    handleWebCommand(
+      {
+        type: 'subsession.update_transport_config',
+        sessionName: 'deck_sub_rebv',
+        transportConfig: { customFlag: 'newer-v1002' },
+        configVersion: 1002,
+      },
+      link,
+    );
+    await vi.waitFor(() => {
+      expect(getSession('deck_sub_rebv')?.transportConfigVersion).toBe(1002);
+    });
+    expect(getSession('deck_sub_rebv')?.transportConfig).toEqual({ customFlag: 'newer-v1002' });
+
+    // 2. Real subsession.rebuild_all from a reconnect carrying old REST config without version
+    //    must preserve newer-v1002 and initialize unversioned empty record cleanly.
+    sentFrames.length = 0;
+    handleWebCommand(
+      {
+        type: 'subsession.rebuild_all',
+        subSessions: [
+          {
+            id: 'rebv',
+            type: 'qwen',
+            runtimeType: 'transport',
+            providerId: 'qwen',
+            providerSessionId: 'prov-rebv',
+            cwd: '/tmp/demo',
+            parentSession: 'deck_demo_brain',
+            transportConfig: { customFlag: 'stale-unversioned' },
+          },
+          {
+            id: 'rebinit',
+            type: 'qwen',
+            runtimeType: 'transport',
+            providerId: 'qwen',
+            providerSessionId: 'prov-rebinit',
+            cwd: '/tmp/demo',
+            parentSession: 'deck_demo_brain',
+            transportConfig: { customFlag: 'initialized-from-legacy' },
+          },
+        ],
+      },
+      link,
+    );
+    await vi.waitFor(() => {
+      expect(sentFrames.some((f) => f.type === 'subsession.sync' && f.id === 'rebinit')).toBe(true);
+      expect(sentFrames.some((f) => f.type === 'subsession.sync' && f.id === 'rebv')).toBe(true);
+    });
+    expect(getSession('deck_sub_rebv')?.transportConfig).toEqual({ customFlag: 'newer-v1002' });
+    expect(getSession('deck_sub_rebv')?.transportConfigVersion).toBe(1002);
+    expect(getSession('deck_sub_rebinit')?.transportConfig).toEqual({ customFlag: 'initialized-from-legacy' });
+    expect(getSession('deck_sub_rebinit')?.transportConfigVersion).toBeUndefined();
+    const rebvSync = sentFrames.find((f) => f.type === 'subsession.sync' && f.id === 'rebv');
+    expect(rebvSync?.transportConfig).toEqual({ customFlag: 'newer-v1002' });
+    expect(rebvSync?.transportConfigVersion).toBe(1002);
+
+    // 3. Stale explicit version (< 1002) also preserves newer-v1002.
+    handleWebCommand(
+      {
+        type: 'subsession.rebuild_all',
+        subSessions: [
+          {
+            id: 'rebv',
+            type: 'qwen',
+            runtimeType: 'transport',
+            providerId: 'qwen',
+            providerSessionId: 'prov-rebv',
+            cwd: '/tmp/demo',
+            parentSession: 'deck_demo_brain',
+            transportConfig: { customFlag: 'stale-v1001' },
+            transportConfigVersion: 1001,
+          },
+        ],
+      },
+      link,
+    );
+    await vi.waitFor(() => {
+      expect(sentFrames.filter((f) => f.type === 'subsession.sync' && f.id === 'rebv')).toHaveLength(2);
+    });
+    expect(getSession('deck_sub_rebv')?.transportConfig).toEqual({ customFlag: 'newer-v1002' });
+    expect(getSession('deck_sub_rebv')?.transportConfigVersion).toBe(1002);
+  });
 });

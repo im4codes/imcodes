@@ -12931,6 +12931,9 @@ export class WsBridge {
         activeModel: msg.activeModel || msg.modelDisplay || null,
         effort: msg.effort || null,
         transportConfig: msg.transportConfig || null,
+        ...(typeof msg.transportConfigVersion === 'number' && Number.isFinite(msg.transportConfigVersion)
+          ? { transportConfigVersion: msg.transportConfigVersion }
+          : {}),
         supervisionHeartbeat: msg.supervisionHeartbeat || null,
         ...queueRelay,
         ...executionCloneProjection,

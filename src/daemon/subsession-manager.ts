@@ -47,6 +47,7 @@ import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from '
 import { markSessionLaunchIdentity } from '../../shared/session-resource-lifecycle.js';
 import { isNativeAgentFenceRequiredForLaunch } from './native-collaboration-guard.js';
 import { processLaunchFence } from '../agent/native-agent-fence.js';
+import { resolveVersionedTransportConfig } from '../../shared/supervision-config.js';
 import * as identityResolver from './session-identity-resolver.js';
 import type { IdentityAuthorizationSnapshot, IdentitySessionRef } from './session-identity-resolver.js';
 import { deliverProcessInitialContext } from './process-initial-context.js';
@@ -75,6 +76,8 @@ export interface SubSessionRecord {
    *  carries qwenModel. */
   qwenModel?: string | null;
   transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number | null;
+  configVersion?: number | null;
   parentSession?: string | null;
   /** CC env preset name (e.g. "MiniMax", "DeepSeek"). Resolves to env vars at launch. */
   ccPreset?: string | null;
@@ -141,6 +144,21 @@ export function normalizeShellBinForHost(shellBin?: string | null): string | und
   return shellBin;
 }
 
+function resolveSubSessionRebuildTransport(
+  existing: SessionRecord | undefined,
+  sub: SubSessionRecord,
+  layerExistingOnUnversionedInit: boolean,
+) {
+  return resolveVersionedTransportConfig({
+    existingConfig: existing?.transportConfig,
+    existingVersion: existing?.transportConfigVersion,
+    hasIncomingConfig: Object.prototype.hasOwnProperty.call(sub, 'transportConfig') && sub.transportConfig !== undefined,
+    incomingConfig: sub.transportConfig,
+    incomingVersion: sub.transportConfigVersion ?? sub.configVersion,
+    layerExistingOnUnversionedInit,
+  });
+}
+
 export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   const sessionName = subSessionName(sub.id);
   const agentType = sub.type as AgentType;
@@ -176,6 +194,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     if (await getTransportRuntime(sessionName)) return;
     const providerResumeFamily = usesProviderResumeId(agentType);
     const providerResumeId = providerResumeFamily ? (sub.providerResumeId ?? undefined) : undefined;
+    const resolvedTransport = resolveSubSessionRebuildTransport(storedBeforeLaunch, sub, false);
     if (forceFresh) {
       // Forced fresh: never bind/resume an existing provider session. No
       // identity ids reach the launch layer for any transport family (qwen,
@@ -195,7 +214,10 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
           ? sanitizeAgyStartupModel(sub.requestedModel)
           : (sub.requestedModel ?? undefined),
         qwenModel: sub.qwenModel ?? undefined,
-        transportConfig: sub.transportConfig ?? undefined,
+        transportConfig: resolvedTransport.transportConfig,
+        ...(resolvedTransport.transportConfigVersion !== undefined
+          ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
+          : {}),
         skipCreate: false,
         fresh: true,
         ...(isClaudeCodeSdkAgentType(agentType) ? { ccSessionId: randomUUID() } : {}),
@@ -220,7 +242,10 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
         ? sanitizeAgyStartupModel(sub.requestedModel)
         : (sub.requestedModel ?? undefined),
       qwenModel: sub.qwenModel ?? undefined,
-      transportConfig: sub.transportConfig ?? undefined,
+      transportConfig: resolvedTransport.transportConfig,
+      ...(resolvedTransport.transportConfigVersion !== undefined
+        ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
+        : {}),
       bindExistingKey: providerResumeFamily ? undefined : (sub.providerSessionId ?? undefined),
       skipCreate: providerResumeFamily ? !!providerResumeId : !!sub.providerSessionId,
       ...(providerResumeId
@@ -491,6 +516,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     };
     timelineEmitter.emit(sessionName, 'session.state', { state: 'started' });
 
+    const resolvedProcessTransport = resolveSubSessionRebuildTransport(storedBeforeLaunch, sub, true);
     const record = markSessionLaunchIdentity<SessionRecord>({
       name: sessionName, projectName, agentType: sub.type, agentVersion, role: 'w1', state: 'idle',
       sessionInstanceId: resourceSessionInstanceId,
@@ -519,6 +545,12 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       // not identity.
       ...((agentType === 'shell' || agentType === 'script') && sub.shellBin ? { shellBin: sub.shellBin } : {}),
       ...(sub.effort ? { effort: sub.effort } : {}),
+      ...(resolvedProcessTransport.transportConfig !== undefined
+        ? { transportConfig: resolvedProcessTransport.transportConfig }
+        : {}),
+      ...(resolvedProcessTransport.transportConfigVersion !== undefined
+        ? { transportConfigVersion: resolvedProcessTransport.transportConfigVersion }
+        : {}),
       nativeAgentLaunchFence: {
         fence: processLaunchFence(agentType, {
           nativeAgentsFenced,
@@ -779,6 +811,7 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
       const rebuiltActiveModel = isAgySub && !ownsLiveAgy
         ? (rebuiltRequestedModel ?? AGY_DEFAULT_MODEL_ID)
         : (isAgySub && ownsLiveAgy ? (existing.activeModel ?? candidateActiveModel) : candidateActiveModel);
+      const resolvedTransport = resolveSubSessionRebuildTransport(existing, sub, false);
       const nextRecord: SessionRecord = {
         ...existing,
         name: sessionName,
@@ -805,9 +838,9 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         ccSessionId: sub.ccSessionId ?? existing?.ccSessionId,
         codexSessionId: sub.codexSessionId ?? existing?.codexSessionId,
         effort: sub.effort ?? existing?.effort,
-        transportConfig: sub.transportConfig ?? existing?.transportConfig,
-        ...(existing?.transportConfigVersion !== undefined
-          ? { transportConfigVersion: existing.transportConfigVersion }
+        transportConfig: resolvedTransport.transportConfig,
+        ...(resolvedTransport.transportConfigVersion !== undefined
+          ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
           : {}),
         description: sub.description ?? existing?.description,
         ccPreset: rebuildCcPreset,
@@ -900,6 +933,7 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
       const effectiveCodexSessionId = sub.codexSessionId ?? stored?.codexSessionId;
       const effectiveGeminiSessionId = sub.geminiSessionId ?? stored?.geminiSessionId;
       const effectiveOpenCodeSessionId = sub.opencodeSessionId ?? stored?.opencodeSessionId;
+      const resolvedTransport = resolveSubSessionRebuildTransport(stored, sub, true);
       upsertSession({
         name: sessionName, projectName, agentType: sub.type, agentVersion: stored?.agentVersion ?? await getAgentVersion(sub.type as AgentType, sub.shellBin ?? undefined), role: 'w1', state: rebuiltSessionState(stored),
         sessionInstanceId: stored?.sessionInstanceId,
@@ -924,13 +958,10 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         codexCreditsHasCredits: stored?.codexCreditsHasCredits,
         codexCreditsUnlimited: stored?.codexCreditsUnlimited,
         effort: sub.effort ?? stored?.effort,
-        // Layer existing under server-provided so supervision set locally survives
-        // a rebuild even when the server row still holds the default `{}`.
-        transportConfig: sub.transportConfig
-          ? { ...(stored?.transportConfig ?? {}), ...sub.transportConfig }
-          : stored?.transportConfig,
-        ...(stored?.transportConfigVersion !== undefined
-          ? { transportConfigVersion: stored.transportConfigVersion }
+        // Reconcile version + config together so unversioned/stale rebuilds never overwrite newer applied updates.
+        transportConfig: resolvedTransport.transportConfig,
+        ...(resolvedTransport.transportConfigVersion !== undefined
+          ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
           : {}),
         // Preserve existing diagnostic fields instead of resetting
         restarts: stored?.restarts ?? 0,

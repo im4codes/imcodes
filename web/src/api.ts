@@ -2239,6 +2239,7 @@ export interface SubSessionData {
   contextNamespace?: import('../../shared/session-context-bootstrap.js').SessionContextBootstrapState['contextNamespace'] | null;
   contextNamespaceDiagnostics?: string[] | null;
   transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number | null;
   supervisionMode?: SupervisionMode | null;
   transportPendingMessages?: string[] | null;
   transportPendingMessageEntries?: Array<{ clientMessageId: string; text: string }> | null;
@@ -2286,6 +2287,9 @@ export async function listSubSessions(serverId: string): Promise<SubSessionData[
     transportConfig: (typeof s.transport_config === 'string'
       ? JSON.parse(s.transport_config)
       : (s.transport_config ?? null)) as Record<string, unknown> | null,
+    ...(typeof s.updated_at === 'number' && Number.isFinite(s.updated_at)
+      ? { transportConfigVersion: s.updated_at }
+      : {}),
   }));
 }
 
@@ -2368,6 +2372,9 @@ export async function createSubSession(
       transportConfig: (typeof s.transport_config === 'string'
         ? JSON.parse(s.transport_config)
         : (s.transport_config ?? null)) as Record<string, unknown> | null,
+      ...(typeof s.updated_at === 'number' && Number.isFinite(s.updated_at)
+        ? { transportConfigVersion: s.updated_at }
+        : {}),
       ...(s.incognito === true ? { incognito: true } : {}),
     },
   };

@@ -567,4 +567,50 @@ describe('db queries contracts', () => {
     expect(db.queryOne.mock.calls.at(-1)?.[0]).toContain('GREATEST(COALESCE(updated_at, 0) + 1');
     expect(db.queryOne.mock.calls.at(-1)?.[0]).toContain('RETURNING updated_at');
   });
+
+  it('keeps sub-session updated_at monotonic when reorderSubSessions runs in the same millisecond between config updates', async () => {
+    const db = makeDb();
+    let persistedVersion = 1_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      db.queryOne.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UPDATE sub_sessions') && sql.includes('RETURNING updated_at')) {
+          const candidateNow = Number(params?.[1] ?? 0);
+          persistedVersion = Math.max(persistedVersion + 1, candidateNow);
+          return { updated_at: persistedVersion };
+        }
+        return null;
+      });
+      db.execute.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UPDATE sub_sessions SET sort_order = $1, updated_at = GREATEST')) {
+          const candidateNow = Number(params?.[1] ?? 0);
+          persistedVersion = Math.max(persistedVersion + 1, candidateNow);
+          return { changes: 1 };
+        }
+        if (sql.includes('UPDATE sub_sessions SET sort_order = $1, updated_at = $2')) {
+          persistedVersion = Number(params?.[1] ?? 0);
+          return { changes: 1 };
+        }
+        return { changes: 1 };
+      });
+
+      const firstWrite = await queries.updateSubSession(db, 'sub-1', 'srv-1', {
+        transport_config: { mode: 'first' },
+      });
+      expect(firstWrite).toEqual({ updated: true, transportConfigVersion: 1_001 });
+
+      await queries.reorderSubSessions(db, 'srv-1', ['sub-1']);
+      expect(db.execute.mock.calls.at(-1)?.[0]).toContain('GREATEST(COALESCE(updated_at, 0) + 1');
+      expect(persistedVersion).toBeGreaterThanOrEqual(1_002);
+
+      const secondWrite = await queries.updateSubSession(db, 'sub-1', 'srv-1', {
+        transport_config: { mode: 'second' },
+      });
+      expect(secondWrite.updated).toBe(true);
+      expect(secondWrite.transportConfigVersion).toBeGreaterThan(firstWrite.transportConfigVersion!);
+      expect(secondWrite.transportConfigVersion).toBe(1_003);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

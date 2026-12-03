@@ -309,6 +309,9 @@ export async function buildSubSessionSyncPayload(
     contextRetryExhausted: r.contextRetryExhausted ?? null,
     contextSharedPolicyOverride: r.contextSharedPolicyOverride ?? null,
     transportConfig: r.transportConfig ?? null,
+    ...(typeof r.transportConfigVersion === 'number' && Number.isFinite(r.transportConfigVersion)
+      ? { transportConfigVersion: r.transportConfigVersion }
+      : {}),
     supervisionHeartbeat: getSupervisionHeartbeatProjectionForWire(sessionName) ?? null,
     qwenModel: r.qwenModel ?? null,
     qwenAuthType: r.qwenAuthType ?? null,
