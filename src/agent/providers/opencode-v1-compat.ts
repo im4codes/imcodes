@@ -2059,14 +2059,25 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         && (state.generation === generation || state.generation === cancelledGeneration));
   }
 
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+  ): 'resolved' | 'no_pending' | 'mismatch' {
+    const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
+      ? expectedToolUseId.trim()
+      : undefined;
     for (const [routeId, state] of this.sessions) {
       if ((state.runtimeConfig.sessionName ?? routeId) !== sessionName) continue;
       const pending = this.pendingQuestions.get(routeId);
-      if (!pending) return false;
+      if (!pending) return 'no_pending';
+      const activeId = pending.callId ?? pending.requestId;
+      if (trimmedExpected && activeId !== trimmedExpected && pending.requestId !== trimmedExpected) {
+        return 'mismatch';
+      }
       this.pendingQuestions.delete(routeId);
       const answers = parseAskQuestionAnswers(pending.questions, answer);
-      if (!state.client.question?.reply) return false;
+      if (!state.client.question?.reply) return 'no_pending';
       void state.client.question.reply({
         requestID: pending.requestId,
         directory: state.cwd,
@@ -2074,9 +2085,13 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       }, { throwOnError: true }).catch((error) => {
         logger.warn({ provider: this.id, sessionId: routeId, requestId: pending.requestId, error }, 'OpenCode question reply failed');
       });
-      return true;
+      return 'resolved';
     }
-    return false;
+    return 'no_pending';
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
   async cancel(sessionId: string, options?: ProviderCancelOptions): Promise<void> {

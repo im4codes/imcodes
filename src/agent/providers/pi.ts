@@ -39,7 +39,7 @@ import {
   SESSION_OWNERSHIP,
   normalizeProviderPayload,
 } from '../transport-provider.js';
-import { PendingQuestionRegistry, type InteractiveQuestionAnswerer } from '../pending-question-registry.js';
+import { PendingQuestionRegistry, type InteractiveQuestionAnswerer, type ResolvedQuestionStatus } from '../pending-question-registry.js';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
   AGENT_DELEGATION_NOTIFICATION_RESULTS,
@@ -416,13 +416,17 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     this.sessions.delete(sessionId);
   }
 
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
+  resolvePendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus {
     for (const [routeId, state] of this.sessions) {
       if ((state.sessionName ?? routeId) !== sessionName) continue;
-      if (!this.questions.has(routeId)) return false;
-      return this.questions.resolve(routeId, { cancelled: false, answer });
+      if (!this.questions.has(routeId)) return 'no_pending';
+      return this.questions.resolveIfMatches(routeId, { cancelled: false, answer }, expectedToolUseId);
     }
-    return false;
+    return 'no_pending';
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
   refreshSessionSystemText(sessionId: string): void {
@@ -1158,6 +1162,7 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     void this.questions.wait(sessionId, {
       timeoutMs,
       fallback: { cancelled: true },
+      toolUseId: requestId,
     }).then((outcome) => {
       if (this.pendingQuestionMeta.get(sessionId) !== meta) return;
       this.pendingQuestionMeta.delete(sessionId);

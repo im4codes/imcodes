@@ -404,6 +404,7 @@ import {
   switchSessionModelNow,
   resetSessionCommandDedupForTests,
   resetAskAnswerLedgerForTests,
+  recordSurfacedAskQuestionForTests,
   switchSessionThinkingNow,
   restartSessionNow,
   __invalidateTransportListModelsCacheForTests,
@@ -1399,6 +1400,145 @@ describe('handleWebCommand transport queue behavior', () => {
         process.off('unhandledRejection', unhandled);
       }
       expect(unhandled).not.toHaveBeenCalled();
+    });
+
+    it('rejects a stale ask.answer for Q1 when Q2 is waiting (or already surfaced) without resolving Q2 or falling back', async () => {
+      const { PendingQuestionRegistry } = await import('../../src/agent/pending-question-registry.js');
+      const registry = new PendingQuestionRegistry<{ answer: string }>();
+      const q2Promise = registry.wait('deck_transport_brain', {
+        timeoutMs: 5_000,
+        fallback: { answer: 'timeout' },
+        toolUseId: 'toolu_q2',
+      });
+      const send = vi.fn(() => 'sent');
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel: vi.fn(async () => {}) });
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: (s: string, a: string, tid?: string) => registry.resolveIfMatches(s, { answer: a }, tid),
+      });
+
+      // Stale answer from Q1 arrives while Q2 is active -> must reject with QUESTION_MISMATCH and keep Q2 pending.
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Answer for Q1',
+        commandId: 'ans-q1-stale',
+        toolUseId: 'toolu_q1',
+        requireToolUseId: true,
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(ackCalls('ans-q1-stale')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+      expect(send).not.toHaveBeenCalled();
+      expect(registry.has('deck_transport_brain')).toBe(true);
+
+      // Even after Q2 times out / completes, if Q2 was surfaced on the session, Q1 must still fail with QUESTION_MISMATCH.
+      registry.release('deck_transport_brain');
+      await q2Promise;
+      recordSurfacedAskQuestionForTests('deck_transport_brain', 'toolu_q2');
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Answer for Q1 after timeout',
+        commandId: 'ans-q1-late',
+        toolUseId: 'toolu_q1',
+        requireToolUseId: true,
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-q1-late')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+      })]);
+      expect(send).not.toHaveBeenCalled();
+
+      // Missing toolUseId with requireToolUseId -> TOOL_USE_ID_REQUIRED
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'No ID',
+        commandId: 'ans-no-tid',
+        requireToolUseId: true,
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-no-tid')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED,
+      })]);
+    });
+
+    it('preserves sharedActor and turn authority across in_place, front-queue, and fallback ask.answer delivery', async () => {
+      const sharedActor = {
+        actorUserId: 'shared-user-1',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+      };
+
+      // 1. in_place binds active turn origin via recordInPlaceAnswerOrigin and stamps user.message
+      const recordInPlaceAnswerOrigin = vi.fn();
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        recordInPlaceAnswerOrigin,
+        send: vi.fn(),
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: vi.fn(() => 'resolved'),
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Yes in place',
+        commandId: 'ans-sh-1',
+        toolUseId: 'toolu_sh_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_share_in_place',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(recordInPlaceAnswerOrigin).toHaveBeenCalledWith(expect.objectContaining({
+        sharedActor,
+        sharedMachineAuthority: 'trg_share_in_place',
+      }));
+      expect(userMessageEmits()[0]?.[2]).toMatchObject({
+        sharedActor,
+        askToolUseId: 'toolu_sh_1',
+      });
+
+      // 2. front-queue runtime.send receives sharedActor & sharedMachineAuthority metadata
+      const send = vi.fn(() => 'queued');
+      const cancel = vi.fn(async () => {});
+      getProviderMock.mockReturnValue({
+        id: 'mock-provider',
+        resolvePendingQuestion: vi.fn(() => 'no_pending'),
+      });
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Queued answer',
+        commandId: 'ans-sh-2',
+        toolUseId: 'toolu_sh_2',
+        sharedActor,
+        sharedMachineAuthority: 'trg_share_queued',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(send).toHaveBeenCalledWith(
+        'Queued answer',
+        undefined,
+        undefined,
+        undefined,
+        expect.objectContaining({
+          queuePlacement: 'front',
+          sharedActor,
+          sharedMachineAuthority: 'trg_share_queued',
+        }),
+      );
     });
   });
 

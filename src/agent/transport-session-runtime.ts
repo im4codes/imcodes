@@ -1901,6 +1901,38 @@ export class TransportSessionRuntime implements SessionRuntime {
     return summarizeSdkTurnOrigins(this.turnOriginEntries());
   }
 
+  /**
+   * Bind an out-of-band in-place `ask.answer` into the currently active turn's
+   * origin/authority state (weakest-sender rule), so a shared participant's
+   * answer immediately downgrades an owner-started paused turn and enforces
+   * participant constraints for the rest of that turn.
+   */
+  recordInPlaceAnswerOrigin(
+    entry: Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>,
+  ): void {
+    const appended = this._appendedTurnOrigins;
+    const sameTurn = appended !== null && (
+      appended.dispatchId !== null
+        ? appended.dispatchId === this._activeDispatchId
+        : appended.turn !== null && appended.turn === this._activeTurn
+    );
+    const kept = sameTurn ? appended.entries : [];
+    this._appendedTurnOrigins = {
+      dispatchId: this._activeDispatchId,
+      turn: this._activeTurn,
+      entries: [
+        ...kept,
+        {
+          ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
+          ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
+          ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
+          ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
+        },
+      ],
+    };
+    this.notifyTurnAdmitted();
+  }
+
   /** Opaque authority for the active turn only; ambiguity fails closed. */
   getActiveSharedMachineAuthority(): string | null {
     const summary = this.getTurnOriginSummary();

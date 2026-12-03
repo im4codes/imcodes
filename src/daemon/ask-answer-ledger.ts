@@ -30,6 +30,7 @@ export type AskAnswerBegin =
 export class AskAnswerLedger {
   private readonly outcomes = new Map<string, AskAnswerOutcome | typeof PENDING>();
   private readonly answered = new Map<string, string>();
+  private readonly latestQuestionBySession = new Map<string, string>();
 
   private static questionKey(sessionName: string, toolUseId: string): string {
     return `${sessionName}\u0000${toolUseId}`;
@@ -73,9 +74,23 @@ export class AskAnswerLedger {
     }
   }
 
+  /** Record the newest ask.question toolUseId surfaced for a session so older superseded questions can be rejected. */
+  recordQuestion(sessionName: string, toolUseId: string): void {
+    const trimmedSession = sessionName.trim();
+    const trimmedId = toolUseId.trim();
+    if (!trimmedSession || !trimmedId) return;
+    this.latestQuestionBySession.set(trimmedSession, trimmedId);
+    evictOldest(this.latestQuestionBySession);
+  }
+
+  getLatestQuestion(sessionName: string): string | undefined {
+    return this.latestQuestionBySession.get(sessionName.trim());
+  }
+
   clear(): void {
     this.outcomes.clear();
     this.answered.clear();
+    this.latestQuestionBySession.clear();
   }
 }
 

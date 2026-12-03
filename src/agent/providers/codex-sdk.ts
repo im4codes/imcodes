@@ -1,6 +1,6 @@
 import { ProviderStopConfirmation } from '../provider-stop-confirmation.js';
 import { setSessionIncognito, withSessionPrivacy } from '../../../shared/session-incognito-context.js';
-import { PendingQuestionRegistry } from '../pending-question-registry.js';
+import { PendingQuestionRegistry, type ResolvedQuestionStatus } from '../pending-question-registry.js';
 import { ASK_QUESTION_WAIT_MS } from '../../../shared/ask-question-timing.js';
 import {
   CODEX_USER_INPUT_METHOD,
@@ -5249,13 +5249,21 @@ export class CodexSdkProvider implements TransportProvider {
     });
   }
 
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
+  resolvePendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus {
     for (const [sessionId, input] of this.questionInputs) {
       const state = this.sessions.get(sessionId);
       if ((state?.imcodesSessionName ?? sessionId) !== sessionName) continue;
-      return this.questions.resolve(sessionId, codexUserInputResponse(input.questions, answer));
+      return this.questions.resolveIfMatches(
+        sessionId,
+        codexUserInputResponse(input.questions, answer),
+        expectedToolUseId,
+      );
     }
-    return false;
+    return 'no_pending';
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
   private handleUserInputRequest(
@@ -5308,7 +5316,11 @@ export class CodexSdkProvider implements TransportProvider {
     }
     if (this.questionInputs.get(sessionId)?.requestId === id && this.questions.has(sessionId)) return;
     const input = { requestId: id, turnId: params.turnId, questions };
-    const waiting = this.questions.wait(sessionId, { timeoutMs: ASK_QUESTION_WAIT_MS, fallback: { answers: {} } });
+    const waiting = this.questions.wait(sessionId, {
+      timeoutMs: ASK_QUESTION_WAIT_MS,
+      fallback: { answers: {} },
+      toolUseId: params.itemId,
+    });
     this.questionInputs.set(sessionId, input);
     state.authRecoveryReplayUnsafe = true;
     this.recordStrongActivity(sessionId, state, params.turnId);

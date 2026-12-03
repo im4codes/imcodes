@@ -733,6 +733,14 @@ const TIMELINE_HISTORY_TRANSIENT_REASONS = new Set<string>([
   TIMELINE_HISTORY_ERROR_REASONS.QUEUE_FULL,
 ]);
 const askAnswerLedger = new AskAnswerLedger();
+if (typeof (timelineEmitter as { on?: (cb: (e: { type?: string; sessionId?: string; payload?: Record<string, unknown> }) => void) => unknown }).on === 'function') {
+  timelineEmitter.on((event) => {
+    if (event.type === 'ask.question' && typeof event.sessionId === 'string') {
+      const tid = typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : undefined;
+      if (tid) askAnswerLedger.recordQuestion(event.sessionId, tid);
+    }
+  });
+}
 const P2P_DISCUSSION_HISTORY_LIMIT = 50;
 const P2P_DISCUSSION_PREVIEW_BYTES = 64 * 1024;
 const P2P_DISCUSSION_FILE_STAT_CONCURRENCY = 24;
@@ -5373,30 +5381,14 @@ async function handleSend(cmd: Record<string, unknown>, serverLink: ServerLink):
   }
 }
 
-async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerLink, authorityBinding: SendAuthorityBinding): Promise<void> {
-  const sessionName = (cmd.sessionName ?? cmd.session) as string | undefined;
-  // Typed content never carries the daemon's own agent-envelope markers (a participant could otherwise pose as another session).
-  const text = typeof cmd.text === 'string' ? neutralizeAgentDelegationEnvelopeMarkers(cmd.text) : undefined;
-  const commandId = cmd.commandId as string | undefined;
-  const requestedUiLocale = normalizeSupervisionUiLocale(cmd.uiLocale);
-  // This is the browser's human composer path, not an inter-session send.
-  // Preserve its ordinary provider send semantics; node-to-node callers use
-  // the session-dispatch boundary, whose omission default is append.
-  const requestedDeliveryMode = cmd.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-    ? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-    : undefined;
-  const inboundClientMessageId = typeof cmd.clientMessageId === 'string' && cmd.clientMessageId.trim()
-    ? cmd.clientMessageId.trim()
-    : undefined;
-  const directTargetSession = (cmd as any).directTargetSession as string | undefined;
-  const directTargetMode = ((cmd as any).directTargetMode as string | undefined) ?? 'discuss';
+function extractCommandAuthorities(cmd: Record<string, unknown>) {
   const sharedActor = cmd.sharedActor && typeof cmd.sharedActor === 'object'
     ? cmd.sharedActor as SharedActorEnvelope
     : undefined;
   const sharedMachineAuthority = typeof cmd.sharedMachineAuthority === 'string' && cmd.sharedMachineAuthority.trim()
     ? cmd.sharedMachineAuthority.trim()
     : undefined;
-  const rawOwnerMachineAuthority = (cmd as Record<string, unknown>)[OWNER_MACHINE_AUTHORITY_FIELD];
+  const rawOwnerMachineAuthority = cmd[OWNER_MACHINE_AUTHORITY_FIELD];
   const ownerMachineAuthority = sharedActor?.effectiveActorRole !== 'participant'
     && !sharedMachineAuthority
     && typeof rawOwnerMachineAuthority === 'string'
@@ -5421,6 +5413,43 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
         [SHARED_MACHINE_AUTHORITY_FIELD]: undefined,
         [OWNER_MACHINE_AUTHORITY_FIELD]: undefined,
       };
+  return {
+    sharedActor,
+    sharedMachineAuthority,
+    ownerMachineAuthority,
+    authorityIssueSeq,
+    authorityFence,
+    liveCommandAuthorities,
+    liveAuthorityCmd,
+  };
+}
+
+async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerLink, authorityBinding: SendAuthorityBinding): Promise<void> {
+  const sessionName = (cmd.sessionName ?? cmd.session) as string | undefined;
+  // Typed content never carries the daemon's own agent-envelope markers (a participant could otherwise pose as another session).
+  const text = typeof cmd.text === 'string' ? neutralizeAgentDelegationEnvelopeMarkers(cmd.text) : undefined;
+  const commandId = cmd.commandId as string | undefined;
+  const requestedUiLocale = normalizeSupervisionUiLocale(cmd.uiLocale);
+  // This is the browser's human composer path, not an inter-session send.
+  // Preserve its ordinary provider send semantics; node-to-node callers use
+  // the session-dispatch boundary, whose omission default is append.
+  const requestedDeliveryMode = cmd.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+    ? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+    : undefined;
+  const inboundClientMessageId = typeof cmd.clientMessageId === 'string' && cmd.clientMessageId.trim()
+    ? cmd.clientMessageId.trim()
+    : undefined;
+  const directTargetSession = (cmd as any).directTargetSession as string | undefined;
+  const directTargetMode = ((cmd as any).directTargetMode as string | undefined) ?? 'discuss';
+  const {
+    sharedActor,
+    sharedMachineAuthority,
+    ownerMachineAuthority,
+    authorityIssueSeq,
+    authorityFence,
+    liveCommandAuthorities,
+    liveAuthorityCmd,
+  } = extractCommandAuthorities(cmd);
   const shareScope = cmd.shareScope && typeof cmd.shareScope === 'object'
     ? cmd.shareScope as SharedP2pRunScope
     : undefined;
@@ -9564,6 +9593,11 @@ export function resetAskAnswerLedgerForTests(): void {
   askAnswerLedger.clear();
 }
 
+/** Test seam: record a surfaced ask.question toolUseId when tests mock timelineEmitter.emit. */
+export function recordSurfacedAskQuestionForTests(sessionName: string, toolUseId: string): void {
+  askAnswerLedger.recordQuestion(sessionName, toolUseId);
+}
+
 /**
  * `ask.answer` entrypoint. Never throws and never fails silently: an answer
  * the daemon cannot deliver is acked as an error (when the browser sent a
@@ -9575,6 +9609,7 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   const answer = typeof cmd.answer === 'string' ? cmd.answer : undefined;
   const commandId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : undefined;
   const toolUseId = typeof cmd.toolUseId === 'string' && cmd.toolUseId.trim() ? cmd.toolUseId.trim() : undefined;
+  const requireToolUseId = cmd.requireToolUseId === true;
   const ackSession = sessionName ?? '';
 
   const settle = (outcome: AskAnswerOutcome): void => {
@@ -9612,16 +9647,39 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       emitCommandAckReliable(serverLink, { commandId, sessionName, status: 'error', error: COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID });
       return;
     }
-    if (toolUseId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
+  }
+
+  if (requireToolUseId && !toolUseId) {
+    fail(ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED);
+    return;
+  }
+
+  if (toolUseId) {
+    const latestQuestionId = askAnswerLedger.getLatestQuestion(sessionName);
+    if (latestQuestionId && latestQuestionId !== toolUseId) {
+      fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+      return;
+    }
+    if (commandId && !askAnswerLedger.claimQuestion(sessionName, toolUseId, commandId)) {
       fail(ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED);
       return;
     }
   }
 
+  const authority = extractCommandAuthorities(cmd);
+
   try {
-    const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, serverLink);
+    const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, serverLink, authority);
     if (delivery === 'empty') {
       fail(ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER);
+      return;
+    }
+    if (delivery === 'question_mismatch') {
+      fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+      return;
+    }
+    if (delivery === 'delivery_failed') {
+      fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED);
       return;
     }
     // Info-level on purpose: this is the only trace that an answer reached the
@@ -9640,13 +9698,16 @@ async function deliverAskAnswer(
   toolUseId: string | undefined,
   commandId: string | undefined,
   serverLink: ServerLink,
-): Promise<AskAnswerDelivery | 'empty'> {
+  authority: ReturnType<typeof extractCommandAuthorities>,
+): Promise<AskAnswerDelivery | 'empty' | 'question_mismatch' | 'delivery_failed'> {
   // The answer's timeline echo carries the question it answers, so every other
   // open tab/device can close its copy of the card.
   const echoExtra: Record<string, unknown> = {
     ...(toolUseId ? { askToolUseId: toolUseId } : {}),
     ...(commandId ? { askAnswerCommandId: commandId } : {}),
+    ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
   };
+  const isParticipant = isSharedParticipantActor(authority.sharedActor);
   // Transport (SDK) sessions have no TUI to type into. Deliver the chosen answer
   // as an ordinary message via handleSend (which is transport-aware): the
   // provider restarts the turn with it, resolving the AskUserQuestion by having
@@ -9657,14 +9718,43 @@ async function deliverAskAnswer(
     || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
   if (isTransportSession) {
     if (!answer.trim()) return 'empty';
+    const runtime = getTransportRuntime(sessionName) as (ReturnType<typeof getTransportRuntime> & {
+      recordInPlaceAnswerOrigin?: (entry: {
+        sharedActor?: SharedActorEnvelope;
+        sharedMachineAuthority?: string;
+        ownerMachineAuthority?: string;
+        authorityIssueSeq?: number;
+      }) => void;
+    }) | undefined;
     // If the model is PAUSED on this question (canUseTool wait window), resolve
     // it in place so the model continues in the SAME turn with the user's
     // choice. Otherwise (timed out / already self-continued) deliver the answer
     // as an ordinary message — a force-interrupt that re-steers the model.
     const provider = record?.agentType ? getProvider(record.agentType) : undefined;
+    const resolvePending = (provider as {
+      resolvePendingQuestion?: (s: string, a: string, id?: string) => 'resolved' | 'no_pending' | 'mismatch';
+    } | undefined)?.resolvePendingQuestion;
     const answerPending = (provider as { answerPendingQuestion?: (s: string, a: string) => boolean } | undefined)?.answerPendingQuestion;
-    const answeredInPlace = typeof answerPending === 'function' && answerPending.call(provider, sessionName, answer) === true;
+
+    let answeredInPlace = false;
+    if (typeof resolvePending === 'function') {
+      if (isParticipant && !runtime) return 'delivery_failed';
+      const resolvedStatus = resolvePending.call(provider, sessionName, answer, toolUseId);
+      if (resolvedStatus === 'mismatch') return 'question_mismatch';
+      answeredInPlace = resolvedStatus === 'resolved';
+    } else if (typeof answerPending === 'function') {
+      if (isParticipant && !runtime) return 'delivery_failed';
+      answeredInPlace = answerPending.call(provider, sessionName, answer) === true;
+    }
+
     if (answeredInPlace) {
+      if (runtime && typeof runtime.recordInPlaceAnswerOrigin === 'function'
+        && (authority.sharedActor || authority.sharedMachineAuthority || authority.ownerMachineAuthority || authority.authorityIssueSeq !== undefined)) {
+        runtime.recordInPlaceAnswerOrigin({
+          ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+          ...authority.liveCommandAuthorities(),
+        });
+      }
       // Resolved in place: the model continues in the SAME turn without a new
       // user send, so handleSend's echo never fires. Emit the chosen answer as a
       // user.message ourselves so the chat visibly records what the user picked
@@ -9672,7 +9762,6 @@ async function deliverAskAnswer(
       emitTransportUserMessageEvent(sessionName, answer, echoExtra);
       return ASK_ANSWER_DELIVERY.IN_PLACE;
     }
-    const runtime = getTransportRuntime(sessionName);
     if (runtime?.providerSessionId) {
       // If the provider cannot resolve the question in place, this answer is
       // still semantically tied to the currently visible dialog. Do not append
@@ -9680,7 +9769,16 @@ async function deliverAskAnswer(
       // transport queue so it is the next provider-visible turn. This fixes
       // the askquestion failure mode where a queued backlog caused the chosen
       // option to arrive too late and the dialog reported "no answer".
-      const result = runtime.send(answer, undefined, undefined, undefined, { queuePlacement: 'front' });
+      const sendMetadata = (authority.sharedActor || authority.sharedMachineAuthority || authority.ownerMachineAuthority || authority.authorityIssueSeq !== undefined)
+        ? {
+            ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+            ...authority.liveCommandAuthorities(),
+          }
+        : undefined;
+      const result = runtime.send(answer, undefined, undefined, undefined, {
+        ...(sendMetadata ?? {}),
+        queuePlacement: 'front',
+      });
       if (result === 'sent') {
         emitTransportUserMessageEvent(sessionName, answer, echoExtra);
         return ASK_ANSWER_DELIVERY.SENT;
@@ -9723,15 +9821,32 @@ async function deliverAskAnswer(
     }
     // Timed out / already self-continued and no live runtime snapshot is
     // available: fall back to the ordinary transport-aware send path.
-    await handleSend({ sessionName, text: answer }, serverLink);
+    await handleSend({
+      sessionName,
+      text: answer,
+      ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+      ...authority.liveCommandAuthorities(),
+    }, serverLink);
     return ASK_ANSWER_DELIVERY.SENT;
   }
   if (!record) throw new Error(`ask.answer: session not found: ${sessionName}`);
   // Process/TUI path: ESC to dismiss the dialog, then send the answer text + Enter.
-  await sendKey(sessionName, 'Escape');
-  await new Promise<void>((r) => setTimeout(r, 150));
-  await sendKeys(sessionName, answer, resolveProcessSendOptions(sessionName, record.agentType));
-  return ASK_ANSWER_DELIVERY.TERMINAL;
+  const processBinding = bindProcessSharedMachineCommand(
+    sessionName,
+    record,
+    authority.liveAuthorityCmd(),
+    undefined,
+    authority.authorityIssueSeq,
+  );
+  try {
+    await sendKey(sessionName, 'Escape');
+    await new Promise<void>((r) => setTimeout(r, 150));
+    await sendKeys(sessionName, answer, resolveProcessSendOptions(sessionName, record.agentType));
+    processBinding.typed();
+    return ASK_ANSWER_DELIVERY.TERMINAL;
+  } finally {
+    processBinding.settle();
+  }
 }
 
 // ── P2P discussion file listing ────────────────────────────────────────────

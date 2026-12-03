@@ -27,6 +27,9 @@
  *   this.questions.release(sessionId);   // or releaseAll()
  */
 
+/** Outcome of attempting to resolve a pending question in place. */
+export type ResolvedQuestionStatus = 'resolved' | 'no_pending' | 'mismatch';
+
 /** Daemon-facing contract a provider implements to receive AskUserQuestion answers. */
 export interface InteractiveQuestionAnswerer {
   /**
@@ -35,13 +38,19 @@ export interface InteractiveQuestionAnswerer {
    * (already answered / timed out / never asked) — the caller then delivers the
    * answer some other way (e.g. as an ordinary message).
    */
-  answerPendingQuestion(sessionId: string, answer: string): boolean;
+  answerPendingQuestion(sessionId: string, answer: string, expectedToolUseId?: string): boolean;
+  /**
+   * Discriminated variant that distinguishes `no_pending` from `mismatch`
+   * when an explicit `expectedToolUseId` targets a superseded/different prompt.
+   */
+  resolvePendingQuestion?(sessionId: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus;
 }
 
 interface Entry<R> {
   settle: (result: R) => void;
   timer: ReturnType<typeof setTimeout>;
   fallback: R;
+  toolUseId?: string;
 }
 
 export class PendingQuestionRegistry<R> {
@@ -52,10 +61,14 @@ export class PendingQuestionRegistry<R> {
    * Resolves with the answered result (via {@link resolve}), or `fallback` on
    * timeout / abort / teardown.
    */
-  wait(sessionId: string, opts: { timeoutMs: number; fallback: R; signal?: AbortSignal }): Promise<R> {
+  wait(sessionId: string, opts: { timeoutMs: number; fallback: R; signal?: AbortSignal; toolUseId?: string }): Promise<R> {
     // Defensively clear any stale pending for this session so its promise can't
     // leak (a session should only have one open question at a time).
     this.release(sessionId);
+
+    const normalizedToolUseId = typeof opts.toolUseId === 'string' && opts.toolUseId.trim()
+      ? opts.toolUseId.trim()
+      : undefined;
 
     return new Promise<R>((resolve) => {
       let settled = false;
@@ -71,7 +84,12 @@ export class PendingQuestionRegistry<R> {
       };
       const timer = setTimeout(() => settle(opts.fallback), opts.timeoutMs);
       timer.unref?.();
-      this.pending.set(sessionId, { settle, timer, fallback: opts.fallback });
+      this.pending.set(sessionId, {
+        settle,
+        timer,
+        fallback: opts.fallback,
+        ...(normalizedToolUseId ? { toolUseId: normalizedToolUseId } : {}),
+      });
       opts.signal?.addEventListener('abort', () => settle(opts.fallback), { once: true });
     });
   }
@@ -81,12 +99,31 @@ export class PendingQuestionRegistry<R> {
     return this.pending.has(sessionId);
   }
 
-  /** Resolve the session's pending question with a concrete result. */
-  resolve(sessionId: string, result: R): boolean {
+  /** ToolUseId associated with the active pending question, if any. */
+  getPendingToolUseId(sessionId: string): string | undefined {
+    return this.pending.get(sessionId)?.toolUseId;
+  }
+
+  /**
+   * Resolve the session's pending question, verifying `expectedToolUseId` when
+   * provided so an old notification reply cannot settle a different question.
+   */
+  resolveIfMatches(sessionId: string, result: R, expectedToolUseId?: string): ResolvedQuestionStatus {
     const entry = this.pending.get(sessionId);
-    if (!entry) return false;
+    if (!entry) return 'no_pending';
+    const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
+      ? expectedToolUseId.trim()
+      : undefined;
+    if (trimmedExpected && entry.toolUseId !== trimmedExpected) {
+      return 'mismatch';
+    }
     entry.settle(result);
-    return true;
+    return 'resolved';
+  }
+
+  /** Resolve the session's pending question with a concrete result. */
+  resolve(sessionId: string, result: R, expectedToolUseId?: string): boolean {
+    return this.resolveIfMatches(sessionId, result, expectedToolUseId) === 'resolved';
   }
 
   /** Resolve the session's pending question (if any) with its fallback. */

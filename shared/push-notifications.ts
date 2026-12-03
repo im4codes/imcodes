@@ -73,6 +73,9 @@ export const APNS_ACTION_DIRECT_REPLY = 'IMCODES_DIRECT_REPLY' as const;
 
 export const ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES = 512;
 export const ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS = 80;
+export const ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS = 512;
+export const APNS_MAX_PAYLOAD_BYTES = 4096;
+export const PUSH_REPLY_ACTION_JWT_TYPE = 'ask-reply-action' as const;
 
 /** High-priority security alerts that must bypass per-server mute allowlists. */
 export function shouldBypassServerPushMute(type?: PushNotificationType | null): boolean {

@@ -360,7 +360,7 @@ import {
   COMMAND_ACK_ORIGIN_TTL_MS,
   type AckFailureReason,
 } from '../../../shared/ack-protocol.js';
-import { ASK_ANSWER_COMMAND } from '../../../shared/ask-answer.js';
+import { ASK_ANSWER_ACK_CAPABILITY_V1, ASK_ANSWER_COMMAND } from '../../../shared/ask-answer.js';
 import {
   PREVIEW_BINARY_FRAME,
   PREVIEW_ERROR,
@@ -438,6 +438,7 @@ import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import {
   ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
   ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS,
+  ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
   PUSH_TIMELINE_EVENT_MAX_AGE_MS,
   TIMELINE_SUPPRESS_PUSH_FIELD,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
@@ -2943,6 +2944,16 @@ export class WsBridge {
    * sender that isn't subscribed to the session. See CommandAckOriginRouter.
    */
   private readonly commandAckOrigins = new CommandAckOriginRouter(COMMAND_ACK_ORIGIN_TTL_MS);
+  private readonly pendingRestAskAnswers = new Map<string, {
+    generation: number;
+    sessionName: string;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (result: {
+      status: 'accepted' | 'accepted_legacy' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+      error?: string;
+      delivery?: string;
+    }) => void;
+  }>();
 
   private readonly peerAuditRouter: PeerAuditUnicastRouter = new PeerAuditUnicastRouter(
     undefined,
@@ -6365,6 +6376,7 @@ export class WsBridge {
     // browser that has since reconnected.
     this.peerAuditRouter.setDaemonGeneration(this.daemonGeneration);
     this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
+    this.resolvePendingRestAskAnswersOffline(this.daemonGeneration);
     abandonComputerUsePriorGenerations(this.serverId, this.daemonGeneration);
     this.authenticated = false;
     this.daemonAuthenticatedAt = 0;
@@ -6703,6 +6715,7 @@ export class WsBridge {
         this.incognitoSubSessionMetadata.clear();
         this.rejectedIncognitoSubSessions.clear();
         this.clearPendingIdlePushes();
+        this.resolvePendingRestAskAnswersOffline();
         this.activeMainSessions.clear();
         this.activeSubSessions.clear();
         this.invalidateSessionOwnershipCache();
@@ -7523,6 +7536,7 @@ export class WsBridge {
         this.incognitoSubSessionMetadata.clear();
         this.rejectedIncognitoSubSessions.clear();
         this.clearPendingIdlePushes();
+        this.resolvePendingRestAskAnswersOffline();
         this.activeMainSessions.clear();
         this.activeSubSessions.clear();
         this.invalidateSessionOwnershipCache();
@@ -10768,6 +10782,29 @@ export class WsBridge {
         this.clearInflightOnAck(commandId);
         if ((status === 'error' || status === 'conflict') && this.activeDispatchIds.get(sessionName) === commandId) {
           this.activeDispatchIds.delete(sessionName);
+        }
+        const restWaiter = this.pendingRestAskAnswers.get(commandId);
+        if (restWaiter && restWaiter.generation === this.daemonGeneration && restWaiter.sessionName === sessionName) {
+          this.pendingRestAskAnswers.delete(commandId);
+          clearTimeout(restWaiter.timer);
+          if (status === 'accepted' || status === 'accepted_legacy') {
+            restWaiter.resolve({
+              status,
+              ...(typeof msg.delivery === 'string' && msg.delivery ? { delivery: msg.delivery } : {}),
+            });
+          } else {
+            restWaiter.resolve({
+              status: 'rejected',
+              error: typeof msg.error === 'string' && msg.error ? msg.error : 'ask_answer_rejected',
+            });
+          }
+          if (!this.commandAckOrigins.take(commandId)) {
+            this.sendJsonToSessionSubscribers(sessionName, JSON.stringify({
+              ...msg,
+              activeDispatchId: this.activeDispatchIds.get(sessionName) ?? null,
+            }));
+          }
+          return;
         }
       }
       // Control-plane: bypass the PTY queue. command.ack drives the UI
@@ -15641,6 +15678,103 @@ export class WsBridge {
     return 'rejected';
   }
 
+  private resolvePendingRestAskAnswersOffline(keepGeneration?: number): void {
+    for (const [commandId, waiter] of this.pendingRestAskAnswers.entries()) {
+      if (keepGeneration !== undefined && waiter.generation === keepGeneration) continue;
+      this.pendingRestAskAnswers.delete(commandId);
+      clearTimeout(waiter.timer);
+      waiter.resolve({ status: 'offline' });
+    }
+  }
+
+  /**
+   * Dispatch a REST `ask.answer` strictly on the live daemon connection (never
+   * offline-queued) and await its generation-bound `command.ack` up to `timeoutMs`.
+   */
+  async dispatchAskAnswerAndAwaitAck(
+    payload: Record<string, unknown>,
+    opts?: { timeoutMs?: number },
+  ): Promise<{
+    status: 'accepted' | 'accepted_legacy' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+    error?: string;
+    delivery?: string;
+  }> {
+    const ws = this.daemonWs;
+    const generation = this.daemonGeneration;
+    if (!ws || !this.authenticated || ws.readyState !== WebSocket.OPEN) {
+      return { status: 'offline' };
+    }
+    const sessionName = typeof payload.sessionName === 'string' ? payload.sessionName : '';
+    const commandId = typeof payload.commandId === 'string' ? payload.commandId : '';
+    const message = JSON.stringify({ type: ASK_ANSWER_COMMAND, ...payload });
+
+    // If a test or subclass replaced sendToDaemon directly, preserve that hook when acking isn't driven by a socket.
+    if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      try {
+        return this.sendToDaemon(message) ? { status: 'accepted_legacy' } : { status: 'offline' };
+      } catch {
+        return { status: 'send_failed' };
+      }
+    }
+
+    // Legacy daemon that explicitly advertised capabilities without ASK_ANSWER_ACK_CAPABILITY_V1
+    // cannot emit command.ack for ask.answer; require a confirmed live WS write only.
+    if (this.daemonP2pWorkflowCapabilities !== null && !this.hasDaemonCapability(ASK_ANSWER_ACK_CAPABILITY_V1)) {
+      const outcome = await this.sendToDaemonLiveWithOutcome(message, opts?.timeoutMs ?? 10_000);
+      if (outcome === 'sent') return { status: 'accepted_legacy' };
+      if (outcome === 'not_sent') return { status: 'send_failed' };
+      return { status: 'timeout' };
+    }
+
+    if (!commandId || !sessionName) {
+      return { status: 'rejected', error: 'invalid_ask_answer_command' };
+    }
+
+    const boundedMs = Math.max(50, Math.min(opts?.timeoutMs ?? 10_000, 30_000));
+    return await new Promise((resolve) => {
+      let settled = false;
+      const settle = (result: {
+        status: 'accepted' | 'accepted_legacy' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+        error?: string;
+        delivery?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        const existing = this.pendingRestAskAnswers.get(commandId);
+        if (existing) {
+          this.pendingRestAskAnswers.delete(commandId);
+          clearTimeout(existing.timer);
+        }
+        resolve(result);
+      };
+
+      const timer = setTimeout(() => {
+        settle({ status: 'timeout' });
+      }, boundedMs);
+      timer.unref?.();
+
+      this.pendingRestAskAnswers.set(commandId, {
+        generation,
+        sessionName,
+        timer,
+        resolve: settle,
+      });
+
+      const adapted = this.adaptOutgoingDaemonMessage(message);
+      const started = safeSend(ws, adapted, (err) => {
+        if (err) {
+          logger.warn({ serverId: this.serverId, commandId, err }, 'ask.answer live WS send failed');
+          settle({ status: 'send_failed' });
+        } else if (this.daemonWs !== ws || this.daemonGeneration !== generation || ws.readyState !== WebSocket.OPEN) {
+          settle({ status: 'offline' });
+        }
+      });
+      if (!started) {
+        settle({ status: 'send_failed' });
+      }
+    });
+  }
+
   /**
    * Non-queueing live-socket send distinguishing definite non-delivery (`'not_sent'`) from
    * in-doubt outcomes (`'uncertain'`) where bytes were already handed to `ws.send` and the
@@ -18640,14 +18774,23 @@ export class WsBridge {
         title = titleParts.join(' · ');
         const baseQuestionBody = this.extractAskQuestionBody(msg) || 'Waiting for your answer';
         const rawToolUseId = typeof msg.toolUseId === 'string' ? msg.toolUseId.trim() : '';
+        const hasValidToolUseId = rawToolUseId.length > 0 && rawToolUseId.length <= ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS;
         const normalizedQuestions = normalizeAskQuestionsPayload(
           Array.isArray(msg.questions)
             ? msg.questions
             : (typeof msg.question === 'string' ? [msg] : []),
         );
-        const defaultRec = buildDefaultAskQuestionAnswer(normalizedQuestions);
-        extraPushData.interactive = '1';
-        if (rawToolUseId) extraPushData.toolUseId = rawToolUseId;
+        const defaultRec = hasValidToolUseId ? buildDefaultAskQuestionAnswer(normalizedQuestions) : null;
+        extraPushData.userId = server.user_id;
+        if (typeof env.SERVER_URL === 'string' && env.SERVER_URL.trim()) {
+          try {
+            extraPushData.serverOrigin = new URL(env.SERVER_URL.trim()).origin;
+          } catch { /* ignore invalid SERVER_URL */ }
+        }
+        if (hasValidToolUseId) {
+          extraPushData.interactive = '1';
+          extraPushData.toolUseId = rawToolUseId;
+        }
         if (defaultRec) {
           const recLabel = defaultRec.summaryLabel.slice(0, ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS);
           body = recLabel && !baseQuestionBody.includes(recLabel)

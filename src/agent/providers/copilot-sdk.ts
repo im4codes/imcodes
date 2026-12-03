@@ -47,7 +47,7 @@ import {
   type NativeCollaborationGate,
 } from '../../../shared/native-collaboration-policy.js';
 import { COPILOT_NATIVE_AGENT_TOOLS } from '../native-agent-fence.js';
-import { PendingQuestionRegistry, type InteractiveQuestionAnswerer } from '../pending-question-registry.js';
+import { PendingQuestionRegistry, type InteractiveQuestionAnswerer, type ResolvedQuestionStatus } from '../pending-question-registry.js';
 import { ASK_QUESTION_WAIT_MS } from '../../../shared/ask-question-timing.js';
 import { isAskQuestionToolName } from '../../../shared/ask-question-normalize.js';
 import { INTERACTIVE_QUESTION_TOOL_NAME } from '../../../shared/codex-user-input.js';
@@ -394,18 +394,22 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
   private approvalCallbacks: Array<(sessionId: string, req: ApprovalRequest) => void> = [];
 
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
+  resolvePendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus {
     const trimmed = answer.trim();
     for (const [routeId, state] of this.sessions) {
       if ((state.sessionName ?? routeId) !== sessionName) continue;
-      if (!this.questions.has(routeId)) return false;
+      if (!this.questions.has(routeId)) return 'no_pending';
       const choices = this.pendingQuestionChoices.get(routeId) ?? [];
-      return this.questions.resolve(routeId, {
+      return this.questions.resolveIfMatches(routeId, {
         answer: trimmed,
         wasFreeform: !choices.includes(trimmed),
-      });
+      }, expectedToolUseId);
     }
-    return false;
+    return 'no_pending';
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
   async connect(config: ProviderConfig): Promise<void> {
@@ -1447,6 +1451,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     const waiting = this.questions.wait(routeId, {
       timeoutMs: ASK_QUESTION_WAIT_MS,
       fallback: { answer: '', wasFreeform: true },
+      toolUseId: toolEvent.id,
     });
     for (const cb of this.toolCallCallbacks) cb(routeId, toolEvent);
     try {

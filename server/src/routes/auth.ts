@@ -29,6 +29,7 @@ import { alignedSessionIssuedAt, evaluateUserAccess, isUserActive, loadUserAcces
 import { isUserStatusActive } from '../../../shared/user-status.js';
 import { publishAccountRevocationTx, revokeAccountEverywhere } from '../ws/account-watch.js';
 import { WsBridge } from '../ws/bridge.js';
+import { invalidatePushReplyBindingsForUser } from './push.js';
 import { COOKIE_SESSION, COOKIE_CSRF, COOKIE_ACCOUNTS, HEADER_CSRF } from '../../../shared/cookie-names.js';
 import {
   clearAllAccountSlotsCookie,
@@ -1882,6 +1883,7 @@ authRoutes.post('/logout', async (c) => {
       if (targetSlot) {
         await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: targetUserId, token: targetSlot.t }]);
       }
+      invalidatePushReplyBindingsForUser(targetUserId);
       const remaining = removeAccountSlotCookie(c, targetUserId, isSecure);
       return c.json({ ok: true, remainingAccounts: remaining.length });
     }
@@ -1930,6 +1932,10 @@ authRoutes.post('/logout', async (c) => {
       candidates.push({ expectedUserId: activeUserId, token: cookieRefresh });
     }
     await revokeVerifiedSlotFamiliesTx(c.env.DB, candidates);
+    for (const candidate of candidates) {
+      invalidatePushReplyBindingsForUser(candidate.expectedUserId);
+    }
+    invalidatePushReplyBindingsForUser(activeUserId);
     clearAllAccountSlotsCookie(c);
     return c.json({ ok: true, remainingAccounts: 0 });
   }
@@ -1949,6 +1955,7 @@ authRoutes.post('/logout', async (c) => {
   const remaining = loggedOutUserId
     ? removeAccountSlotCookie(c, loggedOutUserId, isSecure)
     : existingSlots;
+  invalidatePushReplyBindingsForUser(loggedOutUserId);
 
   // Preserve/refresh CSRF cookie while valid saved accounts remain in rcc_accounts so
   // the user can click into a remaining saved account without losing CSRF protection.

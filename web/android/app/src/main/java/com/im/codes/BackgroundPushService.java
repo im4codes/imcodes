@@ -191,24 +191,6 @@ public class BackgroundPushService extends Service {
         }
     }
 
-    @Nullable
-    static PushReplyAuthPlugin.Credentials readSavedCredentials(@Nullable Context context) {
-        if (BuildConfig.HAS_FCM || context == null) {
-            return null;
-        }
-        SharedPreferences p = prefs(context);
-        if (!p.getBoolean(KEY_ENABLED, false)) {
-            return null;
-        }
-        String serverUrl = normalizeServerUrl(context, p.getString(KEY_SERVER_URL, null));
-        String rawKey = p.getString(KEY_API_KEY, null);
-        String apiKey = rawKey != null ? rawKey.trim() : "";
-        if (serverUrl == null || apiKey.isEmpty()) {
-            return null;
-        }
-        return new PushReplyAuthPlugin.Credentials(serverUrl, apiKey);
-    }
-
     public static void stopAndClear(Context context) {
         if (context == null) {
             return;
@@ -533,6 +515,9 @@ public class BackgroundPushService extends Service {
             String type = data != null ? data.optString("type", "") : "";
             String toolUseId = data != null ? data.optString("toolUseId", "") : "";
             String recommendedAnswer = data != null ? data.optString("recommendedAnswer", "") : "";
+            String userId = data != null ? data.optString("userId", "") : "";
+            String serverOrigin = data != null ? data.optString("serverOrigin", "") : "";
+            String replyAuth = data != null ? data.optString("replyAuth", "") : "";
 
             showAlertNotification(
                     myServiceGen,
@@ -544,7 +529,10 @@ public class BackgroundPushService extends Service {
                     session,
                     type,
                     toolUseId,
-                    recommendedAnswer);
+                    recommendedAnswer,
+                    userId,
+                    serverOrigin,
+                    replyAuth);
         } catch (Exception e) {
             Log.w(TAG, "Failed to parse push SSE event", e);
         }
@@ -560,7 +548,10 @@ public class BackgroundPushService extends Service {
             String session,
             String type,
             String toolUseId,
-            String recommendedAnswer) {
+            String recommendedAnswer,
+            String userId,
+            String serverOrigin,
+            String replyAuth) {
         if (!isActiveGeneration(myServiceGen, myWorkerGen)) {
             return;
         }
@@ -609,7 +600,9 @@ public class BackgroundPushService extends Service {
 
         if (NotificationActionReceiver.isInteractiveAskQuestion(type)
                 && !serverId.trim().isEmpty()
-                && !session.trim().isEmpty()) {
+                && !session.trim().isEmpty()
+                && !toolUseId.trim().isEmpty()
+                && !userId.trim().isEmpty()) {
             if (!recommendedAnswer.trim().isEmpty()) {
                 Intent approveIntent = NotificationActionReceiver.createApproveIntent(
                         this,
@@ -618,7 +611,10 @@ public class BackgroundPushService extends Service {
                         session,
                         toolUseId,
                         recommendedAnswer,
-                        title);
+                        title,
+                        userId,
+                        serverOrigin,
+                        replyAuth);
                 PendingIntent approvePending = PendingIntent.getBroadcast(
                         this,
                         notificationId * 10 + 1,
@@ -640,7 +636,10 @@ public class BackgroundPushService extends Service {
                     serverId,
                     session,
                     toolUseId,
-                    title);
+                    title,
+                    userId,
+                    serverOrigin,
+                    replyAuth);
             PendingIntent replyPending = PendingIntent.getBroadcast(
                     this,
                     notificationId * 10 + 2,

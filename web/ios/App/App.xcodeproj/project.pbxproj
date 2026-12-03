@@ -123,6 +123,7 @@
 		C5CFDB10A877F708FFF508FB /* IMCodesWatchApp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = IMCodesWatchApp.swift; sourceTree = "<group>"; };
 		C653EF149F3AED223982F83D /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		CC0000001FED79650016851F /* App.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App.entitlements; sourceTree = "<group>"; };
+		CC0000011FED79650016851F /* App.Debug.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App.Debug.entitlements; sourceTree = "<group>"; };
 		CF22FE3CE7EC962E92D3D2D5 /* IMCodesWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = IMCodesWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F3FE2DC6CAB79EBA96FA243D /* Assets.xcassets */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F58337379F5C806BEACE51BC /* ContentView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
@@ -265,6 +266,7 @@
 				50B271D01FEDC1A000F3C39B /* public */,
 				BB0000001FED79650016851F /* PrivacyInfo.xcprivacy */,
 				CC0000001FED79650016851F /* App.entitlements */,
+				CC0000011FED79650016851F /* App.Debug.entitlements */,
 				AA1000021FED79650016851F /* InfoPlist.strings */,
 			);
 			path = App;
@@ -733,7 +735,7 @@
 			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
+				CODE_SIGN_ENTITLEMENTS = App/App.Debug.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1.5.1;
 				DEVELOPMENT_TEAM = M675E26Q67;

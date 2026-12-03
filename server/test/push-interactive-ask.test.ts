@@ -1,21 +1,28 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
 import {
   APNS_CATEGORY_ASK_QUESTION,
   APNS_CATEGORY_ASK_QUESTION_REPLY,
+  APNS_MAX_PAYLOAD_BYTES,
   ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
 } from '../../shared/push-notifications.js';
+import { ASK_ANSWER_ACK_ERRORS, ASK_ANSWER_COMMAND, ASK_ANSWER_DELIVERY } from '../../shared/ask-answer.js';
 import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
 
 const { dispatchPushMock } = vi.hoisted(() => ({
   dispatchPushMock: vi.fn(async () => {}),
 }));
 
-vi.mock('../src/routes/push.js', () => ({
-  dispatchPush: dispatchPushMock,
-}));
+vi.mock('../src/routes/push.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/routes/push.js')>('../src/routes/push.js');
+  return {
+    ...actual,
+    dispatchPush: dispatchPushMock,
+  };
+});
 
 import { GlobalTaskHub } from '../src/services/global-task-hub.js';
 import { PushStreamHub } from '../src/services/push-stream-hub.js';
@@ -169,6 +176,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       serverId,
       session: 'deck_proj_brain',
       type: 'ask.question',
+      userId: 'user-1',
       interactive: '1',
       toolUseId: 'toolu_rec_1',
       recommendedAnswer: '[Env] Staging (Recommended)',
@@ -208,6 +216,7 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       serverId,
       session: 'deck_proj_brain',
       type: 'ask.question',
+      userId: 'user-1',
       interactive: '1',
       toolUseId: 'toolu_partial_2',
     });
@@ -253,40 +262,310 @@ describe('interactive ask.question push payload & APNs formatting', () => {
     });
 
     try {
-      const longRec = 'A'.repeat(320);
-      await taskHub.notifyPushStream(null, {
-        userId: 'user-1',
-        eventId: 'evt-stream-ask-1',
-        title: 'dev-box · claude',
-        body: 'Deploy?',
-        notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
-        data: {
-          serverId: 'srv-1',
-          session: 'deck_proj_brain',
-          type: 'ask.question',
-          toolUseId: 'toolu_stream_1',
-          recommendedAnswer: longRec,
-          recommendedLabel: 'AAA...',
-          interactive: '1',
-        },
-      });
-
-      expect(received).toHaveLength(1);
-      const dataLine = received[0]!.split('\n').find((l) => l.startsWith('data: '));
-      expect(dataLine).toBeDefined();
-      const parsed = JSON.parse(dataLine!.slice('data: '.length)) as Record<string, unknown>;
-      expect(parsed.data).toEqual({
+    const longToolUseId = 'toolu_' + 'z'.repeat(390);
+    const longRec = 'A'.repeat(320);
+    await taskHub.notifyPushStream(null, {
+      userId: 'user-1',
+      eventId: 'evt-stream-ask-1',
+      title: 'dev-box · claude',
+      body: 'Deploy?',
+      notificationType: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      data: {
         serverId: 'srv-1',
         session: 'deck_proj_brain',
         type: 'ask.question',
-        toolUseId: 'toolu_stream_1',
+        toolUseId: longToolUseId,
+        userId: 'user-1',
+        serverOrigin: 'https://app.im.codes',
+        replyAuth: '1700000000000.0123456789abcdef0123456789abcdef',
         recommendedAnswer: longRec,
-        recommendedLabel: 'AAA...',
+        recommendedLabel: 'L'.repeat(120),
         interactive: '1',
-      });
+      },
+    });
+
+    expect(received).toHaveLength(1);
+    const dataLine = received[0]!.split('\n').find((l) => l.startsWith('data: '));
+    expect(dataLine).toBeDefined();
+    const parsed = JSON.parse(dataLine!.slice('data: '.length)) as Record<string, unknown>;
+    expect(parsed.data).toMatchObject({
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      type: 'ask.question',
+      toolUseId: longToolUseId,
+      userId: 'user-1',
+      serverOrigin: 'https://app.im.codes',
+      replyAuth: '1700000000000.0123456789abcdef0123456789abcdef',
+      recommendedAnswer: longRec,
+      interactive: '1',
+    });
+    expect(String((parsed.data as Record<string, string>).recommendedLabel).length).toBeLessThanOrEqual(80);
     } finally {
       unsubscribe();
       taskHub.stop();
     }
+  });
+
+  it('caps serialized APNs JSON to <= 4096 UTF-8 bytes without corrupting toolUseId', async () => {
+    const { buildApnsPayload } = await vi.importActual<typeof import('../src/routes/push.js')>('../src/routes/push.js');
+    const maxToolUseId = 'toolu_' + 'k'.repeat(500);
+    const multibyteTitle = '机器\n"引号"' + '🚀'.repeat(400);
+    const hugeBody = '请确认部署："生产" \\ 详情\n' + '中'.repeat(1800) + '\n推荐: Staging';
+    const built = buildApnsPayload({
+      userId: 'user-1',
+      title: multibyteTitle,
+      body: hugeBody,
+      type: PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+      badge: 99,
+      data: {
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        type: 'ask.question',
+        toolUseId: maxToolUseId,
+        userId: 'user-1',
+        serverOrigin: 'https://app.im.codes',
+        replyAuth: '1700000000000.0123456789abcdef0123456789abcdef',
+        recommendedAnswer: 'A'.repeat(480),
+        recommendedLabel: 'Staging',
+        interactive: '1',
+      },
+    });
+    const bytes = Buffer.byteLength(JSON.stringify(built), 'utf8');
+    expect(bytes).toBeLessThanOrEqual(APNS_MAX_PAYLOAD_BYTES);
+    expect(built.toolUseId).toBe(maxToolUseId);
+    expect((built.aps as Record<string, unknown>)['interruption-level']).toBe('time-sensitive');
+  });
+
+  it('enforces real Bearer auth, daemon ack/rejection/offline, and cross-account reply binding on POST /session/ask-answer', async () => {
+    const { sessionMgmtRoutes } = await import('../src/routes/session-mgmt.js');
+    const { requireAuth } = await import('../src/security/authorization.js');
+    const { signPushReplyBinding, invalidatePushReplyBindingsForUser } = await vi.importActual<typeof import('../src/routes/push.js')>('../src/routes/push.js');
+
+    const serverId = `srv-${randomHex(4)}`;
+    const daemonToken = randomHex(16);
+    const keyUserA = `deck_a_${randomHex(8)}`;
+    const keyUserB = `deck_b_${randomHex(8)}`;
+    const keyUserANew = `deck_a_new_${randomHex(8)}`;
+    const signingKey = 'test-jwt-signing-secret';
+    const issuedAtMs = Date.now() - 10_000;
+
+    const db = {
+      query: vi.fn(async () => []),
+      queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('SELECT created_at FROM api_keys')) {
+          return params[0] === 'key-a2' ? { created_at: issuedAtMs + 5_000 } : { created_at: issuedAtMs - 5_000 };
+        }
+        if (sql.includes('FROM api_keys')) {
+          const h = params[0];
+          if (h === sha256Hex(keyUserA)) {
+            return { id: 'key-a1', user_id: 'user-a', user_status: 'active', sessions_valid_after: 0, password_must_change: false };
+          }
+          if (h === sha256Hex(keyUserB)) {
+            return { id: 'key-b1', user_id: 'user-b', user_status: 'active', sessions_valid_after: 0, password_must_change: false };
+          }
+          if (h === sha256Hex(keyUserANew)) {
+            return { id: 'key-a2', user_id: 'user-a', user_status: 'active', sessions_valid_after: 0, password_must_change: false };
+          }
+          return null;
+        }
+        if (sql.includes('FROM servers')) {
+          return {
+            id: serverId,
+            user_id: 'user-a',
+            name: 'dev-box',
+            token_hash: sha256Hex(daemonToken),
+            owner_status: 'active',
+            actor_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        if (sql.includes('FROM server_shares') || sql.includes('FROM shared_tab')) {
+          return null;
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+      exec: vi.fn(async () => {}),
+      transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+    };
+
+    const app = new Hono<{ Bindings: { DB: typeof db; JWT_SIGNING_KEY: string; SERVER_URL: string } }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: db, JWT_SIGNING_KEY: signingKey, SERVER_URL: 'https://app.im.codes' };
+      await next();
+    });
+    app.use('/api/server/*', requireAuth());
+    app.route('/api/server', sessionMgmtRoutes);
+
+    const validBinding = signPushReplyBinding(signingKey, {
+      userId: 'user-a',
+      serverId,
+      session: 'deck_proj_brain',
+      toolUseId: 'toolu_real_1',
+      serverOrigin: 'https://app.im.codes',
+      iatMs: issuedAtMs,
+    });
+
+    // 1. Daemon offline -> 503 daemon_offline
+    const offlineRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserA}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_real_1',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    expect(offlineRes.status).toBe(503);
+    expect(await offlineRes.json()).toEqual({ error: 'daemon_offline' });
+
+    // Authenticate controllable daemon WS
+    const bridge = WsBridge.get(serverId);
+    const daemonWs = new MockWs();
+    bridge.handleDaemonConnection(daemonWs as never, db as never, { DB: db } as never);
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: daemonToken }));
+    await vi.waitFor(() => expect(bridge.isAuthenticated).toBe(true));
+
+    // 2. Switched account UserB attempts to submit UserA's old notification -> 409 / 403 rejected
+    const crossAccountRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserB}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_real_1',
+        expectedUserId: 'user-a',
+        replyAuth: validBinding,
+      }),
+    });
+    expect(crossAccountRes.status).toBe(409);
+
+    // 3. UserA re-logged in with newer API key created AFTER notification -> 403 notification_binding_expired
+    const reLoggedInRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserANew}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_real_1',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    expect(reLoggedInRes.status).toBe(403);
+    expect(await reLoggedInRes.json()).toEqual({ error: 'notification_binding_expired' });
+
+    // 4. Daemon online rejects mismatched question via command.ack -> HTTP 409
+    const reqMismatchPromise = app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserA}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Old Q1',
+        toolUseId: 'toolu_real_1',
+        commandId: 'cmd-real-mismatch',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    await vi.waitFor(() => expect(daemonWs.sent.some((s) => s.includes('cmd-real-mismatch'))).toBe(true));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      session: 'deck_proj_brain',
+      commandId: 'cmd-real-mismatch',
+      status: 'error',
+      error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
+    }));
+    const mismatchRes = await reqMismatchPromise;
+    expect(mismatchRes.status).toBe(409);
+    expect(await mismatchRes.json()).toEqual({ error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH });
+
+    // 5. Daemon online accepts via command.ack -> HTTP 200 ok: true
+    const reqAcceptPromise = app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserA}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Ship it',
+        toolUseId: 'toolu_real_1',
+        commandId: 'cmd-real-ok',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    await vi.waitFor(() => expect(daemonWs.sent.some((s) => s.includes('cmd-real-ok'))).toBe(true));
+    const forwarded = daemonWs.sent
+      .map((s) => JSON.parse(s) as Record<string, unknown>)
+      .find((m) => m.type === ASK_ANSWER_COMMAND && m.commandId === 'cmd-real-ok');
+    expect(forwarded).toMatchObject({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_proj_brain',
+      answer: 'Ship it',
+      toolUseId: 'toolu_real_1',
+      commandId: 'cmd-real-ok',
+      requireToolUseId: true,
+    });
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      session: 'deck_proj_brain',
+      commandId: 'cmd-real-ok',
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+    }));
+    const acceptRes = await reqAcceptPromise;
+    expect(acceptRes.status).toBe(200);
+    expect(await acceptRes.json()).toEqual({
+      ok: true,
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+    });
+
+    // 6. After logout invalidation, the same notification binding fails 403
+    invalidatePushReplyBindingsForUser('user-a', issuedAtMs + 10);
+    const revokedRes = await app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserA}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'After logout',
+        toolUseId: 'toolu_real_1',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    expect(revokedRes.status).toBe(403);
+    expect(await revokedRes.json()).toEqual({ error: 'notification_binding_expired' });
   });
 });

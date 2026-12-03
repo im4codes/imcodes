@@ -987,6 +987,61 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     static let approveRecommendedActionId = "IMCODES_APPROVE_RECOMMENDED"
     static let directReplyActionId = "IMCODES_DIRECT_REPLY"
     private static let pushReplyLogger = Logger(subsystem: "com.im.codes", category: "PushReply")
+    private static let replyStateLock = NSLock()
+    private static var activeReplyAuthGeneration: UInt64 = 1
+    private static var activeAskAnswerTasks = [ObjectIdentifier: URLSessionDataTask]()
+
+    static func currentReplyAuthGeneration() -> UInt64 {
+        replyStateLock.lock()
+        defer { replyStateLock.unlock() }
+        return activeReplyAuthGeneration
+    }
+
+    static func invalidatePendingInteractiveRepliesAndNotifications(clearDelivered: Bool) {
+        replyStateLock.lock()
+        activeReplyAuthGeneration &+= 1
+        let tasks = Array(activeAskAnswerTasks.values)
+        activeAskAnswerTasks.removeAll()
+        replyStateLock.unlock()
+
+        for task in tasks {
+            task.cancel()
+        }
+        if clearDelivered {
+            let center = UNUserNotificationCenter.current()
+            center.removeAllDeliveredNotifications()
+            center.removeAllPendingNotificationRequests()
+        }
+    }
+
+    private static func registerActiveAskTask(_ task: URLSessionDataTask) {
+        replyStateLock.lock()
+        activeAskAnswerTasks[ObjectIdentifier(task)] = task
+        replyStateLock.unlock()
+    }
+
+    private static func unregisterActiveAskTask(_ task: URLSessionDataTask) {
+        replyStateLock.lock()
+        activeAskAnswerTasks.removeValue(forKey: ObjectIdentifier(task))
+        replyStateLock.unlock()
+    }
+
+    private static func originString(for url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        var origin = "\(scheme)://\(host)"
+        if let port = components.port {
+            let isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+            if !isDefaultPort {
+                origin += ":\(port)"
+            }
+        }
+        return origin
+    }
 
     private static func localizedNotificationActionStrings() -> (approve: String, reply: String, send: String, placeholder: String, failedTitle: String, failedBody: String) {
         let lang = (Locale.preferredLanguages.first ?? "en").lowercased()
@@ -1036,6 +1091,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         let serverId = (userInfo["serverId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let session = (userInfo["session"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let toolUseId = (userInfo["toolUseId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let notifUserId = (userInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let notifServerOrigin = (userInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let replyAuth = (userInfo["replyAuth"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         let answer: String
         if response.actionIdentifier == approveRecommendedActionId {
@@ -1046,11 +1104,29 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             answer = ""
         }
 
+        let capturedGeneration = currentReplyAuthGeneration()
         guard !serverId.isEmpty,
               !session.isEmpty,
+              !toolUseId.isEmpty,
+              !notifUserId.isEmpty,
               !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let creds = NotificationReplyAuthStore.load(),
-              let baseURL = URL(string: creds.serverUrl) else {
+              creds.userId == notifUserId,
+              let baseURL = URL(string: creds.serverUrl),
+              let activeOrigin = originString(for: baseURL) else {
+            postBackgroundAskAnswerErrorNotification(
+                title: response.notification.request.content.title,
+                serverId: serverId,
+                session: session
+            )
+            completionHandler()
+            return
+        }
+
+        if !notifServerOrigin.isEmpty,
+           let notifOriginUrl = URL(string: notifServerOrigin),
+           let normalizedNotifOrigin = originString(for: notifOriginUrl),
+           normalizedNotifOrigin != activeOrigin {
             postBackgroundAskAnswerErrorNotification(
                 title: response.notification.request.content.title,
                 serverId: serverId,
@@ -1070,10 +1146,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         var payload: [String: Any] = [
             "sessionName": session,
             "answer": answer,
+            "toolUseId": toolUseId,
             "commandId": UUID().uuidString,
+            "expectedUserId": creds.userId,
+            "expectedServerOrigin": activeOrigin,
         ]
-        if !toolUseId.isEmpty {
-            payload["toolUseId"] = toolUseId
+        if !replyAuth.isEmpty {
+            payload["replyAuth"] = replyAuth
         }
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
             postBackgroundAskAnswerErrorNotification(
@@ -1090,6 +1169,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(creds.apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(creds.userId, forHTTPHeaderField: "x-imcodes-expected-user-id")
         request.httpBody = bodyData
 
         let finishLock = NSLock()
@@ -1123,11 +1203,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
         let deliveredId = response.notification.request.identifier
         let contentTitle = response.notification.request.content.title
-        dataTask = URLSession.shared.dataTask(with: request) { _, httpResp, err in
+        var createdTask: URLSessionDataTask?
+        createdTask = URLSession.shared.dataTask(with: request) { data, httpResp, err in
+            if let finishedTask = createdTask {
+                Self.unregisterActiveAskTask(finishedTask)
+            }
             let statusCode = (httpResp as? HTTPURLResponse)?.statusCode ?? 0
-            if err == nil, (200...299).contains(statusCode) {
+            let authStillValid = Self.currentReplyAuthGeneration() == capturedGeneration
+            var isConfirmed = false
+            if authStillValid, err == nil, (200...299).contains(statusCode), let data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let ok = json["ok"] as? Bool,
+               ok == true {
+                isConfirmed = true
+            }
+            if isConfirmed {
                 UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [deliveredId])
-            } else {
+            } else if authStillValid && (err as NSError?)?.code != NSURLErrorCancelled {
                 Self.pushReplyLogger.error("Background ask-answer failed: status=\(statusCode) err=\(err?.localizedDescription ?? "none")")
                 Self.postBackgroundAskAnswerErrorNotification(
                     title: contentTitle,
@@ -1137,7 +1229,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             }
             finishOnce()
         }
-        dataTask?.resume()
+        dataTask = createdTask
+        if let createdTask {
+            Self.registerActiveAskTask(createdTask)
+            createdTask.resume()
+        } else {
+            finishOnce()
+        }
     }
 
     private static func postBackgroundAskAnswerErrorNotification(title: String, serverId: String, session: String) {
@@ -1163,6 +1261,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 struct NotificationReplyCredentials: Codable {
     let serverUrl: String
     let apiKey: String
+    let userId: String
 }
 
 enum NotificationReplyAuthStore {
@@ -1196,12 +1295,18 @@ enum NotificationReplyAuthStore {
     }
 
     @discardableResult
-    static func save(serverUrl: String, apiKey: String) -> Bool {
+    static func save(serverUrl: String, apiKey: String, userId: String) -> Bool {
         guard let normalizedUrl = normalizeServerUrl(serverUrl) else { return false }
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUserId = userId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty,
-              let data = try? JSONEncoder().encode(NotificationReplyCredentials(serverUrl: normalizedUrl, apiKey: trimmedKey)) else {
+              !trimmedUserId.isEmpty,
+              let data = try? JSONEncoder().encode(NotificationReplyCredentials(serverUrl: normalizedUrl, apiKey: trimmedKey, userId: trimmedUserId)) else {
             return false
+        }
+
+        if let existing = load(), existing.userId != trimmedUserId || existing.serverUrl != normalizedUrl {
+            AppDelegate.invalidatePendingInteractiveRepliesAndNotifications(clearDelivered: true)
         }
 
         let baseQuery: [String: Any] = [
@@ -1231,10 +1336,15 @@ enum NotificationReplyAuthStore {
               let data = result as? Data,
               let creds = try? JSONDecoder().decode(NotificationReplyCredentials.self, from: data),
               let normalizedUrl = normalizeServerUrl(creds.serverUrl),
-              !creds.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              !creds.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !creds.userId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
-        return NotificationReplyCredentials(serverUrl: normalizedUrl, apiKey: creds.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        return NotificationReplyCredentials(
+            serverUrl: normalizedUrl,
+            apiKey: creds.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            userId: creds.userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 
     static func clear() {
@@ -1244,6 +1354,7 @@ enum NotificationReplyAuthStore {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+        AppDelegate.invalidatePendingInteractiveRepliesAndNotifications(clearDelivered: true)
     }
 }
 
@@ -1259,7 +1370,8 @@ public class PushReplyAuthPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func syncAuth(_ call: CAPPluginCall) {
         let serverUrl = call.getString("serverUrl") ?? ""
         let apiKey = call.getString("apiKey") ?? ""
-        let ok = NotificationReplyAuthStore.save(serverUrl: serverUrl, apiKey: apiKey)
+        let userId = call.getString("userId") ?? ""
+        let ok = NotificationReplyAuthStore.save(serverUrl: serverUrl, apiKey: apiKey, userId: userId)
         call.resolve(["ok": ok])
     }
 

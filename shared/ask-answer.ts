@@ -18,6 +18,10 @@ export const ASK_ANSWER_ACK_ERRORS = {
   SESSION_NOT_FOUND: 'ask_answer_session_not_found',
   /** The same question (toolUseId) was already answered by another command. */
   ALREADY_ANSWERED: 'ask_answer_already_answered',
+  /** The answer's toolUseId does not match the session's active/latest question. */
+  QUESTION_MISMATCH: 'ask_answer_question_mismatch',
+  /** REST/notification ask.answer requires a non-empty toolUseId binding. */
+  TOOL_USE_ID_REQUIRED: 'ask_answer_tool_use_id_required',
   DELIVERY_FAILED: 'ask_answer_delivery_failed',
 } as const;
 

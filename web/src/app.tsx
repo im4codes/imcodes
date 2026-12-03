@@ -2273,7 +2273,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (cancelled || !key) return;
       if (authMutationGenerationRef.current !== expectedGeneration) return;
       if (authRef.current?.userId !== expectedAuth.userId || authRef.current?.baseUrl !== expectedAuth.baseUrl) return;
-      initPushNotifications(key, expectedAuth.baseUrl).catch(console.warn);
+      initPushNotifications(key, expectedAuth.baseUrl, expectedAuth.userId).catch(console.warn);
     }).catch(() => {});
     return () => {
       cancelled = true;

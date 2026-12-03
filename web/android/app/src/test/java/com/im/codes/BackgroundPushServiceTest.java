@@ -85,11 +85,32 @@ public class BackgroundPushServiceTest {
                 "deck_proj_brain",
                 "[Env] Staging (Recommended)",
                 "toolu_123",
-                "cmd-1");
+                "cmd-1",
+                "user-1",
+                "https://app.im.codes",
+                "1700000000000.0123456789abcdef0123456789abcdef");
         assertTrue(body.contains("\"sessionName\":\"deck_proj_brain\""));
         assertTrue(body.contains("\"answer\":\"[Env] Staging (Recommended)\""));
         assertTrue(body.contains("\"toolUseId\":\"toolu_123\""));
         assertTrue(body.contains("\"commandId\":\"cmd-1\""));
+        assertTrue(body.contains("\"expectedUserId\":\"user-1\""));
+        assertTrue(body.contains("\"expectedServerOrigin\":\"https://app.im.codes\""));
+        assertTrue(body.contains("\"replyAuth\":\"1700000000000.0123456789abcdef0123456789abcdef\""));
+
+        PushReplyAuthPlugin.Credentials creds = new PushReplyAuthPlugin.Credentials(
+                "https://app.im.codes",
+                "api-key-1",
+                "user-1");
+        assertTrue(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-2", "https://app.im.codes", creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("", "https://app.im.codes", creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://other.example.com", creds));
+        assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", null));
+
+        assertTrue(NotificationActionReceiver.isConfirmedAcceptedResponse(200, "{\"ok\":true,\"status\":\"accepted\"}"));
+        assertFalse(NotificationActionReceiver.isConfirmedAcceptedResponse(200, "{\"ok\":false}"));
+        assertFalse(NotificationActionReceiver.isConfirmedAcceptedResponse(503, "{\"error\":\"daemon_offline\"}"));
+        assertFalse(NotificationActionReceiver.isConfirmedAcceptedResponse(200, ""));
 
         int approveFlagsApi33 = NotificationActionReceiver.getApprovePendingIntentFlags(33);
         assertEquals(

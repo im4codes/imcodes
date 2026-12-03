@@ -57,7 +57,8 @@ import {
   normalizeSharedContextRuntimeBackend,
 } from '../../../shared/shared-context-runtime-config.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
-import { ASK_ANSWER_COMMAND, ASK_ANSWER_MAX_BYTES } from '../../../shared/ask-answer.js';
+import { ASK_ANSWER_ACK_ERRORS, ASK_ANSWER_COMMAND, ASK_ANSWER_MAX_BYTES } from '../../../shared/ask-answer.js';
+import { normalizeOriginUrl, verifyPushReplyBinding } from './push.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
 import {
@@ -102,7 +103,7 @@ import {
 } from './session-identity-http.js';
 import { SESSION_IDENTITY_SCOPES, sessionIdentitySessionKey } from '../../../shared/session-identity.js';
 
-export const sessionMgmtRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+export const sessionMgmtRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string; keyId?: string } }>();
 
 /**
  * POST /api/server/:id/session/start
@@ -1380,7 +1381,7 @@ sessionMgmtRoutes.post('/:id/session/ask-answer', async (c) => {
   }
   const answer = typeof body.answer === 'string' ? body.answer : '';
   if (!answer.trim()) {
-    return c.json({ error: 'empty_answer' }, 400);
+    return c.json({ error: ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER }, 400);
   }
   if (Buffer.byteLength(answer, 'utf8') > ASK_ANSWER_MAX_BYTES) {
     return c.json({ error: 'answer_too_large' }, 400);
@@ -1389,16 +1390,75 @@ sessionMgmtRoutes.post('/:id/session/ask-answer', async (c) => {
   if (!toolUseIdField.ok) {
     return c.json({ error: 'invalid_tool_use_id' }, 400);
   }
+  const toolUseId = typeof toolUseIdField.value === 'string' && toolUseIdField.value.trim()
+    ? toolUseIdField.value.trim()
+    : undefined;
+  if (!toolUseId) {
+    return c.json({ error: ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED }, 400);
+  }
   const commandIdField = readOptionalStringField(body, 'commandId');
   if (!commandIdField.ok) {
     return c.json({ error: 'invalid_command_id' }, 400);
   }
-  const toolUseId = typeof toolUseIdField.value === 'string' && toolUseIdField.value.trim()
-    ? toolUseIdField.value.trim()
-    : undefined;
   const commandId = typeof commandIdField.value === 'string' && commandIdField.value.trim()
     ? commandIdField.value.trim()
-    : undefined;
+    : `ask-${randomHex(12)}`;
+
+  const expectedUserIdField = readOptionalStringField(body, 'expectedUserId');
+  if (!expectedUserIdField.ok) {
+    return c.json({ error: 'invalid_expected_user_id' }, 400);
+  }
+  const expectedServerOriginField = readOptionalStringField(body, 'expectedServerOrigin');
+  if (!expectedServerOriginField.ok) {
+    return c.json({ error: 'invalid_expected_server_origin' }, 400);
+  }
+  const replyAuthField = readOptionalStringField(body, 'replyAuth');
+  if (!replyAuthField.ok) {
+    return c.json({ error: 'invalid_reply_binding' }, 400);
+  }
+
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id')!;
+  const expectedUserId = typeof expectedUserIdField.value === 'string' ? expectedUserIdField.value.trim() : '';
+  if (expectedUserId && expectedUserId !== userId) {
+    return c.json({ error: 'notification_account_mismatch' }, 403);
+  }
+
+  const expectedServerOriginRaw = typeof expectedServerOriginField.value === 'string' ? expectedServerOriginField.value.trim() : '';
+  const configuredOrigin = normalizeOriginUrl(c.env.SERVER_URL);
+  if (expectedServerOriginRaw && configuredOrigin) {
+    const normalizedExpectedOrigin = normalizeOriginUrl(expectedServerOriginRaw);
+    if (!normalizedExpectedOrigin || normalizedExpectedOrigin !== configuredOrigin) {
+      return c.json({ error: 'notification_server_mismatch' }, 403);
+    }
+  }
+
+  const replyAuth = typeof replyAuthField.value === 'string' ? replyAuthField.value.trim() : '';
+  const signingKey = typeof c.env.JWT_SIGNING_KEY === 'string' ? c.env.JWT_SIGNING_KEY.trim() : '';
+  if (replyAuth && signingKey) {
+    const keyId = c.get('keyId' as never) as string | undefined;
+    let apiKeyCreatedAtMs: number | null = null;
+    if (keyId) {
+      const keyRow = await c.env.DB.queryOne<{ created_at?: number }>(
+        'SELECT created_at FROM api_keys WHERE id = $1 AND user_id = $2 LIMIT 1',
+        [keyId, userId],
+      ).catch(() => null);
+      if (typeof keyRow?.created_at === 'number') {
+        apiKeyCreatedAtMs = keyRow.created_at;
+      }
+    }
+    const verified = verifyPushReplyBinding(replyAuth, signingKey, {
+      userId,
+      serverId,
+      session: sessionName,
+      toolUseId,
+      serverOrigin: expectedServerOriginRaw || configuredOrigin || '',
+      apiKeyCreatedAtMs,
+    });
+    if (!verified.ok) {
+      return c.json({ error: verified.error }, 403);
+    }
+  }
 
   return relayAuthorizedSessionCommand(c, {
     command: ASK_ANSWER_COMMAND,
@@ -1406,22 +1466,25 @@ sessionMgmtRoutes.post('/:id/session/ask-answer', async (c) => {
     payload: {
       sessionName,
       answer,
-      ...(toolUseId ? { toolUseId } : {}),
-      ...(commandId ? { commandId } : {}),
+      toolUseId,
+      commandId,
+      requireToolUseId: true,
     },
     shareRateLimitCommand: 'session.send',
     targetSessionOverride: sessionName,
+    awaitAskAck: true,
   });
 });
 
 async function relayAuthorizedSessionCommand(
-  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string; keyId?: string } }>,
   input: {
     command: string;
     rawBody: Record<string, unknown>;
     payload: Record<string, unknown>;
     shareRateLimitCommand: string;
     targetSessionOverride?: string;
+    awaitAskAck?: boolean;
   },
 ) {
   const userId = c.get('userId' as never) as string;
@@ -1494,11 +1557,15 @@ async function relayAuthorizedSessionCommand(
         revokeTurnAuthorityGrantByToken(serverId, sharedMachineAuthority);
         return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
       }
-      return relayToDaemon(c, input.command, {
+      const relayPayload = {
         ...input.payload,
         sharedActor,
         [SHARED_MACHINE_AUTHORITY_FIELD]: sharedMachineAuthority,
-      });
+      };
+      if (input.awaitAskAck) {
+        return relayAskAnswerWithAck(c, relayPayload);
+      }
+      return relayToDaemon(c, input.command, relayPayload);
     }
     if (access.actor.kind === 'none') {
       return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
@@ -1532,11 +1599,70 @@ async function relayAuthorizedSessionCommand(
     revokeTurnAuthorityGrantByToken(serverId, ownerMachineAuthority);
     ownerMachineAuthority = null;
   }
-  return relayToDaemon(
-    c,
-    input.command,
-    ownerMachineAuthority ? { ...input.payload, [OWNER_MACHINE_AUTHORITY_FIELD]: ownerMachineAuthority } : input.payload,
-  );
+  const ownerPayload = ownerMachineAuthority
+    ? { ...input.payload, [OWNER_MACHINE_AUTHORITY_FIELD]: ownerMachineAuthority }
+    : input.payload;
+  if (input.awaitAskAck) {
+    return relayAskAnswerWithAck(c, ownerPayload);
+  }
+  return relayToDaemon(c, input.command, ownerPayload);
+}
+
+async function relayAskAnswerWithAck(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string; keyId?: string } }>,
+  payload: Record<string, unknown>,
+) {
+  const serverId = c.req.param('id')!;
+  const server = await getServerById(c.env.DB, serverId);
+  if (!server) return c.json({ error: 'not_found' }, 404);
+
+  const bridge = WsBridge.get(serverId);
+  if (typeof bridge.isDaemonConnected === 'function' && !bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    return c.json({ error: 'daemon_offline' }, 503);
+  }
+
+  let ack: {
+    status: 'accepted' | 'accepted_legacy' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+    error?: string;
+    delivery?: string;
+  };
+  if (typeof bridge.dispatchAskAnswerAndAwaitAck === 'function') {
+    ack = await bridge.dispatchAskAnswerAndAwaitAck(payload);
+  } else {
+    const sent = bridge.sendToDaemon(JSON.stringify({ type: ASK_ANSWER_COMMAND, ...payload }));
+    ack = sent === false ? { status: 'offline' } : { status: 'accepted_legacy' };
+  }
+
+  c.header(IMCODES_POD_HEADER, getPodIdentity());
+  if (ack.status === 'accepted' || ack.status === 'accepted_legacy') {
+    return c.json({
+      ok: true,
+      status: ack.status,
+      ...(ack.delivery ? { delivery: ack.delivery } : {}),
+    });
+  }
+  if (ack.status === 'offline') {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    return c.json({ error: 'daemon_offline' }, 503);
+  }
+  if (ack.status === 'send_failed') {
+    return c.json({ error: 'relay_failed' }, 502);
+  }
+  if (ack.status === 'timeout') {
+    return c.json({ error: 'ack_timeout', unconfirmed: true }, 504);
+  }
+  const errCode = ack.error || 'ask_answer_rejected';
+  const httpStatus = (
+    errCode === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED
+    || errCode === ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH
+    || errCode === 'conflict'
+  )
+    ? 409
+    : (errCode === ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER || errCode === ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED)
+      ? 400
+      : 422;
+  return c.json({ error: errCode }, httpStatus);
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

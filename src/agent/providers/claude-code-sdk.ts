@@ -44,7 +44,7 @@ import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import type { ActivityGeneration, ProviderActiveWorkSnapshot, SessionActivityBusyReason } from '../../../shared/session-activity-types.js';
 import { ASK_QUESTION_WAIT_MS } from '../../../shared/ask-question-timing.js';
-import { PendingQuestionRegistry, type InteractiveQuestionAnswerer } from '../pending-question-registry.js';
+import { PendingQuestionRegistry, type InteractiveQuestionAnswerer, type ResolvedQuestionStatus } from '../pending-question-registry.js';
 import { MEMORY_MCP_STATUS, type MemoryMcpProviderStatusView } from '../../../shared/memory-ws.js';
 import logger from '../../util/logger.js';
 import { CLAUDE_SDK_EFFORT_LEVELS, type TransportEffortLevel } from '../../../shared/effort-levels.js';
@@ -542,8 +542,16 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
    * SAME turn. Returns false when nothing was pending (timed out / self-
    * continued) — the daemon then delivers the answer as a normal message.
    */
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
-    return this.questions.resolve(sessionName, { behavior: 'deny', message: answer, interrupt: false });
+  resolvePendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): ResolvedQuestionStatus {
+    return this.questions.resolveIfMatches(
+      sessionName,
+      { behavior: 'deny', message: answer, interrupt: false },
+      expectedToolUseId,
+    );
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
   async connect(config: ProviderConfig): Promise<void> {
@@ -1236,6 +1244,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
         timeoutMs: ASK_QUESTION_WAIT_MS,
         fallback: { behavior: 'allow', updatedInput: input },
         signal: opts.signal,
+        ...(typeof opts.toolUseID === 'string' && opts.toolUseID ? { toolUseId: opts.toolUseID } : {}),
       });
     };
 

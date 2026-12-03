@@ -364,16 +364,24 @@ const MAX_MUTED_IDS = 1000;
 const MAX_NOTIFICATION_EVENT_ID_BYTES = 128;
 const MAX_NOTIFICATION_TITLE_CHARS = 200;
 const MAX_NOTIFICATION_DATA_FIELD_CHARS = 256;
-const MAX_NOTIFICATION_RECOMMENDED_ANSWER_CHARS = 512;
-const ALLOWED_PUSH_STREAM_DATA_KEYS = new Set([
+const MAX_NOTIFICATION_ID_FIELD_CHARS = 512;
+const MAX_NOTIFICATION_RECOMMENDED_ANSWER_BYTES = 512;
+const MAX_NOTIFICATION_RECOMMENDED_LABEL_CHARS = 80;
+const EXACT_PUSH_STREAM_DATA_KEYS = new Set([
   'serverId',
   'session',
   'taskId',
   'type',
   'toolUseId',
+  'interactive',
+  'userId',
+  'serverOrigin',
+  'replyAuth',
+]);
+const ALLOWED_PUSH_STREAM_DATA_KEYS = new Set([
+  ...EXACT_PUSH_STREAM_DATA_KEYS,
   'recommendedAnswer',
   'recommendedLabel',
-  'interactive',
 ]);
 const utf8Encoder = new TextEncoder();
 
@@ -393,10 +401,29 @@ function sanitizePushStreamData(data: Record<string, string> | undefined): Recor
   for (const key of ALLOWED_PUSH_STREAM_DATA_KEYS) {
     const val = data[key];
     if (typeof val !== 'string' || !val) continue;
-    const limit = key === 'recommendedAnswer'
-      ? MAX_NOTIFICATION_RECOMMENDED_ANSWER_CHARS
-      : MAX_NOTIFICATION_DATA_FIELD_CHARS;
-    out[key] = truncateGlobalBrainText(val, limit);
+    if (EXACT_PUSH_STREAM_DATA_KEYS.has(key)) {
+      // Never mutate routing/identity/auth strings with display ellipsis: preserve exact characters or omit if over budget.
+      if (val.length <= MAX_NOTIFICATION_ID_FIELD_CHARS) {
+        out[key] = val;
+      }
+      continue;
+    }
+    if (key === 'recommendedAnswer') {
+      if (utf8Encoder.encode(val).length <= MAX_NOTIFICATION_RECOMMENDED_ANSWER_BYTES) {
+        out[key] = val;
+      }
+      continue;
+    }
+    if (key === 'recommendedLabel') {
+      out[key] = truncateGlobalBrainText(val, MAX_NOTIFICATION_RECOMMENDED_LABEL_CHARS);
+      continue;
+    }
+    out[key] = truncateGlobalBrainText(val, MAX_NOTIFICATION_DATA_FIELD_CHARS);
+  }
+  if (!out.toolUseId) {
+    delete out.interactive;
+    delete out.recommendedAnswer;
+    delete out.recommendedLabel;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

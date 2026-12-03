@@ -58,7 +58,7 @@ interface BackgroundPushPluginContract {
 }
 
 interface PushReplyAuthPluginContract {
-  syncAuth(options: { serverUrl: string; apiKey: string }): Promise<{ ok?: boolean }>;
+  syncAuth(options: { serverUrl: string; apiKey: string; userId: string }): Promise<{ ok?: boolean }>;
   clearAuth(): Promise<{ ok?: boolean }>;
 }
 
@@ -73,13 +73,21 @@ function getPushReplyAuthPlugin(): PushReplyAuthPluginContract | null {
   return null;
 }
 
-export async function syncNativePushReplyAuth(apiKey: string, serverUrl: string): Promise<void> {
+export async function syncNativePushReplyAuth(apiKey: string, serverUrl: string, userId?: string | null): Promise<void> {
   const plugin = getPushReplyAuthPlugin();
   if (!plugin) return;
   const trimmedKey = apiKey.trim();
   const normalizedUrl = serverUrl.trim().replace(/\/+$/, '');
-  if (!trimmedKey || !normalizedUrl) return;
-  await plugin.syncAuth({ serverUrl: normalizedUrl, apiKey: trimmedKey }).catch(() => {});
+  if (!trimmedKey || !normalizedUrl) {
+    await plugin.clearAuth().catch(() => {});
+    return;
+  }
+  const resolvedUserId = userId?.trim() || (await getActiveAccountId(normalizedUrl).catch(() => null))?.trim() || '';
+  if (!resolvedUserId) {
+    await plugin.clearAuth().catch(() => {});
+    return;
+  }
+  await plugin.syncAuth({ serverUrl: normalizedUrl, apiKey: trimmedKey, userId: resolvedUserId }).catch(() => {});
 }
 
 export async function clearNativePushReplyAuth(): Promise<void> {
@@ -139,10 +147,11 @@ export async function resetPushBadge(force = false): Promise<void> {
 export async function initPushNotifications(
   apiKey: string,
   cfWorkerUrl: string,
+  userId?: string | null,
 ): Promise<void> {
   if (!isNative()) return;
 
-  await syncNativePushReplyAuth(apiKey, cfWorkerUrl);
+  await syncNativePushReplyAuth(apiKey, cfWorkerUrl, userId);
 
   const platform = getPlatform();
   if (platform === 'android' && !isFcmBuild()) {

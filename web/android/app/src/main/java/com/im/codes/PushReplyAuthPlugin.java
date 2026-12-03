@@ -20,14 +20,17 @@ public class PushReplyAuthPlugin extends Plugin {
     private static final String PREFS_NAME = "imcodes_reply_auth_prefs";
     private static final String KEY_SERVER_URL = "server_url";
     private static final String KEY_API_KEY = "api_key";
+    private static final String KEY_USER_ID = "user_id";
 
     static final class Credentials {
         final String serverUrl;
         final String apiKey;
+        final String userId;
 
-        Credentials(String serverUrl, String apiKey) {
+        Credentials(String serverUrl, String apiKey, String userId) {
             this.serverUrl = serverUrl;
             this.apiKey = apiKey;
+            this.userId = userId;
         }
     }
 
@@ -36,7 +39,8 @@ public class PushReplyAuthPlugin extends Plugin {
         Context context = getContext();
         String serverUrl = call.getString("serverUrl");
         String apiKey = call.getString("apiKey");
-        boolean ok = saveAuth(context, serverUrl, apiKey);
+        String userId = call.getString("userId");
+        boolean ok = saveAuth(context, serverUrl, apiKey, userId);
         JSObject ret = new JSObject();
         ret.put("ok", ok);
         call.resolve(ret);
@@ -50,18 +54,28 @@ public class PushReplyAuthPlugin extends Plugin {
         call.resolve(ret);
     }
 
-    static boolean saveAuth(@Nullable Context context, @Nullable String rawServerUrl, @Nullable String rawApiKey) {
+    static boolean saveAuth(
+            @Nullable Context context,
+            @Nullable String rawServerUrl,
+            @Nullable String rawApiKey,
+            @Nullable String rawUserId) {
         if (context == null) {
             return false;
         }
         String normalizedUrl = BackgroundPushService.normalizeServerUrl(context, rawServerUrl);
         String apiKey = rawApiKey != null ? rawApiKey.trim() : "";
-        if (normalizedUrl == null || apiKey.isEmpty()) {
+        String userId = rawUserId != null ? rawUserId.trim() : "";
+        if (normalizedUrl == null || apiKey.isEmpty() || userId.isEmpty()) {
             return false;
+        }
+        Credentials existing = loadSavedAuth(context);
+        if (existing != null && (!normalizedUrl.equals(existing.serverUrl) || !userId.equals(existing.userId))) {
+            NotificationActionReceiver.invalidateActiveAccountState(context, true);
         }
         prefs(context).edit()
                 .putString(KEY_SERVER_URL, normalizedUrl)
                 .putString(KEY_API_KEY, apiKey)
+                .putString(KEY_USER_ID, userId)
                 .commit();
         return true;
     }
@@ -74,11 +88,13 @@ public class PushReplyAuthPlugin extends Plugin {
         SharedPreferences p = prefs(context);
         String serverUrl = BackgroundPushService.normalizeServerUrl(context, p.getString(KEY_SERVER_URL, null));
         String rawKey = p.getString(KEY_API_KEY, null);
+        String rawUserId = p.getString(KEY_USER_ID, null);
         String apiKey = rawKey != null ? rawKey.trim() : "";
-        if (serverUrl == null || apiKey.isEmpty()) {
+        String userId = rawUserId != null ? rawUserId.trim() : "";
+        if (serverUrl == null || apiKey.isEmpty() || userId.isEmpty()) {
             return null;
         }
-        return new Credentials(serverUrl, apiKey);
+        return new Credentials(serverUrl, apiKey, userId);
     }
 
     static void clearSavedAuth(@Nullable Context context) {
@@ -88,7 +104,9 @@ public class PushReplyAuthPlugin extends Plugin {
         prefs(context).edit()
                 .remove(KEY_SERVER_URL)
                 .remove(KEY_API_KEY)
+                .remove(KEY_USER_ID)
                 .commit();
+        NotificationActionReceiver.invalidateActiveAccountState(context, true);
     }
 
     private static SharedPreferences prefs(Context context) {

@@ -2878,9 +2878,29 @@ describe('session-mgmt persistence routes', () => {
     const oversized = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'A'.repeat(ASK_ANSWER_MAX_BYTES + 1) }),
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'A'.repeat(ASK_ANSWER_MAX_BYTES + 1), toolUseId: 'toolu_over' }),
     });
     expect(oversized.status).toBe(400);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Missing toolUseId -> 400 ask_answer_tool_use_id_required
+    const missingToolUseId = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes' }),
+    });
+    expect(missingToolUseId.status).toBe(400);
+    expect(await missingToolUseId.json()).toEqual({ error: 'ask_answer_tool_use_id_required' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Cross-account expectedUserId mismatch -> 403 notification_account_mismatch
+    const accountMismatch = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes', toolUseId: 'toolu_1', expectedUserId: 'other-user' }),
+    });
+    expect(accountMismatch.status).toBe(403);
+    expect(await accountMismatch.json()).toEqual({ error: 'notification_account_mismatch' });
     expect(sendToDaemonMock).not.toHaveBeenCalled();
 
     // Unauthorized user -> 403
@@ -2891,7 +2911,7 @@ describe('session-mgmt persistence routes', () => {
     const forbidden = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes' }),
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes', toolUseId: 'toolu_forbid' }),
     });
     expect(forbidden.status).toBe(403);
     expect(sendToDaemonMock).not.toHaveBeenCalled();
@@ -2908,7 +2928,7 @@ describe('session-mgmt persistence routes', () => {
     const viewerDenied = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes' }),
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes', toolUseId: 'toolu_view' }),
     });
     expect(viewerDenied.status).toBe(403);
     expect(sendToDaemonMock).not.toHaveBeenCalled();
@@ -2959,10 +2979,11 @@ describe('session-mgmt persistence routes', () => {
       answer: '[Env] Staging (Recommended)',
       toolUseId: 'toolu_s',
       commandId: 'cmd_s',
+      requireToolUseId: true,
       sharedActor: { effectiveActorRole: 'participant' },
     });
 
-    // Owner -> 200 and relays exact ask.answer payload (supporting session alias too)
+    // Owner -> 200 and relays exact ask.answer payload
     sendToDaemonMock.mockClear();
     const okRes = await app.request('/api/server/srv-1/session/ask-answer', {
       method: 'POST',
@@ -2970,13 +2991,14 @@ describe('session-mgmt persistence routes', () => {
       body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Ship it', toolUseId: 'toolu_1', commandId: 'cmd_1' }),
     });
     expect(okRes.status).toBe(200);
-    expect(await okRes.json()).toEqual({ ok: true });
+    expect(await okRes.json()).toMatchObject({ ok: true });
     expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
       type: ASK_ANSWER_COMMAND,
       sessionName: 'deck_proj_brain',
       answer: 'Ship it',
       toolUseId: 'toolu_1',
       commandId: 'cmd_1',
+      requireToolUseId: true,
     });
   });
 });

@@ -4329,17 +4329,34 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         && (state.generation === generation || state.generation === cancelledGeneration));
   }
 
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
-    if (this.embeddedFallbackDelegate?.answerPendingQuestion(sessionName, answer)) return true;
-    if (this.v1Delegate) return this.v1Delegate.answerPendingQuestion(sessionName, answer);
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+  ): 'resolved' | 'no_pending' | 'mismatch' {
+    const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
+      ? expectedToolUseId.trim()
+      : undefined;
+    if (this.embeddedFallbackDelegate) {
+      return typeof (this.embeddedFallbackDelegate as { resolvePendingQuestion?: unknown }).resolvePendingQuestion === 'function'
+        ? (this.embeddedFallbackDelegate as unknown as {
+            resolvePendingQuestion: (s: string, a: string, id?: string) => 'resolved' | 'no_pending' | 'mismatch';
+          }).resolvePendingQuestion(sessionName, answer, trimmedExpected)
+        : (this.embeddedFallbackDelegate.answerPendingQuestion(sessionName, answer) ? 'resolved' : 'no_pending');
+    }
+    if (this.v1Delegate) return this.v1Delegate.resolvePendingQuestion(sessionName, answer, trimmedExpected);
     for (const [routeId, state] of this.sessions) {
       if ((state.runtimeConfig.sessionName ?? routeId) !== sessionName) continue;
       const pending = this.pendingQuestions.get(routeId);
-      if (!pending) return false;
+      if (!pending) return 'no_pending';
+      const activeId = pending.callId ?? pending.requestId;
+      if (trimmedExpected && activeId !== trimmedExpected && pending.requestId !== trimmedExpected) {
+        return 'mismatch';
+      }
       this.pendingQuestions.delete(routeId);
       const parsed = parseAskQuestionAnswers(pending.questions, answer);
       const formAnswer = formatFormAnswerRecord(pending.fields, parsed, answer);
-      if (!state.client.session?.form?.reply) return false;
+      if (!state.client.session?.form?.reply) return 'no_pending';
       void state.client.session.form.reply({
         sessionID: state.providerSessionId,
         formID: pending.requestId,
@@ -4347,9 +4364,13 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       }).catch((error) => {
         logger.warn({ provider: this.id, sessionId: routeId, requestId: pending.requestId, error }, 'OpenCode form reply failed');
       });
-      return true;
+      return 'resolved';
     }
-    return false;
+    return 'no_pending';
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
   }
 
   async cancel(sessionId: string, options?: ProviderCancelOptions): Promise<void> {

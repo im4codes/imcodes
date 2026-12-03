@@ -13,6 +13,7 @@
  * via POST /api/push/relay back to the central server.
  */
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
+import { createHmac } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
@@ -25,11 +26,13 @@ import logger from '../util/logger.js';
 import {
   APNS_CATEGORY_ASK_QUESTION,
   APNS_CATEGORY_ASK_QUESTION_REPLY,
+  APNS_MAX_PAYLOAD_BYTES,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   PUSH_PLATFORM_ANDROID_JPUSH,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+  PUSH_REPLY_ACTION_JWT_TYPE,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   isPushPlatform,
   isPushNotificationType,
@@ -61,6 +64,125 @@ export const pushRoutes = new Hono<{
 const APNS_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
 const PUSH_UNREGISTER_JWT_TYPE = 'push-unregister';
 const PUSH_UNREGISTER_TOKEN_TTL_SECS = 365 * 24 * 3600;
+const PUSH_REPLY_BINDING_TTL_MS = 7 * 24 * 3600 * 1000;
+const MAX_TRACKED_REPLY_INVALIDATIONS = 10_000;
+const pushReplyInvalidatedBeforeMs = new Map<string, number>();
+
+export function normalizeOriginUrl(rawUrl: string | null | undefined): string | undefined {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return undefined;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+export function invalidatePushReplyBindingsForUser(userId: string | null | undefined, nowMs = Date.now()): void {
+  const trimmed = typeof userId === 'string' ? userId.trim() : '';
+  if (!trimmed) return;
+  const prev = pushReplyInvalidatedBeforeMs.get(trimmed) ?? 0;
+  pushReplyInvalidatedBeforeMs.set(trimmed, Math.max(prev, nowMs));
+  while (pushReplyInvalidatedBeforeMs.size > MAX_TRACKED_REPLY_INVALIDATIONS) {
+    const oldest = pushReplyInvalidatedBeforeMs.keys().next().value;
+    if (oldest === undefined) break;
+    pushReplyInvalidatedBeforeMs.delete(oldest);
+  }
+}
+
+function computePushReplyMac(
+  signingKey: string,
+  input: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin: string;
+    iatMs: number;
+  },
+): string {
+  const canonical = [
+    PUSH_REPLY_ACTION_JWT_TYPE,
+    input.userId,
+    input.serverId,
+    input.session,
+    input.toolUseId,
+    input.serverOrigin,
+    String(input.iatMs),
+  ].join('\0');
+  return createHmac('sha256', signingKey).update(canonical).digest('hex').slice(0, 32);
+}
+
+export function signPushReplyBinding(
+  signingKey: string,
+  input: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin?: string;
+    iatMs?: number;
+  },
+): string {
+  const iatMs = typeof input.iatMs === 'number' && Number.isFinite(input.iatMs) ? Math.floor(input.iatMs) : Date.now();
+  const serverOrigin = normalizeOriginUrl(input.serverOrigin) ?? '';
+  const mac = computePushReplyMac(signingKey, {
+    userId: input.userId,
+    serverId: input.serverId,
+    session: input.session,
+    toolUseId: input.toolUseId,
+    serverOrigin,
+    iatMs,
+  });
+  return `${iatMs}.${mac}`;
+}
+
+export function verifyPushReplyBinding(
+  token: string,
+  signingKey: string,
+  expected: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin?: string;
+    apiKeyCreatedAtMs?: number | null;
+    nowMs?: number;
+  },
+): { ok: true; iatMs: number } | { ok: false; error: string } {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return { ok: false, error: 'invalid_reply_binding' };
+  const iatRaw = token.slice(0, dotIdx);
+  const mac = token.slice(dotIdx + 1);
+  if (!/^\d+$/.test(iatRaw) || !/^[a-f0-9]{32}$/i.test(mac)) {
+    return { ok: false, error: 'invalid_reply_binding' };
+  }
+  const iatMs = Number(iatRaw);
+  const nowMs = expected.nowMs ?? Date.now();
+  if (!Number.isFinite(iatMs) || iatMs > nowMs + 60_000 || nowMs - iatMs > PUSH_REPLY_BINDING_TTL_MS) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  const serverOrigin = normalizeOriginUrl(expected.serverOrigin) ?? '';
+  const expectedMac = computePushReplyMac(signingKey, {
+    userId: expected.userId,
+    serverId: expected.serverId,
+    session: expected.session,
+    toolUseId: expected.toolUseId,
+    serverOrigin,
+    iatMs,
+  });
+  if (!timingSafeEqual(mac.toLowerCase(), expectedMac)) {
+    return { ok: false, error: 'invalid_reply_binding' };
+  }
+  const invalidatedBefore = pushReplyInvalidatedBeforeMs.get(expected.userId);
+  if (invalidatedBefore !== undefined && iatMs <= invalidatedBefore) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  if (typeof expected.apiKeyCreatedAtMs === 'number' && Number.isFinite(expected.apiKeyCreatedAtMs) && expected.apiKeyCreatedAtMs > iatMs) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  return { ok: true, iatMs };
+}
 const pushRelayRateLimiter = new MemoryRateLimiter();
 const PUSH_RELAY_RATE_LIMIT = 60;
 const PUSH_RELAY_RATE_WINDOW_MS = 60_000;
@@ -511,6 +633,7 @@ pushRoutes.delete('/unregister', async (c) => {
   try {
     await c.env.DB.execute('DELETE FROM push_tokens WHERE user_id = $1 AND token = $2',
       [targetUserId, token]);
+    invalidatePushReplyBindingsForUser(targetUserId);
   } catch (err) {
     logger.error({ err, userId: targetUserId }, 'Failed to unregister push token');
     return c.json({ error: 'failed to unregister push token' }, 500);
@@ -838,18 +961,41 @@ export async function dispatchPush(
     payload.badge = badgeCount;
   }
 
+  let effectivePayload = payload;
+  if (payload.data?.type === 'ask.question') {
+    const nextData: Record<string, string> = { ...payload.data, userId: payload.userId };
+    const serverOrigin = nextData.serverOrigin || normalizeOriginUrl(env.SERVER_URL) || '';
+    if (serverOrigin) {
+      nextData.serverOrigin = serverOrigin;
+    }
+    const signingKey = typeof env.JWT_SIGNING_KEY === 'string' ? env.JWT_SIGNING_KEY.trim() : '';
+    const sid = targetServerId ?? nextData.serverId ?? '';
+    const ses = nextData.session ?? '';
+    const tid = nextData.toolUseId ?? '';
+    if (signingKey && sid && ses && tid && !nextData.replyAuth) {
+      nextData.replyAuth = signPushReplyBinding(signingKey, {
+        userId: payload.userId,
+        serverId: sid,
+        session: ses,
+        toolUseId: tid,
+        serverOrigin,
+      });
+    }
+    effectivePayload = { ...payload, data: nextData };
+  }
+
   if (wantsStreamMobile) {
     await taskHub.notifyPushStream(db, {
-      userId: payload.userId,
+      userId: effectivePayload.userId,
       eventId,
-      title: payload.title,
-      body: payload.body,
-      ...(payload.type ? { notificationType: payload.type } : {}),
+      title: effectivePayload.title,
+      body: effectivePayload.body,
+      ...(effectivePayload.type ? { notificationType: effectivePayload.type } : {}),
       ...(badgeCount != null ? { badge: badgeCount } : {}),
-      ...(payload.data ? { data: payload.data } : {}),
+      ...(effectivePayload.data ? { data: effectivePayload.data } : {}),
       ts: Date.now(),
     }).catch((err) => {
-      logger.warn({ err, userId: payload.userId }, 'SSE pushStream notification emit failed');
+      logger.warn({ err, userId: effectivePayload.userId }, 'SSE pushStream notification emit failed');
     });
   }
 
@@ -870,13 +1016,13 @@ export async function dispatchPush(
     try {
       if (relayUrl) {
         // Self-hosted: relay through central server
-        await relayPush(relayUrl, token, platform, payload, relayClientSecret);
+        await relayPush(relayUrl, token, platform, effectivePayload, relayClientSecret);
       } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
-        await sendApns(token, payload, env);
+        await sendApns(token, effectivePayload, env);
       } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
-        await sendFcm(token, payload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
+        await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
       } else if (platform === PUSH_PLATFORM_ANDROID_JPUSH && hasJpush) {
-        await sendJpush(token, payload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
+        await sendJpush(token, effectivePayload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
       }
     } catch (err) {
       logger.warn({ token: token.slice(0, 10) + '...', platform, err: err instanceof Error ? err.message : err }, 'Push dispatch failed');
@@ -958,32 +1104,147 @@ async function getApnsJwt(env: Env): Promise<string> {
   return jwt;
 }
 
-/** Build APNs JSON payload; exported for unit tests. */
+function apnsPayloadSize(obj: Record<string, unknown>): number {
+  return Buffer.byteLength(JSON.stringify(obj), 'utf8');
+}
+
+function truncateUtf8ByPrefix(value: string, maxChars: number, suffix = '…'): string {
+  const chars = Array.from(value);
+  if (chars.length <= maxChars) return value;
+  if (maxChars <= 0) return '';
+  if (maxChars <= suffix.length) return chars.slice(0, maxChars).join('');
+  return chars.slice(0, maxChars - suffix.length).join('') + suffix;
+}
+
+function fitStringFieldToApnsBudget(
+  buildCandidate: (str: string) => Record<string, unknown>,
+  raw: string,
+  maxBytes: number,
+  suffix = '…',
+): string {
+  const chars = Array.from(raw);
+  let lo = 0;
+  let hi = chars.length;
+  let best = '';
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidateStr = mid === chars.length ? raw : truncateUtf8ByPrefix(raw, mid, suffix);
+    if (apnsPayloadSize(buildCandidate(candidateStr)) <= maxBytes) {
+      best = candidateStr;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/** Build APNs JSON payload guaranteed <= 4096 UTF-8 bytes; exported for unit tests. */
 export function buildApnsPayload(payload: PushPayload): Record<string, unknown> {
   const isAskQuestion =
     payload.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
     || payload.data?.type === 'ask.question';
-  const hasRecommendedAnswer =
-    typeof payload.data?.recommendedAnswer === 'string'
-    && payload.data.recommendedAnswer.trim().length > 0;
-  const aps: Record<string, unknown> = {
-    alert: { title: payload.title, body: payload.body },
-    sound: 'default',
-    badge: payload.badge ?? 1,
-    'mutable-content': 1,
-    ...(isAskQuestion
-      ? {
-          category: hasRecommendedAnswer
-            ? APNS_CATEGORY_ASK_QUESTION
-            : APNS_CATEGORY_ASK_QUESTION_REPLY,
-          'interruption-level': 'time-sensitive',
-        }
-      : {}),
+  const rawData: Record<string, string> = { ...(payload.data ?? {}) };
+  const hasToolUseId = typeof rawData.toolUseId === 'string' && rawData.toolUseId.trim().length > 0;
+
+  const assemble = (
+    title: string,
+    body: string,
+    data: Record<string, string>,
+    category?: string,
+  ): Record<string, unknown> => ({
+    aps: {
+      alert: { title, body },
+      sound: 'default',
+      badge: payload.badge ?? 1,
+      'mutable-content': 1,
+      ...(category ? { category } : {}),
+      ...(isAskQuestion ? { 'interruption-level': 'time-sensitive' } : {}),
+    },
+    ...data,
+  });
+
+  const currentCategory = (data: Record<string, string>): string | undefined => {
+    if (!isAskQuestion || !hasToolUseId || data.interactive !== '1') return undefined;
+    const hasRec = typeof data.recommendedAnswer === 'string' && data.recommendedAnswer.trim().length > 0;
+    return hasRec ? APNS_CATEGORY_ASK_QUESTION : APNS_CATEGORY_ASK_QUESTION_REPLY;
   };
-  return {
-    aps,
-    ...payload.data,
-  };
+
+  let title = payload.title;
+  let body = payload.body;
+  let candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  // Step 1: Drop recommendedLabel and its "\n推荐: ..." body suffix before shrinking recommendedAnswer or identity fields.
+  const recLabel = rawData.recommendedLabel;
+  if (recLabel) {
+    delete rawData.recommendedLabel;
+    const suffix = `\n推荐: ${recLabel}`;
+    if (body.endsWith(suffix)) {
+      body = body.slice(0, body.length - suffix.length);
+    }
+    candidate = assemble(title, body, rawData, currentCategory(rawData));
+    if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+      return candidate;
+    }
+  }
+
+  // Step 2: Shrink alert body while preserving full interactive identity & recommendedAnswer (if at least 40 chars of body still fit).
+  const bodyMinChars = Math.min(Array.from(body).length, 40);
+  const fittedBodyWithRec = fitStringFieldToApnsBudget(
+    (b) => assemble(title, b, rawData, currentCategory(rawData)),
+    body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  if (Array.from(fittedBodyWithRec).length >= bodyMinChars && apnsPayloadSize(assemble(title, fittedBodyWithRec, rawData, currentCategory(rawData))) <= APNS_MAX_PAYLOAD_BYTES) {
+    return assemble(title, fittedBodyWithRec, rawData, currentCategory(rawData));
+  }
+
+  // Step 3: Drop recommendedAnswer & downgrade category to reply-only.
+  if (rawData.recommendedAnswer) {
+    delete rawData.recommendedAnswer;
+    candidate = assemble(title, body, rawData, currentCategory(rawData));
+    if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+      return candidate;
+    }
+  }
+
+  // Step 4: Shrink alert body, then title, preserving full identity fields (toolUseId, userId, serverId, session, replyAuth).
+  body = fitStringFieldToApnsBudget(
+    (b) => assemble(title, b, rawData, currentCategory(rawData)),
+    body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  title = fitStringFieldToApnsBudget(
+    (t) => assemble(t, body, rawData, currentCategory(rawData)),
+    title,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  // Step 5: Identity/metadata fields alone exceeded 4096 bytes — degrade cleanly to tap-to-open without corrupting toolUseId.
+  delete rawData.interactive;
+  delete rawData.toolUseId;
+  delete rawData.replyAuth;
+  delete rawData.recommendedAnswer;
+  delete rawData.recommendedLabel;
+  body = fitStringFieldToApnsBudget((b) => assemble(title, b, rawData), payload.body, APNS_MAX_PAYLOAD_BYTES);
+  candidate = assemble(title, body, rawData);
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+  title = fitStringFieldToApnsBudget((t) => assemble(t, '', rawData), payload.title, APNS_MAX_PAYLOAD_BYTES);
+  return assemble(title, '', rawData);
 }
 
 /** Send APNs push via HTTP/2 (required by Apple). Returns { status, body }. */
