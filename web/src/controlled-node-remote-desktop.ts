@@ -50,29 +50,174 @@ export function needsRemoteDesktopPermission(machine: MachineListItem): boolean 
 }
 
 export const OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS = 20_000;
+export const CONFIGURING_POLL_WINDOW_MS = 15 * 60_000;
 
-function isRemoteDesktopNotReadyForConfiguring(machine: MachineListItem): boolean {
-  return machineAccessRole(machine) !== 'viewer'
-    && machine.online
-    && !canOpenRemoteDesktopMachine(machine)
-    && resolveRemoteDesktopWebProfile(machine.capabilities) === null
-    && !machine.capabilities?.includes(REMOTE_DESKTOP_CAPABILITY);
+export interface ConfiguringTrackingEntry {
+  optimisticUntilMs: number | null;
+  confirmedByServer: boolean;
+  pollUntilMs: number;
+}
+
+export type ConfiguringTrackingMap = Partial<Record<string, ConfiguringTrackingEntry>>;
+
+function isRemoteDesktopTerminalOrReady(machine: MachineListItem): boolean {
+  return canOpenRemoteDesktopMachine(machine)
+    || resolveRemoteDesktopWebProfile(machine.capabilities) !== null
+    || Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_CAPABILITY));
+}
+
+function isRemoteDesktopConfiguringAllowedRole(machine: MachineListItem): boolean {
+  return machineAccessRole(machine) !== 'viewer';
 }
 
 export function isConfiguringRemoteDesktopWorker(machine: MachineListItem): boolean {
-  return isRemoteDesktopNotReadyForConfiguring(machine)
+  return isRemoteDesktopConfiguringAllowedRole(machine)
+    && machine.online
+    && !isRemoteDesktopTerminalOrReady(machine)
     && Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY));
 }
 
-export function isRemoteDesktopConfiguringActive(
+export function recordOptimisticConfiguringTracking(
+  prev: ConfiguringTrackingMap,
   machine: MachineListItem,
-  optimisticUntilMs?: number | null,
+  nowMs = Date.now(),
+): ConfiguringTrackingMap {
+  if (!isRemoteDesktopConfiguringAllowedRole(machine) || isRemoteDesktopTerminalOrReady(machine)) {
+    return prev;
+  }
+  const existing = prev[machine.serverId];
+  const confirmedByServer = Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY));
+  return {
+    ...prev,
+    [machine.serverId]: {
+      optimisticUntilMs: confirmedByServer ? null : nowMs + OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS,
+      confirmedByServer,
+      pollUntilMs: Math.max(existing?.pollUntilMs ?? 0, nowMs + CONFIGURING_POLL_WINDOW_MS),
+    },
+  };
+}
+
+export function clearConfiguringTrackingForServer(
+  prev: ConfiguringTrackingMap,
+  serverId: string,
+): ConfiguringTrackingMap {
+  if (prev[serverId] === undefined) return prev;
+  const next = { ...prev };
+  delete next[serverId];
+  return next;
+}
+
+export function reconcileConfiguringTracking(
+  prev: ConfiguringTrackingMap,
+  machines: readonly MachineListItem[],
+  nowMs = Date.now(),
+): ConfiguringTrackingMap {
+  const byId = new Map(machines.map((m) => [m.serverId, m]));
+  const next: ConfiguringTrackingMap = {};
+  let changed = false;
+
+  for (const [serverId, entry] of Object.entries(prev)) {
+    if (!entry) continue;
+    const machine = byId.get(serverId);
+    if (!machine || !isRemoteDesktopConfiguringAllowedRole(machine) || isRemoteDesktopTerminalOrReady(machine)) {
+      changed = true;
+      continue;
+    }
+    if (!machine.online) {
+      if (nowMs < entry.pollUntilMs) {
+        next[serverId] = entry;
+      } else {
+        changed = true;
+      }
+      continue;
+    }
+    if (machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) {
+      if (entry.confirmedByServer && entry.optimisticUntilMs === null) {
+        if (nowMs < entry.pollUntilMs) {
+          next[serverId] = entry;
+        } else {
+          changed = true;
+        }
+      } else {
+        next[serverId] = {
+          optimisticUntilMs: null,
+          confirmedByServer: true,
+          pollUntilMs: entry.pollUntilMs,
+        };
+        changed = true;
+      }
+      continue;
+    }
+    if (entry.confirmedByServer
+      || machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY)
+      || entry.optimisticUntilMs === null
+      || nowMs >= entry.optimisticUntilMs) {
+      changed = true;
+      continue;
+    }
+    next[serverId] = entry;
+  }
+
+  for (const machine of machines) {
+    if (!isConfiguringRemoteDesktopWorker(machine)) continue;
+    if (!next[machine.serverId]) {
+      next[machine.serverId] = {
+        optimisticUntilMs: null,
+        confirmedByServer: true,
+        pollUntilMs: nowMs + CONFIGURING_POLL_WINDOW_MS,
+      };
+      changed = true;
+    }
+  }
+
+  if (!changed && Object.keys(next).length === Object.keys(prev).length) {
+    return prev;
+  }
+  return next;
+}
+
+export function isRemoteDesktopConfiguringDisplay(
+  machine: MachineListItem,
+  trackingEntry?: ConfiguringTrackingEntry | null,
   nowMs = Date.now(),
 ): boolean {
-  if (!isRemoteDesktopNotReadyForConfiguring(machine)) return false;
+  if (!isRemoteDesktopConfiguringAllowedRole(machine) || !machine.online || isRemoteDesktopTerminalOrReady(machine)) {
+    return false;
+  }
   if (machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) return true;
+  if (!trackingEntry || trackingEntry.confirmedByServer) return false;
   if (machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY)) return false;
-  return typeof optimisticUntilMs === 'number' && nowMs < optimisticUntilMs;
+  return trackingEntry.optimisticUntilMs !== null && nowMs < trackingEntry.optimisticUntilMs;
+}
+
+export function shouldPollConfiguringMachine(
+  machine: MachineListItem,
+  trackingEntry?: ConfiguringTrackingEntry | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!isRemoteDesktopConfiguringAllowedRole(machine) || isRemoteDesktopTerminalOrReady(machine)) {
+    return false;
+  }
+  if (machine.online && machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) {
+    return true;
+  }
+  return Boolean(trackingEntry && nowMs < trackingEntry.pollUntilMs);
+}
+
+export function nextConfiguringTrackingDeadlineMs(
+  tracking: ConfiguringTrackingMap,
+  nowMs = Date.now(),
+): number | null {
+  let earliest: number | null = null;
+  for (const entry of Object.values(tracking)) {
+    if (!entry) continue;
+    for (const ts of [entry.optimisticUntilMs, entry.pollUntilMs]) {
+      if (typeof ts === 'number' && ts > nowMs && (earliest === null || ts < earliest)) {
+        earliest = ts;
+      }
+    }
+  }
+  return earliest;
 }
 
 export function canInstallRemoteDesktopWorker(machine: MachineListItem): boolean {

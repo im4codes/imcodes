@@ -227,10 +227,11 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     }
   });
 
-  it('shows configuring status for a configuring linked node, polls onChanged until ready, and stops polling on ready/unmount', async () => {
+  it('continues polling through brief offline reconnect and transient onChanged failures until ready, then stops', async () => {
     vi.useFakeTimers();
     try {
       const onChanged = vi.fn(async () => undefined);
+      onChanged.mockRejectedValueOnce(new Error('transient get error'));
       const { rerender, unmount } = render(
         <DaemonRemoteDesktopSetup
           serverId="srv-1"
@@ -244,10 +245,29 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
       expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
       expect(screen.queryByText('remote_desktop.install_worker')).toBeNull();
 
+      // Poll tick 1 hits transient read rejection — must be absorbed cleanly.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3_100);
       });
       expect(onChanged).toHaveBeenCalledTimes(1);
+
+      // Node briefly disconnects while republishing capabilities (configuring -> offline -> ready).
+      rerender(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: false, execEnabled: true, capabilities: [] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+      expect(screen.getByText('remote_desktop.setup_node_offline')).toBeTruthy();
+
+      // Polling MUST keep running across brief offline reconnect and recover to ready!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(onChanged).toHaveBeenCalledTimes(2);
 
       rerender(
         <DaemonRemoteDesktopSetup
@@ -274,48 +294,78 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(9_000);
       });
-      expect(onChanged).toHaveBeenCalledTimes(1);
+      expect(onChanged).toHaveBeenCalledTimes(2);
       unmount();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('enters optimistic configuring after install click resolves (202) and keeps retryable button on error', async () => {
-    installMachineRemoteDesktopWorkerMock.mockRejectedValueOnce(new Error('503'));
-    const onChanged = vi.fn(async () => undefined);
-    const { rerender } = render(
-      <DaemonRemoteDesktopSetup
-        serverId="srv-1"
-        machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY] })]}
-        onClose={vi.fn()}
-        onOpen={vi.fn()}
-        onChanged={onChanged}
-      />,
-    );
+  it('keeps optimistic configuring when post-202 refresh fails, consumes optimistic once CONFIGURING appears, and reverts cleanly on fast CONFIGURING->INSTALLABLE failure', async () => {
+    vi.useFakeTimers();
+    try {
+      installMachineRemoteDesktopWorkerMock.mockRejectedValueOnce(new Error('503'));
+      const onChanged = vi.fn(async () => undefined);
+      const { rerender, unmount } = render(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
 
-    await act(async () => {
-      fireEvent.click(screen.getByText('remote_desktop.install_worker'));
-    });
-    expect(screen.getByText('remote_desktop.install_failed')).toBeTruthy();
-    expect(screen.queryByText('remote_desktop.configuring')).toBeNull();
-    expect(screen.getByText('remote_desktop.install_worker')).toBeTruthy();
+      // Actual POST failure surfaces install_failed and keeps retryable button.
+      await act(async () => {
+        fireEvent.click(screen.getByText('remote_desktop.install_worker'));
+      });
+      expect(screen.getByText('remote_desktop.install_failed')).toBeTruthy();
+      expect(screen.queryByText('remote_desktop.configuring')).toBeNull();
+      expect(screen.getByText('remote_desktop.install_worker')).toBeTruthy();
 
-    installMachineRemoteDesktopWorkerMock.mockResolvedValueOnce(undefined);
-    await act(async () => {
-      fireEvent.click(screen.getByText('remote_desktop.install_worker'));
-    });
-    expect(onChanged).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
-    rerender(
-      <DaemonRemoteDesktopSetup
-        serverId="srv-1"
-        machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY] })]}
-        onClose={vi.fn()}
-        onOpen={vi.fn()}
-        onChanged={onChanged}
-      />,
-    );
-    expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
+      // POST 202 succeeds, immediate onChanged GET fails -> must stay configuring with NO install_failed!
+      installMachineRemoteDesktopWorkerMock.mockResolvedValueOnce(undefined);
+      onChanged.mockRejectedValueOnce(new Error('transient GET fail'));
+      await act(async () => {
+        fireEvent.click(screen.getByText('remote_desktop.install_worker'));
+      });
+      expect(screen.queryByText('remote_desktop.install_failed')).toBeNull();
+      expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
+
+      // Server confirms CONFIGURING, then fails quickly back to INSTALLABLE within 20s -> optimistic is consumed!
+      rerender(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+      expect(screen.getByRole('status').textContent).toBe('remote_desktop.configuring');
+
+      rerender(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY] })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={onChanged}
+        />,
+      );
+      expect(screen.queryByText('remote_desktop.configuring')).toBeNull();
+      expect(screen.getByText('remote_desktop.install_worker')).toBeTruthy();
+
+      // Polling stops cleanly once configuring exited to installable.
+      const callsAfterExit = onChanged.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(onChanged).toHaveBeenCalledTimes(callsAfterExit);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

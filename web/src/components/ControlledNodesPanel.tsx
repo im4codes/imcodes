@@ -49,14 +49,19 @@ import {
 import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
 import { CONTROLLED_NODE_OS_MAC } from '@shared/controlled-node-artifacts.js';
 import {
-  OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS,
+  type ConfiguringTrackingMap,
   canInstallRemoteDesktopWorker,
+  clearConfiguringTrackingForServer,
   isControlledNodeUpgrading,
   isControlledNodeUpgradingRestart,
-  isRemoteDesktopConfiguringActive,
+  isRemoteDesktopConfiguringDisplay,
   machineAccessRole,
   needsRemoteDesktopPermission,
+  nextConfiguringTrackingDeadlineMs,
+  reconcileConfiguringTracking,
+  recordOptimisticConfiguringTracking,
   resolveControlledNodeWorkerRefresh,
+  shouldPollConfiguringMachine,
   useControlledNodeUpgradingExpiryTick,
 } from '../controlled-node-remote-desktop.js';
 import { MACHINE_IDENTITY_UNAVAILABLE, normalizeMachineDisplayName } from '@shared/machine-reference.js';
@@ -67,10 +72,7 @@ import { isNative } from '../native.js';
 import { ShareSessionDialog } from './ShareSessionDialog.js';
 import { LinuxDesktopManualInstallDialog } from './LinuxDesktopManualInstallDialog.js';
 import { RemoteDesktopGuestAccess } from './RemoteDesktopGuestAccess.js';
-import {
-  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
-  REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
-} from '@shared/remote-desktop-install.js';
+import { REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY } from '@shared/remote-desktop-install.js';
 import type { MachineListItem } from '../api/machines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
@@ -233,7 +235,7 @@ export function ControlledNodesPanel({
   const [presenceRefreshFailed, setPresenceRefreshFailed] = useState(error != null);
   const [manualPresenceRefresh, setManualPresenceRefresh] = useState(false);
   const [busyServerId, setBusyServerId] = useState<string | null>(null);
-  const [configuringPendingUntilByServerId, setConfiguringPendingUntilByServerId] = useState<Partial<Record<string, number>>>({});
+  const [configuringTracking, setConfiguringTracking] = useState<ConfiguringTrackingMap>({});
   // The typed secret lives here only until the request returns, then is cleared.
   const [autoUnlockServerId, setAutoUnlockServerId] = useState<string | null>(null);
   const [autoUnlockValue, setAutoUnlockValue] = useState('');
@@ -618,40 +620,26 @@ export function ControlledNodesPanel({
     };
   }, [refreshPresence]);
 
+  useEffect(() => {
+    setConfiguringTracking((prev) => reconcileConfiguringTracking(prev, machines));
+  }, [machines]);
+
   const hasConfiguringMachine = machines.some((machine) =>
-    isRemoteDesktopConfiguringActive(machine, configuringPendingUntilByServerId[machine.serverId]),
+    shouldPollConfiguringMachine(machine, configuringTracking[machine.serverId]),
   );
 
   useEffect(() => {
-    const pendingExpiries = Object.values(configuringPendingUntilByServerId).filter(
-      (until): until is number => typeof until === 'number',
-    );
-    if (pendingExpiries.length === 0) return;
-    const pruneExpired = (now: number): void => {
-      setConfiguringPendingUntilByServerId((prev) => {
-        const next: Partial<Record<string, number>> = {};
-        let changed = false;
-        for (const [id, until] of Object.entries(prev)) {
-          if (typeof until === 'number' && until > now) {
-            next[id] = until;
-          } else if (until !== undefined) {
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-    };
     const now = Date.now();
-    if (pendingExpiries.some((until) => until <= now)) {
-      pruneExpired(now);
+    const nextDeadline = nextConfiguringTrackingDeadlineMs(configuringTracking, now);
+    if (nextDeadline === null) {
+      setConfiguringTracking((prev) => reconcileConfiguringTracking(prev, machines, now));
       return;
     }
-    const nextExpiry = Math.min(...pendingExpiries);
     const timer = window.setTimeout(() => {
-      pruneExpired(Date.now());
-    }, Math.max(50, nextExpiry - now));
+      setConfiguringTracking((prev) => reconcileConfiguringTracking(prev, machines, Date.now()));
+    }, Math.max(50, nextDeadline - now));
     return () => window.clearTimeout(timer);
-  }, [configuringPendingUntilByServerId]);
+  }, [configuringTracking, machines]);
 
   useEffect(() => {
     if (!hasConfiguringMachine) return;
@@ -931,12 +919,7 @@ export function ControlledNodesPanel({
     try {
       await installMachineRemoteDesktopWorker(machine.serverId);
     } catch {
-      setConfiguringPendingUntilByServerId((prev) => {
-        if (prev[machine.serverId] === undefined) return prev;
-        const next = { ...prev };
-        delete next[machine.serverId];
-        return next;
-      });
+      setConfiguringTracking((prev) => clearConfiguringTrackingForServer(prev, machine.serverId));
       setActionError(t('remote_desktop.install_failed'));
       if (machine.os === 'linux') {
         setManualInstallDialogMachine(machine);
@@ -944,14 +927,12 @@ export function ControlledNodesPanel({
       setBusyServerId(null);
       return;
     }
-    if (!machine.capabilities?.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)) {
-      setConfiguringPendingUntilByServerId((prev) => ({
-        ...prev,
-        [machine.serverId]: Date.now() + OPTIMISTIC_REMOTE_DESKTOP_CONFIGURING_MS,
-      }));
+    setConfiguringTracking((prev) => recordOptimisticConfiguringTracking(prev, machine));
+    try {
+      await refreshPresence();
+    } finally {
+      setBusyServerId(null);
     }
-    await refreshPresence();
-    setBusyServerId(null);
   };
 
   const onRefreshRemoteDesktopWorker = async (serverId: string) => {
@@ -1196,25 +1177,11 @@ export function ControlledNodesPanel({
   };
 
   const renderInstallAction = (machine: MachineListItem, inMobileMenu: boolean) => {
-    const configuring = isRemoteDesktopConfiguringActive(
+    const configuring = isRemoteDesktopConfiguringDisplay(
       machine,
-      configuringPendingUntilByServerId[machine.serverId],
+      configuringTracking[machine.serverId],
     );
-    if (configuring) {
-      const label = t('remote_desktop.configuring');
-      return (
-        <button
-          type="button"
-          class="controlled-nodes-install-worker is-configuring"
-          disabled
-          aria-label={label}
-          title={label}
-        >
-          <span class="controlled-nodes-compact-label">{label}</span>
-        </button>
-      );
-    }
-    if (!canInstallRemoteDesktopWorker(machine)) return null;
+    if (configuring || !canInstallRemoteDesktopWorker(machine)) return null;
     const sudoRequired = Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY));
     const label = busyServerId === machine.serverId
       ? t('remote_desktop.installing')
@@ -1340,7 +1307,7 @@ export function ControlledNodesPanel({
       return role === 'participant' && machine.canRename === true ? renameAction : null;
     }
     const canShowLinuxManualFallback = canInstallRemoteDesktopWorker(machine)
-      && !isRemoteDesktopConfiguringActive(machine, configuringPendingUntilByServerId[machine.serverId])
+      && !isRemoteDesktopConfiguringDisplay(machine, configuringTracking[machine.serverId])
       && machine.os === 'linux'
       && !machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY);
     return (
@@ -1704,6 +1671,12 @@ export function ControlledNodesPanel({
                       class="controlled-nodes-remote-access-paused"
                       title={t('controlled_nodes.remote_access_paused_hint')}
                     >{t('controlled_nodes.remote_access_paused')}</span>
+                  )}
+                  {isRemoteDesktopConfiguringDisplay(m, configuringTracking[m.serverId]) && (
+                    <span
+                      class="controlled-nodes-rd-configuring"
+                      role="status"
+                    >{t('remote_desktop.configuring')}</span>
                   )}
                 </div>
                 <RemoteDesktopReadiness capabilities={m.capabilities} compact />

@@ -921,14 +921,14 @@ machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth(), async (c)
     || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
     return c.json({ error: 'node_offline' }, 503);
   }
-  if (configuring && !installable) {
-    return c.json({ ok: true, configuring: true }, 202);
-  }
   const bridge = WsBridge.get(serverId);
   const generation = bridge.daemonConnectionGeneration();
   const dispatchResult = bridge.tryInstallControlledNodeRemoteDesktopWorker(generation);
   if (dispatchResult === 'already_configuring') {
     return c.json({ ok: true, configuring: true }, 202);
+  }
+  if (dispatchResult === 'not_installable') {
+    return c.json({ error: 'remote_desktop_worker_not_installable' }, 409);
   }
   if (dispatchResult !== 'sent') {
     return c.json({ error: 'node_offline' }, 503);

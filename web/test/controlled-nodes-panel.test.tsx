@@ -3443,7 +3443,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     }
   });
 
-  it('renders disabled configuring state when node advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY and transitions to openable Remote Desktop when ready', async () => {
+  it('renders visible configuring status chip without install button when node advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY and opens Remote Desktop when ready', async () => {
     const baseMachine: MachineListItem = {
       serverId: 'srv-configuring',
       displayName: 'Datou Linux',
@@ -3459,16 +3459,16 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     machines = [baseMachine];
     const { container, rerender } = render(<ControlledNodesPanel />);
 
-    const configuringBtn = container.querySelector('.controlled-nodes-install-worker.is-configuring') as HTMLButtonElement | null;
-    expect(configuringBtn).not.toBeNull();
-    expect(configuringBtn?.disabled).toBe(true);
-    expect(configuringBtn?.textContent).toContain('remote_desktop.configuring');
+    const badge = container.querySelector('.controlled-nodes-rd-configuring') as HTMLElement | null;
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toContain('remote_desktop.configuring');
+    expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
     expect(container.querySelector('.controlled-nodes-remote-desktop')).toBeNull();
 
-    // Non-owner viewer must not see the configuring action button.
+    // Non-owner viewer must not see the configuring status chip.
     machines = [{ ...baseMachine, accessRole: 'viewer' }];
     rerender(<ControlledNodesPanel />);
-    expect(container.querySelector('.controlled-nodes-install-worker.is-configuring')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
 
     // Once Linux X11 v3 ready profile arrives (configuring cleared), Remote Desktop opens.
     machines = [{
@@ -3483,13 +3483,14 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       ],
     }];
     rerender(<ControlledNodesPanel />);
+    expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
     expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
     const rdBtnAfter = container.querySelector('.controlled-nodes-remote-desktop') as HTMLButtonElement | null;
     expect(rdBtnAfter).not.toBeNull();
     expect(rdBtnAfter?.disabled).toBe(false);
   });
 
-  it('keeps optimistic configuring state after clicking Enable remote control (202) across stale presence until ready or timeout expiry', async () => {
+  it('keeps optimistic configuring after 202 across stale/offline reads, consumes optimistic when CONFIGURING arrives, and reverts immediately on fast failure', async () => {
     vi.useFakeTimers();
     try {
       const installableMachine: MachineListItem = {
@@ -3520,13 +3521,20 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       });
       expect(installMachineRemoteDesktopWorker).toHaveBeenCalledWith('srv-opt-cfg');
 
-      // Even if refreshPresence immediately returned stale capabilities without configuring yet,
-      // the button must remain disabled in configuring state instead of snapping back.
-      const optBtn = container.querySelector('.controlled-nodes-install-worker.is-configuring') as HTMLButtonElement | null;
-      expect(optBtn).not.toBeNull();
-      expect(optBtn?.disabled).toBe(true);
-      expect(optBtn?.textContent).toContain('remote_desktop.configuring');
+      // Stale snapshot right after 202 (even if immediate presence refetch fails transiently) still renders
+      // the visible configuring chip & hides install button.
+      expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+      expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
       expect(container.querySelector('.controlled-nodes-install-manual-btn')).toBeNull();
+      expect(container.textContent).not.toContain('remote_desktop.install_failed');
+
+      refetch.mockRejectedValueOnce(new Error('transient presence error'));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+      expect(container.textContent).not.toContain('remote_desktop.install_failed');
+      refetch.mockResolvedValue(machines);
 
       // Fast poll runs while configuring.
       const callsBeforeFastPoll = refetch.mock.calls.length;
@@ -3535,34 +3543,36 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       });
       expect(refetch.mock.calls.length).toBeGreaterThan(callsBeforeFastPoll);
 
-      // If configuring never materializes within 20s, optimistic state expires cleanly back to installable.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(20_000);
-      });
+      // Once server confirms CONFIGURING and then fails back to INSTALLABLE inside 20s, optimistic grace is consumed immediately.
+      machines = [{ ...installableMachine, capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY] }];
+      rerender(<ControlledNodesPanel />);
+      expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+
+      machines = [installableMachine];
+      rerender(<ControlledNodesPanel />);
+      expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
       const revertedBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement | null;
       expect(revertedBtn).not.toBeNull();
       expect(revertedBtn?.disabled).toBe(false);
       expect(revertedBtn?.textContent).toContain('remote_desktop.install_worker');
 
-      // Clicking again clears optimistic immediately once ready capabilities arrive; unmount cleans timers.
+      // If unconfirmed 202 never sees CONFIGURING within 20s, it also expires cleanly.
       installMachineRemoteDesktopWorker.mockResolvedValueOnce(undefined);
       await act(async () => {
         fireEvent.click(revertedBtn!);
       });
-      machines = [{
-        ...installableMachine,
-        capabilities: [
-          REMOTE_DESKTOP_SESSION_CAPABILITY,
-          REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
-          REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11,
-          REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
-          REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
-          REMOTE_DESKTOP_INPUT_CAPABILITY,
-        ],
-      }];
-      rerender(<ControlledNodesPanel />);
-      expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
+      expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
+      expect(container.querySelector('.controlled-nodes-install-worker')).not.toBeNull();
 
+      // Fast poll stops cleanly when unmounted.
+      installMachineRemoteDesktopWorker.mockResolvedValueOnce(undefined);
+      await act(async () => {
+        fireEvent.click(container.querySelector('.controlled-nodes-install-worker')!);
+      });
       const callsAtUnmount = refetch.mock.calls.length;
       unmount();
       await act(async () => {

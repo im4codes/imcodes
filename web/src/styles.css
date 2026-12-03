@@ -6550,6 +6550,15 @@ html.native-ios-mac .chat-dl-btn {
   color: #fbbf24;
   font-weight: 700;
 }
+.controlled-nodes-machine-meta span.controlled-nodes-rd-configuring {
+  flex: 0 1 auto;
+  max-width: 100%;
+  white-space: normal;
+  border-color: rgb(245 179 74 / 55%);
+  background: linear-gradient(180deg, rgb(83 55 15 / 72%), rgb(48 31 10 / 72%));
+  color: #ffe7b0;
+  font-weight: 700;
+}
 .controlled-nodes-auto-unlock-form {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;

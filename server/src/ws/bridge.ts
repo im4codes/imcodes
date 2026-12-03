@@ -2397,12 +2397,15 @@ export class WsBridge {
   private lastHeartbeatReceivedAt = 0;
   private lastHeartbeatDbVersion: string | null = null;
   private lastHeartbeatDbGeneration: number | null = null;
+  private lastHeartbeatDbCapabilitiesGeneration: number | null = null;
   private lastHeartbeatDbStatus: 'online' | 'offline' | null = null;
+  private controlledNodeRuntimeArch: string | null = null;
 
   private resetHeartbeatDbPersistenceState(status: 'online' | 'offline' | null = null): void {
     this.lastHeartbeatDbWriteAt = 0;
     this.lastHeartbeatDbVersion = null;
     this.lastHeartbeatDbGeneration = null;
+    this.lastHeartbeatDbCapabilitiesGeneration = null;
     this.lastHeartbeatDbStatus = status;
     if (status === 'offline' || status === null) {
       this.lastHeartbeatReceivedAt = 0;
@@ -2423,40 +2426,58 @@ export class WsBridge {
     const normalizedVersion = typeof daemonVersion === 'string' ? daemonVersion : null;
     const now = Date.now();
     const force = options?.force === true;
+    const needsControlledCapabilitiesPersist = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.lastHeartbeatDbCapabilitiesGeneration !== connectionGeneration;
+    const controlledCapabilities = options?.controlledCapabilities
+      ?? (needsControlledCapabilitiesPersist ? [...this.controlledNodeCapabilities] : undefined);
+    const runtimeArch = options?.runtimeArch !== undefined
+      ? options.runtimeArch
+      : (needsControlledCapabilitiesPersist ? this.controlledNodeRuntimeArch : undefined);
     const isDue = force
       || this.lastHeartbeatDbStatus !== 'online'
       || this.lastHeartbeatDbGeneration !== connectionGeneration
       || this.lastHeartbeatDbVersion !== normalizedVersion
       || this.lastHeartbeatDbWriteAt <= 0
+      || needsControlledCapabilitiesPersist
       || (now - this.lastHeartbeatDbWriteAt) >= HEARTBEAT_DB_WRITE_INTERVAL_MS;
     if (!isDue) return;
 
     const prevWriteAt = this.lastHeartbeatDbWriteAt;
     const prevVersion = this.lastHeartbeatDbVersion;
     const prevGeneration = this.lastHeartbeatDbGeneration;
+    const prevCapabilitiesGeneration = this.lastHeartbeatDbCapabilitiesGeneration;
     const prevStatus = this.lastHeartbeatDbStatus;
 
     this.lastHeartbeatDbWriteAt = now;
     this.lastHeartbeatDbVersion = normalizedVersion;
     this.lastHeartbeatDbGeneration = connectionGeneration;
+    if (controlledCapabilities !== undefined) {
+      this.lastHeartbeatDbCapabilitiesGeneration = connectionGeneration;
+    }
     this.lastHeartbeatDbStatus = 'online';
 
-    const writePromise = options?.controlledCapabilities !== undefined || options?.runtimeArch !== undefined
+    const writePromise = controlledCapabilities !== undefined || runtimeArch !== undefined
       ? updateServerHeartbeat(
           db,
           this.serverId,
           normalizedVersion,
-          options?.controlledCapabilities,
-          options?.runtimeArch,
+          controlledCapabilities,
+          runtimeArch,
         )
       : updateServerHeartbeat(db, this.serverId, normalizedVersion);
 
     writePromise.catch((err) => {
-      if (this.daemonGeneration === connectionGeneration && this.lastHeartbeatDbWriteAt === now) {
-        this.lastHeartbeatDbWriteAt = prevWriteAt;
-        this.lastHeartbeatDbVersion = prevVersion;
-        this.lastHeartbeatDbGeneration = prevGeneration;
-        this.lastHeartbeatDbStatus = prevStatus;
+      if (this.daemonGeneration === connectionGeneration) {
+        if (this.lastHeartbeatDbWriteAt === now) {
+          this.lastHeartbeatDbWriteAt = prevWriteAt;
+          this.lastHeartbeatDbVersion = prevVersion;
+          this.lastHeartbeatDbGeneration = prevGeneration;
+          this.lastHeartbeatDbStatus = prevStatus;
+        }
+        if (controlledCapabilities !== undefined
+          && this.lastHeartbeatDbCapabilitiesGeneration === connectionGeneration) {
+          this.lastHeartbeatDbCapabilitiesGeneration = prevCapabilitiesGeneration;
+        }
       }
       logger.error({ err }, options?.logLabel ?? 'Failed to update heartbeat');
     });
@@ -6736,15 +6757,18 @@ export class WsBridge {
         onAuthenticated?.();
 
         this.lastHeartbeatReceivedAt = Date.now();
+        this.controlledNodeRuntimeArch = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+          && typeof msg.runtimeArch === 'string'
+          && isControlledNodeArch(msg.runtimeArch)
+          ? msg.runtimeArch
+          : null;
         this.persistHeartbeatIfDue(db, connectionGeneration, this.daemonVersion, {
           force: true,
           controlledCapabilities: this.daemonNodeRole === NODE_ROLE.CONTROLLED ? [...this.controlledNodeCapabilities] : undefined,
           // Validated before it is stored: this column is read by artifact
           // selection, and an unrecognised value is worse than the stale one
           // it would replace.
-          runtimeArch: typeof msg.runtimeArch === 'string' && isControlledNodeArch(msg.runtimeArch)
-            ? msg.runtimeArch
-            : null,
+          runtimeArch: this.controlledNodeRuntimeArch,
           logLabel: 'Failed to update heartbeat on auth',
         });
         const postAuthTasks: Array<Promise<void>> = [];
@@ -7517,6 +7541,7 @@ export class WsBridge {
         this.daemonP2pWorkflowCapabilities = null;
     this.pendingPreAuthDaemonHello = null;
         this.controlledNodeCapabilities.clear();
+        this.controlledNodeRuntimeArch = null;
         this.daemonControlledOs = null;
         this.daemonControlledArch = null;
         this.daemonControlledNodeId = null;
@@ -14841,7 +14866,9 @@ export class WsBridge {
   }
 
   /** Request same-version worker repair without queueing or replaying it. */
-  tryInstallControlledNodeRemoteDesktopWorker(expectedGeneration: number): 'sent' | 'already_configuring' | 'offline' | 'generation_changed' | 'send_failed' {
+  tryInstallControlledNodeRemoteDesktopWorker(
+    expectedGeneration: number,
+  ): 'sent' | 'already_configuring' | 'not_installable' | 'offline' | 'generation_changed' | 'send_failed' {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
     // Either platform's install offer. Checking only the Windows capability
@@ -14852,10 +14879,11 @@ export class WsBridge {
     if (!(this.hasDaemonCapability(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
       || this.hasDaemonCapability(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY))) {
       if (this.hasDaemonCapability(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)
-        && !this.hasDaemonCapability(REMOTE_DESKTOP_CAPABILITY)) {
+        && !this.hasDaemonCapability(REMOTE_DESKTOP_CAPABILITY)
+        && resolveRemoteDesktopSessionProfile([...this.controlledNodeCapabilities]) === null) {
         return 'already_configuring';
       }
-      return 'offline';
+      return 'not_installable';
     }
     try {
       this.daemonWs.send(JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));

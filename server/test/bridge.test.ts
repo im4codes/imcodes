@@ -838,6 +838,62 @@ describe('WsBridge', () => {
       );
       expect(result).toBe('already_configuring');
       expect(ws.sentStrings.length).toBe(beforeCount);
+
+      // Once live connection transitions to ready (not_installable), tryInstall returns 'not_installable'.
+      const readyWs = new MockWs();
+      bridge.handleDaemonConnection(
+        readyWs as never,
+        makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_WIN),
+        {} as never,
+      );
+      readyWs.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      }));
+      await flushAsync();
+      expect(bridge.tryInstallControlledNodeRemoteDesktopWorker(
+        bridge.daemonConnectionGeneration(),
+      )).toBe('not_installable');
+    });
+
+    it('backfills controlledCapabilities on the next throttled heartbeat after a single auth heartbeat DB write failure', async () => {
+      const baseDb = makeDb('valid-hash', 'controlled', CONTROLLED_NODE_OS_LINUX);
+      let updateCalls = 0;
+      const recordedCapabilityWrites: unknown[] = [];
+      const db = {
+        ...baseDb,
+        execute: async (sql: string, params?: unknown[]) => {
+          if (sql.includes('UPDATE servers') && sql.includes('controlled_capabilities')) {
+            updateCalls += 1;
+            if (updateCalls === 1) {
+              throw new Error('transient db write failure');
+            }
+            recordedCapabilityWrites.push(params);
+          }
+          return { changes: 1 };
+        },
+      } as unknown as import('../src/db/client.js').Database;
+
+      const bridge = WsBridge.get(serverId);
+      const ws = new MockWs();
+      bridge.handleDaemonConnection(ws as never, db, {} as never);
+      ws.emit('message', JSON.stringify({
+        type: 'auth',
+        serverId,
+        token: 'my-token',
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+      }));
+      await flushAsync();
+      expect(updateCalls).toBe(1);
+      expect(recordedCapabilityWrites).toHaveLength(0);
+
+      // Subsequent plain heartbeat without capabilities must backfill the current generation's capabilities.
+      ws.emit('message', JSON.stringify({ type: 'heartbeat', seq: 1 }));
+      await flushAsync();
+      expect(updateCalls).toBe(2);
+      expect(recordedCapabilityWrites).toHaveLength(1);
     });
 
     it('sends an exact generation-bound independent worker refresh request', async () => {

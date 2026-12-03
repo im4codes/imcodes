@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { Hono } from 'hono';
 import { randomBytes, createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,6 +43,7 @@ import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_ERROR } from '../../shared/controlled-node-auto-unlock.js';
 import {
   REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
+  REMOTE_DESKTOP_INSTALL_MSG,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
 } from '../../shared/remote-desktop-install.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from '../../shared/controlled-node-worker-refresh.js';
@@ -343,19 +345,44 @@ describe('remote desktop worker quick install', () => {
       expect(install).toHaveBeenCalledWith(bridge.daemonConnectionGeneration());
 
       // Concurrent click while node already advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY
-      // returns idempotent 202 { ok: true, configuring: true } instead of 409.
+      // returns idempotent 202 { ok: true, configuring: true } ONLY when the live connection agrees.
       await db.execute(
         'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
         [controlledId, JSON.stringify([REMOTE_DESKTOP_CONFIGURING_CAPABILITY])],
       );
+      install.mockReturnValueOnce('already_configuring');
       const configuringResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
         method: 'POST', headers,
       });
       expect(configuringResp.status).toBe(202);
       expect(await configuringResp.json()).toEqual({ ok: true, configuring: true });
-      expect(install).toHaveBeenCalledTimes(1);
+      expect(install).toHaveBeenCalledTimes(2);
 
-      // Bridge live generation flip to configuring (race between DB snapshot & WS auth) also returns 202.
+      // Reverse race 1: DB snapshot still says configuring, but live connection already reverted to installable.
+      install.mockReturnValueOnce('sent');
+      const revertedToInstallableResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(revertedToInstallableResp.status).toBe(202);
+      expect(await revertedToInstallableResp.json()).toEqual({ ok: true });
+
+      // Reverse race 2: DB snapshot still says configuring, but live connection is offline -> 503 (never masked as 202).
+      install.mockReturnValueOnce('offline');
+      const offlineBridgeResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(offlineBridgeResp.status).toBe(503);
+      expect(await offlineBridgeResp.json()).toEqual({ error: 'node_offline' });
+
+      // Reverse race 3: DB snapshot still says configuring, but live connection already finished/is not installable -> 409.
+      install.mockReturnValueOnce('not_installable');
+      const finishedBridgeResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(finishedBridgeResp.status).toBe(409);
+      expect(await finishedBridgeResp.json()).toEqual({ error: 'remote_desktop_worker_not_installable' });
+
+      // Bridge live generation flip to configuring (DB snapshot still installable) also returns 202.
       await db.execute(
         'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
         [controlledId, JSON.stringify([REMOTE_DESKTOP_INSTALLABLE_CAPABILITY])],
@@ -366,7 +393,7 @@ describe('remote desktop worker quick install', () => {
       });
       expect(raceResp.status).toBe(202);
       expect(await raceResp.json()).toEqual({ ok: true, configuring: true });
-      expect(install).toHaveBeenCalledTimes(2);
+      expect(install).toHaveBeenCalledTimes(6);
 
       const denied = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
         method: 'POST',
@@ -384,7 +411,7 @@ describe('remote desktop worker quick install', () => {
         method: 'POST', headers,
       });
       expect(unsupported.status).toBe(409);
-      expect(install).toHaveBeenCalledTimes(2);
+      expect(install).toHaveBeenCalledTimes(6);
 
       await db.execute(
         'UPDATE servers SET controlled_capabilities = $2, daemon_version = $3 WHERE id = $1',
@@ -395,7 +422,7 @@ describe('remote desktop worker quick install', () => {
       });
       expect(updating.status).toBe(409);
       expect(await updating.json()).toEqual({ error: 'node_update_pending' });
-      expect(install).toHaveBeenCalledTimes(2);
+      expect(install).toHaveBeenCalledTimes(6);
     } finally {
       install.mockRestore();
       if (originalAppVersion === undefined) delete process.env.APP_VERSION;
@@ -502,6 +529,113 @@ describe('remote desktop worker quick install', () => {
       expect(refresh).toHaveBeenCalledTimes(1);
     } finally {
       refresh.mockRestore();
+    }
+  });
+
+  it('backfills DB capabilities from stale configuring on next heartbeat after a single auth write failure and ignores stale configuring on POST', async () => {
+    const originalAppVersion = process.env.APP_VERSION;
+    process.env.APP_VERSION = '2026.8.4000-dev.1';
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const owner = await fullCredential(userId);
+    const controlledId = `ctl_${hex(8)}`;
+    const nodeToken = hex(16);
+    const now = Date.now();
+    await db.execute(
+      `INSERT INTO servers
+         (id, user_id, name, token_hash, status, last_heartbeat_at, created_at,
+          node_role, exec_enabled, ref_name, display_name, os, daemon_version, controlled_capabilities, node_id)
+       VALUES ($1,$2,'controlled',$3,'online',$4,$4,$5,true,'ctl-ref','Ctl box','linux','2026.8.4000-dev.1',$6,$7)`,
+      [controlledId, userId, sha256(nodeToken), now, NODE_ROLE.CONTROLLED,
+        JSON.stringify([REMOTE_DESKTOP_CONFIGURING_CAPABILITY]), generateControlledNodeId()],
+    );
+
+    const bridge = WsBridge.get(controlledId);
+    const ws = new EventEmitter() as EventEmitter & {
+      readyState: number;
+      sentStrings: string[];
+      send(data: string): void;
+      close(): void;
+      terminate(): void;
+    };
+    ws.readyState = 1; // WebSocket.OPEN
+    ws.sentStrings = [];
+    ws.send = (data: string) => {
+      ws.sentStrings.push(data);
+    };
+    ws.close = () => {
+      ws.readyState = 3;
+      ws.emit('close');
+    };
+    ws.terminate = () => ws.close();
+
+    let capUpdateAttempts = 0;
+    const flakyDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === 'execute') {
+          return async (sql: string, params?: unknown[]) => {
+            if (sql.includes('UPDATE servers') && sql.includes('controlled_capabilities')) {
+              capUpdateAttempts += 1;
+              if (capUpdateAttempts === 1) {
+                throw new Error('simulated single auth capability write failure');
+              }
+            }
+            return target.execute(sql, params);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    }) as Database;
+
+    bridge.handleDaemonConnection(ws as never, flakyDb, {} as never);
+    try {
+      ws.emit('message', Buffer.from(JSON.stringify({
+        type: 'auth',
+        serverId: controlledId,
+        token: nodeToken,
+        daemonVersion: '2026.8.4000-dev.1',
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+      })));
+      await new Promise((r) => setTimeout(r, 150));
+      expect(capUpdateAttempts).toBe(1);
+
+      // Stale DB still holds configuring after the failed auth write.
+      const beforeHb = await db.queryOne<{ controlled_capabilities: string | string[] }>(
+        'SELECT controlled_capabilities FROM servers WHERE id = $1',
+        [controlledId],
+      );
+      const beforeCaps = typeof beforeHb?.controlled_capabilities === 'string'
+        ? JSON.parse(beforeHb.controlled_capabilities)
+        : beforeHb?.controlled_capabilities;
+      expect(beforeCaps).toEqual([REMOTE_DESKTOP_CONFIGURING_CAPABILITY]);
+
+      // Route must NOT return configuring 202 from stale DB — live bridge dispatches retry install ('sent').
+      const headers = { authorization: `Bearer ${owner.accountToken}` };
+      const retryResp = await app.request(`/api/machines/${controlledId}/remote-desktop-worker`, {
+        method: 'POST', headers,
+      });
+      expect(retryResp.status).toBe(202);
+      expect(await retryResp.json()).toEqual({ ok: true });
+      expect(ws.sentStrings.some((s) => JSON.parse(s).type === REMOTE_DESKTOP_INSTALL_MSG.REQUEST)).toBe(true);
+
+      // Plain heartbeat (no capabilities field) backfills Postgres controlled_capabilities to INSTALLABLE.
+      ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', seq: 1 })));
+      await new Promise((r) => setTimeout(r, 150));
+      expect(capUpdateAttempts).toBe(2);
+
+      const afterHb = await db.queryOne<{ controlled_capabilities: string | string[] }>(
+        'SELECT controlled_capabilities FROM servers WHERE id = $1',
+        [controlledId],
+      );
+      const afterCaps = typeof afterHb?.controlled_capabilities === 'string'
+        ? JSON.parse(afterHb.controlled_capabilities)
+        : afterHb?.controlled_capabilities;
+      expect(afterCaps).toEqual([REMOTE_DESKTOP_INSTALLABLE_CAPABILITY]);
+    } finally {
+      ws.close();
+      if (originalAppVersion === undefined) delete process.env.APP_VERSION;
+      else process.env.APP_VERSION = originalAppVersion;
     }
   });
 });
