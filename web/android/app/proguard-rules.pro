@@ -25,6 +25,9 @@
 -keep class com.im.codes.AndroidApkUpdaterPlugin { *; }
 -keep class com.im.codes.ApkUpdateVerifier { *; }
 -keep class com.im.codes.ApkUpdateVerifier$* { *; }
+-keep class com.im.codes.LocalTcpTunnelPlugin { *; }
+-keep class com.im.codes.LocalTcpTunnelSession { *; }
+-keep class com.im.codes.LocalTcpTunnelSession$* { *; }
 
 # If you keep the line number information, uncomment this to
 # hide the original source file name.

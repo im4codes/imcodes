@@ -37,17 +37,38 @@ function readCapacitorRuntime(): CapacitorWithPlugins | null {
   return (globalThis as { Capacitor?: CapacitorWithPlugins }).Capacitor ?? null;
 }
 
+function wrapCapacitorPlugin(raw: LocalTcpTunnelPlugin): LocalTcpTunnelPlugin {
+  // Wrap Capacitor's Proxy so returning it from an async helper does not probe `.then()`
+  // as a native method, and never probe catch-all Proxy methods like `subscribeClosed`.
+  const wrapped: LocalTcpTunnelPlugin = {
+    open: (options) => raw.open(options),
+    close: (options) => raw.close(options),
+  };
+  if (typeof raw.closeAll === 'function') {
+    wrapped.closeAll = () => raw.closeAll!();
+  }
+  if ('navigate' in raw && typeof raw.navigate === 'function') {
+    wrapped.navigate = (options) => raw.navigate!(options);
+  }
+  if (typeof raw.addListener === 'function') {
+    wrapped.addListener = (eventName, listener) => raw.addListener!(eventName, listener);
+  } else if ('subscribeClosed' in raw && typeof raw.subscribeClosed === 'function') {
+    wrapped.subscribeClosed = (listener) => raw.subscribeClosed!(listener);
+  }
+  return wrapped;
+}
+
 async function resolveCapacitorPlugin(): Promise<LocalTcpTunnelPlugin | null> {
   if (!isNative()) return null;
   const cap = readCapacitorRuntime();
   const direct = cap?.Plugins?.LocalTcpTunnel;
   if (direct && typeof direct.open === 'function' && typeof direct.close === 'function') {
-    return direct;
+    return wrapCapacitorPlugin(direct);
   }
   if (cap?.isPluginAvailable?.('LocalTcpTunnel')) {
     try {
       const { registerPlugin } = await import('@capacitor/core');
-      return registerPlugin<LocalTcpTunnelPlugin>('LocalTcpTunnel');
+      return wrapCapacitorPlugin(registerPlugin<LocalTcpTunnelPlugin>('LocalTcpTunnel'));
     } catch {
       return null;
     }
@@ -164,11 +185,6 @@ export function subscribeLocalTcpTunnelClosed(
   if (isNative()) {
     void resolveCapacitorPlugin().then(async (plugin) => {
       if (disposed || !plugin) return;
-      if (typeof plugin.subscribeClosed === 'function') {
-        capUnsub = plugin.subscribeClosed(listener);
-        if (disposed) capUnsub();
-        return;
-      }
       if (typeof plugin.addListener === 'function') {
         const handle = await plugin.addListener('tunnelClosed', listener);
         if (disposed) {
@@ -176,8 +192,13 @@ export function subscribeLocalTcpTunnelClosed(
         } else {
           capHandle = handle;
         }
+        return;
       }
-    });
+      if (typeof plugin.subscribeClosed === 'function') {
+        capUnsub = plugin.subscribeClosed(listener);
+        if (disposed) capUnsub();
+      }
+    }).catch(() => {});
   }
 
   return () => {

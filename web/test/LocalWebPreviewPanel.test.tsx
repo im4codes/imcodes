@@ -167,6 +167,17 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
 
     const capOpen = vi.fn(async () => ({ tunnelId: 'cap-tun-1', localPort: 51234 }));
     const capClose = vi.fn(async () => {});
+    const removeListenerMock = vi.fn(async () => {});
+    const tunnelClosedListeners = new Set<(ev: { tunnelId: string; reason?: string }) => void>();
+    const addListenerMock = vi.fn(async (eventName: string, fn: (ev: { tunnelId: string; reason?: string }) => void) => {
+      if (eventName === 'tunnelClosed') tunnelClosedListeners.add(fn);
+      return {
+        remove: async () => {
+          tunnelClosedListeners.delete(fn);
+          await removeListenerMock();
+        },
+      };
+    });
     (globalThis as { Capacitor?: unknown }).Capacitor = {
       isNativePlatform: () => true,
       getPlatform: () => 'ios',
@@ -175,6 +186,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
         LocalTcpTunnel: {
           open: capOpen,
           close: capClose,
+          addListener: addListenerMock,
         },
       },
     };
@@ -188,13 +200,96 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
 
     await waitFor(() => {
       expect(capOpen).toHaveBeenCalledTimes(1);
+      expect(addListenerMock).toHaveBeenCalledWith('tunnelClosed', expect.any(Function));
     });
     const iframe = container.querySelector('iframe') as HTMLIFrameElement;
     expect(iframe.src).toBe('http://127.0.0.1:51234/');
 
+    // Native plugin tunnelClosed event clears iframe and shows error state
+    await act(async () => {
+      for (const fn of tunnelClosedListeners) fn({ tunnelId: 'cap-tun-1', reason: 'tunnel_ws_closed' });
+    });
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.textContent).toContain('localWebPreview.openFailed');
+
     unmount();
     await waitFor(() => {
-      expect(capClose).toHaveBeenCalledWith({ tunnelId: 'cap-tun-1' });
+      expect(removeListenerMock).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('supports Capacitor registerPlugin resolution when Plugins.LocalTcpTunnel is not pre-populated (Android/iOS native bridge)', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          ticket: 't-cap-2',
+          serverId: 'srv-3',
+          port: 4000,
+          wsPath: '/api/server/srv-3/tcp-tunnel',
+          expiresAt: Date.now() + 60_000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const capOpen = vi.fn(async () => ({ tunnelId: 'cap-tun-android', localPort: 52345 }));
+    const capClose = vi.fn(async () => {});
+    const removeListenerMock = vi.fn(async () => {});
+    const addListenerMock = vi.fn(async () => ({ remove: removeListenerMock }));
+    const forbiddenProxyTraps: string[] = [];
+
+    // Emulate Capacitor 8's Proxy returned by registerPlugin() where any arbitrary property access
+    // (including `.then` or `.subscribeClosed`) synthesizes a native method wrapper function.
+    const capProxy = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          if (prop === 'open') return capOpen;
+          if (prop === 'close') return capClose;
+          if (prop === 'closeAll') return vi.fn(async () => ({ closed: true }));
+          if (prop === 'addListener') return addListenerMock;
+          return (..._args: unknown[]) => {
+            forbiddenProxyTraps.push(String(prop));
+            return Promise.reject(new Error(`Unexpected native method call: ${String(prop)}`));
+          };
+        },
+      },
+    );
+
+    vi.doMock('@capacitor/core', () => ({
+      registerPlugin: vi.fn(() => capProxy),
+    }));
+
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: (name: string) => name === 'LocalTcpTunnel',
+      Plugins: {},
+    };
+
+    const { configure } = await import('../src/api.js');
+    configure('https://app.im.codes');
+    const { LocalWebPreviewPanel } = await import('../src/components/LocalWebPreviewPanel.js');
+    const { container, unmount } = render(
+      h(LocalWebPreviewPanel as never, { serverId: 'srv-3', port: 4000, path: '/dash' }),
+    );
+
+    await waitFor(() => {
+      expect(capOpen).toHaveBeenCalledTimes(1);
+      expect(addListenerMock).toHaveBeenCalledWith('tunnelClosed', expect.any(Function));
+    });
+    expect(forbiddenProxyTraps).toEqual([]);
+    const iframe = container.querySelector('iframe') as HTMLIFrameElement;
+    expect(iframe.src).toBe('http://127.0.0.1:52345/dash');
+
+    unmount();
+    await waitFor(() => {
+      expect(capClose).toHaveBeenCalledWith({ tunnelId: 'cap-tun-android' });
+      expect(removeListenerMock).toHaveBeenCalledTimes(1);
+    });
+    expect(forbiddenProxyTraps).toEqual([]);
+    vi.doUnmock('@capacitor/core');
   });
 });

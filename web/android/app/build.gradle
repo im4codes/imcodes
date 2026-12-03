@@ -109,6 +109,7 @@ dependencies {
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')
     implementation "androidx.browser:browser:1.8.0"
+    implementation "com.squareup.okhttp3:okhttp:4.12.0"
 
 
 }
