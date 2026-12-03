@@ -1351,7 +1351,7 @@ describe('Pair pause during asynchronous pre-provider assembly', () => {
     try {
       searchLocalMemorySemanticMock.mockClear();
       const unixPathMsg = '/www/ztx-new/secrets/admin-credentials.json 下载到本机';
-      runtime.send(unixPathMsg, 'unix-path-recall-1', 'Extra turn guidance');
+      runtime.send(unixPathMsg, 'unix-path-recall-1');
       await waitForProviderSend(provider);
       expect(searchLocalMemorySemanticMock).toHaveBeenCalledTimes(1);
       expect(provider.send).toHaveBeenNthCalledWith(
@@ -1359,13 +1359,12 @@ describe('Pair pause during asynchronous pre-provider assembly', () => {
         'provider-session-1',
         expect.objectContaining({
           userMessage: unixPathMsg,
-          systemPrompt: expect.stringContaining('Custom Brain system prompt'),
+          sessionSystemText: expect.stringContaining('Custom Brain system prompt'),
           memoryRecall: expect.objectContaining({
             items: [expect.objectContaining({ id: 'unix-path-hit' })],
           }),
         }),
       );
-      expect((provider.send as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]?.systemPrompt).toContain('Extra turn guidance');
       onCompleteCb?.('provider-session-1', {
         id: 'resp-1',
         sessionId: 'provider-session-1',
@@ -1377,17 +1376,15 @@ describe('Pair pause during asynchronous pre-provider assembly', () => {
       });
 
       searchLocalMemorySemanticMock.mockClear();
-      runtime.send('/help', 'ctrl-help-1', 'Extra turn guidance');
+      runtime.send('/help', 'ctrl-help-1');
       await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
       expect(searchLocalMemorySemanticMock).not.toHaveBeenCalled();
-      expect(provider.send).toHaveBeenNthCalledWith(
-        2,
-        'provider-session-1',
-        expect.objectContaining({
-          userMessage: '/help',
-          assembledMessage: '/help',
-        }),
-      );
+      const secondPayload = (provider.send as ReturnType<typeof vi.fn>).mock.calls[1]?.[1];
+      expect(secondPayload).toMatchObject({
+        userMessage: '/help',
+        assembledMessage: '/help',
+      });
+      expect(secondPayload?.memoryRecall).toBeUndefined();
     } finally {
       await runtime.kill();
     }
