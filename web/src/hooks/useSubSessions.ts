@@ -30,6 +30,7 @@ import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, getSessionRuntimeType, isTransportSessi
 import { getAutoSessionLabelPrefix } from '../agent-display.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '@shared/cc-presets.js';
 import {
   parseSupervisionHeartbeatSnapshot,
   type SupervisionHeartbeatSnapshot,
@@ -606,7 +607,7 @@ export function useSubSessions(
       }
 
       if (msg.type === 'session.error') {
-        const m = msg as { id?: unknown; session?: unknown; sessionName?: unknown; message?: unknown };
+        const m = msg as { id?: unknown; session?: unknown; sessionName?: unknown; message?: unknown; errorCode?: unknown };
         const rawSession = typeof m.sessionName === 'string' && m.sessionName
           ? m.sessionName
           : (typeof m.session === 'string' && m.session ? m.session : '');
@@ -614,6 +615,7 @@ export function useSubSessions(
           ? m.id
           : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
         const messageText = typeof m.message === 'string' ? m.message : '';
+        const errorCode = typeof m.errorCode === 'string' ? m.errorCode : '';
         const activeServer = serverIdRef.current;
         const pendingSet = getPendingIncognitoSet(activeServer);
         const isIncognitoUnsupported = messageText === SESSION_INCOGNITO_UNSUPPORTED;
@@ -622,6 +624,10 @@ export function useSubSessions(
           pendingSet?.delete(errId);
           forgetIncognitoTimelineSessions(activeServer, rawSession || toSessionName(errId));
           setSubSessions((prev) => prev.filter((s) => s.id !== errId));
+        } else if (errId && errorCode === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE) {
+          setSubSessions((prev) => prev.map((s) => (
+            s.id === errId && s.state === 'starting' ? { ...s, state: 'error' } : s
+          )));
         } else if (!errId && isPendingIncognitoError && pendingSet && pendingSet.size > 0) {
           const rollbackIds = new Set(pendingSet);
           pendingSet.clear();

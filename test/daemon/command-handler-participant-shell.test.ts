@@ -1,4 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CodexUnsupportedPresetProtocolError, savePresets } from '../../src/daemon/cc-presets.js';
+import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '../../shared/cc-presets.js';
 
 const {
   startProjectMock,
@@ -344,5 +349,107 @@ describe('command-handler participant shell/script execution', () => {
     expect(blockedRes).toBe('aborted');
     expect(scheduleCatchupMock).not.toHaveBeenCalled();
     expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects chat-protocol ccPreset in subsession.start with structured CODEX_UNSUPPORTED_PRESET_PROTOCOL session.error (pre-check and launch catch)', async () => {
+    const tempHome = await mkdtemp(join(tmpdir(), 'imcodes-substart-preset-'));
+    try {
+      vi.stubEnv('IMCODES_HOME', tempHome);
+      await savePresets([
+        {
+          name: 'ChatOnly',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: {
+            OPENAI_BASE_URL: 'https://api.example.com/v1',
+            OPENAI_API_KEY: 'sk-test-chat',
+          },
+        },
+      ]);
+
+      // 1a. Non-incognito pre-check rejects before creating runtime and emits structured session.error
+      handleWebCommand({
+        type: 'subsession.start',
+        id: 'chat_precheck',
+        sessionType: 'codex-sdk',
+        cwd: '/tmp/proj',
+        parentSession: 'deck_proj_brain',
+        ccPreset: 'ChatOnly',
+      }, serverLink as any);
+      await vi.waitFor(() => {
+        expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'session.error',
+          id: 'chat_precheck',
+          session: 'deck_sub_chat_precheck',
+          sessionName: 'deck_sub_chat_precheck',
+          project: 'deck_proj_brain',
+          errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        }));
+      });
+      expect(launchTransportSessionMock).not.toHaveBeenCalled();
+      expect(startSubSessionMock).not.toHaveBeenCalled();
+
+      // 1b. Incognito pre-check also sends subsession.closed and preserves incognito flag
+      serverLink.send.mockClear();
+      handleWebCommand({
+        type: 'subsession.start',
+        id: 'chat_precheck_inc',
+        sessionType: 'codex-sdk',
+        cwd: '/tmp/proj',
+        parentSession: 'deck_proj_brain',
+        ccPreset: 'ChatOnly',
+        incognito: true,
+      }, serverLink as any);
+      await vi.waitFor(() => {
+        expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'session.error',
+          id: 'chat_precheck_inc',
+          sessionName: 'deck_sub_chat_precheck_inc',
+          project: 'deck_proj_brain',
+          incognito: true,
+          errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        }));
+        expect(serverLink.send).toHaveBeenCalledWith({
+          type: 'subsession.closed',
+          id: 'chat_precheck_inc',
+          sessionName: 'deck_sub_chat_precheck_inc',
+          incognito: true,
+        });
+      });
+      expect(launchTransportSessionMock).not.toHaveBeenCalled();
+
+      // 2. Fallback: if launchTransportSession itself throws CodexUnsupportedPresetProtocolError,
+      // command-handler still emits structured session.error with errorCode alongside session.state error.
+      serverLink.send.mockClear();
+      timelineEmitMock.mockClear();
+      launchTransportSessionMock.mockRejectedValueOnce(new CodexUnsupportedPresetProtocolError('ChatLaunch'));
+      handleWebCommand({
+        type: 'subsession.start',
+        id: 'chat_launch',
+        sessionType: 'codex-sdk',
+        cwd: '/tmp/proj',
+        parentSession: 'deck_proj_brain',
+      }, serverLink as any);
+      await vi.waitFor(() => {
+        expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'session.error',
+          id: 'chat_launch',
+          session: 'deck_sub_chat_launch',
+          sessionName: 'deck_sub_chat_launch',
+          project: 'deck_proj_brain',
+          errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        }));
+        expect(timelineEmitMock).toHaveBeenCalledWith(
+          'deck_sub_chat_launch',
+          'session.state',
+          expect.objectContaining({ state: 'error' }),
+          expect.any(Object),
+        );
+      });
+    } finally {
+      await savePresets([]).catch(() => {});
+      vi.unstubAllEnvs();
+      await rm(tempHome, { recursive: true, force: true });
+    }
   });
 });

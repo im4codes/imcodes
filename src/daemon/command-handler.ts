@@ -9128,6 +9128,40 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
     return;
   }
 
+  const emitSubSessionStartError = (err: unknown): void => {
+    const message = describeTransportSendError(err);
+    const errorCode = extractErrorCode(err);
+    try {
+      serverLink.send({
+        type: 'session.error',
+        project: parentSession ?? sessionName,
+        id,
+        session: sessionName,
+        sessionName,
+        message,
+        ...(errorCode ? { errorCode } : {}),
+        ...(incognito ? { incognito: true } : {}),
+      });
+    } catch { /* ignore */ }
+  };
+
+  if (ccPreset && (type === 'codex' || type === 'codex-sdk')) {
+    const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
+    const { CodexUnsupportedPresetProtocolError, getPreset } = await import('./cc-presets.js');
+    const preset = await getPreset(ccPreset);
+    if (preset && !isCodexCompatibleCcPreset(preset)) {
+      const rejection = new CodexUnsupportedPresetProtocolError(preset.name);
+      logger.warn({ id, type, ccPreset, parentSession }, 'subsession.start rejected: Codex does not support OpenAI Compatible (/chat/completions) preset');
+      emitSubSessionStartError(rejection);
+      if (incognito) {
+        try {
+          serverLink.send({ type: 'subsession.closed', id, sessionName, incognito: true });
+        } catch { /* ignore */ }
+      }
+      return;
+    }
+  }
+
   // Transport-backed providers: launch without tmux.
   if (isTransportAgent(type)) {
     const label = typeof cmd.label === 'string' && cmd.label.trim() ? cmd.label.trim() : undefined;
@@ -9174,7 +9208,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
       } catch (e: unknown) {
         logger.error({ err: e, id, type }, 'subsession.start failed (transport)');
         const now = Date.now();
-        const errMsg = e instanceof Error ? e.message : String(e);
+        const errMsg = describeTransportSendError(e);
         const existing = getSession(sessionName);
         const errorRecord: SessionRecord = {
           name: sessionName,
@@ -9207,6 +9241,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
           { state: 'error', error: errMsg },
           { source: 'daemon', confidence: 'high' },
         );
+        emitSubSessionStartError(e);
       }
     });
     return;
@@ -9233,18 +9268,7 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
     } catch { /* not connected */ }
   } catch (e: unknown) {
     logger.error({ err: e, id }, 'subsession.start failed');
-    const message = describeTransportSendError(e);
-    const errorCode = extractErrorCode(e);
-    try {
-      serverLink.send({
-        type: 'session.error',
-        project: parentSession ?? sessionName,
-        session: sessionName,
-        sessionName,
-        message,
-        ...(errorCode ? { errorCode } : {}),
-      });
-    } catch { /* ignore */ }
+    emitSubSessionStartError(e);
   }
 }
 

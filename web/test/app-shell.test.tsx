@@ -18333,4 +18333,61 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
     }
   }, 15000);
+
+  it('shows localized error toast for CODEX_UNSUPPORTED_PRESET_PROTOCOL session.error and keeps incognito session out of watch projection', async () => {
+    const { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } = await import('@shared/cc-presets.js');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    const { watchProjectionStore } = await import('../src/watch-projection.js');
+    const view = render(<App />);
+
+    expect(await screen.findByText('session-tabs')).toBeTruthy();
+    const ws = await getActiveWsClient();
+
+    vi.mocked(watchProjectionStore.pushDurableEvent).mockClear();
+    await act(async () => {
+      ws.emit({
+        type: 'session.error',
+        id: 'sub-stale-chat',
+        session: 'deck_sub_sub-stale-chat',
+        sessionName: 'deck_sub_sub-stale-chat',
+        project: 'deck_alpha_brain',
+        errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        message: 'Raw English fallback text',
+      });
+    });
+
+    await waitFor(() => {
+      const errToast = view.container.querySelector('.toast.toast-error');
+      expect(errToast?.textContent).toContain('ccPreset.codexChatIncompatible');
+    });
+    expect(vi.mocked(watchProjectionStore.pushDurableEvent)).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'session.error',
+      project: 'deck_alpha_brain',
+      message: 'ccPreset.codexChatIncompatible',
+    }));
+
+    vi.mocked(watchProjectionStore.pushDurableEvent).mockClear();
+    await act(async () => {
+      ws.emit({
+        type: 'session.error',
+        id: 'sub-stale-incog',
+        session: 'deck_sub_sub-stale-incog',
+        sessionName: 'deck_sub_sub-stale-incog',
+        project: 'deck_alpha_brain',
+        incognito: true,
+        errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        message: 'Raw English fallback text',
+      });
+    });
+
+    await waitFor(() => {
+      const errToasts = Array.from(view.container.querySelectorAll('.toast.toast-error'));
+      expect(errToasts.some((el) => el.textContent?.includes('ccPreset.codexChatIncompatible'))).toBe(true);
+    });
+    expect(vi.mocked(watchProjectionStore.pushDurableEvent)).not.toHaveBeenCalled();
+  }, 15000);
 });

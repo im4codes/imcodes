@@ -1,5 +1,6 @@
 import { R2RelayToggle } from './components/R2RelayToggle.js';
 import { isPresetCompatibleCrossSdkSwitch } from './components/quick-sdk-model.js';
+import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '@shared/cc-presets.js';
 import {
   encodeVoiceHotwordProjectKey,
   registerOpenVoiceHotwordsSettingsHandler,
@@ -8020,11 +8021,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           : (typeof msg.session === 'string' && msg.session
             ? msg.session
             : (typeof msg.id === 'string' && msg.id ? `deck_sub_${msg.id}` : ''));
+        if (msg.errorCode === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE) {
+          const id = Date.now() + Math.random();
+          setToasts((prev) => [...prev, {
+            id,
+            sessionName: errTargetSession,
+            project: msg.project ?? '',
+            kind: 'error',
+            title: trans('ccPreset.codexChatIncompatible'),
+          }]);
+          setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 8000);
+        }
         if (!isIncognitoSession(msg) && !(errTargetSession && isIncognitoTimelineSession(selectedServerId, errTargetSession))) {
           void watchProjectionStore.pushDurableEvent({
             type: 'session.error',
             project: msg.project ?? '',
-            message: msg.errorCode === 'CODEX_UNSUPPORTED_PRESET_PROTOCOL'
+            message: msg.errorCode === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE
               ? trans('ccPreset.codexChatIncompatible')
               : msg.message,
           });
