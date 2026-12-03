@@ -720,7 +720,9 @@
     "tts_stop": "停止朗讀",
     "tts_autoread_on": "開啟自動播報新回覆",
     "tts_autoread_off": "關閉自動播報並停止朗讀",
-    "tts_settings": "語音設定"
+    "tts_settings": "語音設定",
+    "tool_activity_nondev_running": "正在呼叫工具（已觸發 {{count}} 個）",
+    "tool_activity_nondev_done": "已呼叫 {{count}} 個工具"
   },
   "session": {
     "incognito": "無痕會話",
@@ -1106,7 +1108,8 @@
       "defaultsLoadFailed": "全域監督預設設定載入失敗，請重新整理後再儲存執行池修改。",
       "brainOnly": "只有 Brain 工作階段可以開啟自動監督或自動稽核。",
       "quickTitle": "自動模式",
-      "settingsTitle": "監督與審計設定"
+      "settingsTitle": "監督與審計設定",
+      "no_logged_in_provider": "尚未登入任何 AI 提供商。請先登入至少一個 AI 提供商後再啟用背景協同。"
     },
     "approval": {
       "pending": "需要核准",
@@ -6340,5 +6343,15 @@
     "cancel": "取消",
     "later": "稍後",
     "dismiss": "關閉"
+  },
+  "non_dev_mode": {
+    "toggle_label": "非開發者",
+    "toggle_aria": "切換全域非開發者模式",
+    "toggle_on_hint": "切換到全域非開發者模式（跨工作階段隱藏工程控制項與程式碼細節）",
+    "toggle_off_hint": "目前為全域非開發者模式（點擊切回開發者模式）",
+    "supervision_on": "背景協同: 開",
+    "supervision_off": "背景協同: 關",
+    "supervision_toggle_hint": "一鍵開關自動背景監督協同",
+    "stop_active_automation": "停止執行中的任務"
   }
 }

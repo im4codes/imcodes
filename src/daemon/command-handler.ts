@@ -3,6 +3,14 @@ import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPO
 import { isIncognitoSessionName, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import { TASK_PAIR_DECISION_MSG } from '../../shared/task-pair-decision.js';
 import {
+  SUPERVISION_AUTO_RESOLVE_MSG,
+  resolveSupervisorDefaultsFromSdks,
+} from '../../shared/supervision-auto-resolve.js';
+import { resolvePeerAuditProviderFamily } from '../../shared/peer-audit.js';
+import { normalizeModelTierKnowledgeProvider } from '../../shared/supervision-execution-pool.js';
+import { loadModelTierKnowledge } from './model-tier-knowledge.js';
+import { probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
+import {
   TASK_PAIR_CLOSE_ERROR,
   TASK_PAIR_CLOSE_MSG,
   readTaskPairCloseBody,
@@ -2897,6 +2905,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case TASK_PAIR_BRIEF_MSG.REQUEST:
       void handleTaskPairBriefRequest(cmd, serverLink);
       break;
+    case SUPERVISION_AUTO_RESOLVE_MSG.REQUEST:
+      void handleSupervisionAutoResolveRequest(cmd, serverLink);
+      break;
     case ENTERPRISE_DELEGATION_MSG.DELEGATION:
       void handleEnterpriseDelegation(cmd, serverLink);
       break;
@@ -3338,6 +3349,50 @@ async function handleTaskPairBriefRequest(cmd: Record<string, unknown>, serverLi
       ok: false,
       taskId,
       error: TASK_PAIR_BRIEF_ERROR.NOT_FOUND,
+    });
+  }
+}
+
+async function handleSupervisionAutoResolveRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  if (!requestId) return;
+  const sessionName = typeof cmd.sessionName === 'string' ? cmd.sessionName.trim() : '';
+  const requestedAgentType = typeof cmd.agentType === 'string' ? cmd.agentType.trim() : '';
+  const requestedModel = typeof cmd.requestedModel === 'string' ? cmd.requestedModel.trim() : '';
+  try {
+    const callerSession = sessionName ? getSession(sessionName) : undefined;
+    const probe = await probeExecutionPoolSdks(callerSession ? { callerSessionName: callerSession.name } : {});
+    const knowledge = loadModelTierKnowledge();
+    const brainProvider = callerSession?.agentType
+      ? normalizeModelTierKnowledgeProvider(callerSession.agentType)
+      : (requestedAgentType ? normalizeModelTierKnowledgeProvider(requestedAgentType) : probe.currentBrain.provider);
+    const brainFamily = resolvePeerAuditProviderFamily({
+      agentType: callerSession?.agentType ?? (requestedAgentType || brainProvider),
+      providerId: brainProvider,
+    });
+    const brainModel = callerSession?.activeModel ?? callerSession?.requestedModel ?? (requestedModel || probe.currentBrain.model);
+    const outcome = resolveSupervisorDefaultsFromSdks({
+      currentBrain: {
+        provider: brainProvider,
+        providerFamily: brainFamily,
+        ...(brainModel ? { model: brainModel } : {}),
+      },
+      availableSdks: probe.sdks,
+      learnedKnowledge: knowledge,
+    });
+    serverLink?.send({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId,
+      ...outcome,
+    });
+  } catch (err) {
+    logger.warn({ err, sessionName, requestId }, 'supervision.auto_resolve_request failed');
+    serverLink?.send({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId,
+      ok: false,
+      error: 'auto_resolve_failed',
+      message: err instanceof Error ? err.message : String(err),
     });
   }
 }

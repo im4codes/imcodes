@@ -70,7 +70,10 @@ import {
 import { HERMES_AGENT_PROVIDER_ID } from "@shared/hermes-agent.js";
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from "@shared/agy-agent.js";
 import { SESSION_IDENTITY_SCOPES, normalizeSessionIdentityContent } from '@shared/session-identity.js';
-import { saveSessionIdentityProfile } from '../api.js';
+import { isSupportedSupervisionTargetSessionType } from '@shared/supervision-config.js';
+import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
+import { autoResolveServerSupervision, saveSessionIdentityProfile } from '../api.js';
+import { useNonDeveloperMode, useNonDevSupervisionDisabledSessions } from '../hooks/useNonDeveloperMode.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 import { requestSessionIdentityRefresh } from '../session-identity-refresh.js';
 
@@ -145,6 +148,8 @@ export function NewSessionDialog({
   onToast,
 }: Props) {
   const { t } = useTranslation();
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const { setSessionDisabled: setNonDevSupervisionDisabled } = useNonDevSupervisionDisabledSessions();
   const [project, setProject] = useState("");
   const [dir, setDir] = useState(DEFAULT_PROJECTS_DIR_PREFIX);
   const [dirManuallyEdited, setDirManuallyEdited] = useState(false);
@@ -694,7 +699,7 @@ export function NewSessionDialog({
     }
   };
 
-  const startSessionWithDir = (resolvedDir: string, expectedOwner?: ConnectionOwner) => {
+  const startSessionWithDir = async (resolvedDir: string, expectedOwner?: ConnectionOwner) => {
     if (expectedOwner && !isSameConnectionOwner(currentOwnerRef.current, expectedOwner)) {
       return;
     }
@@ -755,6 +760,28 @@ export function NewSessionDialog({
     setStarting(true);
     if (shellBin)
       void defaultShellPref.save(shellBin).catch(() => {});
+
+    if (
+      nonDeveloperMode
+      && !incognito
+      && serverId
+      && isSupportedSupervisionTargetSessionType(agentType)
+    ) {
+      setNonDevSupervisionDisabled(`deck_${slug}_brain`, false);
+      if (typeof autoResolveServerSupervision === 'function') {
+        const resolved = await autoResolveServerSupervision(serverId, {
+          agentType,
+          ...(requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
+        });
+        if (expectedOwner && !isSameConnectionOwner(currentOwnerRef.current, expectedOwner)) return;
+        if (!resolved.ok && resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
+          pendingStartRef.current = null;
+          setStarting(false);
+          setError(t("session.supervision.no_logged_in_provider"));
+          return;
+        }
+      }
+    }
 
     if (agentType === "openclaw") {
       const extra =

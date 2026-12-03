@@ -29,6 +29,7 @@ import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import { agentSkillSourceLabel } from '@shared/agent-skill-references.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 
 interface SessionEntry {
   name: string;
@@ -75,9 +76,6 @@ interface AtPickerProps {
 }
 
 type Category = 'choose' | 'files' | 'agents' | 'team' | 'aliases' | 'machines' | 'skills';
-
-/** Number of rows in the category chooser (files, team, agents, aliases, skills, machines). */
-const CHOOSER_ROW_COUNT = 6;
 
 const DEBOUNCE_MS = 200;
 
@@ -189,6 +187,22 @@ export function AtPicker({
   visible,
 }: AtPickerProps) {
   const { t } = useTranslation();
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const chooserCategories = useMemo(
+    () => [
+      { id: 'files' as const, icon: '📁', titleKey: 'p2p.picker.files', descKey: 'p2p.picker.search_project_files' },
+      ...(!nonDeveloperMode ? [{ id: 'team' as const, icon: '👥', titleKey: 'p2p.picker.team', descKey: 'p2p.picker.team_desc' }] : []),
+      { id: 'agents' as const, icon: '🤖', titleKey: 'delegation.picker.agents', descKey: 'delegation.picker.delegate_to_agent' },
+      { id: 'aliases' as const, icon: '🔖', titleKey: 'alias.category', descKey: 'alias.category_desc' },
+      { id: 'skills' as const, icon: '🧩', titleKey: 'skill.category', descKey: 'skill.category_desc' },
+      { id: 'machines' as const, icon: '🖥️', titleKey: 'machine.category', descKey: 'machine.category_desc' },
+    ],
+    [nonDeveloperMode],
+  );
+  const chooserIndexFor = useCallback(
+    (cat: Exclude<Category, 'choose'>) => Math.max(0, chooserCategories.findIndex((item) => item.id === cat)),
+    [chooserCategories],
+  );
   const [category, setCategory] = useState<Category>('choose');
   /** Previous query, so auto file-search fires on the empty -> typed edge only. */
   const lastQueryRef = useRef('');
@@ -277,7 +291,7 @@ export function AtPicker({
   }, [query, skillResults]);
 
   const navigationItemCount = category === 'choose'
-    ? CHOOSER_ROW_COUNT
+    ? chooserCategories.length
     : category === 'aliases'
       ? aliasResults.length
       : category === 'machines'
@@ -418,11 +432,9 @@ export function AtPicker({
         if (handleNavigationKey(e)) return;
         if (e.key === 'Enter') {
           e.preventDefault(); e.stopPropagation();
-          if (activeNavigationIndex === 1) { setCategory('team'); setHighlightIdx(0); setTeamRoundsIdx(0); }
-          else if (activeNavigationIndex === 3) { setCategory('aliases'); setHighlightIdx(0); }
-          else if (activeNavigationIndex === 4) { setCategory('skills'); setHighlightIdx(0); }
-          else if (activeNavigationIndex === 5) { setCategory('machines'); setHighlightIdx(0); }
-          else { setCategory(activeNavigationIndex === 0 ? 'files' : 'agents'); setHighlightIdx(0); }
+          const chosen = chooserCategories[activeNavigationIndex]?.id;
+          if (chosen === 'team') { setCategory('team'); setHighlightIdx(0); setTeamRoundsIdx(0); }
+          else if (chosen) { setCategory(chosen); setHighlightIdx(0); }
           return;
         }
         return;
@@ -431,7 +443,7 @@ export function AtPicker({
       // Aliases: ↑↓ move, Enter/Tab insert the highlighted marker.
       if (category === 'aliases') {
         const count = aliasResults.length;
-        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(3); return; }
+        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('aliases')); return; }
         if (handleNavigationKey(e)) return;
         if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
           e.preventDefault(); e.stopPropagation();
@@ -446,7 +458,7 @@ export function AtPicker({
       // Connectivity is informational and never prevents composing a stable node reference.
       if (category === 'machines') {
         const count = machineResults.length;
-        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(5); return; }
+        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('machines')); return; }
         if (handleNavigationKey(e)) return;
         if (machineGroups.length > 0 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
           e.preventDefault();
@@ -467,7 +479,7 @@ export function AtPicker({
 
       if (category === 'skills') {
         const count = filteredSkills.length;
-        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(4); return; }
+        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('skills')); return; }
         if (handleNavigationKey(e)) return;
         if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
           e.preventDefault(); e.stopPropagation();
@@ -480,7 +492,7 @@ export function AtPicker({
       // Team discussion: ↑↓ pick combo, ←→ pick rounds, Enter launches directly.
       if (category === 'team') {
         if (e.key === 'Escape') { consumeEscapeKey(e); onClose(); return; }
-        if (e.key === 'Backspace') { e.preventDefault(); setCategory('choose'); setHighlightIdx(1); return; }
+        if (e.key === 'Backspace') { e.preventDefault(); setCategory('choose'); setHighlightIdx(chooserIndexFor('team')); return; }
         if (handleNavigationKey(e)) return;
         if (e.key === 'ArrowLeft') { e.preventDefault(); setTeamRoundsIdx((i) => Math.max(0, i - 1)); return; }
         if (e.key === 'ArrowRight') { e.preventDefault(); setTeamRoundsIdx((i) => Math.min(CONFIG_ROUNDS_OPTIONS.length - 1, i + 1)); return; }
@@ -535,66 +547,23 @@ export function AtPicker({
   if (category === 'choose') {
     return (
       <div ref={containerRef} class="at-picker" style={containerStyle}>
-        <div
-          data-hl={activeNavigationIndex === 0 ? 'true' : undefined}
-          style={activeNavigationIndex === 0 ? categoryHighlightStyle : categoryStyle}
-          onClick={() => { setCategory('files'); setHighlightIdx(0); }}
-          onMouseEnter={() => setHighlightIdx(0)}
-        >
-          <span style={{ fontSize: 16 }}>📁</span>
-          <span style={{ fontWeight: 500 }}>{t('p2p.picker.files')}</span>
-          <span style={dimStyle}>{t('p2p.picker.search_project_files')}</span>
-        </div>
-        <div
-          data-hl={activeNavigationIndex === 1 ? 'true' : undefined}
-          style={activeNavigationIndex === 1 ? categoryHighlightStyle : categoryStyle}
-          onClick={() => { setCategory('team'); setHighlightIdx(0); setTeamRoundsIdx(0); }}
-          onMouseEnter={() => setHighlightIdx(1)}
-        >
-          <span style={{ fontSize: 16 }}>👥</span>
-          <span style={{ fontWeight: 500 }}>{t('p2p.picker.team')}</span>
-          <span style={dimStyle}>{t('p2p.picker.team_desc')}</span>
-        </div>
-        <div
-          data-hl={activeNavigationIndex === 2 ? 'true' : undefined}
-          style={activeNavigationIndex === 2 ? categoryHighlightStyle : categoryStyle}
-          onClick={() => { setCategory('agents'); setHighlightIdx(0); }}
-          onMouseEnter={() => setHighlightIdx(2)}
-        >
-          <span style={{ fontSize: 16 }}>🤖</span>
-          <span style={{ fontWeight: 500 }}>{t('delegation.picker.agents')}</span>
-          <span style={dimStyle}>{t('delegation.picker.delegate_to_agent')}</span>
-        </div>
-        <div
-          data-hl={activeNavigationIndex === 3 ? 'true' : undefined}
-          style={activeNavigationIndex === 3 ? categoryHighlightStyle : categoryStyle}
-          onClick={() => { setCategory('aliases'); setHighlightIdx(0); }}
-          onMouseEnter={() => setHighlightIdx(3)}
-        >
-          <span style={{ fontSize: 16 }}>🔖</span>
-          <span style={{ fontWeight: 500 }}>{t('alias.category')}</span>
-          <span style={dimStyle}>{t('alias.category_desc')}</span>
-        </div>
-        <div
-          data-hl={activeNavigationIndex === 4 ? 'true' : undefined}
-          style={activeNavigationIndex === 4 ? categoryHighlightStyle : categoryStyle}
-          onClick={() => { setCategory('skills'); setHighlightIdx(0); }}
-          onMouseEnter={() => setHighlightIdx(4)}
-        >
-          <span style={{ fontSize: 16 }}>🧩</span>
-          <span style={{ fontWeight: 500 }}>{t('skill.category')}</span>
-          <span style={dimStyle}>{t('skill.category_desc')}</span>
-        </div>
-        <div
-          data-hl={activeNavigationIndex === 5 ? 'true' : undefined}
-          style={activeNavigationIndex === 5 ? categoryHighlightStyle : categoryStyle}
-          onClick={() => { setCategory('machines'); setHighlightIdx(0); }}
-          onMouseEnter={() => setHighlightIdx(5)}
-        >
-          <span style={{ fontSize: 16 }}>🖥️</span>
-          <span style={{ fontWeight: 500 }}>{t('machine.category')}</span>
-          <span style={dimStyle}>{t('machine.category_desc')}</span>
-        </div>
+        {chooserCategories.map((opt, idx) => (
+          <div
+            key={opt.id}
+            data-hl={activeNavigationIndex === idx ? 'true' : undefined}
+            style={activeNavigationIndex === idx ? categoryHighlightStyle : categoryStyle}
+            onClick={() => {
+              setCategory(opt.id);
+              setHighlightIdx(0);
+              if (opt.id === 'team') setTeamRoundsIdx(0);
+            }}
+            onMouseEnter={() => setHighlightIdx(idx)}
+          >
+            <span style={{ fontSize: 16 }}>{opt.icon}</span>
+            <span style={{ fontWeight: 500 }}>{t(opt.titleKey)}</span>
+            <span style={dimStyle}>{t(opt.descKey)}</span>
+          </div>
+        ))}
       </div>
     );
   }
@@ -603,7 +572,7 @@ export function AtPicker({
   if (category === 'aliases') {
     return (
       <div ref={containerRef} class="at-picker" style={containerStyle}>
-        <div style={backBtnStyle} onClick={() => { setCategory('choose'); setHighlightIdx(3); }}>← {t('p2p.picker.back')}</div>
+        <div style={backBtnStyle} onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('aliases')); }}>← {t('p2p.picker.back')}</div>
         <div style={groupLabelStyle}>
           {t('alias.category')} {query ? `— "${query}"` : ''}
         </div>
@@ -635,7 +604,7 @@ export function AtPicker({
   if (category === 'machines') {
     return (
       <div ref={containerRef} class="at-picker" style={containerStyle}>
-        <div style={backBtnStyle} onClick={() => { setCategory('choose'); setHighlightIdx(5); }}>← {t('p2p.picker.back')}</div>
+        <div style={backBtnStyle} onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('machines')); }}>← {t('p2p.picker.back')}</div>
         <div style={groupLabelStyle}>
           {t('machine.category')} {query ? `— "${query}"` : ''}
         </div>
@@ -696,7 +665,7 @@ export function AtPicker({
   if (category === 'skills') {
     return (
       <div ref={containerRef} class="at-picker" style={containerStyle}>
-        <div style={backBtnStyle} onClick={() => { setCategory('choose'); setHighlightIdx(4); }}>← {t('p2p.picker.back')}</div>
+        <div style={backBtnStyle} onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('skills')); }}>← {t('p2p.picker.back')}</div>
         <div style={groupLabelStyle}>{t('skill.category')} {query ? `— "${query}"` : ''}</div>
         {filteredSkills.length === 0 && (
           <div style={{ ...itemStyle, color: '#64748b', justifyContent: 'center' }}>

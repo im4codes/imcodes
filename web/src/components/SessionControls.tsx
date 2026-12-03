@@ -152,6 +152,8 @@ import {
 import { isRecommendedCombo, useP2pCustomCombos } from './p2p-combos.js';
 import { parseBooleanish, usePref } from '../hooks/usePref.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
+import { useNonDeveloperMode, useNonDevSupervisionDisabledSessions } from '../hooks/useNonDeveloperMode.js';
+import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
 import { PREF_KEY_P2P_COMBO_CONFIRM_SKIP, PREF_KEY_P2P_DROPDOWN_TAB, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../constants/prefs.js';
 import { parseP2pSavedConfig, serializeP2pSavedConfig } from '../preferences/p2p-config-pref.js';
 import { cancelSessionViaHttp, deleteAttachment, listCloudDocsApi } from '../api.js';
@@ -176,7 +178,7 @@ import {
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { registerMacVoiceComposerHandler } from '../mac-voice-shortcut.js';
 import { DirectFileTransferFailure, FILE_UPLOAD_TRANSPORT_MODE, prewarmDirectFileLease, resolveResumableUploadIdentity, uploadFileWithDirectFallback, type FileUploadTransportMode } from '../direct-file-transfer.js';
-import { patchSessionSupervision } from '../api.js';
+import { autoResolveSessionSupervision, patchSessionSupervision } from '../api.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { collectSettledQueuedIds } from '../session-controls-queue.js';
 import { deriveSessionLiveStatus, isRunningSessionState } from '../session-live-status.js';
@@ -4926,9 +4928,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && isTransport
     && isSupportedSupervisionTargetSessionType(activeSession.agentType)
   );
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const {
+    loaded: nonDevDisabledPrefLoaded,
+    isManuallyDisabled: isNonDevSupervisionManuallyDisabled,
+    setSessionDisabled: setNonDevSupervisionDisabled,
+  } = useNonDevSupervisionDisabledSessions();
+  const nonDevAutoAttemptedRef = useRef<Set<string>>(new Set());
+  const nonDevAutoInFlightRef = useRef<Set<string>>(new Set());
   const workflowControlsHidden = !!(hideWorkflowControls || subSessionId);
-  const canQuickPeerAudit = !workflowControlsHidden && supportsSupervisionSurface;
-  const canQuickViewSupervision = canQuickPeerAudit
+  const canQuickSupervision = !workflowControlsHidden && supportsSupervisionSurface;
+  const canQuickPeerAudit = canQuickSupervision && !nonDeveloperMode;
+  const canQuickViewSupervision = canQuickSupervision
     && canSessionRoleOwnAutomaticSupervision(activeSession?.role)
     && (!isShareScopedSession || (
       sharedState?.status === 'active'
@@ -5904,6 +5915,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
 
     if (nextMode === SUPERVISION_MODE.OFF) {
+      setNonDevSupervisionDisabled(activeSession.name, true);
       const nextSnapshot = supervisionSnapshot
         ? (() => {
             const {
@@ -5920,6 +5932,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setAutoOpen(false);
         showSupervisionModeNotice(nextMode);
       } catch {
+        showSendWarning(t('session.supervision.modeSaveFailed'));
+      }
+      return;
+    }
+
+    setNonDevSupervisionDisabled(activeSession.name, false);
+
+    if (nonDeveloperMode && typeof autoResolveSessionSupervision === 'function') {
+      const resolved = await autoResolveSessionSupervision(serverId, activeSession.name);
+      if (resolved.ok) {
+        setLocalTransportConfig(resolved.transportConfig);
+        onTransportConfigSaved?.(resolved.transportConfig);
+        setAutoOpen(false);
+        showSupervisionModeNotice(nextMode);
+      } else if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
+        showSendWarning(t('session.supervision.no_logged_in_provider'));
+      } else {
         showSendWarning(t('session.supervision.modeSaveFailed'));
       }
       return;
@@ -5997,13 +6026,77 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     hasInvalidSupervisionConfig,
     onSettings,
     persistTransportConfig,
+    onTransportConfigSaved,
     serverId,
+    setNonDevSupervisionDisabled,
     showSendWarning,
     showSupervisionModeNotice,
     supervisionSnapshot,
     supervisorDefaultsPref.loaded,
     supervisorDefaultsPref.reload,
     supervisorDefaultsPref.value,
+    t,
+  ]);
+
+  // Non-Developer Mode: close developer popups immediately on entry, and automatically
+  // enable Background Supervision (supervised_audit) on eligible sessions unless the user
+  // manually turned it off for this session. Zero-touch resolves models from logged-in SDKs.
+  useEffect(() => {
+    if (!nonDeveloperMode) return;
+    setAutoOpen(false);
+    setPeerAuditOpen(false);
+    setOpenSpecOpen(false);
+    setModelOpen(false);
+    setThinkingOpen(false);
+    setP2pOpen(false);
+  }, [nonDeveloperMode]);
+
+  useEffect(() => {
+    if (!nonDeveloperMode || !canQuickViewSupervision || !canQuickControlSupervision) return;
+    if (!serverId || !activeSession?.name || !connected) return;
+    if (quickSupervisionMode !== SUPERVISION_MODE.OFF || hasInvalidSupervisionConfig) return;
+    if (!nonDevDisabledPrefLoaded) return;
+    if (isNonDevSupervisionManuallyDisabled(activeSession.name)) return;
+    if (typeof autoResolveSessionSupervision !== 'function') return;
+
+    const attemptKey = `${serverId}:${activeSession.name}`;
+    if (nonDevAutoAttemptedRef.current.has(attemptKey) || nonDevAutoInFlightRef.current.has(attemptKey)) {
+      return;
+    }
+    nonDevAutoAttemptedRef.current.add(attemptKey);
+    nonDevAutoInFlightRef.current.add(attemptKey);
+
+    let cancelled = false;
+    void autoResolveSessionSupervision(serverId, activeSession.name)
+      .then((resolved) => {
+        if (cancelled) return;
+        if (resolved.ok) {
+          setLocalTransportConfig(resolved.transportConfig);
+          onTransportConfigSaved?.(resolved.transportConfig);
+        } else if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
+          showSendWarning(t('session.supervision.no_logged_in_provider'));
+        }
+      })
+      .finally(() => {
+        nonDevAutoInFlightRef.current.delete(attemptKey);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeSession?.name,
+    canQuickControlSupervision,
+    canQuickViewSupervision,
+    connected,
+    hasInvalidSupervisionConfig,
+    isNonDevSupervisionManuallyDisabled,
+    nonDevDisabledPrefLoaded,
+    nonDeveloperMode,
+    onTransportConfigSaved,
+    quickSupervisionMode,
+    serverId,
+    showSendWarning,
     t,
   ]);
 
@@ -11681,8 +11774,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
     if (isMobileLayout) showDeliveryModeNotice(append);
   };
-  const showOpenSpecControl = !workflowControlsHidden && !!openSpecChangesPath && !isShellLike;
-  const showCompactMetaControls = !!(showOpenSpecControl || isClaudeCode || isCodex || isQwen || supportsThinking || !isShellLike);
+  const showOpenSpecControl = !nonDeveloperMode && !workflowControlsHidden && !!openSpecChangesPath && !isShellLike;
+  const showCompactMetaControls = !!(showOpenSpecControl || (!nonDeveloperMode && (isClaudeCode || isCodex || isQwen || supportsThinking || !isShellLike)) || canQuickViewSupervision);
   const composerSubSession = subSessionId
     ? subSessions?.find((session) => session.sessionName === activeSession?.name)
     : undefined;
@@ -12375,8 +12468,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         {/* Quick peer delegation reuses the ordinary @agent orchestration path.
             It stays separate from automatic supervision state and remains
             visible while Auto is off. */}
-        {canQuickPeerAudit && (
+        {(canQuickPeerAudit || canQuickViewSupervision) && (
           <div class="shortcuts-model shortcuts-model-supervision" ref={autoRef}>
+            {canQuickPeerAudit && (
             <button
               class="shortcut-btn shortcut-btn-icon shortcut-btn-peer-audit"
               data-testid="peer-audit-icon"
@@ -12401,58 +12495,85 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               </svg>
               <span class="shortcut-btn-peer-audit-label">{t('peerAuditQuick.shortLabel')}</span>
             </button>
+            )}
             {canQuickViewSupervision && <>
-            <button
-              class={`shortcut-btn shortcut-btn-auto ${quickAutoModeClass}`}
-              onClick={() => setAutoOpen((open) => !open)}
-              disabled={participantControlDisabled}
-              title={t('session.supervision.quickTitle')}
-              aria-label={t('session.supervision.quickLabel')}
-              aria-haspopup="menu"
-              aria-expanded={autoOpen}
-            >
-              <span
-                class="shortcut-btn-auto-dot"
-                aria-hidden="true"
-              />
-              <span class="shortcut-btn-auto-label">{quickSupervisionLabel}</span>
-              <span class="shortcut-btn-auto-caret" aria-hidden="true">▾</span>
-            </button>
-            <SupervisionHeartbeatBadge
-              mode={quickSupervisionMode}
-              heartbeat={activeSession?.supervisionHeartbeat}
-            />
-            {canQuickViewSupervision && autoOpen && (
-              <div class="menu-dropdown menu-dropdown-auto">
+            {!nonDeveloperMode ? (
+              <>
                 <button
-                  class={`menu-item ${quickSupervisionMode === SUPERVISION_MODE.OFF ? 'menu-item-active' : ''}`}
-                  onClick={() => { void handleQuickSupervisionModeSelect(SUPERVISION_MODE.OFF); }}
-                  disabled={!canQuickControlSupervision}
+                  class={`shortcut-btn shortcut-btn-auto ${quickAutoModeClass}`}
+                  onClick={() => setAutoOpen((open) => !open)}
+                  disabled={participantControlDisabled}
+                  title={t('session.supervision.quickTitle')}
+                  aria-label={t('session.supervision.quickLabel')}
+                  aria-haspopup="menu"
+                  aria-expanded={autoOpen}
                 >
-                  {quickSupervisionMode === SUPERVISION_MODE.OFF ? '● ' : '○ '}{t('session.supervision.mode.off')}
+                  <span
+                    class="shortcut-btn-auto-dot"
+                    aria-hidden="true"
+                  />
+                  <span class="shortcut-btn-auto-label">{quickSupervisionLabel}</span>
+                  <span class="shortcut-btn-auto-caret" aria-hidden="true">▾</span>
                 </button>
-                <button
-                  class={`menu-item ${quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? 'menu-item-active' : ''}`}
-                  onClick={() => { void handleQuickSupervisionModeSelect(SUPERVISION_MODE.SUPERVISED_AUDIT); }}
-                  disabled={!canQuickControlSupervision}
-                >
-                  {quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? '● ' : '○ '}{t('session.supervision.mode.supervised_audit')}
-                </button>
-                {!!onSettings && canOpenSessionSettings && (
-                  <>
-                    <div class="menu-divider" />
+                <SupervisionHeartbeatBadge
+                  mode={quickSupervisionMode}
+                  heartbeat={activeSession?.supervisionHeartbeat}
+                />
+                {canQuickViewSupervision && autoOpen && (
+                  <div class="menu-dropdown menu-dropdown-auto">
                     <button
-                      class="menu-item"
-                      onClick={() => {
-                        setAutoOpen(false);
-                        onSettings?.({ surface: 'supervision' });
-                      }}
+                      class={`menu-item ${quickSupervisionMode === SUPERVISION_MODE.OFF ? 'menu-item-active' : ''}`}
+                      onClick={() => { void handleQuickSupervisionModeSelect(SUPERVISION_MODE.OFF); }}
+                      disabled={!canQuickControlSupervision}
                     >
-                      {t('session.supervision.settingsTitle')}
+                      {quickSupervisionMode === SUPERVISION_MODE.OFF ? '● ' : '○ '}{t('session.supervision.mode.off')}
                     </button>
-                  </>
+                    <button
+                      class={`menu-item ${quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? 'menu-item-active' : ''}`}
+                      onClick={() => { void handleQuickSupervisionModeSelect(SUPERVISION_MODE.SUPERVISED_AUDIT); }}
+                      disabled={!canQuickControlSupervision}
+                    >
+                      {quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? '● ' : '○ '}{t('session.supervision.mode.supervised_audit')}
+                    </button>
+                    {!!onSettings && canOpenSessionSettings && (
+                      <>
+                        <div class="menu-divider" />
+                        <button
+                          class="menu-item"
+                          onClick={() => {
+                            setAutoOpen(false);
+                            onSettings?.({ surface: 'supervision' });
+                          }}
+                        >
+                          {t('session.supervision.settingsTitle')}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 )}
-              </div>
+              </>
+            ) : (
+              <button
+                type="button"
+                class={`shortcut-btn shortcut-btn-nondev-supervision ${quickSupervisionMode !== SUPERVISION_MODE.OFF ? 'is-on' : 'is-off'}`}
+                data-testid="nondev-supervision-toggle"
+                aria-pressed={quickSupervisionMode !== SUPERVISION_MODE.OFF}
+                disabled={participantControlDisabled || !canQuickControlSupervision}
+                onClick={() => {
+                  const next = quickSupervisionMode === SUPERVISION_MODE.OFF
+                    ? SUPERVISION_MODE.SUPERVISED_AUDIT
+                    : SUPERVISION_MODE.OFF;
+                  void handleQuickSupervisionModeSelect(next);
+                }}
+                title={t('non_dev_mode.supervision_toggle_hint')}
+              >
+                <span class="shortcut-btn-auto-dot" aria-hidden="true" />
+                <span>
+                  {quickSupervisionMode !== SUPERVISION_MODE.OFF
+                    ? t('non_dev_mode.supervision_on')
+                    : t('non_dev_mode.supervision_off')}
+                </span>
+              </button>
             )}
             </>}
           </div>
@@ -12703,7 +12824,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {isClaudeCode && (
+        {!nonDeveloperMode && isClaudeCode && (
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
@@ -12749,7 +12870,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {isCodex && (
+        {!nonDeveloperMode && isCodex && (
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
@@ -12792,10 +12913,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {/* Codex keeps Fast on the thread, so a session switched to it anywhere
-            stays there through every resume. Say so where the model is shown,
-            and make the same chip the way back out. */}
-        {isCodex && isCodexFastServiceTier(activeSession?.serviceTier) && (
+        {!nonDeveloperMode && isCodex && isCodexFastServiceTier(activeSession?.serviceTier) && (
           <button
             class="shortcut-btn shortcut-btn-fast-warning"
             onClick={() => {
@@ -12808,7 +12926,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             {t('session.codex_fast_mode')}
           </button>
         )}
-        {isQwen && (
+        {!nonDeveloperMode && isQwen && (
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
@@ -12852,7 +12970,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {supportsGenericTransportModelSelect && (
+        {!nonDeveloperMode && supportsGenericTransportModelSelect && (
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
@@ -12893,7 +13011,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {!isClaudeCode && !isCodex && !isQwen && !supportsGenericTransportModelSelect && supportsQuickModelTrigger(activeSession?.agentType, quickSdkSplitAllowed) && activeSession && (
+        {!nonDeveloperMode && !isClaudeCode && !isCodex && !isQwen && !supportsGenericTransportModelSelect && supportsQuickModelTrigger(activeSession?.agentType, quickSdkSplitAllowed) && activeSession && (
           <div class="shortcuts-model" ref={modelRef}>
             {(() => {
               const choice = findQuickSdkChoice(
@@ -12941,7 +13059,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {supportsThinking && (
+        {!nonDeveloperMode && supportsThinking && (
           <div class="shortcuts-model" ref={thinkingRef}>
             <button
               class="shortcut-btn"
@@ -12967,8 +13085,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {/* P2P mode selector — hidden for shell/script sessions */}
-        {!isShellLike && <div class="shortcuts-model" ref={p2pRef}>
+        {/* P2P mode selector — hidden for shell/script sessions or Non-Developer Mode */}
+        {!nonDeveloperMode && !isShellLike && <div class="shortcuts-model" ref={p2pRef}>
           <button
             class={`shortcut-btn p2p-mode-btn${p2pMode === 'solo' ? ' p2p-mode-btn-solo' : ''}`}
             data-onboarding="p2p-mode"

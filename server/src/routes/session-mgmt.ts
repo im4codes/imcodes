@@ -87,6 +87,10 @@ import {
   revokeTurnAuthorityGrantByToken,
 } from '../share/shared-machine-authority.js';
 import {
+  SUPERVISION_AUTO_RESOLVE_ERROR,
+  SUPERVISION_AUTO_RESOLVE_MSG,
+} from '../../../shared/supervision-auto-resolve.js';
+import {
   buildTransportConfigWithSupervision,
   canSessionRoleOwnAutomaticSupervision,
   embedSessionSupervisionSnapshot,
@@ -640,6 +644,253 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     logger.debug({ serverId, err }, 'supervisor defaults changed push failed');
   }
   return c.json({ ok: true, defaults });
+});
+
+async function resolveAndPersistOwnerSupervisionDefaults(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  params: {
+    serverId: string;
+    ownerUserId: string;
+    sessionName?: string;
+    agentType?: string;
+    requestedModel?: string;
+  },
+) {
+  const existingRaw = await getUserPref(c.env.DB, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+  let existingDefaults: ReturnType<typeof parseSupervisorDefaultConfig> = null;
+  if (existingRaw) {
+    try {
+      existingDefaults = parseSupervisorDefaultConfig(JSON.parse(existingRaw));
+    } catch {
+      existingDefaults = null;
+    }
+  }
+  if (existingDefaults) {
+    const existingGate = evaluateAutomaticSupervisionEnablement({
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      executionPools: existingDefaults.executionPools,
+    });
+    if (existingGate.ok) {
+      return { ok: true as const, defaults: existingDefaults, autoConfigured: false };
+    }
+  }
+
+  let reply: Record<string, unknown>;
+  try {
+    reply = await WsBridge.get(params.serverId).sendMachineConfigRequest({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.REQUEST,
+      requestId: randomHex(12),
+      ...(params.sessionName ? { sessionName: params.sessionName } : {}),
+      ...(params.agentType ? { agentType: params.agentType } : {}),
+      ...(params.requestedModel ? { requestedModel: params.requestedModel } : {}),
+    }, 10_000);
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.message === 'timeout';
+    return {
+      ok: false as const,
+      status: 502 as const,
+      error: isTimeout ? SUPERVISION_AUTO_RESOLVE_ERROR.TIMEOUT : SUPERVISION_AUTO_RESOLVE_ERROR.DAEMON_OFFLINE,
+      message: isTimeout ? 'Timed out resolving AI provider models from daemon.' : 'Daemon is offline.',
+    };
+  }
+
+  if (reply.ok !== true) {
+    const errorCode = typeof reply.error === 'string' && reply.error.trim()
+      ? reply.error.trim()
+      : SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER;
+    const message = typeof reply.message === 'string' && reply.message.trim()
+      ? reply.message.trim()
+      : 'No logged-in AI provider is available. Please sign in to at least one AI provider.';
+    return {
+      ok: false as const,
+      status: 422 as const,
+      error: errorCode,
+      message,
+    };
+  }
+
+  const parsedResolved = parseSupervisorDefaultConfig(reply.defaults);
+  if (!parsedResolved) {
+    return {
+      ok: false as const,
+      status: 422 as const,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET,
+      message: 'No usable model preset was found from the logged-in AI providers.',
+    };
+  }
+  const mergedDefaults = normalizeSupervisorDefaultConfig({
+    ...existingDefaults,
+    executionPools: parsedResolved.executionPools,
+    mode: parsedResolved.mode,
+    pairEngine: parsedResolved.pairEngine,
+  });
+  await setUserPref(
+    c.env.DB,
+    params.ownerUserId,
+    SUPERVISION_USER_DEFAULT_PREF_KEY,
+    JSON.stringify(mergedDefaults),
+  );
+  try {
+    WsBridge.get(params.serverId).sendToDaemon(JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
+    }));
+  } catch (err) {
+    logger.debug({ serverId: params.serverId, err }, 'supervisor defaults changed push failed');
+  }
+  return { ok: true as const, defaults: mergedDefaults, autoConfigured: true };
+}
+
+/**
+ * POST /api/server/:id/supervision/auto-resolve
+ * Zero-touch defaults resolution before creating a new session (owner or whole-server participant).
+ */
+sessionMgmtRoutes.post('/:id/supervision/auto-resolve', async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id')!;
+  const access = await resolveHttpShareAccess(c.env.DB, {
+    serverId,
+    userId,
+    target: { kind: 'server', serverId },
+  });
+  if (access.actor.kind === 'none') {
+    return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
+  }
+  if (access.actor.kind === 'share' && access.actor.effectiveActorRole !== 'participant') {
+    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+  }
+  const server = await getServerById(c.env.DB, serverId);
+  if (!server) return c.json({ error: 'not_found' }, 404);
+
+  const body = await c.req.json().catch(() => ({})) as { agentType?: unknown; requestedModel?: unknown };
+  const resolved = await resolveAndPersistOwnerSupervisionDefaults(c, {
+    serverId,
+    ownerUserId: server.user_id,
+    agentType: typeof body.agentType === 'string' ? body.agentType.trim() : undefined,
+    requestedModel: typeof body.requestedModel === 'string' ? body.requestedModel.trim() : undefined,
+  });
+  if (!resolved.ok) {
+    return c.json({ ok: false, error: resolved.error, message: resolved.message }, resolved.status);
+  }
+  return c.json({ ok: true, defaults: resolved.defaults, autoConfigured: resolved.autoConfigured });
+});
+
+/**
+ * POST /api/server/:id/sessions/:name/supervision/auto-resolve
+ * Zero-touch enablement of supervised_audit on an existing Brain session: resolves
+ * and persists execution pools from logged-in SDKs when unconfigured, then applies
+ * supervised_audit to the session without requiring interactive pool settings.
+ */
+sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c) => {
+  const resolvedOwner = await resolveSupervisorDefaultsOwner(c);
+  if (!resolvedOwner.ok) return resolvedOwner.response;
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id')!;
+  const sessionName = c.req.param('name')!;
+  const target = resolvedOwner.target;
+  if (target.kind !== 'main') {
+    return c.json({ error: 'forbidden', reason: 'brain_session_required' }, 403);
+  }
+  const row = await getDbSessionByName(c.env.DB, serverId, target.sessionName);
+  if (!row) return c.json({ error: 'not_found' }, 404);
+  if (!canSessionRoleOwnAutomaticSupervision(row.role)) {
+    return c.json({ error: 'forbidden', reason: 'brain_session_required' }, 403);
+  }
+  if (!isSupportedSupervisionTargetSessionType(row.agent_type)) {
+    return c.json({ error: 'unsupported_session_type' }, 400);
+  }
+
+  const body = await c.req.json().catch(() => ({})) as { enableOnSession?: unknown; actionId?: unknown };
+  const defaultsOutcome = await resolveAndPersistOwnerSupervisionDefaults(c, {
+    serverId,
+    ownerUserId: resolvedOwner.ownerUserId,
+    sessionName: target.sessionName,
+    agentType: row.agent_type,
+    requestedModel: row.active_model ?? row.requested_model ?? undefined,
+  });
+  if (!defaultsOutcome.ok) {
+    return c.json({ ok: false, error: defaultsOutcome.error, message: defaultsOutcome.message }, defaultsOutcome.status);
+  }
+  if (body.enableOnSession === false) {
+    return c.json({ ok: true, defaults: defaultsOutcome.defaults, autoConfigured: defaultsOutcome.autoConfigured });
+  }
+
+  const existingTransportConfig = parseStoredTransportConfig(row.transport_config);
+  const existingSnapshot = extractSessionSupervisionSnapshot(existingTransportConfig);
+  const defaults = defaultsOutcome.defaults;
+  const nextSnapshot: SessionSupervisionSnapshot = existingSnapshot
+    ? (() => {
+        const {
+          auditTargetSessionName: _legacyTarget,
+          auditTargetFingerprint: _legacyFingerprint,
+          peerAuditPromptVersion: _legacyPrompt,
+          ...automaticSnapshot
+        } = existingSnapshot;
+        return {
+          ...automaticSnapshot,
+          mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+          executionPools: automaticSnapshot.executionPools?.state === 'configured'
+            ? automaticSnapshot.executionPools
+            : defaults.executionPools,
+        };
+      })()
+    : parseSessionSupervisionSnapshot({
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        backend: defaults.backend,
+        model: defaults.model,
+        timeoutMs: defaults.timeoutMs,
+        promptVersion: defaults.promptVersion,
+        maxAutoContinueStreak: defaults.maxAutoContinueStreak,
+        maxAutoContinueTotal: defaults.maxAutoContinueTotal,
+        executionPools: defaults.executionPools,
+      })!;
+
+  const poolGate = evaluateAutomaticSupervisionEnablement(nextSnapshot);
+  if (!poolGate.ok) {
+    return c.json({
+      ok: false,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET,
+      message: poolGate.guidance,
+    }, 422);
+  }
+
+  const isSessionShareParticipant = resolvedOwner.access.actor.kind === 'share'
+    && !isWholeServerShareAccess(resolvedOwner.access);
+  const nextTransportConfig = isSessionShareParticipant
+    ? embedSessionSupervisionSnapshot(existingTransportConfig, nextSnapshot)
+    : buildTransportConfigWithSupervision(existingTransportConfig, nextSnapshot);
+
+  await updateSession(c.env.DB, serverId, target.sessionName, { transport_config: nextTransportConfig });
+  try {
+    const now = Date.now();
+    const actionId = typeof body.actionId === 'string' && body.actionId.trim()
+      ? body.actionId.trim()
+      : `supervision-auto-resolve-${now}`;
+    const sharedActor = resolvedOwner.access.actor.kind === 'share'
+      ? await buildHttpSharedActor(c.env.DB, {
+          userId,
+          coverage: resolvedOwner.access.actor.coverage,
+          actionId,
+          now,
+          origin: isWholeServerShareAccess(resolvedOwner.access) ? 'shared-server' : 'shared-tab',
+        })
+      : null;
+    WsBridge.get(serverId).sendToDaemon(JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+      sessionName,
+      transportConfig: nextTransportConfig,
+      ...(sharedActor ? { sharedActor } : {}),
+    }));
+  } catch (err) {
+    logger.error({ serverId, sessionName, err }, 'WsBridge auto-resolved session supervision relay failed');
+    return c.json({ error: 'relay_failed' }, 502);
+  }
+
+  return c.json({
+    ok: true,
+    defaults: defaultsOutcome.defaults,
+    transportConfig: nextTransportConfig,
+    autoConfigured: defaultsOutcome.autoConfigured,
+  });
 });
 
 /**

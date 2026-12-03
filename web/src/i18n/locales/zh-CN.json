@@ -720,7 +720,9 @@
     "tts_stop": "停止朗读",
     "tts_autoread_on": "开启自动播报新回复",
     "tts_autoread_off": "关闭自动播报并停止朗读",
-    "tts_settings": "语音设置"
+    "tts_settings": "语音设置",
+    "tool_activity_nondev_running": "正在调用工具（已触发 {{count}} 个）",
+    "tool_activity_nondev_done": "已调用 {{count}} 个工具"
   },
   "session": {
     "incognito": "无痕会话",
@@ -1106,7 +1108,8 @@
       "defaultsLoadFailed": "全局监督默认配置加载失败，请刷新后再保存执行池修改。",
       "brainOnly": "只有 Brain 会话可以开启自动监督或自动审计。",
       "quickTitle": "自动模式",
-      "settingsTitle": "监督与审计设置"
+      "settingsTitle": "监督与审计设置",
+      "no_logged_in_provider": "尚未登录任何 AI 提供商。请先登录至少一个 AI 提供商后再启用后台协同。"
     },
     "approval": {
       "pending": "需要审批",
@@ -6340,5 +6343,15 @@
     "cancel": "取消",
     "later": "稍后",
     "dismiss": "关闭"
+  },
+  "non_dev_mode": {
+    "toggle_label": "非开发者",
+    "toggle_aria": "切换全局非开发者模式",
+    "toggle_on_hint": "切换到全局非开发者模式（跨会话隐藏工程控件与代码细节）",
+    "toggle_off_hint": "当前为全局非开发者模式（点击切回开发者模式）",
+    "supervision_on": "后台协同: 开",
+    "supervision_off": "后台协同: 关",
+    "supervision_toggle_hint": "一键开关自动后台监督协同",
+    "stop_active_automation": "停止运行中的任务"
   }
 }

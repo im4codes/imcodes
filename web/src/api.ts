@@ -2551,6 +2551,106 @@ export async function saveSessionSupervisorDefaults(
   return parseSupervisorDefaultConfig(response.defaults) ?? defaults;
 }
 
+export type SupervisionAutoResolveResult =
+  | {
+      ok: true;
+      defaults: SupervisorDefaultConfig;
+      transportConfig: Record<string, unknown> | null;
+      autoConfigured: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+      message: string;
+    };
+
+function parseAutoResolveApiError(err: unknown): SupervisionAutoResolveResult {
+  if (err instanceof ApiError) {
+    let parsedMessage = err.message;
+    try {
+      const json = JSON.parse(err.body) as { message?: unknown; error?: unknown };
+      if (typeof json.message === 'string' && json.message.trim()) {
+        parsedMessage = json.message.trim();
+      }
+    } catch { /* non-JSON body */ }
+    return {
+      ok: false,
+      error: err.code ?? 'auto_resolve_failed',
+      message: parsedMessage,
+    };
+  }
+  return {
+    ok: false,
+    error: 'auto_resolve_failed',
+    message: err instanceof Error ? err.message : String(err),
+  };
+}
+
+export async function autoResolveServerSupervision(
+  serverId: string,
+  options?: { agentType?: string; requestedModel?: string },
+): Promise<SupervisionAutoResolveResult> {
+  try {
+    const response = await apiFetch<{ ok: boolean; defaults?: unknown; autoConfigured?: boolean }>(
+      `/api/server/${encodeURIComponent(serverId)}/supervision/auto-resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(options?.agentType ? { agentType: options.agentType } : {}),
+          ...(options?.requestedModel ? { requestedModel: options.requestedModel } : {}),
+        }),
+      },
+    );
+    const defaults = parseSupervisorDefaultConfig(response.defaults);
+    if (!defaults) {
+      return { ok: false, error: 'invalid_defaults', message: 'Invalid supervision defaults returned by server.' };
+    }
+    return {
+      ok: true,
+      defaults,
+      transportConfig: null,
+      autoConfigured: response.autoConfigured === true,
+    };
+  } catch (err) {
+    return parseAutoResolveApiError(err);
+  }
+}
+
+export async function autoResolveSessionSupervision(
+  serverId: string,
+  sessionName: string,
+  options?: { enableOnSession?: boolean },
+): Promise<SupervisionAutoResolveResult> {
+  try {
+    const response = await apiFetch<{
+      ok: boolean;
+      defaults?: unknown;
+      transportConfig?: Record<string, unknown> | null;
+      autoConfigured?: boolean;
+    }>(
+      `/api/server/${encodeURIComponent(serverId)}/sessions/${encodeURIComponent(sessionName)}/supervision/auto-resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(options?.enableOnSession !== undefined ? { enableOnSession: options.enableOnSession } : {}),
+        }),
+      },
+    );
+    const defaults = parseSupervisorDefaultConfig(response.defaults);
+    if (!defaults) {
+      return { ok: false, error: 'invalid_defaults', message: 'Invalid supervision defaults returned by server.' };
+    }
+    return {
+      ok: true,
+      defaults,
+      transportConfig: response.transportConfig ?? null,
+      autoConfigured: response.autoConfigured === true,
+    };
+  } catch (err) {
+    return parseAutoResolveApiError(err);
+  }
+}
+
 export async function reorderSubSessions(serverId: string, ids: string[]): Promise<void> {
   await apiFetch(`/api/server/${serverId}/sub-sessions/reorder`, {
     method: 'PATCH',

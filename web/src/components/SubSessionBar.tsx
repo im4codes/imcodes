@@ -48,6 +48,9 @@ import type { DiskUsage } from '@shared/disk-usage.js';
 import type { MemoryShortRefHealth } from '@shared/memory-short-ref-health.js';
 import { formatDaemonVersionMobile, formatDaemonVersionShort, getBuildTimeCompact } from '../util/format-version.js';
 import { triggerHaptic } from '../util/haptics.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
+import { isBarActiveDiscussion } from '../discussion-reconcile.js';
+import { isOpenSpecAutoDeliverActiveProjection } from '../openspec-auto-deliver.js';
 import { isAuthoritativeUsageContextWindowSource, type UsageContextWindowSource } from '@shared/usage-context-window.js';
 import { resolveQuickAgentDelegationModel } from '../quick-agent-delegation-model.js';
 import {
@@ -847,6 +850,9 @@ function DaemonStatsModal({
 }
 
 export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewAutoDeliver, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, openSpecAutoProjection, openSpecAutoStopPending = false, openSpecAutoCompact = false, onOpenSpecAutoView, onOpenSpecAutoStop, onOpenSpecAutoToggleCompact, onOpenSpecAutoHide, discussions = [], totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState }: Props) {
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const activeDiscussions = useMemo(() => discussions.filter(isBarActiveDiscussion), [discussions]);
+  const openSpecAutoIsActive = isOpenSpecAutoDeliverActiveProjection(openSpecAutoProjection);
   recordPerfRender('SubSessionBar');
   const { t } = useTranslation();
   const isMobile = !desktopLayoutCapable;
@@ -1816,31 +1822,57 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     </div>
   ) : null;
 
-  const renderTeamDiscussionCards = (rail: boolean) => (
-    <div class={`discussion-panel${isMobile ? ' discussion-panel-mobile' : ''}${!isMobile && p2pDesktopCompact ? ' discussion-panel-desktop-compact' : ''}${rail ? ' discussion-panel-rail' : ''}`}>
-      {discussions.map((discussion) => (
-        <P2pProgressCard
-          key={discussion.id}
-          discussion={discussion}
-          compact={!isMobile && !p2pDesktopCompact && !rail}
-          mobile={isMobile}
-          ultraCompact={rail || (!isMobile && p2pDesktopCompact)}
-          hidden={isMobile && p2pHidden}
-          onToggleHide={isMobile ? () => setP2pHidden((value) => !value) : undefined}
-          onStopDiscussion={onStopDiscussion}
-          onClick={discussion.fileId && onViewDiscussion ? () => onViewDiscussion(discussion.fileId!) : undefined}
-        />
-      ))}
-    </div>
-  );
+  const renderTeamDiscussionCards = (rail: boolean) => {
+    const visibleList = nonDeveloperMode ? activeDiscussions : discussions;
+    if (visibleList.length === 0) return null;
+    if (nonDeveloperMode) {
+      return (
+        <div class="nondev-active-automation-stop-group">
+          {visibleList.map((discussion) => (
+            <button
+              key={discussion.id}
+              type="button"
+              class="shortcut-btn nondev-active-automation-stop-btn"
+              data-testid="nondev-active-discussion-stop"
+              onClick={() => onStopDiscussion?.(discussion.id)}
+              disabled={!onStopDiscussion}
+              title={t('non_dev_mode.stop_active_automation')}
+            >
+              <span aria-hidden="true">⏹</span>
+              <span>{t('non_dev_mode.stop_active_automation')}</span>
+            </button>
+          ))}
+        </div>
+      );
+    }
+    return (
+      <div class={`discussion-panel${isMobile ? ' discussion-panel-mobile' : ''}${!isMobile && p2pDesktopCompact ? ' discussion-panel-desktop-compact' : ''}${rail ? ' discussion-panel-rail' : ''}`}>
+        {visibleList.map((discussion) => (
+          <P2pProgressCard
+            key={discussion.id}
+            discussion={discussion}
+            compact={!isMobile && !p2pDesktopCompact && !rail}
+            mobile={isMobile}
+            ultraCompact={rail || (!isMobile && p2pDesktopCompact)}
+            hidden={isMobile && p2pHidden}
+            onToggleHide={isMobile ? () => setP2pHidden((value) => !value) : undefined}
+            onStopDiscussion={onStopDiscussion}
+            onClick={discussion.fileId && onViewDiscussion ? () => onViewDiscussion(discussion.fileId!) : undefined}
+          />
+        ))}
+      </div>
+    );
+  };
 
-  const teamDiscussionRail = isTeamDiscussionRail && teamDiscussionRailHost && discussions.length > 0
+  const teamDiscussionRail = isTeamDiscussionRail
+    && teamDiscussionRailHost
+    && (nonDeveloperMode ? activeDiscussions.length > 0 : discussions.length > 0)
     ? createPortal(
       <div class="team-discussion-rail" data-testid="team-discussion-rail">
         <div class="team-discussion-rail-header">
           <span class="team-discussion-rail-title">{t('discussion.team_label')}</span>
-          <span class="team-discussion-rail-count">{discussions.length}</span>
-          {renderTeamDiscussionLayoutControls()}
+          <span class="team-discussion-rail-count">{(nonDeveloperMode ? activeDiscussions : discussions).length}</span>
+          {!nonDeveloperMode && renderTeamDiscussionLayoutControls()}
         </div>
         <div class="team-discussion-rail-scroll" data-testid="team-discussion-rail-scroll">
           {renderTeamDiscussionCards(true)}
@@ -2098,7 +2130,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             {desktopLayoutCapable ? t('subsessionBar.add_sub_session_short') : '+'}
           </button>
         )}
-        {onViewAutoDeliver && !isMobile && (
+        {!nonDeveloperMode && onViewAutoDeliver && !isMobile && (
           <button
             class={`subcard-toolbar-btn subcard-toolbar-btn-auto${desktopLayoutCapable ? ' subcard-toolbar-btn-labeled' : ''}`}
             data-testid="subsession-auto-deliver-status"
@@ -2110,7 +2142,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             {desktopLayoutCapable && <span class="subcard-toolbar-btn-label">{autoDeliverButtonLabel}</span>}
           </button>
         )}
-        {onViewDiscussions && (
+        {!nonDeveloperMode && onViewDiscussions && (
           <button
             class={`subcard-toolbar-btn subcard-toolbar-btn-discussions${desktopLayoutCapable ? ' subcard-toolbar-btn-labeled' : ''}`}
             data-onboarding="discussion-history"
@@ -2167,7 +2199,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             )}
           </button>
         )}
-        {onViewRepo && (
+        {!nonDeveloperMode && onViewRepo && (
           <button
             class={`subcard-toolbar-btn${desktopLayoutCapable ? ' subcard-toolbar-btn-labeled' : ''}`}
             data-onboarding="repo-page"
@@ -2258,31 +2290,47 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         </div>
       )}
 
-      {openSpecAutoProjection && openSpecAutoProjection.visibility !== 'conflict' && (
-        <div class="openspec-auto-subsession-progress">
-          <OpenSpecAutoDeliverRunBar
-            projection={openSpecAutoProjection}
-            stopPending={openSpecAutoStopPending}
-            compact={openSpecAutoCompact}
-            onView={onOpenSpecAutoView ?? onViewAutoDeliver ?? (() => {})}
-            onStop={onOpenSpecAutoStop ?? (() => {})}
-            onToggleCompact={onOpenSpecAutoToggleCompact}
-            onHide={onOpenSpecAutoHide}
-          />
-        </div>
+      {openSpecAutoProjection && openSpecAutoProjection.visibility !== 'conflict' && (!nonDeveloperMode || openSpecAutoIsActive) && (
+        nonDeveloperMode ? (
+          <div class="openspec-auto-subsession-progress nondev-active-automation-stop-group">
+            <button
+              type="button"
+              class="shortcut-btn nondev-active-automation-stop-btn"
+              data-testid="nondev-active-openspec-stop"
+              disabled={openSpecAutoStopPending || !onOpenSpecAutoStop}
+              onClick={onOpenSpecAutoStop ?? (() => {})}
+              title={t('non_dev_mode.stop_active_automation')}
+            >
+              <span aria-hidden="true">⏹</span>
+              <span>{t('non_dev_mode.stop_active_automation')}</span>
+            </button>
+          </div>
+        ) : (
+          <div class="openspec-auto-subsession-progress">
+            <OpenSpecAutoDeliverRunBar
+              projection={openSpecAutoProjection}
+              stopPending={openSpecAutoStopPending}
+              compact={openSpecAutoCompact}
+              onView={onOpenSpecAutoView ?? onViewAutoDeliver ?? (() => {})}
+              onStop={onOpenSpecAutoStop ?? (() => {})}
+              onToggleCompact={onOpenSpecAutoToggleCompact}
+              onHide={onOpenSpecAutoHide}
+            />
+          </div>
+        )
       )}
 
       {/* Empty state: no sub-sessions and expanded */}
-      {!collapsed && subSessions.length === 0 && discussions.length === 0 && onNew && (
+      {!collapsed && subSessions.length === 0 && (nonDeveloperMode ? activeDiscussions.length === 0 : discussions.length === 0) && onNew && (
         <div class="subcard-empty-state">
           {t('subsessionBar.empty_prefix')} <strong>+</strong> {t('subsessionBar.empty_suffix')}
         </div>
       )}
 
       {/* Discussions panel — above sub-session buttons */}
-      {discussions.length > 0 && !isTeamDiscussionRail && (
+      {(nonDeveloperMode ? activeDiscussions.length > 0 : discussions.length > 0) && !isTeamDiscussionRail && (
         <div class="team-discussion-bottom" data-testid="team-discussion-bottom">
-          {!isMobile && renderTeamDiscussionLayoutControls()}
+          {!nonDeveloperMode && !isMobile && renderTeamDiscussionLayoutControls()}
           {renderTeamDiscussionCards(false)}
         </div>
       )}

@@ -38,6 +38,19 @@ export const PREF_KEY_P2P_DROPDOWN_TAB = 'p2p_dropdown_tab';
 export const PREF_KEY_SHOW_TOOL_CALLS = 'show_tool_calls';
 
 /**
+ * Global Non-Developer UI mode preference (`非开发者模式`). Persisted under
+ * the authenticated user account via `usePref` (`SharedResource`) so toggling it
+ * applies consistently across all sessions, sub-sessions, tabs, and synced devices.
+ */
+export const PREF_KEY_NON_DEVELOPER_MODE = 'non_developer_mode';
+
+/**
+ * Session names where the user explicitly turned off Background Supervision while
+ * in Non-Developer Mode, so reopening those sessions does not auto-re-enable it.
+ */
+export const PREF_KEY_NON_DEV_SUPERVISION_DISABLED = 'non_dev_supervision_disabled_sessions';
+
+/**
  * Presentation mode for the pinned-message preview dialog. This is a user
  * preference (not session/device geometry), so it follows the authenticated
  * account across browsers through `usePref`.

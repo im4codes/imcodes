@@ -14,6 +14,7 @@ import { formatProviderQuotaTitle, type ProviderQuotaMeta } from '@shared/provid
 import { isAuthoritativeUsageContextWindowSource } from '@shared/usage-context-window.js';
 import { CAPACITY_RETRY_ACTIVITY_DETAIL_PREFIX } from '@shared/capacity-retry.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
@@ -102,6 +103,7 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   const showToolCallsLoaded = showToolCallsPref.loaded;
   const showToolCallsActive = showToolCallsValue !== false;
   const showToolCallsUndecided = showToolCallsLoaded && showToolCallsValue === null;
+  const { enabled: nonDeveloperMode, toggle: toggleNonDeveloperMode } = useNonDeveloperMode();
   const handleShowToolCallsToggle = useCallback(() => {
     // Tri-state click cycle:
     //   undecided → false (Simple; default is already Developer)
@@ -286,8 +288,8 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   }, [runExecutionClonesFeedback, t]);
   const executionCloneFeedbackPhase = runExecutionClonesFeedback?.phase ?? 'idle';
   return (
-    <div class="session-usage-footer" title={tip} data-agent-type={agentType ?? undefined}>
-      {hasContextInfo && (
+    <div class="session-usage-footer" title={nonDeveloperMode ? undefined : tip} data-agent-type={agentType ?? undefined}>
+      {!nonDeveloperMode && hasContextInfo && (
         <div class={`session-ctx-bar${ctxBurning ? ' is-burning' : ''}`}>
           <div class="session-ctx-cache" style={{ width: `${cachePct}%` }} />
           <div class="session-ctx-input" style={{ width: `${newPct}%`, left: `${cachePct}%` }} />
@@ -309,7 +311,7 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           )}
         </div>
       )}
-      {(providerQuotaText || showWeeklyAuthPrompt || isCodexSession || isAgySession) && (
+      {!nonDeveloperMode && (providerQuotaText || showWeeklyAuthPrompt || isCodexSession || isAgySession) && (
         <div class="session-usage-codex-row">
           {isCodexSession && wsClient && (
             <CodexResetCredits wsClient={wsClient} connected={connected !== false} />
@@ -373,7 +375,7 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           </span>
         )}
         <span style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          {SHOW_EXECUTION_CLONE_LAUNCHER && onRunExecutionClones && (
+          {!nonDeveloperMode && SHOW_EXECUTION_CLONE_LAUNCHER && onRunExecutionClones && (
             <span class="shortcut-btn-execution-clones-wrapper">
               <button
                 type="button"
@@ -399,50 +401,66 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
               )}
             </span>
           )}
-          <span class="shortcut-btn-tools-wrapper">
-            {/* Undecided-state bubble. Points the user at the wrench so the
-             *  first-run choice surface is obvious even before they scroll
-             *  the chat (where the larger chooser banner lives). The bubble
-             *  unmounts automatically the moment `showToolCallsUndecided`
-             *  flips false — picking either banner button or clicking the
-             *  wrench saves the pref, which clears the undecided state. */}
-            {showToolCallsUndecided && (
-              <span
-                class="shortcut-btn-tools-bubble"
-                role="status"
-                aria-live="polite"
-              >
-                {t('chat.tool_calls_choose_prompt')}
+          <button
+            type="button"
+            data-testid="nondev-mode-toggle"
+            class={`shortcut-btn shortcut-btn-nondev-mode${nonDeveloperMode ? ' is-on' : ''}`}
+            aria-pressed={nonDeveloperMode}
+            aria-label={t('non_dev_mode.toggle_aria')}
+            title={t(nonDeveloperMode ? 'non_dev_mode.toggle_off_hint' : 'non_dev_mode.toggle_on_hint')}
+            onClick={toggleNonDeveloperMode}
+          >
+            <span class="shortcut-btn-nondev-dot" aria-hidden="true" />
+            <span>{t('non_dev_mode.toggle_label')}</span>
+          </button>
+          {!nonDeveloperMode && (
+            <>
+              <span class="shortcut-btn-tools-wrapper">
+                {/* Undecided-state bubble. Points the user at the wrench so the
+                 *  first-run choice surface is obvious even before they scroll
+                 *  the chat (where the larger chooser banner lives). The bubble
+                 *  unmounts automatically the moment `showToolCallsUndecided`
+                 *  flips false — picking either banner button or clicking the
+                 *  wrench saves the pref, which clears the undecided state. */}
+                {showToolCallsUndecided && (
+                  <span
+                    class="shortcut-btn-tools-bubble"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {t('chat.tool_calls_choose_prompt')}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  class={`shortcut-btn shortcut-btn-icon shortcut-btn-tools${showToolCallsActive ? ' is-on' : ''}${showToolCallsUndecided ? ' is-undecided' : ''}`}
+                  title={
+                    showToolCallsActive
+                      ? t('chat.tool_calls_toggle_hide')
+                      : showToolCallsUndecided
+                        ? t('chat.tool_calls_toggle_undecided')
+                        : t('chat.tool_calls_toggle_show')
+                  }
+                  aria-label={
+                    showToolCallsActive
+                      ? t('chat.tool_calls_toggle_hide')
+                      : t('chat.tool_calls_toggle_show')
+                  }
+                  aria-pressed={showToolCallsActive}
+                  onClick={handleShowToolCallsToggle}
+                >
+                  🛠
+                </button>
               </span>
-            )}
-            <button
-              type="button"
-              class={`shortcut-btn shortcut-btn-icon shortcut-btn-tools${showToolCallsActive ? ' is-on' : ''}${showToolCallsUndecided ? ' is-undecided' : ''}`}
-              title={
-                showToolCallsActive
-                  ? t('chat.tool_calls_toggle_hide')
-                  : showToolCallsUndecided
-                    ? t('chat.tool_calls_toggle_undecided')
-                    : t('chat.tool_calls_toggle_show')
-              }
-              aria-label={
-                showToolCallsActive
-                  ? t('chat.tool_calls_toggle_hide')
-                  : t('chat.tool_calls_toggle_show')
-              }
-              aria-pressed={showToolCallsActive}
-              onClick={handleShowToolCallsToggle}
-            >
-              🛠
-            </button>
-          </span>
-          {modelLabel && <span class="session-usage-model" title={modelTitle}>{modelLabel}</span>}
-          {hasContextInfo && <span class="session-usage-tokens">{fmt(total)} / {fmt(ctx)} ({pctStr}%)</span>}
-          {inlineQuotaText && !providerQuotaText && <span class="session-usage-tokens">{inlineQuotaText}</span>}
-          {sessionCost > 0 && (
-            <span class="session-usage-cost">
-              {formatCost(sessionCost)} · wk {formatCost(weeklyCost)} · mo {formatCost(monthlyCost)}
-            </span>
+              {modelLabel && <span class="session-usage-model" title={modelTitle}>{modelLabel}</span>}
+              {hasContextInfo && <span class="session-usage-tokens">{fmt(total)} / {fmt(ctx)} ({pctStr}%)</span>}
+              {inlineQuotaText && !providerQuotaText && <span class="session-usage-tokens">{inlineQuotaText}</span>}
+              {sessionCost > 0 && (
+                <span class="session-usage-cost">
+                  {formatCost(sessionCost)} · wk {formatCost(weeklyCost)} · mo {formatCost(monthlyCost)}
+                </span>
+              )}
+            </>
           )}
         </span>
       </div>

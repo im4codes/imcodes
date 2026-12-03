@@ -720,7 +720,9 @@
     "tts_stop": "Detener lectura",
     "tts_autoread_on": "Activar lectura automática de respuestas",
     "tts_autoread_off": "Desactivar lectura automática y detener",
-    "tts_settings": "Ajustes de voz"
+    "tts_settings": "Ajustes de voz",
+    "tool_activity_nondev_running": "Ejecutando herramientas ({{count}} llamadas)",
+    "tool_activity_nondev_done": "Se usaron {{count}} herramientas"
   },
   "session": {
     "incognito": "Sesión de incógnito",
@@ -1106,7 +1108,8 @@
       "defaultsLoadFailed": "No se pudieron cargar los valores globales predeterminados de supervisión. Actualiza antes de guardar los cambios del grupo de ejecución.",
       "brainOnly": "Solo la sesión Brain puede activar la supervisión o auditoría automáticas.",
       "quickTitle": "Modo automático",
-      "settingsTitle": "Configuración de supervisión y auditoría"
+      "settingsTitle": "Configuración de supervisión y auditoría",
+      "no_logged_in_provider": "Aún no hay ningún proveedor de IA conectado. Inicia sesión en al menos un proveedor de IA."
     },
     "approval": {
       "pending": "Se requiere aprobación",
@@ -6340,5 +6343,15 @@
     "cancel": "Cancelar",
     "later": "Más tarde",
     "dismiss": "Cerrar"
+  },
+  "non_dev_mode": {
+    "toggle_label": "No Dev",
+    "toggle_aria": "Alternar modo global no desarrollador",
+    "toggle_on_hint": "Cambiar al modo global no desarrollador (oculta controles técnicos en todas las sesiones)",
+    "toggle_off_hint": "Modo global no desarrollador activo (clic para volver al modo desarrollador)",
+    "supervision_on": "Asistencia: Activa",
+    "supervision_off": "Asistencia: Inactiva",
+    "supervision_toggle_hint": "Activar o desactivar la supervisión automática en segundo plano",
+    "stop_active_automation": "Detener flujo activo"
   }
 }

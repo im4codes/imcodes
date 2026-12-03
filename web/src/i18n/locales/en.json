@@ -720,7 +720,9 @@
     "tts_stop": "Stop reading",
     "tts_autoread_on": "Enable auto-read replies",
     "tts_autoread_off": "Disable auto-read and stop speaking",
-    "tts_settings": "Voice settings"
+    "tts_settings": "Voice settings",
+    "tool_activity_nondev_running": "Running tools ({{count}} called)",
+    "tool_activity_nondev_done": "Used {{count}} tools"
   },
   "session": {
     "incognito": "Incognito session",
@@ -1106,7 +1108,8 @@
       "defaultsLoadFailed": "Global supervision defaults failed to load. Refresh before saving execution pool changes.",
       "brainOnly": "Only the Brain session can enable automatic supervision or automatic audit.",
       "quickTitle": "Auto mode",
-      "settingsTitle": "Supervision & Audit Settings"
+      "settingsTitle": "Supervision & Audit Settings",
+      "no_logged_in_provider": "No AI provider is signed in yet. Please sign in to at least one AI provider first."
     },
     "approval": {
       "pending": "Approval required",
@@ -6340,5 +6343,15 @@
     "cancel": "Cancel",
     "later": "Later",
     "dismiss": "Dismiss"
+  },
+  "non_dev_mode": {
+    "toggle_label": "Non-Dev",
+    "toggle_aria": "Toggle Global Non-Developer Mode",
+    "toggle_on_hint": "Switch to Global Non-Developer Mode (hides engineering controls across sessions)",
+    "toggle_off_hint": "Global Non-Developer Mode is active (click to return to Developer Mode)",
+    "supervision_on": "Co-pilot: On",
+    "supervision_off": "Co-pilot: Off",
+    "supervision_toggle_hint": "Toggle automatic background supervision",
+    "stop_active_automation": "Stop running workflow"
   }
 }

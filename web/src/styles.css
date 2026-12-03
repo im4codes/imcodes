@@ -1265,6 +1265,81 @@ html.native-ios-mac .chat-dl-btn {
  *   - undecided → grey border with a pulsing green ring (drawing the user's
  *                 eye to make the first-run choice). */
 .shortcut-btn-tools { font-size: 13px; line-height: 1; opacity: 0.68; filter: grayscale(0.45); border-color: rgba(125,211,252,0.18); }
+.shortcut-btn-nondev-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #cbd5e1;
+  border-color: rgba(148,163,184,0.28);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.shortcut-btn-nondev-mode:hover:not(:disabled) {
+  border-color: rgba(96,165,250,0.52);
+  color: #e2e8f0;
+  background: rgba(30,58,138,0.22);
+}
+.shortcut-btn-nondev-mode.is-on {
+  border-color: rgba(56,189,248,0.65);
+  background: rgba(12,74,110,0.34);
+  color: #bae6fd;
+  box-shadow: 0 0 0 1px rgba(56,189,248,0.16);
+}
+.shortcut-btn-nondev-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #64748b;
+  flex-shrink: 0;
+}
+.shortcut-btn-nondev-mode.is-on .shortcut-btn-nondev-dot {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56,189,248,0.8);
+}
+.shortcut-btn-nondev-supervision {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+.shortcut-btn-nondev-supervision.is-on {
+  color: #a7f3d0;
+  border-color: rgba(52,211,153,0.55);
+  background: rgba(6,78,59,0.28);
+}
+.shortcut-btn-nondev-supervision.is-on .shortcut-btn-auto-dot {
+  background: #34d399;
+}
+.shortcut-btn-nondev-supervision.is-off {
+  color: #94a3b8;
+  border-color: rgba(148,163,184,0.25);
+}
+.shortcut-btn-nondev-supervision.is-off .shortcut-btn-auto-dot {
+  background: #64748b;
+}
+.nondev-active-automation-stop-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.nondev-active-automation-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fecaca;
+  border-color: rgba(248,113,113,0.5);
+  background: rgba(127,29,29,0.32);
+  padding: 3px 9px;
+  border-radius: 999px;
+}
 .shortcut-btn-tools:hover:not(:disabled) { opacity: 1; filter: none; border-color: rgba(34,211,238,0.42); color: #dbeafe; background: rgba(8,145,178,0.14); }
 .shortcut-btn-tools.is-on { background: rgba(20,83,45,0.28); border-color: rgba(52,211,153,0.62); color: #86efac; opacity: 1; filter: none; box-shadow: 0 0 0 1px rgba(52,211,153,0.18), 0 0 12px rgba(52,211,153,0.16); }
 .shortcut-btn-tools.is-on:hover:not(:disabled) { background: rgba(20,83,45,0.42); border-color: rgba(74,222,128,0.78); color: #bbf7d0; }
@@ -9271,6 +9346,22 @@ html.native-ios-mac .chat-dl-btn {
 .chat-tool-activity:focus-visible { outline: 1px solid #67e8f9; outline-offset: 2px; }
 .chat-tool-activity.is-running::before { animation: chat-tool-activity-scan 2.4s ease-in-out infinite; }
 .chat-tool-activity.has-error { border-color: rgba(248, 113, 113, 0.34); }
+.chat-tool-activity.chat-tool-activity-nondev {
+  cursor: default;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 5px 10px;
+}
+.chat-tool-activity.chat-tool-activity-nondev:hover {
+  border-color: rgba(34, 211, 238, 0.2);
+  box-shadow: none;
+}
+.chat-tool-activity-nondev-text {
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
 .chat-tool-activity-core {
   position: relative;
   flex: 0 0 auto;

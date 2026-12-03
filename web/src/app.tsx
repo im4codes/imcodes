@@ -315,6 +315,7 @@ import { SessionTree } from './components/SessionTree.js';
 import { P2pRingProgress } from './components/P2pRingProgress.js';
 import { useUnreadCounts } from './hooks/useUnreadCounts.js';
 import { useCronJobCount } from './hooks/useCronJobCount.js';
+import { useNonDeveloperMode } from './hooks/useNonDeveloperMode.js';
 import { SidebarPinnedPanel } from './components/SidebarPinnedPanel.js';
 import {
   DEFAULT_SUBSESSION_ACCENT_COLOR,
@@ -12957,10 +12958,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null
   );
 
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const renderTeamDiscussionRailHost = () => (
     !isMobile
       && selectedServerId
-      && visibleTeamDiscussions.length > 0
+      && (nonDeveloperMode
+        ? visibleTeamDiscussions.some(isBarActiveDiscussion)
+        : visibleTeamDiscussions.length > 0)
       && teamDiscussionLayout === TEAM_DISCUSSION_LAYOUT.RIGHT
       ? (
         <aside

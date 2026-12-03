@@ -467,6 +467,7 @@ import {
 } from '../../../shared/task-pair.js';
 import { TASK_PAIR_CLOSE_MSG } from '../../../shared/task-pair-close.js';
 import { TASK_PAIR_BRIEF_MSG } from '../../../shared/task-pair-brief.js';
+import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../../shared/supervision-auto-resolve.js';
 import {
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
   isGlobalTaskTerminalStatus,
@@ -10571,7 +10572,8 @@ export class WsBridge {
     if (type === AGENT_SKILLS_MSG.LIST_RESPONSE || type === AGENT_SKILLS_MSG.RUN_RESPONSE
       || type === AGENT_MCP_MSG.LIST_RESPONSE || type === AGENT_MCP_MSG.RUN_RESPONSE
       || type === TASK_PAIR_CLOSE_MSG.RESPONSE
-      || type === TASK_PAIR_BRIEF_MSG.RESPONSE) {
+      || type === TASK_PAIR_BRIEF_MSG.RESPONSE
+      || type === SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE) {
       const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
       if (requestId) this.machineConfigRequests.resolve(requestId, msg);
       return;

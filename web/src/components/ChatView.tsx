@@ -164,6 +164,7 @@ import { shouldUseIosMacTextScale } from '../native-platform.js';
 import { subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { SessionRepoBranchSummary } from './SessionRepoBranchSummary.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { PREF_KEY_MESSAGE_PIN_PREVIEW_MODE, PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import type { TimelineHistoryStatus, TimelineHistoryStepKey } from '../hooks/useTimeline.js';
 import { positionChatActionMenu } from '../chat-action-menu-position.js';
@@ -3832,15 +3833,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   //   value === null  → undecided (first run); show by default and surface a
   //                     one-time chooser banner above the timeline if the
   //                     user has actually generated developer-detail events.
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const showToolCallsPref = usePref<boolean>(PREF_KEY_SHOW_TOOL_CALLS, { parse: parseBooleanish });
   const showToolCalls = showToolCallsPref.value !== false;
+  const effectiveShowToolCalls = nonDeveloperMode ? false : showToolCalls;
   const showToolCallsUndecided = showToolCallsPref.loaded && showToolCallsPref.value === null;
   // Only show the chooser banner when the user has events the toggle would
   // actually affect. If the timeline has no tool/file/memory rows, the
   // choice is hypothetical and the prompt would be confusing. Mirrors the
   // exact set the show_tool_calls preference governs in `buildViewItems`.
   const hasToolEvents = showToolCallsUndecided && !preview ? historySignals.hasAnyToolEvent : false;
-  const showFirstTimeChooser = showToolCallsUndecided && hasToolEvents && !preview;
+  const showFirstTimeChooser = !nonDeveloperMode && showToolCallsUndecided && hasToolEvents && !preview;
   const handleChooserPickDeveloper = useCallback(() => {
     void showToolCallsPref.save(true);
   }, [showToolCallsPref]);
@@ -4092,8 +4095,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // conversation. See `buildViewItemsTail`. Daemon notices are localized only
   // on the sliced window events rather than copying the full history on every chunk.
   const derivedTail = useMemo(
-    () => buildViewItemsTail(rawSourceEvents, showToolCalls, effectiveRenderLimit, localizeTimelineEvent),
-    [rawSourceEvents, showToolCalls, effectiveRenderLimit, localizeTimelineEvent],
+    () => buildViewItemsTail(rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent),
+    [rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent],
   );
   const viewItems = derivedTail.items;
   const windowEvents = derivedTail.windowEvents;
@@ -4256,8 +4259,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
    * the effect below absorbs them as already-counted instead.
    */
   const finalVisibleEventIds = useMemo(
-    () => getFinalVisibleEventIds(windowEvents, showToolCalls),
-    [windowEvents, showToolCalls],
+    () => getFinalVisibleEventIds(windowEvents, effectiveShowToolCalls),
+    [windowEvents, effectiveShowToolCalls],
   );
   const previousWindowStartRef = useRef(derivedTail.windowStartIndex);
   useEffect(() => {
@@ -4299,8 +4302,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     [visibleScrollViewItems, historyGapPlacement],
   );
   const renderedRevision = useMemo(
-    () => getRenderedViewRevision(displayViewItems),
-    [displayViewItems],
+    () => `${getRenderedViewRevision(displayViewItems)}:${nonDeveloperMode ? 'nd' : 'dev'}`,
+    [displayViewItems, nonDeveloperMode],
   );
   const viewItemsRef = useRef(viewItems);
   viewItemsRef.current = viewItems;
@@ -6378,13 +6381,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               onChange={setChatFontPrefs}
               variant="compact"
             />
-            <SessionRepoBranchSummary
-              sessionId={sessionId}
-              projectDir={workdir}
-              serverId={serverId}
-              onOpenRepo={onViewRepo}
-              className="session-repo-branch-summary-chat-titlebar"
-            />
+            {!nonDeveloperMode && (
+              <SessionRepoBranchSummary
+                sessionId={sessionId}
+                projectDir={workdir}
+                serverId={serverId}
+                onOpenRepo={onViewRepo}
+                className="session-repo-branch-summary-chat-titlebar"
+              />
+            )}
             {pinsEnabled && sessionId && (
               <MessagePinsBar
                 pins={messagePins.pins}
@@ -6406,7 +6411,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 }}
               />
             )}
-            {sessionId && (
+            {!nonDeveloperMode && sessionId && (
               <button
                 type="button"
                 class="chat-session-usage-btn"
@@ -6762,7 +6767,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />;
             }
             if (item.type === 'tool-activity') {
-              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
+              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
@@ -7216,20 +7221,53 @@ function deriveToolCallDisplay(event: TimelineEvent): { toolName: string; toolIn
   return { toolName, toolInput: pickMergedToolInput(toolName, callInput, resultInput) };
 }
 
-function getToolActivityCounts(events: TimelineEvent[]) {
-  let terminal = 0;
-  let failed = 0;
+export function getToolActivityCounts(events: TimelineEvent[]) {
+  const unmergedCallsById = new Map<string, number>();
+  const entries: Array<{ completed: boolean; failed: boolean }> = [];
+
   for (const event of events) {
-    const isCompleted = event.type === 'tool.result' || event.payload._merged === true;
-    if (!isCompleted) continue;
-    terminal++;
-    if (event.payload.error || event.payload._toolFailed === true) failed++;
+    const callId = typeof event.payload.toolCallId === 'string' && event.payload.toolCallId.trim()
+      ? event.payload.toolCallId.trim()
+      : '';
+    const isResult = event.type === 'tool.result';
+    const isCompleted = isResult || event.payload._merged === true;
+    const isFailed = isCompleted && Boolean(event.payload.error || event.payload._toolFailed === true);
+
+    if (isResult) {
+      if (callId && unmergedCallsById.has(callId)) {
+        const callIdx = unmergedCallsById.get(callId)!;
+        unmergedCallsById.delete(callId);
+        entries[callIdx] = { completed: true, failed: entries[callIdx].failed || isFailed };
+        continue;
+      }
+      entries.push({ completed: true, failed: isFailed });
+      continue;
+    }
+
+    const idx = entries.length;
+    entries.push({ completed: isCompleted, failed: isFailed });
+    if (!isCompleted && callId && !unmergedCallsById.has(callId)) {
+      unmergedCallsById.set(callId, idx);
+    }
+  }
+
+  let completed = 0;
+  let failed = 0;
+  let running = 0;
+  for (const entry of entries) {
+    if (!entry.completed) {
+      running++;
+    } else if (entry.failed) {
+      failed++;
+    } else {
+      completed++;
+    }
   }
   return {
-    total: events.length,
-    completed: Math.max(0, terminal - failed),
+    total: entries.length,
+    completed,
     failed,
-    running: Math.max(0, events.length - terminal),
+    running,
   };
 }
 
@@ -7434,6 +7472,7 @@ function ToolActivityPeek({
 function ToolActivitySummary({
   events,
   visible = true,
+  nonDeveloperMode = false,
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
@@ -7448,6 +7487,7 @@ function ToolActivitySummary({
 }: {
   events: TimelineEvent[];
   visible?: boolean;
+  nonDeveloperMode?: boolean;
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
@@ -7545,6 +7585,25 @@ function ToolActivitySummary({
   }, [!peekAnchor]);
 
   if (counts.total === 0) return null;
+
+  if (nonDeveloperMode) {
+    const nonDevText = counts.running > 0
+      ? t('chat.tool_activity_nondev_running', { count: counts.total })
+      : t('chat.tool_activity_nondev_done', { count: counts.total });
+    return (
+      <div class="chat-tool-activity-wrap is-nondev">
+        <div
+          class={`chat-tool-activity chat-tool-activity-nondev${counts.running > 0 ? ' is-running' : ''}`}
+          data-testid="chat-tool-nondev-summary"
+          role="status"
+          aria-live="polite"
+        >
+          <span class="chat-tool-activity-core" aria-hidden="true" />
+          <span class="chat-tool-activity-nondev-text">{nonDevText}</span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div class={`chat-tool-activity-wrap${expanded ? ' is-expanded' : ''}`}>

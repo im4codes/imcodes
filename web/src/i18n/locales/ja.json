@@ -720,7 +720,9 @@
     "tts_stop": "読み上げ停止",
     "tts_autoread_on": "新しい返信の自動読み上げを有効にする",
     "tts_autoread_off": "自動読み上げをオフにして停止",
-    "tts_settings": "音声設定"
+    "tts_settings": "音声設定",
+    "tool_activity_nondev_running": "ツール実行中（{{count}} 件呼び出し）",
+    "tool_activity_nondev_done": "ツールを {{count}} 件呼び出しました"
   },
   "session": {
     "incognito": "シークレットセッション",
@@ -1106,7 +1108,8 @@
       "defaultsLoadFailed": "グローバル監督の既定設定を読み込めませんでした。実行プールの変更を保存する前に再読み込みしてください。",
       "brainOnly": "自動監督または自動監査を有効にできるのは Brain セッションだけです。",
       "quickTitle": "自動モード",
-      "settingsTitle": "監督・監査設定"
+      "settingsTitle": "監督・監査設定",
+      "no_logged_in_provider": "ログイン済みの AI プロバイダーがありません。まず少なくとも1つの AI プロバイダーにログインしてください。"
     },
     "approval": {
       "pending": "承認が必要",
@@ -6340,5 +6343,15 @@
     "cancel": "キャンセル",
     "later": "後で",
     "dismiss": "閉じる"
+  },
+  "non_dev_mode": {
+    "toggle_label": "シンプル",
+    "toggle_aria": "グローバル非開発者モードを切り替え",
+    "toggle_on_hint": "グローバル非開発者モードへ切り替え（全セッションで開発者UIを非表示）",
+    "toggle_off_hint": "グローバル非開発者モード有効中（クリックで開発者モードに戻る）",
+    "supervision_on": "自動連携: オン",
+    "supervision_off": "自動連携: オフ",
+    "supervision_toggle_hint": "自動バックグラウンド監督のオン/オフ",
+    "stop_active_automation": "実行中の処理を停止"
   }
 }
