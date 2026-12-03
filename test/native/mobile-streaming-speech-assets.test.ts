@@ -2783,7 +2783,9 @@ it.skipIf(!swiftCompiler)('executes AppDelegate.reconcileCachedOtaBundles to pur
   await setup();
   const appDelegateSource = await readFile(new URL('../../web/ios/App/App/AppDelegate.swift', import.meta.url), 'utf8');
   const startIdx = appDelegateSource.indexOf('private static let nativeBundledBuildIdKey');
-  const endIdx = appDelegateSource.lastIndexOf('}');
+  const endIdx = appDelegateSource.indexOf('// ── Interactive Notification Actions', startIdx);
+  expect(startIdx).toBeGreaterThan(-1);
+  expect(endIdx).toBeGreaterThan(startIdx);
   const extracted = appDelegateSource.slice(startIdx, endIdx);
   const harness = `
 import Foundation

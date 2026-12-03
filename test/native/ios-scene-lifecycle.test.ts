@@ -60,7 +60,11 @@ describe('iOS UIScene lifecycle migration for iPhone Duo / foldables', () => {
     expect(appDelegate).toContain('func handleContinueUserActivity(_ userActivity: NSUserActivity');
     expect(appDelegate).toContain('if bridge.plugin(withName: "StreamingSpeech") == nil');
     expect(appDelegate).toContain('bridge.registerPluginInstance(StreamingSpeechPlugin())');
-    expect(appDelegate).not.toMatch(/NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|setValue\(|_UI|_WK/);
+    const privateApiPattern = /NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|setValue\([^)]*forKey(?:Path)?\s*:|_UI|_WK/;
+    expect(appDelegate).not.toMatch(privateApiPattern);
+    expect('obj.setValue(x, forKey: "y")').toMatch(privateApiPattern);
+    expect('obj.setValue(x, forKeyPath: "a.b")').toMatch(privateApiPattern);
+    expect('request.setValue("application/json", forHTTPHeaderField: "Content-Type")').not.toMatch(privateApiPattern);
 
     const pbxproj = readFileSync(join(IOS_APP_ROOT, 'App.xcodeproj/project.pbxproj'), 'utf8');
     expect(pbxproj).toContain('/* SceneDelegate.swift */');
@@ -82,9 +86,29 @@ import UIKit
 import WebKit
 import Foundation
 
-class CAPBridgePlugin: NSObject {}
-typealias CAPPlugin = CAPBridgePlugin
-protocol CAPBridgeProtocol: AnyObject {
+open class CAPBridgePlugin: NSObject {}
+public typealias CAPPlugin = CAPBridgePlugin
+public let CAPPluginReturnPromise = "promise"
+public struct CAPPluginMethod {
+    public let name: String
+    public let returnType: String
+    public init(name: String, returnType: String) {
+        self.name = name
+        self.returnType = returnType
+    }
+}
+public protocol CAPBridgedPlugin {
+    var identifier: String { get }
+    var jsName: String { get }
+    var pluginMethods: [CAPPluginMethod] { get }
+}
+public class CAPPluginCall: NSObject {
+    public func getString(_ key: String) -> String? { nil }
+    public func getBool(_ key: String) -> Bool? { nil }
+    public func resolve(_ data: [String: Any] = [:]) {}
+    public func reject(_ message: String) {}
+}
+public protocol CAPBridgeProtocol: AnyObject {
     var webView: WKWebView? { get }
     func plugin(withName: String) -> CAPPlugin?
     func registerPluginInstance(_ plugin: CAPBridgePlugin)
