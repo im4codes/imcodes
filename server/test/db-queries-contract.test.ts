@@ -614,7 +614,7 @@ describe('db queries contracts', () => {
     }
   });
 
-  it('preserves existing sub_sessions.transport_config on sync conflict unless strictly newer version is supplied', async () => {
+  it('never overwrites existing sub_sessions.transport_config on sync conflict and surfaces RETURNING authority cleanly', async () => {
     const db = makeDb();
 
     await queries.createSubSession(
@@ -638,9 +638,19 @@ describe('db queries contracts', () => {
       null,
       { customFlag: 'stale-A' },
     );
-    expect(db.execute.mock.calls.at(-1)?.[0]).toContain('transport_config = sub_sessions.transport_config');
+    const firstCallSql = String(db.queryOne.mock.calls.at(-1)?.[0] ?? '');
+    expect(firstCallSql).toContain('transport_config = sub_sessions.transport_config');
+    expect(firstCallSql).toContain('RETURNING *');
+    expect(firstCallSql).not.toContain('$22');
 
-    await queries.createSubSession(
+    // Even when a caller tries passing older/newer timestamps via sync, ON CONFLICT preserves sub_sessions.transport_config unconditionally.
+    db.queryOne.mockResolvedValueOnce({
+      id: 'sub-sync-1',
+      server_id: 'srv-1',
+      transport_config: { customFlag: 'persisted-B' },
+      updated_at: 2_000,
+    });
+    const res = await queries.upsertSubSessionWithResult(
       db,
       'sub-sync-1',
       'srv-1',
@@ -659,13 +669,48 @@ describe('db queries contracts', () => {
       null,
       null,
       null,
-      { customFlag: 'newer-C' },
+      { customFlag: 'uninvited-C' },
       null,
-      { transportConfigVersion: 1_005 },
     );
-    expect(db.execute.mock.calls.at(-1)?.[0]).toContain('$22::bigint > COALESCE(sub_sessions.updated_at, 0)');
+    const secondCallSql = String(db.queryOne.mock.calls.at(-1)?.[0] ?? '');
+    expect(secondCallSql).toContain('transport_config = sub_sessions.transport_config');
+    expect(secondCallSql).not.toContain('$22');
+    expect(res.confirmedTransport).toEqual({
+      transportConfig: { customFlag: 'persisted-B' },
+      transportConfigVersion: 2_000,
+    });
 
-    await queries.createSubSessionsBatch(db, [
+    // When RETURNING returns null (row missing or unreturned), confirmedTransport stays null rather than fabricating from input.
+    db.queryOne.mockResolvedValueOnce(null);
+    const unconfirmed = await queries.upsertSubSessionWithResult(
+      db,
+      'sub-sync-missing',
+      'srv-1',
+      'qwen',
+      null,
+      '/proj',
+      'Worker',
+      null,
+      null,
+      'deck_proj_brain',
+      'transport',
+      'qwen',
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      { customFlag: 'raw-unconfirmed' },
+      null,
+    );
+    expect(unconfirmed.confirmedTransport).toBeNull();
+
+    // Batch upsert uses RETURNING id, transport_config, updated_at and never accepts a version override column.
+    db.query.mockResolvedValueOnce([
+      { id: 'batch-1', transport_config: { customFlag: 'persisted-batch-B' }, updated_at: 3_000 },
+    ]);
+    const confirmedMap = await queries.createSubSessionsBatch(db, [
       {
         id: 'batch-1',
         serverId: 'srv-1',
@@ -676,7 +721,25 @@ describe('db queries contracts', () => {
         ccSessionId: null,
         transportConfig: { customFlag: 'stale-A' },
       },
+      {
+        id: 'batch-unreturned',
+        serverId: 'srv-1',
+        type: 'qwen',
+        shellBin: null,
+        cwd: '/proj',
+        label: 'Batch Unreturned',
+        ccSessionId: null,
+        transportConfig: { customFlag: 'raw-unconfirmed' },
+      },
     ]);
-    expect(db.execute.mock.calls.at(-1)?.[0]).toContain('transport_config = sub_sessions.transport_config');
+    const batchSql = String(db.query.mock.calls.at(-1)?.[0] ?? '');
+    expect(batchSql).toContain('transport_config = sub_sessions.transport_config');
+    expect(batchSql).toContain('RETURNING id, transport_config, updated_at');
+    expect(batchSql).not.toContain('batch_input');
+    expect(confirmedMap.get('batch-1')).toEqual({
+      transportConfig: { customFlag: 'persisted-batch-B' },
+      transportConfigVersion: 3_000,
+    });
+    expect(confirmedMap.has('batch-unreturned')).toBe(false);
   });
 });

@@ -258,21 +258,31 @@ function makeDb(
   nodeId?: string | null,
 ) {
   const db = {
-    queryOne: async () => ({
-      token_hash: tokenHash, owner_status: 'active',
-      node_role: nodeRole,
-      revoked_at: null,
-      os,
-      ...(nodeId !== undefined ? { node_id: nodeId } : {}),
-      ...(ownerUserId ? { user_id: ownerUserId } : {}),
-      ...(controlledUpgrade
-        ? {
-          controlled_upgrade_status: controlledUpgrade.status,
-          controlled_upgrade_target_version: controlledUpgrade.target,
-          controlled_upgrade_reason: controlledUpgrade.reason ?? null,
-        }
-        : {}),
-    }),
+    queryOne: async (sql?: string, params: unknown[] = []) => {
+      if (sql?.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+        return {
+          id: params[0],
+          server_id: params[1],
+          transport_config: typeof params[19] === 'string' ? JSON.parse(params[19]) : {},
+          updated_at: Number(params[14] ?? 1000),
+        };
+      }
+      return {
+        token_hash: tokenHash, owner_status: 'active',
+        node_role: nodeRole,
+        revoked_at: null,
+        os,
+        ...(nodeId !== undefined ? { node_id: nodeId } : {}),
+        ...(ownerUserId ? { user_id: ownerUserId } : {}),
+        ...(controlledUpgrade
+          ? {
+            controlled_upgrade_status: controlledUpgrade.status,
+            controlled_upgrade_target_version: controlledUpgrade.target,
+            controlled_upgrade_reason: controlledUpgrade.reason ?? null,
+          }
+          : {}),
+      };
+    },
     query: async () => [],
     execute: async () => ({ changes: 1 }),
     exec: async () => {},
@@ -6522,8 +6532,17 @@ describe('WsBridge', () => {
 
     it('infers transport runtime for sdk subsession.sync payloads that omit runtimeType', async () => {
       const executeCalls: unknown[][] = [];
-      const db = makeDb('valid-hash') as unknown as {
+      const baseDb = makeDb('valid-hash');
+      const db = baseDb as unknown as {
+        queryOne: (sql: string, params?: unknown[]) => Promise<unknown>;
         execute: (sql: string, params: unknown[]) => Promise<{ changes: number }>;
+      };
+      const origQueryOne = db.queryOne.bind(db);
+      db.queryOne = async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO sub_sessions')) {
+          executeCalls.push(params);
+        }
+        return origQueryOne(sql, params);
       };
       db.execute = async (_sql: string, params: unknown[]) => {
         executeCalls.push(params);

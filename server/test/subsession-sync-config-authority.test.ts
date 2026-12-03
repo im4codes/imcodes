@@ -50,7 +50,14 @@ class MockWs extends EventEmitter {
  * `createSubSession`, `createSubSessionsBatch`, `updateSubSession`,
  * `getSubSessionById`, `getSubSessionsByIds`, and `getSubSessionsByServer`.
  */
-function createStatefulSubSessionDb(serverId: string, tokenHash: string): {
+function createStatefulSubSessionDb(
+  serverId: string,
+  tokenHash: string,
+  opts?: {
+    dropSingleReturning?: () => boolean;
+    omitBatchReturningId?: () => string | null;
+  },
+): {
   db: Database;
   rows: Map<string, DbSubSession>;
 } {
@@ -79,13 +86,11 @@ function createStatefulSubSessionDb(serverId: string, tokenHash: string): {
       effort: string | null;
       transportConfig: Record<string, unknown>;
       executionCloneMetadata: Record<string, unknown> | null;
-      incomingVersion: number | null;
     },
-    hasVersionGuard: boolean,
-  ) => {
+  ): DbSubSession => {
     const existing = rows.get(incoming.id);
     if (!existing) {
-      rows.set(incoming.id, {
+      const inserted: DbSubSession = {
         id: incoming.id,
         server_id: incoming.serverId,
         type: incoming.type,
@@ -109,19 +114,16 @@ function createStatefulSubSessionDb(serverId: string, tokenHash: string): {
         effort: incoming.effort,
         transport_config: incoming.transportConfig,
         execution_clone_metadata: incoming.executionCloneMetadata,
-      });
-      return;
+      };
+      rows.set(incoming.id, inserted);
+      return inserted;
     }
 
-    const versionAllowsOverwrite = hasVersionGuard
-      && incoming.incomingVersion !== null
-      && incoming.incomingVersion > existing.updated_at;
     const nextUpdatedAt = Math.max(
       existing.updated_at + 1,
       incoming.updatedAt,
-      versionAllowsOverwrite ? incoming.incomingVersion! : 0,
     );
-    rows.set(incoming.id, {
+    const updated: DbSubSession = {
       ...existing,
       type: incoming.type,
       shell_bin: incoming.shellBin,
@@ -140,17 +142,47 @@ function createStatefulSubSessionDb(serverId: string, tokenHash: string): {
       requested_model: incoming.requestedModel ?? existing.requested_model,
       active_model: incoming.activeModel ?? existing.active_model,
       effort: incoming.effort ?? existing.effort,
-      transport_config: versionAllowsOverwrite
-        ? incoming.transportConfig
-        : (existing.transport_config as Record<string, unknown>),
+      // Existing sub_sessions.transport_config is ALWAYS preserved on sync conflict.
+      transport_config: existing.transport_config as Record<string, unknown>,
       execution_clone_metadata: incoming.executionCloneMetadata,
-    });
+    };
+    rows.set(incoming.id, updated);
+    return updated;
   };
+
+  const parseSubSessionParams = (params: unknown[], offset = 0) => ({
+    id: String(params[offset]),
+    serverId: String(params[offset + 1]),
+    type: String(params[offset + 2]),
+    shellBin: params[offset + 3] as string | null,
+    cwd: params[offset + 4] as string | null,
+    label: params[offset + 5] as string | null,
+    ccSessionId: params[offset + 6] as string | null,
+    geminiSessionId: params[offset + 7] as string | null,
+    parentSession: params[offset + 8] as string | null,
+    runtimeType: params[offset + 9] as string | null,
+    providerId: params[offset + 10] as string | null,
+    providerSessionId: params[offset + 11] as string | null,
+    description: params[offset + 12] as string | null,
+    createdAt: Number(params[offset + 13]),
+    updatedAt: Number(params[offset + 14]),
+    ccPresetId: params[offset + 15] as string | null,
+    requestedModel: params[offset + 16] as string | null,
+    activeModel: params[offset + 17] as string | null,
+    effort: params[offset + 18] as string | null,
+    transportConfig: JSON.parse(String(params[offset + 19])) as Record<string, unknown>,
+    executionCloneMetadata: params[offset + 20] == null ? null : JSON.parse(String(params[offset + 20])) as Record<string, unknown>,
+  });
 
   const db = {
     queryOne: async <T>(sql: string, params: unknown[] = []): Promise<T | null> => {
       if (sql.includes('token_hash')) {
         return { token_hash: tokenHash, owner_status: 'active', node_role: 'full', user_id: 'owner-1', revoked_at: null } as T;
+      }
+      if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+        const upserted = applyConflictUpsert(parseSubSessionParams(params, 0));
+        if (opts?.dropSingleReturning?.()) return null;
+        return { ...upserted } as T;
       }
       if (sql.startsWith('SELECT * FROM sub_sessions WHERE id = $1 AND server_id = $2')) {
         const id = String(params[0]);
@@ -183,6 +215,20 @@ function createStatefulSubSessionDb(serverId: string, tokenHash: string): {
       return null;
     },
     query: async <T>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+        const omitId = opts?.omitBatchReturningId?.() ?? null;
+        const returned: Array<{ id: string; transport_config: Record<string, unknown>; updated_at: number }> = [];
+        for (let offset = 0; offset < params.length; offset += 21) {
+          const upserted = applyConflictUpsert(parseSubSessionParams(params, offset));
+          if (omitId && upserted.id === omitId) continue;
+          returned.push({
+            id: upserted.id,
+            transport_config: upserted.transport_config as Record<string, unknown>,
+            updated_at: upserted.updated_at,
+          });
+        }
+        return returned as T[];
+      }
       if (sql.includes('FROM sub_sessions WHERE server_id = $1 AND closed_at IS NULL')) {
         return Array.from(rows.values())
           .filter((r) => r.server_id === params[0] && r.closed_at == null)
@@ -198,35 +244,10 @@ function createStatefulSubSessionDb(serverId: string, tokenHash: string): {
     },
     execute: async (sql: string, params: unknown[] = []) => {
       if (sql.includes('INSERT INTO sub_sessions')) {
-        const hasVersionGuard = sql.includes('CASE WHEN');
-        const stride = sql.startsWith('WITH batch_input') ? 22 : (params.length % 22 === 0 && hasVersionGuard ? 22 : 21);
-        for (let offset = 0; offset < params.length; offset += stride) {
-          applyConflictUpsert({
-            id: String(params[offset]),
-            serverId: String(params[offset + 1]),
-            type: String(params[offset + 2]),
-            shellBin: params[offset + 3] as string | null,
-            cwd: params[offset + 4] as string | null,
-            label: params[offset + 5] as string | null,
-            ccSessionId: params[offset + 6] as string | null,
-            geminiSessionId: params[offset + 7] as string | null,
-            parentSession: params[offset + 8] as string | null,
-            runtimeType: params[offset + 9] as string | null,
-            providerId: params[offset + 10] as string | null,
-            providerSessionId: params[offset + 11] as string | null,
-            description: params[offset + 12] as string | null,
-            createdAt: Number(params[offset + 13]),
-            updatedAt: Number(params[offset + 14]),
-            ccPresetId: params[offset + 15] as string | null,
-            requestedModel: params[offset + 16] as string | null,
-            activeModel: params[offset + 17] as string | null,
-            effort: params[offset + 18] as string | null,
-            transportConfig: JSON.parse(String(params[offset + 19])) as Record<string, unknown>,
-            executionCloneMetadata: params[offset + 20] == null ? null : JSON.parse(String(params[offset + 20])) as Record<string, unknown>,
-            incomingVersion: stride === 22 && params[offset + 21] != null ? Number(params[offset + 21]) : null,
-          }, hasVersionGuard);
+        for (let offset = 0; offset < params.length; offset += 21) {
+          applyConflictUpsert(parseSubSessionParams(params, offset));
         }
-        return { changes: Math.max(1, Math.floor(params.length / stride)) };
+        return { changes: Math.max(1, Math.floor(params.length / 21)) };
       }
       return { changes: 0 };
     },
@@ -521,22 +542,186 @@ describe('sub-session config authority across HTTP PATCH, delayed sync/batch, br
     expect(getSession(`deck_sub_${idBatchStale}`)?.transportConfig).toEqual({ customFlag: 'config-B-batch' });
     expect(getSession(`deck_sub_${idBatchUnver}`)?.transportConfig).toEqual({ customFlag: 'config-B-unver' });
 
-    // 7. Strictly newer versioned sync (> updated_at) can advance transport_config cleanly.
-    const newerVersion = (byId.get(idSingle)?.updated_at ?? 0) + 10;
+    // 7. Even a strictly newer transportConfigVersion in single or batch sync CANNOT overwrite
+    //    existing sub_sessions.transport_config (nor resurrect cleared {}); only explicit HTTP PATCH writes config.
+    browserWs.sentFrames = [];
+    const newerVersion = (byId.get(idSingle)?.updated_at ?? 0) + 10_000;
     daemonWs.emit('message', Buffer.from(JSON.stringify({
       type: 'subsession.sync',
       id: idSingle,
       sessionType: 'qwen',
       cwd: '/proj',
+      label: 'high-ver-sync-single',
       parentSession: 'deck_proj_brain',
-      transportConfig: { customFlag: 'config-C-strictly-newer' },
+      transportConfig: { customFlag: 'uninvited-sync-C' },
       transportConfigVersion: newerVersion,
       state: 'idle',
     })));
-    await vi.waitFor(async () => {
-      const checkRes = await app.request(`/api/server/${serverId}/sub-sessions`);
-      const body = await checkRes.json() as { subSessions: DbSubSession[] };
-      expect(body.subSessions.find((s) => s.id === idSingle)?.transport_config).toEqual({ customFlag: 'config-C-strictly-newer' });
+    daemonWs.emit('message', Buffer.from(JSON.stringify({
+      type: SUBSESSION_SYNC_BATCH_MSG,
+      items: [
+        {
+          id: idCleared,
+          sessionType: 'qwen',
+          cwd: '/proj',
+          label: 'high-ver-sync-cleared',
+          parentSession: 'deck_proj_brain',
+          transportConfig: { customFlag: 'uninvited-sync-C' },
+          transportConfigVersion: 999_999_999,
+          state: 'idle',
+        },
+        {
+          id: idBatchStale,
+          sessionType: 'qwen',
+          cwd: '/proj',
+          label: 'high-ver-sync-batch',
+          parentSession: 'deck_proj_brain',
+          transportConfig: { customFlag: 'uninvited-sync-C' },
+          transportConfigVersion: 999_999_999,
+          state: 'idle',
+        },
+      ],
+    })));
+    await vi.waitFor(() => {
+      const frames = browserWs.sentFrames.map((s) => JSON.parse(s) as { type: string; id?: string; items?: Array<{ id: string }> });
+      const gotSingle = frames.some((f) => f.type === 'subsession.created' && f.id === idSingle);
+      const gotBatch = frames.some((f) => f.type === SUBSESSION_CREATED_BATCH_MSG && f.items?.some((i) => i.id === idCleared));
+      expect(gotSingle && gotBatch).toBe(true);
     });
+
+    const highVerSingleBroadcast = browserWs.sentFrames
+      .map((s) => JSON.parse(s) as Record<string, unknown>)
+      .find((f) => f.type === 'subsession.created' && f.id === idSingle)!;
+    const highVerBatchItems = browserWs.sentFrames
+      .map((s) => JSON.parse(s) as { type: string; items?: Array<Record<string, unknown>> })
+      .find((f) => f.type === SUBSESSION_CREATED_BATCH_MSG)!.items!;
+    expect(highVerSingleBroadcast.transportConfig).toEqual({ customFlag: 'config-B-single' });
+    expect(highVerBatchItems.find((i) => i.id === idCleared)?.transportConfig).toEqual({});
+    expect(highVerBatchItems.find((i) => i.id === idBatchStale)?.transportConfig).toEqual({ customFlag: 'config-B-batch' });
+
+    const checkRes = await app.request(`/api/server/${serverId}/sub-sessions`);
+    const { subSessions: afterHighVer } = await checkRes.json() as { subSessions: DbSubSession[] };
+    expect(afterHighVer.find((s) => s.id === idSingle)?.transport_config).toEqual({ customFlag: 'config-B-single' });
+    expect(afterHighVer.find((s) => s.id === idCleared)?.transport_config).toEqual({});
+    expect(afterHighVer.find((s) => s.id === idBatchStale)?.transport_config).toEqual({ customFlag: 'config-B-batch' });
+
+    // Explicit HTTP PATCH remains the sole way to change existing config to C:
+    await patchSub(idSingle, { customFlag: 'config-C-explicit-patch' });
+    const afterPatchRes = await app.request(`/api/server/${serverId}/sub-sessions`);
+    const { subSessions: afterPatch } = await afterPatchRes.json() as { subSessions: DbSubSession[] };
+    expect(afterPatch.find((s) => s.id === idSingle)?.transport_config).toEqual({ customFlag: 'config-C-explicit-patch' });
+  });
+
+  it('omits transportConfig and transportConfigVersion rather than broadcasting raw sync payload when RETURNING is absent', async () => {
+    const serverId = `srv-noret-${Date.now()}`;
+    const tokenHash = createHash('sha256').update('tok-noret').digest('hex');
+    let dropSingle = false;
+    let omitBatchId: string | null = null;
+    const { db } = createStatefulSubSessionDb(serverId, tokenHash, {
+      dropSingleReturning: () => dropSingle,
+      omitBatchReturningId: () => omitBatchId,
+    });
+    const bridge = WsBridge.get(serverId);
+    const env = {
+      DB: db,
+      JWT_SIGNING_KEY: 'test-signing-key-32chars-padding!!',
+      BOT_ENCRYPTION_KEY: 'abcdef0123456789'.repeat(2),
+      SERVER_URL: 'https://app.im.codes',
+      ALLOWED_ORIGINS: '',
+      TRUSTED_PROXIES: '',
+      BIND_HOST: '127.0.0.1',
+      PORT: '3000',
+      NODE_ENV: 'test',
+      GITHUB_CLIENT_ID: '',
+      GITHUB_CLIENT_SECRET: '',
+      DATABASE_URL: '',
+    } as Env;
+
+    const daemonWs = new MockWs();
+    bridge.handleDaemonConnection(daemonWs as never, db, env);
+    daemonWs.emit('message', Buffer.from(JSON.stringify({ type: 'auth', token: 'tok-noret', serverId })));
+    await new Promise((r) => setTimeout(r, 25));
+
+    const browserWs = new MockWs();
+    bridge.handleBrowserConnection(browserWs as never, 'owner-1', db);
+    browserWs.emit('message', Buffer.from(JSON.stringify({
+      type: 'subsession.rebuild_all',
+      subSessions: [],
+      supportsCreatedBatch: true,
+    })));
+    browserWs.sentFrames = [];
+
+    // 1. Single subsession.sync where RETURNING returns null: metadata still broadcasts, raw transportConfig/version MUST NOT leak.
+    dropSingle = true;
+    daemonWs.emit('message', Buffer.from(JSON.stringify({
+      type: 'subsession.sync',
+      id: 'single-no-returning',
+      sessionType: 'qwen',
+      cwd: '/proj',
+      label: 'no-returning-meta',
+      parentSession: 'deck_proj_brain',
+      transportConfig: { customFlag: 'raw-unconfirmed-single' },
+      transportConfigVersion: 777,
+      state: 'running',
+    })));
+
+    await vi.waitFor(() => {
+      const f = browserWs.sentFrames
+        .map((s) => JSON.parse(s) as Record<string, unknown>)
+        .find((m) => m.type === 'subsession.created' && m.id === 'single-no-returning');
+      expect(f).toBeDefined();
+    });
+    const singleBroadcast = browserWs.sentFrames
+      .map((s) => JSON.parse(s) as Record<string, unknown>)
+      .find((m) => m.type === 'subsession.created' && m.id === 'single-no-returning')!;
+    expect(singleBroadcast.label).toBe('no-returning-meta');
+    expect(singleBroadcast.state).toBe('running');
+    expect('transportConfig' in singleBroadcast).toBe(false);
+    expect('transportConfigVersion' in singleBroadcast).toBe(false);
+
+    // 2. Partial batch RETURNING: confirmed item broadcasts DB config+version; unreturned item broadcasts metadata only.
+    browserWs.sentFrames = [];
+    omitBatchId = 'batch-missing-returning';
+    daemonWs.emit('message', Buffer.from(JSON.stringify({
+      type: SUBSESSION_SYNC_BATCH_MSG,
+      items: [
+        {
+          id: 'batch-confirmed',
+          sessionType: 'qwen',
+          cwd: '/proj',
+          label: 'confirmed-meta',
+          parentSession: 'deck_proj_brain',
+          transportConfig: { customFlag: 'confirmed-config' },
+          state: 'idle',
+        },
+        {
+          id: 'batch-missing-returning',
+          sessionType: 'qwen',
+          cwd: '/proj',
+          label: 'missing-returning-batch',
+          parentSession: 'deck_proj_brain',
+          transportConfig: { customFlag: 'raw-unconfirmed-batch' },
+          transportConfigVersion: 888,
+          state: 'idle',
+        },
+      ],
+    })));
+
+    await vi.waitFor(() => {
+      expect(
+        browserWs.sentFrames.some((s) => (JSON.parse(s) as { type: string }).type === SUBSESSION_CREATED_BATCH_MSG),
+      ).toBe(true);
+    });
+    const batchBroadcast = browserWs.sentFrames
+      .map((s) => JSON.parse(s) as { type: string; items?: Array<Record<string, unknown>> })
+      .find((f) => f.type === SUBSESSION_CREATED_BATCH_MSG)!;
+    const confirmedItem = batchBroadcast.items!.find((i) => i.id === 'batch-confirmed')!;
+    const missingItem = batchBroadcast.items!.find((i) => i.id === 'batch-missing-returning')!;
+    expect(confirmedItem.transportConfig).toEqual({ customFlag: 'confirmed-config' });
+    expect(typeof confirmedItem.transportConfigVersion).toBe('number');
+    expect(missingItem.label).toBe('missing-returning-batch');
+    expect(missingItem.state).toBe('idle');
+    expect('transportConfig' in missingItem).toBe(false);
+    expect('transportConfigVersion' in missingItem).toBe(false);
   });
 });

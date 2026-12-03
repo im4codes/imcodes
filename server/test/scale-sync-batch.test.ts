@@ -65,7 +65,20 @@ describe('server subsession batch sync & compatibility', () => {
         }
         return null;
       },
-      query: async () => [],
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO sub_sessions')) {
+          executeCalls.push(params.length / 21);
+          return Array.from({ length: params.length / 21 }, (_, idx) => {
+            const offset = idx * 21;
+            return {
+              id: params[offset],
+              transport_config: typeof params[offset + 19] === 'string' ? JSON.parse(params[offset + 19] as string) : {},
+              updated_at: Number(params[offset + 14] ?? 1000),
+            };
+          });
+        }
+        return [];
+      },
       execute: async (sql: string, params: unknown[] = []) => {
         if (sql.includes('INSERT INTO sub_sessions')) executeCalls.push(params.length / 21);
         return { changes: 1 };

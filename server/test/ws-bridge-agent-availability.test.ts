@@ -76,8 +76,36 @@ describe('WsBridge: agent availability relay', () => {
     const bridge = WsBridge.get(serverId);
     const executeQueries: Array<{ sql: string; params: unknown[] }> = [];
     const trackedDb = {
-      queryOne: async () => ({ token_hash: 'valid-hash', owner_status: 'active', node_role: 'full', revoked_at: null }),
-      query: async () => [],
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+          executeQueries.push({ sql, params });
+          return {
+            id: params[0],
+            server_id: params[1],
+            transport_config: typeof params[19] === 'string' ? JSON.parse(params[19]) : {},
+            updated_at: Number(params[14] ?? 1000),
+          };
+        }
+        if (sql.includes('UPDATE sub_sessions SET') && sql.includes('RETURNING updated_at')) {
+          executeQueries.push({ sql, params });
+          return { updated_at: 2000 };
+        }
+        return { token_hash: 'valid-hash', owner_status: 'active', node_role: 'full', revoked_at: null };
+      },
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+          executeQueries.push({ sql, params });
+          return Array.from({ length: Math.floor(params.length / 21) }, (_, idx) => {
+            const offset = idx * 21;
+            return {
+              id: params[offset],
+              transport_config: typeof params[offset + 19] === 'string' ? JSON.parse(params[offset + 19] as string) : {},
+              updated_at: Number(params[offset + 14] ?? 1000),
+            };
+          });
+        }
+        return [];
+      },
       execute: async (sql: string, params: unknown[] = []) => {
         executeQueries.push({ sql, params });
         return { changes: 1 };
@@ -340,8 +368,36 @@ describe('WsBridge: agent availability relay', () => {
     const slowPersistGate = new Promise<void>((resolve) => { releaseSlowPersist = resolve; });
 
     const freshDb = {
-      queryOne: async () => ({ token_hash: 'valid-hash', owner_status: 'active', node_role: 'full', revoked_at: null }),
-      query: async () => [],
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+          executeCalls.push({ sql, params });
+          return {
+            id: params[0],
+            server_id: params[1],
+            transport_config: typeof params[19] === 'string' ? JSON.parse(params[19]) : {},
+            updated_at: Number(params[14] ?? 1000),
+          };
+        }
+        if (sql.includes('UPDATE sub_sessions SET') && sql.includes('RETURNING updated_at')) {
+          executeCalls.push({ sql, params });
+          return { updated_at: 2000 };
+        }
+        return { token_hash: 'valid-hash', owner_status: 'active', node_role: 'full', revoked_at: null };
+      },
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO sub_sessions') && sql.includes('RETURNING')) {
+          executeCalls.push({ sql, params });
+          return Array.from({ length: Math.floor(params.length / 21) }, (_, idx) => {
+            const offset = idx * 21;
+            return {
+              id: params[offset],
+              transport_config: typeof params[offset + 19] === 'string' ? JSON.parse(params[offset + 19] as string) : {},
+              updated_at: Number(params[offset + 14] ?? 1000),
+            };
+          });
+        }
+        return [];
+      },
       execute: async (sql: string, params: unknown[] = []) => {
         executeCalls.push({ sql, params });
         return { changes: 1 };
