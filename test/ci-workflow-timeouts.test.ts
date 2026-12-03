@@ -7,7 +7,7 @@
  * network is bounded, and none of that may be dropped by a later edit.
  */
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -231,10 +231,11 @@ async function hasGnuTimeout(): Promise<boolean> {
 }
 const RUN_SCRIPTS = process.platform !== 'win32' && await hasGnuTimeout();
 
-describe.skipIf(!RUN_SCRIPTS)('ci-retry.sh and ci-apt-hardening.sh', () => {
-  const dirs: string[] = [];
-  afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-  const scratch = () => { const dir = mkdtempSync(join(tmpdir(), 'ci-retry-')); dirs.push(dir); return dir; };
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+const scratch = () => { const dir = mkdtempSync(join(tmpdir(), 'ci-shell-')); dirs.push(dir); return dir; };
+
+describe.skipIf(!RUN_SCRIPTS)('ci-retry.sh', () => {
   const env = { ...process.env, CI_RETRY_SLEEP_SECONDS: '0' };
 
   it('kills an attempt that stalls and succeeds on the next one', async () => {
@@ -303,15 +304,62 @@ describe.skipIf(!RUN_SCRIPTS)('ci-retry.sh and ci-apt-hardening.sh', () => {
       expect(result.stdout).toBe(browserPath);
     }
   });
+});
 
-  it('writes the apt network timeouts to the configured directory', async () => {
+describe.skipIf(process.platform === 'win32')('ci-apt-hardening.sh', () => {
+  const args = ['scripts/ci-apt-hardening.sh'];
+
+  it('writes apt network and dpkg timeouts without probing the host in test mode', async () => {
     const dir = scratch();
-    await run('bash', ['scripts/ci-apt-hardening.sh'], { env: { ...process.env, CI_APT_CONF_DIR: dir } });
-    const conf = join(dir, '99ci-network-timeouts');
-    expect(existsSync(conf)).toBe(true);
-    const text = readFileSync(conf, 'utf8');
-    expect(text).toContain('Acquire::http::Timeout "30";');
-    expect(text).toContain('Acquire::Retries "3";');
-    writeFileSync(conf, '');
+    await run('/bin/bash', args, { env: { PATH: dir, CI_APT_CONF_DIR: dir }, timeout: 2_000 });
+    expect(readFileSync(join(dir, '99ci-network-timeouts'), 'utf8')).toBe([
+      'Acquire::http::Timeout "30";',
+      'Acquire::https::Timeout "30";',
+      'Acquire::Retries "3";',
+      'DPkg::Lock::Timeout "300";',
+      '',
+    ].join('\n'));
+  });
+
+  it('waits and rechecks when a held lock clears', async () => {
+    const dir = scratch();
+    const check = join(dir, 'check-lock');
+    const log = join(dir, 'lock-log');
+    writeFileSync(check, [
+      '#!/bin/bash',
+      'if [ -e "$LOCK_LOG" ]; then echo clear >> "$LOCK_LOG"; exit 1; fi',
+      'echo busy >> "$LOCK_LOG"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(dir, 'sleep'), '#!/bin/bash\necho "sleep $1" >> "$LOCK_LOG"\n', { mode: 0o755 });
+
+    const result = await run('/bin/bash', args, {
+      env: { PATH: dir, CI_APT_CONF_DIR: dir, CI_APT_LOCK_CHECK_CMD: check, CI_APT_LOCK_WAIT_SECONDS: '10', LOCK_LOG: log },
+      timeout: 2_000,
+    });
+    expect(readFileSync(log, 'utf8')).toBe('busy\nsleep 1\nclear\n');
+    expect(result.stdout).toContain('waiting up to 10s for apt/dpkg locks');
+    expect(result.stderr).toBe('');
+  });
+
+  it('warns and hands off to apt at the lock wait deadline', async () => {
+    const dir = scratch();
+    const check = join(dir, 'held-lock');
+    writeFileSync(check, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+
+    const result = await run('/bin/bash', args, {
+      env: { PATH: dir, CI_APT_CONF_DIR: dir, CI_APT_LOCK_CHECK_CMD: check, CI_APT_LOCK_WAIT_SECONDS: '0' },
+      timeout: 2_000,
+    });
+    expect(result.stderr).toContain("apt lock wait reached 0s; continuing with apt's own lock timeout");
+    expect(result.stdout).toContain('apt network timeouts written');
+  });
+
+  it('requires a test config directory before using a test lock probe', async () => {
+    const error = await run('/bin/bash', args, {
+      env: { PATH: scratch(), CI_APT_LOCK_CHECK_CMD: 'check-lock' },
+      timeout: 2_000,
+    }).catch((failure: unknown) => failure);
+    expect(error).toMatchObject({ code: 2, stderr: 'ci-apt-hardening: CI_APT_LOCK_CHECK_CMD requires CI_APT_CONF_DIR\n' });
   });
 });
