@@ -29,7 +29,7 @@ function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chro
 describe('Non-Developer Mode layout & sub-session geometry in real Chromium', () => {
   it('renders cleanly at 390px mobile and desktop sub-session window with zero overflow and zero control overlap', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
-    const { chromium } = require('playwright') as typeof import('playwright');
+    const { chromium, devices } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
     if (!executablePath) return;
 
@@ -310,7 +310,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     try {
       const withCssInHead = (html: string) => html.replace('</head>', () => `<style>${css}</style></head>`);
 
-      const mobilePage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      // SubSessionWindow uses the user agent to select its mobile layout.
+      const mobilePage = await browser.newPage({ ...devices['Pixel 7'], viewport: { width: 390, height: 844 } });
       await mobilePage.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: withCssInHead(TEST_HTML) }));
       await mobilePage.goto('https://imcodes.test/');
       await mobilePage.addScriptTag({ content: bundleCode });
@@ -322,6 +323,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       await mobilePage.waitForSelector('[data-testid="nondev-supervision-toggle"]');
       await mobilePage.waitForSelector('[data-testid="nondev-active-openspec-stop"]');
       await mobilePage.waitForSelector('[data-testid="nondev-active-discussion-stop"]');
+      await mobilePage.waitForSelector('[data-testid="session-model-trigger"]');
 
       const mobileGeometry = await mobilePage.evaluate(() => {
         const vw = window.innerWidth;
@@ -378,7 +380,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(mobileGeometry.vw).toBe(390);
       expect(mobileGeometry.docOverflow).toBe(false);
       expect(mobileGeometry.hasToolsBtn).toBe(false);
-      expect(mobileGeometry.hasModelBtn).toBe(false);
+      expect(mobileGeometry.hasModelBtn).toBe(true);
       expect(mobileGeometry.hasTeamBtn).toBe(false);
       expect(mobileGeometry.controls.found).toBe(true);
       expect(mobileGeometry.controls.outOfBounds).toEqual([]);
@@ -393,17 +395,23 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(mobileGeometry.subbar.outOfBounds).toEqual([]);
       expect(mobileGeometry.subbar.overlaps).toEqual([]);
 
+      await mobilePage.click('[data-testid="session-model-trigger"]');
+      await mobilePage.waitForSelector('.menu-dropdown [title="sonnet"]');
+      await mobilePage.mouse.click(2, 2);
+      await mobilePage.waitForSelector('.menu-dropdown [title="sonnet"]', { state: 'hidden' });
+
       // Mount mobile SubSessionWindow at 390px with Non-Developer Mode enabled
       await mobilePage.evaluate(() => {
         document.getElementById('app')!.innerHTML = '';
         window.__mountSubWindow(true);
       });
       await mobilePage.waitForSelector('[data-testid="nondev-mode-toggle"]');
+      await mobilePage.waitForSelector('.subsession-window [data-testid="session-model-trigger"]');
 
       const subWinMobile = await mobilePage.evaluate(() => {
         const vw = window.innerWidth;
         const win = document.querySelector('.subsession-window') as HTMLElement | null;
-        if (!win) return { found: false, docOverflow: false, winOverflow: false, outOfBounds: [] as string[], overlaps: [] as string[], hasTools: true, hasModel: true };
+        if (!win) return { found: false, docOverflow: false, winOverflow: false, windowWidth: 0, outOfBounds: [] as string[], overlaps: [] as string[], hasTools: true, hasModel: true };
         const shortcutRow = win.querySelector('.shortcuts-row') as HTMLElement | null;
         const btns = shortcutRow
           ? Array.from(shortcutRow.querySelectorAll('button')).filter((el) => {
@@ -433,6 +441,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           found: true,
           docOverflow: document.documentElement.scrollWidth > vw,
           winOverflow: win.scrollWidth > win.clientWidth + 1,
+          windowWidth: win.getBoundingClientRect().width,
           outOfBounds,
           overlaps,
           hasTools: Boolean(win.querySelector('.shortcut-btn-tools-wrapper')),
@@ -443,10 +452,11 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(subWinMobile.found).toBe(true);
       expect(subWinMobile.docOverflow).toBe(false);
       expect(subWinMobile.winOverflow).toBe(false);
+      expect(subWinMobile.windowWidth).toBe(390);
       expect(subWinMobile.outOfBounds).toEqual([]);
       expect(subWinMobile.overlaps).toEqual([]);
       expect(subWinMobile.hasTools).toBe(false);
-      expect(subWinMobile.hasModel).toBe(false);
+      expect(subWinMobile.hasModel).toBe(true);
 
       // Desktop 1280x800 check with SubSessionWindow floating
       const desktopPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -457,7 +467,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
         window.__setNonDevPref('non_developer');
         window.__mountSubWindow(false);
       });
-      await desktopPage.waitForSelector('.subsession-window [data-testid="nondev-mode-toggle"]');
+      await desktopPage.waitForSelector('.subsession-window [data-testid="session-model-trigger"]');
 
       const desktopWin = await desktopPage.evaluate(() => {
         const win = document.querySelector('.subsession-window') as HTMLElement | null;

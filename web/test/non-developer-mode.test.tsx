@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { h } from 'preact';
 import { __resetPrefCacheForTests } from '../src/hooks/usePref.js';
 import { __resetSharedResourcesForTests } from '../src/stores/shared-resource.js';
@@ -13,6 +13,8 @@ import {
 import { NON_DEVELOPER_MODE_PREF_VALUES } from '../src/hooks/useNonDeveloperMode.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
+import { CODEX_SERVICE_TIER } from '@shared/codex-service-tier.js';
+import { QWEN_AUTH_TYPES } from '@shared/qwen-auth.js';
 import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
 import {
   buildTransportConfigWithSupervision,
@@ -372,7 +374,7 @@ describe('Global Non-Developer UI Mode', () => {
     expect(container.querySelector('.session-ctx-bar, .shortcut-btn-tools-wrapper, .shortcut-btn-execution-clones')).toBeNull();
   });
 
-  it('syncs Non-Developer Mode toggle reactively across UsageFooter and SessionControls, hiding dev controls while preserving Stop, Target Machine, and quick triggers', async () => {
+  it('keeps model switching, Stop, Target Machine and quick triggers when Non-Developer Mode is enabled', async () => {
     const ws = makeWs();
     const onSettings = vi.fn();
     const { container } = render(
@@ -404,9 +406,10 @@ describe('Global Non-Developer UI Mode', () => {
 
     await waitFor(() => {
       expect(container.querySelector('[data-testid="peer-audit-icon"]')).toBeNull();
-      expect(container.querySelector('[data-testid="session-model-trigger"]')).toBeNull();
+      expect(screen.getByTestId('session-model-trigger')).toBeTruthy();
       expect(container.querySelector('.p2p-mode-btn')).toBeNull();
       expect(container.querySelector('.p2p-settings-btn')).toBeNull();
+      expect(screen.queryByText('OpenSpec')).toBeNull();
       // Target Machine + Stop remain visible
       expect(container.querySelector('[data-testid="target-machine-btn"]')).toBeTruthy();
       expect(container.querySelector('.shortcut-btn-stop')).toBeTruthy();
@@ -416,6 +419,18 @@ describe('Global Non-Developer UI Mode', () => {
 
     expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-1', 'deck_app_brain');
     expect(onSettings).not.toHaveBeenCalled();
+
+    const modelTrigger = screen.getByTestId('session-model-trigger');
+    fireEvent.click(modelTrigger);
+    expect(await screen.findByTestId('quick-sdk-model-split')).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    await waitFor(() => expect(screen.queryByTestId('quick-sdk-model-split')).toBeNull());
+    fireEvent.click(modelTrigger);
+    fireEvent.click(await screen.findByRole('button', { name: /sonnet$/i }));
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+      sessionName: 'deck_app_brain',
+      text: '/model sonnet',
+    }));
 
     // Quick composer triggers (& CloudDoc, ; Alias, ^ Machine, / Command) still open pickers in Non-Developer Mode
     const input = container.querySelector('[contenteditable="true"]') as HTMLElement;
@@ -432,6 +447,43 @@ describe('Global Non-Developer UI Mode', () => {
         expect(container.querySelector(selector)).toBeTruthy();
       });
     }
+  });
+
+  it.each([
+    [{ agentType: 'codex-sdk', activeModel: 'gpt-5.4', effort: 'high', serviceTier: CODEX_SERVICE_TIER.FAST }, 'gpt-5.6'],
+    [{ agentType: 'qwen', qwenAuthType: QWEN_AUTH_TYPES.CODING_PLAN, qwenModel: 'qwen3.5-plus' }, 'qwen3-coder-plus'],
+    [{ agentType: 'cursor-headless', activeModel: 'composer-2.5-fast' }, 'composer-2.5'],
+  ] as const)('switches models in a compact %j toolbar in Non-Developer Mode', async (session, model) => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const ws = makeWs();
+    const { container } = render(
+      <SessionControls ws={ws as never} connected serverId="srv-1" compact
+        activeSession={makeBrainSession({ ...session, requestedModel: undefined })} quickData={quickData} />,
+    );
+
+    await screen.findByTestId('nondev-supervision-toggle');
+    expect(container.querySelector('.shortcut-btn-fast-warning')).toBeNull();
+    expect(screen.queryByTitle(/session\.thinking/)).toBeNull();
+    fireEvent.click(screen.getByTestId('session-model-trigger'));
+    fireEvent.click(await screen.findByRole('button', { name: '○ ' + model }));
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+      sessionName: 'deck_app_brain',
+      text: `/model ${model}`,
+    }));
+  });
+
+  it('opens the model menu for a compact process session with cross-SDK choices', async () => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const { container } = render(
+      <SessionControls ws={makeWs() as never} connected serverId="srv-1" compact
+        activeSession={makeBrainSession({
+          agentType: 'opencode', runtimeType: 'process', activeModel: undefined, requestedModel: undefined,
+        })} quickData={quickData} />,
+    );
+
+    await waitFor(() => expect(container.querySelector('.p2p-mode-btn')).toBeNull());
+    fireEvent.click(screen.getByTestId('session-model-trigger'));
+    expect(await screen.findByTestId('quick-sdk-model-split')).toBeTruthy();
   });
 
   it('respects manual Background Supervision disable across session reopen, allows 1-click re-enable, and warns when 0 AI providers are logged in', async () => {
@@ -1065,6 +1117,7 @@ describe('Global Non-Developer UI Mode', () => {
     controls.unmount();
 
     // SessionSettingsDialog hides technical fields and supervision settings in Non-Developer Mode
+    const sendSessionMessage = vi.fn();
     const dlg = render(
       <SessionSettingsDialog
         serverId="srv-1"
@@ -1073,17 +1126,23 @@ describe('Global Non-Developer UI Mode', () => {
         description=""
         cwd="/home/k/proj"
         type="claude-code-sdk"
+        requestedModel="opus"
         canControlAutomaticSupervision
-        ws={ws as never}
+        ws={{ ...ws, sendSessionMessage } as never}
         onClose={vi.fn()}
         onSaved={vi.fn()}
       />,
     );
     await waitFor(() => {
       expect(document.querySelector('[data-testid="session-agent-type"]')).toBeNull();
-      expect(document.querySelector('[data-testid="session-model-settings"]')).toBeNull();
+      expect(document.querySelector('.session-identity-tabs')).toBeNull();
+      expect(screen.queryByPlaceholderText('session.workingDirPlaceholder')).toBeNull();
       expect(document.querySelector('.session-settings-supervision-panel')).toBeNull();
     });
+    const modelSettings = within(screen.getByTestId('session-model-settings'));
+    fireEvent.input(modelSettings.getByRole('combobox'), { target: { value: 'sonnet' } });
+    fireEvent.click(modelSettings.getByRole('button', { name: 'session.modelSettings.apply' }));
+    await waitFor(() => expect(sendSessionMessage).toHaveBeenCalledWith('deck_app_brain', '/model sonnet'));
     dlg.unmount();
   });
 

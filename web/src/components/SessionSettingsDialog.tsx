@@ -1257,15 +1257,15 @@ export function SessionSettingsDialog({
           </div>
 
           {!nonDeveloperMode && (
-          <>
-          <SessionIdentityTabs
-            serverId={serverId}
-            sessionName={sessionName}
-            projectKey={projectKey}
-            pairTaskId={pairTaskId}
-            ws={ws}
-            disabled={saving}
-          />
+            <SessionIdentityTabs
+              serverId={serverId}
+              sessionName={sessionName}
+              projectKey={projectKey}
+              pairTaskId={pairTaskId}
+              ws={ws}
+              disabled={saving}
+            />
+          )}
 
           <div class="session-settings-field" data-testid="session-model-settings">
             <div class="session-settings-label">{t('session.modelSettings.label')}</div>
@@ -1337,19 +1337,18 @@ export function SessionSettingsDialog({
             )}
           </div>
 
-          {/* Working directory */}
-          <div class="session-settings-field">
-            <div class="session-settings-label">{t('session.workingDir')}</div>
-            <input
-              class="input"
-              value={initCwd}
-              style={{ width: '100%', opacity: 0.7, cursor: 'not-allowed' }}
-              disabled
-              readOnly
-              placeholder={t('session.workingDirPlaceholder')}
-            />
-          </div>
-          </>
+          {!nonDeveloperMode && (
+            <div class="session-settings-field">
+              <div class="session-settings-label">{t('session.workingDir')}</div>
+              <input
+                class="input"
+                value={initCwd}
+                style={{ width: '100%', opacity: 0.7, cursor: 'not-allowed' }}
+                disabled
+                readOnly
+                placeholder={t('session.workingDirPlaceholder')}
+              />
+            </div>
           )}
           </>}
 

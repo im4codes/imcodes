@@ -12042,7 +12042,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (isMobileLayout) showDeliveryModeNotice(append);
   };
   const showOpenSpecControl = !nonDeveloperMode && !workflowControlsHidden && !!openSpecChangesPath && !isShellLike;
-  const showCompactMetaControls = !!(showOpenSpecControl || (!nonDeveloperMode && (isClaudeCode || isCodex || isQwen || supportsThinking || !isShellLike)) || canQuickViewSupervision);
+  const showFallbackModelTrigger = !isClaudeCode && !isCodex && !isQwen && !supportsGenericTransportModelSelect
+    && supportsQuickModelTrigger(activeSession?.agentType, quickSdkSplitAllowed);
+  const showCompactMetaControls = showOpenSpecControl
+    || isClaudeCode || isCodex || isQwen || supportsGenericTransportModelSelect || showFallbackModelTrigger
+    || (!nonDeveloperMode && (supportsThinking || !isShellLike)) || canQuickViewSupervision;
   const composerSubSession = subSessionId
     ? subSessions?.find((session) => session.sessionName === activeSession?.name)
     : undefined;
@@ -13091,7 +13095,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {!nonDeveloperMode && isClaudeCode && (
+        {isClaudeCode && (
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
@@ -13137,7 +13141,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {!nonDeveloperMode && isCodex && (
+        {isCodex && (
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
@@ -13193,7 +13197,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             {t('session.codex_fast_mode')}
           </button>
         )}
-        {!nonDeveloperMode && isQwen && (
+        {isQwen && (
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
@@ -13237,7 +13241,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {!nonDeveloperMode && supportsGenericTransportModelSelect && (
+        {supportsGenericTransportModelSelect && (
           <div class="shortcuts-model" ref={modelRef}>
             <button
               class="shortcut-btn"
@@ -13278,7 +13282,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </div>
         )}
-        {!nonDeveloperMode && !isClaudeCode && !isCodex && !isQwen && !supportsGenericTransportModelSelect && supportsQuickModelTrigger(activeSession?.agentType, quickSdkSplitAllowed) && activeSession && (
+        {showFallbackModelTrigger && activeSession && (
           <div class="shortcuts-model" ref={modelRef}>
             {(() => {
               const choice = findQuickSdkChoice(
