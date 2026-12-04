@@ -878,14 +878,21 @@ describe('ControlledNodesPanel (12.3)', () => {
       execEnabled: true,
       capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY],
     })];
-    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={vi.fn()} />);
+    const onOpenRemoteDesktop = vi.fn();
+    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={onOpenRemoteDesktop} />);
     const card = await waitFor(() => {
       const candidate = container.querySelector('.controlled-nodes-machine-row');
       if (!(candidate instanceof HTMLLIElement)) throw new Error('mobile machine card not found');
       return candidate;
     });
 
-    expect(card.querySelector('.controlled-nodes-remote-desktop')).not.toBeNull();
+    const remoteDesktop = card.querySelector<HTMLButtonElement>('.controlled-nodes-remote-desktop')!;
+    expect(remoteDesktop.textContent).toBe('');
+    expect(remoteDesktop.querySelector('svg[aria-hidden="true"][width="16"]')).not.toBeNull();
+    expect(remoteDesktop.getAttribute('aria-label')).toBe('remote_desktop.open');
+    expect(remoteDesktop.title).toBe('remote_desktop.open');
+    fireEvent.click(remoteDesktop);
+    expect(onOpenRemoteDesktop).toHaveBeenCalledWith(machines[0]);
     expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-exec-toggle')).not.toBeNull();
     expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-control-toggle')).not.toBeNull();
     expect(card.querySelector('.controlled-nodes-machine-actions')?.classList.contains('is-owner')).toBe(true);
@@ -978,7 +985,8 @@ describe('ControlledNodesPanel (12.3)', () => {
       execEnabled: true,
       capabilities: [REMOTE_DESKTOP_CAPABILITY],
     })];
-    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={vi.fn()} />);
+    const onOpenRemoteDesktop = vi.fn();
+    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={onOpenRemoteDesktop} />);
     const card = await waitFor(() => {
       const candidate = container.querySelector('.controlled-nodes-machine-row');
       if (!(candidate instanceof HTMLLIElement)) throw new Error('mobile participant card not found');
@@ -991,7 +999,13 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(actions.classList.contains('is-mobile')).toBe(true);
     expect(actions.classList.contains('is-participant')).toBe(true);
     expect(actions.classList.contains('is-owner')).toBe(false);
-    expect(actions.querySelector('.controlled-nodes-remote-desktop')).not.toBeNull();
+    const remoteDesktop = actions.querySelector<HTMLButtonElement>('.controlled-nodes-remote-desktop')!;
+    expect(remoteDesktop.textContent).toBe('');
+    expect(remoteDesktop.querySelector('svg[aria-hidden="true"][width="16"]')).not.toBeNull();
+    expect(remoteDesktop.getAttribute('aria-label')).toBe('remote_desktop.open');
+    expect(remoteDesktop.title).toBe('remote_desktop.open');
+    fireEvent.click(remoteDesktop);
+    expect(onOpenRemoteDesktop).toHaveBeenCalledWith(machines[0]);
     expect(actions.querySelector('.controlled-nodes-muted')?.textContent).toBe('controlled_nodes.exec_on');
     expect(actions.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
 
@@ -1006,7 +1020,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(css).toContain('.controlled-nodes-machine-actions.is-mobile.is-owner {');
     expect(css).not.toMatch(/\.controlled-nodes-machine-actions\.is-mobile\s*\{[^}]*grid-template-columns/);
 
-    const remoteRuleStart = css.indexOf('.controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-remote-desktop {');
+    const remoteRuleStart = css.indexOf('.controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-remote-desktop.is-permission-required {');
     const remoteRule = css.slice(remoteRuleStart, css.indexOf('}', remoteRuleStart));
     expect(remoteRule).toContain('width: auto');
     expect(remoteRule).toContain('flex: 0 0 auto');
@@ -1188,6 +1202,9 @@ describe('ControlledNodesPanel (12.3)', () => {
     const split = container.querySelector('.controlled-nodes-rd-split') as HTMLElement;
     const main = split.querySelector('.controlled-nodes-rd-main') as HTMLButtonElement;
     const windowButton = split.querySelector('.controlled-nodes-rd-window') as HTMLButtonElement;
+    expect(main.querySelector('svg[aria-hidden="true"][width="15"]')).not.toBeNull();
+    expect(main.textContent).toBe('remote_desktop.open');
+    expect(main.title).toBe('remote_desktop.open');
     expect(main.nextElementSibling).toBe(windowButton);
     expect(windowButton.getAttribute('aria-label')).toBe('remote_desktop.open_new_window');
 
@@ -1369,7 +1386,8 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(container.querySelector('.remote-desktop-panel')).toBeNull();
   });
 
-  it('explains macOS Screen Recording readiness from capabilities without trusting OS metadata', async () => {
+  it.each([390, 1280])('explains missing Screen Recording permission at %ipx even with conflicting OS metadata', async (width) => {
+    setViewportWidth(width);
     machines = [
       machine({
         serverId: 'mac-capture-missing',
@@ -1411,6 +1429,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const permission = missing.querySelector('.controlled-nodes-remote-desktop.is-permission-required');
     expect(permission).not.toBeNull();
     expect(permission!.textContent).toBe('remote_desktop.request_permission');
+    expect(permission!.querySelector('svg')).toBeNull();
     expect(missing.querySelector(
       '.controlled-nodes-remote-desktop:not(.is-permission-required)',
     )).toBeNull();

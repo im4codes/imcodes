@@ -6786,6 +6786,10 @@ html.native-ios-mac .chat-dl-btn {
 }
 .controlled-nodes-rd-split > button { margin: 0; }
 .controlled-nodes-rd-split > .controlled-nodes-rd-main {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   padding-inline: 11px;
   border-radius: 8px 0 0 8px;
 }
@@ -8002,7 +8006,17 @@ html.native-ios-mac .chat-dl-btn {
     justify-content: flex-end;
     gap: 4px;
   }
-  .controlled-nodes-machine-actions.is-mobile.is-owner > .controlled-nodes-remote-desktop {
+  .controlled-nodes-machine-actions.is-mobile > .controlled-nodes-remote-desktop:not(.is-permission-required) {
+    flex: 0 0 auto;
+    width: 30px;
+    min-width: 30px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-owner > .controlled-nodes-remote-desktop.is-permission-required {
     flex: 1 1 84px;
     min-width: 84px;
     padding-inline: 8px;
@@ -8059,7 +8073,7 @@ html.native-ios-mac .chat-dl-btn {
     align-items: center;
     justify-content: flex-start;
   }
-  .controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-remote-desktop {
+  .controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-remote-desktop.is-permission-required {
     flex: 0 0 auto;
     width: auto;
   }
@@ -8214,9 +8228,6 @@ html.native-ios-mac .chat-dl-btn {
   .controlled-nodes-machine-actions.is-mobile.is-participant,
   .controlled-nodes-machine-actions.is-mobile.is-viewer {
     flex-direction: row;
-  }
-  .controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-remote-desktop {
-    width: auto;
   }
   .controlled-nodes-mobile-menu-panel > .controlled-nodes-auto-unlock-form {
     grid-template-columns: minmax(0, 1fr) auto;

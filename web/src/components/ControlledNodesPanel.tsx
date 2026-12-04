@@ -78,6 +78,7 @@ import type { MachineListItem } from '../api/machines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
 import { RemoteDesktopReadiness } from './RemoteDesktopReadiness.js';
+import { RemoteDesktopGlyphIcon } from './DaemonRemoteDesktopControl.js';
 import { TeamManagementPanel } from './TeamManagementPanel.js';
 import {
   machineGroupsOf,
@@ -1696,17 +1697,21 @@ export function ControlledNodesPanel({
                     <button
                       type="button"
                       class="controlled-nodes-remote-desktop"
+                      aria-label={t('remote_desktop.open')}
+                      title={t('remote_desktop.open')}
                       onClick={() => onOpenRemoteDesktop?.(m)}
                     >
-                      {t('remote_desktop.open')}
+                      <RemoteDesktopGlyphIcon size={16} />
                     </button>
                   ) : (
                     <div class="controlled-nodes-rd-split">
                       <button
                         type="button"
                         class="controlled-nodes-remote-desktop controlled-nodes-rd-main"
+                        title={t('remote_desktop.open')}
                         onClick={() => onOpenRemoteDesktop?.(m)}
                       >
+                        <RemoteDesktopGlyphIcon size={15} />
                         {t('remote_desktop.open')}
                       </button>
                       <button

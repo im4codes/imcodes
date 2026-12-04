@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import { REMOTE_DESKTOP_CONFIGURING_CAPABILITY, REMOTE_DESKTOP_INSTALLABLE_CAPABILITY } from '../../shared/remote-desktop-install.js';
 
 const TEST_HTML = `<!doctype html>
@@ -17,7 +18,7 @@ const TEST_HTML = `<!doctype html>
 </html>`;
 
 describe('ControlledNodesPanel narrow mobile Chromium visibility while configuring', () => {
-  it('renders visible localized configuring text without download icon or clickable install button at 375x667', { timeout: 35000 }, async () => {
+  it('shows the configuring and install states, then fits the ready monitor button at narrow widths', { timeout: 35000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     if (!existsSync(chromium.executablePath())) {
@@ -195,6 +196,29 @@ describe('ControlledNodesPanel narrow mobile Chromium visibility while configuri
 
       await expect.poll(() => page.locator('.controlled-nodes-install-worker').count()).toBe(1);
       expect(await chip.count()).toBe(0);
+
+      await page.evaluate((cap) => {
+        const w = window as unknown as { __setMockMachines: (m: unknown[]) => void; __getMockMachines: () => Array<Record<string, unknown>> };
+        const [cur] = w.__getMockMachines();
+        w.__setMockMachines([{ ...cur, capabilities: [cap], updateAvailable: true }]);
+      }, REMOTE_DESKTOP_CAPABILITY);
+      const remoteDesktop = page.locator('.controlled-nodes-remote-desktop');
+      await expect.poll(() => remoteDesktop.count()).toBe(1);
+      for (const width of [360, 390, 480]) {
+        await page.setViewportSize({ width, height: 667 });
+        const monitorBox = await remoteDesktop.boundingBox();
+        expect(monitorBox).toMatchObject({ width: 30, height: 30 });
+        const row = page.locator('.controlled-nodes-machine-actions');
+        const buttons = row.locator(':scope > button, .controlled-nodes-upgrade');
+        const bounds = await row.boundingBox();
+        expect(await buttons.count()).toBe(5);
+        for (const button of await buttons.all()) {
+          const box = (await button.boundingBox())!;
+          expect(box.y + box.height / 2).toBeCloseTo(monitorBox!.y + monitorBox!.height / 2);
+          expect(box.x).toBeGreaterThanOrEqual(bounds!.x);
+          expect(box.x + box.width).toBeLessThanOrEqual(bounds!.x + bounds!.width);
+        }
+      }
     } finally {
       await browser.close();
     }
