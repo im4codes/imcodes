@@ -168,6 +168,52 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     expect(container.querySelector('.office-preview-embedded')).toBeTruthy();
   });
 
+  it('requests an editor save before releasing a dirty Collabora session on pagehide', async () => {
+    const submit = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const operations: string[] = [];
+    const onOpened = vi.fn();
+    const config = {
+      enabled: true, engine: 'collabora', role: 'editor', mode: 'edit', fileType: 'docx',
+      editorSessionToken: 'signed-collabora-editor', wopiAccessToken: 'wopi-editor',
+      wopiAccessTokenTtl: Date.now() + 3600_000,
+      collaboraUrl: 'https://im.example.com/collabora/cool.html?WOPISrc=test',
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      if (String(input).includes('/onlyoffice/config')) return Response.json(config);
+      if (String(input).includes('/editor-session/release')) {
+        operations.push('release');
+        return Response.json({ ok: true });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+    const { getByTestId, unmount } = render(
+      <OfficePreview cloudDocId="cdoc_dirty" path="Draft.docx" initialMode="edit" onOnlyOfficeOpened={onOpened} />,
+    );
+    const iframe = await waitFor(() => getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    await waitFor(() => expect(submit).toHaveBeenCalled());
+    const frame = { postMessage: (payload: string) => operations.push(JSON.parse(payload).MessageId) } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: frame });
+    for (const data of [
+      { MessageId: 'Document_Loaded' },
+      { MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } },
+    ]) {
+      window.dispatchEvent(new MessageEvent('message', { origin: 'https://im.example.com', source: frame, data }));
+    }
+    expect(onOpened).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new Event('pagehide'));
+    unmount();
+    await waitFor(() => expect(operations).toEqual(['Action_Save', 'release']));
+    const [, request] = fetchMock.mock.calls.find(([url]) => String(url).includes('/editor-session/release'))!;
+    expect(request?.keepalive).toBe(true);
+    expect(JSON.parse(String(request?.body))).toEqual({
+      editorSessionToken: 'signed-collabora-editor', collaboraSaving: true,
+    });
+  });
+
   it('surfaces Collabora Failed/timeout/submit error into error/retry recovery flow and succeeds on retry', async () => {
     let shouldFailSubmit = true;
     const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {

@@ -352,6 +352,56 @@ describe('OfficePreview — Embedded ONLYOFFICE & permission controls', () => {
     );
   });
 
+  it.each(['close', 'view', 'local', 'pagehide', 'beforeunload'] as const)(
+    'releases exactly one Cloud Docs admission via keepalive on %s',
+    async (exit) => {
+      const docEditor = vi.fn().mockImplementation(() => ({ destroyEditor: vi.fn() }));
+      installOnlyOfficeScriptLoadMock(docEditor);
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/onlyoffice/config')) {
+          const mode = url.includes('mode=view') ? 'view' : 'edit';
+          return Response.json({
+            enabled: true, role: 'editor', allowDownload: true, mode, engine: 'onlyoffice',
+            editorSessionToken: mode === 'edit' ? 'test-editor-session' : undefined,
+            fileUrl: 'https://files.test/notes.md',
+            scriptUrl: 'https://files.test/api.js',
+            config: {
+              documentType: 'word',
+              document: { fileType: 'md', key: 'notes-key', title: 'notes.md', url: 'https://files.test/notes.md' },
+              editorConfig: { mode, user: { id: 'u', name: 'Editor' } },
+            },
+          });
+        }
+        if (url === 'https://files.test/notes.md') return new Response('# Markdown');
+        return Response.json({ ok: true });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const mounted = render(<OfficePreview
+        srcUrl="https://files.test/notes.md" mimeType="text/markdown" path="notes.md"
+        cloudDocId="cdoc_editor_release" initialMode="edit"
+      />);
+      await waitFor(() => expect(docEditor).toHaveBeenCalledOnce());
+      const releases = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/editor-session/release'));
+      expect(releases()).toHaveLength(0);
+      if (exit === 'view') fireEvent.click(mounted.getByTestId('onlyoffice-mode-view'));
+      else if (exit === 'local') fireEvent.click(mounted.getByTestId('onlyoffice-fallback-btn'));
+      else if (exit !== 'close') {
+        fireEvent(window, new Event(exit));
+        fireEvent(window, new Event('pagehide'));
+      }
+      if (exit !== 'close') await waitFor(() => expect(releases()).toHaveLength(1));
+      mounted.unmount();
+      await waitFor(() => expect(releases()).toHaveLength(1));
+      const [url, init] = releases()[0]!;
+      expect(String(url)).toContain('/api/cloud-docs/cdoc_editor_release/editor-session/release');
+      expect(init).toMatchObject({
+        method: 'POST', keepalive: true, body: JSON.stringify({ editorSessionToken: 'test-editor-session' }),
+      });
+    },
+  );
+
   it('automatically falls back to local preview when ONLYOFFICE is disabled on the server', async () => {
     xlsxApi.html = '<table><tr><td>local-fallback-cell</td></tr></table>';
     vi.stubGlobal(

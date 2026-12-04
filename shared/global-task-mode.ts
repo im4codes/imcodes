@@ -249,7 +249,7 @@ export type GlobalTaskClientFrame =
       applied: boolean;
       reason?: string;
     }
-  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE; docId: string }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE; docId: string; releaseSession?: true; editorSessionToken?: string; collaboraSaving?: true }
   | { type: typeof GLOBAL_TASK_MODE_MSG.PING };
 
 export interface CloudDocLiveOpEvent {

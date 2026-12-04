@@ -158,6 +158,10 @@ function createDocBuilderTestDb() {
         nextRow.content_sha256 = params[2] as string;
         nextRow.doc_version = params[3] as number;
         nextRow.updated_at = params[4] as number;
+        if (s.includes('write_lease_token = NULL')) {
+          nextRow.write_lease_token = null;
+          nextRow.write_lease_expires_at = null;
+        }
         const setPart = s.slice(s.indexOf('SET ') + 4, s.indexOf(' WHERE '));
         const nameMatch = /\bname = \$(\d+)/.exec(setPart);
         if (nameMatch) nextRow.name = params[Number(nameMatch[1]) - 1] as string;
@@ -257,6 +261,16 @@ function createDocBuilderTestDb() {
           shares.set(id, { ...existing, role, allow_download: allowDownload, updated_at: updatedAt });
           return { rowCount: 1 };
         }
+      }
+      if (s.startsWith('UPDATE cloud_docs SET write_lease_token = $1')) {
+        const [token, epoch, expiresAt, docId] = params as [string, number, number, string];
+        const row = docs.get(docId);
+        if (row) {
+          row.write_lease_token = token;
+          row.write_lease_epoch = epoch;
+          row.write_lease_expires_at = expiresAt;
+        }
+        return { rowCount: row ? 1 : 0 };
       }
       if (s.startsWith('UPDATE cloud_docs SET write_lease_token = NULL')) {
         const row = docs.get(params[0] as string);
@@ -606,6 +620,7 @@ describe('cloud-docs DocBuilder, Converter, and binary file-update routes', () =
     expect(lastDocbuilderArg?.inputUrl).toContain('/api/cloud-docs/onlyoffice/file/');
     expect(lastDocbuilderArg?._imcodesInputUrl).toBe(lastDocbuilderArg?.inputUrl);
 
+    const initialBytes = await storage.read(v1Key);
     // save=true with CAS expectedVersion=1 succeeds and bumps to v2, cleaning up v1 blob
     const updateRes = await app.request(`/api/cloud-docs/${doc.id}/docbuilder`, {
       method: 'POST',
@@ -623,6 +638,9 @@ describe('cloud-docs DocBuilder, Converter, and binary file-update routes', () =
     expect(updated.doc.docVersion).toBe(2);
     expect(updated.role).toBe('owner');
     expect(await storage.exists(v1Key)).toBe(false);
+
+    expect(lastInputFileDownloaded).toEqual(initialBytes);
+    expect((await fetch(String(lastDocbuilderArg?.inputUrl))).status).toBe(409);
 
     // Stale CAS expectedVersion=1 -> 409 version_conflict
     const conflictRes = await app.request(`/api/cloud-docs/${doc.id}/docbuilder`, {

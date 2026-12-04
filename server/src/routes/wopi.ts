@@ -40,7 +40,7 @@ import { PayloadTooLargeError, readStreamBytesBounded } from '../util/bounded-st
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
 import { CLOUD_DOC_ERROR_CODES, CLOUD_DOCS_MAX_UPLOAD_BYTES } from '../../../shared/cloud-docs.js';
-import { resolveOfficeEngine } from '../../../shared/office-engine.js';
+import { OFFICE_ENGINE_DEFAULTS, resolveOfficeEngine } from '../../../shared/office-engine.js';
 import {
   deriveAutoAiSummaryFromBytes,
   scheduleCloudDocAutoSummary,
@@ -64,7 +64,7 @@ import {
   verifyLiveClaimsAccess,
   type OnlyOfficeDocTokenClaims,
 } from './onlyoffice.js';
-import { lockCloudDocCommit } from './cloud-docs.js';
+import { lockCloudDocCommit } from '../services/cloud-doc-commit.js';
 
 type RouteContext = Context<{ Bindings: Env; Variables: { userId: string; role: string } }>;
 
@@ -1007,14 +1007,14 @@ export function createWopiRoutes(
                   engine: 'collabora',
                   status: 'room_active',
                   roomId: result.lockRow?.lock_instance_id ?? derivedLockInstanceId,
-                  expiresAt: now + 4 * 3600_000,
+                  expiresAt: now + OFFICE_ENGINE_DEFAULTS.WOPI_LOCK_TTL_MS,
                   lastSeenAt: now,
                 });
               } else if (claims.sessionId && claims.sessionKey && !sessionAlreadyClosed && isLegacyNullRoomSession) {
                 await refreshLegacyNullRoomSessionsByKey(tx, {
                   docId: claims.cloudDocId!,
                   sessionKey: claims.sessionKey,
-                  expiresAt: now + 4 * 3600_000,
+                  expiresAt: now + OFFICE_ENGINE_DEFAULTS.WOPI_LOCK_TTL_MS,
                   now,
                 });
               }
@@ -1058,14 +1058,14 @@ export function createWopiRoutes(
                 await refreshCloudDocEditorSessionsByRoomId(tx, {
                   docId: claims.cloudDocId!,
                   roomId: refreshRoomId,
-                  expiresAt: now + 4 * 3600_000,
+                  expiresAt: now + OFFICE_ENGINE_DEFAULTS.WOPI_LOCK_TTL_MS,
                   now,
                 });
               } else {
                 await refreshLegacyNullRoomSessionsByKey(tx, {
                   docId: claims.cloudDocId!,
                   sessionKey: claims.sessionKey ?? claims.fileId,
-                  expiresAt: now + 4 * 3600_000,
+                  expiresAt: now + OFFICE_ENGINE_DEFAULTS.WOPI_LOCK_TTL_MS,
                   now,
                 });
               }

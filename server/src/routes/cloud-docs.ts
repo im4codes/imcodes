@@ -1,3 +1,11 @@
+import {
+  closeSupersededOnlyOfficeRooms, parseExternalCloudDocFlush, prepareCloudDocCollaborativeWrite,
+} from '../services/cloud-doc-collaborative-write.js';
+import { lockCloudDocCommit } from '../services/cloud-doc-commit.js';
+import {
+  confirmCloudDocRoomClosedInTx,
+  markCloudDocEditorLeftInTx, releaseCloudDocEditorSession, runWithCloudDocTx,
+} from '../services/cloud-doc-editor-sessions.js';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Hono } from 'hono';
@@ -22,7 +30,6 @@ import { isSharedOrContributedServer } from '../security/daemon-scope.js';
 import { listSharedSessionAudienceUserIds } from '../security/server-share-boundary.js';
 import type { Database } from '../db/client.js';
 import {
-  checkOnlyOfficeDocumentInfoState,
   getOnlyOfficeDocumentMeta,
   resolveLiveOnlyOfficeAccess,
   resolveOnlyOfficeJwtSecret,
@@ -45,6 +52,7 @@ import {
   resolveCollaboraCalcL2Preflight,
   rollbackPreMutationFallbackTx1,
   signCloudDocEditorSessionToken,
+  verifyCloudDocEditorSessionToken,
 } from '../services/cloud-doc-live-ops.js';
 import {
   OfficeCliError,
@@ -122,6 +130,8 @@ import {
   releaseCloudDocAutoSummaryDispatchClaim,
   isDescendantFolder,
   listActiveCloudDocEditorSessions,
+  hasActiveCloudDocEditSockets,
+  clearAbandonedCloudDocWopiLocksInTx,
   listActiveCloudDocLiveOpsForDoc,
   listActiveCloudDocLiveSockets,
   listActiveWopiLocksForDoc,
@@ -189,6 +199,8 @@ import {
   CLOUD_DOC_DOCBUILDER_MAX_TIMEOUT_MS,
   CLOUD_DOC_EDIT_MODES,
   CLOUD_DOC_ERROR_CODES,
+  CLOUD_DOC_EDITOR_ADMISSION_TTL_MS,
+  CLOUD_DOC_EDITOR_ACTIVE_TTL_MS,
   CLOUD_DOC_LIVE_OP_DISPATCH_TIMEOUT_MS,
   CLOUD_DOC_LIVE_OP_FALLBACK_LEASE_MS,
   CLOUD_DOC_IDENTITY_AUTH_MAX_DOC_IDS,
@@ -304,6 +316,7 @@ export interface CloudDocOnlyOfficeTokenClaims {
   docVersion: number;
   documentKey: string;
   sessionId?: string;
+  docBuilderWriteLease?: string;
   iat?: number;
   exp?: number;
 }
@@ -350,6 +363,7 @@ export function verifyCloudDocOnlyOfficeToken(
     docVersion: payload.docVersion,
     documentKey: payload.documentKey,
     ...(typeof payload.sessionId === 'string' && payload.sessionId ? { sessionId: payload.sessionId } : {}),
+    ...(typeof payload.docBuilderWriteLease === 'string' ? { docBuilderWriteLease: payload.docBuilderWriteLease } : {}),
     iat: typeof payload.iat === 'number' ? payload.iat : undefined,
     exp: typeof payload.exp === 'number' ? payload.exp : undefined,
   };
@@ -410,22 +424,7 @@ export function verifyCloudDocDownloadTicket(
   };
 }
 
-const cloudDocCommitLocks = new Map<string, Promise<void>>();
-export async function lockCloudDocCommit<T>(docId: string, fn: () => Promise<T>): Promise<T> {
-  const prev = cloudDocCommitLocks.get(docId) ?? Promise.resolve();
-  let releaseNext!: () => void;
-  const next = new Promise<void>((resolve) => { releaseNext = resolve; });
-  cloudDocCommitLocks.set(docId, prev.then(() => next));
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    releaseNext();
-    if (cloudDocCommitLocks.get(docId) === next) {
-      cloudDocCommitLocks.delete(docId);
-    }
-  }
-}
+export { lockCloudDocCommit };
 
 function onlyOfficeErrorResponse(c: RouteContext, err: OnlyOfficeServiceError): Response {
   return c.json(
@@ -1638,13 +1637,6 @@ async function persistNewCloudDoc(
   }
 }
 
-async function runWithCloudDocTx<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
-  if (typeof db.transaction === 'function') {
-    return db.transaction(fn);
-  }
-  return fn(db);
-}
-
 type PreparedCloudDocWriteResult<TExtra = unknown> =
   | { ok: false; response: Response }
   | {
@@ -1678,6 +1670,7 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
       current: CloudDocRow,
       currentVersion: number,
       validated: TValidated,
+      leaseToken: string,
     ) => Promise<PreparedCloudDocWriteResult<TExtra>>;
   },
 ): Promise<
@@ -1698,7 +1691,7 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
           validated: TValidated;
         };
 
-    const tx1: Tx1Outcome = await runWithCloudDocTx(c.env.DB, async (tx) => {
+    const tx1 = await runWithCloudDocTx<Tx1Outcome>(c.env.DB, async (tx) => {
       const lockedRow = await getCloudDocByIdForUpdate(tx, params.docId);
       if (!lockedRow) {
         return { ok: false, response: c.json({ error: 'not_found' }, 404) };
@@ -1732,9 +1725,8 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
         return { ok: false, response: c.json({ error: CLOUD_DOC_ERROR_CODES.WRITE_IN_PROGRESS }, 409) };
       }
 
-      const [activeWopiLocks, activeEditorSessions, activeLiveOps] = await Promise.all([
+      const [activeWopiLocks, activeLiveOps] = await Promise.all([
         listActiveWopiLocksForDoc(tx, params.docId, now),
-        listActiveCloudDocEditorSessions(tx, params.docId, now),
         listActiveCloudDocLiveOpsForDoc(tx, params.docId),
       ]);
       if (activeLiveOps.length > 0) {
@@ -1750,7 +1742,8 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
           ),
         };
       }
-      if (activeWopiLocks.length > 0 || activeEditorSessions.length > 0) {
+      if (activeWopiLocks.length > 0 && (resolveOfficeEngine(c.env) !== 'collabora'
+        || !(await clearAbandonedCloudDocWopiLocksInTx(tx, params.docId, activeWopiLocks, now)))) {
         return { ok: false, response: c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409) };
       }
 
@@ -1796,21 +1789,22 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
         leaseEpoch: tx1.nextLeaseEpoch,
       }).catch(() => {});
 
-    if (resolveOfficeEngine(c.env) === 'onlyoffice') {
-      const ooInfoState = await checkOnlyOfficeDocumentInfoState(
-        c.env,
-        computeCloudDocDocumentKey(tx1.current.id, tx1.currentVersion),
-      );
-      if (ooInfoState === 'blocked') {
-        await releaseLeaseBestEffort();
-        return {
-          ok: false,
-          response: c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409),
-        };
-      }
+    const documentKey = computeCloudDocDocumentKey(tx1.current.id, tx1.currentVersion);
+    const collaboration = await prepareCloudDocCollaborativeWrite(c.env.DB, c.env, tx1.current, documentKey, {
+      token: tx1.leaseToken, epoch: tx1.nextLeaseEpoch,
+    }).catch(() => ({ ok: false as const }));
+    if (!collaboration.ok) {
+      await releaseLeaseBestEffort();
+      return { ok: false, response: c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409) };
+    }
+    const current = collaboration.doc;
+    const currentSaveSeq = Number(current.save_seq ?? 0);
+    if (params.expectedVersion !== undefined && currentSaveSeq !== tx1.currentSaveSeq) {
+      await releaseLeaseBestEffort();
+      return { ok: false, response: c.json({ error: 'version_conflict', currentVersion: tx1.currentVersion, saveSeq: currentSaveSeq }, 409) };
     }
 
-    const prepared = await params.prepareNextBytes(tx1.current, tx1.currentVersion, tx1.validated);
+    const prepared = await params.prepareNextBytes(current, tx1.currentVersion, tx1.validated, tx1.leaseToken);
     if (!prepared.ok) {
       await releaseLeaseBestEffort();
       return { ok: false, response: prepared.response };
@@ -1819,7 +1813,7 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
     const nextVersion = tx1.currentVersion + 1;
     const newStorageKey = buildCloudDocStorageKey(tx1.current.user_id, tx1.current.id, nextVersion);
     const autoAiSummary = await deriveAutoAiSummaryFromBytes(
-      prepared.ext ?? tx1.current.ext,
+      prepared.ext ?? current.ext,
       prepared.nextBytes,
     );
 
@@ -1841,7 +1835,7 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
           expectedVersion: tx1.currentVersion,
           bumpVersion: true,
           bumpSaveSeq: false,
-          currentSaveSeq: tx1.currentSaveSeq,
+          currentSaveSeq: currentSaveSeq,
           leaseToken: tx1.leaseToken,
           leaseEpoch: tx1.nextLeaseEpoch,
           now: Date.now(),
@@ -1875,12 +1869,12 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
       const liveKey = await queryCloudDocStorageKey(c.env.DB, tx1.current.id).catch(() => null);
       if (liveKey === newStorageKey) {
         committedDoc = {
-          ...tx1.current,
+          ...current,
           storage_key: newStorageKey,
           size_bytes: writeResult.sizeBytes,
           content_sha256: writeResult.sha256,
           doc_version: nextVersion,
-          save_seq: tx1.currentSaveSeq,
+          save_seq: currentSaveSeq,
           ...(prepared.name !== undefined ? { name: prepared.name } : {}),
           ...(prepared.ext !== undefined ? { ext: prepared.ext } : {}),
           ...(prepared.mimeType !== undefined ? { mime_type: prepared.mimeType } : {}),
@@ -1894,12 +1888,15 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
       }
     }
 
-    if (tx1.current.storage_key !== newStorageKey) {
-      await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, tx1.current.storage_key, newStorageKey).catch(() => {});
+    if (current.storage_key !== newStorageKey) {
+      await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, current.storage_key, newStorageKey).catch(() => {});
     }
 
+    if (resolveOfficeEngine(c.env) === 'onlyoffice') {
+      await closeSupersededOnlyOfficeRooms(c.env.DB, c.env, current, documentKey, collaboration.legacyCleanUsers).catch(() => {});
+    }
     const finalVersion = parseCloudDocVersion(committedDoc.doc_version) ?? nextVersion;
-    const finalSaveSeq = Number(committedDoc.save_seq ?? tx1.currentSaveSeq) || 0;
+    const finalSaveSeq = Number(committedDoc.save_seq ?? currentSaveSeq) || 0;
     void (params.hub ?? globalTaskHub).notifyCloudDocUpdated(c.env.DB, {
       docId: committedDoc.id,
       docVersion: finalVersion,
@@ -2024,7 +2021,7 @@ function buildInternalOnlyOfficeDocUrl(
   docVersion: number,
   userId: string,
   actorName: string,
-  ttlSeconds = 300,
+  docBuilderWriteLease?: string,
 ): string {
   const documentKey = computeCloudDocDocumentKey(doc.id, docVersion);
   const fileToken = signCloudDocOnlyOfficeToken(
@@ -2034,9 +2031,10 @@ function buildInternalOnlyOfficeDocUrl(
       actorName,
       docVersion,
       documentKey,
+      ...(docBuilderWriteLease ? { docBuilderWriteLease } : {}),
     },
     c.env.JWT_SIGNING_KEY,
-    ttlSeconds,
+    300,
   );
   const serverBaseUrl = (c.env.SERVER_URL || 'http://localhost:19138').replace(/\/$/, '');
   return `${serverBaseUrl}${CLOUD_DOCS_ONLYOFFICE_FILE_PATH}/${fileToken}`;
@@ -3250,7 +3248,11 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
       const row = locked;
       const rowVersion = parseCloudDocVersion(row.doc_version);
-      if (Number(row.write_lease_expires_at ?? 0) > Date.now() || rowVersion !== claims.docVersion) {
+      const writeInProgress = Number(row.write_lease_expires_at ?? 0) > Date.now();
+      const readsOwnBuilderInput = !claims.sessionId && Boolean(claims.docBuilderWriteLease)
+        && claims.docBuilderWriteLease === row.write_lease_token && access.role === 'editor';
+      if (rowVersion !== claims.docVersion
+        || (claims.docBuilderWriteLease ? !writeInProgress || !readsOwnBuilderInput : writeInProgress)) {
         return {
           ok: false as const,
           response: c.json({ error: CLOUD_DOC_ERROR_CODES.STALE_DOCUMENT_KEY }, 409),
@@ -3383,45 +3385,70 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
     const status = nestedPayload.status;
     if (status === 1) {
-      await runWithCloudDocTx(c.env.DB, async (tx) => {
-        await getCloudDocByIdForUpdate(tx, claims.cloudDocId);
+      const empty = Array.isArray(nestedPayload.users) && nestedPayload.users.length === 0;
+      const users = Array.isArray(nestedPayload.users) ? new Set(nestedPayload.users) : null;
+      const leaving = new Set<string>();
+      if (users && Array.isArray(nestedPayload.actions)) {
+        for (const action of nestedPayload.actions) {
+          if (action?.type === 0 && typeof action.userid === 'string' && !users.has(action.userid)) {
+            leaving.add(action.userid);
+          }
+        }
+      }
+      const closedRoom = await runWithCloudDocTx(c.env.DB, async (tx) => {
+        const doc = await getCloudDocByIdForUpdate(tx, claims.cloudDocId);
+        if (!doc || Number(doc.doc_version) !== claims.docVersion) return;
         const now = Date.now();
-        if (!claims.sessionId) {
+        const target = claims.sessionId
+          ? await getCloudDocEditorSessionById(tx, claims.cloudDocId, claims.documentKey, claims.sessionId)
+          : null;
+        if ((claims.sessionId && !target) || target?.closed_seq != null) return;
+        if (target?.room_id && leaving.size > 0) {
+          const [sessions, sockets] = await Promise.all([
+            listActiveCloudDocEditorSessions(tx, claims.cloudDocId, now, claims.documentKey),
+            listActiveCloudDocLiveSockets(tx, claims.cloudDocId, now),
+          ]);
+          for (const session of sessions) {
+            if (session.room_id === target.room_id && session.status === 'room_active' && session.user_id
+              && leaving.has(session.user_id) && !sockets.some((socket) => socket.editor_session_id === session.session_id)) {
+              await markCloudDocEditorLeftInTx(tx, session, now);
+            }
+          }
+        }
+        if (empty) {
+          if (Number(doc.write_lease_expires_at ?? 0) > now || await hasActiveCloudDocEditSockets(tx, claims.cloudDocId, now)) return;
+          const sessions = await listActiveCloudDocEditorSessions(tx, claims.cloudDocId, now, claims.documentKey);
+          if (sessions.some((s) => s.status === 'admitted' || (s.room_id && s.room_id !== target?.room_id))) return;
+          if (!target?.room_id) {
+            await deleteLegacyNullRoomSessionsByKeyInTx(tx, { docId: claims.cloudDocId, sessionKey: claims.documentKey });
+            return;
+          }
+          const room = { docId: claims.cloudDocId, roomId: target.room_id, sessionKey: claims.documentKey, engine: 'onlyoffice' as const };
+          if (await confirmCloudDocRoomClosedInTx(tx, doc, room, now)) return room;
+          return;
+        }
+        if (!target?.room_id) {
           await refreshLegacyNullRoomSessionsByKey(tx, {
-            docId: claims.cloudDocId,
-            sessionKey: claims.documentKey,
-            expiresAt: now + 4 * 3600_000,
-            now,
+            docId: claims.cloudDocId, sessionKey: claims.documentKey, expiresAt: now + CLOUD_DOC_EDITOR_ACTIVE_TTL_MS, now,
           });
           return;
         }
-        const targetSession = await getCloudDocEditorSessionById(
-          tx,
-          claims.cloudDocId,
-          claims.documentKey,
-          claims.sessionId,
-        );
-        if (!targetSession || targetSession.status === 'closed') {
-          // Never revive closed sessions or cross-refresh another reopened room sharing documentKey.
-          return;
-        }
-        if (!targetSession.room_id) {
-          // Legacy pre-125 (room_id IS NULL) session: P1 refresh compatibility without touching room_id IS NOT NULL rows.
-          await refreshLegacyNullRoomSessionsByKey(tx, {
-            docId: claims.cloudDocId,
-            sessionKey: claims.documentKey,
-            expiresAt: now + 4 * 3600_000,
-            now,
+        if (target.status !== 'closed' && (!users || !target.user_id || users.has(target.user_id))) {
+          await verifyAndActivateCloudDocEditorSession(tx, {
+            docId: claims.cloudDocId, sessionKey: claims.documentKey, sessionId: target.session_id, now,
           });
-          return;
         }
         await refreshCloudDocEditorSessionsByRoomId(tx, {
-          docId: claims.cloudDocId,
-          roomId: targetSession.room_id,
-          expiresAt: now + 4 * 3600_000,
-          now,
+          docId: claims.cloudDocId, roomId: target.room_id, expiresAt: now + CLOUD_DOC_EDITOR_ACTIVE_TTL_MS, now,
         });
+        return undefined;
       });
+      if (closedRoom) {
+        const ops = await reconcileLiveOpsOnRoomClosed(c.env.DB, storage, closedRoom);
+        for (const op of ops) {
+          void hub.notifyCloudDocLiveOpEvent(c.env.DB, { opId: op.op_id, docId: op.doc_id, status: op.status }).catch(() => {});
+        }
+      }
       return c.json({ error: 0 });
     }
     if (status === 4) {
@@ -3459,7 +3486,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             return;
           }
           targetRoomId = targetSession.room_id;
-          if (targetSession.status === 'closed') {
+          if (targetSession.closed_seq != null) {
             // Replay/late status=4 from already-closed room: idempotent on its own room_id only; never touch newer rooms.
             canReconcileRoom = true;
             return;
@@ -3546,6 +3573,53 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         return c.json({ error: 1, message: FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE }, 413);
       }
       return c.json({ error: 1, message: 'failed_to_download_edited_file' }, 502);
+    }
+
+    const externalFlush = status === 6 ? parseExternalCloudDocFlush(signedUserdata) : null;
+    if (externalFlush) {
+      const initial = await getCloudDocById(c.env.DB, claims.cloudDocId);
+      const matchesLease = (doc: CloudDocRow | null): doc is CloudDocRow => Boolean(doc
+        && Number(doc.doc_version) === claims.docVersion && doc.write_lease_token === externalFlush.token
+        && Number(doc.write_lease_epoch) === externalFlush.epoch
+        && Number(doc.save_seq ?? 0) === externalFlush.saveSeq && Number(doc.write_lease_expires_at) > Date.now());
+      if (!matchesLease(initial)) return c.json({ error: 1, message: 'stale_external_forcesave' }, 409);
+      const storageKey = buildCloudDocStorageKey(initial.user_id, initial.id, claims.docVersion);
+      let written: { sizeBytes: number; sha256: string };
+      try {
+        written = await storage.write(storageKey, bytes);
+      } catch {
+        return c.json({ error: 1, message: 'storage_write_failed' }, 500);
+      }
+
+      // This authenticated callback completes the waiting writer's flush
+      // under that writer's lease, without blocking on its local commit lock.
+      const committed = await runWithCloudDocTx(c.env.DB, async (tx) => {
+        const doc = await getCloudDocByIdForUpdate(tx, claims.cloudDocId);
+        if (!matchesLease(doc)) return null;
+        const access = await resolveCloudDocAccess(tx, claims.cloudDocId, claims.userId);
+        if (!access.allowed || access.role !== 'editor') return null;
+        const result = await commitCloudDocContentWithLeaseInTx(tx, {
+          docId: doc.id, userId: doc.user_id, expectedVersion: claims.docVersion,
+          bumpVersion: false, bumpSaveSeq: true, currentSaveSeq: externalFlush.saveSeq,
+          retainWriteLease: true, leaseToken: externalFlush.token, leaseEpoch: externalFlush.epoch,
+          now: Date.now(), newStorageKey: storageKey, sizeBytes: written.sizeBytes, contentSha256: written.sha256,
+        });
+        return result.status === 'committed' ? result.doc : null;
+      }).catch(async () => {
+        const live = await getCloudDocById(c.env.DB, claims.cloudDocId).catch(() => null);
+        return live?.storage_key === storageKey ? live : null;
+      });
+      if (!committed) {
+        const live = await queryCloudDocStorageKey(c.env.DB, claims.cloudDocId).catch(() => null);
+        if (live !== null && live !== storageKey) await storage.delete(storageKey).catch(() => {});
+        return c.json({ error: 1, message: 'stale_external_forcesave' }, 409);
+      }
+      await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, committed.id, initial.storage_key, storageKey).catch(() => {});
+      void hub.notifyCloudDocUpdated(c.env.DB, {
+        docId: committed.id, docVersion: claims.docVersion, saveSeq: externalFlush.saveSeq + 1,
+        contentSha256: written.sha256, originEditorSessionKey: claims.documentKey,
+      }).catch(() => {});
+      return c.json({ error: 0 });
     }
 
     return lockCloudDocCommit(claims.cloudDocId, async () => {
@@ -3674,7 +3748,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
                   sessionKey: claims.documentKey,
                 });
               }
-            } else if (targetSession && targetSession.room_id && targetSession.status !== 'closed') {
+            } else if (targetSession && targetSession.room_id && targetSession.closed_seq == null) {
               boundRoomId = targetSession.room_id;
               if (isFinalSave) {
                 const committedVersion = parseCloudDocVersion(committed.doc.doc_version) ?? (tx1.currentVersion + 1);
@@ -3801,6 +3875,28 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
   });
 
   // ── Cloud Docs: ONLYOFFICE config & recent history auto-record ──────────────
+  routes.post('/cloud-docs/:id/editor-session/release', async (c): Promise<Response> => {
+    const body = await c.req.json<{ editorSessionToken?: unknown; collaboraSaving?: unknown }>().catch(() => null);
+    if (typeof body?.editorSessionToken !== 'string' || body.editorSessionToken.length > 8192) {
+      return c.json({ error: 'invalid_editor_session_token' }, 400);
+    }
+    const claims = verifyCloudDocEditorSessionToken(body.editorSessionToken, c.env.JWT_SIGNING_KEY);
+    if (!claims || claims.docId !== c.req.param('id')) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    const auth = await requireRegularUser(c);
+    if ((auth instanceof Response && auth.status !== 401) || (!(auth instanceof Response) && claims.userId !== auth.userId)) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    const { roomClosed, ops } = await releaseCloudDocEditorSession(c.env.DB, storage, c.env, claims, {
+      collaboraSaving: body.collaboraSaving === true,
+    });
+    for (const op of ops) {
+      void hub.notifyCloudDocLiveOpEvent(c.env.DB, { opId: op.op_id, docId: op.doc_id, status: op.status }).catch(() => {});
+    }
+    return c.json({ ok: true, roomClosed });
+  });
+
   routes.get('/cloud-docs/:id/onlyoffice/config', async (c): Promise<Response> => {
     const auth = await requireRegularUser(c);
     if (auth instanceof Response) return auth;
@@ -3896,13 +3992,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           ?? randomUUID();
         await upsertCloudDocEditorSession(tx, {
           docId: lockedRow.id,
+          userId: auth.userId,
           sessionKey,
           sessionId,
           engine,
           status: 'admitted',
           roomId,
           policyV: 1,
-          expiresAt: now + 4 * 3600_000,
+          expiresAt: now + CLOUD_DOC_EDITOR_ADMISSION_TTL_MS,
           lastSeenAt: now,
         });
         return { status: 'ok' as const, lockedVersion, sessionId, sessionKey, roomId };
@@ -4763,7 +4860,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           });
 
           if (!candidateSocket) {
-            if (activeLocks.length === 0 && activeSessions.length === 0) {
+            if (activeLocks.length === 0) {
               return { kind: 'fallback_phase1' };
             }
             return {
@@ -4943,6 +5040,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         const tx1 = await beginFallbackInProgressTx1({
           db: c.env.DB,
           docId,
+          officeEngine: resolveOfficeEngine(c.env),
           actorUserId: auth.userId,
           expectedVersion: envelope.expectedVersion,
           idempotencyKey: envelope.idempotencyKey!,
@@ -4990,26 +5088,28 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           return errResp;
         };
 
-        if (!(await storage.exists(tx1.current.storage_key))) {
-          await rollbackPreMutationFallbackTx1(c.env.DB, tx1.current.id, opId, tx1.leaseToken).catch(() => {});
+        const documentKey = computeCloudDocDocumentKey(docId, tx1.currentVersion);
+        const collaboration = await prepareCloudDocCollaborativeWrite(c.env.DB, c.env, tx1.current, documentKey, {
+          token: tx1.leaseToken, epoch: tx1.nextLeaseEpoch,
+        }).catch(() => ({ ok: false as const }));
+        if (!collaboration.ok) {
+          await rollbackPreMutationFallbackTx1(c.env.DB, docId, opId, tx1.leaseToken).catch(() => {});
+          return c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409);
+        }
+        const current = collaboration.doc;
+        const currentSaveSeq = Number(current.save_seq ?? 0);
+        if (envelope.expectedVersion !== undefined && currentSaveSeq !== tx1.currentSaveSeq) {
+          await rollbackPreMutationFallbackTx1(c.env.DB, docId, opId, tx1.leaseToken).catch(() => {});
+          return c.json({ error: 'version_conflict', currentVersion: tx1.currentVersion, saveSeq: currentSaveSeq }, 409);
+        }
+        if (!(await storage.exists(current.storage_key))) {
+          await rollbackPreMutationFallbackTx1(c.env.DB, docId, opId, tx1.leaseToken).catch(() => {});
           return c.json({ error: 'cloud_doc_file_missing' }, 404);
         }
-
-        const liveFormat = getCloudDocOoxmlFormat(tx1.current.ext);
+        const liveFormat = getCloudDocOoxmlFormat(current.ext);
         if (!liveFormat) {
-          await rollbackPreMutationFallbackTx1(c.env.DB, tx1.current.id, opId, tx1.leaseToken).catch(() => {});
+          await rollbackPreMutationFallbackTx1(c.env.DB, docId, opId, tx1.leaseToken).catch(() => {});
           return c.json({ error: CLOUD_DOC_ERROR_CODES.UNSUPPORTED_FORMAT }, 400);
-        }
-
-        if (resolveOfficeEngine(c.env) === 'onlyoffice') {
-          const infoState = await checkOnlyOfficeDocumentInfoState(
-            c.env,
-            computeCloudDocDocumentKey(tx1.current.id, tx1.currentVersion),
-          );
-          if (infoState === 'blocked') {
-            await rollbackPreMutationFallbackTx1(c.env.DB, tx1.current.id, opId, tx1.leaseToken).catch(() => {});
-            return c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409);
-          }
         }
 
         let batch: Awaited<ReturnType<typeof runOfficeCliOps>>;
@@ -5017,7 +5117,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           batch = await runOfficeCliOps({
             format: liveFormat,
             ops: envelope.ops,
-            readInputBytes: () => storage.read(tx1.current.storage_key),
+            readInputBytes: () => storage.read(current.storage_key),
           });
         } catch (err) {
           if (err instanceof OfficeCliError) {
@@ -5035,7 +5135,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           return releaseOnFailure(c.json({ error: CLOUD_DOC_ERROR_CODES.OFFICECLI_FAILED }, 502));
         }
 
-        const autoAiSummary = await deriveAutoAiSummaryFromBytes(tx1.current.ext, batch.outBytes);
+        const autoAiSummary = await deriveAutoAiSummaryFromBytes(current.ext, batch.outBytes);
         let writeResult: { sizeBytes: number; sha256: string };
         try {
           writeResult = await storage.write(stagedStorageKey, batch.outBytes);
@@ -5046,12 +5146,12 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         try {
           const committed = await commitFallbackPhase1WithSharedTx2({
             db: c.env.DB,
-            doc: tx1.current,
+            doc: current,
             opId,
             leaseToken: tx1.leaseToken,
             leaseEpoch: tx1.nextLeaseEpoch,
             expectedVersion: tx1.currentVersion,
-            currentSaveSeq: tx1.currentSaveSeq,
+            currentSaveSeq: currentSaveSeq,
             newStorageKey: stagedStorageKey,
             sizeBytes: writeResult.sizeBytes,
             contentSha256: writeResult.sha256,
@@ -5060,11 +5160,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             opsApplied: batch.opsApplied,
             validation: batch.validation,
           });
-          if (tx1.current.storage_key !== stagedStorageKey) {
-            await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, tx1.current.storage_key, stagedStorageKey).catch(() => {});
+          if (current.storage_key !== stagedStorageKey) {
+            await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, current.storage_key, stagedStorageKey).catch(() => {});
           }
           const finalVersion = parseCloudDocVersion(committed.doc.doc_version) ?? nextVersion;
-          const finalSaveSeq = Number(committed.doc.save_seq ?? tx1.currentSaveSeq) || 0;
+          if (resolveOfficeEngine(c.env) === 'onlyoffice') {
+            await closeSupersededOnlyOfficeRooms(c.env.DB, c.env, current, documentKey, collaboration.legacyCleanUsers).catch(() => {});
+          }
+          const finalSaveSeq = Number(committed.doc.save_seq ?? currentSaveSeq) || 0;
           void hub.notifyCloudDocUpdated(c.env.DB, {
             docId: committed.doc.id,
             docVersion: finalVersion,
@@ -5097,7 +5200,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           return c.json(body);
         } catch (err) {
           if (isDefinitelyUncommittedDbError(err)) {
-            if (tx1.current.storage_key !== stagedStorageKey) {
+            if (current.storage_key !== stagedStorageKey) {
               await storage.delete(stagedStorageKey).catch(() => {});
             }
             return releaseOnFailure(c.json({ error: 'cloud_doc_db_error' }, 500));
@@ -5109,7 +5212,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             opId,
             leaseToken: tx1.leaseToken,
             leaseEpoch: tx1.nextLeaseEpoch,
-            previousStorageKey: tx1.current.storage_key,
+            previousStorageKey: current.storage_key,
             stagedStorageKey,
             opsApplied: batch.opsApplied,
             validation: batch.validation,
@@ -5311,10 +5414,10 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
         return { ok: true, value: { nextName, nextExt, nextMime, nextFolderId } };
       },
-      prepareNextBytes: async (current, currentVersion, validated) => {
+      prepareNextBytes: async (current, currentVersion, validated, leaseToken) => {
         let nextBytes: Buffer;
         if (validatedBuilder) {
-          const inputUrl = buildInternalOnlyOfficeDocUrl(c, current, currentVersion, auth.userId, 'docbuilder');
+          const inputUrl = buildInternalOnlyOfficeDocUrl(c, current, currentVersion, auth.userId, 'docbuilder', leaseToken);
           const effectiveArgument: Record<string, unknown> = {
             ...(validatedBuilder.argument ?? {}),
             ...(body.content !== undefined ? { content: body.content } : {}),
@@ -5596,9 +5699,9 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
         return { ok: true, value: { nextName, nextExt, nextMime, nextFolderId } };
       },
-      prepareNextBytes: async (current, currentVersion, txValidated) => {
+      prepareNextBytes: async (current, currentVersion, txValidated, leaseToken) => {
         const persistedExt = txValidated.nextExt ?? current.ext;
-        const inputUrl = buildInternalOnlyOfficeDocUrl(c, current, currentVersion, auth.userId, 'docbuilder');
+        const inputUrl = buildInternalOnlyOfficeDocUrl(c, current, currentVersion, auth.userId, 'docbuilder', leaseToken);
         const effectiveArgument: Record<string, unknown> = {
           ...(validated.argument ?? {}),
           inputUrl,

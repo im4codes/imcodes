@@ -11,16 +11,16 @@ export function resolveOnlyOfficeJwtSecret(env: Pick<Env, 'ONLYOFFICE_JWT_SECRET
   return createHmac('sha256', env.JWT_SIGNING_KEY).update('imcodes-onlyoffice-jwt-secret').digest('hex');
 }
 
-/**
- * Authoritative tri-state room probe via Document Server CommandService `c:'info'`.
- * Never falls back to optimistic allow: HTTP errors, timeouts, error=4/6, or non-empty users return 'blocked'.
- */
-export async function checkOnlyOfficeDocumentInfoState(
+export type OnlyOfficeRoomInfo =
+  | { state: 'no_room_confirmed' | 'room_empty' | 'unavailable' }
+  | { state: 'active'; users: string[] };
+
+export async function getOnlyOfficeDocumentInfo(
   env: Pick<Env, 'OFFICE_ENGINE' | 'ONLYOFFICE_ENABLED' | 'COLLABORA_ENABLED' | 'ONLYOFFICE_JWT_SECRET' | 'JWT_SIGNING_KEY' | 'ONLYOFFICE_INTERNAL_URL'>,
   documentKey: string,
-): Promise<OnlyOfficeDocumentInfoTriState> {
+): Promise<OnlyOfficeRoomInfo> {
   if (resolveOfficeEngine(env) !== 'onlyoffice' || !documentKey.trim()) {
-    return 'blocked';
+    return { state: 'unavailable' };
   }
   try {
     const internalBase = (env.ONLYOFFICE_INTERNAL_URL || 'http://onlyoffice:80').replace(/\/$/, '');
@@ -39,19 +39,31 @@ export async function checkOnlyOfficeDocumentInfoState(
       body: JSON.stringify({ ...body, token }),
       signal: AbortSignal.timeout(3_000),
     });
-    if (!res.ok) return 'blocked';
+    if (!res.ok) return { state: 'unavailable' };
     const parsed = (await res.json()) as { error?: unknown; users?: unknown } | null;
-    if (!parsed || typeof parsed !== 'object') return 'blocked';
+    if (!parsed || typeof parsed !== 'object') return { state: 'unavailable' };
     if (parsed.error === 1) {
-      return 'no_room_confirmed';
+      return { state: 'no_room_confirmed' };
     }
     if (parsed.error === 0 && Array.isArray(parsed.users) && parsed.users.length === 0) {
-      return 'room_empty';
+      return { state: 'room_empty' };
     }
-    return 'blocked';
+    if (parsed.error === 0 && Array.isArray(parsed.users)
+      && parsed.users.every((user) => typeof user === 'string' && user.length > 0)) {
+      return { state: 'active', users: parsed.users };
+    }
+    return { state: 'unavailable' };
   } catch {
-    return 'blocked';
+    return { state: 'unavailable' };
   }
+}
+
+/** Compatibility probe for callers that still need the conservative tri-state. */
+export async function checkOnlyOfficeDocumentInfoState(
+  ...args: Parameters<typeof getOnlyOfficeDocumentInfo>
+): Promise<OnlyOfficeDocumentInfoTriState> {
+  const { state } = await getOnlyOfficeDocumentInfo(...args);
+  return state === 'active' || state === 'unavailable' ? 'blocked' : state;
 }
 
 /**

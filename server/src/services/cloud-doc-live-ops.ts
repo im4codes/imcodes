@@ -16,7 +16,7 @@ import {
   getCloudDocByIdForUpdate,
   getCloudDocLiveOpByOpIdForUpdate,
   isStorageKeyPinnedByPendingLiveProof,
-  listActiveCloudDocEditorSessions,
+  clearAbandonedCloudDocWopiLocksInTx,
   listActiveCloudDocLiveOpsForDoc,
   listActiveWopiLocksForDoc,
   listClosedEditorSessionsWithStorageKeys,
@@ -42,7 +42,7 @@ import {
   type CloudDocOoxmlFormat,
   type CloudDocShareRole,
 } from '../../../shared/cloud-docs.js';
-import { OFFICE_ENGINE_DEFAULTS, resolveOfficeEngine } from '../../../shared/office-engine.js';
+import { OFFICE_ENGINE_DEFAULTS, resolveOfficeEngine, type OfficeEngine } from '../../../shared/office-engine.js';
 import { verifyXlsxCellValueFromBytes } from './cloud-doc-content.js';
 import { signJwt, verifyJwt } from '../security/crypto.js';
 import logger from '../util/logger.js';
@@ -934,6 +934,7 @@ export async function beginFallbackInProgressTx1(params: {
   db: Database;
   docId: string;
   actorUserId: string;
+  officeEngine?: OfficeEngine;
   expectedVersion?: number;
   idempotencyKey: string;
   requestDigest: string;
@@ -984,11 +985,9 @@ export async function beginFallbackInProgressTx1(params: {
     if (existingActive.some((r) => r.op_id !== params.opId)) {
       return { ok: false as const, reason: 'live_op_in_flight' as const };
     }
-    const [activeLocks, activeSessions] = await Promise.all([
-      listActiveWopiLocksForDoc(tx, params.docId, now),
-      listActiveCloudDocEditorSessions(tx, params.docId, now),
-    ]);
-    if (activeLocks.length > 0 || activeSessions.length > 0) {
+    const activeLocks = await listActiveWopiLocksForDoc(tx, params.docId, now);
+    if (activeLocks.length > 0 && (params.officeEngine !== 'collabora'
+      || !(await clearAbandonedCloudDocWopiLocksInTx(tx, params.docId, activeLocks, now)))) {
       return { ok: false as const, reason: 'editor_session_active' as const };
     }
 

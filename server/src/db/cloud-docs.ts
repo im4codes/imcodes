@@ -20,6 +20,8 @@ import type {
 } from '../../../shared/cloud-docs.js';
 import {
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_EDITOR_ACTIVE_TTL_MS,
+  CLOUD_DOC_EDITOR_RECONNECT_GRACE_MS,
   CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
   CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
@@ -137,6 +139,7 @@ export interface DbWopiLockRow {
 
 export interface DbCloudDocEditorSessionRow {
   doc_id: string;
+  user_id?: string | null;
   session_key: string;
   session_id: string;
   engine: 'onlyoffice' | 'collabora';
@@ -162,6 +165,7 @@ export interface DbCloudDocLiveSocketRow {
   editor_generation: number | string;
   editor_session_key: string | null;
   editor_room_id?: string | null;
+  editor_session_id?: string | null;
   engine: string | null;
   mode: string | null;
   expires_at: number | string;
@@ -2604,6 +2608,7 @@ export async function commitCloudDocContentWithLeaseInTx(
     expectedVersion: number;
     bumpVersion: boolean;
     bumpSaveSeq: boolean;
+    retainWriteLease?: boolean;
     currentSaveSeq: number;
     leaseToken: string;
     leaseEpoch: number;
@@ -2641,8 +2646,7 @@ export async function commitCloudDocContentWithLeaseInTx(
     'doc_version = $4',
     'updated_at = $5',
     'save_seq = $9',
-    'write_lease_token = NULL',
-    'write_lease_expires_at = 0',
+    ...(params.retainWriteLease ? [] : ['write_lease_token = NULL', 'write_lease_expires_at = 0']),
   ];
   if (params.name !== undefined) {
     values.push(params.name);
@@ -3119,14 +3123,14 @@ export async function listActiveCloudDocEditorSessions(
 ): Promise<DbCloudDocEditorSessionRow[]> {
   if (sessionKey !== undefined) {
     return db.query<DbCloudDocEditorSessionRow>(
-      `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at
+      `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at, user_id
        FROM cloud_doc_editor_sessions
        WHERE doc_id = $1 AND session_key = $2 AND status IN ('admitted', 'room_active') AND expires_at > $3`,
       [docId, sessionKey, now],
     );
   }
   return db.query<DbCloudDocEditorSessionRow>(
-    `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at
+    `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at, user_id
      FROM cloud_doc_editor_sessions
      WHERE doc_id = $1 AND status IN ('admitted', 'room_active') AND expires_at > $2`,
     [docId, now],
@@ -3141,7 +3145,7 @@ export async function getCloudDocEditorSessionById(
 ): Promise<DbCloudDocEditorSessionRow | null> {
   return db.queryOne<DbCloudDocEditorSessionRow>(
     `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at,
-            closed_at, closed_seq, put_file_at, put_file_seq, final_committed_version, final_storage_key
+            closed_at, closed_seq, put_file_at, put_file_seq, final_committed_version, final_storage_key, user_id
      FROM cloud_doc_editor_sessions
      WHERE doc_id = $1 AND session_key = $2 AND session_id = $3`,
     [docId, sessionKey, sessionId],
@@ -3152,6 +3156,7 @@ export async function upsertCloudDocEditorSession(
   db: Database,
   params: {
     docId: string;
+    userId?: string;
     sessionKey: string;
     sessionId: string;
     engine: 'onlyoffice' | 'collabora';
@@ -3176,8 +3181,8 @@ export async function upsertCloudDocEditorSession(
   }
   await db.execute(
     `INSERT INTO cloud_doc_editor_sessions (
-       doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at, user_id
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      ON CONFLICT (doc_id, session_key, session_id) DO UPDATE SET
        status = CASE
          WHEN cloud_doc_editor_sessions.status = 'closed' THEN 'closed'
@@ -3206,6 +3211,7 @@ export async function upsertCloudDocEditorSession(
       params.policyV ?? 1,
       params.expiresAt,
       params.lastSeenAt,
+      params.userId ?? null,
     ],
   );
   return { roomId: effectiveRoomId };
@@ -3223,14 +3229,15 @@ export async function verifyAndActivateCloudDocEditorSession(
   const row = await db.queryOne<DbCloudDocEditorSessionRow>(
     `UPDATE cloud_doc_editor_sessions
      SET status = 'room_active',
-         last_seen_at = $4
+         expires_at = $4::bigint + $5::bigint,
+         last_seen_at = GREATEST(last_seen_at + 1, $4)
      WHERE doc_id = $1
        AND session_key = $2
        AND session_id = $3
        AND status IN ('admitted', 'room_active')
        AND expires_at > $4
      RETURNING doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at`,
-    [params.docId, params.sessionKey, params.sessionId, params.now],
+    [params.docId, params.sessionKey, params.sessionId, params.now, CLOUD_DOC_EDITOR_ACTIVE_TTL_MS],
   );
   return row !== null;
 }
@@ -3247,9 +3254,9 @@ export async function refreshCloudDocEditorSessionsByRoomId(
   await db.execute(
     `UPDATE cloud_doc_editor_sessions
      SET status = 'room_active',
-         expires_at = GREATEST(expires_at, $3),
-         last_seen_at = $4
-     WHERE doc_id = $1 AND room_id = $2 AND status IN ('admitted', 'room_active')`,
+         expires_at = $3,
+         last_seen_at = GREATEST(last_seen_at + 1, $4)
+     WHERE doc_id = $1 AND room_id = $2 AND status = 'room_active' AND expires_at > $4`,
     [params.docId, params.roomId, params.expiresAt, params.now],
   );
 }
@@ -3266,8 +3273,8 @@ export async function refreshLegacyNullRoomSessionsByKey(
   await db.execute(
     `UPDATE cloud_doc_editor_sessions
      SET status = 'room_active',
-         expires_at = GREATEST(expires_at, $3),
-         last_seen_at = $4
+         expires_at = $3,
+         last_seen_at = GREATEST(last_seen_at + 1, $4)
      WHERE doc_id = $1
        AND session_key = $2
        AND room_id IS NULL
@@ -3342,12 +3349,15 @@ export async function closeCloudDocEditorSessionsByRoomIdInTx(
          last_seen_at = GREATEST(last_seen_at, $3)
      WHERE doc_id = $1
        AND room_id = $2
-       AND status IN ('admitted', 'room_active')
+       AND (status IN ('admitted', 'room_active') OR (status = 'closed' AND closed_seq IS NULL))
      RETURNING doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at,
                closed_at, closed_seq, put_file_at, put_file_seq, final_committed_version, final_storage_key`,
     [params.docId, params.roomId, params.closedAt, putFileAt, putFileSeq, finalVersion, finalStorageKey],
   );
-  if (updated.length > 0) return updated;
+  if (updated.length > 0) {
+    await tx.execute('DELETE FROM cloud_doc_live_sockets WHERE doc_id = $1 AND editor_room_id = $2', [params.docId, params.roomId]);
+    return updated;
+  }
   if (!params.createFallbackClosedRowIfMissing || !params.sessionKey || !params.fallbackSessionId) {
     return [];
   }
@@ -3387,14 +3397,14 @@ export async function listCloudDocEditorSessionsByKeyAnyTtl(
 ): Promise<DbCloudDocEditorSessionRow[]> {
   if (sessionKey) {
     return db.query<DbCloudDocEditorSessionRow>(
-      `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at
+      `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at, user_id
        FROM cloud_doc_editor_sessions
        WHERE doc_id = $1 AND session_key = $2 AND status IN ('admitted', 'room_active')`,
       [docId, sessionKey],
     );
   }
   return db.query<DbCloudDocEditorSessionRow>(
-    `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at
+    `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at, user_id
      FROM cloud_doc_editor_sessions
      WHERE doc_id = $1 AND status IN ('admitted', 'room_active')`,
     [docId],
@@ -3412,6 +3422,7 @@ export async function upsertCloudDocLiveSocket(
     editorGeneration?: number;
     editorSessionKey?: string | null;
     editorRoomId?: string | null;
+    editorSessionId?: string | null;
     engine?: string | null;
     mode?: string | null;
     expiresAt: number;
@@ -3420,14 +3431,15 @@ export async function upsertCloudDocLiveSocket(
 ): Promise<void> {
   await db.execute(
     `INSERT INTO cloud_doc_live_sockets (
-       doc_id, pod_id, conn_id, user_id, role, editor_generation, editor_session_key, editor_room_id, engine, mode, expires_at, last_seen_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       doc_id, pod_id, conn_id, user_id, role, editor_generation, editor_session_key, editor_room_id, engine, mode, expires_at, last_seen_at, editor_session_id
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      ON CONFLICT (pod_id, conn_id, doc_id) DO UPDATE SET
        user_id = EXCLUDED.user_id,
        role = EXCLUDED.role,
        editor_generation = EXCLUDED.editor_generation,
        editor_session_key = EXCLUDED.editor_session_key,
        editor_room_id = EXCLUDED.editor_room_id,
+       editor_session_id = EXCLUDED.editor_session_id,
        engine = EXCLUDED.engine,
        mode = EXCLUDED.mode,
        expires_at = EXCLUDED.expires_at,
@@ -3445,6 +3457,7 @@ export async function upsertCloudDocLiveSocket(
       params.mode ?? null,
       params.expiresAt,
       params.lastSeenAt,
+      params.editorSessionId ?? null,
     ],
   );
 }
@@ -3513,12 +3526,52 @@ export async function listActiveCloudDocLiveSockets(
   now = Date.now(),
 ): Promise<DbCloudDocLiveSocketRow[]> {
   return db.query<DbCloudDocLiveSocketRow>(
-    `SELECT doc_id, pod_id, conn_id, user_id, role, editor_generation, editor_session_key, editor_room_id, engine, mode, expires_at, last_seen_at
+    `SELECT doc_id, pod_id, conn_id, user_id, role, editor_generation, editor_session_key, editor_room_id, editor_session_id, engine, mode, expires_at, last_seen_at
      FROM cloud_doc_live_sockets
      WHERE doc_id = $1 AND expires_at > $2
      ORDER BY last_seen_at DESC`,
     [docId, now],
   );
+}
+
+export async function hasActiveCloudDocEditSockets(db: Database, docId: string, now: number): Promise<boolean> {
+  return (await db.queryOne<{ active: number }>(
+    `SELECT 1 AS active
+     FROM cloud_doc_live_sockets socket
+     JOIN cloud_doc_editor_sessions session
+       ON session.doc_id = socket.doc_id AND session.session_id = socket.editor_session_id
+       AND session.session_key = socket.editor_session_key AND session.room_id = socket.editor_room_id
+     WHERE socket.doc_id = $1 AND socket.mode = 'edit' AND socket.role = 'editor'
+       AND socket.expires_at > $2 AND session.status = 'room_active' AND session.expires_at > $2
+     LIMIT 1`,
+    [docId, now],
+  )) !== null;
+}
+
+/** Called with the document row locked. A fresh WOPI exchange can be a join or reconnect. */
+export async function clearAbandonedCloudDocWopiLocksInTx(
+  tx: Database,
+  docId: string,
+  locks: readonly DbWopiLockRow[],
+  now: number,
+): Promise<boolean> {
+  if (locks.some((lock) => Number(lock.updated_at) + CLOUD_DOC_EDITOR_RECONNECT_GRACE_MS > now)
+    || await hasActiveCloudDocEditSockets(tx, docId, now)) return false;
+  for (const lock of locks) {
+    await deleteWopiLockRow(tx, lock.file_id);
+    if (lock.lock_instance_id) {
+      await closeCloudDocEditorSessionsByRoomIdInTx(tx, {
+        docId, roomId: lock.lock_instance_id, engine: 'collabora', sessionKey: lock.file_id, closedAt: now,
+        putFileVersion: lock.put_file_version != null ? Number(lock.put_file_version) : null,
+        putFileStorageKey: lock.put_file_storage_key ?? null,
+        putFileAt: lock.put_file_at != null ? Number(lock.put_file_at) : null,
+        putFileSeq: lock.put_file_seq != null ? Number(lock.put_file_seq) : null,
+      });
+    } else {
+      await deleteLegacyNullRoomSessionsByEngineInTx(tx, { docId, engine: 'collabora' });
+    }
+  }
+  return true;
 }
 
 export async function findCloudDocLiveOpByIdempotencyKey(
@@ -4173,6 +4226,7 @@ export async function deleteResolvedClosedEditorSessions(
      WHERE es.doc_id = $1
        AND es.room_id = $2
        AND es.status = 'closed'
+       AND es.closed_seq IS NOT NULL
        AND NOT EXISTS (
          SELECT 1 FROM cloud_doc_live_ops op
          WHERE op.doc_id = es.doc_id

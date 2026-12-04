@@ -35,6 +35,7 @@ import {
   expirePendingCloudDocLiveOpCas,
   findCloudDocLiveOpByOpId,
   getCloudDocEditorSessionById,
+  verifyAndActivateCloudDocEditorSession,
   listActiveCloudDocEditorSessions,
   lockCloudDocReadAclChainInTx,
   markDispatchedCloudDocLiveOpOutcomeUnknownCas,
@@ -45,6 +46,8 @@ import {
 } from '../db/cloud-docs.js';
 import {
   CLOUD_DOC_LIVE_OP_ACK_TIMEOUT_MS,
+  CLOUD_DOC_EDITOR_ACTIVE_TTL_MS,
+  CLOUD_DOC_EDITOR_RECONNECT_GRACE_MS,
   CLOUD_DOC_LIVE_OP_SWEEP_INTERVAL_MS,
   CLOUD_SKILL_DOCS_WS,
   type CloudDocShareRole,
@@ -57,6 +60,7 @@ import {
   recordLiveClientAckAndMaybeFinalize,
   verifyCloudDocEditorSessionToken,
 } from './cloud-doc-live-ops.js';
+import { releaseCloudDocEditorSession } from './cloud-doc-editor-sessions.js';
 import { triggerOnlyOfficeForcesave } from './onlyoffice-command.js';
 import type { Env } from '../env.js';
 import type { CloudDocStorage } from '../storage/cloud-doc-storage.js';
@@ -113,6 +117,7 @@ interface ClientSubscription {
   mutedProjectKeys: Set<string>;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   docSubs: Map<string, CloudDocSubMeta>;
+  lastDocHeartbeat?: number;
   docSubSeq: Map<string, number>;
   docSubMutations: Map<string, Promise<void>>;
 }
@@ -824,6 +829,18 @@ export class GlobalTaskHub {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === GLOBAL_TASK_MODE_MSG.PING) {
         safeSendWs(ws, { type: GLOBAL_TASK_MODE_MSG.PONG });
+        const now = Date.now();
+        if (sub.docSubs.size && now - (sub.lastDocHeartbeat ?? 0) >= 60_000) {
+          sub.lastDocHeartbeat = now;
+          for (const [docId, meta] of sub.docSubs) {
+            const seq = sub.docSubSeq.get(docId);
+            if (seq !== undefined) {
+              void this.handleDocSubscribe(sub, docId, meta, seq).catch((err) => {
+                logger.warn({ err, userId, docId }, 'Failed renewing cloud document subscription');
+              });
+            }
+          }
+        }
         return;
       }
       if (msg.type === GLOBAL_TASK_MODE_MSG.SET_FILTER) {
@@ -886,12 +903,31 @@ export class GlobalTaskHub {
       if (msg.type === GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE) {
         const docId = typeof msg.docId === 'string' ? msg.docId.trim() : '';
         if (!docId) return;
+        if (msg.releaseSession === true) {
+          const cfg = this.liveOpConfig;
+          const token = typeof msg.editorSessionToken === 'string' && msg.editorSessionToken.length <= 8192 ? msg.editorSessionToken : null;
+          const claims = verifyCloudDocEditorSessionToken(token, cfg?.env?.JWT_SIGNING_KEY);
+          if (!cfg?.env || !claims || claims.docId !== docId || claims.userId !== sub.userId) return;
+          const env = cfg.env;
+          void this.enqueueDocSubMutation(sub, docId, async () => {
+            const result = await releaseCloudDocEditorSession(sub.db, cfg.storage, env, claims, {
+              collaboraSaving: msg.collaboraSaving === true,
+            });
+            if (sub.docSubs.get(docId)?.editorSessionToken === token) sub.docSubs.delete(docId);
+            for (const op of result.ops) {
+              void this.notifyCloudDocLiveOpEvent(sub.db, { opId: op.op_id, docId: op.doc_id, status: op.status }).catch(() => {});
+            }
+          }).catch((err) => logger.warn({ err, docId }, 'Failed releasing cloud document editor session'));
+          return;
+        }
         const seq = (sub.docSubSeq.get(docId) ?? 0) + 1;
         sub.docSubSeq.set(docId, seq);
+        const departing = sub.docSubs.get(docId);
         sub.docSubs.delete(docId);
         void this.enqueueDocSubMutation(sub, docId, async () => {
           if (sub.docSubSeq.get(docId) !== seq) return;
           await deleteCloudDocLiveSocket(sub.db, this.podId, sub.connId, docId).catch(() => {});
+          if (departing) this.scheduleDisconnectedEditorRelease(sub, docId, departing);
         });
         return;
       }
@@ -912,10 +948,13 @@ export class GlobalTaskHub {
 
     const cleanup = () => {
       this.clearClientExpiryTimer(sub);
-      this.clients.delete(ws);
+      const wasConnected = this.clients.delete(ws);
       if (sub.docSubs.size > 0) {
+        if (wasConnected) {
+          for (const [docId, meta] of sub.docSubs) this.scheduleDisconnectedEditorRelease(sub, docId, meta);
+        }
         sub.docSubs.clear();
-        // Delete ONLY from cloud_doc_live_sockets; NEVER touch cloud_doc_editor_sessions on ws.close.
+        // The socket disappears immediately. A token-bound editor gets a reconnect grace period.
         void deleteCloudDocLiveSocketsForConn(sub.db, this.podId, sub.connId).catch(() => {});
       }
     };
@@ -927,6 +966,24 @@ export class GlobalTaskHub {
     } catch (err) {
       logger.warn({ err, userId }, 'Initial global-tasks snapshot send failed');
     }
+  }
+
+  private scheduleDisconnectedEditorRelease(sub: ClientSubscription, docId: string, meta: CloudDocSubMeta): void {
+    const cfg = this.liveOpConfig;
+    const env = cfg?.env;
+    if (!cfg || !env || meta.mode !== 'edit' || !meta.editorRoomId) return;
+    const claims = verifyCloudDocEditorSessionToken(meta.editorSessionToken, env.JWT_SIGNING_KEY);
+    if (!claims || claims.docId !== docId || claims.userId !== sub.userId) return;
+    const generation = this.startGeneration;
+    const timer = setTimeout(() => {
+      if (this.startGeneration !== generation) return;
+      void releaseCloudDocEditorSession(sub.db, cfg.storage, env, claims, { disconnected: true })
+        .then(({ ops }) => Promise.all(ops.map((op) => this.notifyCloudDocLiveOpEvent(sub.db, {
+          opId: op.op_id, docId: op.doc_id, status: op.status,
+        }))))
+        .catch((err) => logger.warn({ err, docId }, 'Failed releasing disconnected cloud document editor'));
+    }, CLOUD_DOC_EDITOR_RECONNECT_GRACE_MS);
+    timer.unref?.();
   }
 
   private async verifyUserCloudDocLiveAccess(
@@ -1094,7 +1151,7 @@ export class GlobalTaskHub {
         editorRoomId: null,
         engine: downgradedMeta.engine,
         mode: 'view',
-        expiresAt: now + 4 * 3600_000,
+        expiresAt: now + CLOUD_DOC_EDITOR_ACTIVE_TTL_MS,
         lastSeenAt: now,
       }).catch(() => {});
       if (options?.deferSideEffects && this.getCloudDocAclEpochKey(docId) !== validatedEpochKey) {
@@ -1134,40 +1191,14 @@ export class GlobalTaskHub {
       return;
     }
 
-    const now = Date.now();
-    let verifiedRoomId: string | null = null;
-    let verifiedSessionKey: string | null = meta.editorSessionKey;
-    if (meta.editorSessionToken && meta.mode === 'edit') {
-      const claims = verifyCloudDocEditorSessionToken(
-        meta.editorSessionToken,
-        this.liveOpConfig?.env?.JWT_SIGNING_KEY,
-      );
-      if (
-        claims
-        && claims.docId === docId
-        && claims.userId === sub.userId
-        && (!meta.editorSessionKey || claims.sessionKey === meta.editorSessionKey)
-      ) {
-        const sessionRow = await getCloudDocEditorSessionById(
-          sub.db,
-          claims.docId,
-          claims.sessionKey,
-          claims.sessionId,
-        ).catch(() => null);
-        if (
-          sessionRow
-          && sessionRow.status !== 'closed'
-          && Number(sessionRow.expires_at) > now
-          && sessionRow.room_id === claims.roomId
-        ) {
-          verifiedRoomId = sessionRow.room_id;
-          verifiedSessionKey = verifiedSessionKey ?? claims.sessionKey;
-        }
-      }
-    }
-    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws) || sub.docSubSeq.get(docId) !== seq) {
-      return;
-    }
+    const claims = meta.mode === 'edit'
+      ? verifyCloudDocEditorSessionToken(meta.editorSessionToken, this.liveOpConfig?.env?.JWT_SIGNING_KEY)
+      : null;
+    const editorClaims = claims && claims.docId === docId && claims.userId === sub.userId
+      && (!meta.editorSessionKey || claims.sessionKey === meta.editorSessionKey) ? claims : null;
+    const candidate = editorClaims
+      ? await getCloudDocEditorSessionById(sub.db, docId, editorClaims.sessionKey, editorClaims.sessionId).catch(() => null)
+      : null;
 
     // Unified single transactional decision + commit path under per-(connId, docId) serialization.
     // All candidate DB writes execute inside `runCloudDocSubInTx`; any concurrent ACL epoch bump or
@@ -1209,13 +1240,29 @@ export class GlobalTaskHub {
               throw new DocSubscribeRetryTxError();
             }
 
+            const commitNow = Date.now();
+            const row = editorClaims && candidate
+              ? await getCloudDocEditorSessionById(tx, docId, editorClaims.sessionKey, editorClaims.sessionId)
+              : null;
+            const editorSession = row && row.status !== 'closed' && row.room_id === editorClaims?.roomId
+              && Number(row.expires_at) > commitNow ? row : null;
+            let expiresAt = commitNow + CLOUD_DOC_EDITOR_ACTIVE_TTL_MS;
+            if (editorSession && access.role === 'editor') {
+              if (editorSession.engine === 'onlyoffice' && editorSession.status === 'room_active') {
+                await verifyAndActivateCloudDocEditorSession(tx, {
+                  docId, sessionKey: editorSession.session_key, sessionId: editorSession.session_id, now: commitNow,
+                });
+              } else if (editorSession.status === 'admitted') {
+                // A page may subscribe before the editor loads. It cannot extend admission.
+                expiresAt = Math.min(expiresAt, Number(editorSession.expires_at));
+              }
+            }
             const committedMeta: CloudDocSubMeta = {
               ...currentMeta,
-              editorRoomId: access.role === 'editor' && currentMeta.mode === 'edit' ? verifiedRoomId : null,
-              editorSessionKey: verifiedSessionKey,
+              editorRoomId: editorSession?.room_id ?? null,
+              editorSessionKey: editorSession?.session_key ?? meta.editorSessionKey,
               role: access.role,
             };
-            const commitNow = Date.now();
             await upsertCloudDocLiveSocket(tx, {
               docId,
               podId: this.podId,
@@ -1225,9 +1272,10 @@ export class GlobalTaskHub {
               editorGeneration: committedMeta.editorGeneration,
               editorSessionKey: committedMeta.editorSessionKey,
               editorRoomId: committedMeta.editorRoomId,
+              editorSessionId: editorSession?.session_id,
               engine: committedMeta.engine,
               mode: committedMeta.mode,
-              expiresAt: commitNow + 4 * 3600_000,
+              expiresAt,
               lastSeenAt: commitNow,
             });
 

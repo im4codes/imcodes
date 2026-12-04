@@ -5585,6 +5585,19 @@ export async function downloadCloudDocApi(docId: string, filename?: string): Pro
   await trackDownloadTransferAttempt(transfer.id, transfer.signal, runAttempt(transfer.signal));
 }
 
+export async function releaseCloudDocEditorSession(
+  cloudDocId: string,
+  editorSessionToken: string,
+  collaboraSaving = false,
+): Promise<void> {
+  await apiFetch(`/api/cloud-docs/${encodeURIComponent(cloudDocId)}/editor-session/release`, {
+    method: 'POST',
+    keepalive: true,
+    skipAuthExpired: true,
+    body: JSON.stringify({ editorSessionToken, ...(collaboraSaving ? { collaboraSaving: true } : {}) }),
+  });
+}
+
 export async function fetchCloudDocOnlyOfficeConfig(
   docId: string,
   params?: { mode?: 'view' | 'edit'; lang?: string; mobile?: boolean },

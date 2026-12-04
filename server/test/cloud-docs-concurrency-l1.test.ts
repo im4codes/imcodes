@@ -551,7 +551,7 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
     }
   });
 
-  it.skipIf(!PORTABLE_OFFICECLI_BIN)('P0-2: Stage-A/B drain gate, CommandService tri-state, active session 409, stale_document_key, OFFICE_ENGINE=none, and viewer/editor ACL', async () => {
+  it.skipIf(!PORTABLE_OFFICECLI_BIN)('P0-2: Stage-A/B drain gate, CommandService tri-state, native room safety, stale_document_key, OFFICE_ENGINE=none, and viewer/editor ACL', async () => {
     const mem = createConcurrencyTestDb();
     const initialBytes = await buildBlankDocumentBytes('.docx');
     const written = await storage.write('owner-1/cdoc_p1_v1', initialBytes);
@@ -588,12 +588,11 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
     });
 
     let cmdServiceBody: unknown = { error: 1 };
-    let cmdServiceStatus = 200;
     const origFetch = globalThis.fetch;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/coauthoring/CommandService.ashx')) {
-        return new Response(JSON.stringify(cmdServiceBody), { status: cmdServiceStatus });
+        return Response.json(cmdServiceBody);
       }
       return origFetch(input, init);
     });
@@ -627,7 +626,7 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
     // 3. Stage-B enabled: test CommandService tri-state failures & room_empty vs active users
     mem.setWopiDbLocksReady(true);
 
-    // error: 0 with active user -> 409 editor_session_active
+    // A confirmed active room without a completed forcesave blocks the write.
     cmdServiceBody = { error: 0, users: ['alice'] };
     const blockedUsersRes = await app.request('/api/cloud-docs/cdoc_p1/ops', {
       method: 'POST',
@@ -637,24 +636,23 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
     expect(blockedUsersRes.status).toBe(409);
     expect((await blockedUsersRes.json()).error).toBe(CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE);
 
-    // HTTP 500 or error: 6 -> 409 editor_session_active
+    // Unavailable native service must fence only when a verified editor is live.
+    const queryOne = mem.db.queryOne.bind(mem.db);
+    const socketProbe = vi.spyOn(mem.db, 'queryOne').mockImplementation(async (sql, params) => {
+      if (sql.includes('JOIN cloud_doc_editor_sessions session')) return { active: 1 } as never;
+      return queryOne(sql, params);
+    });
     cmdServiceBody = { error: 6 };
-    const blockedErr6Res = await app.request('/api/cloud-docs/cdoc_p1/ops', {
+    const outage = await app.request('/api/cloud-docs/cdoc_p1/ops', {
       method: 'POST',
       headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
       body: JSON.stringify({ ops: [{ command: 'set', path: '/body/p[1]', props: { text: 'x' } }] }),
     });
-    expect(blockedErr6Res.status).toBe(409);
-    cmdServiceStatus = 500;
-    const blockedHttp500Res = await app.request('/api/cloud-docs/cdoc_p1/ops', {
-      method: 'POST',
-      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ops: [{ command: 'set', path: '/body/p[1]', props: { text: 'x' } }] }),
-    });
-    expect(blockedHttp500Res.status).toBe(409);
+    expect(outage.status).toBe(409);
+    expect((await outage.json()).error).toBe(CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE);
+    socketProbe.mockRestore();
 
     // room_empty (error: 0, users: []) with 0 DB sessions -> allows ops write cleanly!
-    cmdServiceStatus = 200;
     cmdServiceBody = { error: 0, users: [] };
     const okOps = await app.request('/api/cloud-docs/cdoc_p1/ops', {
       method: 'POST',
@@ -678,35 +676,12 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
       contentSha256: mem.docs.get('cdoc_p1')!.content_sha256,
     });
 
-    // 4. Cross-pod editor open admits session -> blocks PUT /file and POST /ops -> stale file/:token after ops fails 409
+    // 4. An unused editor config does not fence an external write.
     cmdServiceBody = { error: 1 };
     const cfgRes = await app.request('/api/cloud-docs/cdoc_p1/onlyoffice/config?mode=edit', { headers: bearer('owner-1') });
     expect(cfgRes.status).toBe(200);
-    const cfgJson = (await cfgRes.json()) as {
-      editorSessionKey: string;
-      config: { document: { url: string }; editorConfig: { callbackUrl: string } };
-    };
+    const cfgJson = (await cfgRes.json()) as { config: { document: { url: string } } };
     expect(mem.editorSessions.size).toBe(1);
-
-    // While editor session admitted, PUT /file must return 409 editor_session_active
-    const form = new FormData();
-    form.append('file', new Blob([initialBytes]), 'Spec.docx');
-    const blockedPutFile = await app.request('/api/cloud-docs/cdoc_p1/file', {
-      method: 'PUT',
-      headers: bearer('owner-1'),
-      body: form,
-    });
-    expect(blockedPutFile.status).toBe(409);
-    expect((await blockedPutFile.json()).error).toBe(CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE);
-
-    // Close session via ONLYOFFICE status=4 -> unblocks -> run /ops bumping docVersion 2 -> 3
-    const cbJwt4 = signJwt({ status: 4, key: cfgJson.editorSessionKey }, OO_SECRET, 300);
-    const cb4Res = await app.request(new URL(cfgJson.config.editorConfig.callbackUrl).pathname, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: cbJwt4 }),
-    });
-    expect(cb4Res.status).toBe(200);
 
     const opsV3 = await app.request('/api/cloud-docs/cdoc_p1/ops', {
       method: 'POST',

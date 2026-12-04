@@ -22,6 +22,11 @@ import {
   isCloudDocWopiDbLocksReady,
   setCloudDocWopiDbLocksReady,
   upsertCloudDocShare,
+  upsertCloudDocLiveSocket,
+  getCloudDocById,
+  getCloudDocEditorSessionById,
+  listActiveCloudDocLiveSockets,
+  listActiveWopiLocksForDoc,
 } from '../src/db/cloud-docs.js';
 import { buildCloudDocStorageKey, LocalCloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
@@ -33,13 +38,15 @@ import {
   resetOnlyOfficeDocumentKeyCacheForTests,
   verifyLiveDocWsTicketAccess,
 } from '../src/routes/onlyoffice.js';
-import { CLOUD_DOC_ERROR_CODES, ONLYOFFICE_DOC_WS_PATH } from '../../shared/cloud-docs.js';
+import { CLOUD_DOC_ERROR_CODES, CLOUD_DOC_EDITOR_RECONNECT_GRACE_MS, ONLYOFFICE_DOC_WS_PATH } from '../../shared/cloud-docs.js';
 import {
   GLOBAL_TASK_MODE_MSG,
   GLOBAL_TASK_TICKET_PATH,
   GLOBAL_TASK_WS_PATH,
 } from '../../shared/global-task-mode.js';
 import { verifyJwt } from '../src/security/crypto.js';
+import { OFFICE_ENGINE_DEFAULTS } from '../../shared/office-engine.js';
+import { signCloudDocEditorSessionToken, verifyCloudDocEditorSessionToken } from '../src/services/cloud-doc-live-ops.js';
 import { handleWopiGetFile } from '../src/routes/wopi.js';
 import { buildWopiCloudDocFileId, issueWopiAccessCredential } from '../src/services/collabora-wopi.js';
 
@@ -157,6 +164,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
   let storage: LocalCloudDocStorage;
   let cmdServiceHandler: ((url: string, init?: RequestInit) => Promise<Response>) | null = null;
   let origFetch: typeof globalThis.fetch;
+  let editedMarkdown: string | null = null;
 
   beforeAll(async () => {
     const url = process.env.TEST_DATABASE_URL!;
@@ -175,14 +183,19 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     );
 
     origFetch = globalThis.fetch;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (targetUrl.includes('/coauthoring/CommandService.ashx') && cmdServiceHandler) {
-        return cmdServiceHandler(targetUrl, init);
-      }
-      return origFetch(input, init);
-    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(commandFetch);
   });
+
+  async function commandFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+    const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (editedMarkdown !== null && targetUrl.endsWith('/cache/files/native-flush.md')) {
+      return new Response(editedMarkdown);
+    }
+    if (targetUrl.includes('/coauthoring/CommandService.ashx') && cmdServiceHandler) {
+      return cmdServiceHandler(targetUrl, init);
+    }
+    return origFetch(input, init);
+  }
 
   afterAll(async () => {
     vi.restoreAllMocks();
@@ -200,6 +213,8 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
   afterEach(async () => {
     resetOnlyOfficeDocumentKeyCacheForTests();
     cmdServiceHandler = null;
+    editedMarkdown = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(commandFetch);
     delete process.env.OFFICECLI_BIN;
     await setCloudDocWopiDbLocksReady(adminDb, false).catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -226,6 +241,17 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     } as unknown as Env;
   }
 
+  function installMockOfficeCli() {
+    const officeCli = path.join(tmpDir, 'officecli-success.sh');
+    fs.writeFileSync(officeCli, [
+      '#!/usr/bin/env sh',
+      'if [ "$1" = "batch" ]; then cat >/dev/null; echo \'{"success":true,"data":{"summary":{"succeeded":1}}}\'; exit 0; fi',
+      'if [ "$1" = "validate" ]; then echo \'{"success":true,"data":{"count":0}}\'; exit 0; fi',
+      'exit 1',
+    ].join('\n'), { mode: 0o755 });
+    process.env.OFFICECLI_BIN = officeCli;
+  }
+
   it('admits default ops on the migration seed and honors an explicit database rollback across pods', async () => {
     const docId = 'cdoc_default_rollout';
     const storageKey = buildCloudDocStorageKey('mp-owner', docId, 1);
@@ -247,14 +273,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     await setCloudDocWopiDbLocksReady(adminDb, false, 0);
     expect(await isCloudDocWopiDbLocksReady(dbA)).toBe(true);
 
-    const officeCli = path.join(tmpDir, 'officecli-success.sh');
-    fs.writeFileSync(officeCli, [
-      '#!/usr/bin/env sh',
-      'if [ "$1" = "batch" ]; then cat >/dev/null; echo \'{"success":true,"data":{"summary":{"succeeded":1}}}\'; exit 0; fi',
-      'if [ "$1" = "validate" ]; then echo \'{"success":true,"data":{"count":0}}\'; exit 0; fi',
-      'exit 1',
-    ].join('\n'), { mode: 0o755 });
-    process.env.OFFICECLI_BIN = officeCli;
+    installMockOfficeCli();
 
     const postOps = (db: Database, flag: string | undefined) => {
       const env = makeEnv(db, { OFFICE_ENGINE: 'none', ONLYOFFICE_ENABLED: 'false' });
@@ -285,6 +304,349 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     const rolledBack = await postOps(dbB, undefined);
     expect(rolledBack.status).toBe(503);
     expect(await rolledBack.json()).toEqual({ error: CLOUD_DOC_ERROR_CODES.AI_WRITES_DRAINING });
+  });
+
+  async function seedMarkdown(docId: string) {
+    const storageKey = buildCloudDocStorageKey('mp-owner', docId, 1);
+    const bytes = await storage.write(storageKey, Buffer.from('# Initial content'));
+    await insertCloudDoc(adminDb, {
+      id: docId, userId: 'mp-owner', folderId: null, name: 'Notes.md', ext: '.md', mimeType: 'text/markdown',
+      storageKey, sizeBytes: bytes.sizeBytes, contentSha256: bytes.sha256,
+    });
+    await setCloudDocWopiDbLocksReady(adminDb, true);
+  }
+
+  async function admitEditor(app: ReturnType<typeof buildApp>, docId: string, userId = 'mp-owner') {
+    const response = await app.request(`/api/cloud-docs/${docId}/onlyoffice/config?mode=edit`, { headers: bearer(userId) });
+    expect(response.status).toBe(200);
+    const config = await response.json() as {
+      editorSessionToken: string;
+      config: { document: { url: string }; editorConfig: { callbackUrl: string } };
+    };
+    const claims = verifyCloudDocEditorSessionToken(config.editorSessionToken, JWT_KEY);
+    expect(claims).not.toBeNull();
+    return {
+      claims: claims!, token: config.editorSessionToken,
+      filePath: new URL(config.config.document.url).pathname,
+      callbackPath: new URL(config.config.editorConfig.callbackUrl).pathname,
+    };
+  }
+
+  const writeMarkdown = (
+    app: ReturnType<typeof buildApp>, docId: string,
+    body: { content: string; mode?: 'append'; expectedVersion?: number } = { content: '# Written after leaving' },
+  ) => app.request(`/api/cloud-docs/${docId}/content`, {
+    method: 'PUT',
+    headers: { ...bearer('mp-owner'), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  it('releases only the departing editor and the matching socket across pods, then immediately permits Markdown writes', async () => {
+    const docId = 'cdoc_mp_editor_release';
+    await seedMarkdown(docId);
+    await upsertCloudDocShare(adminDb, {
+      targetKind: 'doc', targetId: docId, shareMode: 'user', targetUserId: 'mp-bob',
+      role: 'editor', allowDownload: true, createdBy: 'mp-owner',
+    });
+    const a = buildApp(makeEnv(dbA), { cloudDocStorage: storage });
+    const b = buildApp(makeEnv(dbB), { cloudDocStorage: storage });
+    const owner = await admitEditor(a, docId);
+    const bob = await admitEditor(b, docId, 'mp-bob');
+    expect(owner.claims.roomId).toBe(bob.claims.roomId);
+    expect(owner.claims.sessionId).not.toBe(bob.claims.sessionId);
+    const ownerAdmission = await getCloudDocEditorSessionById(dbB, docId, owner.claims.sessionKey, owner.claims.sessionId);
+    expect(ownerAdmission?.status).toBe('admitted');
+    expect(Number(ownerAdmission?.expires_at) - Number(ownerAdmission?.last_seen_at)).toBe(60_000);
+
+    for (const editor of [owner, bob]) {
+      const app = editor === owner ? a : b;
+      expect((await app.request(editor.filePath)).status).toBe(200);
+      const now = Date.now();
+      await upsertCloudDocLiveSocket(adminDb, {
+        docId, podId: editor.claims.userId, connId: 'room-socket', userId: editor.claims.userId,
+        role: 'editor', engine: 'onlyoffice', mode: 'edit', editorSessionKey: editor.claims.sessionKey,
+        editorSessionId: editor.claims.sessionId, editorRoomId: editor.claims.roomId, expiresAt: now + 600_000, lastSeenAt: now,
+      });
+    }
+    const release = (token: string, userId: string, target = docId) => b.request(`/api/cloud-docs/${target}/editor-session/release`, {
+      method: 'POST', headers: { ...bearer(userId), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ editorSessionToken: token }),
+    });
+    expect((await release(owner.token, 'mp-bob')).status).toBe(403);
+    expect((await release(owner.token, 'mp-owner', 'cdoc_other')).status).toBe(403);
+    expect((await release('invalid', 'mp-owner')).status).toBe(403);
+
+    cmdServiceHandler = async (_url, init) => {
+      const { c } = JSON.parse(String(init?.body));
+      return Response.json(c === 'info' ? { error: 0, users: ['mp-bob'] } : { error: 6 });
+    };
+    expect(await (await release(owner.token, 'mp-owner')).json()).toMatchObject({ ok: true, roomClosed: false });
+    expect(await getCloudDocEditorSessionById(dbB, docId, owner.claims.sessionKey, owner.claims.sessionId))
+      .toMatchObject({ status: 'closed', closed_seq: null });
+    expect(await getCloudDocEditorSessionById(dbA, docId, bob.claims.sessionKey, bob.claims.sessionId))
+      .toMatchObject({ status: 'room_active', room_id: bob.claims.roomId });
+    expect((await listActiveCloudDocLiveSockets(dbB, docId)).map((socket) => socket.user_id)).toEqual(['mp-bob']);
+    const ownerWithoutSocket = await admitEditor(a, docId);
+    expect((await a.request(ownerWithoutSocket.filePath)).status).toBe(200);
+    const presence = { status: 1, key: bob.claims.sessionKey, users: ['mp-bob'], actions: [{ type: 0, userid: 'mp-owner' }] };
+    expect((await a.request(bob.callbackPath, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: signJwt(presence, OO_SECRET, 300) }),
+    })).status).toBe(200);
+    expect(await getCloudDocEditorSessionById(dbB, docId, ownerWithoutSocket.claims.sessionKey, ownerWithoutSocket.claims.sessionId))
+      .toMatchObject({ status: 'closed', closed_seq: null });
+    expect(await getCloudDocEditorSessionById(dbA, docId, bob.claims.sessionKey, bob.claims.sessionId))
+      .toMatchObject({ status: 'room_active', room_id: bob.claims.roomId });
+    expect((await writeMarkdown(b, docId)).status).toBe(409);
+
+    cmdServiceHandler = async () => Response.json({ error: 0, users: [] });
+    expect(await (await release(bob.token, 'mp-bob')).json()).toMatchObject({ ok: true, roomClosed: true });
+    expect((await writeMarkdown(a, docId)).status).toBe(200);
+    const reopened = await admitEditor(a, docId);
+    expect((await release(bob.token, 'mp-bob')).status).toBe(200);
+    expect(await getCloudDocEditorSessionById(dbB, docId, reopened.claims.sessionKey, reopened.claims.sessionId))
+      .toMatchObject({ status: 'admitted' });
+  });
+
+  it('lets unused admission and clean native rooms coexist with writes, then closes only the superseded key', async () => {
+    const docId = 'cdoc_mp_editor_stale';
+    await seedMarkdown(docId);
+    const a = buildApp(makeEnv(dbA), { cloudDocStorage: storage });
+    const b = buildApp(makeEnv(dbB), { cloudDocStorage: storage });
+    const first = await admitEditor(a, docId);
+    const commands: Array<{ c: string; key: string; users?: string[] }> = [];
+    cmdServiceHandler = async (_url, init) => {
+      commands.push(JSON.parse(String(init?.body)));
+      return Response.json({ error: 1 });
+    };
+    expect((await writeMarkdown(b, docId)).status).toBe(200);
+    expect(commands).toEqual([expect.objectContaining({ c: 'info', key: first.claims.sessionKey })]);
+    expect(await getCloudDocEditorSessionById(dbB, docId, first.claims.sessionKey, first.claims.sessionId))
+      .toMatchObject({ status: 'closed' });
+
+    const active = await admitEditor(a, docId);
+    expect((await a.request(active.filePath)).status).toBe(200);
+    cmdServiceHandler = async (_url, init) => {
+      const command = JSON.parse(String(init?.body));
+      commands.push(command);
+      if (command.c === 'info') return Response.json({ error: 0, users: ['mp-owner'] });
+      return Response.json({ error: command.c === 'forcesave' ? 4 : 0 });
+    };
+    expect((await writeMarkdown(b, docId)).status).toBe(200);
+    expect(commands.slice(1)).toEqual([
+      expect.objectContaining({ c: 'info', key: active.claims.sessionKey }),
+      expect.objectContaining({ c: 'forcesave', key: active.claims.sessionKey }),
+      expect.objectContaining({ c: 'drop', key: active.claims.sessionKey, users: ['mp-owner'] }),
+    ]);
+    expect(await getCloudDocEditorSessionById(dbB, docId, active.claims.sessionKey, active.claims.sessionId))
+      .toMatchObject({ status: 'closed' });
+    expect((await b.request(active.filePath)).status).toBe(409);
+    const next = await admitEditor(a, docId);
+    expect(next.claims.sessionKey).not.toBe(active.claims.sessionKey);
+  });
+
+  it.each([false, true])('flushes dirty markdown across pods before writing (expectedVersion=%s)', async (useExpectedVersion) => {
+    const docId = 'cdoc_mp_native_flush_' + useExpectedVersion;
+    await seedMarkdown(docId);
+    const a = buildApp(makeEnv(dbA), { cloudDocStorage: storage });
+    const b = buildApp(makeEnv(dbB), { cloudDocStorage: storage });
+    const editor = await admitEditor(a, docId);
+    expect((await a.request(editor.filePath)).status).toBe(200);
+    editedMarkdown = '# Human edits';
+    const savedFileUrl = 'https://app.im.codes/onlyoffice/cache/files/native-flush.md';
+    const commands: string[] = [];
+    let callbackResult: Response | undefined;
+    cmdServiceHandler = async (_url, init) => {
+      const { c, userdata } = JSON.parse(String(init?.body));
+      commands.push(c);
+      if (c === 'info') return Response.json({ error: 0, users: ['mp-owner'] });
+      if (c === 'drop') return Response.json({ error: 0 });
+      expect((await getCloudDocById(dbA, docId))?.write_lease_token).toEqual(expect.any(String));
+      callbackResult = await a.request(editor.callbackPath, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: signJwt({ status: 6, key: editor.claims.sessionKey, url: savedFileUrl, userdata }, OO_SECRET, 300) }),
+      });
+      return Response.json({ error: 0 });
+    };
+
+    const result = await writeMarkdown(b, docId, {
+      content: 'AI appendix', mode: 'append', ...(useExpectedVersion ? { expectedVersion: 1 } : {}),
+    });
+    expect(callbackResult?.status).toBe(200);
+    expect(commands).toEqual(['info', 'forcesave']);
+    const row = (await getCloudDocById(dbB, docId))!;
+    expect(row.write_lease_token).toBeNull();
+    expect(Number(row.save_seq)).toBe(1);
+    const content = (await storage.read(row.storage_key)).toString();
+    if (useExpectedVersion) {
+      expect(result.status).toBe(409);
+      expect(await result.json()).toEqual({ error: 'version_conflict', currentVersion: 1, saveSeq: 1 });
+      expect(content).toBe('# Human edits');
+      expect(Number(row.doc_version)).toBe(1);
+    } else {
+      expect(result.status).toBe(200);
+      expect(content).toBe('# Human edits\nAI appendix');
+      expect(Number(row.doc_version)).toBe(2);
+    }
+  });
+
+  it('bounds a missing native callback and releases the writer lease for retry', async () => {
+    const docId = 'cdoc_mp_missing_native_flush';
+    await seedMarkdown(docId);
+    const app = buildApp(makeEnv(dbA), { cloudDocStorage: storage });
+    cmdServiceHandler = async (_url, init) => Response.json(
+      JSON.parse(String(init?.body)).c === 'info' ? { error: 0, users: ['mp-owner'] } : { error: 0 },
+    );
+    const startedAt = Date.now();
+    const response = await writeMarkdown(app, docId);
+    expect(response.status).toBe(409);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    expect((await getCloudDocById(dbB, docId))?.write_lease_token).toBeNull();
+    cmdServiceHandler = async () => Response.json({ error: 1 });
+    expect((await writeMarkdown(app, docId)).status).toBe(200);
+  });
+
+  it('renews an active edit lease with PING and releases an explicitly unsubscribed session across pods', async () => {
+    const docId = 'cdoc_mp_editor_ws_release';
+    await seedMarkdown(docId);
+    const hub = new GlobalTaskHub();
+    const pod = await attachPodHttpAndWs(dbA, makeEnv(dbA), storage, hub);
+    const writer = buildApp(makeEnv(dbB), { cloudDocStorage: storage, globalTaskHub: new GlobalTaskHub() });
+    const sockets: WebSocket[] = [];
+    const connect = async () => {
+      const ticket = signJwt({ sub: 'mp-owner' }, JWT_KEY, 60);
+      const ws = new WebSocket(`${pod.wsBase}${GLOBAL_TASK_WS_PATH}?ticket=${encodeURIComponent(ticket)}`);
+      sockets.push(ws);
+      await new Promise<void>((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+      return ws;
+    };
+    try {
+      const editor = await admitEditor(pod.app, docId);
+      expect((await pod.app.request(editor.filePath)).status).toBe(200);
+      const socket = await connect();
+      const viewer = await connect();
+      socket.send(JSON.stringify({
+        type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE, docId, engine: 'onlyoffice', mode: 'edit',
+        editorSessionKey: editor.claims.sessionKey, editorSessionToken: editor.token, editorGeneration: 1,
+      }));
+      viewer.send(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE, docId, mode: 'view' }));
+      await vi.waitFor(async () => expect(await listActiveCloudDocLiveSockets(dbB, docId)).toHaveLength(2));
+      viewer.send(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE, docId }));
+      viewer.close();
+      await vi.waitFor(async () => expect(await listActiveCloudDocLiveSockets(dbB, docId)).toHaveLength(1));
+      const editRow = () => getCloudDocEditorSessionById(dbB, docId, editor.claims.sessionKey, editor.claims.sessionId);
+      const before = Number((await editRow())?.last_seen_at);
+      socket.send(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.PING }));
+      await vi.waitFor(async () => expect(Number((await editRow())?.last_seen_at)).toBeGreaterThan(before));
+
+      cmdServiceHandler = async () => new Response(null, { status: 503 });
+      expect((await writeMarkdown(writer, docId)).status).toBe(409);
+      const orphan = await admitEditor(pod.app, docId);
+      expect((await pod.app.request(orphan.filePath)).status).toBe(200);
+      const losingSocket = await connect();
+      const subscribe = (ws: WebSocket, token: string) => ws.send(JSON.stringify({
+        type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE, docId, engine: 'onlyoffice', mode: 'edit',
+        editorSessionKey: editor.claims.sessionKey, editorSessionToken: token, editorGeneration: 1,
+      }));
+      subscribe(losingSocket, orphan.token);
+      await vi.waitFor(async () => expect(await listActiveCloudDocLiveSockets(dbB, docId)).toHaveLength(2));
+      socket.terminate();
+      losingSocket.terminate();
+      await vi.waitFor(async () => expect(await listActiveCloudDocLiveSockets(dbB, docId)).toHaveLength(0));
+      const reconnected = await connect();
+      subscribe(reconnected, editor.token);
+      await vi.waitFor(async () => expect(await listActiveCloudDocLiveSockets(dbB, docId)).toHaveLength(1));
+      cmdServiceHandler = async () => Response.json({ error: 1 });
+      await vi.waitFor(async () => {
+        expect(await getCloudDocEditorSessionById(dbB, docId, orphan.claims.sessionKey, orphan.claims.sessionId))
+          .toMatchObject({ status: 'closed' });
+      }, { timeout: CLOUD_DOC_EDITOR_RECONNECT_GRACE_MS + 2_000, interval: 100 });
+      expect((await editRow())?.status).toBe('room_active');
+      reconnected.send(JSON.stringify({
+        type: GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE, docId, releaseSession: true, editorSessionToken: editor.token,
+      }));
+      await vi.waitFor(async () => expect(await listActiveCloudDocLiveSockets(dbB, docId)).toHaveLength(0));
+      expect((await writeMarkdown(writer, docId)).status).toBe(200);
+    } finally {
+      for (const socket of sockets) socket.terminate();
+      await pod.close();
+      await hub.stop();
+    }
+  });
+
+  it.each(['clean', 'saving', 'abandoned'] as const)('releases WOPI write protection for a %s editor', async (leaving) => {
+    const docId = 'cdoc_mp_collabora_' + leaving;
+    await seedMarkdown(docId);
+    const env = makeEnv(dbA, {
+      OFFICE_ENGINE: 'collabora', ONLYOFFICE_ENABLED: 'false', COLLABORA_ENABLED: 'true',
+    });
+    const app = buildApp(env, { cloudDocStorage: storage });
+    const fileId = buildWopiCloudDocFileId(docId);
+    const sessionId = 'wopi-' + leaving;
+    const credential = issueWopiAccessCredential({
+      sourceKind: 'cloud_doc', fileId, actorId: 'mp-owner', actorName: 'Owner',
+      canWrite: true, allowDownload: true, cloudDocId: docId, userId: 'mp-owner',
+      baseDocVersion: 1, sessionKey: fileId, sessionId,
+    }, env);
+    const wopi = (override: string, suffix = '', body?: string) => app.request(`/api/wopi/files/${fileId}${suffix}`, {
+      method: 'POST', body, headers: {
+        Authorization: `Bearer ${credential.accessToken}`, 'X-WOPI-Override': override, 'X-WOPI-Lock': 'test-wopi',
+      },
+    });
+    expect((await wopi('LOCK')).status).toBe(200);
+    const session = (await getCloudDocEditorSessionById(dbB, docId, fileId, sessionId))!;
+    expect(Number(session.expires_at) - Number(session.last_seen_at)).toBe(OFFICE_ENGINE_DEFAULTS.WOPI_LOCK_TTL_MS);
+
+    if (leaving === 'abandoned') {
+      await adminDb.execute('UPDATE cloud_doc_wopi_locks SET updated_at = $2 WHERE file_id = $1', [
+        fileId, Date.now() - CLOUD_DOC_EDITOR_RECONNECT_GRACE_MS - 1,
+      ]);
+    } else {
+      const editorSessionToken = signCloudDocEditorSessionToken({
+        docId, userId: 'mp-owner', sessionKey: fileId, sessionId, roomId: session.room_id!,
+      }, JWT_KEY);
+      const release = await app.request(`/api/cloud-docs/${docId}/editor-session/release`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ editorSessionToken, collaboraSaving: leaving === 'saving' }),
+      });
+      expect(await release.json()).toMatchObject({ ok: true, roomClosed: leaving === 'clean' });
+      if (leaving === 'saving') {
+        expect((await writeMarkdown(app, docId)).status).toBe(409);
+        expect((await wopi('PUT', '/contents', '# Saved by Collabora')).status).toBe(200);
+        expect((await wopi('UNLOCK')).status).toBe(200);
+      }
+    }
+    expect((await writeMarkdown(app, docId)).status).toBe(200);
+    expect(await listActiveWopiLocksForDoc(dbB, docId, Date.now())).toHaveLength(0);
+    expect((await getCloudDocEditorSessionById(dbB, docId, fileId, sessionId))?.status).toBe('closed');
+  });
+
+  it('recovers a stale OnlyOffice session before an idempotent POST /ops writes', async () => {
+    const docId = 'cdoc_mp_editor_stale_ops';
+    const storageKey = buildCloudDocStorageKey('mp-owner', docId, 1);
+    const initialBytes = await buildBlankDocumentBytes('.docx');
+    const written = await storage.write(storageKey, initialBytes);
+    await insertCloudDoc(adminDb, {
+      id: docId, userId: 'mp-owner', folderId: null, name: 'Ops.docx', ext: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      storageKey, sizeBytes: written.sizeBytes, contentSha256: written.sha256,
+    });
+    await setCloudDocWopiDbLocksReady(adminDb, true);
+    const a = buildApp(makeEnv(dbA), { cloudDocStorage: storage });
+    const b = buildApp(makeEnv(dbB), { cloudDocStorage: storage });
+    const editor = await admitEditor(a, docId);
+    expect((await a.request(editor.filePath)).status).toBe(200);
+
+    installMockOfficeCli();
+    cmdServiceHandler = async () => Response.json({ error: 1 });
+
+    const response = await b.request(`/api/cloud-docs/${docId}/ops`, {
+      method: 'POST', headers: { ...bearer('mp-owner'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idempotencyKey: 'stale-room-write-1', ops: [
+        { command: 'add', parent: '/body', type: 'paragraph', props: { text: 'new paragraph' } },
+      ] }),
+    });
+    expect(response.status).toBe(200);
   });
 
   it('Stage-A/B drain across real PG pods + cross-pod FOR UPDATE lock + active ONLYOFFICE status=6/status=2 + WOPI lock fence + OFFICE_ENGINE=none', async () => {
@@ -379,7 +741,10 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     const fileRes = await podB.request(new URL(cfg.config.document.url).pathname);
     expect(fileRes.status).toBe(200);
 
-    // Concurrent PUT /file on podB blocked with 409 editor_session_active
+    // An active room whose native forcesave fails must fence the write.
+    cmdServiceHandler = async (_url, init) => Response.json(
+      JSON.parse(String(init?.body)).c === 'info' ? { error: 0, users: ['mp-owner'] } : { error: 6 },
+    );
     const fWhileOpen = new FormData();
     fWhileOpen.append('file', new Blob([initialBytes]), 'MultiPod.docx');
     const blockedPutB = await podB.request(`/api/cloud-docs/${docId}/file`, {
@@ -411,7 +776,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     expect(cb6Res.status).toBe(200);
     expect((await (await podB.request(`/api/cloud-docs/${docId}/doc-state`, { headers: bearer('mp-owner') })).json()).saveSeq).toBe(1);
 
-    // After status=6 forcesave, session MUST still block podB PUT /file (409)!
+    // A previous human save does not waive a subsequent failed native flush.
     const fAfterSave6 = new FormData();
     fAfterSave6.append('file', new Blob([initialBytes]), 'MultiPod.docx');
     expect((await podB.request(`/api/cloud-docs/${docId}/file`, { method: 'PUT', headers: bearer('mp-owner'), body: fAfterSave6 })).status).toBe(409);
@@ -424,6 +789,8 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       body: JSON.stringify({ token: cb2 }),
     });
     expect(cb2Res.status).toBe(200);
+
+    cmdServiceHandler = async () => Response.json({ error: 1 });
 
     // Stale file/:token (v1) requested on podB after commit (v2) returns 409 stale_document_key!
     const staleRes = await podB.request(new URL(cfg.config.document.url).pathname);

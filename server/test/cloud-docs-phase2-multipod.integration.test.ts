@@ -2801,9 +2801,13 @@ describe('Phase 2 Multi-Pod L2 PostgreSQL Integration', () => {
       // L1 subscriber still gets CLOUD_DOC_UPDATED broadcast
       await wsUnbound.waitForFrame((f) => f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED);
 
-      // When only unbound socket + RoomA lingering socket exist while Room B active -> 409 EDITOR_SESSION_ACTIVE (no guess!)
+      // The stale and unbound sockets must never be chosen for L2.
+      // A native flush refusal fences the Phase 1 fallback safely.
       wsRoomB.ws.close();
       await new Promise((r) => setTimeout(r, 80));
+      cmdServiceHandler = async (_url, init) => Response.json(
+        JSON.parse(String(init?.body)).c === 'info' ? { error: 0, users: ['mp2-owner'] } : { error: 6 },
+      );
       const noRoomSockOps = await fetch(`${podA.baseUrl}/api/cloud-docs/${ooDocId}/ops`, {
         method: 'POST',
         headers: { ...bearer('mp2-owner'), 'Content-Type': 'application/json' },
@@ -2819,6 +2823,7 @@ describe('Phase 2 Multi-Pod L2 PostgreSQL Integration', () => {
       expect(wsUnbound.frames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP)).toHaveLength(0);
       wsRoomA.ws.close();
       wsUnbound.ws.close();
+      cmdServiceHandler = async () => Response.json({ error: 1 });
 
       // 2) Collabora real /onlyoffice/config -> LOCK -> DOC_SUBSCRIBE -> same-fileId reopen with lingering WS
       const { envA: cEnvA, envB: cEnvB, hubA: cHubA, hubB: cHubB } = setupPods({
@@ -3076,7 +3081,9 @@ describe('Phase 2 Multi-Pod L2 PostgreSQL Integration', () => {
          ) VALUES ($1, $2, 'sess-leg124-oo2', 'onlyoffice', 'room_active', NULL, 1, $3, $4)`,
         [ooLegacyDocId, ooKey, Date.now() + 3600_000, Date.now()],
       );
-      cmdServiceHandler = async () => new Response(JSON.stringify({ error: 0, users: [] }), { status: 200 });
+      cmdServiceHandler = async (_url, init) => Response.json(
+        JSON.parse(String(init?.body)).c === 'info' ? { error: 0, users: ['mp2-owner'] } : { error: 6 },
+      );
       const blockedBeforeSave = await fetch(`${podA.baseUrl}/api/cloud-docs/${ooLegacyDocId}/ops`, {
         method: 'POST',
         headers: { ...bearer('mp2-owner'), 'Content-Type': 'application/json' },
@@ -3127,6 +3134,7 @@ describe('Phase 2 Multi-Pod L2 PostgreSQL Integration', () => {
       );
       process.env.OFFICECLI_BIN = fakeOcBin;
       try {
+        cmdServiceHandler = async () => Response.json({ error: 1 });
         const p1AfterOoLegacy = await fetch(`${podA.baseUrl}/api/cloud-docs/${ooLegacyDocId}/ops`, {
           method: 'POST',
           headers: { ...bearer('mp2-owner'), 'Content-Type': 'application/json' },

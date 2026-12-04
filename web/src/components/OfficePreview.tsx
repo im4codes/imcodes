@@ -9,6 +9,7 @@ import {
   buildOnlyOfficeDocWsUrl,
   downloadCloudDocApi,
   fetchCloudDocOnlyOfficeConfig,
+  releaseCloudDocEditorSession,
   fetchCloudDocState,
   fetchOnlyOfficeConfig,
   fetchServerDocState,
@@ -556,6 +557,7 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened,
   onEditorReady,
   onEditorStateChange,
+  saveCollaboraOnReleaseRef,
   allocateEditorGeneration,
   onEditorGenerationChange,
   liveOpHandlerRef,
@@ -579,6 +581,7 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
   onEditorReady?: () => void;
   onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
+  saveCollaboraOnReleaseRef: { current: (() => boolean) | null };
   allocateEditorGeneration?: () => number;
   onEditorGenerationChange?: (generation: number) => void;
   liveOpHandlerRef?: { current: ((event: CloudDocLiveOpEvent) => void) | null };
@@ -987,6 +990,20 @@ function OnlyOfficeEmbeddedEditor({
     };
 
     const iframeEl = collaboraIframeRef.current;
+    saveCollaboraOnReleaseRef.current = () => {
+      const frameWindow = iframeEl?.contentWindow;
+      if (!frameWindow || !readyFired) return false;
+      try {
+        frameWindow.postMessage(JSON.stringify({
+          MessageId: 'Action_Save',
+          SendTime: Date.now(),
+          Values: { DontTerminateEdit: true, DontSaveIfUnmodified: true },
+        }), targetOrigin);
+        return true;
+      } catch {
+        return false;
+      }
+    };
     const onIframeLoad = () => {
       if (editorGenerationRef.current !== generation || failedBeforeReady) return;
       try {
@@ -1024,7 +1041,7 @@ function OnlyOfficeEmbeddedEditor({
       window.removeEventListener('message', onWindowMessage);
       iframeEl?.removeEventListener('load', onIframeLoad);
     };
-  }, [isCollabora, scriptError, ooConfig.collaboraUrl, ooConfig.wopiAccessToken, ooConfig.wopiAccessTokenTtl, resolvedFileType, retryCount]);
+  }, [isCollabora, scriptError, ooConfig.collaboraUrl, ooConfig.wopiAccessToken, ooConfig.wopiAccessTokenTtl, resolvedFileType, retryCount, saveCollaboraOnReleaseRef]);
 
   useEffect(() => {
     if (isCollabora) return;
@@ -1686,6 +1703,7 @@ function OfficePreviewDocument({
   const [reloadingCollabora, setReloadingCollabora] = useState(false);
   const fallbackRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
   const editSyncStateRef = useRef<OfficeEditSyncState>(effectiveInitialMode === 'view' ? 'clean' : 'unknown');
+  const saveCollaboraOnReleaseRef = useRef<(() => boolean) | null>(null);
   const loadedRevisionRef = useRef<LoadedDocRevision | null>(null);
   const pendingExternalRevisionRef = useRef<LoadedDocRevision | null>(null);
   const docStateGenRef = useRef(0);
@@ -1715,9 +1733,9 @@ function OfficePreviewDocument({
     liveEditorGenerationRef.current = next;
     return next;
   }, []);
-  const effectiveMode = readOnly ? 'view' : (ooState.config?.mode ?? mode);
+  const effectiveMode = readOnly || ooState.forceLocal ? 'view' : (ooState.config?.mode ?? mode);
   const currentEditorSessionKey = ooState.config?.editorSessionKey ?? ooState.config?.config?.document?.key ?? '';
-  const currentEditorSessionToken = ooState.config?.editorSessionToken ?? '';
+  const currentEditorSessionToken = effectiveMode === 'edit' ? ooState.config?.editorSessionToken ?? '' : '';
   const currentEditorRoomId = ooState.config?.editorRoomId ?? '';
   const effectiveEngine = ooState.config?.engine;
   const effectiveConfigReady = Boolean(
@@ -2128,6 +2146,30 @@ function OfficePreviewDocument({
     }
 
     let cancelled = false;
+    let editorSessionToken: string | undefined;
+    let editorEngine: OnlyOfficeConfigResponse['engine'];
+    let released = false;
+    const tracksEditor = Boolean(cloudDocId && !readOnly && mode === 'edit');
+    const release = () => {
+      if (!cloudDocId || !editorSessionToken || released) return;
+      released = true;
+      const collaboraSaving = editorEngine === 'collabora' && editSyncStateRef.current === 'dirty'
+        && saveCollaboraOnReleaseRef.current?.() === true;
+      globalTaskModeStore.releaseCloudDocEditorSession?.(cloudDocId, editorSessionToken, collaboraSaving);
+      void releaseCloudDocEditorSession(cloudDocId, editorSessionToken, collaboraSaving).catch(() => {});
+    };
+    const onPageLeaving = () => {
+      cancelled = true;
+      release();
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && cancelled) setOoRetryKey((key) => key + 1);
+    };
+    if (tracksEditor) {
+      window.addEventListener('pagehide', onPageLeaving);
+      window.addEventListener('beforeunload', onPageLeaving);
+      window.addEventListener('pageshow', onPageShow);
+    }
     liveEditorGenerationRef.current = undefined;
     setOoState((prev) => ({ ...prev, loading: true }));
     setAuthDeniedError(null);
@@ -2146,7 +2188,12 @@ function OfficePreviewDocument({
 
     requestPromise
       .then(async (res) => {
-        if (cancelled) return;
+        if (tracksEditor) editorSessionToken = res.editorSessionToken;
+        editorEngine = res.engine;
+        if (cancelled) {
+          release();
+          return;
+        }
         let resolvedUrl = res.fileUrl || res.config?.document?.url || '';
         if (!resolvedUrl && cloudDocId && res.enabled === false && res.allowDownload !== false && isLocallyPreviewableFormat(path, mimeType)) {
           try {
@@ -2166,6 +2213,7 @@ function OfficePreviewDocument({
           && (res.engine === 'collabora'
             ? Boolean(res.collaboraUrl && res.wopiAccessToken)
             : Boolean(res.config));
+        if (!usesEmbedded || resolvedConfigMode === 'view') release();
         editSyncStateRef.current = resolvedConfigMode === 'view' || !usesEmbedded ? 'clean' : 'unknown';
         setExternalUpdateBanner(false);
         setOoState({
@@ -2206,6 +2254,12 @@ function OfficePreviewDocument({
 
     return () => {
       cancelled = true;
+      if (tracksEditor) {
+        window.removeEventListener('pagehide', onPageLeaving);
+        window.removeEventListener('beforeunload', onPageLeaving);
+        window.removeEventListener('pageshow', onPageShow);
+      }
+      release();
     };
   }, [hasRemoteTarget, cloudDocId, serverId, path, mode, shareToken, deviceToken, sessionName, readOnly, ooState.forceLocal, ooRetryKey, isMobileViewport]);
 
@@ -2305,6 +2359,7 @@ function OfficePreviewDocument({
           if (effectiveMode === 'view') return;
           editSyncStateRef.current = nextEditSyncStateOnEditorChange(editSyncStateRef.current, modified, eng);
         }}
+        saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
         allocateEditorGeneration={allocateLiveEditorGeneration}
         onEditorGenerationChange={(generation) => {
           liveEditorGenerationRef.current = generation;

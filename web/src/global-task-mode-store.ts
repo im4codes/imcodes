@@ -976,16 +976,22 @@ export class GlobalTaskModeStore {
     }
   }
 
-  private sendDocUnsubscribeFrame(docId: string): void {
+  private sendDocUnsubscribeFrame(docId: string, editorSessionToken?: string, collaboraSaving = false): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
       this.ws.send(JSON.stringify({
         type: GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE,
         docId,
+        ...(editorSessionToken ? { releaseSession: true, editorSessionToken } : {}),
+        ...(collaboraSaving ? { collaboraSaving: true } : {}),
       }));
     } catch {
       // Ignore send errors on closing socket.
     }
+  }
+
+  releaseCloudDocEditorSession(docId: string, editorSessionToken: string, collaboraSaving = false): void {
+    this.sendDocUnsubscribeFrame(docId, editorSessionToken, collaboraSaving);
   }
 
   sendCloudDocLiveAck(payload: {
