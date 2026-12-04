@@ -288,6 +288,22 @@ export function resolveR2ObjectUrl(
   return `${DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL}/${encodedPath}`;
 }
 
+export function controlledNodeArtifactConnectOrigins(env: Partial<EnvConfig>): string[] {
+  const origins = new Set([
+    DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL,
+    DEFAULT_GITHUB_BASE_URL,
+    'https://release-assets.githubusercontent.com',
+    'https://objects.githubusercontent.com',
+  ]);
+  for (const url of [env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL, env.CONTROLLED_NODE_ARTIFACT_GITHUB_BASE_URL]) {
+    const base = parseHttpsBaseUrl(url);
+    if (base) origins.add(new URL(base).origin);
+  }
+  const r2 = r2CredentialsFromEnv(env);
+  if (r2) origins.add(`https://${r2.accountId}.r2.cloudflarestorage.com`);
+  return [...origins];
+}
+
 function resolveR2Url(
   env: Partial<EnvConfig>,
   manifest: ControlledNodeReleaseArtifactsManifest,
@@ -532,29 +548,39 @@ export async function fetchAndroidReleaseManifest(
  * Resolve optional external controlled-node artifact distribution in strict priority:
  * 1. Optional R2 (CDN or presigned GET) when the live and shipped release versions match.
  * 2. Optional GitHub Releases deterministic flat asset URL
- * 3. null -> caller falls back to Tier 3 built-in Docker streaming
+ * 3. [] -> caller falls back to Tier 3 built-in Docker streaming
  */
+export async function resolveControlledNodeExternalArtifactCandidates(
+  dir: string,
+  env: Partial<EnvConfig>,
+  identity: VerifyExternalArtifactIdentity,
+): Promise<ResolvedExternalArtifactDistribution[]> {
+  const manifest = await loadReleaseArtifactsManifest(dir);
+  if (!manifest) return [];
+  const entry = findVerifiedManifestEntry(manifest, identity);
+  if (!entry) return [];
+
+  const candidates: ResolvedExternalArtifactDistribution[] = [];
+  const version = manifest.version ?? entry.version;
+  const channel = resolveArtifactChannel(version);
+  const r2Url = resolveR2Url(env, manifest, entry);
+  if (r2Url && version && await fetchLiveR2Version(env, channel) === version) {
+    candidates.push({ tier: 'r2', url: r2Url, entry });
+  }
+  const githubUrl = resolveGitHubUrl(env, manifest, entry);
+  if (githubUrl && githubUrl !== candidates[0]?.url) {
+    candidates.push({ tier: 'github', url: githubUrl, entry });
+  }
+  return candidates;
+}
+
 export async function resolveControlledNodeExternalArtifact(
   dir: string,
   env: Partial<EnvConfig>,
   identity: VerifyExternalArtifactIdentity,
 ): Promise<ResolvedExternalArtifactDistribution | null> {
-  const manifest = await loadReleaseArtifactsManifest(dir);
-  if (!manifest) return null;
-  const entry = findVerifiedManifestEntry(manifest, identity);
-  if (!entry) return null;
-
-  const version = manifest.version ?? entry.version;
-  const channel = resolveArtifactChannel(version);
-  const r2Url = resolveR2Url(env, manifest, entry);
-  if (r2Url && version && await fetchLiveR2Version(env, channel) === version) {
-    return { tier: 'r2', url: r2Url, entry };
-  }
-  const githubUrl = resolveGitHubUrl(env, manifest, entry);
-  if (githubUrl) {
-    return { tier: 'github', url: githubUrl, entry };
-  }
-  return null;
+  const [first] = await resolveControlledNodeExternalArtifactCandidates(dir, env, identity);
+  return first ?? null;
 }
 
 export async function resolveControlledNodeManifestEntryByKey(

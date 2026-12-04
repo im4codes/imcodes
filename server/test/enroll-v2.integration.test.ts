@@ -14,6 +14,7 @@ import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NO
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { Hono } from 'hono';
+import { runBootstrapPage } from './helpers/controlled-node-bootstrap.js';
 import { randomBytes, createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { mkdtemp, readFile, writeFile, mkdir, rm, readdir, rename, symlink } from 'node:fs/promises';
@@ -1649,41 +1650,74 @@ describe('GET|POST /api/enroll/v2/download (ticket + streaming)', () => {
     expect(decodeEnrollmentTrailer(body)?.serverUrl).toBe('https://canonical.example');
   });
 
-  it('bootstrap keeps the ticket in the fragment and POST body download works', async () => {
+  it.each([
+    ['linux', 'imcodes-node-linux'],
+    ['win', 'imcodes-node.exe'],
+  ])('assembles %s in the bootstrap page byte-for-byte with the legacy download', async (os, filename) => {
     const app = buildApp();
-    const page = await app.request('/api/enroll/v2/bootstrap');
-    expect(page.status).toBe(200);
-    const csp = page.headers.get('content-security-policy');
+    const pageResponse = await app.request('/api/enroll/v2/bootstrap');
+    expect(pageResponse.status).toBe(200);
+    const csp = pageResponse.headers.get('content-security-policy');
     expect(csp).toContain("default-src 'none'");
-    expect(csp).toContain("connect-src 'self'");
+    expect(csp).toContain("connect-src 'self' https://dl.im.codes https://github.com https://release-assets.githubusercontent.com https://objects.githubusercontent.com;");
     expect(csp).toContain("navigate-to 'self' blob:");
-    expect(page.headers.get('cache-control')).toContain('no-store');
-    expect(page.headers.get('referrer-policy')).toBe('no-referrer');
-    const html = await page.text();
-    expect(html).toContain("location.hash.slice(1)");
-    expect(html).toContain("history.replaceState(null,'',location.pathname+location.search)");
-    expect(html).toContain("xhr.open('POST',downloadPath,true)");
-    expect(html).toContain("xhr.responseType='blob'");
-    expect(html).toContain('event.lengthComputable');
-    expect(html).toContain("new Intl.NumberFormat(undefined");
-    expect(html).not.toContain('ticket_secret');
+    expect(pageResponse.headers.get('cache-control')).toContain('no-store');
+    expect(pageResponse.headers.get('referrer-policy')).toBe('no-referrer');
 
-    const userId = `u_${hex(4)}`;
+    const userId = 'u_' + hex(4);
     await createUser(db, userId);
     const o = await owner(userId);
     const mint = await app.request('/api/enroll/v2/ticket', {
       method: 'POST', headers: ticketHeaders(userId, o),
-      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64' }),
+      body: JSON.stringify({ version: 2, teamId: deskOf(userId), os, arch: 'x64' }),
     });
+    expect(mint.status).toBe(200);
     const { ticket } = await mint.json() as { ticket: string };
-    const download = await app.request('/api/enroll/v2/download', {
+    const page = runBootstrapPage(await pageResponse.text(), { fragment: '#ticket=' + ticket });
+    const exchange = page.requests[0]!;
+    expect(exchange.url).toBe(CONTROLLED_NODE_INSTALL_PAYLOAD_PATH);
+    const init = { method: exchange.method, headers: Object.fromEntries(exchange.requestHeaders), body: exchange.body };
+    const exchangeResponse = await app.request(exchange.url, init);
+    expect(exchangeResponse.status).toBe(200);
+    const payload = await exchangeResponse.json() as ControlledNodeInstallPayloadResponse;
+    expect(payload.filename).toBe(filename);
+    expect(payload.fallbackArtifactUrls).toBeUndefined();
+    exchange.finish(200, payload);
+
+    await vi.waitFor(() => expect(page.requests).toHaveLength(2));
+    const bare = await app.request(page.requests[1]!.url);
+    expect(bare.status).toBe(200);
+    page.requests[1]!.finish(200, await bare.arrayBuffer());
+    await vi.waitFor(() => expect(page.createdBlobs).toHaveLength(1));
+    expect(page.anchors[0]?.download).toBe(filename);
+    const assembled = Buffer.from(await page.createdBlobs[0]!.arrayBuffer());
+
+    const legacy = await app.request('/api/enroll/v2/download', init);
+    expect(legacy.status).toBe(200);
+    expect(assembled).toEqual(Buffer.from(await legacy.arrayBuffer()));
+    const decoded = decodeEnrollmentTrailerWithRange(assembled)!;
+    expect(decoded.blob).toEqual(payload.enrollment);
+    if (os === 'win') {
+      const restore = inspectWindowsAuthenticodeEnrollmentContainer(
+        assembled.subarray(0, 4096), assembled.length, assembled, 0, decoded.trailerStart, decoded.trailerLength,
+      );
+      expect(restore?.signedArtifactSize).toBe(FAKE_WINDOWS_SIGNED_PE.length);
+    }
+
+    const redeem = await app.request('/api/enroll/v2/redeem', {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ ticket }).toString(),
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        version: 2,
+        enrollToken: decoded.blob.enrollToken,
+        installId: 'bootstrap-' + hex(8),
+        nodeTokenHash: sha256(hex(32)),
+        hostname: 'bootstrap-host',
+        os,
+        arch: 'x64',
+      }),
     });
-    expect(download.status).toBe(200);
-    expect(download.headers.get('content-disposition')).toContain('imcodes-node-linux');
-    await download.arrayBuffer();
+    expect(redeem.status).toBe(200);
   });
 });
 
@@ -2378,7 +2412,7 @@ describe('GET /api/enroll/v2/availability + retention', () => {
     const { ticket } = await mint.json() as { ticket: string };
     const bootstrap = await app.request(`/api/enroll/v2/bootstrap#ticket=${ticket}`);
     expect(bootstrap.status).toBe(200);
-    expect(await bootstrap.text()).toContain("xhr.open('POST',downloadPath,true)");
+    expect(await bootstrap.text()).toContain(CONTROLLED_NODE_INSTALL_PAYLOAD_PATH);
     const download = await app.request('/api/enroll/v2/download', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -3897,6 +3931,10 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
           'https://github.com/im4codes/imcodes/releases/download/controlled-node-v2026.9.1/imcodes-node-linux',
         );
 
+        expect(payload.fallbackArtifactUrls).toEqual([
+          expect.stringContaining(CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH + '?token='),
+        ]);
+
         // Opt-in client receives 302 with origin metadata headers.
         const optInRes = await app.request(
           `/api/enroll/v2/node-artifact?serverId=${encodeURIComponent(serverId)}&os=linux&arch=x64`,
@@ -3930,6 +3968,7 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
         CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'releases/v2026.9.1',
         CONTROLLED_NODE_ARTIFACT_GITHUB_REPO: 'im4codes/imcodes',
         CONTROLLED_NODE_ARTIFACT_GITHUB_TAG: 'controlled-node-v2026.9.1',
+        CONTROLLED_NODE_ARTIFACT_GITHUB_BASE_URL: 'https://mirror.example/prefix',
       }, async () => {
         const res = await app.request(
           `/api/enroll/v2/node-artifact?serverId=${encodeURIComponent(serverId)}&os=linux&arch=x64`,
@@ -3945,6 +3984,54 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
         expect(res.headers.get('location')).toBe(
           `https://cdn.imcodes.example/releases/v2026.9.1/${expectedChannel}/imcodes-node-linux?v=${linuxSha.slice(0, 16)}`,
         );
+
+        const pageResponse = await app.request('/api/enroll/v2/bootstrap');
+        const connectSrc = pageResponse.headers.get('content-security-policy')?.split(';')
+          .map((directive) => directive.trim()).find((directive) => directive.startsWith('connect-src'));
+        expect(connectSrc?.split(' ')).toEqual(expect.arrayContaining(["'self'", 'https://cdn.imcodes.example', 'https://mirror.example']));
+        expect(connectSrc).not.toContain('/prefix');
+
+        const mint = await app.request('/api/enroll/v2/ticket', {
+          method: 'POST',
+          headers: ticketHeaders(userId, o),
+          body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64' }),
+        });
+        expect(mint.status).toBe(200);
+        const single = await mint.json() as { ticket: string; ticketId: string };
+        await db.execute('UPDATE controlled_node_enrollments_v2 SET max_consumes=1 WHERE id=$1', [single.ticketId]);
+
+        const page = runBootstrapPage(await pageResponse.text(), { fragment: '#ticket=' + single.ticket });
+        const exchange = page.requests[0]!;
+        const exchangeInit = {
+          method: exchange.method, headers: Object.fromEntries(exchange.requestHeaders), body: exchange.body,
+        };
+        const exchangeResponse = await app.request(exchange.url, exchangeInit);
+        expect(exchangeResponse.status).toBe(200);
+        const payloadText = await exchangeResponse.text();
+        expect(payloadText).not.toContain(single.ticket);
+        const payload = JSON.parse(payloadText) as ControlledNodeInstallPayloadResponse;
+        expect(payload.filename).toBe('imcodes-node-linux');
+        expect(payload.artifactUrl).toBe(res.headers.get('location'));
+        expect(payload.fallbackArtifactUrls).toEqual([
+          'https://mirror.example/prefix/im4codes/imcodes/releases/download/controlled-node-v2026.9.1/imcodes-node-linux',
+          expect.stringContaining(CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH + '?token='),
+        ]);
+        exchange.finish(200, payload);
+        await vi.waitFor(() => expect(page.requests[1]?.url).toBe(payload.artifactUrl));
+        page.requests[1]!.onerror?.();
+        await vi.waitFor(() => expect(page.requests[2]?.url).toBe(payload.fallbackArtifactUrls![0]));
+        page.requests[2]!.finish(503, null);
+        await vi.waitFor(() => expect(page.requests[3]?.url).toContain(CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH));
+        const origin = await app.request(page.requests[3]!.url);
+        expect(origin.status).toBe(200);
+        const originBytes = await origin.arrayBuffer();
+        expect(Buffer.from(originBytes)).toEqual(linuxBytes);
+        page.requests[3]!.finish(200, originBytes);
+        await vi.waitFor(() => expect(page.createdBlobs).toHaveLength(1));
+        expect(decodeEnrollmentTrailer(Buffer.from(await page.createdBlobs[0]!.arrayBuffer()))).toEqual(payload.enrollment);
+        expect((await app.request(exchange.url, exchangeInit)).status).toBe(401);
+        expect(await db.queryOne('SELECT consumed_count FROM controlled_node_enrollments_v2 WHERE id=$1', [single.ticketId]))
+          .toEqual({ consumed_count: 1 });
       });
 
       // Mismatched manifest entry fails closed to Docker built-in stream.

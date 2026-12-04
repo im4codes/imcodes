@@ -22,8 +22,10 @@ import type { Env, EnvConfig } from '../env.js';
 import type { Database } from '../db/client.js';
 import { isControlledNodeTargetGroupRedeemReady } from '../db/queries.js';
 import {
+  controlledNodeArtifactConnectOrigins,
   extractArtifactDistributionEnv,
   resolveControlledNodeExternalArtifact,
+  resolveControlledNodeExternalArtifactCandidates,
   type VerifyExternalArtifactIdentity,
 } from '../services/controlled-node-artifact-distribution.js';
 import { randomHex, sha256Hex, encryptBotConfig, decryptBotConfig } from '../security/crypto.js';
@@ -50,7 +52,7 @@ import {
   type ControlledNodeInstallPayloadResponse,
 } from '../../../shared/controlled-node-install.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../../shared/remote-desktop.js';
-import { buildWindowsAuthenticodeEnrollmentPlan } from '../../../shared/windows-authenticode-enrollment.js';
+import { buildWindowsAuthenticodeEnrollmentPlan, WINDOWS_PE_ENROLLMENT_HEADER_BYTES } from '../../../shared/windows-authenticode-enrollment.js';
 import {
   MACHINE_HOST_LINK_ERROR,
   classifyMachineTarget,
@@ -1381,7 +1383,7 @@ async function consumeAndStream(c: Context, rawTicket: string, rawProfile?: unkn
   let streamSuffix = trailer;
   let streamPatch: { offset: number; bytes: Buffer } | undefined;
   if (downloadOs === CONTROLLED_NODE_OS_WIN) {
-    const header = Buffer.alloc(Math.min(actualSize, 4096));
+    const header = Buffer.alloc(Math.min(actualSize, WINDOWS_PE_ENROLLMENT_HEADER_BYTES));
     const { bytesRead } = await opened.handle.read(header, 0, header.length, 0);
     const personalization = bytesRead === header.length
       ? buildWindowsAuthenticodeEnrollmentPlan(header, actualSize, trailer)
@@ -1486,7 +1488,7 @@ async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?
   const prepared = await prepareVerifiedEnrollmentConsume(c, rawTicket, rawProfile);
   if (!prepared.ok) return prepared.response;
 
-  const { now, ip, profile, downloadOs, downloadArch, reservation, descriptor, encryptionKey, enrollmentBlob } = prepared;
+  const { now, ip, dir, profile, downloadOs, downloadArch, reservation, descriptor, encryptionKey, enrollmentBlob } = prepared;
   try {
     const committed = await commitAttempt(c.env.DB as Database, reservation, now);
     if (!committed) throw new Error('download_attempt_not_reserved');
@@ -1495,37 +1497,32 @@ async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?
     return c.json({ error: 'ticket_consume_unavailable' }, 503);
   }
 
-  const exeDir = process.env.IMCODES_NODE_EXE_DIR;
-  const external = exeDir
-    ? await resolveControlledNodeExternalArtifact(exeDir, artifactDistributionEnv(c), {
-      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+  const external = await resolveControlledNodeExternalArtifactCandidates(dir, artifactDistributionEnv(c), {
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+    os: downloadOs,
+    arch: downloadArch,
+    abiProfile: profile,
+    sha256: descriptor.sha256,
+    sizeBytes: descriptor.sizeBytes,
+    version: descriptor.version,
+    authenticodeSignerSha256: descriptor.authenticodeSignerSha256,
+  });
+  const token = mintInstallExecutableToken(
+    {
       os: downloadOs,
       arch: downloadArch,
       abiProfile: profile,
       sha256: descriptor.sha256,
-      sizeBytes: descriptor.sizeBytes,
-      version: descriptor.version,
-      authenticodeSignerSha256: descriptor.authenticodeSignerSha256,
-    })
-    : null;
-  let artifactUrl: string;
-  if (external) {
-    artifactUrl = external.url;
-  } else {
-    const token = mintInstallExecutableToken(
-      {
-        os: downloadOs,
-        arch: downloadArch,
-        abiProfile: profile,
-        sha256: descriptor.sha256,
-        exp: now + CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_TTL_MS,
-      },
-      encryptionKey,
-    );
-    artifactUrl = `${serverUrl}${CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH}?${CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM}=${encodeURIComponent(token)}`;
-  }
+      exp: now + CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_TTL_MS,
+    },
+    encryptionKey,
+  );
+  const originUrl = `${serverUrl}${CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH}?${CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM}=${encodeURIComponent(token)}`;
+  const [artifactUrl, ...fallbackArtifactUrls] = [...external.map(({ url }) => url), originUrl];
   const payload: ControlledNodeInstallPayloadResponse = {
     artifactUrl,
+    filename: descriptor.filename,
+    ...(fallbackArtifactUrls.length ? { fallbackArtifactUrls } : {}),
     sha256: descriptor.sha256,
     sizeBytes: descriptor.sizeBytes,
     abiProfile: profile,
@@ -2651,7 +2648,7 @@ enrollRoutes.get('/v2/bootstrap', async (c) => {
     `default-src 'none'; ` +
     `script-src 'nonce-${nonce}'; ` +
     `style-src 'nonce-${nonce}'; ` +
-    `connect-src 'self'; ` +
+    `connect-src 'self' ${controlledNodeArtifactConnectOrigins(artifactDistributionEnv(c)).join(' ')}; ` +
     `form-action 'self'; ` +
     `base-uri 'none'; ` +
     `frame-ancestors 'none'; ` +

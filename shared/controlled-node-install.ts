@@ -37,6 +37,8 @@ export const CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_DOMAIN = 'imcodes-install-
 
 export interface ControlledNodeInstallPayloadResponse {
   artifactUrl: string;
+  filename?: string;
+  fallbackArtifactUrls?: string[];
   sha256: string;
   sizeBytes: number;
   abiProfile: ControlledNodeAbiProfile;
