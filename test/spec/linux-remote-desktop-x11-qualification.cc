@@ -10,7 +10,7 @@
 //   ../../native/linux-remote-desktop/linux_capability_probe.cc
 //   ../../native/linux-remote-desktop/linux_x11_backend.cc
 //   ../../native/remote-desktop-common/value_types.cc
-//   $(pkg-config --cflags --libs x11 xtst xfixes xrandr) -o x11-qual
+//   $(pkg-config --cflags --libs x11 xext xtst xfixes xrandr) -o x11-qual
 //
 // Exit 0 means the X11 fallback qualified. Any other exit names the failure.
 
@@ -269,8 +269,10 @@ struct SelectionOwner {
 // Interactive X11 app window that watches KeyPress on its focused window (or
 // inner child window), takes CLIPBOARD ownership on Ctrl+C (non-terminal) or
 // Ctrl+Shift+C (terminal), and serves UTF8_STRING (or INCR) without touching
-// PRIMARY.
+// PRIMARY. Records paste key events on the same focused window.
 struct ShortcutCopyClient {
+  static constexpr unsigned int kShortcutModifiers =
+      ControlMask | ShiftMask | Mod1Mask | Mod4Mask;
   Display* display = nullptr;
   Window top_window = 0;
   Window focus_window = 0;
@@ -285,6 +287,8 @@ struct ShortcutCopyClient {
   std::atomic<bool> saw_bare_ctrl_c{false};
   std::atomic<int> any_c_count{0};
   std::atomic<int> copy_count{0};
+  std::atomic<int> paste_count{0};
+  std::atomic<unsigned int> paste_modifiers{0};
   std::thread loop;
 
   bool Open(const char* wm_class, const char* wm_name, bool use_child_focus,
@@ -326,9 +330,10 @@ struct ShortcutCopyClient {
     XSync(display, False);
 
     const KeyCode key_c = XKeysymToKeycode(display, XK_c);
+    const KeyCode key_v = XKeysymToKeycode(display, XK_v);
     const Atom utf8 = XInternAtom(display, "UTF8_STRING", False);
     const Atom incr = XInternAtom(display, "INCR", False);
-    loop = std::thread([this, key_c, clipboard, utf8, incr] {
+    loop = std::thread([this, key_c, key_v, clipboard, utf8, incr] {
       std::optional<std::chrono::steady_clock::time_point> take_due;
       struct PendingReply {
         std::chrono::steady_clock::time_point due;
@@ -368,8 +373,8 @@ struct ShortcutCopyClient {
           XNextEvent(display, &event);
           if (event.type == KeyPress && event.xkey.keycode == key_c) {
             any_c_count.fetch_add(1);
-            const unsigned int mods = event.xkey.state & (ControlMask | ShiftMask);
-            if (mods == ControlMask) {
+            const unsigned int mods = event.xkey.state & kShortcutModifiers;
+            if ((mods & (ControlMask | ShiftMask)) == ControlMask) {
               saw_bare_ctrl_c.store(true);
             }
             const unsigned int wanted =
@@ -389,6 +394,9 @@ struct ShortcutCopyClient {
                            std::chrono::milliseconds(take_delay_ms);
               }
             }
+          } else if (event.type == KeyPress && event.xkey.keycode == key_v) {
+            paste_modifiers.store(event.xkey.state & kShortcutModifiers);
+            paste_count.fetch_add(1);
           } else if (event.type == SelectionRequest) {
             if (reply_delay_ms <= 0) {
               send_reply(event.xselectionrequest);
@@ -1315,16 +1323,18 @@ int main(int argc, char** argv) {
         return 114;
       }
       XWarpPointer(display, None, DefaultRootWindow(display), 0, 0, 0, 0, 400, 400);
-      XSetInputFocus(display, DefaultRootWindow(display), RevertToParent, CurrentTime);
-      XSync(display, False);
       const int c_before = terminal_app.any_c_count.load();
-      copied.clear();
-      if (!clipboard.CopySelection(&copied) || copied != "root fallback text" ||
-          terminal_app.any_c_count.load() != c_before ||
-          terminal_app.saw_bare_ctrl_c.load()) {
-        std::fprintf(stderr, "Root focus fallback failed: copied=[%s]\n", copied.c_str());
-        XCloseDisplay(display);
-        return 115;
+      for (const Window focus : {DefaultRootWindow(display), Window{PointerRoot}}) {
+        XSetInputFocus(display, focus, RevertToParent, CurrentTime);
+        XSync(display, False);
+        copied.clear();
+        if (!clipboard.CopySelection(&copied) || copied != "root fallback text" ||
+            terminal_app.any_c_count.load() != c_before ||
+            terminal_app.saw_bare_ctrl_c.load()) {
+          std::fprintf(stderr, "Root focus fallback failed: copied=[%s]\n", copied.c_str());
+          XCloseDisplay(display);
+          return 115;
+        }
       }
       std::printf("CopySelection: ancestor-WM_CLASS and PointerRoot terminal received Ctrl+Shift+C with no SIGINT; unconfirmed root skipped injection\n");
     }
@@ -1840,10 +1850,10 @@ int main(int argc, char** argv) {
       std::printf("ReadSelection: continues fallback on bounded non-8-bit/empty and rejects oversized 16/32-bit replies\n");
     }
 
-    // CopySelection / InjectShortcut preserves externally held modifiers without tearing down held_keys_.
+    // Check clipboard routing through real XTEST events, including focus on
+    // an unnamed child and modifiers already pressed by the remote operator.
     {
       rd::X11InputAdapter held_input(connection);
-      const Atom clipboard_atom = XInternAtom(display, "CLIPBOARD", False);
       auto is_keysym_down = [&](KeySym sym) {
         char km[32] = {};
         XQueryKeymap(display, km);
@@ -1851,65 +1861,83 @@ int main(int argc, char** argv) {
         return kc != 0 && (km[kc / 8] & (1 << (kc % 8))) != 0;
       };
 
-      // Non-terminal with held ControlLeft + MetaLeft (Super_L).
-      ShortcutCopyClient gui_app;
-      if (!gui_app.Open("Gedit", "gedit", false, false, "copied with held ctrl+super")) {
-        XCloseDisplay(display);
-        return 166;
-      }
-      XSetSelectionOwner(display, XA_PRIMARY, None, CurrentTime);
-      XSetSelectionOwner(display, clipboard_atom, None, CurrentTime);
-      XSync(display, False);
+      struct ClipboardTarget {
+        const char* wm_class;
+        const char* wm_instance;
+        bool terminal;
+        bool shift_held = false;
+      };
+      constexpr ClipboardTarget targets[] = {
+          {"Zutty", "custom", true},
+          {"Custom", "zutty", true, true},
+          {"Gnome-terminal", "gnome-terminal-server", true},
+          {"Xfce4-terminal", "xfce4-terminal", true},
+          {"Mate-terminal", "mate-terminal", true, true},
+          {"Sakura", "sakura", true},
+          {"ROXTerm", "roxterm", true},
+          {"Guake", "guake", true},
+          {"st-256color", "st", true},
+          {"Gedit", "gedit", false, true},
+          {"Chrome", "chrome", false},
+          {"StudioApp", "studio", false},
+          {"Postman", "postman", false},
+          {"Steam", "steam", false},
+          {"Curio", "curio", false},
+          {"Determine", "determine", false},
+          {"Watermark", "watermark", false},
+          {"ZuttySettings", "zutty-settings", false},
+      };
+      auto modifiers_preserved = [&](bool shift_held) {
+        const std::size_t expected_held = shift_held ? 3 : 2;
+        return held_input.held_count() == expected_held &&
+               is_keysym_down(XK_Control_L) && is_keysym_down(XK_Super_L) &&
+               is_keysym_down(XK_Shift_L) == shift_held;
+      };
+      for (const auto& target : targets) {
+        ShortcutCopyClient app;
+        if (!app.Open(target.wm_class, target.wm_instance, true,
+                      target.terminal, "copied from focused window") ||
+            !held_input.EmitKey("ControlLeft", true) ||
+            !held_input.EmitKey("MetaLeft", true) ||
+            (target.shift_held && !held_input.EmitKey("ShiftLeft", true))) {
+          std::fprintf(stderr, "could not prepare clipboard test for %s/%s\n",
+                       target.wm_class, target.wm_instance);
+          held_input.ReleaseAllEmittedState();
+          XCloseDisplay(display);
+          return 166;
+        }
 
-      if (!held_input.EmitKey("ControlLeft", true) ||
-          !held_input.EmitKey("MetaLeft", true)) {
-        XCloseDisplay(display);
-        return 167;
-      }
-      std::string copied;
-      if (!clipboard.CopySelection(&copied) || copied != "copied with held ctrl+super") {
-        std::fprintf(stderr, "CopySelection failed with held ControlLeft+MetaLeft: [%s]\n", copied.c_str());
+        const bool pasted = clipboard.PasteText("clipboard paste");
+        const bool preserved_after_paste = modifiers_preserved(target.shift_held);
+        // The copy event follows the paste event in the focused client's queue.
+        std::string copied;
+        const bool copy_ok = clipboard.CopySelection(&copied);
+        const bool preserved_after_copy = modifiers_preserved(target.shift_held);
         held_input.ReleaseAllEmittedState();
-        XCloseDisplay(display);
-        return 168;
+        const unsigned int expected_modifiers =
+            ControlMask | (target.terminal ? ShiftMask : 0);
+        if (!pasted || app.paste_count.load() != 1 ||
+            app.paste_modifiers.load() != expected_modifiers ||
+            !copy_ok || copied != "copied from focused window" ||
+            app.any_c_count.load() != 1 || app.copy_count.load() != 1 ||
+            app.saw_bare_ctrl_c.load() == target.terminal) {
+          std::fprintf(stderr,
+                       "clipboard shortcut mismatch for %s/%s: paste modifiers=0x%x, expected=0x%x, copy=[%s]\n",
+                       target.wm_class, target.wm_instance,
+                       app.paste_modifiers.load(), expected_modifiers, copied.c_str());
+          XCloseDisplay(display);
+          return 168;
+        }
+        if (!preserved_after_paste || !preserved_after_copy ||
+            held_input.held_count() != 0 || is_keysym_down(XK_Control_L) ||
+            is_keysym_down(XK_Super_L) || is_keysym_down(XK_Shift_L)) {
+          std::fprintf(stderr, "clipboard shortcuts changed modifier state for %s/%s\n",
+                       target.wm_class, target.wm_instance);
+          XCloseDisplay(display);
+          return 169;
+        }
       }
-      if (!is_keysym_down(XK_Control_L) || !is_keysym_down(XK_Super_L) || held_input.held_count() != 2) {
-        std::fprintf(stderr, "CopySelection broke held modifiers after non-terminal copy (held=%zu)\n", held_input.held_count());
-        held_input.ReleaseAllEmittedState();
-        XCloseDisplay(display);
-        return 169;
-      }
-      held_input.ReleaseAllEmittedState();
-
-      // Terminal (mate-terminal) with held ControlLeft + ShiftLeft.
-      ShortcutCopyClient term_app;
-      if (!term_app.Open("Mate-terminal", "mate-terminal", false, true, "copied from mate-terminal")) {
-        XCloseDisplay(display);
-        return 170;
-      }
-      XSetSelectionOwner(display, XA_PRIMARY, None, CurrentTime);
-      XSetSelectionOwner(display, clipboard_atom, None, CurrentTime);
-      XSync(display, False);
-
-      if (!held_input.EmitKey("ControlLeft", true) ||
-          !held_input.EmitKey("ShiftLeft", true)) {
-        XCloseDisplay(display);
-        return 171;
-      }
-      if (!clipboard.CopySelection(&copied) || copied != "copied from mate-terminal" || term_app.saw_bare_ctrl_c.load()) {
-        std::fprintf(stderr, "Terminal CopySelection failed with held ControlLeft+ShiftLeft: [%s]\n", copied.c_str());
-        held_input.ReleaseAllEmittedState();
-        XCloseDisplay(display);
-        return 172;
-      }
-      if (!is_keysym_down(XK_Control_L) || !is_keysym_down(XK_Shift_L) || held_input.held_count() != 2) {
-        std::fprintf(stderr, "Terminal CopySelection broke held modifiers (held=%zu)\n", held_input.held_count());
-        held_input.ReleaseAllEmittedState();
-        XCloseDisplay(display);
-        return 173;
-      }
-      held_input.ReleaseAllEmittedState();
-      std::printf("CopySelection: preserved ControlLeft/ShiftLeft/SuperLeft across InjectShortcut without breaking held_keys_\n");
+      std::printf("Clipboard: terminal and GUI copy/paste chords and held modifiers verified\n");
     }
   }
 

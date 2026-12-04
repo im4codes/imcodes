@@ -812,6 +812,12 @@ enum class FocusTargetKind {
 
 bool IdentityMatchesTerminal(std::string_view class_name,
                              std::string_view instance_name) noexcept {
+  // These WM_CLASS identifiers use Ctrl+Shift+C/V. Match the whole
+  // identifier so similarly named GUI windows keep the regular shortcuts.
+  for (std::string_view name : {"zutty", "sakura", "roxterm", "guake"}) {
+    if (class_name == name || instance_name == name) return true;
+  }
+
   auto contains = [](std::string_view haystack, std::string_view needle) {
     return haystack.find(needle) != std::string_view::npos;
   };
