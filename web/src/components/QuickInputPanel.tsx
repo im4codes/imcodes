@@ -2950,10 +2950,10 @@ export function QuickInputPanel({
     return (
       <section class={`qp-section qp-section-${kind}`} data-qp-section={kind}>
         <div class="qp-section-header">
-          <span class="qp-section-title-wrap">
-            <span>{title}</span>
+          <div class="qp-section-title-wrap">
+            <h3 class="qp-section-title">{title}</h3>
             <span class="qp-section-count">{builtinItems.length + customItems.length}</span>
-          </span>
+          </div>
           {customItems.length > 0 && (
             <div class="qp-section-actions">
               <button
@@ -3499,7 +3499,7 @@ export function QuickInputPanel({
           </div>
         )}
 
-        <div class="qp-list">
+        <div class="qp-list qp-quick-list">
           {!loaded && <div class="qp-empty">{t('quick_input.loading')}</div>}
 
           {/* Commands */}
@@ -3530,10 +3530,10 @@ export function QuickInputPanel({
 
           {/* History — scope toggle + search + rows with last-sent timestamp */}
           {loaded && (
-            <>
+            <section class="qp-section qp-section-history" data-qp-section="history">
               <div class="qp-section-header qp-history-header">
-                <span class="qp-history-title-wrap">
-                  <span>{t('quick_input.history')}</span>
+                <div class="qp-section-title-wrap">
+                  <h3 class="qp-section-title">{t('quick_input.history')}</h3>
                   <span class="qp-section-count">
                     {normalizedHistoryQuery
                       ? `${filteredHistory.length}/${activeHistory.length}`
@@ -3541,7 +3541,7 @@ export function QuickInputPanel({
                         ? `${activeHistory.length}/${SESSION_HISTORY_MAX}`
                         : `${activeHistory.length}`}
                   </span>
-                </span>
+                </div>
                 <div class="qp-scope-toggle">
                   <button
                     class={`qp-scope-btn${historyScope === 'session' ? ' active' : ''}`}
@@ -3608,7 +3608,7 @@ export function QuickInputPanel({
                       : t('quick_input.no_history')}
                 </div>
               )}
-            </>
+            </section>
           )}
         </div>
 
