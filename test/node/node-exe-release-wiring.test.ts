@@ -918,7 +918,16 @@ describe('headless compatibility release wiring', () => {
     const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
       jobs: {
         docker: {
-          steps: Array<{ name?: string; uses?: string; run?: string }>;
+          env: Record<string, string>;
+          steps: Array<{
+            name?: string;
+            uses?: string;
+            id?: string;
+            if?: string;
+            run?: string;
+            with?: Record<string, unknown>;
+            env?: Record<string, string>;
+          }>;
         };
         'android-release': {
           steps: Array<{ name?: string; uses?: string; run?: string }>;
@@ -928,9 +937,29 @@ describe('headless compatibility release wiring', () => {
     const dockerSteps = workflow.jobs.docker.steps;
     const ghReleaseStep = dockerSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
     expect(ghReleaseStep?.uses).toBe('softprops/action-gh-release@v2');
+    expect(workflow.jobs.docker.env.CONTROLLED_NODE_RELEASE_TAG).toBe('controlled-node-v${{ needs.release_version.outputs.app_version }}');
+    expect(ghReleaseStep?.with).toMatchObject({
+      tag_name: '${{ env.CONTROLLED_NODE_RELEASE_TAG }}',
+      draft: true,
+      prerelease: "${{ github.ref == 'refs/heads/dev' }}",
+      make_latest: false,
+    });
+    expect(ghReleaseStep?.with).not.toHaveProperty('files');
 
     const r2Step = dockerSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
+    const assetStep = dockerSteps.find((s) => s.name === 'Upload and verify controlled-node GitHub Release assets');
     expect(r2Step?.run).toBeTruthy();
+    expect(assetStep?.run).toBeTruthy();
+    expect(dockerSteps.indexOf(r2Step!)).toBeLessThan(dockerSteps.indexOf(ghReleaseStep!));
+    expect(dockerSteps.indexOf(ghReleaseStep!)).toBeLessThan(dockerSteps.indexOf(assetStep!));
+    expect(r2Step?.id).toBe('controlled_node_r2');
+    expect(ghReleaseStep?.id).toBe('controlled_node_release');
+    expect(ghReleaseStep?.if).toBe("${{ !cancelled() && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}");
+    expect(assetStep?.if).toBe("${{ !cancelled() && steps.controlled_node_release.outcome == 'success' }}");
+    expect(assetStep?.env).toEqual({
+      GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}',
+      RELEASE_ID: '${{ steps.controlled_node_release.outputs.id }}',
+    });
     expect(r2Step?.run).toContain('exit 0');
     expect(r2Step?.run).toContain('r2_channel="dev"');
     expect(r2Step?.run).toContain('r2_channel="master"');
@@ -960,6 +989,135 @@ describe('headless compatibility release wiring', () => {
     expect(androidR2Step?.run).toContain('aws configure set default.s3.max_concurrent_requests 4');
     expect(androidR2Step?.run).toContain('for attempt in 1 2 3');
     expect(androidR2Step?.run).toMatch(/aws s3 sync dist-android-release "\$dest"\s+\\\s+--delete\s+\\\s+--cache-control "no-cache, max-age=0, must-revalidate"\s+\\\s+--endpoint-url/);
+  });
+
+  it.each([
+    { version: '2026.12.8392-dev.7410', mode: 'recover' },
+    { version: '2026.12.8392', mode: 'recover' },
+    { version: '2026.12.8392', mode: 'exhaust' },
+    { version: '2026.12.8392', mode: 'missing' },
+  ])('handles controlled-node release uploads for $version ($mode)', ({ version, mode }) => {
+    const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8'));
+    const uploadStep = workflow.jobs.docker.steps.find(
+      (step: { name?: string }) => step.name === 'Upload and verify controlled-node GitHub Release assets',
+    );
+    expect(uploadStep?.run).toBeTruthy();
+
+    // Run #7410 staged the manifest plus these 35 assets listed in it.
+    const runtimeTargets = ['darwin-arm64', 'darwin-x64', 'linux-x64', 'win32-x64'];
+    const names = [
+      ...runtimeTargets.flatMap((target) => [
+        `daemon-runtime-${target}.manifest.json`,
+        `daemon-runtime-${target}.${target === 'win32-x64' ? 'zip' : 'tar.gz'}`,
+        `desktop-release-${target}.manifest.json`,
+      ]),
+      ...['darwin-arm64.pkg', 'darwin-x64.pkg', 'linux-amd64.deb', 'linux-x64.sh', 'win32-x64.exe']
+        .map((suffix) => `imcodes-desktop-${version}-${suffix}`),
+      'desktop-release.manifest.json',
+      'release-artifacts-manifest.json',
+      'aidesk-local-ui-win32-x64-THIRD-PARTY-NOTICES.txt',
+      'aidesk-local-ui-win32-x64.exe',
+      'aidesk-local-ui-win32-x64.manifest.json',
+      'imcodes-linux-remote-desktop-worker-linux-x64',
+      'imcodes-linux-remote-desktop-worker-linux-x64.manifest.json',
+      'imcodes-node-linux',
+      'imcodes-node-linux-glibc217',
+      'imcodes-node-macos',
+      'imcodes-node.exe',
+      'imcodes-remote-desktop-darwin-arm64.set',
+      'imcodes-remote-desktop-darwin-x64.set',
+      'imcodes-remote-desktop-worker-win32-x64.exe',
+      'imcodes-remote-desktop-worker-win32-x64.exe.manifest.json',
+      'imcodes-virtual-display-win32-x64.zip',
+      'open-computer-use-darwin-universal.app.zip',
+      'open-computer-use-linux-x64',
+      'open-computer-use-win32-x64.exe',
+    ];
+    expect(new Set(names).size).toBe(36);
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-ci-gh-release-'));
+    const retryAsset = 'daemon-runtime-darwin-arm64.tar.gz';
+    try {
+      const stageDir = join(dir, 'dist-controlled-node-release');
+      mkdirSync(stageDir);
+      for (const name of names) writeFileSync(join(stageDir, name), 'asset');
+
+      const ghStub = `
+        gh() {
+          test "$GH_TOKEN" = test-release-token || return 90
+          case "$1 $2" in
+            'release upload')
+              test "$#" -eq 7 && test "$3" = "$CONTROLLED_NODE_RELEASE_TAG" &&
+                test "$5" = --repo && test "$6" = "$GITHUB_REPOSITORY" &&
+                test "$7" = --clobber || return 90
+              name="$(basename "$4")"
+              printf '%s\\n' "$name" >> attempts
+              if [ "$name" = "$RETRY_ASSET" ]; then
+                if [ "$TEST_MODE" = exhaust ] || [ ! -e retry_seen ]; then
+                  touch retry_seen
+                  echo 'HTTP 422 already_exists' >&2
+                  return 1
+                fi
+              fi
+              if [ "$TEST_MODE" != missing ] || [ "$name" != "$RETRY_ASSET" ]; then
+                printf '%s\\n' "$name" >> confirmed
+              fi
+              ;;
+            'api --paginate')
+              test "$3" = "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" &&
+                test "$4" = --jq && test "$5" = '.[] | select(.state == "uploaded") | .name' || return 90
+              cat confirmed
+              ;;
+            'release edit')
+              test "$3" = "$CONTROLLED_NODE_RELEASE_TAG" && test "$4" = --repo &&
+                test "$5" = "$GITHUB_REPOSITORY" && test "$6" = --draft=false &&
+                test "$7" = --latest=false || return 90
+              printf '%s\\n' "$3" > published
+              ;;
+            *) return 90 ;;
+          esac
+        }
+        sleep() { printf '%s\\n' "$1" >> pauses; }
+      `;
+      const tag = `controlled-node-v${version}`;
+      const result = spawnSync('bash', ['-c', `${ghStub}\n${uploadStep.run}`], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CONTROLLED_NODE_RELEASE_TAG: tag,
+          RELEASE_ID: '42',
+          GITHUB_REPOSITORY: 'fixture/project',
+          GH_TOKEN: 'test-release-token',
+          RETRY_ASSET: retryAsset,
+          TEST_MODE: mode,
+        },
+      });
+      const attempts = readFileSync(join(dir, 'attempts'), 'utf8').trim().split('\n');
+      const pauses = readFileSync(join(dir, 'pauses'), 'utf8').trim().split('\n');
+      if (mode === 'exhaust') {
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain('Release asset upload failed after 3 attempts');
+        expect(attempts.filter((name) => name === retryAsset)).toHaveLength(3);
+        expect(pauses).toEqual(['5', '10']);
+        expect(() => readFileSync(join(dir, 'published'))).toThrow(/ENOENT/u);
+        return;
+      }
+      expect(attempts.filter((name) => name === retryAsset)).toHaveLength(2);
+      expect(attempts.filter((name, index) => name === retryAsset && attempts[index + 1] === retryAsset)).toHaveLength(1);
+      expect(attempts.filter((name) => name !== retryAsset).sort()).toEqual(names.filter((name) => name !== retryAsset).sort());
+      expect(pauses).toEqual(['5']);
+      if (mode === 'missing') {
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(`Missing uploaded release asset: dist-controlled-node-release/${retryAsset}`);
+        expect(() => readFileSync(join(dir, 'published'))).toThrow(/ENOENT/u);
+      } else {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain('Verified 36 controlled-node release assets.');
+        expect(readFileSync(join(dir, 'published'), 'utf8').trim()).toBe(tag);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('retries transient InvalidPart failures, preserves prefix siblings, protects subpaths, and verifies head-object parity on R2 publish', async () => {

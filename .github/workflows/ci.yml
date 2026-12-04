@@ -1865,6 +1865,7 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/im4codes/imcodes
+      CONTROLLED_NODE_RELEASE_TAG: controlled-node-v${{ needs.release_version.outputs.app_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -2295,18 +2296,8 @@ jobs:
             git push origin "$GIT_TAG"
           fi
 
-      - name: Publish controlled-node artifacts GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: controlled-node-v${{ needs.release_version.outputs.app_version }}
-          name: Controlled Node Artifacts v${{ needs.release_version.outputs.app_version }}
-          files: dist-controlled-node-release/*
-          prerelease: ${{ github.ref == 'refs/heads/dev' }}
-          make_latest: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Sync controlled-node artifacts to R2 (optional)
+        id: controlled_node_r2
         env:
           R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
@@ -2336,6 +2327,61 @@ jobs:
           aws configure set default.s3.multipart_chunksize 64MB
           aws configure set default.s3.max_concurrent_requests 4
           R2_CHANNEL="$r2_channel" DIST_DIR="dist-controlled-node-release" node scripts/publish-controlled-node-r2.mjs
+
+      # A failure in either publishing destination should not block the other.
+      - name: Publish controlled-node artifacts GitHub Release
+        id: controlled_node_release
+        if: ${{ !cancelled() && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.CONTROLLED_NODE_RELEASE_TAG }}
+          name: Controlled Node Artifacts v${{ needs.release_version.outputs.app_version }}
+          draft: true
+          prerelease: ${{ github.ref == 'refs/heads/dev' }}
+          make_latest: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload and verify controlled-node GitHub Release assets
+        if: ${{ !cancelled() && steps.controlled_node_release.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.controlled_node_release.outputs.id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob dotglob
+          assets=(dist-controlled-node-release/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "No staged controlled-node release assets found." >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [ ! -f "$asset" ]; then
+              echo "Expected a flat release asset: $asset" >&2
+              exit 1
+            fi
+            for attempt in 1 2 3; do
+              if gh release upload "$CONTROLLED_NODE_RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --clobber; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "Release asset upload failed after $attempt attempts: $asset" >&2
+                exit 1
+              fi
+              sleep "$((attempt * 5))"
+            done
+          done
+
+          uploaded_names="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | .name')"
+          for asset in "${assets[@]}"; do
+            if ! grep -Fxq -- "${asset##*/}" <<< "$uploaded_names"; then
+              echo "Missing uploaded release asset: $asset" >&2
+              exit 1
+            fi
+          done
+          echo "Verified ${#assets[@]} controlled-node release assets."
+          gh release edit "$CONTROLLED_NODE_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
 
   # ── Android APK Build ────────────────────────────────────────────────────
 
