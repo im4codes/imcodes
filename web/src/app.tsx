@@ -22,7 +22,7 @@ import {
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
-import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import {
   MutableDesktopWindowStack,
   DESKTOP_WINDOW_IDS,
@@ -1748,6 +1748,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [presenceTick, setPresenceTick] = useState(0);
   const [openingSharedEntryId, setOpeningSharedEntryId] = useState<string | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobileFoldedOpen, setMobileFoldedOpen] = useState(false);
   const [mobileHideServerBar, setMobileHideServerBar] = useState(loadMobileHideServerBar);
   const [mobileHideTabBar, setMobileHideTabBar] = useState(() => localStorage.getItem('mobile_hide_tab_bar') === '1');
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => loadSidebarCollapsed());
@@ -7583,6 +7584,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const isMobile = isMobileDevice();
   isMobileRef.current = isMobile;
+  // Reset before paint so switching mobile navigation surfaces never flashes an open fold.
+  useLayoutEffect(() => {
+    setMobileFoldedOpen(false);
+  }, [isMobile, showMobileServerMenu, mobileServerMenuTab, mobileSidebarOpen, mobileHideServerBar, selectedServerId]);
   const [isExpandedMobile, setIsExpandedMobile] = useState(() => isExpandedMobileViewport());
   useEffect(() => {
     const syncExpanded = () => {
@@ -13504,12 +13509,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null
   );
 
-  const renderFoldedServerToggle = (group: readonly { id: string }[] = foldedServers) => (
+  const renderMobileFoldedServerToggle = (group: readonly { id: string }[] = foldedServers) => (
     <FoldedServerToggle
       count={group.length}
-      open={foldedOpen}
+      open={mobileFoldedOpen}
       containsActive={group.some((server) => server.id === selectedServerId)}
-      onToggle={toggleFoldedOpen}
+      onToggle={() => setMobileFoldedOpen((open) => !open)}
     />
   );
   const renderMobileMenuServer = (s: UnifiedServerItem) => (
@@ -13847,8 +13852,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </div>
         <div class="server-list">
           {unfoldedSidebarServers.map(renderMobileSidebarServer)}
-          {renderFoldedServerToggle(foldedSidebarServers)}
-          {foldedOpen && foldedSidebarServers.map(renderMobileSidebarServer)}
+          {renderMobileFoldedServerToggle(foldedSidebarServers)}
+          {mobileFoldedOpen && foldedSidebarServers.map(renderMobileSidebarServer)}
           {servers.length === 0 && (
             <div style={{ padding: '12px 16px', fontSize: 12, color: '#475569' }}>No devices</div>
           )}
@@ -14038,8 +14043,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     ) : (
                       <>
                         {unfoldedServers.map(renderMobileMenuServer)}
-                        {renderFoldedServerToggle()}
-                        {foldedOpen && foldedServers.length > 0 && (
+                        {renderMobileFoldedServerToggle()}
+                        {mobileFoldedOpen && foldedServers.length > 0 && (
                           <div class="mobile-server-menu-folded">
                             {foldedServers.map(renderMobileMenuServer)}
                           </div>
@@ -14840,8 +14845,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               {(unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && !mobileHideServerBar && (
                 <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b' }}>
                   {unfoldedServers.map(renderMobileSidebarServer)}
-                  {renderFoldedServerToggle()}
-                  {foldedOpen && foldedServers.map(renderMobileSidebarServer)}
+                  {renderMobileFoldedServerToggle()}
+                  {mobileFoldedOpen && foldedServers.map(renderMobileSidebarServer)}
                   <SharedEntriesPanel
                     entries={restrictedSharedEntries}
                     groupServers={groupParticipantServers}

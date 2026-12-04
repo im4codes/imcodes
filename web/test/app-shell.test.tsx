@@ -4939,6 +4939,77 @@ describe('App shell', () => {
       }
     }, 30_000);
 
+    it.each([true, false])('resets the mobile folded drawer without changing the desktop preference (%s)', async (desktopOpen) => {
+      const originalUA = navigator.userAgent;
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+      try {
+        seedLogin('srv-1');
+        installApi();
+        syncedPrefs.enabled = true;
+        const desktopKey = 'rcc_sync_user-1:server_folded_open';
+        const membershipKey = 'rcc_sync_user-1:server_folded';
+        localStorage.setItem(desktopKey, JSON.stringify({ v: desktopOpen, t: 100 }));
+        localStorage.setItem(membershipKey, JSON.stringify({ v: ['srv-2'], t: 100 }));
+        localStorage.setItem('mobile_hide_server_bar', '0');
+        const { App } = await importApp();
+        const view = render(<App />);
+        await expectActive('deck_alpha_brain');
+
+        const menu = () => view.container.querySelector('.mobile-server-menu')!;
+        const sidebar = () => view.container.querySelector('.mobile-sidebar-overlay.open .mobile-sidebar-body')!;
+        const toggle = (surface: Element) => surface.querySelector('.server-folded-toggle')!;
+        const openMenu = () => fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+        const openSidebar = () => fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
+        const foldedMenuItem = () => menu().querySelector('.mobile-server-menu-folded [data-server-id="srv-2"]');
+
+        openMenu();
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
+        expect(foldedMenuItem()).toBeNull();
+        fireEvent.click(toggle(menu()));
+        expect(foldedMenuItem()).toBeTruthy();
+        fireEvent.click(view.container.querySelector('.mobile-server-backdrop')!);
+        openMenu();
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
+        expect(foldedMenuItem()).toBeNull();
+
+        fireEvent.click(toggle(menu()));
+        fireEvent.click(screen.getByTestId('mobile-menu-tab-remote'));
+        fireEvent.click(screen.getByTestId('mobile-menu-tab-servers'));
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
+        fireEvent.click(toggle(menu()));
+        fireEvent.click(foldedMenuItem()!);
+        await expectActive('deck_gamma_brain');
+        openMenu();
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
+        expect(toggle(menu()).classList.contains('server-folded-toggle-active')).toBe(true);
+        openMenu();
+
+        openSidebar();
+        expect(toggle(sidebar()).getAttribute('aria-expanded')).toBe('false');
+        expect(within(sidebar() as HTMLElement).queryByText('Server srv-2')).toBeNull();
+        fireEvent.click(toggle(sidebar()));
+        expect(within(sidebar() as HTMLElement).getByText('Server srv-2')).toBeTruthy();
+        fireEvent.click(view.container.querySelector('.mobile-sidebar-close')!);
+        openSidebar();
+        expect(toggle(sidebar()).getAttribute('aria-expanded')).toBe('false');
+        expect(within(sidebar() as HTMLElement).queryByText('Server srv-2')).toBeNull();
+        expect(toggle(view.container.querySelector('.sidebar .server-list')!).getAttribute('aria-expanded')).toBe('false');
+        expect(JSON.parse(localStorage.getItem(desktopKey)!).v).toBe(desktopOpen);
+        expect(JSON.parse(localStorage.getItem(membershipKey)!).v).toEqual(['srv-2']);
+
+        view.unmount();
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });
+        render(<App />);
+        const desktopToggle = await screen.findByTestId('desktop-fold-toggle');
+        expect(Boolean(screen.queryByTestId('server-icon-srv-2'))).toBe(desktopOpen);
+        fireEvent.click(desktopToggle);
+        expect(Boolean(screen.queryByTestId('server-icon-srv-2'))).toBe(!desktopOpen);
+        expect(JSON.parse(localStorage.getItem(desktopKey)!).v).toBe(!desktopOpen);
+      } finally {
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });
+      }
+    }, 20_000);
+
     it('hides mobile sidebar server list by default and persists explicit Server bar toggle across remount', async () => {
       const originalUA = navigator.userAgent;
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });

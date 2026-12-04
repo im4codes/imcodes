@@ -86,7 +86,11 @@ describe('styles.css regression contracts', () => {
 
   it('fits the folded section across the mobile grid and gives its active desktop toggle a visible border', () => {
     expect(css).toMatch(/\.server-folded-toggle-wide\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
-    expect(css).toMatch(/\.mobile-server-menu-folded\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+    const foldedMenu = css.match(/\.mobile-server-menu-folded\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(foldedMenu).toMatch(/grid-column:\s*1\s*\/\s*-1/);
+    expect(foldedMenu).toContain('grid-template-columns: repeat(3, minmax(0, 1fr));');
+    expect(foldedMenu).toMatch(/background:[^;]+;/);
+    expect(foldedMenu).toMatch(/border-bottom:[^;]+;/);
     expect(css).toMatch(/\.server-icon-folded-toggle\.server-folded-toggle-active\s*\{[^}]*border-color:/);
     expect(css).toMatch(/\.server-ctx-menu\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/);
   });
