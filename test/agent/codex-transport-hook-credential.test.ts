@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type http from 'node:http';
 import { persistedSessions } from '../helpers/session-store-db.js';
+import { drainSessionTestPersistence } from '../helpers/session-test-persistence.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { buildCodexMcpThreadConfig } from '../../src/agent/providers/codex-sdk.js';
@@ -114,11 +115,11 @@ describe('Codex transport launch/restore HTTP MCP credential binding', () => {
     }
     vi.restoreAllMocks();
     await store.flushStore().catch(() => {});
-    await store.waitForSessionStoreSnapshotForTests();
+    await drainSessionTestPersistence();
     resetTransportQueueStoreForTests();
     store.resetSessionStoreAuthorityForTests();
     vi.unstubAllEnvs();
-    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(home, { recursive: true, force: true });
   });
 
   it('mints, preserves across resume, rotates on fresh launch, and backfills missing credentials on restore', async () => {

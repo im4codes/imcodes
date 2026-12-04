@@ -152,8 +152,6 @@ vi.mock('../../src/daemon/opencode-watcher.js', async (importOriginal) => {
   };
 });
 
-import { ClaudeCodeDriver } from '../../src/agent/drivers/claude-code.js';
-import { CodexDriver } from '../../src/agent/drivers/codex.js';
 import { ShellDriver } from '../../src/agent/drivers/shell.js';
 import { ProcessSessionRuntime } from '../../src/agent/process-session-runtime.js';
 import {
@@ -166,33 +164,18 @@ import {
 import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
 import { stopWatching as stopJsonlWatching } from '../../src/daemon/jsonl-watcher.js';
 import { stopWatching as stopOpenCodeWatching } from '../../src/daemon/opencode-watcher.js';
-import { waitForSessionStoreSnapshotForTests } from '../../src/store/session-store.js';
+import { trackProcessLaunchWork } from '../helpers/process-launch-work.js';
+import { drainSessionTestPersistence } from '../helpers/session-test-persistence.js';
 
 describe('shell history isolation & prompt-injection guard', () => {
   let stateDir: string;
-  const pendingPostLaunches: Array<Promise<unknown>> = [];
-  const postLaunchSpies: Array<{ mockRestore: () => void }> = [];
+  let launches: ReturnType<typeof trackProcessLaunchWork>;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    pendingPostLaunches.length = 0;
     storeMocks.records.clear();
     tmuxMocks.sessionExists.mockResolvedValue(false);
-    // Keep real postLaunch behavior intact (used by codex handoff test) while tracking completion deterministically for teardown.
-    const origClaudePostLaunch = ClaudeCodeDriver.prototype.postLaunch;
-    const origCodexPostLaunch = CodexDriver.prototype.postLaunch;
-    postLaunchSpies.push(
-      vi.spyOn(ClaudeCodeDriver.prototype, 'postLaunch').mockImplementation(function (this: ClaudeCodeDriver, ...args) {
-        const p = origClaudePostLaunch.apply(this, args);
-        pendingPostLaunches.push(p);
-        return p;
-      }),
-      vi.spyOn(CodexDriver.prototype, 'postLaunch').mockImplementation(function (this: CodexDriver, ...args) {
-        const p = origCodexPostLaunch.apply(this, args);
-        pendingPostLaunches.push(p);
-        return p;
-      }),
-    );
+    launches = trackProcessLaunchWork();
     stateDir = mkdtempSync(join(tmpdir(), 'imcodes-shell-hist-'));
     vi.stubEnv('IMCODES_HOME', stateDir);
   });
@@ -200,7 +183,7 @@ describe('shell history isolation & prompt-injection guard', () => {
   afterEach(async () => {
     // Allow any in-flight real postLaunch poll (Claude '❯' or Codex '›') to observe an idle prompt immediately on teardown.
     tmuxMocks.capturePane.mockResolvedValue(['› ', '❯ ']);
-    await Promise.allSettled(pendingPostLaunches.splice(0));
+    await launches.drain();
     const sessionNames = new Set<string>([
       'deck_proj_sh1',
       'deck_switch_proj_w1',
@@ -212,11 +195,10 @@ describe('shell history isolation & prompt-injection guard', () => {
       stopCodexWatching(name);
       stopOpenCodeWatching(name);
     }
-    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-    await new Promise((resolve) => setImmediate(resolve));
-    while (postLaunchSpies.length > 0) postLaunchSpies.pop()!.mockRestore();
+    await drainSessionTestPersistence();
+    launches.restore();
     vi.unstubAllEnvs();
-    rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(stateDir, { recursive: true, force: true });
   });
 
   it('resolves distinct, path-confined HISTFILE paths only for POSIX shell sessions and shares resolveShellBin with ShellDriver', () => {
@@ -525,6 +507,7 @@ describe('shell history isolation & prompt-injection guard', () => {
       expect(commandHandlerMocks.prepareProcessSessionPrivateWriter).toHaveBeenCalledWith('deck_cc_to_codex_w1');
       expect(commandHandlerMocks.privateWrite).toHaveBeenCalledWith('HANDOFF_PACK_CONTENT');
       expect(identityResolverMock.resolveEffectiveIdentityPrompt).toHaveBeenCalled();
+      expect(storeMocks.records.get('deck_cc_to_codex_w1')?.crossVendorHandoff?.pending).toBeUndefined();
     }, { timeout: 3000 });
   });
 

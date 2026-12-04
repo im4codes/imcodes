@@ -15,6 +15,7 @@ import { getTransportRuntime, launchTransportSession, stopTransportRuntimeSessio
 import { rebuildSubSessions } from '../../src/daemon/subsession-manager.js';
 import { AGY_NATIVE_START_NOT_ATTEMPTED, AGY_NATIVE_SESSION_STATE, AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { writeAgyNativeChildFixture } from '../helpers/agy-native-child.js';
+import { drainSessionTestPersistence } from '../helpers/session-test-persistence.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 
 vi.mock('../../src/agent/provider-registry.js', () => ({
@@ -48,10 +49,12 @@ beforeEach(async () => {
   vi.spyOn(provider, 'listModels').mockResolvedValue({ models: [] });
 }, 30_000);
 afterEach(async () => {
-  await Promise.all(names.map((name) => stopTransportRuntimeSession(name).catch(() => {})));
-  await provider?.disconnect(); vi.restoreAllMocks(); await store.flushStore().catch(() => {}); await store.waitForSessionStoreSnapshotForTests();
+  const launchedNames = new Set([...names, ...store.listSessions().map(({ name }) => name)]);
+  await Promise.all([...launchedNames].map((name) => stopTransportRuntimeSession(name).catch(() => {})));
+  await provider?.disconnect(); vi.restoreAllMocks(); await store.flushStore().catch(() => {});
+  await drainSessionTestPersistence();
   resetTransportQueueStoreForTests(); store.resetSessionStoreAuthorityForTests(); vi.unstubAllEnvs();
-  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  rmSync(home, { recursive: true, force: true });
 }, 30_000);
 describe('AG manager start ownership (real runtime, SQLite and SDK child)', () => {
   it.each(names)('first send for %s', async name => {

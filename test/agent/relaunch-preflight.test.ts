@@ -80,16 +80,21 @@ describe('Windows ConPTY preflight before session teardown', () => {
   const tempDirs: string[] = [];
   let origPath: string | undefined;
   let origPathExt: string | undefined;
+  let launches: ReturnType<typeof import('../helpers/process-launch-work.js').trackProcessLaunchWork>;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     origPath = process.env.PATH;
     origPathExt = process.env.PATHEXT;
     homeDirRef.dir = mkdtempSync(join(tmpdir(), 'imcodes-relaunch-home-'));
     tempDirs.push(homeDirRef.dir);
+    vi.stubEnv('IMCODES_HOME', homeDirRef.dir);
     vi.clearAllMocks();
+    const { trackProcessLaunchWork } = await import('../helpers/process-launch-work.js');
+    launches = trackProcessLaunchWork({ skipPromptPolling: true });
   });
 
   afterEach(async () => {
+    await launches.drain();
     resolveIdentityHook.fn = null;
     const { invalidateCache } = await import('../../src/daemon/cc-presets.js');
     invalidateCache();
@@ -97,6 +102,13 @@ describe('Windows ConPTY preflight before session teardown', () => {
     for (const name of conptyListSessions()) {
       await conptyKillSession(name).catch(() => {});
     }
+    const { drainSessionTestPersistence } = await import('../helpers/session-test-persistence.js');
+    await drainSessionTestPersistence();
+    const { resetSessionStoreAuthorityForTests } = await import('../../src/store/session-store.js');
+    resetSessionStoreAuthorityForTests();
+    launches.restore();
+    homeDirRef.dir = '';
+    vi.unstubAllEnvs();
     if (origPath === undefined) delete process.env.PATH;
     else process.env.PATH = origPath;
     if (origPathExt === undefined) delete process.env.PATHEXT;
@@ -172,7 +184,6 @@ describe('Windows ConPTY preflight before session teardown', () => {
     writeFileSync(claudeCmd, '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\probe\\cli.js" %*\r\n', 'utf8');
     process.env.PATH = binDir;
     process.env.PATHEXT = '.CMD';
-    process.env.IMCODES_HOME = homeDirRef.dir;
 
     const { invalidateCache, savePresets } = await import('../../src/daemon/cc-presets.js');
     invalidateCache();

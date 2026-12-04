@@ -148,39 +148,24 @@ vi.mock('../../src/agent/provider-registry.js', async (importOriginal) => {
 
 import { DEFAULT_CODEX_SESSION_MODEL } from '../../src/shared/models/options.js';
 
-import { ClaudeCodeDriver } from '../../src/agent/drivers/claude-code.js';
-import { CodexDriver } from '../../src/agent/drivers/codex.js';
 import { launchSession, relaunchSessionWithSettings } from '../../src/agent/session-manager.js';
 import { CodexUnsupportedPresetProtocolError, getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
 import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
 import { stopWatching as stopJsonlWatching } from '../../src/daemon/jsonl-watcher.js';
 import { stopWatching as stopOpenCodeWatching } from '../../src/daemon/opencode-watcher.js';
-import { waitForSessionStoreSnapshotForTests } from '../../src/store/session-store.js';
+import { trackProcessLaunchWork } from '../helpers/process-launch-work.js';
+import { drainSessionTestPersistence } from '../helpers/session-test-persistence.js';
 
 describe('process-mode claude-code & codex preset/model relaunch', () => {
   let stateDir: string;
-  const pendingPostLaunches: Array<Promise<unknown>> = [];
-  const postLaunchSpies: Array<{ mockRestore: () => void }> = [];
+  let launches: ReturnType<typeof trackProcessLaunchWork>;
 
   beforeEach(async () => {
     vi.clearAllMocks();
     codexSdkMockState.createdConfigs.length = 0;
-    pendingPostLaunches.length = 0;
     storeMocks.records.clear();
     tmuxMocks.sessionExists.mockResolvedValue(false);
-    // Stub postLaunch (unasserted in preset tests) so real Claude/Codex 18s/15s capturePane poll timers never linger across teardown.
-    postLaunchSpies.push(
-      vi.spyOn(ClaudeCodeDriver.prototype, 'postLaunch').mockImplementation(() => {
-        const p = Promise.resolve();
-        pendingPostLaunches.push(p);
-        return p;
-      }),
-      vi.spyOn(CodexDriver.prototype, 'postLaunch').mockImplementation(() => {
-        const p = Promise.resolve();
-        pendingPostLaunches.push(p);
-        return p;
-      }),
-    );
+    launches = trackProcessLaunchWork({ skipPromptPolling: true });
     stateDir = mkdtempSync(join(tmpdir(), 'imcodes-proc-preset-'));
     vi.stubEnv('IMCODES_HOME', stateDir);
     invalidateCache();
@@ -200,7 +185,7 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
   });
 
   afterEach(async () => {
-    await Promise.allSettled(pendingPostLaunches.splice(0));
+    await launches.drain();
     const sessionNames = new Set<string>([
       'deck_proc_cc_brain',
       'deck_proc_codex_brain',
@@ -211,12 +196,11 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       stopCodexWatching(name);
       stopOpenCodeWatching(name);
     }
-    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-    await new Promise((resolve) => setImmediate(resolve));
-    while (postLaunchSpies.length > 0) postLaunchSpies.pop()!.mockRestore();
+    await drainSessionTestPersistence();
+    launches.restore();
     invalidateCache();
     vi.unstubAllEnvs();
-    rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(stateDir, { recursive: true, force: true });
   });
 
   it('claude-code process applies preset default m1, updates launch args/env/watcher cache for m2, and clears preset env/cache while keeping ccSessionId', async () => {
