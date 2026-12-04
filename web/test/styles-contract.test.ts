@@ -1180,8 +1180,9 @@ describe('styles.css regression contracts', () => {
     const menuNameRule = css.match(/\.mobile-server-menu-name\s*\{[^}]*\}/);
     expect(menuNameRule).not.toBeNull();
     expect(menuNameRule![0]).toMatch(/flex:\s*1\s+1\s+auto/);
-    expect(menuNameRule![0]).toMatch(/text-overflow:\s*ellipsis/);
-    expect(menuNameRule![0]).toMatch(/white-space:\s*nowrap/);
+    expect(menuNameRule![0]).toMatch(/min-width:\s*0/);
+    expect(menuNameRule![0]).toMatch(/white-space:\s*normal/);
+    expect(menuNameRule![0]).toMatch(/overflow-wrap:\s*anywhere/);
 
     expect(bodyRule![0]).toMatch(/grid-auto-rows:\s*max-content/);
     expect(bodyRule![0]).toMatch(/align-content:\s*start/);

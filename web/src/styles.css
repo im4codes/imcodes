@@ -6038,7 +6038,7 @@ html.native-ios-mac .chat-dl-btn {
 .mobile-server-menu-body::-webkit-scrollbar-thumb { background: rgba(125, 211, 252, 0.28); border-radius: 999px; }
 .mobile-server-menu-item { display: flex; align-items: center; gap: 7px; grid-column: 1 / -1; width: 100%; min-width: 0; padding: 10px 14px; background: none; border: none; color: #cbd5e1; font-size: 13px; font-family: inherit; text-align: left; cursor: pointer; }
 .mobile-server-menu-server { grid-column: auto; padding-inline: 6px; gap: 5px; }
-.mobile-server-menu-name { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mobile-server-menu-name { min-width: 0; flex: 1 1 auto; white-space: normal; overflow-wrap: anywhere; }
 .mobile-server-menu-item > .share-state-indicator { margin-left: auto; flex: 0 0 auto; }
 .mobile-server-menu-item:hover, .mobile-server-menu-item:active { background: #334155; }
 .mobile-server-menu-item.active { color: #93c5fd; background: #1d4ed820; }

@@ -309,10 +309,12 @@ describe('Chromium responsive layout and interaction verification', () => {
       mkdirSync(artifactDir, { recursive: true });
     }
 
-    // 60 servers (30 owned + 30 shared with mix of pinned, active, Chinese/English names)
+    const similarNames = ['vm-101', 'vm-102', 'vm-103', 'vm-104'];
+    const longName = '共享设备测试超长名称' + 'unbrokenlabel'.repeat(4);
+    // 60 servers with the shared target in the fourth row of the mobile grid.
     const ownedList = Array.from({ length: 30 }, (_, i) => ({
       id: `dev-${i}`,
-      name: i % 2 === 0 ? `测试开发服务器-${i}-长名测试` : `Server-Dev-${i}`,
+      name: similarNames[i] ?? (i === 4 ? longName : `Server-Dev-${i}`),
       status: 'online',
       lastHeartbeatAt: Date.now(),
       createdAt: 1000 + i,
@@ -321,11 +323,11 @@ describe('Chromium responsive layout and interaction verification', () => {
     const sharedGrants: SharedEntrySummary[] = Array.from({ length: 30 }, (_, i) => ({
       id: `grant-${i}`,
       serverId: `shared-node-${i}`,
-      serverName: i === 0 ? '共享远程机器-非常长的中文服务器名称' : `Shared-Remote-${i}`,
+      serverName: ['vm-124-pub', '124'][i] ?? `Shared-Remote-${i}`,
       role: 'participant',
       status: 'active',
       target: { kind: 'server', serverId: `shared-node-${i}` },
-      targetLabel: `Shared-Remote-${i}`,
+      targetLabel: ['vm-124-pub', '124'][i] ?? `Shared-Remote-${i}`,
     }));
 
     const restrictedGrants: SharedEntrySummary[] = [
@@ -357,6 +359,7 @@ describe('Chromium responsive layout and interaction verification', () => {
           import { MobileSharedEntriesMenu } from './src/components/MobileSharedEntriesMenu.js';
           import { SharedEntriesPanel } from './src/components/SharedEntriesPanel.js';
           import { SharedStateIndicator } from './src/components/SharedStateIndicator.js';
+          import { PushStatusBadge } from './src/components/PushStatusBadge.js';
           import { projectUnifiedServerList, filterRestrictedSharedEntries } from './src/unified-server-projection.js';
 
           window.__appLog = [];
@@ -406,7 +409,8 @@ describe('Chromium responsive layout and interaction verification', () => {
             const [serverCtxMenu, setServerCtxMenu] = useState(null);
 
             const ownedIds = new Set(servers.map(s => s.id));
-            const unified = projectUnifiedServerList(servers, sharedGrants, ownedIds, ['dev-0']);
+            const order = [...servers.slice(0, 10).map(s => s.id), 'shared-node-1', 'shared-node-0'];
+            const unified = projectUnifiedServerList(servers, sharedGrants, ownedIds, order);
             const restricted = filterRestrictedSharedEntries(restrictedGrants);
 
             return h('div', { class: 'layout-mobile' },
@@ -464,7 +468,10 @@ describe('Chromium responsive layout and interaction verification', () => {
                       },
                         h('span', { class: 'mobile-server-menu-dot mobile-server-menu-dot-' + presence, style: { color: color } }, symbol),
                         h('span', { class: 'mobile-server-menu-name' }, s.name),
-                        s.isSharedIn && h(SharedStateIndicator, { variant: 'shared-in', iconOnly: true })
+                        s.isSharedIn
+                          ? h(SharedStateIndicator, { variant: 'shared-in', iconOnly: true })
+                          : h(PushStatusBadge, { enabled: s.id === 'dev-0', variant: 'inline' }),
+                        s.id === 'dev-4' && h(SharedStateIndicator, { variant: 'shared-out', state: { outgoing: true }, iconOnly: true })
                       );
                     }),
                     restricted.length > 0 && h(MobileSharedEntriesMenu, {
@@ -561,13 +568,36 @@ describe('Chromium responsive layout and interaction verification', () => {
             const cols = getComputedStyle(el).gridTemplateColumns.split(' ').length;
             return {
               columns: cols,
+              horizontalOverflow: el.scrollWidth - el.clientWidth,
               scrollHeight: el.scrollHeight,
               clientHeight: el.clientHeight,
               hasScroll: el.scrollHeight > el.clientHeight,
             };
           });
           expect(bodyMetrics.columns).toBe(3);
+          expect(bodyMetrics.horizontalOverflow).toBeLessThanOrEqual(1);
           expect(bodyMetrics.hasScroll).toBe(true);
+
+          const visibleNames = [...similarNames, longName, '124', 'vm-124-pub'];
+          const nameMetrics = await page.locator('.mobile-server-menu-name').evaluateAll((labels, names) =>
+            labels.flatMap((label) => {
+              const name = label.textContent ?? '';
+              if (!names.includes(name)) return [];
+              return [{
+                name,
+                horizontalOverflow: label.scrollWidth - label.clientWidth,
+                verticalOverflow: label.scrollHeight - label.clientHeight,
+              }];
+            }), visibleNames);
+          expect(nameMetrics.map(({ name }) => name)).toEqual(visibleNames);
+          expect(nameMetrics.filter(({ horizontalOverflow, verticalOverflow }) =>
+            horizontalOverflow > 1 || verticalOverflow > 1)).toEqual([]);
+          expect(await page.locator('.mobile-server-menu-server.active .mobile-server-menu-name').textContent())
+            .toBe('vm-101');
+          const longButton = page.locator('.mobile-server-menu-server[data-server-id="dev-4"]');
+          expect(await longButton.locator('.mobile-server-menu-dot').isVisible()).toBe(true);
+          expect(await longButton.locator('.server-icon-push-badge-inline.is-muted').isVisible()).toBe(true);
+          expect(await longButton.locator('.share-state-indicator-shared-out').isVisible()).toBe(true);
 
           // 3. Fixed language footer must be visible and at bottom
           const footerBox = await page.locator('.mobile-server-menu-language').boundingBox();
@@ -621,9 +651,12 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(scrollPos).toBeGreaterThan(0);
 
           // 5. Interactive tap on shared server button executes production onOpenSharedEntry callback
-          const sharedBtn = page.locator('.mobile-server-menu-server[data-shared-in="true"]').first();
-          expect(await sharedBtn.isVisible()).toBe(true);
+          const sharedBtn = page.locator('.mobile-server-menu-server').filter({
+            has: page.getByText('vm-124-pub', { exact: true }),
+          });
+          expect(await sharedBtn.locator('.share-state-indicator-shared-in').isVisible()).toBe(true);
           await sharedBtn.tap({ timeout: 2000 });
+          await page.getByText('124', { exact: true }).tap({ timeout: 2000 });
 
           // 6. Interactive tap on language switcher executes real Preact state change
           const langBtn = page.locator('#lang-btn');
@@ -647,7 +680,8 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(logs.some((l: any) => l.action === 'click-home')).toBe(true);
           expect(logs.some((l: any) => l.action === 'click-change-server')).toBe(true);
           expect(logs.some((l: any) => l.action === 'click-ai-desk')).toBe(true);
-          expect(logs.some((l: any) => l.action === 'open-shared-entry')).toBe(true);
+          expect(logs.filter((log: { action: string }) => log.action === 'open-shared-entry')
+            .map((log: { payload: SharedEntrySummary }) => log.payload.id)).toEqual(['grant-0', 'grant-1']);
           expect(logs.some((l: any) => l.action === 'change-lang' && l.payload === '中文')).toBe(true);
           expect(logs.some((l: any) => l.action === 'open-owned-contextmenu')).toBe(true);
           expect(logs.some((l: any) => l.action === 'suppressed-shared-contextmenu')).toBe(true);
