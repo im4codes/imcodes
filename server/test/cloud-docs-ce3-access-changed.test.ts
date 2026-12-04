@@ -280,7 +280,7 @@ function createCe3TestDb() {
           const row = editorSessions.get(`${docId}:${sessionKey}:${sessionId}`);
           return (row ? { ...row } : null) as unknown as T | null;
         }
-        if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+        if (s.includes('FROM cloud_doc_rollout_state')) {
           return { wopi_db_locks_ready: true } as unknown as T;
         }
         if (s.startsWith('UPDATE cloud_docs SET storage_key = $1')) {

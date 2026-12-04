@@ -232,7 +232,7 @@ function createSkillIndexTestDb() {
       const s = sql.replace(/\s+/g, ' ').trim();
       queryLog.push(s);
 
-      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+      if (s.includes('FROM cloud_doc_rollout_state')) {
         return { wopi_db_locks_ready: true } as unknown as T;
       }
       if (s.includes('FROM users WHERE id = $1')) {

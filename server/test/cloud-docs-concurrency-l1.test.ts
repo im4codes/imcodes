@@ -11,7 +11,7 @@ import {
   setupWebSocketUpgrade,
 } from '../src/index.js';
 import type { Database } from '../src/db/client.js';
-import type { Env } from '../src/env.js';
+import { loadEnv, type Env } from '../src/env.js';
 import { LocalCloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import type { CloudDocRow, CloudDocShareRow } from '../src/db/cloud-docs.js';
@@ -195,7 +195,7 @@ function createConcurrencyTestDb() {
         const row = wopiLocks.get(fileId);
         return (row ? { ...row } : null) as unknown as T | null;
       }
-      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+      if (s.includes('FROM cloud_doc_rollout_state')) {
         return { wopi_db_locks_ready: wopiDbLocksReady } as unknown as T;
       }
       if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND session_key = $2 AND session_id = $3')) {
@@ -385,6 +385,7 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
     globalTaskHub.setServerDocAccessVerifier(null);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -406,6 +407,19 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
       ...overrides,
     } as unknown as Env;
   }
+
+  it.each([
+    [undefined, 'true'],
+    ['   ', 'true'],
+    [' false ', 'false'],
+    ['0', '0'],
+    [' TRUE ', 'TRUE'],
+  ])('loads the AI writes flag %s as %s', (value, expected) => {
+    vi.stubEnv('DATABASE_URL', 'postgres://localhost/unused');
+    vi.stubEnv('JWT_SIGNING_KEY', JWT_KEY);
+    vi.stubEnv('CLOUD_DOC_AI_WRITES_ENABLED', value);
+    expect(loadEnv().CLOUD_DOC_AI_WRITES_ENABLED).toBe(expected);
+  });
 
   it('P0-1/P0-2 HTTP gate: rejects validateAfter=false, preserves old version/storage_key on validate failure, and blocks ALL persistent routes in Stage-A', async () => {
     const mem = createConcurrencyTestDb();
@@ -437,6 +451,7 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
       body: JSON.stringify({ ops: [{ command: 'add', parent: '/body', type: 'paragraph', props: { text: 'a' } }] }),
     });
     expect(stageAOps.status).toBe(503);
+    expect(await stageAOps.json()).toEqual({ error: CLOUD_DOC_ERROR_CODES.AI_WRITES_DRAINING });
 
     const stageAContent = await app.request('/api/cloud-docs/cdoc_gate/content', {
       method: 'PUT',
@@ -464,12 +479,16 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
     // Enable Stage-B DB locks, disable AI env flag -> /ops still 503 while PUT /file succeeds!
     mem.setWopiDbLocksReady(true);
     const noAiApp = buildApp(makeEnv(mem.db, { OFFICE_ENGINE: 'none', CLOUD_DOC_AI_WRITES_ENABLED: 'false' }), { cloudDocStorage: storage });
-    const aiDisabledOps = await noAiApp.request('/api/cloud-docs/cdoc_gate/ops', {
-      method: 'POST',
-      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ops: [{ command: 'add', parent: '/body', type: 'paragraph', props: { text: 'b' } }] }),
-    });
-    expect(aiDisabledOps.status).toBe(503);
+    for (const flag of ['false', ' FALSE ', '0']) {
+      const disabledApp = buildApp(makeEnv(mem.db, { OFFICE_ENGINE: 'none', CLOUD_DOC_AI_WRITES_ENABLED: flag }), { cloudDocStorage: storage });
+      const response = await disabledApp.request('/api/cloud-docs/cdoc_gate/ops', {
+        method: 'POST',
+        headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ops: [{ command: 'add', parent: '/body', type: 'paragraph', props: { text: 'b' } }] }),
+      });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: CLOUD_DOC_ERROR_CODES.AI_WRITES_DRAINING });
+    }
 
     const f2 = new FormData();
     f2.append('file', new Blob([initialBytes]), 'Gate.docx');
@@ -480,6 +499,13 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
     });
     expect(okManualFile.status).toBe(200);
     expect(mem.docs.get('cdoc_gate')!.doc_version).toBe(2);
+    const okManualContent = await noAiApp.request('/api/cloud-docs/cdoc_gate/content', {
+      method: 'PUT',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: 'manual edit' }),
+    });
+    expect(okManualContent.status).toBe(200);
+    expect(mem.docs.get('cdoc_gate')!.doc_version).toBe(3);
 
     // Reject validateAfter: false on REST /ops
     const rejectSkipValidate = await app.request('/api/cloud-docs/cdoc_gate/ops', {

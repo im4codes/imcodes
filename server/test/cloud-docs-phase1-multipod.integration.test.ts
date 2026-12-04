@@ -19,6 +19,7 @@ import {
   deleteCloudDocFolderTree,
   deleteCloudDocRecord,
   insertCloudDoc,
+  isCloudDocWopiDbLocksReady,
   setCloudDocWopiDbLocksReady,
   upsertCloudDocShare,
 } from '../src/db/cloud-docs.js';
@@ -224,6 +225,67 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       ...overrides,
     } as unknown as Env;
   }
+
+  it('admits default ops on the migration seed and honors an explicit database rollback across pods', async () => {
+    const docId = 'cdoc_default_rollout';
+    const storageKey = buildCloudDocStorageKey('mp-owner', docId, 1);
+    const initialBytes = await buildBlankDocumentBytes('.docx');
+    const written = await storage.write(storageKey, initialBytes);
+    await insertCloudDoc(adminDb, {
+      id: docId,
+      userId: 'mp-owner',
+      folderId: null,
+      name: 'Default rollout.docx',
+      ext: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      sizeBytes: written.sizeBytes,
+      contentSha256: written.sha256,
+      storageKey,
+    });
+
+    // Reproduce migration 124's initial row in the shared integration DB.
+    await setCloudDocWopiDbLocksReady(adminDb, false, 0);
+    expect(await isCloudDocWopiDbLocksReady(dbA)).toBe(true);
+
+    const officeCli = path.join(tmpDir, 'officecli-success.sh');
+    fs.writeFileSync(officeCli, [
+      '#!/usr/bin/env sh',
+      'if [ "$1" = "batch" ]; then cat >/dev/null; echo \'{"success":true,"data":{"summary":{"succeeded":1}}}\'; exit 0; fi',
+      'if [ "$1" = "validate" ]; then echo \'{"success":true,"data":{"count":0}}\'; exit 0; fi',
+      'exit 1',
+    ].join('\n'), { mode: 0o755 });
+    process.env.OFFICECLI_BIN = officeCli;
+
+    const postOps = (db: Database, flag: string | undefined) => {
+      const env = makeEnv(db, { OFFICE_ENGINE: 'none', ONLYOFFICE_ENABLED: 'false' });
+      if (flag === undefined) delete env.CLOUD_DOC_AI_WRITES_ENABLED;
+      else env.CLOUD_DOC_AI_WRITES_ENABLED = flag;
+      const app = buildApp(env, { cloudDocStorage: storage });
+      return app.request(`/api/cloud-docs/${docId}/ops`, {
+        method: 'POST',
+        headers: { ...bearer('mp-owner'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ops: [{ command: 'add', parent: '/body', type: 'paragraph', props: { text: 'new paragraph' } }] }),
+      });
+    };
+
+    let docVersion = 1;
+    for (const flag of [undefined, '   ', ' TRUE ', '1']) {
+      const response = await postOps(dbA, flag);
+      expect(response.status).toBe(200);
+      docVersion += 1;
+      expect(await response.json()).toMatchObject({
+        doc: { docVersion },
+        opsApplied: 1,
+        validation: { ok: true },
+      });
+    }
+
+    await setCloudDocWopiDbLocksReady(adminDb, false);
+    expect(await isCloudDocWopiDbLocksReady(dbB)).toBe(false);
+    const rolledBack = await postOps(dbB, undefined);
+    expect(rolledBack.status).toBe(503);
+    expect(await rolledBack.json()).toEqual({ error: CLOUD_DOC_ERROR_CODES.AI_WRITES_DRAINING });
+  });
 
   it('Stage-A/B drain across real PG pods + cross-pod FOR UPDATE lock + active ONLYOFFICE status=6/status=2 + WOPI lock fence + OFFICE_ENGINE=none', async () => {
     const docId = `cdoc_mp_${Date.now()}`;

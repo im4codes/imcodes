@@ -174,7 +174,7 @@ function createInMemoryMcpCloudDocsDb() {
 
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const s = sql.replace(/\s+/g, ' ').trim();
-      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+      if (s.includes('FROM cloud_doc_rollout_state')) {
         return { wopi_db_locks_ready: true } as unknown as T;
       }
       if (s.includes('WHERE id = $1 OR lower(username) = lower($1)')) {
@@ -718,6 +718,7 @@ describe('cloud docs MCP tools', () => {
     // Controlled node credentials are still rejected at the server boundary
     const ctrlDeps = createDaemonCloudDocsToolDeps({
       loadCredential: async () => ({ serverUrl: SERVER_URL, serverId: 'srv-ctrl', token: 'srv-ctrl-token' }),
+      loadSharedMachineAuthority: async () => null,
       fetchImpl: appFetchAdapter(),
     });
     expect(await ctrlDeps.runCli(['list'])).toMatchObject({

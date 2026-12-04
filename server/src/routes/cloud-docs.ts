@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import type { Env } from '../env.js';
+import { isCloudDocAiWritesEnabled, type Env } from '../env.js';
 import { authFailureResponse, resolveAuthOutcome } from '../security/authorization.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
@@ -1723,7 +1723,7 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
 
       const now = Date.now();
       const rolloutReady = await isCloudDocWopiDbLocksReady(tx);
-      const aiEnvDisabled = params.enforceAiRolloutGate === true && c.env.CLOUD_DOC_AI_WRITES_ENABLED !== 'true';
+      const aiEnvDisabled = params.enforceAiRolloutGate === true && !isCloudDocAiWritesEnabled(c.env);
       if (!rolloutReady || aiEnvDisabled) {
         return { ok: false, response: c.json({ error: CLOUD_DOC_ERROR_CODES.AI_WRITES_DRAINING }, 503) };
       }
@@ -4612,7 +4612,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
     const envelope = parsed.data;
     const rolloutReadyPre = await isCloudDocWopiDbLocksReady(c.env.DB);
-    if (!rolloutReadyPre || c.env.CLOUD_DOC_AI_WRITES_ENABLED !== 'true') {
+    if (!rolloutReadyPre || !isCloudDocAiWritesEnabled(c.env)) {
       return c.json({ error: CLOUD_DOC_ERROR_CODES.AI_WRITES_DRAINING }, 503);
     }
 

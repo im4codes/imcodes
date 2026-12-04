@@ -2532,10 +2532,12 @@ export async function listCommonCloudSkillDocsIndex(
 // ── Concurrency Fence, Rollout State, Editor Sessions, DB WOPI Locks & Live Sockets ──
 
 export async function isCloudDocWopiDbLocksReady(db: Database): Promise<boolean> {
-  const row = await db.queryOne<{ wopi_db_locks_ready: boolean }>(
-    `SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state WHERE id = 1`,
+  const row = await db.queryOne<{ wopi_db_locks_ready: boolean; updated_at: number | string }>(
+    `SELECT wopi_db_locks_ready, updated_at FROM cloud_doc_rollout_state WHERE id = 1`,
   );
-  return row?.wopi_db_locks_ready === true;
+  // Migration 124 uses zero for the untouched rollout row. A recorded rollback keeps draining.
+  return row?.wopi_db_locks_ready === true
+    || (row?.wopi_db_locks_ready === false && (row.updated_at === 0 || row.updated_at === '0'));
 }
 
 export async function setCloudDocWopiDbLocksReady(

@@ -70,8 +70,8 @@ function createDocBuilderTestDb() {
     },
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const s = sql.replace(/\s+/g, ' ').trim();
-      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
-        return { wopi_db_locks_ready: true } as unknown as T;
+      if (s.includes('FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: false, updated_at: '0' } as unknown as T;
       }
       if (s.includes('FROM users WHERE id = $1')) {
         const u = users.get(params[0] as string);

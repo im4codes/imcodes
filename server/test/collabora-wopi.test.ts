@@ -250,7 +250,7 @@ function createWopiTestDb() {
         }
         return null;
       }
-      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+      if (s.includes('FROM cloud_doc_rollout_state')) {
         return { wopi_db_locks_ready: wopiDbLocksReady } as unknown as T;
       }
       if (s.includes('FROM onlyoffice_rooms WHERE server_id = $1 AND path = $2')) {

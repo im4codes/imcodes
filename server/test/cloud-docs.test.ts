@@ -509,8 +509,8 @@ function createInMemoryCloudDocsDb() {
         return null;
       }
 
-      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
-        return { wopi_db_locks_ready: true } as unknown as T;
+      if (s.includes('FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: false, updated_at: '0' } as unknown as T;
       }
 
       if (s.startsWith('INSERT INTO cloud_docs')) {

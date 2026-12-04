@@ -67,7 +67,7 @@ export interface EnvConfig {
   S3_SECRET_ACCESS_KEY?: string;
   S3_FORCE_PATH_STYLE?: string;
   S3_ADDRESSING_STYLE?: string;
-  /** Two-stage legacy lock rollout flag: must be 'true' (with wopi_db_locks_ready=true) before AI /ops writes activate. */
+  /** AI /ops writes default to enabled when WOPI DB locks are ready. 'false' or '0' disables /ops. */
   CLOUD_DOC_AI_WRITES_ENABLED?: string;
   /**
    * Controlled-node target-group rollout control (defaults to `'true'` when unset):
@@ -410,6 +410,7 @@ export function loadEnv(): EnvConfig {
     IMCODES_ENTERPRISE_SERVER_ENTRY: process.env.IMCODES_ENTERPRISE_SERVER_ENTRY,
     IMCODES_ENTERPRISE_MIGRATIONS_DIR: process.env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
     IMCODES_AUTO_MIGRATE: process.env.IMCODES_AUTO_MIGRATE,
+    CLOUD_DOC_AI_WRITES_ENABLED: process.env.CLOUD_DOC_AI_WRITES_ENABLED?.trim() || 'true',
     CONTROLLED_NODE_TARGET_GROUP_ENABLED: process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED?.trim() || 'true',
     SSH_ALIAS_ENDPOINTS_JSON: process.env.SSH_ALIAS_ENDPOINTS_JSON,
     NODE_ENV: process.env.NODE_ENV,
@@ -423,6 +424,11 @@ export function loadEnv(): EnvConfig {
 export function isAutoMigrateEnabled(env: Partial<EnvConfig>): boolean {
   const raw = env.IMCODES_AUTO_MIGRATE?.trim().toLowerCase();
   return raw !== 'false' && raw !== '0';
+}
+
+export function isCloudDocAiWritesEnabled(env: Pick<EnvConfig, 'CLOUD_DOC_AI_WRITES_ENABLED'>): boolean {
+  const flag = env.CLOUD_DOC_AI_WRITES_ENABLED?.trim().toLowerCase();
+  return flag !== 'false' && flag !== '0';
 }
 
 /**
