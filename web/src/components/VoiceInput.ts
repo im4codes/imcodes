@@ -786,6 +786,7 @@ let _remoteGesturePrimeEpoch = 0;
 let _pendingRemoteStopAbort: (() => void) | null = null;
 let _pendingFinalizeAbort: (() => void) | null = null;
 let _pendingFinalizePromise: Promise<void> | null = null;
+let _pendingLocalHandoff: { promise: Promise<boolean>; cancel: () => void } | null = null;
 let _lastObservedAuthScope: VoiceHotwordsScopeSnapshot = getVoiceHotwordsScopeSnapshot();
 
 function cancelPendingDeferredRemotePrime(): void {
@@ -794,6 +795,7 @@ function cancelPendingDeferredRemotePrime(): void {
 }
 
 function invalidateVoiceSessionsOnAuthScopeChange(): void {
+  _pendingLocalHandoff?.cancel();
   _primedOutcome = null;
   _listening = false;
   cancelPendingDeferredRemotePrime();
@@ -1403,6 +1405,8 @@ function retireOwner(
     owner.onListeningChange?.(false);
   }
   owner.retired = true;
+  owner.resolvePreReadyWait?.();
+  owner.resolvePreReadyWait = undefined;
   owner.onResult = null;
   owner.onListeningChange = null;
   owner.onError = null;
@@ -2978,16 +2982,15 @@ export function cancelWebGesturePrime(): void {
   }
 }
 
-async function awaitPendingStopDrain(): Promise<void> {
-  while (_pendingStop) {
+async function awaitPendingStopDrain(signal?: AbortSignal): Promise<void> {
+  while (_pendingStop && !signal?.aborted) {
     const pending = _pendingStop;
     const maxWaitMs = _pendingStopMaxWaitMs;
     try {
       await withTimeout(pending, maxWaitMs, 'Previous voice stop timed out');
     } catch {
-      if (_pendingStop === pending) {
-        _pendingStop = null;
-      }
+      if (signal?.aborted || _pendingStop !== pending) continue;
+      _pendingStop = null;
       if (_nativeSession) {
         _nativeSession.retired = true;
         void cleanupSessionListeners(_nativeSession).catch(() => {});
@@ -3504,16 +3507,17 @@ function beginPendingRemoteStop(
   }
   const micReleased = handle.micReleased ?? null;
   let abortedStop = abort;
+  let interruptStop!: () => void;
+  const interrupted = new Promise<void>((resolve) => { interruptStop = resolve; });
+  const work = (async () => {
+    await handle.stop(abort);
+    if (!abortedStop && owner.pendingPreReadyWait) await owner.pendingPreReadyWait;
+    if (!abortedStop && owner.pendingFallback) await owner.pendingFallback.promise;
+  })();
   let stopping!: Promise<void>;
-  stopping = handle.stop(abort)
-    .then(async () => {
-      if (!abortedStop && owner.pendingPreReadyWait) {
-        await owner.pendingPreReadyWait;
-      }
-      if (!abortedStop && owner.pendingFallback) {
-        await owner.pendingFallback.promise;
-      }
-    })
+  stopping = (abort
+    ? withTimeout(work, NATIVE_ABORT_DRAIN_MS, 'Remote voice abort timed out').catch(() => {})
+    : Promise.race([work, interrupted]))
     .finally(() => {
       if (_generation === generation) {
         _generation++;
@@ -3535,13 +3539,15 @@ function beginPendingRemoteStop(
       }
     });
   _pendingRemoteStopAbort = () => {
+    if (abortedStop) return;
     abortedStop = true;
     owner.pendingFallback?.abort();
     if (_generation === generation) {
       _generation++;
     }
     retireOwner(owner);
-    void handle.stop(true);
+    interruptStop();
+    void (async () => { await handle.stop(true); })().catch(() => {});
   };
   return stopping;
 }
@@ -3875,7 +3881,7 @@ export async function startListening(
         reason: string,
         bufferedPcm?: Int16Array,
       ): boolean => {
-        if (!isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+        if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
           return false;
         }
         const localAvail = isLocalAvailable();
@@ -3891,7 +3897,12 @@ export async function startListening(
         const hadNotified = Boolean(owner.notifiedListening);
         _listening = false;
         retireOwner(owner, false, hadNotified);
-        void startLocalListening(
+        const controller = new AbortController();
+        let finishCancellation!: () => void;
+        const cancelled = new Promise<false>((resolve) => {
+          finishCancellation = () => resolve(false);
+        });
+        const work = Promise.resolve().then(() => startLocalListening(
           onResult,
           onListeningChange,
           onError,
@@ -3904,7 +3915,25 @@ export async function startListening(
           false,
           preFallbackText,
           reason,
-        );
+          controller.signal,
+        ));
+        const handoff = {
+          promise: Promise.race([work, cancelled]),
+          cancel: () => {
+            if (_pendingLocalHandoff !== handoff) return;
+            _pendingLocalHandoff = null;
+            controller.abort();
+            finishCancellation();
+            if (hadNotified && !_activeOwner) onListeningChange?.(false);
+          },
+        };
+        _pendingLocalHandoff = handoff;
+        void handoff.promise.catch((err: unknown) => {
+          if (_pendingLocalHandoff !== handoff) return;
+          (onError ?? _onError)?.(err instanceof Error ? err.message : String(err));
+        }).finally(() => {
+          if (_pendingLocalHandoff === handoff) _pendingLocalHandoff = null;
+        });
         return true;
       };
       const initialStartPayload = buildRemoteStartPayload();
@@ -3981,7 +4010,8 @@ export async function startListening(
               || (generation === _generation && isOwnerCurrent(owner))
             ) {
               const isPermissionOrAuthErr = /permission_denied|not-allowed|auth_scope_changed/i.test(code);
-              const canMidHoldHandoff = !owner.normalStopRequested
+              const canMidHoldHandoff = captureStarted
+                && !owner.normalStopRequested
                 && !owner.retired
                 && isOwnerCurrent(owner)
                 && !isPermissionOrAuthErr
@@ -4306,7 +4336,9 @@ async function startLocalListening(
   interruptPendingStop = false,
   preFallbackText = '',
   fallbackReason = '',
+  handoffSignal?: AbortSignal,
 ): Promise<boolean> {
+  if (handoffSignal?.aborted) return false;
   const effectiveScope = sessionCtx?.scope ?? getVoiceHotwordsScopeSnapshot();
   if (!isVoiceHotwordsScopeValid(effectiveScope)) {
     cancelRemoteVoiceCapturePrime();
@@ -4339,7 +4371,12 @@ async function startLocalListening(
       if (interruptPendingStop) {
         interruptPendingWebStopSync();
       } else {
-        await _pendingStop;
+        if (handoffSignal) {
+          await awaitPendingStopDrain(handoffSignal);
+        } else {
+          await _pendingStop;
+        }
+        if (handoffSignal?.aborted) return false;
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
           if (alreadyNotifiedListening) {
             _listening = false;
@@ -4370,6 +4407,7 @@ async function startLocalListening(
       && (_webSession.accountKey !== effectiveScope.accountKey || _webSession.scopeEpoch !== effectiveScope.epoch)
     ) {
       await stopWebListening(true);
+      if (handoffSignal?.aborted) return false;
       if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
         if (alreadyNotifiedListening) {
           _listening = false;
@@ -4419,7 +4457,8 @@ async function startLocalListening(
   }
 
   if (_pendingStop) {
-    await awaitPendingStopDrain();
+    await awaitPendingStopDrain(handoffSignal);
+    if (handoffSignal?.aborted) return false;
     if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
       cancelRemoteVoiceCapturePrime();
       if (alreadyNotifiedListening) {
@@ -4477,6 +4516,7 @@ async function startLocalListening(
         mismatchStartPromise,
         !preCheckAdoptable.stopStarted,
       );
+      if (handoffSignal?.aborted) return false;
       if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
         if (alreadyNotifiedListening) {
           _listening = false;
@@ -4595,11 +4635,13 @@ async function startLocalListening(
 }
 
 export async function stopListening(options?: StopListeningOptions): Promise<void> {
-  const abort = options?.abort === true;
+  const pendingLocalHandoff = _pendingLocalHandoff;
+  const abort = options?.abort === true || (pendingLocalHandoff !== null && !_listening);
   const activePendingRemote = _pendingRemoteStart && !_pendingRemoteStart.aborted ? _pendingRemoteStart : null;
-  if (abort || (!activePendingRemote && !_pendingFinalizePromise && !_pendingRemoteStop)) {
+  if (abort || pendingLocalHandoff || (!activePendingRemote && !_pendingFinalizePromise && !_pendingRemoteStop)) {
     _lastStopIntent = ++_intentSeq;
   }
+  pendingLocalHandoff?.cancel();
   setModelLoadingState(false);
   cancelPendingDeferredRemotePrime();
 
@@ -4674,7 +4716,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     return;
   }
 
-  if (!isAvailable()) return;
+  if (!isAvailable() && !abort) return;
 
   if (!isNative()) {
     if (abort) {

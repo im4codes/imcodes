@@ -4638,6 +4638,26 @@ html.native-ios-mac .chat-dl-btn {
   width: 100%;
   max-width: 100%;
   min-width: 0;
+  padding-inline: 32px;
+}
+.voice-hold-hud-close {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid rgb(148 163 184 / 32%);
+  border-radius: 50%;
+  background: rgb(15 23 42 / 70%);
+  color: #e2e8f0;
+  cursor: pointer;
+  font: inherit;
+  font-size: 20px;
+  line-height: 1;
+  pointer-events: auto;
 }
 .voice-hold-hud-service {
   display: inline-flex;

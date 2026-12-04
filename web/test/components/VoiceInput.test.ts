@@ -961,6 +961,96 @@ describe('mobile capture defenses', () => {
 });
 
 
+describe('remote voice fallback cleanup', () => {
+  async function mockRemoteCapture(stop = vi.fn(async (_abort?: boolean) => {})) {
+    const remote = await import('../../src/remote-voice-client.js');
+    const defaultState = remote.getRemoteVoiceState();
+    const provider = {
+      deviceId: 'remote-test', displayName: 'Test remote', model: 'test', modelLabel: 'Test',
+      ready: true, busy: false, shareScope: 'account' as const, isOwnDevice: false,
+    };
+    const state = vi.spyOn(remote, 'getRemoteVoiceState').mockReturnValue({
+      ...defaultState, primaryDeviceId: provider.deviceId, providers: [provider],
+    });
+    vi.spyOn(remote, 'primeRemoteVoiceCapture').mockImplementation(() => {});
+    vi.spyOn(remote, 'resolveRemoteVoiceRoute').mockResolvedValue({
+      route: 'remote', targetDeviceId: provider.deviceId, provider,
+    });
+    const capture = vi.spyOn(remote, 'startRemoteVoiceSession').mockImplementation(async (opts) => {
+      const handle = { stop };
+      opts.onCaptureStarted?.(handle);
+      return { ok: true, handle };
+    });
+    return { capture, useLocal: () => state.mockReturnValue(defaultState) };
+  }
+
+  it.each([false, true])('settles session_timeout handoff while a predecessor stop hangs (abort=%s)', async (abort) => {
+    vi.useFakeTimers();
+    const hungStop = deferred<void>();
+    try {
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      speechApi.stop.mockReturnValueOnce(hungStop.promise);
+      const previousStop = VoiceInput.stopListening();
+      const { capture, useLocal } = await mockRemoteCapture();
+      const listening = vi.fn();
+      await expect(VoiceInput.startListening(vi.fn(), listening)).resolves.toBe(true);
+      expect(listening).toHaveBeenLastCalledWith(true);
+
+      expect(capture.mock.calls[0]![0].onFallback?.('session_timeout')).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      let stopped = false;
+      void VoiceInput.stopListening(abort ? { abort: true } : undefined).then(() => { stopped = true; });
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_ABORT_DRAIN_MS);
+      expect(stopped).toBe(true);
+      expect(listening).toHaveBeenLastCalledWith(false);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+
+      useLocal();
+      const onFreshResult = vi.fn();
+      await expect(VoiceInput.startListening(onFreshResult)).resolves.toBe(true);
+      hungStop.resolve();
+      await previousStop;
+      await vi.advanceTimersByTimeAsync(0);
+      listeners.partialResults?.({ matches: ['fresh speech'], isFinal: false });
+      expect(onFreshResult).toHaveBeenCalledWith('fresh speech', false);
+      expect(VoiceInput.isListening()).toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+    } finally {
+      hungStop.resolve();
+      const cleanup = VoiceInput.stopListening({ abort: true });
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_ABORT_DRAIN_MS);
+      await cleanup;
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts an already-started remote stop even when the remote handle never settles', async () => {
+    const hung = deferred<void>();
+    const stop = vi.fn((_abort?: boolean) => hung.promise);
+    const { useLocal } = await mockRemoteCapture(stop);
+    try {
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      const draining = VoiceInput.stopListening();
+      expect(stop).toHaveBeenCalledWith(false);
+      const aborting = VoiceInput.stopListening({ abort: true });
+      const settled = vi.fn();
+      void draining.then(settled);
+      await waitFor(() => expect(settled).toHaveBeenCalledOnce(), { timeout: 300 });
+      await aborting;
+      expect(stop).toHaveBeenLastCalledWith(true);
+      expect(VoiceInput.isListening()).toBe(false);
+      useLocal();
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+    } finally {
+      hung.resolve();
+      await VoiceInput.stopListening({ abort: true });
+      vi.restoreAllMocks();
+    }
+  });
+});
+
 describe('Web Mobile final drain', () => {
   function browser(opts: { autoStart?: boolean } = {}) {
     const autoStart = opts.autoStart ?? true;

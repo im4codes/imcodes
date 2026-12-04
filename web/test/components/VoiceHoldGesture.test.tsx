@@ -133,7 +133,8 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../../src/api.js', () => ({
+vi.mock('../../src/api.js', async (importOriginal) => ({
+  ApiError: (await importOriginal<typeof import('../../src/api.js')>()).ApiError,
   uploadFile: vi.fn(),
   deleteAttachment: vi.fn().mockResolvedValue(undefined),
   fetchSessionSupervisorDefaults: vi.fn().mockResolvedValue(null),
@@ -1264,6 +1265,141 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(ws.sendSessionCommand).not.toHaveBeenCalled();
     expect(input.textContent).toBe('stuck stop speech');
     expect(document.querySelector('.voice-hold-hud')).toBeNull();
+  });
+
+  describe('recovering interrupted voice holds', () => {
+    afterEach(() => {
+      // Hidden/pagehide also suspend the shared upload lifecycle.
+      fireEvent(window, new Event('pageshow'));
+    });
+
+    function renderHold() {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) };
+      render(
+        <SessionControls ws={ws as never} activeSession={makeSession()} quickData={makeQuickData()}
+          sessions={[]} subSessions={[]} serverId="srv-1" />,
+      );
+      const input = document.querySelector<HTMLElement>('.controls-input')!;
+      return { input, send: ws.sendSessionCommand };
+    }
+
+    it.each(['send', 'edit'] as const)('rescues the draft when the %s drain never settles', async (outcome) => {
+      const { input, send } = renderHold();
+      const unfinished = Promise.withResolvers<boolean>();
+      if (outcome === 'edit') {
+        voiceMock.startListening.mockImplementationOnce((onResult, onListeningChange) => {
+          voiceMock.partialHandler = onResult;
+          onListeningChange?.(true);
+          return unfinished.promise;
+        });
+      } else {
+        voiceMock.stopListening.mockReturnValueOnce(unfinished.promise.then(() => {}));
+      }
+
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      const oldResult = voiceMock.partialHandler!;
+      oldResult('recover this');
+      if (outcome === 'edit') dispatchPointer(input, 'pointermove', 260);
+      dispatchPointer(input, 'pointerup', outcome === 'edit' ? 260 : 180);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('draining');
+
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(input.textContent).toBe('recover this');
+      expect(voiceMock.stopListening).toHaveBeenLastCalledWith({ abort: true });
+      expect(send).not.toHaveBeenCalled();
+      expect(document.querySelector('.mock-voice-overlay')).toBeNull();
+
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+      oldResult('stale result');
+      unfinished.resolve(true);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+      expect(input.textContent).toBe('recover this');
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('releases an orphaned drain on a new primary tap before its timeout', async () => {
+      const { input, send } = renderHold();
+      const firstStop = Promise.withResolvers<void>();
+      voiceMock.stopListening.mockReturnValueOnce(firstStop.promise);
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      voiceMock.partialHandler?.('first hold');
+      dispatchPointer(input, 'pointerup', 180);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+
+      dispatchPointer(input, 'pointerdown', 180, 500, 2);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(input.textContent).toBe('first hold');
+      expect(voiceMock.stopListening).toHaveBeenLastCalledWith({ abort: true });
+      await vi.advanceTimersByTimeAsync(240);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+      firstStop.reject(new Error('late stop failure'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['visibilitychange', 'recording'], ['pagehide', 'draining'], ['blur', 'draining'],
+      ['pointercancel', 'recording'], ['touchend', 'recording'], ['touchcancel', 'recording'],
+      ['close', 'recording'], ['close', 'draining'],
+    ] as const)('rescues recognized text on %s while %s', async (eventName, phase) => {
+      const { input, send } = renderHold();
+      const touchEnd = () => fireEvent(window, Object.assign(
+        new Event(eventName, { cancelable: true }), { touches: [] },
+      ));
+      if (eventName === 'touchend' || eventName === 'touchcancel') {
+        expect(touchEnd()).toBe(true);
+        expect(voiceMock.stopListening).not.toHaveBeenCalled();
+      }
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      voiceMock.partialHandler?.('keep my speech');
+      if (phase === 'draining') {
+        voiceMock.stopListening.mockReturnValueOnce(new Promise(() => {}));
+        dispatchPointer(input, 'pointerup', 180);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe(phase);
+
+      if (eventName === 'visibilitychange') {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        try { fireEvent(document, new Event(eventName)); } finally { visibility.mockRestore(); }
+      } else if (eventName === 'close') {
+        fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+      } else if (eventName === 'pointercancel') {
+        dispatchPointer(input, eventName, 180);
+      } else if (eventName === 'touchend' || eventName === 'touchcancel') {
+        touchEnd();
+      } else {
+        fireEvent(window, new Event(eventName));
+      }
+      await vi.advanceTimersByTimeAsync(32);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(input.textContent).toBe('keep my speech');
+      expect(voiceMock.stopListening).toHaveBeenLastCalledWith({ abort: true });
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('still sends once when a normal pointer release follows touchend', async () => {
+      const { input, send } = renderHold();
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      voiceMock.partialHandler?.('normal release');
+      fireEvent(window, Object.assign(new Event('touchend'), { touches: [] }));
+      dispatchPointer(input, 'pointerup', 180);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(voiceMock.stopListening).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'normal release' }));
+    });
   });
 
   it('preserves baseText on empty failure, keeps discarding on explicit cancel, and skips rescue after session switch', async () => {

@@ -289,6 +289,8 @@ const VOICE_HOLD_EDIT_THRESHOLD_PX = 44;
 const VOICE_HOLD_SLIDE_MAX_PX = 84;
 const VOICE_HOLD_START_TIMEOUT_MS = 10_000;
 const VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS = 2500;
+const VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS = 30_000;
+const VOICE_HOLD_ORPHANED_DRAIN_MS = 28_000; // Allow the remote HTTP ASR final tail before a re-tap intervenes.
 const VOICE_HOLD_DROP_ANIMATION_MS = 300;
 export const VOICE_HOLD_COMPOSER_CLEARANCE_GAP_PX = 16;
 const VOICE_HOLD_BAR_COUNT = 28;
@@ -396,6 +398,7 @@ interface VoiceHoldHudProps {
   serviceLabel?: string;
   fallbackReason?: string | null;
   transcriptRef: RefObject<HTMLDivElement>;
+  onClose: () => void;
 }
 
 /**
@@ -404,7 +407,7 @@ interface VoiceHoldHudProps {
  */
 const VoiceHoldHud = memo(
   forwardRef<VoiceHoldHudHandle, VoiceHoldHudProps>(function VoiceHoldHud(
-    { active, phase, zone, dragXRef, dropY, bottomClearance, text, recognizing, liveAudio, modelLoading = false, serviceLabel = '', fallbackReason = null, transcriptRef },
+    { active, phase, zone, dragXRef, dropY, bottomClearance, text, recognizing, liveAudio, modelLoading = false, serviceLabel = '', fallbackReason = null, transcriptRef, onClose },
     ref,
   ) {
     const { t } = useTranslation();
@@ -485,6 +488,19 @@ const VoiceHoldHud = memo(
         </div>
         <div class="voice-hold-hud-card">
           <div class="voice-hold-hud-header">
+            <button
+              type="button"
+              class="voice-hold-hud-close"
+              aria-label={t('common.cancel')}
+              onPointerUp={(event) => event.stopPropagation()}
+              onTouchEnd={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onClose();
+              }}
+            >
+              <span aria-hidden="true">×</span>
+            </button>
             <span class={`voice-hold-hud-recognizing${voiceHoldStarting ? ' is-starting' : ''}${voiceHoldActuallyRecognizing ? ' is-recognizing' : ''}${voiceHoldEnded ? ' is-ended' : ''}`}>
               {voiceHoldStarting ? (
                 <span class="voice-hold-starting-spinner" aria-hidden="true" />
@@ -3563,6 +3579,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     pointerEndedDuringPermissionPrompt: 'up' | 'cancel' | null;
     startPromise: Promise<boolean> | null;
     drainPromise: Promise<void> | null;
+    drainStartedAt: number | null;
+    interruptDrain: (() => void) | null;
   } | null>(null);
   const composerDraftScopeRef = useRef<string | null>(null);
   const voiceHoldLiveAudioRef = useRef(false);
@@ -3573,6 +3591,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const voiceWindowCleanupRef = useRef<(() => void) | null>(null);
   const voicePointerMoveHandlerRef = useRef<(event: PointerEvent) => void>(() => {});
   const voicePointerEndHandlerRef = useRef<(event: PointerEvent, cancelled?: boolean) => void>(() => {});
+  const voiceHoldInterruptHandlerRef = useRef<() => void>(() => {});
   const handledVoicePointerEventsRef = useRef<WeakSet<Event>>(new WeakSet());
   const touchTapCompatShieldCleanupRef = useRef<(() => void) | null>(null);
   const suppressComposerClickFocusRef = useRef(false);
@@ -6456,11 +6475,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setMobileComposerMultiline(measuredScrollHeight > multilineThreshold);
   }, [serverId]);
 
-  const fillInput = useCallback((text: string) => {
+  const fillInput = useCallback((text: string, focus = true) => {
     dismissInlineMachinePicker();
     if (divRef.current) {
       writeComposerManualText(divRef.current, text);
-      focusComposerForTyping({ moveCursorToEnd: true });
+      if (focus) focusComposerForTyping({ moveCursorToEnd: true });
     }
     if (!text.trim()) setInlineVoiceExpanded(false);
     setHasText(!!text.trim());
@@ -9195,15 +9214,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         e.preventDefault();
       }
     };
+    let touchEndTimer: ReturnType<typeof setTimeout> | null = null;
+    const onWinTouchEnd = (event: TouchEvent) => {
+      const pointer = voiceHoldPointerRef.current;
+      if (pointer?.pointerType !== 'touch' || event.touches.length !== 0 || touchEndTimer !== null) return;
+      // Give pointerup/pointercancel precedence when the browser delivers both events.
+      touchEndTimer = setTimeout(() => {
+        touchEndTimer = null;
+        if (voiceHoldPointerRef.current === pointer) voiceHoldInterruptHandlerRef.current();
+      }, 32);
+    };
     window.addEventListener('pointermove', onWinPointerMove);
     window.addEventListener('pointerup', onWinPointerUp);
     window.addEventListener('pointercancel', onWinPointerCancel);
     window.addEventListener('touchmove', onWinTouchMove, { passive: false });
+    window.addEventListener('touchend', onWinTouchEnd);
+    window.addEventListener('touchcancel', onWinTouchEnd);
     voiceWindowCleanupRef.current = () => {
       window.removeEventListener('pointermove', onWinPointerMove);
       window.removeEventListener('pointerup', onWinPointerUp);
       window.removeEventListener('pointercancel', onWinPointerCancel);
       window.removeEventListener('touchmove', onWinTouchMove);
+      window.removeEventListener('touchend', onWinTouchEnd);
+      window.removeEventListener('touchcancel', onWinTouchEnd);
+      if (touchEndTimer !== null) clearTimeout(touchEndTimer);
     };
   }, [clearComposerVoiceWindowListeners]);
 
@@ -9455,7 +9489,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
   }, [clearVoiceHoldDropTimer]);
 
-  const restoreVoiceHoldToComposer = useCallback((text: string, protectTouchCompat = false) => {
+  const restoreVoiceHoldToComposer = useCallback((text: string, protectTouchCompat = false, focus = true) => {
     if (!mountedRef.current) return;
     suppressComposerClickFocusRef.current = false;
     if (suppressComposerClickTimerRef.current !== null) {
@@ -9465,7 +9499,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (protectTouchCompat && !inputDisabledRef.current) {
       armTouchTapCompatMouseShield();
     }
-    fillInput(text);
+    fillInput(text, focus);
     syncHistoryEditOrDraft(
       text,
       getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
@@ -9490,6 +9524,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const rescueVoiceHoldToComposer = useCallback((
     tx: NonNullable<typeof voiceHoldTxRef.current>,
+    preserveDraftEdits = false,
   ) => {
     if (
       tx.restoredToComposer
@@ -9500,18 +9535,54 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     const recoveredSpoken = tx.transcript.trim() || tx.lastNonEmptyTranscript.trim();
+    const baseText = preserveDraftEdits && divRef.current ? readComposerElementText(divRef.current) : tx.baseText;
     if (!recoveredSpoken) {
-      if (!tx.baseText) return;
+      if (!baseText) return;
       const currentComposer = divRef.current ? readComposerElementText(divRef.current) : '';
-      if (currentComposer === tx.baseText) {
+      if (currentComposer === baseText) {
         tx.restoredToComposer = true;
         return;
       }
     }
     tx.restoredToComposer = true;
-    const rescuedText = buildVoiceHoldCombinedText(tx.baseText, recoveredSpoken);
-    restoreVoiceHoldToComposer(rescuedText, tx.pointerType === 'touch');
+    const rescuedText = buildVoiceHoldCombinedText(baseText, recoveredSpoken);
+    restoreVoiceHoldToComposer(rescuedText, !preserveDraftEdits && tx.pointerType === 'touch', !preserveDraftEdits);
   }, [restoreVoiceHoldToComposer]);
+
+  const retireOrphanedVoiceHold = useCallback(() => {
+    const tx = voiceHoldTxRef.current;
+    if (!tx && !voiceHoldPointerRef.current) return;
+    didPrimeVoiceGestureRef.current = false;
+    cancelVoiceInputGesturePrime();
+    if (tx && !tx.settled) {
+      rescueVoiceHoldToComposer(tx, true);
+      tx.settled = true;
+      tx.phase = 'settled';
+      tx.interruptDrain?.();
+      void (async () => {
+        try { await VoiceInput.stopListening({ abort: true }); } catch { /* Already released the UI. */ }
+      })();
+    }
+    voiceHoldTxRef.current = null;
+    resetVoiceHoldInteractionState();
+  }, [rescueVoiceHoldToComposer, resetVoiceHoldInteractionState]);
+  voiceHoldInterruptHandlerRef.current = retireOrphanedVoiceHold;
+
+  // Lifecycle events must still be observed after pointer listeners detach for the final drain.
+  useEffect(() => {
+    const interrupt = () => voiceHoldInterruptHandlerRef.current();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') interrupt();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', interrupt);
+    window.addEventListener('blur', interrupt);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', interrupt);
+      window.removeEventListener('blur', interrupt);
+    };
+  }, []);
 
   const finalizeVoiceHold = useCallback((
     tx: NonNullable<typeof voiceHoldTxRef.current>,
@@ -9562,6 +9633,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
 
     tx.phase = outcome === 'failed' ? 'failed' : 'draining';
+    tx.drainStartedAt = Date.now();
 
     tx.drainPromise = (async () => {
       let drainTimer: ReturnType<typeof setTimeout> | null = null;
@@ -9570,14 +9642,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         // awaiting startPromise:
         // 1. If native start is still pending (permission / first PCM / startingCall),
         //    stopListening immediately aborts it via the generation barrier.
-        // 2. For normal send/edit drains, await the finite stopListening() barrier
-        //    without an arbitrary timeout so delayed final tails are preserved and
-        //    delivered once, while keeping voiceHoldTxRef non-null against overlapping holds.
-        // 3. For failed outcomes, bound recovery with VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS.
+        // Preserve a delayed final tail within the drain budget. A wedged provider
+        // or native bridge must still release the HUD and the composer.
         let stopRejected = false;
         const handleStopRejection = (err: unknown) => {
           stopRejected = true;
-          if (tx.error === null) {
+          if (!tx.settled && voiceHoldTxRef.current === tx && tx.error === null) {
             tx.error = (err instanceof Error && err.message.trim()) || 'stop_failed';
             tx.phase = 'failed';
             if (mountedRef.current) {
@@ -9597,39 +9667,41 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (!tx.startPromise) {
           await Promise.resolve();
         }
+        if (tx.settled || voiceHoldTxRef.current !== tx) return;
         const work = (async () => {
           const started = tx.startPromise ? await tx.startPromise : false;
           await stopTask;
           return started;
         })();
 
-        let timedOut = false;
-        let started = false;
-        if (outcome === 'failed') {
-          const raceResult = await Promise.race([
-            work.then((ok) => ({ timedOut: false as const, started: ok })),
-            new Promise<{ timedOut: true; started: false }>((resolve) => {
-              drainTimer = setTimeout(() => {
-                drainTimer = null;
-                resolve({ timedOut: true, started: false });
-              }, VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS);
-            }),
-          ]);
-          if (drainTimer !== null) {
-            clearTimeout(drainTimer);
-            drainTimer = null;
-          }
-          timedOut = raceResult.timedOut;
-          started = raceResult.started;
-        } else {
-          started = await work;
+        const result = await Promise.race([
+          work,
+          new Promise<'timeout' | 'interrupted'>((resolve) => {
+            tx.interruptDrain = () => resolve('interrupted');
+            drainTimer = setTimeout(
+              () => resolve('timeout'),
+              outcome === 'failed' ? VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS,
+            );
+          }),
+        ]);
+        if (drainTimer !== null) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
         }
+        tx.interruptDrain = null;
+        if (tx.settled || voiceHoldTxRef.current !== tx || result === 'interrupted') return;
+        if (result === 'timeout') {
+          retireOrphanedVoiceHold();
+          if (!didPreRecordingFallback && !tx.didStartRecording && mountedRef.current) {
+            fallbackToComposerClick(tx.pointerType);
+          }
+          return;
+        }
+        const started = result;
 
         const spoken = tx.transcript.trim() || tx.lastNonEmptyTranscript.trim();
         if (
-          timedOut
-          || stopRejected
-          || tx.settled
+          stopRejected
           || outcome === 'failed'
           || tx.phase === 'failed'
           || !started
@@ -9640,7 +9712,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           rescueVoiceHoldToComposer(tx);
           if (
             !didPreRecordingFallback
-            && (!started || !tx.didStartRecording || tx.error !== null || timedOut || stopRejected)
+            && (!started || !tx.didStartRecording || tx.error !== null || stopRejected)
             && !tx.didStartRecording
             && mountedRef.current
           ) {
@@ -9673,10 +9745,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
           const completed = await waitForVoiceHoldDrop();
           if (!completed || tx.settled || tx.error !== null || !mountedRef.current) {
-            if (!tx.settled && mountedRef.current) {
+            if (!tx.settled && mountedRef.current && voiceHoldTxRef.current === tx) {
               rescueVoiceHoldToComposer(tx);
             }
-            closeVoiceHoldHud();
             return;
           }
           tx.settled = true;
@@ -9699,6 +9770,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         tx.phase = 'settled';
         closeVoiceHoldHud();
       } finally {
+        tx.interruptDrain = null;
         if (drainTimer !== null) {
           clearTimeout(drainTimer);
           drainTimer = null;
@@ -9724,38 +9796,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     releaseVoiceHoldInteraction,
     rescueVoiceHoldToComposer,
     resetVoiceHoldInteractionState,
+    retireOrphanedVoiceHold,
     restoreVoiceHoldToComposer,
     waitForVoiceHoldDrop,
   ]);
-
-  const retireOrphanedVoiceHold = useCallback(() => {
-    const orphanTx = voiceHoldTxRef.current;
-    if (orphanTx && !orphanTx.settled && orphanTx.awaitingNativePermission) {
-      orphanTx.settled = true;
-      orphanTx.phase = 'settled';
-      if (voiceHoldTxRef.current === orphanTx) {
-        voiceHoldTxRef.current = null;
-      }
-      resetVoiceHoldInteractionState();
-      return;
-    }
-    if (
-      orphanTx
-      && !orphanTx.settled
-      && orphanTx.drainPromise === null
-      && (orphanTx.phase === 'starting' || orphanTx.phase === 'recording' || orphanTx.phase === 'ended')
-    ) {
-      void finalizeVoiceHold(orphanTx, 'cancel');
-      return;
-    }
-    didPrimeVoiceGestureRef.current = false;
-    cancelVoiceInputGesturePrime();
-    if (orphanTx && !orphanTx.settled && orphanTx.drainPromise !== null) {
-      releaseVoiceHoldInteraction();
-      return;
-    }
-    resetVoiceHoldInteractionState();
-  }, [finalizeVoiceHold, releaseVoiceHoldInteraction, resetVoiceHoldInteractionState]);
 
   const handleComposerVoiceLostPointerCapture = useCallback((event: PointerEvent) => {
     if (handledVoicePointerEventsRef.current.has(event)) return;
@@ -9831,6 +9875,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       pointerEndedDuringPermissionPrompt: null as 'up' | 'cancel' | null,
       startPromise: null as Promise<boolean> | null,
       drainPromise: null as Promise<void> | null,
+      drainStartedAt: null as number | null,
+      interruptDrain: null as (() => void) | null,
     };
     voiceHoldTxRef.current = tx;
     voiceHoldActiveRef.current = true;
@@ -10120,7 +10166,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (event.button !== undefined && event.button !== 0) return;
     if (event.isPrimary === false) return;
 
-    if (voiceHoldActiveRef.current || voiceHoldPendingRef.current || voiceHoldPointerRef.current !== null) {
+    const drainStartedAt = voiceHoldTxRef.current?.drainStartedAt;
+    const staleDrain = drainStartedAt != null && Date.now() - drainStartedAt >= VOICE_HOLD_ORPHANED_DRAIN_MS;
+    if (voiceHoldActiveRef.current || voiceHoldPendingRef.current || voiceHoldPointerRef.current !== null || staleDrain) {
       // A primary pointerdown cannot legitimately begin while a previous primary pointer
       // is still physically held; recover any orphaned pending/active lease whose
       // terminal pointerup/pointercancel was lost after capture loss or OS interruption.
@@ -10361,6 +10409,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       void finalizeVoiceHold(tx, 'failed');
       return;
     }
+    if (cancelled && tx.zone !== 'cancel') {
+      retireOrphanedVoiceHold();
+      return;
+    }
     suppressComposerClickFocusRef.current = true;
     if (suppressComposerClickTimerRef.current !== null) {
       clearTimeout(suppressComposerClickTimerRef.current);
@@ -10370,9 +10422,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       suppressComposerClickFocusRef.current = false;
     }, 80);
     try { divRef.current?.blur(); } catch { /* ignore */ }
-    const finalZone: 'send' | 'cancel' | 'edit' = cancelled ? 'cancel' : tx.zone;
-    void finalizeVoiceHold(tx, tx.error !== null ? 'failed' : finalZone);
-  }, [armTouchTapCompatMouseShield, clearComposerVoiceWindowListeners, fallbackToComposerClick, finalizeVoiceHold]);
+    void finalizeVoiceHold(tx, tx.error !== null ? 'failed' : tx.zone);
+  }, [armTouchTapCompatMouseShield, clearComposerVoiceWindowListeners, fallbackToComposerClick, finalizeVoiceHold, retireOrphanedVoiceHold]);
 
   voicePointerMoveHandlerRef.current = handleComposerVoicePointerMove;
   voicePointerEndHandlerRef.current = handleComposerVoicePointerEnd;
@@ -10431,14 +10482,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (tx) {
         tx.settled = true;
         tx.phase = 'settled';
+        tx.interruptDrain?.();
         voiceHoldTxRef.current = null;
       }
-      if (voiceHoldActiveRef.current) {
+      if (voiceHoldActiveRef.current || tx) {
         voiceHoldActiveRef.current = false;
         VoiceInput.onAudioLevel(null);
         setVoiceInputModelLoadingHandler(null);
         setVoiceModelLoading(false);
-        void VoiceInput.stopListening({ abort: true });
+        void VoiceInput.stopListening({ abort: true }).catch(() => {});
       }
     };
   }, [clearComposerVoiceWindowListeners, clearVoiceHoldTimers, disarmTouchTapCompatMouseShield]);
@@ -14741,6 +14793,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           serviceLabel={voiceHoldServiceLabel}
           fallbackReason={voiceHoldFallbackReason}
           transcriptRef={voiceHoldTranscriptRef}
+          onClose={retireOrphanedVoiceHold}
         />
         <div ref={composerRef} class={`controls-composer${embeddedComposerActionCount > 0 ? ' controls-composer-with-trailing' : ''}${mobileComposerExpanded ? ' controls-composer-mobile-expanded' : ''}${voiceHoldReady ? ' controls-composer-voice-ready' : ''}${voiceHoldPendingRef.current ? ' controls-composer-voice-pending' : ''}${voiceHoldActive ? ' controls-composer-voice-holding' : ''}${voiceHoldHudActive && voiceHoldPhase === 'dropping' ? ' controls-composer-voice-dropping' : ''}`}>
           {!isMobileLayout && !compact && (
