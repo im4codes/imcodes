@@ -6302,13 +6302,16 @@ export function restoreArchivedMemory(id: string, now = Date.now()): boolean {
 export function archiveMemory(id: string): boolean {
   clearPanelReadCache();
   const database = ensureDb();
-  const result = database.prepare(`
-    UPDATE context_processed_local
-    SET status = 'archived'
-    WHERE id = ? AND status = 'active'
-  `).run(id);
-
-  return ((result as { changes: number }).changes ?? 0) > 0;
+  return runImmediateWithBusyRetry(database, 'archiveMemory', () => {
+    const result = database.prepare(`
+      UPDATE context_processed_local
+      SET status = 'archived'
+      WHERE id = ? AND status = 'active'
+    `).run(id);
+    const changed = ((result as { changes: number }).changes ?? 0) > 0;
+    if (changed) removeProjectionIdsFromReplicationState(database, [id]);
+    return changed;
+  });
 }
 
 

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { MEMORY_RETIREMENT_ALREADY_DELETED } from '../../../shared/memory-scope.js';
 import type { Database } from '../db/client.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { isSharedProjectionScope } from '../memory/scope-policy.js';
@@ -28,6 +29,8 @@ export interface RetireSharedContextProjectionParams {
   actorUserId: string;
   userId: string;
   isParticipantDaemon?: boolean;
+  expectedProjectId?: string;
+  expectedScope?: string;
   requiredEnterpriseId?: string;
   skipFallbackTeamRoleCheckWhenEnterpriseScoped?: boolean;
 }
@@ -40,6 +43,8 @@ export type RetireSharedContextProjectionOutcome =
       scope: string;
       projectId: string;
       status: 'archived' | 'deleted';
+      changed?: boolean;
+      originServerId?: string;
     }
   | {
       ok: false;
@@ -221,13 +226,29 @@ export async function retireSharedContextProjectionInTx(
     return { ok: false, status: 404, body: { error: 'not_found' } };
   }
 
+  if ((params.expectedProjectId !== undefined && target.project_id !== params.expectedProjectId)
+    || (params.expectedScope !== undefined && target.scope !== params.expectedScope)) {
+    return { ok: false, status: 404, body: { error: 'not_found' } };
+  }
+
   const targetAuth = await authorizeRowForRetirement(tx, target, params, hookAction);
   if (!targetAuth.ok) {
     return { ok: false, status: targetAuth.status, body: { error: targetAuth.error } };
   }
 
   if ((target.status ?? 'active') === 'deleted' && action !== 'delete') {
-    return { ok: false, status: 409, body: { error: 'already_deleted' } };
+    return { ok: false, status: 409, body: { error: MEMORY_RETIREMENT_ALREADY_DELETED } };
+  }
+  if ((action === 'archive' && target.status === 'archived') || (action === 'delete' && target.status === 'deleted')) {
+    return {
+      ok: true,
+      enterpriseId: target.enterprise_id,
+      workspaceId: target.workspace_id,
+      scope: target.scope,
+      projectId: target.project_id,
+      status: action === 'archive' ? 'archived' : 'deleted',
+      changed: false,
+    };
   }
 
   if (action === 'supersede') {
@@ -341,6 +362,7 @@ export async function retireSharedContextProjectionInTx(
       workspaceId: target.workspace_id,
       scope: target.scope,
       projectId: target.project_id,
+      originServerId: target.server_id,
       status: 'deleted',
     };
   }
@@ -367,6 +389,7 @@ export async function retireSharedContextProjectionInTx(
     workspaceId: target.workspace_id,
     scope: target.scope,
     projectId: target.project_id,
+    originServerId: target.server_id,
     status: 'archived',
   };
 }
@@ -412,6 +435,8 @@ export interface SharedContextAclInvalidationBroadcastPayload {
   enterpriseId?: string | null;
   workspaceId?: string | null;
   actorUserId?: string | null;
+  /** For a personal retirement, identifies the daemon holding the authoritative local copy. */
+  originServerId?: string;
   /** True when exact lost workspace/project/scope could not be confirmed; invalidates in-flight reads & caches only without persistent SQLite wipe. */
   cacheOnly?: boolean;
   /** True only when full enterprise access revocation across every workspace/department is confirmed. */

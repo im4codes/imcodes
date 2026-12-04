@@ -535,7 +535,7 @@ import {
 } from '../../shared/feature-flags.js';
 import { incrementCounter } from '../util/metrics.js';
 import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
-import { getMemoryScopePolicy, isMemoryScope, isOwnerPrivateMemoryScope, isSharedProjectionScope, type MemoryScope } from '../../shared/memory-scope.js';
+import { getMemoryScopePolicy, isMemoryScope, isOwnerPrivateMemoryScope, isSharedProjectionScope, MEMORY_RETIREMENT_EVENT, type MemoryScope } from '../../shared/memory-scope.js';
 import { isObservationClass } from '../../shared/memory-observation.js';
 import type { ContextObservationInput } from '../../shared/memory-observation.js';
 import { SKILL_MAX_BYTES } from '../../shared/skill-envelope.js';
@@ -17520,8 +17520,13 @@ export async function handleSharedContextAclInvalidated(cmd: Record<string, unkn
         const existingScope = existing?.namespace.scope ?? null;
         const scopeIsShared = scope ? (isMemoryScope(scope) && isSharedProjectionScope(scope)) : null;
         const existingIsShared = existingScope ? isSharedProjectionScope(existingScope) : null;
-        // Never purge owner-private personal rows when processing shared memory invalidation.
-        if (existingIsShared !== false && scopeIsShared !== false) {
+        const originServerId = normalizeNullableProjectionMetaId(cmd.originServerId);
+        if (scope === 'personal' && existingScope === 'personal' && projectId && existing?.namespace.projectId === projectId
+          && originServerId && getSharedContextRuntimeCredentials()?.serverId === originServerId) {
+          if (reason === MEMORY_RETIREMENT_EVENT.archive) await client.run<boolean>('archiveMemory', [memoryId]);
+          if (reason === MEMORY_RETIREMENT_EVENT.delete) await client.run<boolean>('deleteMemory', [memoryId]);
+        } else if (existingIsShared !== false && scopeIsShared !== false) {
+          // Generic shared invalidation must never purge personal rows.
           await client.run<number>('retireProcessedProjectionsByIds', [[memoryId]]).catch(() => {});
         }
       }

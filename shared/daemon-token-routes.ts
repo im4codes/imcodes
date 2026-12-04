@@ -158,6 +158,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', MCP_EXTENSIONS_API_PATH),
   full('POST', MCP_EXTENSIONS_INVOKE_API_PATH),
   full('POST', '/api/shared-context/memory/:id/retire'),
+  full('GET', '/api/shared-context/memory/:id/retire'),
 ];
 
 type CompiledDaemonTokenRoute = {

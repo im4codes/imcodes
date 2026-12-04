@@ -19,7 +19,12 @@ import { isTemplatePrompt, isTemplateOriginSummary, isImperativeCommand } from '
 import { isMemoryNoiseSummary } from '../../../shared/memory-noise-patterns.js';
 import { normalizeSummaryForFingerprint } from '../../../shared/memory-fingerprint.js';
 import { isMemoryOrigin, type MemoryOrigin } from '../../../shared/memory-origin.js';
-import { REPLICABLE_SHARED_PROJECTION_SCOPES } from '../../../shared/memory-scope.js';
+import {
+  isMemoryScope,
+  MEMORY_RETIREMENT_ALLOW,
+  MEMORY_RETIREMENT_EVENT,
+  REPLICABLE_SHARED_PROJECTION_SCOPES,
+} from '../../../shared/memory-scope.js';
 import {
   MEMORY_FEATURE_CONFIG_PREF_KEY,
   parseMemoryFeatureFlagValuesJson,
@@ -506,6 +511,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
+         AND COALESCE(status, 'active') = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}`,
       [userId, ...(projectId ? [projectId] : []), ...(projectionClass ? [projectionClass] : [])],
@@ -515,6 +521,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
+         AND COALESCE(status, 'active') = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
        ORDER BY updated_at DESC
@@ -530,6 +537,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
        FROM shared_context_projections
        WHERE user_id = $1
          AND scope = 'personal'
+         AND COALESCE(status, 'active') = 'active'
          ${projectId ? 'AND project_id = $2' : ''}
          ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
        GROUP BY project_id
@@ -561,6 +569,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
      FROM shared_context_projections
      WHERE user_id = $1
        AND scope = 'personal'
+       AND COALESCE(status, 'active') = 'active'
        ${projectId ? 'AND project_id = $2' : ''}
        ${projectionClass ? `AND projection_class = $${projectId ? 3 : 2}` : ''}
      ORDER BY updated_at DESC`,
@@ -1513,6 +1522,14 @@ sharedContextRoutes.delete('/enterprises/:enterpriseId/memory/:memoryId', async 
   return c.json({ ok: true, id: memoryId });
 });
 
+// A daemon can confirm that this server checks retirement's project binding
+// before sending a mutation. Older servers ignore the added body fields.
+sharedContextRoutes.get('/memory/:id/retire', async (c) => {
+  const authority = await resolveDaemonCallerAuthority(c);
+  if (!authority.ok) return daemonScopeFailure(c, authority);
+  return c.body(null, 204, { Allow: MEMORY_RETIREMENT_ALLOW });
+});
+
 sharedContextRoutes.post('/memory/:id/retire', async (c) => {
   const authority = await resolveDaemonCallerAuthority(c);
   if (!authority.ok) return daemonScopeFailure(c, authority);
@@ -1523,6 +1540,8 @@ sharedContextRoutes.post('/memory/:id/retire', async (c) => {
     action?: 'archive' | 'delete' | 'supersede';
     supersededById?: string;
     reason?: string;
+    expectedProjectId?: string;
+    expectedScope?: string;
   }>(c);
   const action = body?.action;
   if (action !== 'archive' && action !== 'delete' && action !== 'supersede') {
@@ -1534,9 +1553,26 @@ sharedContextRoutes.post('/memory/:id/retire', async (c) => {
     if (supersededById === memoryId) return c.json({ error: 'cannot_supersede_self' }, 400);
   }
   const reason = typeof body?.reason === 'string' ? body.reason.trim().slice(0, 500) || null : null;
+  const expectedProjectId = typeof body?.expectedProjectId === 'string' ? body.expectedProjectId.trim() : '';
+  const expectedScope = body?.expectedScope;
+  if ((body?.expectedProjectId !== undefined && !expectedProjectId)
+    || (expectedScope !== undefined && !isMemoryScope(expectedScope))) {
+    return c.json({ error: 'invalid_retire_scope' }, 400);
+  }
 
   const runInTx = <T>(fn: (tx: typeof c.env.DB) => Promise<T>): Promise<T> =>
     typeof c.env.DB.transaction === 'function' ? c.env.DB.transaction(fn) : fn(c.env.DB);
+  const retirementNotification = (outcome: Extract<RetireSharedContextProjectionOutcome, { ok: true }>) => ({
+    reason: MEMORY_RETIREMENT_EVENT[action],
+    memoryId,
+    projectId: outcome.projectId,
+    scope: outcome.scope,
+    enterpriseId: outcome.enterpriseId,
+    workspaceId: outcome.workspaceId,
+    ...(outcome.scope === 'personal' && outcome.originServerId && expectedProjectId
+      ? { originServerId: outcome.originServerId }
+      : {}),
+  });
   const txResult: { outcome: RetireSharedContextProjectionOutcome; preRecordedEventId: string | null } = await runInTx(async (tx) => {
     const outcome = await retireSharedContextProjectionInTx(tx, {
       memoryId,
@@ -1546,17 +1582,11 @@ sharedContextRoutes.post('/memory/:id/retire', async (c) => {
       actorUserId: authority.actorUserId,
       userId: authority.userId,
       isParticipantDaemon: authority.kind === 'participant_daemon',
+      ...(expectedProjectId ? { expectedProjectId } : {}),
+      ...(expectedScope ? { expectedScope } : {}),
     });
-    if (!outcome.ok) return { outcome, preRecordedEventId: null };
-    const invPayload = {
-      reason: `memory_${action}`,
-      memoryId,
-      projectId: outcome.projectId,
-      scope: outcome.scope,
-      enterpriseId: outcome.enterpriseId,
-      workspaceId: outcome.workspaceId,
-    };
-    const preRecordedEventId = await recordSharedContextAclInvalidation(tx, invPayload, [authority.userId, authority.actorUserId]);
+    if (!outcome.ok || outcome.changed === false) return { outcome, preRecordedEventId: null };
+    const preRecordedEventId = await recordSharedContextAclInvalidation(tx, retirementNotification(outcome), [authority.userId, authority.actorUserId]);
     return { outcome, preRecordedEventId };
   });
 
@@ -1564,15 +1594,17 @@ sharedContextRoutes.post('/memory/:id/retire', async (c) => {
     return c.json(txResult.outcome.body, txResult.outcome.status);
   }
   const outcome = txResult.outcome;
+  if (outcome.changed === false) {
+    return c.json({ ok: true, id: memoryId, status: outcome.status, changed: false });
+  }
 
-  await broadcastSharedContextAclInvalidated(c.env.DB, {
-    reason: `memory_${action}`,
-    memoryId,
-    projectId: outcome.projectId,
-    scope: outcome.scope,
-    enterpriseId: outcome.enterpriseId,
-    workspaceId: outcome.workspaceId,
-  }, [authority.userId, authority.actorUserId], [], { preRecordedEventId: txResult.preRecordedEventId });
+  await broadcastSharedContextAclInvalidated(
+    c.env.DB,
+    retirementNotification(outcome),
+    [authority.userId, authority.actorUserId],
+    [],
+    { preRecordedEventId: txResult.preRecordedEventId },
+  );
 
   await logAudit(
     {

@@ -164,7 +164,7 @@ function currentProjectId(query: { repo?: string; namespace?: Pick<ContextNamesp
   return namespaceProjectId || undefined;
 }
 
-async function resolveCredentialsOnce(options: MemoryMcpSearchOptions): Promise<MemoryMcpSearchOptions['credentials']> {
+export async function resolveMemoryMcpCredentials(options: MemoryMcpSearchOptions): Promise<MemoryMcpSearchOptions['credentials']> {
   if (options.credentials !== undefined) return options.credentials;
   return (options.loadCredentials ?? defaultLoadCredentials)();
 }
@@ -518,7 +518,7 @@ export async function searchMcpMemoryRecall(query: MemorySearchQuery, options: M
   // the local path only needs `serverId` to stamp `originServerId` on hits.
   // If credentials are unavailable (offline / unbound daemon), local hits
   // simply omit `originServerId` — backward-compatible with older clients.
-  const credentials = await resolveCredentialsOnce(options).catch(() => null);
+  const credentials = await resolveMemoryMcpCredentials(options).catch(() => null);
   const localServerId = credentials?.serverId && credentials.serverId.trim()
     ? credentials.serverId.trim()
     : undefined;
@@ -578,7 +578,7 @@ export async function listMcpMemorySummaries(query: MemoryMcpListSummariesQuery,
     enterpriseId: scopedQuery.namespace?.enterpriseId,
   };
   const startAclEpoch = getSharedMemoryAclEpoch(aclSelector);
-  const credentials = await resolveCredentialsOnce(options).catch(() => null);
+  const credentials = await resolveMemoryMcpCredentials(options).catch(() => null);
   const localServerId = credentials?.serverId && credentials.serverId.trim()
     ? credentials.serverId.trim()
     : undefined;

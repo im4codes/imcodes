@@ -1,5 +1,5 @@
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
-import { isMemoryScope, isSharedProjectionScope } from '../../shared/memory-scope.js';
+import { isMemoryScope, isSharedProjectionScope, MEMORY_RETIREMENT_ALLOW, MEMORY_RETIREMENT_ALREADY_DELETED } from '../../shared/memory-scope.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { SESSION_INCOGNITO_MEMORY_DISABLED } from '../../shared/session-incognito-types.js';
 import { TASK_PAIR_DECISION_LIMITS, validateTaskPairDecisionDetails, type TaskPairDecisionDetails } from '../../shared/task-pair-decision.js';
@@ -192,7 +192,9 @@ import { deriveMemoryToolCaller, type McpRuntimeCaller } from './memory-mcp-call
 import { AMBIGUOUS_PARTICIPANT_ACTOR } from './sender-participant-turn.js';
 import { memoryGetSources } from '../context/memory-read-tools.js';
 import { getMemorySourcesOrchestrated, type GetSourcesOrchestratorResult, type OrchestratorDeps } from './memory-get-sources-orchestrator.js';
-import { listMcpMemorySummaries, searchMcpMemoryRecall, type MemoryMcpListProjectionClass, type MemoryMcpSearchHit, type MemoryMcpSearchOptions, type MemoryMcpSearchResult } from './memory-mcp-search.js';
+import { listMcpMemorySummaries, resolveMemoryMcpCredentials, searchMcpMemoryRecall, type MemoryMcpListProjectionClass, type MemoryMcpSearchHit, type MemoryMcpSearchOptions, type MemoryMcpSearchResult } from './memory-mcp-search.js';
+import { projectionOwnerCache } from './memory-projection-owner-cache.js';
+import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
 import type { MemorySearchQuery } from '../context/memory-search.js';
 import { saveObservation, savePreference } from '../context/memory-write-tools.js';
 import { serializeContextNamespace } from '../context/context-keys.js';
@@ -1735,7 +1737,14 @@ async function loadManageableProjection(
   if (scopedCaller.isParticipantTurn && scopedCaller.userId === AMBIGUOUS_PARTICIPANT_ACTOR) {
     return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'participant identity is ambiguous');
   }
-  const projection = await getProcessedProjectionById(projectionId);
+  return validateManageableProjection(await getProcessedProjectionById(projectionId), scopedCaller, projectId);
+}
+
+function validateManageableProjection(
+  projection: ProcessedContextProjection | undefined,
+  scopedCaller: McpRuntimeCaller,
+  projectId: string,
+): ProcessedContextProjection | ToolResult {
   if (
     !projection
     || !canManageProjectionNamespace(
@@ -2658,6 +2667,119 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     ?? ((id: string) => contextStoreClient().run<boolean>('restoreArchivedMemory', [id]));
   const deleteMemory = deps.deleteMemory
     ?? ((id: string) => contextStoreClient().run<boolean>('deleteMemory', [id]));
+
+  async function requestCloudProjection(path: string, body?: Record<string, unknown>): Promise<Response | ToolResult | null> {
+    const options: MemoryMcpSearchOptions = {
+      ...participantSearchOptions,
+      loadSharedMachineAuthority: participantSearchOptions?.loadSharedMachineAuthority ?? deps.cronOptions?.loadSharedMachineAuthority,
+    };
+    try {
+      const credentials = await resolveMemoryMcpCredentials(options);
+      const requireAuthority = caller.isParticipantTurn || options.requireSharedMachineAuthority;
+      if (!credentials?.workerUrl || !credentials.serverId || !credentials.token) {
+        return requireAuthority ? error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable') : null;
+      }
+      const headers = await resolveDaemonServerAuthHeaders(credentials, {
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        ...(body ? { extraHeaders: { 'Content-Type': 'application/json' } } : {}),
+      });
+      if (requireAuthority && !headers[SHARED_MACHINE_AUTHORITY_HEADER]) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
+      }
+      const fetchImpl = options.fetchImpl ?? fetch;
+      const url = `${credentials.workerUrl.replace(/\/+$/, '')}${path}`;
+      const request: RequestInit = {
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      };
+      if (body) {
+        const capability = await fetchImpl(url, { ...request, method: 'GET' });
+        if (capability.status === 401 || capability.status === 403) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'cloud memory mutation not authorized');
+        }
+        if (capability.status !== 204 || capability.headers.get('Allow') !== MEMORY_RETIREMENT_ALLOW) {
+          return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud server does not confirm project-scoped memory retirement');
+        }
+      }
+      const response = await fetchImpl(url, {
+        ...request,
+        ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+      });
+      if (response.status === 401 || response.status === 403) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'cloud memory mutation not authorized');
+      }
+      return response;
+    } catch (err) {
+      return err instanceof DaemonSharedMachineAuthorityError
+        ? error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable')
+        : error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud memory request failed');
+    }
+  }
+
+  async function retireProjection(
+    projectionId: string,
+    scopedCaller: McpRuntimeCaller,
+    action: 'archive' | 'delete',
+    options: { reason?: string; expectedScope?: ContextNamespace['scope'] } = {},
+  ): Promise<ToolResult> {
+    const projectId = callerProjectId(scopedCaller);
+    if (!projectId) return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, MEMORY_PROJECT_SCOPE_REASON.UNAVAILABLE);
+    if (scopedCaller.isParticipantTurn && (!scopedCaller.userId.trim() || scopedCaller.userId === AMBIGUOUS_PARTICIPANT_ACTOR)) {
+      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'participant identity is ambiguous');
+    }
+    const projection = await getProcessedProjectionById(projectionId);
+    const scope = projection?.namespace.scope ?? options.expectedScope;
+    if (scopedCaller.isParticipantTurn && scope === 'personal') {
+      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal memory cannot be retired during a shared-session participant turn');
+    }
+    if (projection) {
+      const validated = validateManageableProjection(projection, scopedCaller, projectId);
+      if (isToolResultValue(validated)) return validated;
+      if (options.expectedScope && scope !== options.expectedScope) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'projection scope changed before retirement');
+      }
+    }
+
+    const response = await requestCloudProjection(`/api/shared-context/memory/${encodeURIComponent(projectionId)}/retire`, {
+      action,
+      expectedProjectId: projectId,
+      ...(scope ? { expectedScope: scope } : {}),
+      ...(options.reason ? { reason: options.reason } : {}),
+    });
+    if (response && !(response instanceof Response)) return response;
+    let cloudChanged = false;
+    let cloudRetired = false;
+    if (!response || response.status === 404) {
+      if (!projection || scopedCaller.isParticipantTurn) {
+        return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'projection is not available in the caller project');
+      }
+    } else {
+      const body = await response.json().catch(() => null) as { ok?: boolean; id?: string; changed?: boolean; error?: string } | null;
+      if (response.ok && body?.ok === true && body.id === projectionId) {
+        cloudChanged = body.changed !== false;
+        cloudRetired = true;
+      } else if (response.status === 409 && body?.error === MEMORY_RETIREMENT_ALREADY_DELETED) {
+        cloudRetired = true;
+      } else {
+        return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud memory retirement could not be confirmed');
+      }
+    }
+
+    let localChanged = false;
+    try {
+      if (projection) localChanged = await (action === 'archive' ? archiveMemory : deleteMemory)(projectionId);
+    } catch {
+      return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'local memory retirement failed');
+    } finally {
+      if (cloudRetired || localChanged) {
+        projectionOwnerCache.delete(projectionId);
+        publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId, namespace: projection?.namespace });
+      }
+    }
+    return { status: 'ok', projectionId, changed: cloudChanged || localChanged };
+  }
+
   const updateProcessedProjectionSummary = deps.updateProcessedProjectionSummary
     ?? ((input: Parameters<NonNullable<MemoryMcpToolDeps['updateProcessedProjectionSummary']>>[0]) => (
       contextStoreClient().run<ProcessedContextProjection | null>('updateProcessedProjectionSummary', [input])
@@ -3317,11 +3439,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const scopedCaller = scopedCallerForDeps(caller, deps);
       const projectionId = await resolveProjectionRefArg(args, scopedCaller.namespace);
       if (typeof projectionId !== 'string') return projectionId;
-      const projection = await loadManageableProjection(projectionId, scopedCaller, getProcessedProjectionById);
-      if (isToolResultValue(projection)) return projection;
-      const changed = await archiveMemory(projectionId);
-      if (changed) publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId, namespace: projection.namespace });
-      return { status: 'ok', projectionId, changed };
+      return retireProjection(projectionId, scopedCaller, 'archive');
     },
     [MEMORY_MCP_TOOL_NAMES.RESTORE_MEMORY]: async (input) => {
       const gate = memorySurfaceGate(deps);
@@ -3360,11 +3478,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
         return { status: 'ok', observationId: target.id, changed };
       }
-      const projection = await loadManageableProjection(target.id, scopedCaller, getProcessedProjectionById);
-      if (isToolResultValue(projection)) return projection;
-      const changed = await deleteMemory(target.id);
-      if (changed) publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId: target.id, namespace: projection.namespace });
-      return { status: 'ok', projectionId: target.id, changed };
+      return retireProjection(target.id, scopedCaller, 'delete');
     },
     [MEMORY_MCP_TOOL_NAMES.UPDATE_MEMORY]: async (input) => {
       const gate = memorySurfaceGate(deps);
@@ -3418,13 +3532,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const scopedCaller = scopedCallerForDeps(caller, deps);
       const projectionId = await resolveProjectionRefArg(args, scopedCaller.namespace);
       if (typeof projectionId !== 'string') return projectionId;
+      if (feedback === 'not_relevant') {
+        const retired = await retireProjection(projectionId, scopedCaller, 'archive', {
+          reason: stringArg(args, 'reason') ?? feedback,
+        });
+        return retired.status === 'ok' ? { ...retired, feedback, action: 'archived' } : retired;
+      }
       const projection = await loadManageableProjection(projectionId, scopedCaller, getProcessedProjectionById);
       if (isToolResultValue(projection)) return projection;
-      if (feedback === 'not_relevant') {
-        const changed = await archiveMemory(projectionId);
-        if (changed) publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId, namespace: projection.namespace });
-        return { status: 'ok', projectionId, feedback, action: 'archived', changed };
-      }
       await recordMemoryHits([projectionId]);
       publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId, namespace: projection.namespace });
       return { status: 'ok', projectionId, feedback, action: 'hit_recorded', changed: true };
@@ -3478,6 +3593,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         } else {
           const projection = await getProcessedProjectionById(resolvedReplaces.id);
           if (projection) {
+            if (scopedCaller.isParticipantTurn && projection.namespace.scope === 'personal') {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal memory cannot be replaced during a shared-session participant turn');
+            }
             const effectiveManageCaller = (
               isSharedProjectionScope(projection.namespace.scope)
               && projection.namespace.scope !== scopedCaller.namespace.scope
@@ -3510,7 +3628,27 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(inferredRemoteNs ? { namespace: inferredRemoteNs } : {}),
             };
           } else {
-            return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'projection is not available in the caller namespace');
+            if (scopedCaller.isParticipantTurn || (targetScopeArg && targetScopeArg !== 'personal')) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal projection replacement is outside the caller scope');
+            }
+            const projectId = callerProjectId(scopedCaller);
+            if (!projectId) return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, MEMORY_PROJECT_SCOPE_REASON.UNAVAILABLE);
+            // Check the cloud-only target before saving a replacement, and bind the later
+            // retirement to the same project and scope inside the server's transaction.
+            const query = new URLSearchParams({ projectionId: resolvedReplaces.id, projectId });
+            const response = await requestCloudProjection(`/api/memory/projection-owner?${query}`);
+            if (response && !(response instanceof Response)) return response;
+            if (!response || response.status === 404) {
+              return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'projection is not available in the caller project');
+            }
+            const owner = response.ok
+              ? await response.json().catch(() => null) as { scope?: string; projectId?: string } | null
+              : null;
+            if (!owner) return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud projection could not be verified');
+            if (owner.scope !== 'personal' || owner.projectId !== projectId) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'projection is outside the caller project or personal scope');
+            }
+            pendingReplaces = { kind: 'projection', id: resolvedReplaces.id, scope: 'personal' };
           }
         }
       }
@@ -3634,14 +3772,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to retire replaced shared projection');
               }
             } else {
-              try {
-                const deleted = await deleteMemory(pendingReplaces.id);
-                if (deleted) {
-                  publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId: pendingReplaces.id, namespace: scopedCallerForReplaces.namespace });
-                }
-              } catch {
-                return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to retire replaced projection');
-              }
+              const retired = await retireProjection(pendingReplaces.id, scopedCallerForReplaces, 'delete', {
+                expectedScope: 'personal',
+              });
+              if (retired.status !== 'ok') return retired;
             }
           }
         }
