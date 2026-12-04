@@ -135,6 +135,7 @@ import { resetOnlyOfficePrewarm, scheduleOnlyOfficePrewarm } from './onlyoffice-
 import { SharedEntriesPanel, type GroupParticipantServerSummary } from './components/SharedEntriesPanel.js';
 import { MobileSharedEntriesMenu } from './components/MobileSharedEntriesMenu.js';
 import { MobileServerMenuToolbar, type MobileServerMenuTab } from './components/MobileServerMenuToolbar.js';
+import { MobileServerMenuItem } from './components/MobileServerMenuItem.js';
 import { MobileRemoteDesktopMenuList } from './components/MobileRemoteDesktopMenuList.js';
 import { SharedStateIndicator } from './components/SharedStateIndicator.js';
 import { ServerLatencyIndicator } from './components/ServerLatencyIndicator.js';
@@ -13914,47 +13915,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                       />
                     ) : (
                       <>
-                        {unifiedServers.map((s) => {
-                          const presence = getServerPresence(s);
-                          const online = presence === 'online';
-                          const presenceColor = online ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
-                          const presenceSymbol = online ? '●' : presence === 'offline' ? '○' : '◌';
-                          const presenceLabel = online
-                            ? trans('server.online', { defaultValue: 'Online' })
-                            : presence === 'offline'
-                              ? trans('server.offline', { defaultValue: 'Offline' })
-                              : trans('server.status_unknown', { defaultValue: 'Status unknown' });
-                          return (
-                            <button
-                              key={s.id}
-                              class={`mobile-server-menu-item mobile-server-menu-server${s.id === selectedServerId ? ' active' : ''}${pinnedServerIds.has(s.id) ? ' pinned' : ''}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
-                              onClick={() => { handleUnifiedServerSelect(s); setShowMobileServerMenu(false); }}
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                setShowMobileServerMenu(false);
-                                openUnifiedServerContextMenu(s, e.clientX, e.clientY);
-                              }}
-                            >
-                              <span
-                                class={`mobile-server-menu-dot mobile-server-menu-dot-${presence}`}
-                                style={{ color: presenceColor }}
-                                title={presenceLabel}
-                                aria-label={presenceLabel}
-                              >
-                                {presenceSymbol}
-                              </span>
-                              <span class="mobile-server-menu-name">{s.name}</span>
-                              {!s.isSharedIn && (
-                                <PushStatusBadge enabled={effectivePushEnabledServerIdSet.has(s.id)} variant="inline" />
-                              )}
-                              {s.isSharedIn ? (
-                                <SharedStateIndicator variant="shared-in" iconOnly />
-                              ) : (
-                                <SharedStateIndicator state={managedSharedServerStateById.get(s.id) ?? null} iconOnly variant="shared-out" />
-                              )}
-                            </button>
-                          );
-                        })}
+                        {unifiedServers.map((s) => (
+                          <MobileServerMenuItem
+                            key={s.id}
+                            server={s}
+                            presence={getServerPresence(s)}
+                            active={s.id === selectedServerId}
+                            pinned={pinnedServerIds.has(s.id)}
+                            returnHint={showSharedReturnGuide && s.id === sharedReturnServer?.id}
+                            pushEnabled={effectivePushEnabledServerIdSet.has(s.id)}
+                            sharedOut={managedSharedServerStateById.get(s.id)}
+                            onClick={() => { handleUnifiedServerSelect(s); setShowMobileServerMenu(false); }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setShowMobileServerMenu(false);
+                              openUnifiedServerContextMenu(s, e.clientX, e.clientY);
+                            }}
+                          />
+                        ))}
                         {(restrictedSharedEntries.length > 0 || hasActiveServerPrivatePolicy || sharedEntriesError !== null) && (
                           <MobileSharedEntriesMenu
                             entries={restrictedSharedEntries}

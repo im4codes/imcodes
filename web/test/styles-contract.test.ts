@@ -1181,8 +1181,9 @@ describe('styles.css regression contracts', () => {
     expect(menuNameRule).not.toBeNull();
     expect(menuNameRule![0]).toMatch(/flex:\s*1\s+1\s+auto/);
     expect(menuNameRule![0]).toMatch(/min-width:\s*0/);
-    expect(menuNameRule![0]).toMatch(/white-space:\s*normal/);
-    expect(menuNameRule![0]).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(menuNameRule![0]).toMatch(/white-space:\s*nowrap/);
+    expect(menuNameRule![0]).toMatch(/overflow:\s*hidden/);
+    expect(serverItemRule![0]).toMatch(/height:\s*35px/);
 
     expect(bodyRule![0]).toMatch(/grid-auto-rows:\s*max-content/);
     expect(bodyRule![0]).toMatch(/align-content:\s*start/);
@@ -1194,11 +1195,12 @@ describe('styles.css regression contracts', () => {
     expect(sharedGrid?.[0]).toMatch(/overflow:\s*visible/);
 
     const app = readFileSync(resolve(__dirname, '../src/app.tsx'), 'utf8');
-    expect(app).toContain('mobile-server-menu-server');
+    const mobileItem = readFileSync(resolve(__dirname, '../src/components/MobileServerMenuItem.tsx'), 'utf8');
+    expect(app).toContain('<MobileServerMenuItem');
     expect(app).toContain('footer={<><LanguageSwitcher /><VoiceLanguageSwitcher /><R2RelayToggle /></>}');
     expect(app).toContain('server-item-pin');
     expect(app).not.toContain('mobile-server-menu-pin');
-    expect(app).toContain("? ' pinned'");
+    expect(mobileItem).toContain("? ' pinned'");
     expect(app).toContain('pinnedServerIds');
 
     const serverPinRule = css.match(/\.server-item-pin\s*\{[^}]*\}/);

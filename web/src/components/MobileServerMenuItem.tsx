@@ -1,0 +1,119 @@
+import type { JSX } from 'preact';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import type { SharedStateSummary } from '../tab-sharing-ui.js';
+import type { SharedPresenceState, UnifiedServerItem } from '../unified-server-projection.js';
+import { PushStatusBadge } from './PushStatusBadge.js';
+import { SharedStateIndicator } from './SharedStateIndicator.js';
+
+const COMPACT_FONT_SIZE = '11px';
+let measurementContext: CanvasRenderingContext2D | null | undefined;
+
+function shortenName(name: string, fits: (candidate: string) => boolean): string {
+  const characters = Array.from(name);
+  let shortened = name;
+  let min = 2;
+  let max = characters.length - 1;
+  while (min <= max) {
+    const count = Math.floor((min + max) / 2);
+    const prefix = Math.ceil(count / 2);
+    const suffix = count - prefix;
+    const candidate = `${characters.slice(0, prefix).join('')}...${characters.slice(-suffix).join('')}`;
+    if (fits(candidate)) {
+      shortened = candidate;
+      min = count + 1;
+    } else {
+      max = count - 1;
+    }
+  }
+  return shortened;
+}
+
+interface MobileServerMenuItemProps {
+  server: Pick<UnifiedServerItem, 'id' | 'name' | 'isSharedIn'>;
+  presence: SharedPresenceState;
+  active?: boolean;
+  pinned?: boolean;
+  returnHint?: boolean;
+  pushEnabled: boolean;
+  sharedOut?: SharedStateSummary | null;
+  onClick: () => void;
+  onContextMenu: (event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void;
+}
+
+export function MobileServerMenuItem({
+  server, presence, active, pinned, returnHint, pushEnabled, sharedOut, onClick, onContextMenu,
+}: MobileServerMenuItemProps) {
+  const { t } = useTranslation();
+  const { id, name, isSharedIn } = server;
+  const labelRef = useRef<HTMLSpanElement>(null);
+  const [fitted, setFitted] = useState({ name, text: name, compact: false });
+
+  useLayoutEffect(() => {
+    const label = labelRef.current;
+    const button = label?.parentElement;
+    if (!label || !button) return;
+    const fit = () => {
+      const width = label.getBoundingClientRect().width;
+      if (width <= 0) return;
+      if (measurementContext === undefined) measurementContext = document.createElement('canvas').getContext('2d');
+      const context = measurementContext;
+      if (!context) return;
+
+      const { fontStyle, fontWeight, fontFamily, fontSize } = getComputedStyle(button);
+      const text = name.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
+      const fits = (candidate: string) => context.measureText(candidate).width <= width;
+      context.font = `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily}`;
+      const compact = !fits(text);
+      let display = name;
+      if (compact) {
+        context.font = `${fontStyle} ${fontWeight} ${COMPACT_FONT_SIZE} ${fontFamily}`;
+        if (!fits(text)) display = shortenName(text, fits);
+      }
+      setFitted((previous) => previous.name === name && previous.text === display && previous.compact === compact
+        ? previous : { name, text: display, compact });
+    };
+    fit();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(fit);
+    observer?.observe(label);
+    return () => observer?.disconnect();
+  }, [name]);
+
+  const presenceLabel = presence === 'online'
+    ? t('server.online', { defaultValue: 'Online' })
+    : presence === 'offline'
+      ? t('server.offline', { defaultValue: 'Offline' })
+      : t('server.status_unknown', { defaultValue: 'Status unknown' });
+  const presenceSymbol = presence === 'online' ? '●' : presence === 'offline' ? '○' : '◌';
+  const current = fitted.name === name ? fitted : { text: name, compact: false };
+
+  return (
+    <button
+      type="button"
+      class={`mobile-server-menu-item mobile-server-menu-server${active ? ' active' : ''}${pinned ? ' pinned' : ''}${returnHint ? ' server-return-hint' : ''}`}
+      data-server-id={id}
+      data-shared-in={String(isSharedIn)}
+      aria-label={name}
+      title={name}
+      onClick={onClick}
+      onContextMenu={onContextMenu}
+    >
+      <span class="mobile-server-menu-badges mobile-server-menu-badges-left">
+        <span class={`mobile-server-menu-dot mobile-server-menu-dot-${presence}`} title={presenceLabel} aria-label={presenceLabel}>
+          {presenceSymbol}
+        </span>
+        {!isSharedIn && <PushStatusBadge enabled={pushEnabled} variant="inline" />}
+      </span>
+      <span class="mobile-server-menu-name" ref={labelRef} style={current.compact ? { fontSize: COMPACT_FONT_SIZE } : undefined}>
+        {current.text}
+      </span>
+      {(isSharedIn || sharedOut) && (
+        <span class="mobile-server-menu-badges mobile-server-menu-badges-right">
+          {isSharedIn
+            ? <SharedStateIndicator variant="shared-in" iconOnly />
+            : <SharedStateIndicator state={sharedOut} variant="shared-out" iconOnly />}
+        </span>
+      )}
+    </button>
+  );
+}

@@ -310,12 +310,14 @@ describe('Chromium responsive layout and interaction verification', () => {
     }
 
     const similarNames = ['vm-101', 'vm-102', 'vm-103', 'vm-104'];
-    const longName = '共享设备测试超长名称' + 'unbrokenlabel'.repeat(4);
+    const mediumName = 'Worker-lab17';
+    const longName = '共享设备测试超长名称' + 'unbrokenlabel'.repeat(3);
+    const sharedNames = ['vm-124-pub', '124', `${longName}-01`, `${longName}-02`];
     // 60 servers with the shared target in the fourth row of the mobile grid.
     const ownedList = Array.from({ length: 30 }, (_, i) => ({
       id: `dev-${i}`,
-      name: similarNames[i] ?? (i === 4 ? longName : `Server-Dev-${i}`),
-      status: 'online',
+      name: similarNames[i] ?? (i === 4 ? longName : i === 5 ? mediumName : `Server-Dev-${i}`),
+      status: i === 1 ? 'offline' : 'online',
       lastHeartbeatAt: Date.now(),
       createdAt: 1000 + i,
     }));
@@ -323,11 +325,11 @@ describe('Chromium responsive layout and interaction verification', () => {
     const sharedGrants: SharedEntrySummary[] = Array.from({ length: 30 }, (_, i) => ({
       id: `grant-${i}`,
       serverId: `shared-node-${i}`,
-      serverName: ['vm-124-pub', '124'][i] ?? `Shared-Remote-${i}`,
+      serverName: sharedNames[i] ?? `Shared-Remote-${i}`,
       role: 'participant',
       status: 'active',
       target: { kind: 'server', serverId: `shared-node-${i}` },
-      targetLabel: ['vm-124-pub', '124'][i] ?? `Shared-Remote-${i}`,
+      targetLabel: sharedNames[i] ?? `Shared-Remote-${i}`,
     }));
 
     const restrictedGrants: SharedEntrySummary[] = [
@@ -358,8 +360,7 @@ describe('Chromium responsive layout and interaction verification', () => {
           import { MobileServerMenuToolbar } from './src/components/MobileServerMenuToolbar.js';
           import { MobileSharedEntriesMenu } from './src/components/MobileSharedEntriesMenu.js';
           import { SharedEntriesPanel } from './src/components/SharedEntriesPanel.js';
-          import { SharedStateIndicator } from './src/components/SharedStateIndicator.js';
-          import { PushStatusBadge } from './src/components/PushStatusBadge.js';
+          import { MobileServerMenuItem } from './src/components/MobileServerMenuItem.js';
           import { projectUnifiedServerList, filterRestrictedSharedEntries } from './src/unified-server-projection.js';
 
           window.__appLog = [];
@@ -437,15 +438,15 @@ describe('Chromium responsive layout and interaction verification', () => {
                       onOpenControlledNodes: () => log('click-ai-desk', null),
                       isNativeApp: typeof isNative === 'boolean' ? isNative : true,
                     }),
-                    unified.map(s => {
-                      const presence = s.presence || (s.online ? 'online' : 'offline');
-                      const color = presence === 'online' ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
-                      const symbol = presence === 'online' ? '●' : presence === 'offline' ? '○' : '◌';
-                      return h('button', {
+                    unified.map(s =>
+                      h(MobileServerMenuItem, {
                         key: s.id,
-                        'data-server-id': s.id,
-                        'data-shared-in': s.isSharedIn ? 'true' : 'false',
-                        class: 'mobile-server-menu-item mobile-server-menu-server' + (s.id === activeServerId ? ' active' : '') + (s.isSharedIn ? ' mobile-shared-in' : ''),
+                        server: s,
+                        presence: s.presence,
+                        active: s.id === activeServerId,
+                        pinned: s.id === 'dev-3',
+                        pushEnabled: s.id === 'dev-0',
+                        sharedOut: s.id === 'dev-1' || s.id === 'dev-4' ? { outgoing: true } : null,
                         onClick: () => {
                           if (s.isSharedIn) {
                             if (s.sharedEntry) log('open-shared-entry', s.sharedEntry);
@@ -465,15 +466,8 @@ describe('Chromium responsive layout and interaction verification', () => {
                             log('open-owned-contextmenu', s.id);
                           }
                         }
-                      },
-                        h('span', { class: 'mobile-server-menu-dot mobile-server-menu-dot-' + presence, style: { color: color } }, symbol),
-                        h('span', { class: 'mobile-server-menu-name' }, s.name),
-                        s.isSharedIn
-                          ? h(SharedStateIndicator, { variant: 'shared-in', iconOnly: true })
-                          : h(PushStatusBadge, { enabled: s.id === 'dev-0', variant: 'inline' }),
-                        s.id === 'dev-4' && h(SharedStateIndicator, { variant: 'shared-out', state: { outgoing: true }, iconOnly: true })
-                      );
-                    }),
+                      })
+                    ),
                     restricted.length > 0 && h(MobileSharedEntriesMenu, {
                       entries: restricted,
                       onOpen: (entry) => log('open-restricted-shared', entry),
@@ -568,6 +562,7 @@ describe('Chromium responsive layout and interaction verification', () => {
             const cols = getComputedStyle(el).gridTemplateColumns.split(' ').length;
             return {
               columns: cols,
+              cellWidth: el.clientWidth / cols,
               horizontalOverflow: el.scrollWidth - el.clientWidth,
               scrollHeight: el.scrollHeight,
               clientHeight: el.clientHeight,
@@ -578,26 +573,87 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(bodyMetrics.horizontalOverflow).toBeLessThanOrEqual(1);
           expect(bodyMetrics.hasScroll).toBe(true);
 
-          const visibleNames = [...similarNames, longName, '124', 'vm-124-pub'];
-          const nameMetrics = await page.locator('.mobile-server-menu-name').evaluateAll((labels, names) =>
-            labels.flatMap((label) => {
-              const name = label.textContent ?? '';
-              if (!names.includes(name)) return [];
-              return [{
-                name,
+          const buttons = page.locator('.mobile-server-menu-server');
+          const nameMetrics = await buttons.evaluateAll((items) =>
+            items.map((button) => {
+              const label = button.querySelector('.mobile-server-menu-name')!;
+              const bounds = button.getBoundingClientRect();
+              return {
+                id: button.getAttribute('data-server-id'),
+                name: button.getAttribute('aria-label'),
+                title: button.getAttribute('title'),
+                text: label.textContent,
+                font: getComputedStyle(label).fontSize,
+                height: bounds.height,
+                width: bounds.width,
                 horizontalOverflow: label.scrollWidth - label.clientWidth,
                 verticalOverflow: label.scrollHeight - label.clientHeight,
-              }];
-            }), visibleNames);
-          expect(nameMetrics.map(({ name }) => name)).toEqual(visibleNames);
-          expect(nameMetrics.filter(({ horizontalOverflow, verticalOverflow }) =>
-            horizontalOverflow > 1 || verticalOverflow > 1)).toEqual([]);
-          expect(await page.locator('.mobile-server-menu-server.active .mobile-server-menu-name').textContent())
-            .toBe('vm-101');
+              };
+            }));
+          expect(nameMetrics.every(({ height, width, horizontalOverflow, verticalOverflow }) =>
+            height === 35 && Math.abs(width - bodyMetrics.cellWidth) < 0.5
+            && horizontalOverflow <= 1 && verticalOverflow <= 1)).toBe(true);
+          expect(nameMetrics.find(({ id }) => id === 'dev-0')).toMatchObject({ text: 'vm-101', font: '13px' });
+          expect(nameMetrics.find(({ id }) => id === 'dev-5')).toMatchObject({ text: mediumName, font: '11px' });
+          for (const [id, fullName] of [
+            ['dev-4', longName], ['shared-node-2', sharedNames[2]], ['shared-node-3', sharedNames[3]],
+          ]) {
+            const item = nameMetrics.find((metrics) => metrics.id === id)!;
+            expect(item).toMatchObject({ name: fullName, title: fullName, font: '11px' });
+            const [prefix, suffix] = item.text!.split('...');
+            expect(prefix).toBeTruthy();
+            expect(suffix).toBeTruthy();
+            expect(fullName.startsWith(prefix)).toBe(true);
+            expect(fullName.endsWith(suffix)).toBe(true);
+          }
+          expect(nameMetrics.find(({ id }) => id === 'shared-node-2')?.text)
+            .not.toBe(nameMetrics.find(({ id }) => id === 'shared-node-3')?.text);
+
+          const badges = await buttons.evaluateAll((items) => {
+            const bounds = (element: Element | null) => element?.getBoundingClientRect().toJSON() as DOMRect | undefined;
+            return items.filter((item) => ['dev-0', 'dev-1', 'dev-4', 'shared-node-2'].includes(item.getAttribute('data-server-id')!))
+              .map((item) => ({
+                id: item.getAttribute('data-server-id'),
+                button: bounds(item)!,
+                label: bounds(item.querySelector('.mobile-server-menu-name'))!,
+                dot: bounds(item.querySelector('.mobile-server-menu-dot'))!,
+                push: bounds(item.querySelector('.server-icon-push-badge-inline')),
+                share: bounds(item.querySelector('.share-state-indicator-icon-only')),
+              }));
+          });
+          const toolbarBottom = (await page.locator('.mobile-server-menu-tabs').boundingBox())!;
+          for (const { id, button, label, dot, push, share } of badges) {
+            expect(dot.left - button.left).toBeLessThan(12);
+            expect(dot.width).toBeLessThan(10);
+            expect(dot.top).toBeGreaterThanOrEqual(toolbarBottom.y + toolbarBottom.height);
+            for (const badge of [dot, push, share].filter((badge) => badge !== undefined)) {
+              expect(badge.top).toBeLessThan(button.top);
+              expect(badge.bottom).toBeGreaterThan(button.top);
+              expect(badge.bottom).toBeLessThan(label.top);
+            }
+            if (id === 'shared-node-2') {
+              expect(push).toBeUndefined();
+            } else {
+              expect(push!.left - dot.right).toBeCloseTo(2);
+              expect(push!.width).toBeLessThan(10);
+            }
+            if (id === 'dev-0') {
+              expect(share).toBeUndefined();
+            } else {
+              expect(button.right - share!.right).toBeLessThan(12);
+              expect(share!.width).toBeLessThan(12);
+            }
+          }
+          expect(await page.locator('[data-server-id="dev-0"] .server-icon-push-badge-inline.is-enabled').isVisible()).toBe(true);
+          expect(await page.locator('[data-server-id="dev-1"] .mobile-server-menu-dot-offline').isVisible()).toBe(true);
+          expect(await page.locator('[data-server-id="shared-node-2"] .mobile-server-menu-dot-unknown').isVisible()).toBe(true);
           const longButton = page.locator('.mobile-server-menu-server[data-server-id="dev-4"]');
           expect(await longButton.locator('.mobile-server-menu-dot').isVisible()).toBe(true);
           expect(await longButton.locator('.server-icon-push-badge-inline.is-muted').isVisible()).toBe(true);
           expect(await longButton.locator('.share-state-indicator-shared-out').isVisible()).toBe(true);
+          if (vp.width === 390) {
+            await page.locator('.mobile-server-menu').first().screenshot({ path: resolve(artifactDir, 'mobile-server-menu.png') });
+          }
 
           // 3. Fixed language footer must be visible and at bottom
           const footerBox = await page.locator('.mobile-server-menu-language').boundingBox();
@@ -657,6 +713,9 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(await sharedBtn.locator('.share-state-indicator-shared-in').isVisible()).toBe(true);
           await sharedBtn.tap({ timeout: 2000 });
           await page.getByText('124', { exact: true }).tap({ timeout: 2000 });
+          for (const name of sharedNames.slice(2)) {
+            await page.getByRole('button', { name, exact: true }).tap({ timeout: 2000 });
+          }
 
           // 6. Interactive tap on language switcher executes real Preact state change
           const langBtn = page.locator('#lang-btn');
@@ -681,7 +740,7 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(logs.some((l: any) => l.action === 'click-change-server')).toBe(true);
           expect(logs.some((l: any) => l.action === 'click-ai-desk')).toBe(true);
           expect(logs.filter((log: { action: string }) => log.action === 'open-shared-entry')
-            .map((log: { payload: SharedEntrySummary }) => log.payload.id)).toEqual(['grant-0', 'grant-1']);
+            .map((log: { payload: SharedEntrySummary }) => log.payload.id)).toEqual(['grant-0', 'grant-1', 'grant-2', 'grant-3']);
           expect(logs.some((l: any) => l.action === 'change-lang' && l.payload === '中文')).toBe(true);
           expect(logs.some((l: any) => l.action === 'open-owned-contextmenu')).toBe(true);
           expect(logs.some((l: any) => l.action === 'suppressed-shared-contextmenu')).toBe(true);

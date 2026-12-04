@@ -482,6 +482,7 @@ html.native-ios-mac .chat-dl-btn {
 .tab-session-error { margin-left: 4px; font-size: 11px; line-height: 1; flex-shrink: 0; }
 .tab.pinned { --tab-pinned-edge: inset 2px 0 0 rgba(251,191,36,0.45); box-shadow: inset 0 1px 0 rgba(245,158,11,0.34), var(--tab-pinned-edge); }
 .tab { min-height: 34px; min-width: calc(5ch + 30px); padding: 0 15px; cursor: pointer; color: #94a3b8; border: 1px solid rgba(148,163,184,0.26); border-bottom: none; border-radius: 8px 8px 0 0; white-space: nowrap; font-size: 12px; font-weight: 600; transition: color 0.14s, background 0.14s, border-color 0.14s, box-shadow 0.14s, transform 0.1s; background: linear-gradient(180deg, rgba(20,31,52,0.82) 0%, rgba(10,17,31,0.94) 100%); --tab-pinned-edge: 0 0 0 transparent; box-shadow: inset 0 1px 0 rgba(255,255,255,0.06); display: flex; align-items: center; justify-content: center; position: relative; overflow: visible; }
+.mobile-server-menu-badges,
 .tab-top-left-badges { position: absolute; top: -3px; left: 0; display: inline-flex; align-items: center; gap: 2px; z-index: 3; pointer-events: none; }
 .session-tab-seq { display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; line-height: 1; padding: 1px 3px; border-radius: 4px; background: rgba(11,19,35,0.96); border: 1px solid rgba(125,211,252,0.42); color: #bae6fd; font-variant-numeric: tabular-nums; box-sizing: border-box; vertical-align: middle; }
 .tab.active .session-tab-seq { background: rgba(8,51,68,0.96); border-color: rgba(103,232,249,0.92); color: #ecfeff; box-shadow: 0 0 8px rgba(34,211,238,0.36); }
@@ -537,12 +538,16 @@ html.native-ios-mac .chat-dl-btn {
 .share-state-indicator-shared-in { border-color: rgba(168,85,247,0.65); background: rgba(147,51,234,0.28); color: #f3e8ff; box-shadow: 0 0 0 1px rgba(168,85,247,0.18), 0 0 12px rgba(168,85,247,0.24); }
 .share-state-indicator-icon-only.share-state-indicator-shared-in { border-color: rgba(192,132,252,0.70); background: rgba(147,51,234,0.38); color: #faf5ff; }
 .share-state-icon-return { display: inline-block; vertical-align: middle; flex-shrink: 0; filter: drop-shadow(0 0 5px rgba(192,132,252,0.55)); }
+.mobile-server-menu-badges .share-state-indicator-icon-only,
 .tab-top-left-badges .share-state-indicator-icon-only,
 .tab > .share-state-indicator-icon-only { width: auto; height: auto; min-width: 0; margin: 0; padding: 0; border: none; background: transparent; color: #a5f3fc; box-shadow: none; line-height: 1; }
+.mobile-server-menu-badges .share-state-indicator-icon-only .share-state-icon,
 .tab-top-left-badges .share-state-indicator-icon-only .share-state-icon,
 .tab > .share-state-indicator-icon-only .share-state-icon { font-size: 9px; line-height: 1; filter: drop-shadow(0 0 4px rgba(34,211,238,0.55)); }
+.mobile-server-menu-badges .share-state-indicator-icon-only .share-state-icon-return,
 .tab-top-left-badges .share-state-indicator-icon-only .share-state-icon-return,
 .tab > .share-state-indicator-icon-only .share-state-icon-return { width: 9px; height: 9px; }
+.mobile-server-menu-badges .share-state-indicator-icon-only.share-state-indicator-shared-in,
 .tab-top-left-badges .share-state-indicator-icon-only.share-state-indicator-shared-in { color: #e9d5ff; }
 .share-state-dot { width: 5px; height: 5px; border-radius: 999px; background: #34d399; box-shadow: 0 0 8px rgba(52,211,153,0.65); flex-shrink: 0; }
 .share-state-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -6037,8 +6042,16 @@ html.native-ios-mac .chat-dl-btn {
 .mobile-server-menu-body::-webkit-scrollbar-track { background: transparent; }
 .mobile-server-menu-body::-webkit-scrollbar-thumb { background: rgba(125, 211, 252, 0.28); border-radius: 999px; }
 .mobile-server-menu-item { display: flex; align-items: center; gap: 7px; grid-column: 1 / -1; width: 100%; min-width: 0; padding: 10px 14px; background: none; border: none; color: #cbd5e1; font-size: 13px; font-family: inherit; text-align: left; cursor: pointer; }
-.mobile-server-menu-server { grid-column: auto; padding-inline: 6px; gap: 5px; }
-.mobile-server-menu-name { min-width: 0; flex: 1 1 auto; white-space: normal; overflow-wrap: anywhere; }
+.mobile-server-menu-server { position: relative; grid-column: auto; box-sizing: border-box; height: 35px; padding: 0 6px; border-top: 1px solid rgba(148, 163, 184, 0.18); }
+.mobile-server-menu-name { min-width: 0; flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 15px; }
+.mobile-server-menu-badges { top: -5px; left: 6px; height: 10px; padding: 0 2px; border-radius: 3px; background: #1e293b; }
+.mobile-server-menu-badges-right { left: auto; right: 6px; }
+.mobile-server-menu-badges .server-icon-push-badge-inline,
+.mobile-server-menu-badges .server-icon-push-badge-inline svg { width: 9px; height: 9px; }
+.mobile-server-menu-dot { font-size: 9px; line-height: 1; }
+.mobile-server-menu-dot-online { color: #4ade80; }
+.mobile-server-menu-dot-offline { color: #475569; }
+.mobile-server-menu-dot-unknown { color: #94a3b8; }
 .mobile-server-menu-item > .share-state-indicator { margin-left: auto; flex: 0 0 auto; }
 .mobile-server-menu-item:hover, .mobile-server-menu-item:active { background: #334155; }
 .mobile-server-menu-item.active { color: #93c5fd; background: #1d4ed820; }
