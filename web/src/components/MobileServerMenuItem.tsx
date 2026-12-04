@@ -94,6 +94,7 @@ export function MobileServerMenuItem({
       data-server-id={id}
       data-shared-in={String(isSharedIn)}
       aria-label={name}
+      aria-current={active ? 'true' : undefined}
       title={name}
       onClick={onClick}
       onContextMenu={onContextMenu}

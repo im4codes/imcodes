@@ -653,6 +653,40 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(await longButton.locator('.share-state-indicator-shared-out').isVisible()).toBe(true);
           if (vp.width === 390) {
             await page.locator('.mobile-server-menu').first().screenshot({ path: resolve(artifactDir, 'mobile-server-menu.png') });
+
+            const selected = page.locator('.mobile-server-menu-server[aria-current="true"]');
+            expect(await selected.count()).toBe(1);
+            expect(await selected.getAttribute('data-server-id')).toBe('dev-0');
+            const getHighlight = (button: Element) => {
+              const { backgroundImage, boxShadow, color } = getComputedStyle(button);
+              return { backgroundImage, boxShadow, color };
+            };
+            const activeStyle = await selected.evaluate(getHighlight);
+            expect(activeStyle.backgroundImage).toContain('linear-gradient');
+            expect(activeStyle.boxShadow).toContain('rgb(56, 189, 248) 0px 0px 0px 2px inset');
+            expect(activeStyle.color).toBe('rgb(240, 249, 255)');
+
+            const pinned = buttons.filter({ hasText: similarNames[3]! });
+            const pinnedIdleStyle = await pinned.evaluate(getHighlight);
+            await pinned.tap({ timeout: 2000 });
+            const pinnedSelected = page.locator('.mobile-server-menu-server.pinned[aria-current="true"]');
+            expect(await pinnedSelected.getAttribute('data-server-id')).toBe('dev-3');
+            const previous = page.locator('.mobile-server-menu-server[data-server-id="dev-0"]');
+            expect(await previous.getAttribute('aria-current')).toBeNull();
+            expect(await selected.count()).toBe(1);
+            const pinnedActiveStyle = await pinnedSelected.evaluate(getHighlight);
+            expect(pinnedActiveStyle.backgroundImage).toBe(activeStyle.backgroundImage);
+            expect(pinnedActiveStyle.backgroundImage).not.toBe(pinnedIdleStyle.backgroundImage);
+            expect(pinnedActiveStyle.color).toBe(activeStyle.color);
+            expect(pinnedActiveStyle.boxShadow).toContain('rgb(56, 189, 248) 0px 0px 0px 2px inset');
+            expect(pinnedActiveStyle.boxShadow).toContain('rgb(74, 222, 128) 2px 0px 0px 0px inset');
+            expect(await pinnedSelected.evaluate((button) => {
+              const bounds = button.getBoundingClientRect();
+              const badge = button.querySelector('.mobile-server-menu-badges-left')!.getBoundingClientRect();
+              return bounds.height === 35 && getComputedStyle(button).overflow === 'visible'
+                && badge.top < bounds.top && badge.bottom > bounds.top;
+            })).toBe(true);
+            await previous.tap({ timeout: 2000 });
           }
 
           // 3. Fixed language footer must be visible and at bottom
