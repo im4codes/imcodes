@@ -421,8 +421,8 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
               stroke-linecap="round"
               stroke-linejoin="round"
             >
-              <path d="M7 2l1.4 3.6L12 7 8.4 8.4 7 12 5.6 8.4 2 7l3.6-1.4L7 2Z" />
-              <path d="M12.5 10.5v4m-2-2h4" />
+              <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5" />
+              <path d={nonDeveloperMode ? 'M2.5 2 13.5 14' : 'M9.5 2.5 6.5 13.5'} />
             </svg>
           </button>
           {!nonDeveloperMode && (

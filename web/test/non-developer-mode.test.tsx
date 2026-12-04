@@ -273,6 +273,8 @@ describe('Global Non-Developer UI Mode', () => {
     );
 
     const toggleBtn = screen.getByTestId('nondev-mode-toggle');
+    const readIconPaths = () => Array.from(toggleBtn.querySelectorAll('svg path'), (path) => path.getAttribute('d'));
+    const developerPaths = readIconPaths();
     expect(toggleBtn.textContent?.trim()).toBe('');
     expect(toggleBtn.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
     expect(toggleBtn.classList.contains('shortcut-btn-icon')).toBe(true);
@@ -295,6 +297,8 @@ describe('Global Non-Developer UI Mode', () => {
       expect(toggleBtn.getAttribute('aria-pressed')).toBe('true');
       expect(toggleBtn.getAttribute('aria-label')).toBe('Toggle Global Non-Developer Mode');
       expect(toggleBtn.getAttribute('title')).toBe('Switch to Developer Mode');
+      expect(readIconPaths()[0]).toBe(developerPaths[0]);
+      expect(readIconPaths()[1]).not.toBe(developerPaths[1]);
       expect(container.querySelector('.shortcut-btn-tools-wrapper')).toBeNull();
       expect(container.querySelector('.session-usage-tokens')).toBeNull();
       expect(container.querySelector('.session-usage-cost')).toBeNull();
@@ -308,6 +312,7 @@ describe('Global Non-Developer UI Mode', () => {
       expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
       expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
       expect(toggleBtn.getAttribute('title')).toBe('Switch to Non-Developer Mode');
+      expect(readIconPaths()).toEqual(developerPaths);
       expect(container.querySelector('.shortcut-btn-tools-wrapper')).toBeTruthy();
     });
   });

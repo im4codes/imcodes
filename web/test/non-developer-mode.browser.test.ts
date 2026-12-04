@@ -319,15 +319,35 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       // Render main view at 390px and flip Non-Developer Mode ON via the real toggle
       await mobilePage.evaluate(() => { window.__mountMain(true); });
       const mobileToggle = mobilePage.getByTestId('nondev-mode-toggle');
+      const mobileIcon = mobileToggle.locator('svg');
       const mobileToggleRect = await mobileToggle.boundingBox();
       const wrenchRect = await mobilePage.locator('.session-usage-footer .shortcut-btn-tools').boundingBox();
       expect(wrenchRect).toMatchObject({ width: 26 });
       expect(mobileToggleRect).toMatchObject({ width: 26, height: wrenchRect?.height, y: wrenchRect?.y });
-      await mobileToggle.click();
+      expect(await mobileIcon.boundingBox()).toMatchObject({ width: 13, height: 13 });
+      const developerIcon = await mobileIcon.innerHTML();
+      const screenshotPath = process.env.NONDEV_BUTTON_SCREENSHOT_PATH;
+      const developerScreenshot = screenshotPath ? await mobileToggle.screenshot() : null;
+      await mobileToggle.tap();
       await mobilePage.waitForSelector('[data-testid="nondev-supervision-toggle"]');
       await mobilePage.waitForSelector('[data-testid="nondev-active-openspec-stop"]');
       await mobilePage.waitForSelector('[data-testid="nondev-active-discussion-stop"]');
       await mobilePage.waitForSelector('[data-testid="session-model-trigger"]');
+      expect(await mobileToggle.getAttribute('aria-pressed')).toBe('true');
+      expect(await mobileToggle.boundingBox()).toMatchObject({ width: 26, height: mobileToggleRect?.height });
+      expect(await mobileIcon.boundingBox()).toMatchObject({ width: 13, height: 13 });
+      const ordinaryIcon = await mobileIcon.innerHTML();
+      expect(ordinaryIcon).not.toBe(developerIcon);
+      if (screenshotPath && developerScreenshot) {
+        const ordinaryScreenshot = await mobileToggle.screenshot();
+        const comparison = await browser.newPage({ viewport: { width: 206, height: 82 }, deviceScaleFactor: 2 });
+        await comparison.setContent(`<body style="margin:0;display:flex;justify-content:space-evenly;align-items:center;height:100vh;background:#0f172a;color:#e2e8f0;font:12px system-ui">
+          <figure style="margin:0;text-align:center"><img width="26" src="data:image/png;base64,${developerScreenshot.toString('base64')}" alt=""><figcaption>开发者模式</figcaption></figure>
+          <figure style="margin:0;text-align:center"><img width="26" src="data:image/png;base64,${ordinaryScreenshot.toString('base64')}" alt=""><figcaption>普通模式</figcaption></figure>
+        </body>`);
+        await comparison.screenshot({ path: screenshotPath });
+        await comparison.close();
+      }
 
       const mobileGeometry = await mobilePage.evaluate(() => {
         const vw = window.innerWidth;
@@ -399,9 +419,10 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(mobileGeometry.subbar.outOfBounds).toEqual([]);
       expect(mobileGeometry.subbar.overlaps).toEqual([]);
 
-      await mobilePage.click('[data-testid="session-model-trigger"]');
+      const mobileModelTrigger = mobilePage.getByTestId('session-model-trigger');
+      await mobileModelTrigger.tap();
       await mobilePage.waitForSelector('.menu-dropdown [title="sonnet"]');
-      await mobilePage.mouse.click(2, 2);
+      await mobileModelTrigger.tap();
       await mobilePage.waitForSelector('.menu-dropdown [title="sonnet"]', { state: 'hidden' });
 
       // Mount mobile SubSessionWindow at 390px with Non-Developer Mode enabled
@@ -489,7 +510,22 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(desktopWin.hasTools).toBe(false);
       expect(desktopWin.hasTargetMachine).toBe(true);
       expect(desktopWin.hasStop).toBe(true);
-      expect(await desktopPage.getByTestId('nondev-mode-toggle').boundingBox()).toMatchObject({ width: 28 });
+      const desktopToggle = desktopPage.getByRole('button', { name: 'non_dev_mode.toggle_aria' });
+      const desktopIcon = desktopToggle.locator('svg');
+      const desktopRect = await desktopToggle.boundingBox();
+      expect(desktopRect).toMatchObject({ width: 28 });
+      expect(await desktopIcon.innerHTML()).toBe(ordinaryIcon);
+      await desktopToggle.press('Enter');
+      await expect.poll(() => desktopToggle.getAttribute('aria-pressed')).toBe('false');
+      expect(await desktopIcon.innerHTML()).toBe(developerIcon);
+      expect(await desktopToggle.boundingBox()).toMatchObject({ width: 28, height: desktopRect?.height });
+      const desktopWrench = desktopPage.locator('.subsession-window .shortcut-btn-tools');
+      const wrenchPressed = await desktopWrench.getAttribute('aria-pressed');
+      await desktopWrench.click();
+      await expect.poll(() => desktopWrench.getAttribute('aria-pressed')).toBe(wrenchPressed === 'true' ? 'false' : 'true');
+      await desktopToggle.press('Space');
+      await expect.poll(() => desktopToggle.getAttribute('aria-pressed')).toBe('true');
+      expect(await desktopIcon.innerHTML()).toBe(ordinaryIcon);
     } finally {
       await browser.close();
     }
