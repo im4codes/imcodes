@@ -2537,6 +2537,30 @@ type ComposerUploadEntry = {
   listeners: Set<(snapshot: ComposerUploadSnapshot) => void>;
 };
 
+type UploadChoiceScope = {
+  userId: string | null;
+  serverId: string | null;
+  sessionName: string | null;
+};
+
+type PendingUploadChoice = {
+  files: File[];
+  source: 'paste' | 'drop';
+  scope: UploadChoiceScope;
+};
+
+function matchesUploadChoiceScope(a: UploadChoiceScope, b: UploadChoiceScope): boolean {
+  return a.userId === b.userId && a.serverId === b.serverId && a.sessionName === b.sessionName;
+}
+
+function isComposerUploadInProgress(item: ComposerUploadItem): boolean {
+  return item.status === 'uploading' || (item.status === 'done' && !item.attachmentPath);
+}
+
+function blocksComposerUploadSend(item: ComposerUploadItem): boolean {
+  return isComposerUploadInProgress(item) || item.status === 'error';
+}
+
 const DEFAULT_COMPOSER_UPLOAD_STATE: ComposerUploadSnapshot = {
   uploads: [],
   error: null,
@@ -2599,11 +2623,13 @@ function updateComposerUploadSnapshot(key: string, patch: Partial<ComposerUpload
   for (const listener of entry.listeners) listener(next);
 }
 
-function addComposerUploadItems(key: string, items: ComposerUploadItem[]): void {
+function addComposerUploadItems(key: string, items: ComposerUploadItem[], replaceIds: readonly string[] = []): void {
   const entry = getComposerUploadEntry(key);
+  const replaced = new Set(replaceIds);
+  // Publish one snapshot so a retry never leaves the composer without a blocking row.
   updateComposerUploadSnapshot(key, {
     error: null,
-    uploads: [...entry.snapshot.uploads, ...items],
+    uploads: [...entry.snapshot.uploads.filter((item) => !replaced.has(item.id)), ...items],
   });
 }
 
@@ -4418,22 +4444,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [uploadMenuScope, setUploadMenuScope] = useState<UploadChoiceScope | null>(null);
   const uploadMenuScopeRef = useRef<UploadChoiceScope | null>(null);
   uploadMenuScopeRef.current = uploadMenuScope;
-  type UploadChoiceScope = {
-    userId: string | null;
-    serverId: string | null;
-    sessionName: string | null;
-  };
-  type PendingUploadChoice = {
-    files: File[];
-    source: 'paste' | 'drop';
-    scope: UploadChoiceScope;
-  };
-  const matchesUploadChoiceScope = (a: UploadChoiceScope, b: UploadChoiceScope): boolean => (
-    a.userId === b.userId && a.serverId === b.serverId && a.sessionName === b.sessionName
-  );
   const [pendingUploadChoice, setPendingUploadChoice] = useState<PendingUploadChoice | null>(null);
   const pendingUploadChoiceRef = useRef<PendingUploadChoice | null>(null);
-  pendingUploadChoiceRef.current = pendingUploadChoice;
   const [rememberUploadDefault, setRememberUploadDefault] = useState(false);
   const uploadChoiceDirectBtnRef = useRef<HTMLButtonElement>(null);
   const wasUploadChoiceOpenRef = useRef(false);
@@ -4474,9 +4486,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // composer.  The path check closes the small render window between a
   // transfer settling and the attachment list update (and also fails closed
   // for any stale row restored from an older build).
-  const uploading = uploadRows.some((item) => (
-    item.status === 'uploading' || (item.status === 'done' && !item.attachmentPath)
-  ));
+  const uploading = uploadRows.some(isComposerUploadInProgress);
   const uploadNow = useNowTicker(uploading);
   const uploadError = uploadSnapshot.error;
   const [sendWarning, setSendWarning] = useState<string | null>(null);
@@ -8032,13 +8042,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return commandId;
   }, [activeSession, ws]);
 
+  const getUploadSendWarning = useCallback(() => {
+    const { uploads } = getComposerUploadSnapshot(composerUploadKey);
+    const blockingUpload = uploads.find(blocksComposerUploadSend);
+    if (blockingUpload) {
+      return t(blockingUpload.status === 'error' ? 'upload.send_blocked_failed' : 'upload.uploading');
+    }
+    // The live transfer may have settled before its daemon path reaches the rendered draft.
+    if (uploading) return t('upload.uploading');
+    const choice = pendingUploadChoiceRef.current;
+    if (choice && !inputDisabledRef.current && serverId && isServerR2RelayEnabled()
+      && matchesUploadChoiceScope(choice.scope, {
+        userId: getFileRelayUser(),
+        serverId,
+        sessionName: activeSession?.name ?? null,
+      })) {
+      return t('upload.send_blocked_choice');
+    }
+    return null;
+  }, [activeSession?.name, composerUploadKey, serverId, t, uploading]);
+
   const finalizeSend = useCallback((
     payload: PendingSendPayload,
     options?: { clearComposer?: boolean; programmaticDelegation?: boolean; retainOnRejection?: boolean },
   ): 'accepted' | 'rejected' => {
     if (!activeSession) return 'rejected';
-    if (uploading && !options?.programmaticDelegation) {
-      showSendWarning(t('upload.uploading'));
+    const uploadWarning = options?.programmaticDelegation ? null : getUploadSendWarning();
+    if (uploadWarning) {
+      showSendWarning(uploadWarning);
       return 'rejected';
     }
     const isP2pSend = (
@@ -8186,7 +8217,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearComposerState();
     }
     return localFailure ? 'rejected' : 'accepted';
-  }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, dismissInlineMachinePicker, draftKey, editingQueuedMessageId, effectiveRuntimeType, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, t, taskQuote, transportSendShouldQueue, uploading]);
+  }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, dismissInlineMachinePicker, draftKey, editingQueuedMessageId, effectiveRuntimeType, getUploadSendWarning, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, t, taskQuote, transportSendShouldQueue]);
 
   const handleQueuedMessageEdit = useCallback((entry: { clientMessageId: string; text: string }) => {
     if (!isEditableQueuedEntry(entry)) return;
@@ -8458,6 +8489,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     clearSendWarning();
     const comboMode = typeof payload.extra.p2pMode === 'string' ? payload.extra.p2pMode : null;
     if (comboMode && isComboMode(comboMode) && !skipComboSendConfirm) {
+      const uploadWarning = getUploadSendWarning();
+      if (uploadWarning) {
+        showSendWarning(uploadWarning);
+        return 'rejected';
+      }
       setRememberComboSendChoice(false);
       const confirmation: PendingComboSendConfirmation = {
         payload,
@@ -8473,7 +8509,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return 'pending';
     }
     return finalizeSend(payload, options);
-  }, [clearSendWarning, closeQuickSuggestions, finalizeSend, getSendValidationError, showSendWarning, skipComboSendConfirm, t]);
+  }, [clearSendWarning, closeQuickSuggestions, finalizeSend, getSendValidationError, getUploadSendWarning, showSendWarning, skipComboSendConfirm, t]);
 
   const setVoiceInputModelLoadingHandler = useCallback(
     (cb: ((loading: boolean, variant?: string) => void) | null) => {
@@ -10762,6 +10798,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       autoRetryCount?: number;
       preferRelay?: boolean;
     }>,
+    replaceIds: readonly string[] = [],
   ): Promise<boolean> => {
     if (entries.length === 0 || !serverId) return false;
     setBackgroundTransferKeepAliveLabels({
@@ -10807,7 +10844,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadRetryFiles.set(entry.item.id, entry.file);
       composerUploadClientIds.set(entry.item.id, entry.clientUploadId);
     }
-    addComposerUploadItems(uploadKey, prepared.map((entry) => entry.item));
+    for (const id of replaceIds) {
+      composerUploadRetryFiles.delete(id);
+      composerUploadClientIds.delete(id);
+    }
+    addComposerUploadItems(uploadKey, prepared.map((entry) => entry.item), replaceIds);
 
     const settledUploadIds: string[] = [];
     // Uploads run concurrently, but composer sequence numbers follow the
@@ -11033,17 +11074,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const file = composerUploadRetryFiles.get(item.id);
     if (!file) return;
     const clientUploadId = composerUploadClientIds.get(item.id);
-    composerUploadRetryFiles.delete(item.id);
-    composerUploadClientIds.delete(item.id);
-    removeComposerUploadItems(composerUploadKey, [item.id]);
-    updateComposerUploadSnapshot(composerUploadKey, { error: null });
     void startComposerUploads([{
       file,
       clientUploadId,
       fromPersistedStore: true,
       ...(item.preferRelay ? { preferRelay: true } : {}),
-    }]);
-  }, [composerUploadKey, startComposerUploads]);
+    }], [item.id]);
+  }, [startComposerUploads]);
 
   const handleDismissFailedUpload = useCallback((item: ComposerUploadItem) => {
     const clientUploadId = composerUploadClientIds.get(item.id);
@@ -11078,14 +11115,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       autoRetryCount?: number;
       preferRelay?: boolean;
     }> = [];
-    const removeIds: string[] = [];
+    const replaceIds: string[] = [];
     for (const item of candidates) {
       const file = composerUploadRetryFiles.get(item.id);
       if (!file) continue;
       const clientUploadId = composerUploadClientIds.get(item.id);
-      composerUploadRetryFiles.delete(item.id);
-      composerUploadClientIds.delete(item.id);
-      removeIds.push(item.id);
+      replaceIds.push(item.id);
       entries.push({
         file,
         clientUploadId,
@@ -11096,10 +11131,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           : {}),
       });
     }
-    if (entries.length === 0) return;
-    removeComposerUploadItems(composerUploadKey, removeIds);
-    updateComposerUploadSnapshot(composerUploadKey, { error: null });
-    void startComposerUploads(entries);
+    void startComposerUploads(entries, replaceIds);
   }, [composerUploadKey, connected, startComposerUploads]);
 
   const autoRetryFailedUploadsRef = useRef(autoRetryFailedUploads);
@@ -11386,19 +11418,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         void uploadAttachmentFiles(snapshot, { preferRelay: true });
         return;
       }
-      setPendingUploadChoice((prev) => {
-        const sameScopePrev = prev && matchesUploadChoiceScope(prev.scope, liveScope) ? prev : null;
-        if (!sameScopePrev) {
-          setRememberUploadDefault(false);
-        }
-        const next: PendingUploadChoice = {
-          files: sameScopePrev ? [...sameScopePrev.files, ...snapshot] : snapshot,
-          source,
-          scope: liveScope,
-        };
-        pendingUploadChoiceRef.current = next;
-        return next;
-      });
+      const prev = pendingUploadChoiceRef.current;
+      const sameScopePrev = prev && matchesUploadChoiceScope(prev.scope, liveScope) ? prev : null;
+      if (!sameScopePrev) setRememberUploadDefault(false);
+      const next: PendingUploadChoice = {
+        files: sameScopePrev ? [...sameScopePrev.files, ...snapshot] : snapshot,
+        source,
+        scope: liveScope,
+      };
+      pendingUploadChoiceRef.current = next;
+      setPendingUploadChoice(next);
       return;
     }
     void uploadAttachmentFiles(snapshot);
@@ -11795,7 +11824,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
     + Number(showEmbeddedAttachmentButton)
     + Number(showEmbeddedMobileSendButton);
-  const sendDisabled = inputDisabled || uploading || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected;
   const uploadDisabled = inputDisabled || uploading;
   const activePendingUploadChoice = (
     pendingUploadChoice
@@ -11806,6 +11834,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   )
     ? pendingUploadChoice
     : null;
+  const sendBlockedByUpload = uploadRows.some(blocksComposerUploadSend) || activePendingUploadChoice !== null;
+  const sendDisabled = inputDisabled || sendBlockedByUpload || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected;
   const clearPendingUploadChoice = useCallback(() => {
     pendingUploadChoiceRef.current = null;
     setPendingUploadChoice(null);
@@ -11826,13 +11856,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       serverId: serverId ?? null,
       sessionName: activeSession?.name ?? null,
     };
-    clearPendingUploadChoice();
     if (
       !liveR2Available
       || inputDisabled
       || !liveScope.serverId
       || !matchesUploadChoiceScope(choice.scope, liveScope)
     ) {
+      clearPendingUploadChoice();
       focusComposerForTyping();
       return;
     }
@@ -11844,6 +11874,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       );
     }
     void uploadAttachmentFiles(choice.files, preferRelay ? { preferRelay: true } : undefined);
+    clearPendingUploadChoice();
     focusComposerForTyping();
   }, [activeSession?.name, clearPendingUploadChoice, focusComposerForTyping, inputDisabled, rememberUploadDefault, serverId, uploadAttachmentFiles]);
   const openUploadMenu = useCallback(() => {

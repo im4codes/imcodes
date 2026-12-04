@@ -419,6 +419,7 @@ import {
   SessionControls,
   isCaretAtComposerLineBoundary,
   readComposerElementText,
+  resetPendingUploadRecoveryForTests,
 } from '../../src/components/SessionControls.js';
 import { DirectFileTransferFailure } from '../../src/direct-file-transfer.js';
 import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
@@ -10224,6 +10225,8 @@ afterEach(() => {
     // composer's module-level upload list, which is keyed by session, and must
     // not leak into the upload tests that use 'my-session'.
     const SESSION = 'notepad-session';
+    beforeEach(resetPendingUploadRecoveryForTests);
+
     function renderForNotepad(ws: ReturnType<typeof makeWs>) {
       render(
         <SessionControls
@@ -10346,12 +10349,13 @@ afterEach(() => {
       });
       await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(1));
       fireEvent.click(screen.getByTitle('voice_input'));
-      // Let the slow upload fail so the next send is no longer blocked.
+      // Dismiss the failed upload so the next send can use the retained notepad.
       return async () => {
         await act(async () => {
           failSlowUpload(new Error('slow upload failed'));
           await Promise.resolve();
         });
+        fireEvent.click(screen.getByRole('button', { name: /dismiss_failure: slow\.txt/ }));
       };
     }
 

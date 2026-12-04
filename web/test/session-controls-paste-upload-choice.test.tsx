@@ -244,6 +244,41 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     expect(directMocks.uploadFileWithDirectFallback.mock.calls[1]?.[0]).not.toHaveProperty('preferRelay', true);
   });
 
+  it('blocks sends until the pasted file transport choice is resolved', () => {
+    setServerR2RelayEnabled(true);
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as never}
+        connected={true}
+        activeSession={makeSession('r2-paste')}
+        quickData={makeQuickData() as never}
+        serverId="srv-1"
+      />,
+    );
+    const input = screen.getByRole('textbox');
+    input.textContent = 'send with the pasted file';
+    fireEvent.input(input);
+    act(() => {
+      fireEvent.paste(input, {
+        clipboardData: { files: [new File(['file'], 'pasted.txt')], getData: () => '' },
+      });
+      fireEvent.keyDown(input, { key: 'Enter' });
+    });
+
+    const send = screen.getByRole<HTMLButtonElement>('button', { name: 'common.send' });
+    expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+    expect(send.disabled).toBe(true);
+    expect(screen.getByText('upload.send_blocked_choice')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('upload-choice-cancel-btn'));
+    expect(send.disabled).toBe(false);
+    fireEvent.click(send);
+    expect(ws.sendSessionCommandUrgent).toHaveBeenCalledExactlyOnceWith('send', expect.objectContaining({
+      text: 'send with the pasted file',
+    }));
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+  });
+
   it('prompts on paste when R2 relay is enabled, snapshots mutable FileList, and routes Direct vs Relay vs Cancel/Esc cleanly', async () => {
     setServerR2RelayEnabled(true);
     const { container } = render(

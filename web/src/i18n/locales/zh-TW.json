@@ -2419,6 +2419,8 @@
     "bg_notification_text": "保持檔案傳輸連線中",
     "file_unreadable_reselect": "檔案讀取權限已失效，請重新選擇檔案上傳。",
     "retry": "重試",
+    "send_blocked_failed": "請先重試或關閉失敗的上傳，再傳送訊息。",
+    "send_blocked_choice": "請先選擇上傳方式或取消上傳，再傳送訊息。",
     "dismiss_failure": "關閉",
     "cancel": "終止",
     "cancel_named": "終止上傳 {{name}}",

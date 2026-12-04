@@ -2419,6 +2419,8 @@
     "bg_notification_text": "Keeping upload active",
     "file_unreadable_reselect": "File access expired in background. Please pick the file again.",
     "retry": "Retry",
+    "send_blocked_failed": "Retry or dismiss the failed upload before sending.",
+    "send_blocked_choice": "Choose how to upload the file or cancel before sending.",
     "dismiss_failure": "Dismiss",
     "cancel": "Stop",
     "cancel_named": "Stop uploading {{name}}",

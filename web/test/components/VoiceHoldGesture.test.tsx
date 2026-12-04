@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render } from '@testing-library/preact';
+import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
 
 const voiceMock = vi.hoisted(() => ({
   partialHandler: null as ((partial: string) => void) | null,
@@ -4095,7 +4095,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(css).toContain('.voice-hold-hud.is-dropping .voice-hold-hud-transcript');
   });
 
-  it('retains combined dictated text, draft, warning, and activates editable focus + IME Send when voiceHold send rejects during upload (empty and non-empty base)', async () => {
+  it('retains dictated text, draft, and editable focus when a voice-hold send is blocked by an active or failed upload', async () => {
     let resolveUpload!: (value: { attachment: { daemonPath: string } }) => void;
     uploadFileMock.mockImplementation(() => new Promise((resolve) => {
       resolveUpload = resolve;
@@ -4193,11 +4193,8 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     }));
     expect(input.textContent).toBe('');
 
-    // 2. Non-empty baseText + new spoken transcript while another upload is in flight
-    let resolveSecondUpload!: (value: { attachment: { daemonPath: string } }) => void;
-    uploadFileMock.mockImplementationOnce(() => new Promise((resolve) => {
-      resolveSecondUpload = resolve;
-    }));
+    // 2. Non-empty baseText + new spoken transcript after another upload fails.
+    uploadFileMock.mockRejectedValueOnce(new Error('upload failed'));
     input.textContent = '现有前缀';
     fireEvent.input(input);
     input.blur();
@@ -4214,6 +4211,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
     await Promise.resolve();
     expect(uploadFileMock).toHaveBeenCalledTimes(2);
+    const dismiss = screen.getByRole('button', { name: 'upload.dismiss_failure: second.txt' });
 
     dispatchPointer(input, 'pointerdown', 180, 500, 2);
     await vi.advanceTimersByTimeAsync(175);
@@ -4224,15 +4222,21 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(300);
 
     expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
-    expect(document.body.textContent).toContain('upload.uploading');
+    expect(document.body.textContent).toContain('upload.send_blocked_failed');
     expect(input.textContent).toBe('现有前缀 追加指令');
     expect(sessionStorage.getItem('rcc_draft_session:deck_upload_voice')).toBe('现有前缀 追加指令');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
-    resolveSecondUpload({ attachment: { daemonPath: '/tmp/second.txt' } });
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(500);
+    fireEvent.click(dismiss);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(screen.queryByRole('button', { name: 'upload.dismiss_failure: second.txt' })).toBeNull();
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    expect(ws.sendSessionCommand).toHaveBeenCalledTimes(2);
+    expect(ws.sendSessionCommand).toHaveBeenLastCalledWith('send', expect.objectContaining({
+      text: '现有前缀 追加指令',
+    }));
   });
 
   it('restores dictated text and activates editable focus on voiceHold local send rejection and P2P combo cancel/reject', async () => {
@@ -4353,20 +4357,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
-    // Confirmed combo rejected while upload in progress -> keeps text, warning, contenteditable="true", and active focus
-    let resolveUpload!: (value: { attachment: { daemonPath: string } }) => void;
-    uploadFileMock.mockImplementationOnce(() => new Promise((resolve) => {
-      resolveUpload = resolve;
-    }));
-    fireEvent.paste(input, {
-      clipboardData: {
-        files: [new File(['combo'], 'combo.txt', { type: 'text/plain' })],
-        getData: () => '',
-      },
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    await Promise.resolve();
-
+    // A transfer that starts after the combo dialog opens also blocks confirmation.
     input.textContent = '@';
     fireEvent.input(input);
     const selectComboAgain = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'mock-select-all-combo');
@@ -4385,6 +4376,18 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(300);
 
     expect(document.body.textContent).toContain('p2p.combo_send_confirm_title');
+    let resolveUpload!: (value: { attachment: { daemonPath: string } }) => void;
+    uploadFileMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveUpload = resolve;
+    }));
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [new File(['combo'], 'combo.txt', { type: 'text/plain' })],
+        getData: () => '',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
     const confirmSendBtn = Array.from(document.querySelectorAll('.dialog button')).find((b) => b.textContent === 'common.send');
     expect(confirmSendBtn).toBeTruthy();
     fireEvent.click(confirmSendBtn!);

@@ -2419,6 +2419,8 @@
     "bg_notification_text": "Manteniendo la subida activa",
     "file_unreadable_reselect": "El acceso al archivo expiró en segundo plano. Vuelve a seleccionarlo.",
     "retry": "Reintentar",
+    "send_blocked_failed": "Reintenta o descarta la subida fallida antes de enviar el mensaje.",
+    "send_blocked_choice": "Elige cómo subir el archivo o cancela la subida antes de enviar el mensaje.",
     "dismiss_failure": "Descartar",
     "cancel": "Detener",
     "cancel_named": "Detener la subida de {{name}}",

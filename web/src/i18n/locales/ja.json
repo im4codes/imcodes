@@ -2419,6 +2419,8 @@
     "bg_notification_text": "アップロード接続を維持しています",
     "file_unreadable_reselect": "バックグラウンドでファイルへのアクセス権が失効しました。もう一度選択してください。",
     "retry": "再試行",
+    "send_blocked_failed": "送信する前に、失敗したアップロードを再試行するか閉じてください。",
+    "send_blocked_choice": "送信する前に、アップロード方法を選ぶかアップロードをキャンセルしてください。",
     "dismiss_failure": "閉じる",
     "cancel": "中止",
     "cancel_named": "{{name}} のアップロードを中止",

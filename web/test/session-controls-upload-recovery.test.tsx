@@ -102,7 +102,7 @@ vi.mock('../src/api.js', () => ({
   onUserPrefChanged: vi.fn(() => () => {}),
 }));
 
-import { SessionControls, resetPendingUploadRecoveryForTests } from '../src/components/SessionControls.js';
+import { SessionControls, __composerUploadProgressForTests, resetPendingUploadRecoveryForTests } from '../src/components/SessionControls.js';
 import { DirectFileTransferFailure } from '../src/direct-file-transfer.js';
 import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
 import { resetUploadLifecycleForTests } from '../src/upload-suspend-wait.js';
@@ -705,6 +705,92 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     );
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
   });
+
+  it.each(['manual retry', 'online retry', 'dismiss'] as const)(
+    'blocks sending with an incomplete multi-file batch until %s',
+    async (recovery) => {
+      const uploadResult = (name: string) => ({
+        ok: true,
+        attachment: {
+          id: name,
+          source: 'upload',
+          serverId: 'srv-1',
+          daemonPath: `/tmp/${name}`,
+          originalName: name,
+          size: 1,
+          createdAt: '2026-11-15T00:00:00.000Z',
+          downloadable: true,
+        },
+      });
+      const retried = Promise.withResolvers<ReturnType<typeof uploadResult>>();
+      let failedFileAttempts = 0;
+      directMocks.uploadFileWithDirectFallback.mockImplementation(async ({ file }: { file: File }) => {
+        if (file.name === 'ready.txt') return uploadResult(file.name);
+        if (++failedFileAttempts === 1) throw new Error('network error');
+        return retried.promise;
+      });
+      const ws = makeWs();
+      render(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession()}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      const input = screen.getByRole('textbox');
+      input.textContent = 'keep this draft';
+      fireEvent.input(input);
+      fireEvent.paste(input, {
+        clipboardData: {
+          files: [new File(['a'], 'ready.txt'), new File(['b'], 'failed.txt')],
+          getData: () => '',
+        },
+      });
+
+      const retry = await screen.findByRole<HTMLButtonElement>('button', { name: 'Retry: failed.txt' });
+      const dismiss = screen.getByRole<HTMLButtonElement>('button', { name: 'upload.dismiss_failure: failed.txt' });
+      const send = screen.getByRole<HTMLButtonElement>('button', { name: 'common.send' });
+      expect(retry.disabled).toBe(false);
+      expect(dismiss.disabled).toBe(false);
+      expect(send.disabled).toBe(true);
+      fireEvent.click(send);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+      expect(screen.getByText('upload.send_blocked_failed')).toBeTruthy();
+
+      if (recovery === 'dismiss') {
+        fireEvent.click(dismiss);
+      } else {
+        const observed: string[][] = [];
+        const unsubscribe = __composerUploadProgressForTests.subscribe('composer:session:my-session', ({ uploads }) => {
+          observed.push(uploads.filter((item) => item.name === 'failed.txt').map((item) => item.status));
+        });
+        try {
+          if (recovery === 'manual retry') fireEvent.click(retry);
+          else act(() => { window.dispatchEvent(new Event('online')); });
+          await waitFor(() => expect(failedFileAttempts).toBe(2));
+          expect(observed[0]).toEqual(['uploading']);
+          expect(observed.every((statuses) => statuses.includes('uploading'))).toBe(true);
+          expect(send.disabled).toBe(true);
+          fireEvent.keyDown(input, { key: 'Enter' });
+          expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+          expect(screen.getByText('upload.uploading')).toBeTruthy();
+        } finally {
+          unsubscribe();
+          retried.resolve(uploadResult('failed.txt'));
+        }
+      }
+
+      await waitFor(() => expect(send.disabled).toBe(false));
+      fireEvent.keyDown(input, { key: 'Enter' });
+      const paths = recovery === 'dismiss' ? '#1:(/tmp/ready.txt)' : '#1:(/tmp/ready.txt) #2:(/tmp/failed.txt)';
+      expect(ws.sendSessionCommandUrgent).toHaveBeenCalledExactlyOnceWith('send', expect.objectContaining({
+        text: `${paths} keep this draft`,
+      }));
+    },
+  );
 
   it('updateComposerUploadProgress skips listener notification when progress and speedBps are unchanged', async () => {
     const { __composerUploadProgressForTests } = await import('../src/components/SessionControls.js');
