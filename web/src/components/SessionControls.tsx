@@ -3311,13 +3311,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [onMobileFileBrowserClose, baseOpenNodeGroups]);
   recordPerfRender(activeSession?.name?.startsWith('deck_sub_') ? 'SessionControls:sub' : 'SessionControls:main');
   const { t, i18n } = useTranslation();
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const deliveryModePref = usePref<SessionSendDeliveryMode>(SESSION_SEND_DELIVERY_USER_PREF_KEY, {
     parse: (raw) => Object.values(SESSION_SEND_DELIVERY_MODES).includes(raw as SessionSendDeliveryMode)
       ? raw as SessionSendDeliveryMode
       : null,
   });
   const deliveryMode = deliveryModePref.value ?? DEFAULT_SESSION_SEND_DELIVERY_MODE;
-  const directAppendMode = deliveryMode === SESSION_SEND_DELIVERY_MODES.APPEND;
+  const directAppendMode = nonDeveloperMode || deliveryMode === SESSION_SEND_DELIVERY_MODES.APPEND;
   const swipeBackRef = useSwipeBack(onMobileFileBrowserClose);
   const [hasText, setHasText] = useState(false);
   const hasTextRef = useRef(false);
@@ -4978,7 +4979,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && isTransport
     && isSupportedSupervisionTargetSessionType(activeSession.agentType)
   );
-  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const {
     loaded: nonDevDisabledPrefLoaded,
     isManuallyDisabled: isNonDevSupervisionManuallyDisabled,
@@ -12055,6 +12055,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     menuLabel: r2RelayAvailable ? t('upload.upload_menu') : t('upload.upload_file'),
     preferAlignRight: isMobileLayout || showAndroidMediaPicker,
   };
+  const showDeliveryModeToggle = isTransport && !nonDeveloperMode;
   const deliveryModeLabel = directAppendMode
     ? t('session.delivery_mode_append')
     : t('session.delivery_mode_queue');
@@ -12293,7 +12294,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       </div>,
       document.body,
     )}
-    {deliveryModeNotice && typeof document !== 'undefined' && createPortal(
+    {!nonDeveloperMode && deliveryModeNotice && typeof document !== 'undefined' && createPortal(
       <div
         class={`queue-append-success-toast composer-delivery-mode-toast${deliveryModeNotice.append ? ' is-append' : ' is-queue'}`}
         role="status"
@@ -14111,7 +14112,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           />
         </div>
 
-        {!isMobileLayout && isTransport && (
+        {!isMobileLayout && showDeliveryModeToggle && (
           <button
             type="button"
             class={`composer-delivery-mode composer-delivery-mode-desktop${directAppendMode ? ' is-append' : ' is-queue'}`}
@@ -15128,7 +15129,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             ) : null}
           />
         </div>
-        {isMobileLayout && isTransport && (
+        {isMobileLayout && (showMobileStackedAttachmentButton || showDeliveryModeToggle) && (
           <div class="composer-mobile-side-actions">
             {showMobileStackedAttachmentButton && (
               <ComposerUploadAction
@@ -15139,17 +15140,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 preventPointerBlur
               />
             )}
-            <button
-              type="button"
-              class={`composer-delivery-mode composer-delivery-mode-mobile${directAppendMode ? ' is-append' : ' is-queue'}`}
-              onClick={handleDeliveryModeToggle}
-              aria-pressed={directAppendMode}
-              aria-label={`${deliveryModeLabel}: ${deliveryModeDescription}`}
-              title={deliveryModeDescription}
-              disabled={inputDisabled}
-            >
-              <ComposerDeliveryModeIcon append={directAppendMode} />
-            </button>
+            {showDeliveryModeToggle && (
+              <button
+                type="button"
+                class={`composer-delivery-mode composer-delivery-mode-mobile${directAppendMode ? ' is-append' : ' is-queue'}`}
+                onClick={handleDeliveryModeToggle}
+                aria-pressed={directAppendMode}
+                aria-label={`${deliveryModeLabel}: ${deliveryModeDescription}`}
+                title={deliveryModeDescription}
+                disabled={inputDisabled}
+              >
+                <ComposerDeliveryModeIcon append={directAppendMode} />
+              </button>
+            )}
           </div>
         )}
         {serverId && (

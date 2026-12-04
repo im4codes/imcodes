@@ -15,6 +15,10 @@ import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
 import { CODEX_SERVICE_TIER } from '@shared/codex-service-tier.js';
 import { QWEN_AUTH_TYPES } from '@shared/qwen-auth.js';
+import {
+  SESSION_SEND_DELIVERY_MODES,
+  SESSION_SEND_DELIVERY_USER_PREF_KEY,
+} from '@shared/session-send-delivery.js';
 import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
 import {
   buildTransportConfigWithSupervision,
@@ -253,6 +257,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
 });
 
 describe('Global Non-Developer UI Mode', () => {
@@ -447,6 +452,86 @@ describe('Global Non-Developer UI Mode', () => {
         expect(container.querySelector(selector)).toBeTruthy();
       });
     }
+  });
+
+  it.each([
+    { width: 1280, variant: 'desktop' },
+    { width: 390, variant: 'mobile' },
+  ])('appends in Non-Developer Mode and restores Queue on $variant', async ({ width, variant }) => {
+    vi.stubGlobal('innerWidth', width);
+    prefStore.set(SESSION_SEND_DELIVERY_USER_PREF_KEY, SESSION_SEND_DELIVERY_MODES.QUEUE);
+    const ws = makeWs();
+    const { container } = render(
+      <div>
+        <UsageFooter
+          usage={{ inputTokens: 1000, cacheTokens: 0, contextWindow: 200000 }}
+          sessionName="deck_app_brain"
+          agentType="claude-code-sdk"
+        />
+        <SessionControls
+          ws={ws as never}
+          connected
+          serverId="srv-1"
+          activeSession={makeBrainSession()}
+          quickData={quickData}
+        />
+      </div>,
+    );
+    const deliveryToggle = `.composer-delivery-mode-${variant}`;
+    await waitFor(() => expect(container.querySelector(deliveryToggle)?.classList.contains('is-queue')).toBe(true));
+
+    const modeToggle = screen.getByTestId('nondev-mode-toggle');
+    fireEvent.click(modeToggle);
+    await waitFor(() => expect(container.querySelector('.composer-delivery-mode')).toBeNull());
+    expect(container.querySelector('.composer-mobile-side-actions')).toBeNull();
+
+    const input = screen.getByRole('textbox') as HTMLElement;
+    const send = (text: string) => {
+      input.textContent = text;
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      const payload = ws.sendSessionCommand.mock.calls.find(([command, args]) => (
+        command === 'send' && args.text === text
+      ))?.[1];
+      expect(payload).toMatchObject({ sessionName: 'deck_app_brain', text });
+      return payload;
+    };
+    expect(send('Append from the composer')).toHaveProperty('deliveryMode', SESSION_SEND_DELIVERY_MODES.APPEND);
+    for (const command of ['/compact', '/clear']) {
+      expect(send(command)).not.toHaveProperty('deliveryMode');
+    }
+
+    fireEvent.click(modeToggle);
+    await waitFor(() => expect(container.querySelector(deliveryToggle)?.classList.contains('is-queue')).toBe(true));
+    expect(send('Use the saved Queue preference')).not.toHaveProperty('deliveryMode');
+    expect(prefStore.get(SESSION_SEND_DELIVERY_USER_PREF_KEY)).toBe(SESSION_SEND_DELIVERY_MODES.QUEUE);
+    expect(saveUserPrefMock.mock.calls.some(([key]) => key === SESSION_SEND_DELIVERY_USER_PREF_KEY)).toBe(false);
+  });
+
+  it('keeps the stacked attachment button when the mobile Non-Developer composer becomes multiline', async () => {
+    vi.stubGlobal('innerWidth', 390);
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const { container } = render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="srv-1"
+        activeSession={makeBrainSession()}
+        quickData={quickData}
+      />,
+    );
+    await screen.findByTestId('nondev-supervision-toggle');
+    const input = screen.getByRole('textbox') as HTMLElement;
+    expect(container.querySelector('.composer-mobile-side-actions')).toBeNull();
+    expect(container.querySelector('.btn-attachment-embedded')).toBeTruthy();
+    Object.defineProperty(input, 'clientHeight', { configurable: true, value: 32 });
+    Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 44 });
+    input.textContent = 'A message that wraps to two lines';
+    fireEvent.input(input);
+
+    const sideActions = container.querySelector('.composer-mobile-side-actions');
+    expect(sideActions?.querySelector('.btn-attachment-mobile-stacked')).toBeTruthy();
+    expect(container.querySelector('.composer-delivery-mode-mobile, .btn-attachment-embedded')).toBeNull();
   });
 
   it.each([
