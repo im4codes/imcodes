@@ -404,14 +404,26 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           <button
             type="button"
             data-testid="nondev-mode-toggle"
-            class={`shortcut-btn shortcut-btn-nondev-mode${nonDeveloperMode ? ' is-on' : ''}`}
+            class={`shortcut-btn shortcut-btn-icon shortcut-btn-nondev-mode${nonDeveloperMode ? ' is-on' : ''}`}
             aria-pressed={nonDeveloperMode}
             aria-label={t('non_dev_mode.toggle_aria')}
             title={t(nonDeveloperMode ? 'non_dev_mode.toggle_off_hint' : 'non_dev_mode.toggle_on_hint')}
             onClick={toggleNonDeveloperMode}
           >
-            <span class="shortcut-btn-nondev-dot" aria-hidden="true" />
-            <span>{t('non_dev_mode.toggle_label')}</span>
+            <svg
+              aria-hidden="true"
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M7 2l1.4 3.6L12 7 8.4 8.4 7 12 5.6 8.4 2 7l3.6-1.4L7 2Z" />
+              <path d="M12.5 10.5v4m-2-2h4" />
+            </svg>
           </button>
           {!nonDeveloperMode && (
             <>

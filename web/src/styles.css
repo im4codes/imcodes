@@ -1277,37 +1277,18 @@ html.native-ios-mac .chat-dl-btn {
  *                 eye to make the first-run choice). */
 .shortcut-btn-tools { font-size: 13px; line-height: 1; opacity: 0.68; filter: grayscale(0.45); border-color: rgba(125,211,252,0.18); }
 .shortcut-btn-nondev-mode {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 10px;
-  font-weight: 600;
-  color: #cbd5e1;
-  border-color: rgba(148,163,184,0.28);
-  padding: 2px 7px;
-  border-radius: 999px;
+  color: #94a3b8;
+  opacity: 0.8;
 }
-.shortcut-btn-nondev-mode:hover:not(:disabled) {
-  border-color: rgba(96,165,250,0.52);
-  color: #e2e8f0;
-  background: rgba(30,58,138,0.22);
+.shortcut-btn-nondev-mode:hover:not(:disabled),
+.shortcut-btn-nondev-mode.is-on {
+  opacity: 1;
 }
 .shortcut-btn-nondev-mode.is-on {
-  border-color: rgba(56,189,248,0.65);
+  border-color: rgba(34,211,238,0.65);
   background: rgba(12,74,110,0.34);
-  color: #bae6fd;
-  box-shadow: 0 0 0 1px rgba(56,189,248,0.16);
-}
-.shortcut-btn-nondev-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #64748b;
-  flex-shrink: 0;
-}
-.shortcut-btn-nondev-mode.is-on .shortcut-btn-nondev-dot {
-  background: #38bdf8;
-  box-shadow: 0 0 6px rgba(56,189,248,0.8);
+  color: #67e8f9;
+  box-shadow: 0 0 0 1px rgba(34,211,238,0.16);
 }
 .shortcut-btn-nondev-supervision {
   display: inline-flex;

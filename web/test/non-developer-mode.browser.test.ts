@@ -318,8 +318,12 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
       // Render main view at 390px and flip Non-Developer Mode ON via the real toggle
       await mobilePage.evaluate(() => { window.__mountMain(true); });
-      await mobilePage.waitForSelector('[data-testid="nondev-mode-toggle"]');
-      await mobilePage.click('[data-testid="nondev-mode-toggle"]');
+      const mobileToggle = mobilePage.getByTestId('nondev-mode-toggle');
+      const mobileToggleRect = await mobileToggle.boundingBox();
+      const wrenchRect = await mobilePage.locator('.session-usage-footer .shortcut-btn-tools').boundingBox();
+      expect(wrenchRect).toMatchObject({ width: 26 });
+      expect(mobileToggleRect).toMatchObject({ width: 26, height: wrenchRect?.height, y: wrenchRect?.y });
+      await mobileToggle.click();
       await mobilePage.waitForSelector('[data-testid="nondev-supervision-toggle"]');
       await mobilePage.waitForSelector('[data-testid="nondev-active-openspec-stop"]');
       await mobilePage.waitForSelector('[data-testid="nondev-active-discussion-stop"]');
@@ -485,6 +489,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(desktopWin.hasTools).toBe(false);
       expect(desktopWin.hasTargetMachine).toBe(true);
       expect(desktopWin.hasStop).toBe(true);
+      expect(await desktopPage.getByTestId('nondev-mode-toggle').boundingBox()).toMatchObject({ width: 28 });
     } finally {
       await browser.close();
     }
