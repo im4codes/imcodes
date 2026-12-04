@@ -11,6 +11,8 @@ import {
   PREF_KEY_NON_DEVELOPER_MODE,
 } from '../src/constants/prefs.js';
 import { NON_DEVELOPER_MODE_PREF_VALUES } from '../src/hooks/useNonDeveloperMode.js';
+import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
 import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
 import {
   buildTransportConfigWithSupervision,
@@ -287,6 +289,87 @@ describe('Global Non-Developer UI Mode', () => {
       expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
       expect(container.querySelector('.shortcut-btn-tools-wrapper')).toBeTruthy();
     });
+  });
+
+  it('preserves compact 5h and 7d quotas and Claude weekly authorization in Non-Developer Mode', async () => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const { container } = render(
+      <UsageFooter
+        usage={{ inputTokens: 1200, cacheTokens: 300, contextWindow: 200000 }}
+        sessionName="deck_app_brain"
+        agentType="claude-code-sdk"
+        quotaMeta={{
+          groups: [{
+            id: 'claude',
+            label: 'Claude',
+            primary: { usedPercent: 43.2, windowDurationMins: 300, resetsAt: 7200, percentPrecision: 1 },
+            secondary: { usedPercent: 34.4, windowDurationMins: 10080, resetsAt: 93600, percentPrecision: 1 },
+          }],
+        }}
+        now={0}
+        isMobile
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('nondev-mode-toggle').getAttribute('aria-pressed')).toBe('true'));
+    const quotaLine = container.querySelector('.session-usage-codex-row .session-usage-codex-line-grouped');
+    expect(quotaLine?.textContent).toMatch(/5h 43%.*7d 34%/);
+    expect(quotaLine?.getAttribute('title')).toContain('7d');
+    expect(container.querySelector('.session-usage-tokens')).toBeNull();
+
+    const authorize = screen.getByRole('button', { name: 'session.weekly_quota_authorize' });
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      fireEvent.click(authorize);
+      expect(confirm).toHaveBeenCalled();
+      await waitFor(() => expect(saveUserPrefMock).toHaveBeenCalledWith(CLAUDE_WEEKLY_QUOTA_PREF_KEY, true));
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it.each(['codex-sdk', AGY_SDK_PROVIDER_ID])('preserves %s reset credits in Non-Developer Mode', async (agentType) => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const { container } = render(
+      <UsageFooter
+        usage={{ inputTokens: 0, cacheTokens: 0 }}
+        sessionName="deck_app_brain"
+        agentType={agentType}
+        wsClient={makeWs() as never}
+        codexCreditsBalance="10"
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('nondev-mode-toggle').getAttribute('aria-pressed')).toBe('true'));
+    expect(container.querySelector('.session-usage-codex-row .codex-credits-trigger')).toBeTruthy();
+    if (agentType === 'codex-sdk') {
+      expect(container.querySelector('.session-usage-codex-row .codex-credit-balance-trigger')?.textContent).toContain('10');
+    }
+  });
+
+  it('preserves inline quota while hiding telemetry in Non-Developer Mode and keeps Developer Mode order', async () => {
+    const { container } = render(
+      <UsageFooter
+        usage={{ inputTokens: 1200, cacheTokens: 300, contextWindow: 200000 }}
+        sessionName="deck_app_brain"
+        agentType="opencode"
+        modelOverride="test-model"
+        quotaLabel="7d 34%"
+        onRunExecutionClones={vi.fn()}
+        showCost
+      />,
+    );
+    const stats = () => [...container.querySelectorAll('.session-usage-model, .session-usage-tokens, .session-usage-cost')];
+    expect(stats().map((stat) => stat.className)).toEqual([
+      'session-usage-model', 'session-usage-tokens', 'session-usage-tokens', 'session-usage-cost',
+    ]);
+    expect(stats()[2]?.textContent).toBe('7d 34%');
+
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    await waitFor(() => expect(screen.getByTestId('nondev-mode-toggle').getAttribute('aria-pressed')).toBe('true'));
+    expect(stats().map((stat) => stat.textContent)).toEqual(['7d 34%']);
+    expect(container.querySelector('.session-usage-codex-row')).toBeNull();
+    expect(container.querySelector('.session-ctx-bar, .shortcut-btn-tools-wrapper, .shortcut-btn-execution-clones')).toBeNull();
   });
 
   it('syncs Non-Developer Mode toggle reactively across UsageFooter and SessionControls, hiding dev controls while preserving Stop, Target Machine, and quick triggers', async () => {

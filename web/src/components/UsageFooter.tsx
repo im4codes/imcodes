@@ -311,7 +311,7 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           )}
         </div>
       )}
-      {!nonDeveloperMode && (providerQuotaText || showWeeklyAuthPrompt || isCodexSession || isAgySession) && (
+      {(providerQuotaText || showWeeklyAuthPrompt || isCodexSession || isAgySession) && (
         <div class="session-usage-codex-row">
           {isCodexSession && wsClient && (
             <CodexResetCredits wsClient={wsClient} connected={connected !== false} />
@@ -454,13 +454,13 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
               </span>
               {modelLabel && <span class="session-usage-model" title={modelTitle}>{modelLabel}</span>}
               {hasContextInfo && <span class="session-usage-tokens">{fmt(total)} / {fmt(ctx)} ({pctStr}%)</span>}
-              {inlineQuotaText && !providerQuotaText && <span class="session-usage-tokens">{inlineQuotaText}</span>}
-              {sessionCost > 0 && (
-                <span class="session-usage-cost">
-                  {formatCost(sessionCost)} · wk {formatCost(weeklyCost)} · mo {formatCost(monthlyCost)}
-                </span>
-              )}
             </>
+          )}
+          {inlineQuotaText && !providerQuotaText && <span class="session-usage-tokens">{inlineQuotaText}</span>}
+          {!nonDeveloperMode && sessionCost > 0 && (
+            <span class="session-usage-cost">
+              {formatCost(sessionCost)} · wk {formatCost(weeklyCost)} · mo {formatCost(monthlyCost)}
+            </span>
           )}
         </span>
       </div>
