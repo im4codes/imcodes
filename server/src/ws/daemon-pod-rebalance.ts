@@ -3,9 +3,17 @@ import type { Database } from '../db/client.js';
 import { getPodIdentity } from '../util/pod-identity.js';
 import logger from '../util/logger.js';
 import { WsBridge } from './bridge.js';
+import { abandonAllForTarget } from './machine-exec-registry.js';
+import { abandonAllComputerUseForTarget } from './computer-use-registry.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import { REMOTE_DESKTOP_TERMINAL_REASON, type RemoteDesktopTerminalReason } from '../../../shared/remote-desktop.js';
 
 /** PostgreSQL NOTIFY/LISTEN channel carrying daemon WS rebalance hints across pods. */
 export const DAEMON_REBALANCE_NOTIFY_CHANNEL = 'imcodes_daemon_rebalance';
+
+/** PostgreSQL channel for execution disable and node revocation across pods. */
+export const MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL = 'imcodes_machine_stop_execution';
+const PG_NOTIFY_PAYLOAD_LIMIT = 8_000;
 
 /** PostgreSQL NOTIFY/LISTEN channel carrying shared_context.acl_invalidated broadcasts across pods. */
 export const SHARED_CONTEXT_ACL_NOTIFY_CHANNEL = 'imcodes_shared_context_acl_invalidated';
@@ -97,7 +105,15 @@ export interface DaemonRebalanceNotification {
   ts: number;
 }
 
+interface MachineStopExecutionNotification {
+  originPodId: string;
+  serverIds: string[];
+  revoke: boolean;
+}
+
 export interface RebalanceBridgeTarget {
+  stopAllRemoteDesktop?: (reason: RemoteDesktopTerminalReason) => void;
+  kickDaemon?: () => void;
   rebalanceDaemonConnection(minConnectionAgeMs?: number, requesterPodId?: string, now?: number): boolean;
   isFullDaemonConnected?: () => boolean;
   supportsCloudDocSummaryAck?: () => boolean;
@@ -476,6 +492,83 @@ export class DaemonPodRebalancer {
       .catch((err) => {
         logger.debug({ serverId, requesterPodId, err }, 'Failed to publish daemon rebalance pg_notify (non-fatal)');
       });
+  }
+
+  private stopMachineExecutionLocally(serverId: string, revoke: boolean): void {
+    abandonAllForTarget(serverId);
+    abandonAllComputerUseForTarget(serverId);
+    const bridge = this.findBridge(serverId);
+    if (!bridge) return;
+    try {
+      bridge.stopAllRemoteDesktop?.(revoke
+        ? REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED
+        : REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+    } finally {
+      if (revoke) bridge.kickDaemon?.();
+    }
+  }
+
+  /** Apply only after the database update has succeeded. PG delivery is best-effort. */
+  async stopMachineExecution(db: QueryableDb, serverIds: string[], revoke = false): Promise<void> {
+    const ids = [...new Set(serverIds)];
+    for (const id of ids) {
+      this.applyMachineStop(id, revoke);
+    }
+    if (!this.isPgListening() || ids.length === 0) return;
+
+    const envelope: MachineStopExecutionNotification = {
+      originPodId: this.getPodId(), serverIds: [], revoke,
+    };
+    const overhead = Buffer.byteLength(JSON.stringify(envelope));
+    let bytes = overhead;
+    const publish = async () => {
+      try {
+        await db.query('SELECT pg_notify($1, $2)', [MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL, JSON.stringify(envelope)]);
+      } catch (err) {
+        logger.warn({ err }, 'Machine execution stop PG NOTIFY failed');
+      }
+    };
+    // A global switch can cover more devices than a single NOTIFY payload holds.
+    for (const id of ids) {
+      const size = Buffer.byteLength(JSON.stringify(id)) + 1;
+      if (bytes + size >= PG_NOTIFY_PAYLOAD_LIMIT && envelope.serverIds.length > 0) {
+        await publish();
+        envelope.serverIds = [];
+        bytes = overhead;
+      }
+      envelope.serverIds.push(id);
+      bytes += size;
+    }
+    if (envelope.serverIds.length > 0) await publish();
+  }
+
+  private applyMachineStop(serverId: string, revoke: boolean): void {
+    try {
+      this.stopMachineExecutionLocally(serverId, revoke);
+    } catch (err) {
+      logger.warn({ err, serverId }, 'Machine execution stop failed');
+    }
+  }
+
+  private async handleMachineStopExecutionPayload(raw: string): Promise<void> {
+    let event: Partial<MachineStopExecutionNotification> | null;
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!event || typeof event.originPodId !== 'string' || event.originPodId === this.getPodId()
+      || typeof event.revoke !== 'boolean' || !Array.isArray(event.serverIds)
+      || event.serverIds.length === 0 || !event.serverIds.every((id) => typeof id === 'string' && id.length > 0)
+      || !this.db) return;
+
+    // A delayed notification cannot take away permission that was restored in the meantime.
+    const stopped = await this.db.query<{ id: string }>(
+      `SELECT id FROM servers WHERE id = ANY($1::text[]) AND node_role = $2
+       AND (revoked_at IS NOT NULL OR (NOT $3::boolean AND exec_enabled = false))`,
+      [event.serverIds, NODE_ROLE.CONTROLLED, event.revoke],
+    );
+    for (const row of stopped) this.applyMachineStop(row.id, event.revoke);
   }
 
   /**
@@ -1062,6 +1155,10 @@ export class DaemonPodRebalancer {
         if (!msg.payload) return;
         if (msg.channel === DAEMON_REBALANCE_NOTIFY_CHANNEL) {
           this.handleNotificationPayload(msg.payload);
+        } else if (msg.channel === MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL) {
+          void this.handleMachineStopExecutionPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'Machine execution stop PG NOTIFY dispatch failed');
+          });
         } else if (msg.channel === SHARED_CONTEXT_ACL_NOTIFY_CHANNEL) {
           void this.handleSharedContextAclPayload(msg.payload).catch((err) => {
             logger.warn({ err }, 'Shared-context ACL invalidation PG NOTIFY dispatch failed');
@@ -1150,6 +1247,16 @@ export class DaemonPodRebalancer {
         client.query(`LISTEN ${CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL}`),
         this.listenTimeoutMs,
         'cloud_doc_auto_summary_ack_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'machine_stop_execution_pg_listen_timeout',
       );
       if (!this.isActiveClient(gen, client)) {
         await this.retireClient(client);

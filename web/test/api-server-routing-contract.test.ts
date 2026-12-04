@@ -4,6 +4,7 @@ import { fileURLToPath } from 'url';
 import { describe, expect, it } from 'vitest';
 
 const apiSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/api.ts'), 'utf8');
+const machinesSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/api/machines.ts'), 'utf8');
 
 const daemonRouteTerms = [
   'tcp-tunnel',
@@ -44,5 +45,21 @@ describe('daemon-dependent API routing contract', () => {
     for (const term of daemonRouteTerms) {
       expect(apiSource).toContain(term);
     }
+  });
+
+  it.each([
+    'exec-enabled',
+    'upgrade',
+    'remote-desktop-worker',
+    'remote-desktop-worker/refresh',
+    'remote-desktop-permissions',
+    'auto-unlock',
+    'revoke',
+  ])('routes the controlled-node %s request to the daemon Pod', (route) => {
+    const path = '${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/' + route;
+    const requests = machinesSource.split('\n').filter((line) =>
+      isRouteConstructionLine(line) && (line.includes(path + '`') || line.includes(path + '?')));
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toContain(path + '?serverId=${encodeURIComponent(serverId)}`');
   });
 });

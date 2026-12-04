@@ -15,7 +15,7 @@ import {
   CONTROLLED_NODE_OS_MAC,
   CONTROLLED_NODE_OS_WIN,
 } from '../../shared/controlled-node-artifacts.js';
-import { CONTROLLED_NODE_UPGRADE_STATUS, DAEMON_UPGRADE_SOURCE } from '../../shared/daemon-upgrade.js';
+import { CONTROLLED_NODE_UPGRADE_STATUS, DAEMON_UPGRADE_DELIVERY_STATUS, DAEMON_UPGRADE_SOURCE } from '../../shared/daemon-upgrade.js';
 import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../shared/remote-desktop.js';
 import {
@@ -38,6 +38,7 @@ import {
   markDaemonUpgradeTargetVersionPublishedForTest,
   resetDaemonUpgradePublicationGateForTest,
 } from '../src/ws/daemon-upgrade-publication-gate.js';
+import { daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import {
   WsBridge,
   __setLegacyUpgradePublisherSignerResolverForTests,
@@ -615,6 +616,23 @@ describe('controlled-node upgrade artifact availability', () => {
     const listBody2 = await listRes2.json() as { machines: Array<Record<string, unknown>> };
     const winMachine2 = listBody2.machines.find((m) => m.serverId === winId)!;
     expect(winMachine2.updateAvailable).toBe(true);
+
+    const rebalance = vi.spyOn(daemonPodRebalancer, 'requestDaemonRebalance');
+    const bridge = WsBridge.get(winId);
+    const upgrade = vi.spyOn(bridge, 'requestDaemonUpgrade').mockReturnValue({
+      ok: true,
+      deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE,
+    });
+    try {
+      const deferred = await app.request(`/api/machines/${winId}/upgrade`, { method: 'POST', headers: authHeaders });
+      expect(deferred.status).toBe(200);
+      expect(await deferred.json()).toMatchObject({ deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE });
+      expect(rebalance).toHaveBeenCalledExactlyOnceWith(winId, mockDb);
+    } finally {
+      upgrade.mockRestore();
+      rebalance.mockRestore();
+      WsBridge.getAll().delete(winId);
+    }
   });
 
   it('checks per-arch macOS release manifest for darwin-x64 vs darwin-arm64 and checks both when macOS arch is universal/unknown', async () => {

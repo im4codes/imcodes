@@ -490,7 +490,7 @@ export async function requestMachineUpgrade(serverId: string): Promise<MachineUp
 
 /** Enable/disable remote exec for a controlled machine (owner-scoped). */
 export async function setMachineExecEnabled(serverId: string, enabled: boolean): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/exec-enabled`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/exec-enabled?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ enabled }),
@@ -499,21 +499,21 @@ export async function setMachineExecEnabled(serverId: string, enabled: boolean):
 
 /** Retry a controlled-node upgrade after a terminal or deferred state. */
 export async function upgradeControlledMachine(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/upgrade`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/upgrade?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
   });
 }
 
 /** Ask a supported, online controlled node to fetch its missing signed worker bundle. */
 export async function installMachineRemoteDesktopWorker(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
   });
 }
 
 /** Ask an online controlled node to refresh its independently released worker. */
 export async function refreshMachineRemoteDesktopWorker(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker/refresh`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker/refresh?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
   });
 }
@@ -526,7 +526,7 @@ export async function refreshMachineRemoteDesktopWorker(serverId: string): Promi
  * human can answer it. This asks the machine to ask.
  */
 export async function requestMachineRemoteDesktopPermissions(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-permissions`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-permissions?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
   });
 }
@@ -541,7 +541,7 @@ export async function setMachineAutoUnlock(
   serverId: string,
   secret: string | null,
 ): Promise<{ autoUnlockConfigured: boolean }> {
-  const response = await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/auto-unlock`, {
+  const response = await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/auto-unlock?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
     body: JSON.stringify({ secret }),
   }) as { autoUnlockConfigured?: boolean };
@@ -558,7 +558,7 @@ export async function renameMachine(serverId: string, displayName: string): Prom
 
 /** Revoke a controlled machine (owner kill-switch): drops it and terminates its connection. */
 export async function revokeMachine(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/revoke`, { method: 'POST' });
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/revoke?serverId=${encodeURIComponent(serverId)}`, { method: 'POST' });
 }
 
 /**

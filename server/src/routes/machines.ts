@@ -6,7 +6,7 @@ import type { Database } from '../db/client.js';
 import { requireAuth } from '../security/authorization.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
-import { abandonAllForTarget } from '../ws/machine-exec-registry.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { MACHINE_ACTION, evaluateMachineAction, type MachineAccessSource } from '../../../shared/machine-access-policy.js';
 import { listMachineActionAudit } from '../security/machine-exec-audit.js';
 import {
@@ -33,10 +33,7 @@ import {
   isImcodesVersionOutdated,
   parseImcodesVersion,
 } from '../../../shared/imcodes-version.js';
-import {
-  REMOTE_DESKTOP_TERMINAL_REASON,
-  REMOTE_DESKTOP_CAPABILITY,
-} from '../../../shared/remote-desktop.js';
+import { REMOTE_DESKTOP_CAPABILITY } from '../../../shared/remote-desktop.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from '../../../shared/controlled-node-worker-refresh.js';
 import {
   assertEnterpriseSchemaGuardInTx,
@@ -443,10 +440,14 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth(), async (c) => {
   if (!availability.available) {
     return c.json({ error: availability.reason ?? 'executable_not_built' }, 409);
   }
-  const result = WsBridge.get(serverId).requestDaemonUpgrade({
+  const bridge = WsBridge.get(serverId);
+  const result = bridge.requestDaemonUpgrade({
     targetVersion: process.env.APP_VERSION,
     source: DAEMON_UPGRADE_SOURCE.MANUAL,
   });
+  if (result.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE || !bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+  }
   if (!result.ok) {
     return c.json({ error: result.reason ?? 'upgrade_request_failed', deliveryStatus: result.deliveryStatus }, 400);
   }
@@ -656,17 +657,7 @@ machinesRoutes.post('/:serverId/revoke', requireAuth(), async (c) => {
     [serverId, now, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
-  // Drop the live connection immediately (the `:serverId` path is ingress
-  // pod-sticky, so this request lands on the pod holding the WS). A reconnect is
-  // rejected by the revoked_at check in WebSocket auth. Any in-flight exec is
-  // abandoned to `null` → the source sees an indeterminate outcome (the command
-  // may already have run on the node), never a fabricated success/failure.
-  try {
-    const bridge = WsBridge.get(serverId);
-    bridge.stopAllRemoteDesktop(REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED);
-    bridge.kickDaemon();
-    abandonAllForTarget(serverId);
-  } catch { /* offline / other pod */ }
+  await daemonPodRebalancer.stopMachineExecution(c.env.DB, [row.id], true);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({ userId, action: 'machine.revoke', ip, details: { serverId } }, c.env.DB).catch(() => {});
   return c.json({ ok: true });
@@ -695,7 +686,7 @@ machinesRoutes.post('/:serverId/exec-enabled', requireAuth(), async (c) => {
     [serverId, parsed.data.enabled, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
-  if (!parsed.data.enabled) stopExecutionOnDevice(serverId);
+  if (!parsed.data.enabled) await daemonPodRebalancer.stopMachineExecution(c.env.DB, [serverId]);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
     userId,
@@ -705,21 +696,6 @@ machinesRoutes.post('/:serverId/exec-enabled', requireAuth(), async (c) => {
   }, c.env.DB).catch(() => {});
   return c.json({ ok: true, execEnabled: parsed.data.enabled });
 });
-
-/**
- * Everything that is running or waiting on a device stops when its exec switch goes off: remote-desktop peers end, and every pending
- * exec / computer-use result wait is abandoned (the caller sees an indeterminate outcome, never a late success). New commands are refused
- * by the next admission, and a command already admitted re-reads the switch immediately before it is sent.
- */
-function stopExecutionOnDevice(serverId: string): void {
-  try {
-    const bridge = WsBridge.get(serverId);
-    // This route is pod-sticky by serverId. Terminate every peer immediately
-    // after the DB mutation; worker lease expiry remains the lost-message guard.
-    bridge.stopAllRemoteDesktop(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
-    abandonAllForTarget(serverId);
-  } catch { /* offline / other pod: the database switch is what every pod reads next */ }
-}
 
 // POST /api/machines/exec-enabled — the owner's KILL SWITCH for every device they own, at once. It can only turn execution OFF: turning
 // everything on at once is not a convenience worth having.
@@ -734,7 +710,7 @@ machinesRoutes.post('/exec-enabled', requireAuth(), async (c) => {
       RETURNING id`,
     [userId, NODE_ROLE.CONTROLLED],
   );
-  for (const device of switched) stopExecutionOnDevice(device.id);
+  await daemonPodRebalancer.stopMachineExecution(c.env.DB, switched.map((device) => device.id));
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
     userId,
@@ -819,6 +795,7 @@ machinesRoutes.post('/:serverId/auto-unlock', requireAuth(), async (c) => {
   }), generation);
   if (sent !== 'sent') {
     cancelPendingAutoUnlock(requestId);
+    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({ error: 'node_offline' }, 503);
   }
   const result = await pending;
@@ -862,12 +839,15 @@ machinesRoutes.post('/:serverId/remote-desktop-permissions', requireAuth(), asyn
   if (owned.status !== 'online'
     || typeof owned.last_heartbeat_at !== 'number'
     || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+    if (!WsBridge.find(serverId)?.isDaemonConnected()) {
+      daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    }
     return c.json({ error: 'node_offline' }, 503);
   }
   const bridge = WsBridge.get(serverId);
-  if (bridge.tryRequestControlledNodeRemoteDesktopPermissions(
-    bridge.daemonConnectionGeneration(),
-  ) !== 'sent') {
+  const delivery = bridge.tryRequestControlledNodeRemoteDesktopPermissions(bridge.daemonConnectionGeneration());
+  if (delivery !== 'sent') {
+    if (delivery === 'offline') daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({ error: 'node_offline' }, 503);
   }
   logAudit({
@@ -893,6 +873,9 @@ machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth(), async (c)
   if (owned.status !== 'online'
     || typeof owned.last_heartbeat_at !== 'number'
     || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+    if (!WsBridge.find(serverId)?.isDaemonConnected()) {
+      daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    }
     return c.json({ error: 'node_offline' }, 503);
   }
   const bridge = WsBridge.get(serverId);
@@ -905,6 +888,7 @@ machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth(), async (c)
     return c.json({ error: 'remote_desktop_worker_not_installable' }, 409);
   }
   if (dispatchResult !== 'sent') {
+    if (dispatchResult === 'offline') daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({ error: 'node_offline' }, 503);
   }
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
@@ -937,12 +921,16 @@ machinesRoutes.post('/:serverId/remote-desktop-worker/refresh', requireAuth(), a
   if (owned.status !== 'online'
     || typeof owned.last_heartbeat_at !== 'number'
     || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+    if (!WsBridge.find(serverId)?.isDaemonConnected()) {
+      daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    }
     return c.json({ error: 'node_offline' }, 503);
   }
   const bridge = WsBridge.get(serverId);
   const generation = bridge.daemonConnectionGeneration();
   const delivery = bridge.tryRefreshControlledNodeRemoteDesktopWorker(generation);
   if (delivery !== 'sent') {
+    if (delivery === 'offline') daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({
       error: delivery === 'generation_changed' ? 'node_connection_changed' : 'node_offline',
     }, delivery === 'generation_changed' ? 409 : 503);

@@ -31,10 +31,14 @@ import {
   DAEMON_REBALANCE_NOTIFY_CHANNEL,
   DAEMON_REBALANCE_WS_CLOSE_CODE,
   DAEMON_REBALANCE_WS_CLOSE_REASON,
+  MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL,
   DaemonPodRebalancer,
   daemonPodRebalancer,
   type PgListenerClient,
 } from '../src/ws/daemon-pod-rebalance.js';
+import { registerPendingExec, machineExecRegistryStats } from '../src/ws/machine-exec-registry.js';
+import { registerPendingComputerUse, computerUseRegistryStats } from '../src/ws/computer-use-registry.js';
+import { REMOTE_DESKTOP_TERMINAL_REASON } from '../../shared/remote-desktop.js';
 import { authenticateDaemonServer } from '../src/security/daemon-auth.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import type { Database } from '../src/db/client.js';
@@ -588,6 +592,57 @@ describe('DaemonPodRebalancer & cross-pod WS rebalance', () => {
     expect(() => rebalancer.requestDaemonRebalance('srv-fail', failingDb)).not.toThrow();
     await flushAsync();
     await rebalancer.stop();
+  });
+
+  it('stops local execution without publishing when PG is unavailable', async () => {
+    const query = vi.fn(async () => []);
+    const stopAllRemoteDesktop = vi.fn();
+    const rebalancer = new DaemonPodRebalancer({
+      findBridge: () => ({ rebalanceDaemonConnection: () => false, stopAllRemoteDesktop }),
+    });
+    await rebalancer.stopMachineExecution({ query }, ['local-machine']);
+    expect(stopAllRemoteDesktop).toHaveBeenCalledExactlyOnceWith(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('abandons exec and computer-use requests on the receiving Pod only for devices still disabled', async () => {
+    const client = new ControlledPgClient();
+    const serverId = 'machine-disabled-on-other-pod';
+    const stopAllRemoteDesktop = vi.fn();
+    const query = vi.fn();
+    const pod = new DaemonPodRebalancer({
+      podId: () => 'receiving-pod',
+      pgClientFactory: () => client,
+      findBridge: () => ({ rebalanceDaemonConnection: () => false, stopAllRemoteDesktop }),
+    });
+    const event = {
+      channel: MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL,
+      payload: JSON.stringify({ originPodId: 'origin-pod', serverIds: [serverId], revoke: false }),
+    };
+    try {
+      await pod.start('postgres://receiving.local/imcodes', { query } as unknown as Database);
+      const exec = registerPendingExec(serverId, 'other-pod-exec', 1, 60_000);
+      const computer = registerPendingComputerUse(serverId, 'other-pod-computer', 1, 60_000);
+
+      // A late stop after the device was re-enabled must be ignored.
+      query.mockResolvedValueOnce([]);
+      client.emit('notification', event);
+      await flushAsync();
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(stopAllRemoteDesktop).not.toHaveBeenCalled();
+      expect(machineExecRegistryStats().inFlight).toBe(1);
+      expect(computerUseRegistryStats().inFlight).toBe(1);
+
+      query.mockResolvedValueOnce([{ id: serverId }]);
+      client.emit('notification', event);
+      await flushAsync();
+      expect(stopAllRemoteDesktop).toHaveBeenCalledExactlyOnceWith(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+      expect(machineExecRegistryStats().inFlight).toBe(0);
+      expect(computerUseRegistryStats().inFlight).toBe(0);
+      await expect(Promise.all([exec, computer])).resolves.toEqual([null, null]);
+    } finally {
+      await pod.stop();
+    }
   });
 
   it('retires PG listener cleanly on LISTEN failure, async end rejection, timeout, in-flight stop(), and reconnects', async () => {

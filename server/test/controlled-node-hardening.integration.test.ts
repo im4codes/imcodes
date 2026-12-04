@@ -19,6 +19,7 @@ import { machinesRoutes } from '../src/routes/machines.js';
 import { serverRoutes } from '../src/routes/server.js';
 import { bindRoutes } from '../src/routes/bind.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import { DaemonPodRebalancer, daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { enrollmentOsFromNodePlatform, MACHINE_LIST_MAX_ITEMS, NODE_ROLE, NODE_ROLE_REFUSAL } from '../../shared/remote-exec.js';
 import { bootstrapControlledNodeWithDisposition } from '../../src/node/bootstrap.js';
 import {
@@ -39,8 +40,8 @@ import {
 } from '../../src/node/enrollment.js';
 import { INSTALL_JOURNAL_VERSION, writeInstallPhase, type InstallJournal } from '../../src/node/install-journal.js';
 import { MACHINE_REASONS } from '../../shared/machine-reference.js';
-import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
-import { CONTROLLED_NODE_AUTO_UNLOCK_ERROR } from '../../shared/controlled-node-auto-unlock.js';
+import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_TERMINAL_REASON } from '../../shared/remote-desktop.js';
+import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_ERROR } from '../../shared/controlled-node-auto-unlock.js';
 import {
   REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
@@ -173,6 +174,58 @@ describe('global node_role default-deny', () => {
 });
 
 describe('revocation kill-switch', () => {
+  it.each(['single', 'global', 'revoke'] as const)('stops execution on a sibling Pod after a %s mutation commits', async (action) => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const owner = await fullCredential(userId);
+    const nodeIds = Array.from({ length: action === 'global' ? 2 : 1 }, () => `ctl_${hex(8)}`);
+    for (const id of nodeIds) {
+      await createServer(db, id, userId, 'controlled', sha256(hex(16)), undefined, NODE_ROLE.CONTROLLED);
+      await db.execute('UPDATE servers SET exec_enabled = true WHERE id = $1', [id]);
+    }
+    const siblingBridges = new Map(nodeIds.map((id) => [id, {
+      rebalanceDaemonConnection: () => false,
+      stopAllRemoteDesktop: vi.fn(),
+      kickDaemon: vi.fn(),
+    }]));
+    const databaseUrl = process.env.TEST_DATABASE_URL!;
+    const siblingDb = createDatabase(databaseUrl);
+    const sibling = new DaemonPodRebalancer({
+      podId: () => 'test-sibling-pod',
+      findBridge: (id) => siblingBridges.get(id),
+    });
+    try {
+      await Promise.all([daemonPodRebalancer.start(databaseUrl, db), sibling.start(databaseUrl, siblingDb)]);
+      expect(daemonPodRebalancer.isPgListening()).toBe(true);
+      expect(sibling.isPgListening()).toBe(true);
+
+      const route = action === 'global' ? 'exec-enabled'
+        : `${nodeIds[0]}/${action === 'revoke' ? 'revoke' : 'exec-enabled'}`;
+      const response = await app.request(`/api/machines/${route}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${owner.accountToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(response.status).toBe(200);
+      const reason = action === 'revoke' ? REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED
+        : REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED;
+      await vi.waitFor(() => {
+        for (const bridge of siblingBridges.values()) {
+          expect(bridge.stopAllRemoteDesktop).toHaveBeenCalledExactlyOnceWith(reason);
+          expect(bridge.kickDaemon).toHaveBeenCalledTimes(action === 'revoke' ? 1 : 0);
+        }
+      });
+      for (const id of nodeIds) {
+        const row = await siblingDb.queryOne('SELECT exec_enabled, revoked_at FROM servers WHERE id = $1', [id]);
+        expect(row).toMatchObject(action === 'revoke' ? { revoked_at: expect.any(Number) } : { exec_enabled: false });
+      }
+    } finally {
+      await Promise.all([daemonPodRebalancer.stop(), sibling.stop()]);
+      await siblingDb.close();
+    }
+  });
+
   it('rejects a revoked controlled credential', async () => {
     const app = buildApp();
     const userId = `u_${hex(4)}`;
@@ -274,6 +327,38 @@ describe('owner-scoped machine rename', () => {
 });
 
 describe('auto unlock capability gate', () => {
+  it('requests a rebalance for authorized maintenance when the node is online on another Pod', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const owner = await fullCredential(userId);
+    const id = `ctl_${hex(8)}`;
+    await createServer(db, id, userId, 'controlled', sha256(hex(16)), undefined, NODE_ROLE.CONTROLLED);
+    await db.execute(
+      'UPDATE servers SET status = $2, last_heartbeat_at = $3, controlled_capabilities = $4, daemon_version = $5 WHERE id = $1',
+      [id, 'online', Date.now(), JSON.stringify([
+        CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY, REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY,
+      ]), process.env.APP_VERSION ?? null],
+    );
+    const rebalance = vi.spyOn(daemonPodRebalancer, 'requestDaemonRebalance');
+    try {
+      for (const route of ['auto-unlock', 'remote-desktop-permissions', 'remote-desktop-worker', 'remote-desktop-worker/refresh']) {
+        rebalance.mockClear();
+        const response = await app.request(`/api/machines/${id}/${route}`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${owner.accountToken}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ secret: null }),
+        });
+        expect(response.status, route).toBe(503);
+        expect(await response.json()).toEqual({ error: 'node_offline' });
+        expect(rebalance).toHaveBeenCalledExactlyOnceWith(id, db);
+      }
+    } finally {
+      rebalance.mockRestore();
+      WsBridge.getAll().delete(id);
+    }
+  });
+
   it('refuses a node that never advertised auto unlock instead of waiting it out', async () => {
     const app = buildApp();
     const userId = `u_${hex(4)}`;

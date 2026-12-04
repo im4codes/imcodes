@@ -6,7 +6,7 @@
  * SYSTEM/root on it (operate == exec). Execute-class actions now need the node's exec switch ON and an effective owner or
  * participant grant from any valid direct/group source.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { createHash, randomBytes } from 'node:crypto';
 import { createDatabase, type Database } from '../src/db/client.js';
@@ -17,6 +17,7 @@ import { createMachineComputerUseRoutes, type ComputerUseDispatcher } from '../s
 import { admitMachineAction, issueSharedMachineAuthority } from '../src/share/shared-machine-authority.js';
 import { listControlledMachines, machinesRoutes } from '../src/routes/machines.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
+import { daemonPodRebalancer } from '../src/ws/daemon-pod-rebalance.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER, SHARED_MACHINE_AUTHORITY_TYPE } from '../../shared/shared-machine-authority.js';
 import { MACHINE_ACTION, type MachineAction } from '../../shared/machine-access-policy.js';
 import { USER_STATUS } from '../../shared/user-status.js';
@@ -104,12 +105,12 @@ beforeAll(async () => {
   await db.execute('INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1,$2,$3)', [nodeId, teamId, Date.now()]);
 });
 
-function execApp() {
+function execApp(useDefaultDispatchers = false) {
   const app = new Hono();
   app.use('*', async (c, next) => { (c as unknown as { env: unknown }).env = { DB: db, JWT_SIGNING_KEY: KEY }; await next(); });
   app.route('/api/machines', machinesRoutes);
-  app.route('/api/machine/exec', createMachineExecRoutes(execDispatcher, machineExecAuditIntentStore));
-  app.route('/api/machine/computer-use', createMachineComputerUseRoutes(computerUseDispatcher));
+  app.route('/api/machine/exec', createMachineExecRoutes(useDefaultDispatchers ? undefined : execDispatcher, machineExecAuditIntentStore));
+  app.route('/api/machine/computer-use', createMachineComputerUseRoutes(useDefaultDispatchers ? undefined : computerUseDispatcher));
   return app;
 }
 
@@ -147,6 +148,26 @@ const MAY_LIST = ['owner', 'pNo', 'pYes', 'gMember', 'gAdmin', 'viewerAndGroup',
 const MAY_VIEW = ['owner', 'pNo', 'pYes', 'gMember', 'gAdmin', 'viewerAndGroup', 'groupAndGrant'];
 
 describe('role x action matrix (real resolvers, real routes)', () => {
+  it.each([
+    ['/api/machine/exec', { command: 'echo hi' }],
+    ['/api/machine/computer-use', { tool: 'list_apps', arguments: {} }],
+  ])('requests a daemon rebalance for an admitted request to %s when its Pod has no connection', async (path, body) => {
+    const rebalance = vi.spyOn(daemonPodRebalancer, 'requestDaemonRebalance');
+    try {
+      const owner = actors.owner!;
+      const response = await execApp(true).request(`${path}?serverId=${encodeURIComponent(nodeId)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Server-Id': owner.serverId, authorization: `Bearer ${owner.token}` },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ outcome: 'not_dispatched' });
+      expect(rebalance).toHaveBeenCalledExactlyOnceWith(nodeId, db);
+    } finally {
+      rebalance.mockRestore();
+    }
+  });
+
   it('resolves canonical node_id aliases before admitting both relay routes', async () => {
     const row = await db.queryOne<{ node_id: string }>('SELECT node_id FROM servers WHERE id = $1', [nodeId]);
     const canonicalNodeId = row!.node_id;
