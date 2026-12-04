@@ -683,8 +683,24 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       expect(Number(flushed.save_seq)).toBe(1);
       expect((await storage.read(flushed.storage_key)).toString()).toBe('# Latest native save');
 
+      // The cross-pod release can retire the editor while the writer holds
+      // its lease. The writer must stamp closure for the now-unoccupied key.
+      const earlyExit = podScope.run('A', () => releaseEditor(a, editor));
+      const exits = Promise.all([earlyExit, podScope.run('B', () => releaseEditor(b, editor))]);
+      requests.push(exits);
+      const early = await earlyExit;
+      expect(early.status).toBe(200);
+      expect(await early.json()).toMatchObject({ roomClosed: false });
+      expect(await getCloudDocEditorSessionById(dbB, docId, editor.claims.sessionKey, editor.claims.sessionId))
+        .toMatchObject({ status: 'closed', closed_seq: null });
+
       finishNew.resolve();
-      expect((await newWriter).status).toBe(200);
+      const [committed, exitResults] = await Promise.all([newWriter, exits]);
+      expect(committed.status).toBe(200);
+      expect(exitResults.map((response) => response.status)).toEqual([200, 200]);
+      const closed = await getCloudDocEditorSessionById(dbB, docId, editor.claims.sessionKey, editor.claims.sessionId);
+      expect(closed?.status).toBe('closed');
+      expect(Number(closed?.closed_seq)).toBeGreaterThan(0);
       const final = (await getCloudDocById(dbA, docId))!;
       expect(Number(final.doc_version)).toBe(2);
       expect(Number(final.save_seq)).toBe(1);
