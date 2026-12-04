@@ -30,6 +30,7 @@ import {
 import { isUserActive } from '../security/user-status.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
+import { ACCEPT_ENCODING_HEADER } from '../../../shared/http-header-names.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { Hono, type Context } from 'hono';
 import type { Env } from '../env.js';
@@ -2268,8 +2269,15 @@ async function headR2StagingObject(
   signal?: AbortSignal,
 ): Promise<'match' | 'mismatch' | 'missing'> {
   try {
-    const head = await r2Request(config, 'HEAD', key, {}, signal ? { signal } : {});
-    return Number(head.headers.get('content-length')) === expectedSize ? 'match' : 'mismatch';
+    // Compression negotiation can hide the stored object's byte count.
+    const head = await r2Request(config, 'HEAD', key, {}, {
+      headers: { [ACCEPT_ENCODING_HEADER]: 'identity' },
+      signal,
+    });
+    const contentLength = head.headers.get('content-length');
+    if (contentLength === null || !/^\d+$/.test(contentLength)) return 'mismatch';
+    const size = Number(contentLength);
+    return Number.isSafeInteger(size) && size === expectedSize ? 'match' : 'mismatch';
   } catch (err) {
     if (err instanceof Error && err.message === 'r2_status_404') return 'missing';
     throw err;

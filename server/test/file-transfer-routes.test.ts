@@ -5,6 +5,7 @@ import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
+import { ACCEPT_ENCODING_HEADER, CONTENT_ENCODING_HEADER } from '../../shared/http-header-names.js';
 import {
   FILE_TRANSFER_LIMITS,
   fileTransferUploadTimeoutMs,
@@ -131,6 +132,15 @@ function mockSharedFileAccess(role: 'viewer' | 'participant'): void {
   });
 }
 
+function stagedObjectHead(init: RequestInit | undefined, size: number, compressible = true): Response {
+  const encoding = new Headers(init?.headers).get(ACCEPT_ENCODING_HEADER);
+  // R2 can omit Content-Length when it negotiates compression for text objects.
+  const headers: HeadersInit = compressible && encoding !== 'identity'
+    ? { [CONTENT_ENCODING_HEADER]: 'gzip' }
+    : { 'content-length': String(size) };
+  return new Response(null, { headers });
+}
+
 describe('file-transfer upload route', () => {
   beforeEach(() => {
     sendFileTransferRequestMock.mockReset();
@@ -251,13 +261,59 @@ describe('file-transfer upload route', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it('rejects R2 upload size mismatches before daemon fetch', async () => {
+  it.each([
+    { filename: 'page.html', size: 456_300, compressible: true },
+    { filename: 'notes.md', size: 456_300, compressible: true },
+    { filename: 'image.png', size: 456_300, compressible: false },
+    { filename: 'empty.bin', size: 0, compressible: false },
+  ])('commits R2 upload $filename using identity HEAD and preserves name and size', async ({ filename, size, compressible }) => {
     const app = makeApp('http://localhost', true);
-    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', { method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ filename: 'a.bin', size: 5 }) });
+    const headers = { Authorization: 'Bearer test' };
+    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers, body: JSON.stringify({ filename, size }),
+    });
+    expect(staged.status).toBe(200);
     const { id } = await staged.json() as { id: string };
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { headers: { 'content-length': '6' } })));
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => stagedObjectHead(init, size, compressible));
+    vi.stubGlobal('fetch', fetch);
     try {
-      expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers: { Authorization: 'Bearer test' } })).status).toBe(400);
+      const commit = await app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers });
+      expect(commit.status).toBe(200);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls[0]![1].method).toBe('HEAD');
+      expect(new Headers(fetch.mock.calls[0]![1].headers).get(ACCEPT_ENCODING_HEADER)).toBe('identity');
+      expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1);
+      expect(sendFileTransferRequestMock.mock.calls[0]![1]).toMatchObject({
+        type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+        originalName: filename,
+        size,
+      });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each([
+    { size: 5, length: '6' },
+    { size: 0, length: undefined },
+    { size: 0, length: '' },
+    { size: 0, length: '0x0' },
+    { size: 0, length: '0e0' },
+    { size: 0, length: '0, 0' },
+    { size: 0, length: '9007199254740992' },
+  ])('rejects invalid R2 HEAD length $length for $size bytes before daemon fetch', async ({ size, length }) => {
+    const app = makeApp('http://localhost', true);
+    const headers = { Authorization: 'Bearer test' };
+    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers, body: JSON.stringify({ filename: 'a.bin', size }),
+    });
+    expect(staged.status).toBe(200);
+    const { id } = await staged.json() as { id: string };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, {
+      headers: length === undefined ? {} : { 'content-length': length },
+    })));
+    try {
+      const commit = await app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers });
+      expect(commit.status).toBe(400);
+      await expect(commit.json()).resolves.toEqual({ error: R2_RELAY_ERROR.INVALID });
       expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
@@ -2497,6 +2553,13 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
       expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
         { serverId: 'srv-1', operation: 'resume_head', err: 'r2_network_error' }, 'R2 relay request failed',
       );
+
+      // An inconclusive HEAD preserves the ticket so resume can confirm the completed object later.
+      fetch.mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockImplementationOnce(async (_url, init) => stagedObjectHead(init, body.size));
+      const resumed = await stage(id);
+      expect(resumed.status).toBe(200);
+      await expect(resumed.json()).resolves.toMatchObject({ id, resumed: true, completed: true });
     } finally {
       vi.unstubAllGlobals();
     }
@@ -2528,6 +2591,49 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
         { serverId: 'srv-1', operation: 'commit', err: 'r2_status_502' }, 'R2 relay request failed',
       );
     } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps the commit ticket retryable after the HEAD deadline aborts the request', async () => {
+    const app = makeApp('http://localhost', true);
+    const headers = { Authorization: 'Bearer test' };
+    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers, body: JSON.stringify({ filename: 'retry.md', size: 4 }),
+    });
+    expect(staged.status).toBe(200);
+    const { id } = await staged.json() as { id: string };
+    const commit = () => app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers });
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => stagedObjectHead(init, 4))
+      .mockImplementationOnce(async (_url, init) => {
+        expect(init.signal).toBe(deadline.signal);
+        deadline.abort(new DOMException('HEAD timed out', 'TimeoutError'));
+        throw deadline.signal.reason;
+      });
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(logger.warn).mockClear();
+    try {
+      const failed = await commit();
+      expect(failed.status).toBe(502);
+      expect(timeout).toHaveBeenCalledWith(15_000);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { serverId: 'srv-1', operation: 'commit', err: 'r2_timeout' }, 'R2 relay request failed',
+      );
+
+      sendFileTransferRequestMock.mockResolvedValueOnce({
+        type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+        attachment: { id: 'retry-md', originalName: 'retry.md', size: 4 },
+      });
+      const retried = await commit();
+      expect(retried.status).toBe(200);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1);
+    } finally {
+      timeout.mockRestore();
       vi.unstubAllGlobals();
     }
   });
@@ -2732,7 +2838,7 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
           return Promise.reject(new TypeError('socket hang up'));
         }
         if (init?.method === 'HEAD') {
-          return Promise.resolve(new Response(null, { status: 200, headers: { 'content-length': String(largeSize) } }));
+          return Promise.resolve(stagedObjectHead(init, largeSize));
         }
         return Promise.resolve(new Response(null, { status: 204 }));
       });
