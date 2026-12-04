@@ -14,6 +14,15 @@ export function r2RelayConfig(env: Partial<EnvConfig>): R2RelayConfig | null {
   if (env.USE_R2_RELAY !== 'true') return null;
   return r2CredentialsFromEnv(env);
 }
+
+function r2RelayHost(config: Pick<R2RelayConfig, 'accountId'>): string {
+  return `${config.accountId}.r2.cloudflarestorage.com`;
+}
+
+export function r2RelayOrigin(config: Pick<R2RelayConfig, 'accountId'>): string {
+  return `https://${r2RelayHost(config)}`;
+}
+
 const encode = (v: string) => encodeURIComponent(v).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 const hash = (v: string) => createHash('sha256').update(v).digest('hex');
 const hmac = (key: string | Buffer, v: string) => createHmac('sha256', key).update(v).digest();
@@ -33,7 +42,7 @@ function buildR2PathAndQuery(
   key: string,
   query: Record<string, string>,
 ): { host: string; pathname: string; qs: string } {
-  const host = `${config.accountId}.r2.cloudflarestorage.com`;
+  const host = r2RelayHost(config);
   const pathname = `/${config.bucket}/${key.split('/').map(encode).join('/')}`;
   const qs = Object.keys(query)
     .sort()

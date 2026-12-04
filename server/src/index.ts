@@ -1,4 +1,4 @@
-import { startR2RelayCleanup } from './services/r2-relay.js';
+import { r2RelayConfig, r2RelayOrigin, startR2RelayCleanup } from './services/r2-relay.js';
 import { taskPairTitleAuthorityRoutes } from './routes/task-pair-title-authority.js';
 import { TASK_PAIR_TITLE_AUTHORITY_PATH } from '../../shared/task-pair-title-access.js';
 import { SERVER_HEALTH_PATH, type ServerHealthResponse } from '../../shared/daemon-upgrade.js';
@@ -1002,19 +1002,21 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   });
 
   // Security headers for HTML responses — added here since Caddy is a transparent proxy, not an edge.
+  const cspDirectives = { ...APP_CSP_DIRECTIVES };
   const collaboraFrameOrigin = resolveCollaboraExternalCspOrigin(env);
-  const cspHeaderValue = collaboraFrameOrigin
-    ? buildAppContentSecurityPolicy({
-        ...APP_CSP_DIRECTIVES,
-        'frame-src': ["'self'", collaboraFrameOrigin],
-      })
-    : buildAppContentSecurityPolicy();
+  if (collaboraFrameOrigin) {
+    cspDirectives['frame-src'] = ["'self'", collaboraFrameOrigin];
+  }
+  const relayConfig = r2RelayConfig(env);
+  if (relayConfig) {
+    cspDirectives['connect-src'] = [...APP_CSP_DIRECTIVES['connect-src'], r2RelayOrigin(relayConfig)];
+  }
   const SECURITY_HEADERS: Record<string, string> = {
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-    'Content-Security-Policy': cspHeaderValue,
+    'Content-Security-Policy': buildAppContentSecurityPolicy(cspDirectives),
   };
 
   // Landing page — served when request host matches LANDING_HOST env var

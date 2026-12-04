@@ -2,7 +2,10 @@
  * Security tests: cookie path, per-user rate limiting, JWT_SIGNING_KEY length
  */
 import { activeUserAnswer } from './helpers/user-status.js';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
@@ -552,60 +555,85 @@ describe('GitHub OAuth callback sets rcc_refresh with path=/', () => {
 
 // ── Security headers on HTML responses ──────────────────────────────────────
 
-describe('Security headers on HTML responses', () => {
-  let app: ReturnType<typeof buildApp>;
+const r2Env = {
+  USE_R2_RELAY: 'true',
+  R2_ACCOUNT_ID: 'a'.repeat(32),
+  R2_BUCKET: 'private-staging',
+  R2_ACCESS_KEY_ID: 'r2-access-key-test',
+  R2_SECRET_ACCESS_KEY: 'r2-secret-key-test',
+};
 
-  beforeEach(() => {
-    app = buildApp(makeEnv());
+describe('Security headers on HTML responses', () => {
+  let webDistDir: string;
+
+  beforeEach(async () => {
+    webDistDir = await mkdtemp(join(tmpdir(), 'imcodes-csp-test-'));
+    await writeFile(join(webDistDir, 'index.html'), '<!doctype html><title>IM.codes</title>');
+  });
+
+  afterEach(async () => {
+    await rm(webDistDir, { recursive: true, force: true });
   });
 
   it('SPA fallback response includes all required security headers', async () => {
-    // Request a non-API, non-existent path → SPA fallback (index.html)
-    // Note: in test environment WEB_DIST may not exist, so this might 404.
-    // But let's check the static handler's SECURITY_HEADERS constant via source.
-    const { readFile } = await import('node:fs/promises');
-    const { join, dirname } = await import('node:path');
-    const { fileURLToPath } = await import('node:url');
-    const __dirname = dirname(fileURLToPath(import.meta.url));
-    const source = await readFile(join(__dirname, '..', 'src', 'index.ts'), 'utf-8');
+    const app = buildApp(makeEnv(), { webDistDir });
+    const res = await app.request('/app/client-route');
 
-    // Verify SECURITY_HEADERS includes all required headers
-    expect(source).toContain("'X-Frame-Options': 'DENY'");
-    expect(source).toContain("'X-Content-Type-Options': 'nosniff'");
-    expect(source).toContain("'Referrer-Policy': 'no-referrer'");
-    expect(source).toContain('Permissions-Policy');
-    expect(source).toContain('Content-Security-Policy');
-    // The policy itself is one shared definition; the header is built from it.
-    expect(source).toContain('buildAppContentSecurityPolicy()');
-    const csp = buildAppContentSecurityPolicy();
-    expect(csp).toContain("worker-src 'self' blob:");
-    expect(csp).toContain("frame-ancestors 'none'");
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(res.headers.get('Permissions-Policy')).toBe('camera=(), microphone=(), geolocation=()');
+    expect(res.headers.get('Content-Security-Policy')).toBe(buildAppContentSecurityPolicy());
   });
 
-  it('SECURITY_HEADERS are applied to HTML responses, not non-HTML', async () => {
-    const { readFile } = await import('node:fs/promises');
-    const { join, dirname } = await import('node:path');
-    const { fileURLToPath } = await import('node:url');
-    const __dirname = dirname(fileURLToPath(import.meta.url));
-    const source = await readFile(join(__dirname, '..', 'src', 'index.ts'), 'utf-8');
+  it('omits the HTML CSP on JavaScript assets', async () => {
+    await writeFile(join(webDistDir, 'app.js'), 'export {};');
+    const app = buildApp(makeEnv(), { webDistDir });
+    const res = await app.request('/app.js');
 
-    // The code should only apply SECURITY_HEADERS when ext === 'html'
-    expect(source).toContain("if (ext === 'html') Object.assign(headers, SECURITY_HEADERS)");
-    // SPA fallback should also include them
-    expect(source).toContain('...SECURITY_HEADERS');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Security-Policy')).toBeNull();
   });
+
+  it.each([
+    ['flag absent', { USE_R2_RELAY: undefined }],
+    ['flag disabled', { USE_R2_RELAY: 'false' }],
+    ['credentials incomplete', { R2_SECRET_ACCESS_KEY: undefined }],
+    ['account ID invalid', { R2_ACCOUNT_ID: '../invalid' }],
+  ])('keeps the baseline CSP with R2 relay %s', async (_case, overrides) => {
+    const app = buildApp(makeEnv({ ...r2Env, ...overrides }), { webDistDir });
+    const res = await app.request('/');
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Security-Policy')).toBe(buildAppContentSecurityPolicy());
+  });
+
+  it.each([undefined, 'https://collabora.cdn.example.com/subpath'])(
+    'allows the configured R2 relay origin with Collabora URL %s',
+    async (COLLABORA_PUBLIC_URL) => {
+      const app = buildApp(makeEnv({
+        ...r2Env,
+        OFFICE_ENGINE: COLLABORA_PUBLIC_URL ? 'collabora' : undefined,
+        COLLABORA_PUBLIC_URL,
+      }), { webDistDir });
+      const res = await app.request('/');
+
+      expect(res.status).toBe(200);
+      const directives = res.headers.get('Content-Security-Policy')?.split('; ');
+      expect(directives?.find((directive) => directive.startsWith('connect-src '))).toBe(
+        `connect-src 'self' wss: ws: https://api.github.com blob: https://${r2Env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+      );
+      expect(directives?.find((directive) => directive.startsWith('frame-src '))).toBe(
+        COLLABORA_PUBLIC_URL ? "frame-src 'self' https://collabora.cdn.example.com" : undefined,
+      );
+    },
+  );
 });
 
 describe('/api/auth/user/me r2RelayEnabled capability', () => {
   it('returns false when R2 relay is unconfigured or invalid, and true without leaking credentials when configured', async () => {
     const { signJwt } = await import('../src/security/crypto.js');
-    const r2Env = {
-      USE_R2_RELAY: 'true',
-      R2_ACCOUNT_ID: 'a'.repeat(32),
-      R2_BUCKET: 'private-staging',
-      R2_ACCESS_KEY_ID: 'r2-access-key-test',
-      R2_SECRET_ACCESS_KEY: 'r2-secret-key-test',
-    };
 
     for (const override of [
       {},
