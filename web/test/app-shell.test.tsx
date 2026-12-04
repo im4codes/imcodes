@@ -1206,9 +1206,12 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
   },
 }));
 vi.mock('../src/components/ShareSessionDialog.js', () => ({
-  ShareSessionDialog: ({ onClose, onSharesChanged, existingServerShares, existingServerSharesLoaded }: any) => (
+  ShareSessionDialog: ({ target, fixedTarget, onClose, onSharesChanged, existingServerShares, existingServerSharesLoaded }: any) => (
     <div
       data-testid="share-session-dialog"
+      data-server-id={target.serverId}
+      data-tab-label={target.tabLabel}
+      data-fixed-target={JSON.stringify(fixedTarget)}
       data-shares-loaded={String(existingServerSharesLoaded)}
       data-shares-count={String(existingServerShares?.length ?? 0)}
     >
@@ -1358,7 +1361,8 @@ vi.mock('../src/components/AskQuestionDialog.js', () => ({
     );
   },
 }));
-vi.mock('../src/components/ServerContextMenu.js', () => ({
+vi.mock('../src/components/ServerContextMenu.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/components/ServerContextMenu.js')>(),
   DeleteServerDialog: ({ onCancel, onConfirm }: any) => (
     <div>
       delete-server-dialog
@@ -1366,12 +1370,13 @@ vi.mock('../src/components/ServerContextMenu.js', () => ({
       <button onClick={onCancel}>delete-cancel</button>
     </div>
   ),
-  ServerContextMenu: ({ pinned, onClose, onDelete, onRename, onUpgrade, onUpgradeAll, onTogglePin, onTogglePushMute }: any) => (
+  ServerContextMenu: ({ pinned, onClose, onDelete, onRename, onShare, onUpgrade, onUpgradeAll, onTogglePin, onTogglePushMute }: any) => (
     <div>
       server-context-menu
       <button data-pinned={String(Boolean(pinned))} onClick={onTogglePin}>server-menu-pin</button>
       {onTogglePushMute && <button onClick={onTogglePushMute}>server-menu-push-mute</button>}
-      {onRename && <button onClick={onRename}>server-menu-rename</button>}
+      {onRename && <button onClick={() => { onClose(); onRename(); }}>server-menu-rename</button>}
+      {onShare && <button onClick={() => { onClose(); onShare(); }}>server-menu-share</button>}
       {onUpgrade && <button onClick={onUpgrade}>server-menu-upgrade</button>}
       {onUpgradeAll && <button onClick={onUpgradeAll}>server-menu-upgrade-all</button>}
       {onDelete && <button onClick={onDelete}>server-menu-delete</button>}
@@ -4089,7 +4094,10 @@ describe('App shell', () => {
       }));
     }
 
-    function installApi(overrides: { sessions?: (serverId: string) => Promise<unknown> | undefined } = {}) {
+    function installApi(overrides: {
+      sessions?: (serverId: string) => Promise<unknown> | undefined;
+      rename?: (serverId: string) => Promise<unknown>;
+    } = {}) {
       apiFetchMock.mockImplementation(async (path: string, init?: { signal?: AbortSignal }) => {
         // A real page reload destroys the old document and aborts its requests;
         // honoring the signal keeps an unmounted instance from acting late.
@@ -4113,6 +4121,8 @@ describe('App shell', () => {
           if (custom) return settle(custom);
           return settle({ sessions: listFor(match[1]!) });
         }
+        const renameMatch = /^\/api\/server\/([^/]+)\/name$/.exec(path);
+        if (renameMatch && overrides.rename) return overrides.rename(renameMatch[1]!);
         if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
         return {};
       });
@@ -4416,6 +4426,84 @@ describe('App shell', () => {
       await waitFor(() => expect(wsInstances[1].disconnect).toHaveBeenCalledTimes(1));
       await expectActive('deck_alpha_notes');
     }, 30_000);
+
+    it('renames an owned sidebar server in-app when window.prompt is unavailable', async () => {
+      vi.stubGlobal('prompt', undefined);
+      try {
+        seedLogin('srv-1');
+        installApi();
+        const { App } = await importApp();
+        render(<App />);
+        await expectActive('deck_alpha_brain');
+
+        fireEvent.contextMenu(screen.getByTestId('server-icon-srv-1'));
+        fireEvent.click(screen.getByText('server-menu-rename'));
+        const dialog = screen.getByRole('dialog', { name: 'server.rename_title' });
+        const textbox = within(dialog).getByRole<HTMLInputElement>('textbox');
+        expect(textbox.value).toBe('Server srv-1');
+        fireEvent.input(textbox, { target: { value: '  Build host  ' } });
+        fireEvent.click(within(dialog).getByRole('button', { name: 'common.save' }));
+
+        await waitFor(() => {
+          expect(apiFetchMock).toHaveBeenCalledWith('/api/server/srv-1/name', {
+            method: 'PATCH',
+            body: JSON.stringify({ name: 'Build host' }),
+          });
+          expect(screen.getByTestId('server-icon-srv-1').textContent).toContain('Build host');
+          expect(localStorage.getItem('rcc_server_name')).toBe('Build host');
+          expect(screen.queryByRole('dialog', { name: 'server.rename_title' })).toBeNull();
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }, 20_000);
+
+    it('keeps the newly selected server name when an earlier sidebar rename settles', async () => {
+      seedLogin('srv-1');
+      let finishRename!: (value: unknown) => void;
+      installApi({ rename: () => new Promise((resolve) => { finishRename = resolve; }) });
+      const { App } = await importApp();
+      render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      fireEvent.contextMenu(screen.getByTestId('server-icon-srv-1'));
+      fireEvent.click(screen.getByText('server-menu-rename'));
+      const dialog = screen.getByRole('dialog', { name: 'server.rename_title' });
+      fireEvent.input(within(dialog).getByRole('textbox'), { target: { value: 'Renamed host' } });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'common.save' }));
+
+      fireEvent.click(screen.getByTestId('server-icon-srv-2'));
+      await expectActive('deck_gamma_brain');
+      await act(async () => { finishRename({ ok: true }); });
+
+      expect(localStorage.getItem('rcc_server_name')).toBe('Server srv-2');
+      await waitFor(() => expect(screen.getByTestId('server-icon-srv-1').textContent).toContain('Renamed host'));
+    }, 20_000);
+
+    it('opens fixed server collaboration for the non-selected sidebar server', async () => {
+      seedLogin('srv-1');
+      installApi();
+      listManagedSharesForServerMock.mockResolvedValue([{
+        id: 'share-for-srv-1',
+        role: 'viewer',
+        status: 'active',
+        target: { kind: 'server', serverId: 'srv-1' },
+      }]);
+      const { App } = await importApp();
+      render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      fireEvent.contextMenu(screen.getByTestId('server-icon-srv-2'));
+      fireEvent.click(screen.getByText('server-menu-share'));
+      const dialog = screen.getByTestId('share-session-dialog');
+      expect(dialog.getAttribute('data-server-id')).toBe('srv-2');
+      expect(dialog.getAttribute('data-tab-label')).toBe('Server srv-2');
+      expect(JSON.parse(dialog.getAttribute('data-fixed-target')!)).toEqual({ kind: 'server', serverId: 'srv-2' });
+      expect(dialog.getAttribute('data-shares-loaded')).toBe('false');
+      expect(dialog.getAttribute('data-shares-count')).toBe('0');
+      expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+      expect(activePaneName()).toBe('deck_alpha_brain');
+    }, 20_000);
 
     it('resets subSessions, pendingQuestion, daemonStats, and context menu cleanly across server switch', async () => {
       seedLogin('srv-1');
@@ -9989,6 +10077,7 @@ describe('App shell', () => {
       expect(await screen.findByText('server-context-menu')).toBeTruthy();
       expect(screen.getByText('server-menu-pin')).toBeTruthy();
       expect(screen.getByText('server-menu-rename')).toBeTruthy();
+      expect(screen.getByText('server-menu-share')).toBeTruthy();
       expect(screen.getByText('server-menu-upgrade')).toBeTruthy();
       expect(screen.getByText('server-menu-delete')).toBeTruthy();
       fireEvent.click(screen.getByText('server-menu-close'));
@@ -10004,6 +10093,7 @@ describe('App shell', () => {
       expect(pinBtn.getAttribute('data-pinned')).toBe('false');
       expect(screen.queryByText('server-menu-push-mute')).toBeNull();
       expect(screen.queryByText('server-menu-rename')).toBeNull();
+      expect(screen.queryByText('server-menu-share')).toBeNull();
       expect(screen.queryByText('server-menu-upgrade')).toBeNull();
       expect(screen.queryByText('server-menu-upgrade-all')).toBeNull();
       expect(screen.queryByText('server-menu-delete')).toBeNull();
@@ -10036,6 +10126,7 @@ describe('App shell', () => {
       const unpinBtn = screen.getByText('server-menu-pin');
       expect(unpinBtn.getAttribute('data-pinned')).toBe('true');
       expect(screen.queryByText('server-menu-rename')).toBeNull();
+      expect(screen.queryByText('server-menu-share')).toBeNull();
 
       // 5. Click Unpin -> restores original order
       fireEvent.click(unpinBtn);
@@ -10081,6 +10172,7 @@ describe('App shell', () => {
     expect(pinBtn.getAttribute('data-pinned')).toBe('false');
     expect(screen.queryByText('server-menu-push-mute')).toBeNull();
     expect(screen.queryByText('server-menu-rename')).toBeNull();
+    expect(screen.queryByText('server-menu-share')).toBeNull();
     expect(screen.queryByText('server-menu-upgrade')).toBeNull();
     expect(screen.queryByText('server-menu-upgrade-all')).toBeNull();
     expect(screen.queryByText('server-menu-delete')).toBeNull();
@@ -10133,7 +10225,10 @@ describe('App shell', () => {
       });
       fireEvent.contextMenu(sidebarServer);
       expect(await screen.findByText('server-context-menu')).toBeTruthy();
-      fireEvent.click(screen.getByText('server-menu-close'));
+      fireEvent.click(screen.getByText('server-menu-rename'));
+      const dialog = screen.getByRole('dialog', { name: 'server.rename_title' });
+      fireEvent.keyDown(within(dialog).getByRole('textbox'), { key: 'Escape' });
+      expect(screen.queryByRole('dialog', { name: 'server.rename_title' })).toBeNull();
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
     }

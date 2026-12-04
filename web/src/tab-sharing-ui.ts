@@ -93,6 +93,7 @@ export function formatSharedActorLabel(
 
 export interface ShareDialogTarget {
   serverId: string;
+  fixedTarget?: ShareTarget;
   serverLabel?: string | null;
   sessionName: string;
   tabLabel: string;

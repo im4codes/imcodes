@@ -1296,6 +1296,8 @@
     "delete": "✕ 刪除伺服器",
     "upgrade_sent": "升級指令已傳送至「{{name}}」，Daemon 將安裝最新版本並重新啟動。",
     "upgrade_failed": "傳送升級指令失敗，Daemon 可能已離線。",
+    "rename_title": "重新命名伺服器",
+    "rename_failed": "無法重新命名伺服器，請再試一次。",
     "delete_title": "刪除伺服器：{{name}}",
     "delete_warning": "此操作將從伺服器移除所有綁定與 Session 記錄，並通知 Daemon 停止並刪除本機憑證。",
     "delete_tmux_note": "tmux sessions 不會被關閉",

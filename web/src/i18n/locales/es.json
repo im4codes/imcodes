@@ -1296,6 +1296,8 @@
     "delete": "✕ Eliminar servidor",
     "upgrade_sent": "Comando de actualización enviado a \"{{name}}\". El daemon instalará la última versión y se reiniciará.",
     "upgrade_failed": "Error al enviar el comando de actualización. El daemon puede estar desconectado.",
+    "rename_title": "Cambiar el nombre del servidor",
+    "rename_failed": "No se pudo cambiar el nombre del servidor. Inténtalo de nuevo.",
     "delete_title": "Eliminar servidor: {{name}}",
     "delete_warning": "Esto eliminará todos los enlaces y registros de sesión del servidor, y notificará al daemon para que detenga y elimine las credenciales locales.",
     "delete_tmux_note": "Las sesiones de tmux no se cerrarán",

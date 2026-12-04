@@ -1296,6 +1296,8 @@
     "delete": "✕ Delete server",
     "upgrade_sent": "Upgrade command sent to \"{{name}}\". The daemon will install the latest version and restart.",
     "upgrade_failed": "Failed to send upgrade command. The daemon may be offline.",
+    "rename_title": "Rename server",
+    "rename_failed": "Could not rename the server. Try again.",
     "delete_title": "Delete server: {{name}}",
     "delete_warning": "This will remove all bindings and session records from the server, and notify the daemon to stop and delete local credentials.",
     "delete_tmux_note": "tmux sessions will not be closed",

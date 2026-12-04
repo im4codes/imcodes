@@ -9,6 +9,7 @@ interface Props {
   onTogglePin: () => void;
   onTogglePushMute?: () => void;
   onRename?: () => void;
+  onShare?: () => void;
   onUpgrade?: () => void;
   onUpgradeAll?: () => void;
   onDelete?: () => void;
@@ -23,6 +24,7 @@ export function ServerContextMenu({
   onTogglePin,
   onTogglePushMute,
   onRename,
+  onShare,
   onUpgrade,
   onUpgradeAll,
   onDelete,
@@ -45,12 +47,13 @@ export function ServerContextMenu({
   }, [onClose]);
 
   // Clamp menu to viewport (accounts for optional items)
-  const hasOwnerActionsBeforeDelete = Boolean(onTogglePushMute || onRename || onUpgrade || onUpgradeAll);
+  const hasOwnerActionsBeforeDelete = Boolean(onTogglePushMute || onRename || onShare || onUpgrade || onUpgradeAll);
   const estimatedWidth = onTogglePushMute ? 196 : 160;
   const estimatedHeight =
     40
     + (onTogglePushMute ? 36 : 0)
     + (onRename ? 36 : 0)
+    + (onShare ? 36 : 0)
     + (onUpgrade ? 36 : 0)
     + (onUpgradeAll ? 36 : 0)
     + (onDelete ? (hasOwnerActionsBeforeDelete ? 44 : 36) : 0);
@@ -81,6 +84,11 @@ export function ServerContextMenu({
           {t('session.rename')}
         </button>
       )}
+      {onShare && (
+        <button class="server-ctx-item" data-testid="server-ctx-share" onClick={() => { onClose(); onShare(); }}>
+          {t('share.menu.shareTab')}
+        </button>
+      )}
       {onUpgrade && (
         <button class="server-ctx-item" onClick={() => { onClose(); onUpgrade(); }}>
           {t('server.upgrade_daemon')}
@@ -99,6 +107,84 @@ export function ServerContextMenu({
           </button>
         </>
       )}
+    </div>
+  );
+}
+
+interface RenameServerDialogProps {
+  serverName: string;
+  onConfirm: (name: string) => Promise<void>;
+  onCancel: () => void;
+}
+
+export function RenameServerDialog({ serverName, onConfirm, onCancel }: RenameServerDialogProps) {
+  const { t } = useTranslation();
+  const [name, setName] = useState(serverName);
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const savingRef = useRef(false);
+  const trimmedName = name.trim();
+  const canSave = trimmedName.length > 0 && trimmedName.length <= 64 && trimmedName !== serverName.trim();
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+
+  const cancel = () => {
+    if (!savingRef.current) onCancel();
+  };
+
+  const save = async () => {
+    if (!canSave || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setFailed(false);
+    try {
+      await onConfirm(trimmedName);
+    } catch {
+      setFailed(true);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div class="ask-dialog-overlay" onClick={(e) => { if (e.target === e.currentTarget) cancel(); }}>
+      <form
+        class="ask-dialog"
+        style={{ maxWidth: 400 }}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="rename-server-title"
+        onSubmit={(e) => { e.preventDefault(); void save(); }}
+        onKeyDown={(e) => {
+          if (e.key !== 'Escape' || e.isComposing) return;
+          e.stopPropagation();
+          cancel();
+        }}
+      >
+        <div id="rename-server-title" class="ask-question" style={{ fontWeight: 600 }}>
+          {t('server.rename_title')}
+        </div>
+        <input
+          class="ask-custom-input"
+          ref={inputRef}
+          aria-label={t('server.rename_title')}
+          value={name}
+          readOnly={saving}
+          onInput={(e) => { setName(e.currentTarget.value); setFailed(false); }}
+        />
+        {failed && <div role="alert" style={{ color: '#fca5a5' }}>{t('server.rename_failed')}</div>}
+        <div class="ask-actions">
+          <button type="button" class="ask-btn-cancel" onClick={cancel} disabled={saving}>{t('common.cancel')}</button>
+          <button type="submit" class="ask-btn-submit" disabled={!canSave || saving}>
+            {t(saving ? 'common.loading' : 'common.save')}
+          </button>
+        </div>
+      </form>
     </div>
   );
 }

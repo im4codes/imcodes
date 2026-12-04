@@ -1296,6 +1296,8 @@
     "delete": "✕ 删除 server",
     "upgrade_sent": "升级命令已发送到「{{name}}」，daemon 将自动安装最新版并重启。",
     "upgrade_failed": "发送失败，daemon 可能不在线。",
+    "rename_title": "重命名服务器",
+    "rename_failed": "无法重命名服务器，请重试。",
     "delete_title": "删除 server：{{name}}",
     "delete_warning": "这将从服务器删除所有绑定、会话记录，并通知 daemon 停止运行并删除本地凭据。",
     "delete_tmux_note": "tmux 会话不会被关闭",

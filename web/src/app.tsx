@@ -267,7 +267,7 @@ import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
 import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
 import { isHumanUserMessage, type TrailingAskQuestion } from './find-pending-question.js';
-import { ServerContextMenu, DeleteServerDialog } from './components/ServerContextMenu.js';
+import { ServerContextMenu, DeleteServerDialog, RenameServerDialog } from './components/ServerContextMenu.js';
 import { RepoPage, type RepoPageTabKey } from './pages/RepoPage.js';
 import { buildRepoCallbackTargetOptions, resolveFloatingRepoPanelScope } from './repo-callback-prefs.js';
 import { ingestSessionRepoContext, clearSessionRepoContexts } from './session-repo-context-store.js';
@@ -1433,6 +1433,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // expired identity is discarded before asynchronous credential cleanup.
     setAuth(null);
     authRef.current = null;
+    setRenameServerTarget(null);
     setSharedEntries([]);
     setServers([]);
     ownedServerIdsRef.current = new Set();
@@ -1844,6 +1845,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Sub-sessions now own their own FileBrowser inside SubSessionWindow
   // (rooted at sub.cwd, layered above the window) — no shared toggle needed.
   const [serverCtxMenu, setServerCtxMenu] = useState<{ server: ServerInfo; x: number; y: number } | null>(null);
+  const [renameServerTarget, setRenameServerTarget] = useState<ServerInfo | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ServerInfo | null>(null);
 
   useEffect(() => {
@@ -2581,18 +2583,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, [auth]);
 
-  const handleRenameServer = useCallback(async (server: ServerInfo) => {
-    const newName = prompt('Rename server:', server.name);
-    if (!newName || newName.trim() === server.name) return;
-    try {
-      await apiFetch(`/api/server/${server.id}/name`, { method: 'PATCH', body: JSON.stringify({ name: newName.trim() }) });
-      setServers((prev) => prev.map((s) => s.id === server.id ? { ...s, name: newName.trim() } : s));
-      if (server.id === selectedServerId) {
-        setSelectedServerName(newName.trim());
-        localStorage.setItem('rcc_server_name', newName.trim());
-      }
-    } catch { /* ignore */ }
-  }, [selectedServerId]);
+  const confirmRenameServer = useCallback(async (server: ServerInfo, name: string) => {
+    const authGeneration = authMutationGenerationRef.current;
+    await apiFetch(`/api/server/${server.id}/name`, { method: 'PATCH', body: JSON.stringify({ name }) });
+    if (!appMountedRef.current || authGeneration !== authMutationGenerationRef.current) return;
+    setServers((prev) => prev.map((s) => s.id === server.id ? { ...s, name } : s));
+    if (server.id === selectedServerIdRef.current) {
+      setSelectedServerName(name);
+      safeLocalStorageSetItem('rcc_server_name', name);
+    }
+    setRenameServerTarget((current) => current === server ? null : current);
+  }, []);
 
   const handleUpgradeDaemon = useCallback(async (server: ServerInfo) => {
     setDaemonUpgradeConfirmTarget(server);
@@ -6258,6 +6259,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowDiscussionDialog(false);
     setAppOpenSpecAutoDetailsOpen(false);
     setRenameRequest(null);
+    setRenameServerTarget(null);
     setDeleteTarget(null);
     setDaemonUpgradeConfirmTarget(null);
     setIdleAlerts(new Set());
@@ -9718,6 +9720,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    setRenameServerTarget(null);
     setSharedEntries([]);
     setServers([]);
     setServersLoaded(false);
@@ -11669,6 +11672,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || settingsTarget !== null
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
+    || renameServerTarget !== null
     || deleteTarget !== null
     || renameRequest !== null
     || pendingQuestions.length > 0
@@ -11696,6 +11700,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || settingsTarget !== null
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
+    || renameServerTarget !== null
     || deleteTarget !== null
     || pendingQuestions.length > 0
     || pendingSharedPayload !== null
@@ -13035,6 +13040,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       detectedModel: detectedModels.get(activeSessionInfo.name),
     };
   }, [activeSessionInfo, connected, detectedModels, quickData, quickDelegationSessions, selectedServerId, subSessionsSlim]);
+
+  const openShareDialogForServer = useCallback((server: ServerInfo) => {
+    setShareDialogTarget({
+      serverId: server.id,
+      serverLabel: server.name,
+      sessionName: '',
+      tabLabel: server.name,
+      fixedTarget: { kind: 'server', serverId: server.id },
+    });
+  }, []);
 
   const openShareDialogForSession = useCallback((session: SessionInfo, subSessionId?: string | null) => {
     if (!selectedServerId) return;
@@ -15516,6 +15531,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       {shareDialogTarget && (
         <ShareSessionDialog
           target={shareDialogTarget}
+          fixedTarget={shareDialogTarget.fixedTarget}
           existingServerShares={
             managedSharesState.serverId === shareDialogTarget.serverId
               ? managedSharesState.shares
@@ -15525,7 +15541,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             managedSharesState.serverId === shareDialogTarget.serverId && managedSharesState.loaded
           }
           onClose={() => setShareDialogTarget(null)}
-          onSharesChanged={() => void refreshManagedShares()}
+          onSharesChanged={() => {
+            if (shareDialogTarget.serverId === selectedServerIdRef.current) void refreshManagedShares();
+          }}
         />
       )}
 
@@ -15765,7 +15783,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ? () => void handleToggleServerPushMute(serverCtxMenu.server.id)
                 : undefined
             }
-            onRename={isOwned ? () => handleRenameServer(serverCtxMenu.server) : undefined}
+            onRename={isOwned ? () => setRenameServerTarget(serverCtxMenu.server) : undefined}
+            onShare={isOwned ? () => openShareDialogForServer(serverCtxMenu.server) : undefined}
             onUpgrade={isOwned ? () => handleUpgradeDaemon(serverCtxMenu.server) : undefined}
             onUpgradeAll={isOwned && servers.length > 1 ? handleUpgradeAll : undefined}
             onDelete={isOwned ? () => setDeleteTarget(serverCtxMenu.server) : undefined}
@@ -15782,6 +15801,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           blockedSessionNames={daemonUpgradeConfirmBlocked.sessionNames}
           onCancel={() => setDaemonUpgradeConfirmTarget(null)}
           onConfirm={() => void confirmDaemonUpgrade()}
+        />
+      )}
+
+      {renameServerTarget && (
+        <RenameServerDialog
+          key={renameServerTarget.id}
+          serverName={renameServerTarget.name}
+          onConfirm={(name) => confirmRenameServer(renameServerTarget, name)}
+          onCancel={() => setRenameServerTarget(null)}
         />
       )}
 
