@@ -316,6 +316,7 @@ import { AndroidUpdateBanner } from './components/AndroidUpdateBanner.js';
 import { ServerSwitchWatermark } from './components/ServerSwitchWatermark.js';
 import { MobileSwipeHudOverlay, resolveMobileSwipeTargets, type MobileSwipeHudOverlayHandle } from './components/MobileSwipeHud.js';
 import { mergeUsageUpdate } from './usage-data.js';
+import { FoldedServerToggle } from './components/FoldedServerToggle.js';
 import { ServerIconBar } from './components/ServerIconBar.js';
 import { PushStatusBadge } from './components/PushStatusBadge.js';
 import { NewDevicePushPrompt, type NewDevicePushPromptServer } from './components/NewDevicePushPrompt.js';
@@ -403,7 +404,7 @@ import {
 import { isAskQuestionSessionVisible, type AskQuestionSessionVisibilityState } from './ask-question-visibility.js';
 import { resolveSessionInfoRuntimeType, resolveSubSessionRuntimeType } from './runtime-type.js';
 import { useSyncedPreference } from './hooks/useSyncedPreference.js';
-import { appendMissingServerOrder, normalizePinnedServers, sameOrderIds, toggleServerPin, sortServersByPreference } from './server-order.js';
+import { appendMissingServerOrder, normalizePinnedServers, partitionServersByFold, sameOrderIds, setServerListMembership, sortServersByPreference, toggleServerPin } from './server-order.js';
 import { parseString, parseBooleanish, usePref } from './hooks/usePref.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
 import { AGY_BANKED_RESETS_PREF_KEY } from '@shared/agy-banked-resets.js';
@@ -3656,7 +3657,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => sortSessionsByTabOrder(visibleMainSessions, tabOrder, pinnedTabs),
     [visibleMainSessions, tabOrder, pinnedTabs],
   );
-  const unifiedServersNavRef = useRef<typeof unifiedServers>([]);
+  const unifiedServersNavRef = useRef<UnifiedServerItem[]>([]);
+  const unfoldedServersNavRef = useRef<UnifiedServerItem[]>([]);
   const orderedTabsNavRef = useRef(orderedVisibleMainSessions);
   orderedTabsNavRef.current = orderedVisibleMainSessions;
   const resolvedSelectedServerNameNavRef = useRef<string | null>(null);
@@ -3733,17 +3735,47 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     0,
     serverPreferenceScope,
   );
+  const [serverFolded, setServerFolded] = useSyncedPreference<string[]>(
+    'server_folded',
+    [],
+    0,
+    serverPreferenceScope,
+  );
+  const [foldedOpenPreference, setFoldedOpen] = useSyncedPreference<boolean>(
+    'server_folded_open',
+    false,
+    0,
+    serverPreferenceScope,
+  );
+  const foldedOpen = foldedOpenPreference === true;
+  const foldedServerIds = useMemo(
+    () => new Set(Array.isArray(serverFolded) ? serverFolded : []),
+    [serverFolded],
+  );
+  // Fold takes precedence if preferences from different devices briefly disagree.
+  const effectivePinned = useMemo(
+    () => (Array.isArray(serverPinned) ? serverPinned : []).filter((id) => !foldedServerIds.has(id)),
+    [serverPinned, foldedServerIds],
+  );
   const orderedServers = useMemo(
-    () => sortServersByPreference(servers, serverOrder, serverPinned),
-    [servers, serverOrder, serverPinned],
+    () => sortServersByPreference(servers, serverOrder, effectivePinned),
+    [servers, serverOrder, effectivePinned],
+  );
+  const { unfolded: unfoldedSidebarServers, folded: foldedSidebarServers } = useMemo(
+    () => partitionServersByFold(orderedServers, foldedServerIds),
+    [orderedServers, foldedServerIds],
   );
   const unifiedServers = useMemo(
-    () => projectUnifiedServerList(servers, sharedEntries, ownedServerIdsRef.current, serverOrder, serverPinned),
-    [servers, sharedEntries, serverOrder, serverPinned, presenceTick],
+    () => projectUnifiedServerList(servers, sharedEntries, ownedServerIdsRef.current, serverOrder, effectivePinned),
+    [servers, sharedEntries, serverOrder, effectivePinned, presenceTick],
+  );
+  const { unfolded: unfoldedServers, folded: foldedServers } = useMemo(
+    () => partitionServersByFold(unifiedServers, foldedServerIds),
+    [unifiedServers, foldedServerIds],
   );
   const pinnedServerIds = useMemo(
-    () => new Set(normalizePinnedServers(unifiedServers, serverPinned)),
-    [unifiedServers, serverPinned],
+    () => new Set(normalizePinnedServers(unifiedServers, effectivePinned)),
+    [unifiedServers, effectivePinned],
   );
   useEffect(() => {
     if (!auth) return;
@@ -3814,8 +3846,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [servers, serversLoaded, serversSynced, serverOrder, serverOrderHydrated, serverPinnedHydrated]);
   const toggleServerPinned = useCallback((serverId: string) => {
+    if (foldedServerIds.has(serverId)) {
+      setServerFolded((previous) => setServerListMembership(previous, serverId, false));
+      setServerPinned((previous) => setServerListMembership(previous, serverId, true));
+      return;
+    }
     setServerPinned((previous) => toggleServerPin(previous, serverId));
-  }, [setServerPinned]);
+  }, [foldedServerIds, setServerFolded, setServerPinned]);
+  const toggleServerFolded = useCallback((serverId: string) => {
+    const fold = !foldedServerIds.has(serverId);
+    setServerFolded((previous) => setServerListMembership(previous, serverId, fold));
+    if (fold) {
+      setServerPinned((previous) => setServerListMembership(previous, serverId, false));
+    }
+  }, [foldedServerIds, setServerFolded, setServerPinned]);
+  const toggleFoldedOpen = () => setFoldedOpen((previous) => previous !== true);
   const openUnifiedServerContextMenu = useCallback((item: UnifiedServerItem, x: number, y: number) => {
     const matched = item.server || servers.find((srv) => srv.id === item.id && ownedServerIdsRef.current.has(srv.id));
     if (matched) {
@@ -11810,6 +11855,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setServerSwitchWatermark(null);
   }, []);
   unifiedServersNavRef.current = unifiedServers;
+  unfoldedServersNavRef.current = unfoldedServers;
   orderedTabsNavRef.current = orderedVisibleMainSessions;
   const resolvedShortcutSlotsRef = useRef(resolvedShortcutSlots);
   resolvedShortcutSlotsRef.current = resolvedShortcutSlots;
@@ -12219,7 +12265,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     shortcutKeycaps: readonly string[],
     minCount = 1,
   ): boolean => {
-    const serversList = unifiedServersNavRef.current;
+    const serversList = unfoldedServersNavRef.current;
     const normalizedStep = Number.isFinite(stepDelta) ? Math.trunc(stepDelta) : 0;
     if (serversList.length < minCount || normalizedStep === 0) return false;
     const currentServerId = sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current;
@@ -12626,7 +12672,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       isMobile,
       isBlocked: () => hasBlockingMobileGestureOverlayRef.current,
       getAvailableSteps: (direction) => resolveMobileSwipeTargets({
-        servers: unifiedServersNavRef.current,
+        servers: unfoldedServersNavRef.current,
         currentServerId: sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current,
         hasActiveShareTarget: selectedShareTargetNavRef.current !== null,
         tabs: orderedTabsNavRef.current,
@@ -13440,6 +13486,95 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null
   );
 
+  const renderFoldedServerToggle = (group: readonly { id: string }[] = foldedServers) => (
+    <FoldedServerToggle
+      count={group.length}
+      open={foldedOpen}
+      containsActive={group.some((server) => server.id === selectedServerId)}
+      onToggle={toggleFoldedOpen}
+    />
+  );
+  const renderMobileMenuServer = (s: UnifiedServerItem) => (
+    <MobileServerMenuItem
+      key={s.id}
+      server={s}
+      presence={getServerPresence(s)}
+      active={s.id === selectedServerId}
+      pinned={pinnedServerIds.has(s.id)}
+      returnHint={showSharedReturnGuide && s.id === sharedReturnServer?.id}
+      pushEnabled={effectivePushEnabledServerIdSet.has(s.id)}
+      sharedOut={managedSharedServerStateById.get(s.id)}
+      onClick={() => { handleUnifiedServerSelect(s); setShowMobileServerMenu(false); }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setShowMobileServerMenu(false);
+        openUnifiedServerContextMenu(s, e.clientX, e.clientY);
+      }}
+    />
+  );
+  const renderMobileSidebarServer = (s: UnifiedServerItem | ServerInfo) => {
+    const inDrawer = 'isSharedIn' in s;
+    const presence = getServerPresence(s);
+    const online = presence === 'online';
+    const presenceColor = online ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
+    const presenceSymbol = online ? '●' : presence === 'offline' ? '○' : '◌';
+    const presenceLabel = online
+      ? trans('server.online', { defaultValue: 'Online' })
+      : presence === 'offline'
+        ? trans('server.offline', { defaultValue: 'Offline' })
+        : trans('server.status_unknown', { defaultValue: 'Status unknown' });
+    return (
+      <button
+        key={s.id}
+        class={`server-item${s.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
+        onClick={() => {
+          if (inDrawer) {
+            handleUnifiedServerSelect(s);
+            closeSidebar();
+          } else {
+            void handleSelectServer(s.id, s.name);
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (inDrawer) {
+            closeSidebar();
+            openUnifiedServerContextMenu(s, e.clientX, e.clientY);
+          } else {
+            setServerCtxMenu({ server: s, x: e.clientX, y: e.clientY });
+          }
+        }}
+      >
+        <span
+          class={`server-item-dot server-item-dot-${presence}`}
+          style={{ color: presenceColor }}
+          title={presenceLabel}
+          aria-label={presenceLabel}
+        >
+          {presenceSymbol}
+        </span>
+        {pinnedServerIds.has(s.id) && (
+          <span
+            class="server-item-pin"
+            aria-label={trans('session.pinned', { defaultValue: 'Pinned' })}
+            title={trans('session.pinned', { defaultValue: 'Pinned' })}
+          >
+            📌
+          </span>
+        )}
+        <span class="server-item-name">{s.name}</span>
+        {inDrawer && (s.isSharedIn ? (
+          <SharedStateIndicator variant="shared-in" iconOnly />
+        ) : (
+          <>
+            <PushStatusBadge enabled={effectivePushEnabledServerIdSet.has(s.id)} variant="inline" />
+            <SharedStateIndicator state={managedSharedServerStateById.get(s.id) ?? null} iconOnly variant="shared-out" />
+          </>
+        ))}
+      </button>
+    );
+  };
+
   return (
     <NodeGroupsNavContext.Provider value={openControlledNodes}>
     <div
@@ -13491,6 +13626,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             sharedServerStates={managedSharedServerStateById}
             returnHintServerId={showSharedReturnGuide ? sharedReturnServer?.id : null}
             pinnedServerIds={pinnedServerIds}
+            foldedServerIds={foldedServerIds}
+            foldedOpen={foldedOpen}
+            onToggleFolded={toggleFoldedOpen}
             pushEnabledServerIds={effectivePushEnabledServerIdSet}
           />
           <Sidebar
@@ -13689,44 +13827,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           </span>
         </div>
         <div class="server-list">
-          {orderedServers.map((server) => {
-            const presence = getServerPresence(server);
-            const online = presence === 'online';
-            const presenceColor = online ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
-            const presenceSymbol = online ? '●' : presence === 'offline' ? '○' : '◌';
-            const presenceLabel = online
-              ? trans('server.online', { defaultValue: 'Online' })
-              : presence === 'offline'
-                ? trans('server.offline', { defaultValue: 'Offline' })
-                : trans('server.status_unknown', { defaultValue: 'Status unknown' });
-            return (
-              <button
-                key={server.id}
-                class={`server-item${server.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && server.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
-                onClick={() => handleSelectServer(server.id, server.name)}
-                onContextMenu={(e) => { e.preventDefault(); setServerCtxMenu({ server, x: e.clientX, y: e.clientY }); }}
-              >
-                <span
-                  class={`server-item-dot server-item-dot-${presence}`}
-                  style={{ color: presenceColor }}
-                  title={presenceLabel}
-                  aria-label={presenceLabel}
-                >
-                  {presenceSymbol}
-                </span>
-                {pinnedServerIds.has(server.id) && (
-                  <span
-                    class="server-item-pin"
-                    aria-label={trans('session.pinned', { defaultValue: 'Pinned' })}
-                    title={trans('session.pinned', { defaultValue: 'Pinned' })}
-                  >
-                    📌
-                  </span>
-                )}
-                <span class="server-item-name">{server.name}</span>
-              </button>
-            );
-          })}
+          {unfoldedSidebarServers.map(renderMobileSidebarServer)}
+          {renderFoldedServerToggle(foldedSidebarServers)}
+          {foldedOpen && foldedSidebarServers.map(renderMobileSidebarServer)}
           {servers.length === 0 && (
             <div style={{ padding: '12px 16px', fontSize: 12, color: '#475569' }}>No devices</div>
           )}
@@ -13915,24 +14018,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                       />
                     ) : (
                       <>
-                        {unifiedServers.map((s) => (
-                          <MobileServerMenuItem
-                            key={s.id}
-                            server={s}
-                            presence={getServerPresence(s)}
-                            active={s.id === selectedServerId}
-                            pinned={pinnedServerIds.has(s.id)}
-                            returnHint={showSharedReturnGuide && s.id === sharedReturnServer?.id}
-                            pushEnabled={effectivePushEnabledServerIdSet.has(s.id)}
-                            sharedOut={managedSharedServerStateById.get(s.id)}
-                            onClick={() => { handleUnifiedServerSelect(s); setShowMobileServerMenu(false); }}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              setShowMobileServerMenu(false);
-                              openUnifiedServerContextMenu(s, e.clientX, e.clientY);
-                            }}
-                          />
-                        ))}
+                        {unfoldedServers.map(renderMobileMenuServer)}
+                        {renderFoldedServerToggle()}
+                        {foldedOpen && foldedServers.length > 0 && (
+                          <div class="mobile-server-menu-folded">
+                            {foldedServers.map(renderMobileMenuServer)}
+                          </div>
+                        )}
                         {(restrictedSharedEntries.length > 0 || hasActiveServerPrivatePolicy || sharedEntriesError !== null) && (
                           <MobileSharedEntriesMenu
                             entries={restrictedSharedEntries}
@@ -14728,56 +14820,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               {/* Server switcher — collapsible via sidebar toggle */}
               {(unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && !mobileHideServerBar && (
                 <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b' }}>
-                  {unifiedServers.map((s) => {
-                    const presence = getServerPresence(s);
-                    const online = presence === 'online';
-                    const presenceColor = online ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
-                    const presenceSymbol = online ? '●' : presence === 'offline' ? '○' : '◌';
-                    const presenceLabel = online
-                      ? trans('server.online', { defaultValue: 'Online' })
-                      : presence === 'offline'
-                        ? trans('server.offline', { defaultValue: 'Offline' })
-                        : trans('server.status_unknown', { defaultValue: 'Status unknown' });
-                    return (
-                      <button
-                        key={s.id}
-                        class={`server-item${s.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
-                        onClick={() => { handleUnifiedServerSelect(s); closeSidebar(); }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          closeSidebar();
-                          openUnifiedServerContextMenu(s, e.clientX, e.clientY);
-                        }}
-                      >
-                        <span
-                          class={`server-item-dot server-item-dot-${presence}`}
-                          style={{ color: presenceColor }}
-                          title={presenceLabel}
-                          aria-label={presenceLabel}
-                        >
-                          {presenceSymbol}
-                        </span>
-                        {pinnedServerIds.has(s.id) && (
-                          <span
-                            class="server-item-pin"
-                            aria-label={trans('session.pinned', { defaultValue: 'Pinned' })}
-                            title={trans('session.pinned', { defaultValue: 'Pinned' })}
-                          >
-                            📌
-                          </span>
-                        )}
-                        <span class="server-item-name">{s.name}</span>
-                        {!s.isSharedIn && (
-                          <PushStatusBadge enabled={effectivePushEnabledServerIdSet.has(s.id)} variant="inline" />
-                        )}
-                        {s.isSharedIn ? (
-                          <SharedStateIndicator variant="shared-in" iconOnly />
-                        ) : (
-                          <SharedStateIndicator state={managedSharedServerStateById.get(s.id) ?? null} iconOnly variant="shared-out" />
-                        )}
-                      </button>
-                    );
-                  })}
+                  {unfoldedServers.map(renderMobileSidebarServer)}
+                  {renderFoldedServerToggle()}
+                  {foldedOpen && foldedServers.map(renderMobileSidebarServer)}
                   <SharedEntriesPanel
                     entries={restrictedSharedEntries}
                     groupServers={groupParticipantServers}
@@ -15754,6 +15799,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             x={serverCtxMenu.x}
             y={serverCtxMenu.y}
             pinned={pinnedServerIds.has(serverCtxMenu.server.id)}
+            folded={foldedServerIds.has(serverCtxMenu.server.id)}
+            onToggleFold={() => toggleServerFolded(serverCtxMenu.server.id)}
             pushMuted={!effectivePushEnabledServerIdSet.has(serverCtxMenu.server.id)}
             onTogglePin={() => toggleServerPinned(serverCtxMenu.server.id)}
             onTogglePushMute={
@@ -16108,7 +16155,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             : null;
         const mobileSwipeTargetInputRef = {
           current: {
-            servers: unifiedServers,
+            servers: unfoldedServers,
             currentServerId: sharedOpenIntentRef.current?.serverId ?? selectedServerId,
             hasActiveShareTarget: selectedShareTarget !== null,
             tabs: orderedVisibleMainSessions,

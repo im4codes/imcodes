@@ -13,6 +13,7 @@ import { ServerContextMenu } from '../../src/components/ServerContextMenu.js';
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe('ServerContextMenu', () => {
@@ -88,22 +89,23 @@ describe('ServerContextMenu', () => {
     expect(top).toBeGreaterThanOrEqual(4);
   });
 
-  it('renders only Pin/Unpin when owner-only actions are omitted for shared-in servers', () => {
+  it('offers Pin and Fold without owner-only actions for shared-in servers', () => {
     const onTogglePin = vi.fn();
     const onClose = vi.fn();
+    const onToggleFold = vi.fn();
     const { container, rerender } = render(
       <ServerContextMenu
         x={24}
         y={32}
         pinned={false}
         onTogglePin={onTogglePin}
+        onToggleFold={onToggleFold}
         onClose={onClose}
       />,
     );
 
     const items = container.querySelectorAll('.server-ctx-item');
-    expect(items).toHaveLength(1);
-    expect(items[0]?.textContent).toBe('server.pin');
+    expect(Array.from(items, (item) => item.textContent)).toEqual(['server.pin', 'server.fold']);
     expect(container.querySelector('.menu-divider')).toBeNull();
     expect(container.querySelector('.server-ctx-item-danger')).toBeNull();
     fireEvent.click(items[0]!);
@@ -115,13 +117,43 @@ describe('ServerContextMenu', () => {
         x={24}
         y={32}
         pinned
+        folded
         onTogglePin={onTogglePin}
+        onToggleFold={onToggleFold}
         onClose={onClose}
       />,
     );
-    expect(container.querySelectorAll('.server-ctx-item')).toHaveLength(1);
-    expect(container.querySelector('.server-ctx-item')?.textContent).toBe('server.unpin');
+    expect(Array.from(container.querySelectorAll('.server-ctx-item'), (item) => item.textContent))
+      .toEqual(['server.unpin', 'server.unfold']);
+    fireEvent.click(screen.getByTestId('server-ctx-toggle-fold'));
+    expect(onToggleFold).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
+  it('clamps the measured owner menu with a Fold action in a short viewport', () => {
+    vi.stubGlobal('innerWidth', 210);
+    vi.stubGlobal('innerHeight', 180);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 198, 172));
+    const { container } = render(
+      <ServerContextMenu
+        x={207}
+        y={170}
+        pinned={false}
+        onTogglePin={vi.fn()}
+        onToggleFold={vi.fn()}
+        onTogglePushMute={vi.fn()}
+        onRename={vi.fn()}
+        onShare={vi.fn()}
+        onUpgrade={vi.fn()}
+        onDelete={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const menu = container.querySelector<HTMLElement>('.server-ctx-menu')!;
+    expect(menu.style.left).toBe('8px');
+    expect(menu.style.top).toBe('4px');
+    expect(menu.querySelectorAll('button')[1]?.textContent).toBe('server.fold');
+  });
+
 });
 
 

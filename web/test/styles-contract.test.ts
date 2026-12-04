@@ -84,6 +84,13 @@ describe('styles.css regression contracts', () => {
     : '';
   const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
+  it('fits the folded section across the mobile grid and gives its active desktop toggle a visible border', () => {
+    expect(css).toMatch(/\.server-folded-toggle-wide\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+    expect(css).toMatch(/\.mobile-server-menu-folded\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+    expect(css).toMatch(/\.server-icon-folded-toggle\.server-folded-toggle-active\s*\{[^}]*border-color:/);
+    expect(css).toMatch(/\.server-ctx-menu\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/);
+  });
+
   it('retains blocked-window dismissal styles without removed install UI styles', () => {
     expect(css).toContain('.remote-desktop-window-blocked {');
     expect(css).toContain('.remote-desktop-window-blocked-dismiss {');

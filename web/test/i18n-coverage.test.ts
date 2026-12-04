@@ -500,6 +500,17 @@ export function findDuplicateJsonKeys(jsonText: string): string[] {
 }
 
 describe('generic i18n coverage guard', () => {
+  it('localizes folded server actions, section and accessible count in every locale', () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as unknown;
+      for (const key of ['fold', 'unfold', 'folded_section', 'folded_toggle', 'folded_active']) {
+        const value = readPath(messages, `server.${key}`);
+        expect(value, `${locale}:server.${key}`).toEqual(expect.stringMatching(/\S/));
+        if (key === 'folded_toggle' || key === 'folded_active') expect(value).toContain('{{count}}');
+      }
+    }
+  });
+
   it('keeps delegation objective expand/collapse controls localized in every locale', () => {
     for (const locale of SUPPORTED_LOCALES) {
       const messages = JSON.parse(

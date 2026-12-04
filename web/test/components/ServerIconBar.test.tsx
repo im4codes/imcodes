@@ -31,6 +31,45 @@ describe('ServerIconBar labels', () => {
     expect(new Set(labels).size).toBe(NAMES.length);
   });
 
+  it('keeps a collapsed active server reachable and preserves icon labels across the groups', () => {
+    const onToggleFolded = vi.fn();
+    const onSelectServer = vi.fn();
+    const props = {
+      servers: [server('a', 'vm-124'), server('b', 'vm-125')],
+      activeServerId: 'b',
+      pinnedServerIds: new Set(['b']),
+      onSelectServer,
+      onToggleFolded,
+    };
+    const { container, rerender } = render(<ServerIconBar {...props} />);
+    const icon = (name: string) => container.querySelector(`button[aria-label="${name}"]`);
+    const toggle = () => container.querySelector('.server-icon-folded-toggle')!;
+    expect(toggle()).toBeNull();
+    const originalLabels = [labelOf(icon('vm-124')!), labelOf(icon('vm-125')!)];
+
+    const foldedServerIds = new Set(['b', 'absent']);
+    rerender(<ServerIconBar {...props} foldedServerIds={foldedServerIds} />);
+    expect(icon('vm-125')).toBeNull();
+    expect(labelOf(icon('vm-124')!)).toBe(originalLabels[0]);
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+    expect(toggle().classList.contains('server-folded-toggle-active')).toBe(true);
+    expect(toggle().querySelector('.server-folded-count')?.textContent).toBe('1');
+    fireEvent.click(toggle());
+    expect(onToggleFolded).toHaveBeenCalledOnce();
+
+    rerender(<ServerIconBar {...props} foldedServerIds={foldedServerIds} foldedOpen />);
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
+    expect(toggle().classList.contains('server-folded-toggle-active')).toBe(false);
+    expect(labelOf(icon('vm-125')!)).toBe(originalLabels[1]);
+    expect(icon('vm-125')?.querySelector('.server-icon-pin')).toBeNull();
+    fireEvent.click(icon('vm-125')!);
+    expect(onSelectServer).toHaveBeenCalledWith('b', 'vm-125');
+
+    rerender(<ServerIconBar {...props} foldedServerIds={new Set(['a', 'b'])} />);
+    expect(container.querySelectorAll('.server-icon-server')).toHaveLength(0);
+    expect(toggle().querySelector('.server-folded-count')?.textContent).toBe('2');
+  });
+
   it('keeps the name as tooltip and aria-label, and the label itself is not read out twice', () => {
     const { container } = render(<ServerIconBar servers={[server('a', 'vm-124')]} activeServerId="a" onSelectServer={() => {}} />);
     const button = container.querySelector('button[aria-label="vm-124"]') as HTMLButtonElement;

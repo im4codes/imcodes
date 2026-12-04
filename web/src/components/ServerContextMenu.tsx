@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 
 interface Props {
   x: number;
   y: number;
   pinned: boolean;
+  folded?: boolean;
   pushMuted?: boolean;
   onTogglePin: () => void;
+  onToggleFold?: () => void;
   onTogglePushMute?: () => void;
   onRename?: () => void;
   onShare?: () => void;
@@ -20,8 +22,10 @@ export function ServerContextMenu({
   x,
   y,
   pinned,
+  folded = false,
   pushMuted = false,
   onTogglePin,
+  onToggleFold,
   onTogglePushMute,
   onRename,
   onShare,
@@ -51,18 +55,36 @@ export function ServerContextMenu({
   const estimatedWidth = onTogglePushMute ? 196 : 160;
   const estimatedHeight =
     40
+    + (onToggleFold ? 36 : 0)
     + (onTogglePushMute ? 36 : 0)
     + (onRename ? 36 : 0)
     + (onShare ? 36 : 0)
     + (onUpgrade ? 36 : 0)
     + (onUpgradeAll ? 36 : 0)
     + (onDelete ? (hasOwnerActionsBeforeDelete ? 44 : 36) : 0);
-  const style: Record<string, string | number> = { position: 'fixed', left: x, top: y };
-  if (x + estimatedWidth > window.innerWidth) style.left = Math.max(4, window.innerWidth - estimatedWidth - 4);
-  if (y + estimatedHeight > window.innerHeight) style.top = Math.max(4, y - estimatedHeight);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    if (!menu) return;
+    const clamp = () => {
+      const { width, height } = menu.getBoundingClientRect();
+      const menuWidth = width || estimatedWidth;
+      const menuHeight = height || estimatedHeight;
+      menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - menuWidth - 4))}px`;
+      const top = y + menuHeight + 4 <= window.innerHeight ? y : y - menuHeight;
+      menu.style.top = `${Math.max(4, Math.min(top, window.innerHeight - menuHeight - 4))}px`;
+    };
+    clamp();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(clamp);
+    observer?.observe(menu);
+    window.addEventListener('resize', clamp);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', clamp);
+    };
+  }, [x, y, estimatedWidth, estimatedHeight]);
 
   return (
-    <div ref={ref} class="server-ctx-menu" style={style}>
+    <div ref={ref} class="server-ctx-menu">
       <button
         class="server-ctx-item"
         data-testid="server-ctx-toggle-pin"
@@ -70,6 +92,15 @@ export function ServerContextMenu({
       >
         {t(pinned ? 'server.unpin' : 'server.pin')}
       </button>
+      {onToggleFold && (
+        <button
+          class="server-ctx-item"
+          data-testid="server-ctx-toggle-fold"
+          onClick={() => { onClose(); onToggleFold(); }}
+        >
+          {t(folded ? 'server.unfold' : 'server.fold')}
+        </button>
+      )}
       {onTogglePushMute && (
         <button
           class="server-ctx-item"

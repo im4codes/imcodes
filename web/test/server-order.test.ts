@@ -3,7 +3,9 @@ import {
   appendMissingServerOrder,
   normalizePinnedServers,
   normalizeServerOrder,
+  partitionServersByFold,
   reorderServerOrder,
+  setServerListMembership,
   sortServersByPreference,
   toggleServerPin,
 } from '../src/server-order.js';
@@ -30,6 +32,19 @@ describe('server preference ordering', () => {
     expect(toggleServerPin('corrupt' as unknown as string[], 'a')).toEqual(['a']);
     expect(normalizePinnedServers([], ['absent', 'b'])).toEqual([]);
     expect(normalizePinnedServers([{ id: 'absent' }], ['absent', 'b'])).toEqual(['absent']);
+  });
+
+  it('keeps order in each folded partition and preserves unavailable IDs when changing preferences', () => {
+    const saved = ['not-discovered', 'b'];
+    const withA = setServerListMembership(saved, 'a', true);
+    expect(withA).toEqual(['not-discovered', 'b', 'a']);
+    expect(partitionServersByFold([servers[2], servers[0], servers[1]], new Set(withA))).toEqual({
+      unfolded: [servers[2]],
+      folded: [servers[0], servers[1]],
+    });
+    expect(setServerListMembership(withA, 'b', false)).toEqual(['not-discovered', 'a']);
+    expect(saved).toEqual(['not-discovered', 'b']);
+    expect(partitionServersByFold([], new Set(saved))).toEqual({ unfolded: [], folded: [] });
   });
 
   it('prunes unknown and duplicate pinned IDs without changing other order', () => {

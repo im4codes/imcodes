@@ -660,7 +660,7 @@ vi.mock('../src/pages/CronManager.js', () => ({
 }));
 
 vi.mock('../src/components/ServerIconBar.js', () => ({
-  ServerIconBar: ({ servers, returnHintServerId, pinnedServerIds, onSelectServer, onOpenSharedEntry, onSettings, onAdmin, onHome, onToggleSidebar, onServerContextMenu }: any) => (
+  ServerIconBar: ({ servers, returnHintServerId, pinnedServerIds, foldedServerIds, foldedOpen, onToggleFolded, onSelectServer, onOpenSharedEntry, onSettings, onAdmin, onHome, onToggleSidebar, onServerContextMenu }: any) => (
     <div data-testid="server-icon-bar" data-return-hint-server-id={returnHintServerId ?? ''}>
       server-icon-bar
       <button onClick={onSettings}>server-settings</button>
@@ -668,7 +668,10 @@ vi.mock('../src/components/ServerIconBar.js', () => ({
       <button onClick={onHome}>server-home</button>
       <button onClick={onToggleSidebar}>server-toggle-sidebar</button>
       <button onClick={() => onSelectServer?.(servers?.[0]?.id, servers?.[0]?.name)}>server-select</button>
-      {servers?.map((server: any) => (
+      {servers?.some((server: any) => foldedServerIds?.has(server.id)) && (
+        <button data-testid="desktop-fold-toggle" onClick={onToggleFolded} />
+      )}
+      {servers?.filter((server: any) => foldedOpen || !foldedServerIds?.has(server.id)).map((server: any) => (
         <button
           key={server.id}
           data-testid={`server-icon-${server.id}`}
@@ -1370,10 +1373,11 @@ vi.mock('../src/components/ServerContextMenu.js', async (importOriginal) => ({
       <button onClick={onCancel}>delete-cancel</button>
     </div>
   ),
-  ServerContextMenu: ({ pinned, onClose, onDelete, onRename, onShare, onUpgrade, onUpgradeAll, onTogglePin, onTogglePushMute }: any) => (
+  ServerContextMenu: ({ pinned, folded, onClose, onDelete, onRename, onShare, onUpgrade, onUpgradeAll, onTogglePin, onToggleFold, onTogglePushMute }: any) => (
     <div>
       server-context-menu
       <button data-pinned={String(Boolean(pinned))} onClick={onTogglePin}>server-menu-pin</button>
+      {onToggleFold && <button onClick={() => { onClose(); onToggleFold(); }}>{folded ? 'server-menu-unfold' : 'server-menu-fold'}</button>}
       {onTogglePushMute && <button onClick={onTogglePushMute}>server-menu-push-mute</button>}
       {onRename && <button onClick={() => { onClose(); onRename(); }}>server-menu-rename</button>}
       {onShare && <button onClick={() => { onClose(); onShare(); }}>server-menu-share</button>}
@@ -1728,6 +1732,68 @@ function ensureMobileSidebarServerListExpanded(container: Element): void {
 }
 
 describe('App shell', () => {
+  it('folding the selected server keeps its session open and shortcuts visit only unfolded servers', async () => {
+    syncedPrefs.enabled = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    const foldKey = 'rcc_sync_user-1:server_folded';
+    const pinKey = 'rcc_sync_user-1:server_pinned';
+    localStorage.setItem(foldKey, JSON.stringify({ v: ['unavailable'], t: 100 }));
+    localStorage.setItem(pinKey, JSON.stringify({ v: ['srv-1', 'offline-pin'], t: 100 }));
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        const base = serverList().servers[0];
+        return { servers: [base, { ...base, id: 'srv-2', name: 'Bravo' }, { ...base, id: 'srv-3', name: 'Charlie' }] };
+      }
+      if (/^\/api\/server\/srv-[123]\/sessions$/.test(path)) {
+        return { sessions: sessionList().sessions.map((session) => ({ ...session, runtime_type: 'transport' })) };
+      }
+      return {};
+    });
+    const { App } = await importApp();
+    const view = render(<App />);
+    await screen.findByTestId('session-pane-deck_alpha_brain');
+
+    fireEvent.contextMenu(screen.getByTestId('server-icon-srv-1'));
+    fireEvent.click(await screen.findByText('server-menu-fold'));
+    expect(JSON.parse(localStorage.getItem(foldKey)!).v).toEqual(['unavailable', 'srv-1']);
+    expect(JSON.parse(localStorage.getItem(pinKey)!).v).toEqual(['offline-pin']);
+    expect(syncedPrefs.save).toHaveBeenCalledWith('server_folded', expect.stringContaining('srv-1'), expect.anything());
+    expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+
+    const press = (key: 'i' | 'k') => {
+      const event = new KeyboardEvent('keydown', { key, code: key === 'i' ? 'KeyI' : 'KeyK', altKey: true, bubbles: true, cancelable: true });
+      act(() => { screen.getByTestId('pane-composer-deck_alpha_brain').dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(press('i')).toBe(true);
+    await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-3'));
+    expect(press('k')).toBe(true);
+    await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-2'));
+
+    // An account-sync update can fold every device, including the active one.
+    const allFolded = JSON.stringify({ v: ['srv-1', 'srv-2', 'srv-3', 'unavailable'], t: Date.now() + 1000 });
+    localStorage.setItem(foldKey, allFolded);
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: foldKey, newValue: allFolded })); });
+    expect(press('k')).toBe(false);
+    expect(localStorage.getItem('rcc_server')).toBe('srv-2');
+
+    // Pinning a folded device removes its fold without dropping unseen IDs.
+    fireEvent.click(view.getByTestId('desktop-fold-toggle'));
+    fireEvent.contextMenu(view.getByTestId('server-icon-srv-2'));
+    fireEvent.click(await screen.findByText('server-menu-pin'));
+    expect(JSON.parse(localStorage.getItem(foldKey)!).v).toEqual(['srv-1', 'srv-3', 'unavailable']);
+    expect(JSON.parse(localStorage.getItem(pinKey)!).v).toEqual(['offline-pin', 'srv-2']);
+    fireEvent.click(screen.getByText('server-menu-close'));
+    fireEvent.click(view.getByTestId('server-icon-srv-1'));
+    await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-1'));
+    expect(press('k')).toBe(true);
+    await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-2'));
+  }, 20_000);
+
   it.each(['partial', 'empty', 'error'])('pin persistence: retains absent IDs through %s inventory and reload', async (inventory) => {
     syncedPrefs.enabled = true;
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
@@ -10041,7 +10107,7 @@ describe('App shell', () => {
     expect(screen.queryByText('server-select-srv-shared')).toBeNull();
   }, 20_000);
 
-  it('audit-owned-context-menu: mobile server dropdown opens full menu for owned server and pin-only menu for shared-in server (plus pin/unpin reorder & indicators)', async () => {
+  it('audit-owned-context-menu: mobile server dropdown opens full menu for owned server and pin and fold for shared-in server (plus pin/unpin reorder & indicators)', async () => {
     const originalUserAgent = navigator.userAgent;
     Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
     try {
@@ -10076,6 +10142,7 @@ describe('App shell', () => {
       fireEvent.contextMenu(alphaBtn);
       expect(await screen.findByText('server-context-menu')).toBeTruthy();
       expect(screen.getByText('server-menu-pin')).toBeTruthy();
+      expect(screen.getByText('server-menu-fold')).toBeTruthy();
       expect(screen.getByText('server-menu-rename')).toBeTruthy();
       expect(screen.getByText('server-menu-share')).toBeTruthy();
       expect(screen.getByText('server-menu-upgrade')).toBeTruthy();
@@ -10083,7 +10150,7 @@ describe('App shell', () => {
       fireEvent.click(screen.getByText('server-menu-close'));
       expect(screen.queryByText('server-context-menu')).toBeNull();
 
-      // 3. Shared-in server contextmenu opens Pin-only menu without owner actions
+      // 3. Shared-in server contextmenu opens Pin and Fold without owner actions
       fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
       const menuAgain = view.container.querySelector('.mobile-server-menu')!;
       const sharedItemBtn = within(menuAgain as HTMLElement).getByText('Shared Server Ctx').closest('button')!;
@@ -10091,6 +10158,7 @@ describe('App shell', () => {
       expect(await screen.findByText('server-context-menu')).toBeTruthy();
       const pinBtn = screen.getByText('server-menu-pin');
       expect(pinBtn.getAttribute('data-pinned')).toBe('false');
+      expect(screen.getByText('server-menu-fold')).toBeTruthy();
       expect(screen.queryByText('server-menu-push-mute')).toBeNull();
       expect(screen.queryByText('server-menu-rename')).toBeNull();
       expect(screen.queryByText('server-menu-share')).toBeNull();
@@ -10110,7 +10178,7 @@ describe('App shell', () => {
       });
       fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
 
-      // Check mobile sidebar drawer shows server-item-pin and pin-only context menu on shared-in item
+      // Check mobile sidebar drawer shows server-item-pin and context menu on shared-in item
       fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
       ensureMobileSidebarServerListExpanded(view.container);
       const sharedDrawerBtn = await waitFor(() => {
@@ -10128,24 +10196,31 @@ describe('App shell', () => {
       expect(screen.queryByText('server-menu-rename')).toBeNull();
       expect(screen.queryByText('server-menu-share')).toBeNull();
 
-      // 5. Click Unpin -> restores original order
-      fireEvent.click(unpinBtn);
-      fireEvent.click(screen.getByText('server-menu-close'));
+      // Fold the pinned share from the drawer; reopen the switcher and unfold it.
+      fireEvent.click(screen.getByText('server-menu-fold'));
+      fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
+      const drawer = view.container.querySelector('.mobile-sidebar-body')!;
+      expect(drawer.querySelector('.server-folded-toggle')?.getAttribute('aria-expanded')).toBe('false');
+      expect(within(drawer as HTMLElement).queryByText('Shared Server Ctx')).toBeNull();
+
       fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
-      await waitFor(() => {
-        const restoredMenuItems = Array.from(view.container.querySelectorAll('.mobile-server-menu .mobile-server-menu-server'));
-        expect(restoredMenuItems.map((el) => el.textContent)).toEqual([
-          expect.stringContaining('Alpha Server'),
-          expect.stringContaining('Shared Server Ctx'),
-        ]);
-        expect(restoredMenuItems[1]?.classList.contains('pinned')).toBe(false);
-      });
+      const foldedMenu = view.container.querySelector('.mobile-server-menu')!;
+      expect(foldedMenu.querySelector('[data-server-id="srv-shared-ctx"]')).toBeNull();
+      fireEvent.click(foldedMenu.querySelector('.server-folded-toggle')!);
+      const foldedItem = foldedMenu.querySelector('.mobile-server-menu-folded [data-server-id="srv-shared-ctx"]')!;
+      expect(foldedItem).toBeTruthy();
+      expect(foldedItem.classList.contains('pinned')).toBe(false);
+      fireEvent.contextMenu(foldedItem);
+      fireEvent.click(await screen.findByText('server-menu-unfold'));
+      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+      expect(view.container.querySelector('.mobile-server-menu .server-folded-toggle')).toBeNull();
+      expect(view.container.querySelectorAll('.mobile-server-menu .mobile-server-menu-server')).toHaveLength(2);
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
     }
   }, 20_000);
 
-  it('desktop ServerIconBar opens pin-only context menu on shared-in server and moves it to top', async () => {
+  it('desktop ServerIconBar opens pin and fold context menu on shared-in server and moves it to top', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
@@ -13965,6 +14040,75 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
       expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('Alpha Server');
       expect(screen.queryByTestId('session-pane-deck_err_sess')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  }, 15000);
+
+  it('uses only unfolded servers for both mobile swipe previews and the actual switch', async () => {
+    syncedPrefs.enabled = true;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      const foldKey = 'rcc_sync_user-1:server_folded';
+      localStorage.setItem(foldKey, JSON.stringify({ v: ['srv-1'], t: 100 }));
+      discoverSharedEntriesMock.mockResolvedValue([{
+        id: 'share-swipe-folded',
+        serverId: 'srv-shared-swipe',
+        serverName: 'Shared Swipe Host',
+        role: 'participant',
+        status: 'active',
+        targetLabel: 'Shared Swipe Host',
+        target: { kind: 'server', serverId: 'srv-shared-swipe' },
+      }]);
+      const { App } = await importApp();
+      const view = render(<App />);
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+      await waitFor(() => expect(view.container.querySelector('.mobile-server-menu [data-server-id="srv-shared-swipe"]')).toBeTruthy());
+      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+
+      const touch = (type: string, y: number) => {
+        const point = { identifier: 1, clientX: 120, clientY: y };
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperties(event, {
+          touches: { value: type === 'touchend' ? [] : [point] },
+          changedTouches: { value: [point] },
+        });
+        view.container.querySelector('.main')!.dispatchEvent(event);
+      };
+      const swipe = async (expectPreview: boolean) => {
+        await act(async () => {
+          touch('touchstart', 160);
+          vi.advanceTimersByTime(400);
+          touch('touchmove', 246);
+        });
+        const preview = screen.queryByTestId('mobile-swipe-hud-dir-target-down');
+        if (expectPreview) {
+          expect(preview?.textContent).toBe('Server Two');
+          expect(screen.getByTestId('mobile-swipe-hud-dir-target-up').textContent).toBe('Shared Swipe Host');
+        } else {
+          expect(preview?.getAttribute('data-available')).toBe('false');
+        }
+        await act(async () => { touch('touchend', 246); });
+      };
+
+      await swipe(true);
+      await screen.findByTestId('session-pane-deck_delta_brain');
+      expect(localStorage.getItem('rcc_server')).toBe('srv-2');
+      expect(openSharedEntryMock).not.toHaveBeenCalled();
+
+      const onlyCurrentUnfolded = JSON.stringify({ v: ['srv-1', 'srv-shared-swipe'], t: 200 });
+      localStorage.setItem(foldKey, onlyCurrentUnfolded);
+      act(() => { window.dispatchEvent(new StorageEvent('storage', { key: foldKey, newValue: onlyCurrentUnfolded })); });
+      await swipe(false);
+      expect(localStorage.getItem('rcc_server')).toBe('srv-2');
+      expect(openSharedEntryMock).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
