@@ -11,7 +11,7 @@ import {
   getLoadedEnterpriseServerPlugin,
   isEnterpriseSchemaGuardHttpError,
 } from '../enterprise-host.js';
-import { isAllowedServerUrl } from '../security/server-url.js';
+import { allowedServerOrigins, isAllowedServerUrl, isCanonicalServerOrigin } from '../security/server-url.js';
 import { controlledNodeInstallCommand, renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
 import { compress } from 'hono/compress';
 import { z } from 'zod';
@@ -193,6 +193,18 @@ export function resolveCanonicalServerUrl(c: { req: { url: string }; env: Env })
   } catch {
     return null;
   }
+}
+
+export function resolveRequestServerUrl(c: { req: { url: string }; env: Env; get(key: string): unknown }): string | null {
+  const canonical = resolveCanonicalServerUrl(c);
+  if (!canonical) return null;
+
+  const requestUrl = new URL(c.req.url);
+  const host = c.get('resolvedHost') ?? requestUrl.host;
+  const protocol = c.env.NODE_ENV === 'production' ? 'https:' : requestUrl.protocol;
+  const origin = `${protocol}//${host}`;
+  return isCanonicalServerOrigin(origin) && allowedServerOrigins(c.env).has(origin)
+    ? origin : canonical;
 }
 
 function checkOrigin(c: { req: { url: string }; env: Env }): { ok: true } | { ok: false; reason: string } {
@@ -405,7 +417,9 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
       return c.json({ error: 'executable_not_built', os, arch, abiProfile }, 503);
     }
   }
-  const serverUrl = resolveCanonicalServerUrl(c);
+  const serverUrl = delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
+    ? resolveRequestServerUrl(c)
+    : resolveCanonicalServerUrl(c);
   if (!serverUrl) return c.json({ error: 'canonical_server_url_required' }, 403);
 
   const enrollCode = randomHex(32);
@@ -1466,8 +1480,8 @@ async function maybeExternalArtifactRedirect(
 }
 
 async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?: unknown): Promise<Response> {
-  const canonicalServerUrl = resolveCanonicalServerUrl(c);
-  if (!canonicalServerUrl) return c.json({ error: 'canonical_server_url_required' }, 403);
+  const serverUrl = resolveRequestServerUrl(c);
+  if (!serverUrl) return c.json({ error: 'canonical_server_url_required' }, 403);
 
   const prepared = await prepareVerifiedEnrollmentConsume(c, rawTicket, rawProfile);
   if (!prepared.ok) return prepared.response;
@@ -1508,7 +1522,7 @@ async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?
       },
       encryptionKey,
     );
-    artifactUrl = `${canonicalServerUrl}${CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH}?${CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM}=${encodeURIComponent(token)}`;
+    artifactUrl = `${serverUrl}${CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH}?${CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM}=${encodeURIComponent(token)}`;
   }
   const payload: ControlledNodeInstallPayloadResponse = {
     artifactUrl,
@@ -1518,7 +1532,7 @@ async function exchangeInstallPayload(c: Context, rawTicket: string, rawProfile?
     ...(descriptor.authenticodeSignerSha256
       ? { windowsAuthenticodeSignerSha256: descriptor.authenticodeSignerSha256 }
       : {}),
-    enrollment: enrollmentBlob,
+    enrollment: { ...enrollmentBlob, serverUrl },
   };
   c.header('Cache-Control', 'private, no-store');
   c.header('Referrer-Policy', 'no-referrer');

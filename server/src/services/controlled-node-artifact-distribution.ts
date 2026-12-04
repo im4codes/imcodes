@@ -1,6 +1,7 @@
 import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { EnvConfig } from '../env.js';
+import logger from '../util/logger.js';
 import { presignR2Artifact, r2CredentialsFromEnv } from './r2-relay.js';
 import type {
   AndroidReleaseManifestResponse,
@@ -48,7 +49,7 @@ export interface VerifyExternalArtifactIdentity {
   authenticodeSignerSha256?: string;
 }
 
-const R2_MANIFEST_FETCH_TIMEOUT_MS = 3_000;
+const R2_MANIFEST_FETCH_TIMEOUT_MS = 10_000;
 const R2_MANIFEST_CACHE_HIT_TTL_MS = 60_000;
 const R2_MANIFEST_CACHE_ERROR_TTL_MS = 15_000;
 const R2_MANIFEST_CACHE_MAX_ENTRIES = 64;
@@ -378,6 +379,12 @@ async function fetchCachedR2Json<T>(
     const timeoutId = setTimeout(() => {
       controller.abort();
     }, R2_MANIFEST_FETCH_TIMEOUT_MS);
+    const miss = (reason: string, httpStatus?: number): R2JsonFetchResult<T> => {
+      logger.warn({ namespace, channel, reason, httpStatus }, 'R2 release manifest unavailable');
+      const result: R2JsonFetchResult<T> = { status: httpStatus === 404 ? 'not_found' : 'error', data: null };
+      setCachedR2Json(cacheKey, result, R2_MANIFEST_CACHE_ERROR_TTL_MS);
+      return result;
+    };
     try {
       const response = await fetchImpl(manifestUrl, {
         method: 'GET',
@@ -385,40 +392,25 @@ async function fetchCachedR2Json<T>(
         headers: { accept: 'application/json' },
       });
       if (!response.ok) {
-        const status: 'not_found' | 'error' = response.status === 404 ? 'not_found' : 'error';
         await response.body?.cancel().catch(() => {});
-        const miss: R2JsonFetchResult<T> = { status, data: null };
-        setCachedR2Json(cacheKey, miss, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return miss;
+        return miss('http', response.status);
       }
       const contentLengthHeader = response.headers.get('content-length');
       const declaredSize = contentLengthHeader && /^\d+$/.test(contentLengthHeader) ? Number(contentLengthHeader) : null;
       if (declaredSize !== null && (!Number.isSafeInteger(declaredSize) || declaredSize <= 0 || declaredSize > MAX_MANIFEST_BYTES)) {
         await response.body?.cancel().catch(() => {});
-        const miss: R2JsonFetchResult<T> = { status: 'error', data: null };
-        setCachedR2Json(cacheKey, miss, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return miss;
+        return miss('invalid_size');
       }
       const rawText = await response.text();
       const actualBytes = Buffer.byteLength(rawText, 'utf8');
-      if (actualBytes <= 0 || actualBytes > MAX_MANIFEST_BYTES) {
-        const miss: R2JsonFetchResult<T> = { status: 'error', data: null };
-        setCachedR2Json(cacheKey, miss, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return miss;
-      }
+      if (actualBytes <= 0 || actualBytes > MAX_MANIFEST_BYTES) return miss('invalid_size');
       const parsed = parse(JSON.parse(rawText) as unknown);
-      if (!parsed) {
-        const miss: R2JsonFetchResult<T> = { status: 'error', data: null };
-        setCachedR2Json(cacheKey, miss, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return miss;
-      }
+      if (!parsed) return miss('invalid_manifest');
       const hit: R2JsonFetchResult<T> = { status: 'ok', data: parsed };
       setCachedR2Json(cacheKey, hit, R2_MANIFEST_CACHE_HIT_TTL_MS);
       return hit;
     } catch {
-      const miss: R2JsonFetchResult<T> = { status: 'error', data: null };
-      setCachedR2Json(cacheKey, miss, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-      return miss;
+      return miss(controller.signal.aborted ? 'timeout' : 'fetch_or_parse_failed');
     } finally {
       clearTimeout(timeoutId);
       r2JsonInFlight.delete(cacheKey);
@@ -429,16 +421,21 @@ async function fetchCachedR2Json<T>(
   return promise;
 }
 
-async function fetchLiveR2Manifest(
+async function fetchLiveR2Version(
   env: Partial<EnvConfig>,
   channel: ArtifactReleaseChannel,
-): Promise<ControlledNodeReleaseArtifactsManifest | null> {
+): Promise<string | null> {
   const result = await fetchCachedR2Json(
     'controlled-node',
     env,
     channel,
     `${channel}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`,
-    parseReleaseArtifactsManifestObject,
+    (value) => {
+      if (!value || typeof value !== 'object' || !('version' in value) || typeof value.version !== 'string') {
+        return null;
+      }
+      return value.version.trim() || null;
+    },
   );
   return result?.status === 'ok' ? result.data : null;
 }
@@ -531,31 +528,9 @@ export async function fetchAndroidReleaseManifest(
   };
 }
 
-async function verifyLiveR2ManifestMatchesEntry(
-  env: Partial<EnvConfig>,
-  channel: ArtifactReleaseChannel,
-  entry: ControlledNodeReleaseArtifactEntry,
-  identity: VerifyExternalArtifactIdentity,
-): Promise<boolean> {
-  const liveManifest = await fetchLiveR2Manifest(env, channel);
-  if (!liveManifest) return false;
-  const r2Entry = findVerifiedManifestEntry(liveManifest, {
-    ...identity,
-    asset: entry.asset,
-    os: entry.os,
-    arch: entry.arch,
-    abiProfile: entry.abiProfile,
-    sha256: entry.sha256,
-    sizeBytes: entry.sizeBytes,
-    version: entry.version ?? identity.version,
-    authenticodeSignerSha256: entry.authenticodeSignerSha256,
-  });
-  return Boolean(r2Entry && r2Entry.assetFilename === entry.assetFilename);
-}
-
 /**
  * Resolve optional external controlled-node artifact distribution in strict priority:
- * 1. Optional R2 (CDN public base URL or presigned R2 GET) — verified against live R2 release-artifacts-manifest.json
+ * 1. Optional R2 (CDN or presigned GET) when the live and shipped release versions match.
  * 2. Optional GitHub Releases deterministic flat asset URL
  * 3. null -> caller falls back to Tier 3 built-in Docker streaming
  */
@@ -569,12 +544,10 @@ export async function resolveControlledNodeExternalArtifact(
   const entry = findVerifiedManifestEntry(manifest, identity);
   if (!entry) return null;
 
-  const channel = resolveArtifactChannel(manifest.version ?? entry.version);
+  const version = manifest.version ?? entry.version;
+  const channel = resolveArtifactChannel(version);
   const r2Url = resolveR2Url(env, manifest, entry);
-  if (r2Url && await verifyLiveR2ManifestMatchesEntry(env, channel, entry, {
-    ...identity,
-    version: identity.version ?? manifest.version,
-  })) {
+  if (r2Url && version && await fetchLiveR2Version(env, channel) === version) {
     return { tier: 'r2', url: r2Url, entry };
   }
   const githubUrl = resolveGitHubUrl(env, manifest, entry);

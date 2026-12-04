@@ -68,6 +68,7 @@ import {
   CONTROLLED_NODE_TICKET_MAX_CONSUMES,
   CONTROLLED_NODE_TICKET_TTL_MS,
   isControlledNodeInstallCode,
+  type ControlledNodeTicketDelivery,
 } from '../../shared/controlled-node-artifacts.js';
 import { controlledNodeInstallCommandRoutes } from '../src/routes/controlled-node-install.js';
 import {
@@ -349,6 +350,8 @@ beforeEach(async () => {
 
 function buildApp(options: {
   serverUrl?: string | null;
+  allowedOrigins?: string;
+  resolvedHost?: string;
   artifactCatalog?: ArtifactCatalog;
   controlledNodeIdRandomBytes?: SecureRandomBytes;
   controlledNodeTargetGroupEnabled?: string;
@@ -361,12 +364,14 @@ function buildApp(options: {
       BOT_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
       JWT_SIGNING_KEY: 'unused',
       ...(serverUrl === null ? {} : { SERVER_URL: serverUrl }),
+      ALLOWED_ORIGINS: options.allowedOrigins,
       ...(options.controlledNodeTargetGroupEnabled !== undefined
         ? { CONTROLLED_NODE_TARGET_GROUP_ENABLED: options.controlledNodeTargetGroupEnabled }
         : {}),
       DATABASE_URL: 'unused',
       NODE_ENV: process.env.NODE_ENV,
     };
+    if (options.resolvedHost !== undefined) c.set('resolvedHost' as never, options.resolvedHost);
     await next();
   });
   app.route('/api/enroll', createEnrollRoutes(options.artifactCatalog ?? artifactCatalog, {
@@ -3476,6 +3481,91 @@ describe('HEAD /api/enroll/v2/node-artifact', () => {
 });
 
 describe('command-based install-payload + static install-executable routes (real PostgreSQL)', () => {
+  it('uses the allowlisted request origin across command mint, script fetch, and install payload', async () => {
+    process.env.NODE_ENV = 'production';
+    const canonical = 'https://origin.example.com';
+    const proxyHost = 'proxy.example.com:8443';
+    const proxy = `https://${proxyHost}`;
+    const allowedOrigins = ` https://backup.example.com, ${proxy}/ `;
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+
+    const mount = (serverUrl: string | null, resolvedHost?: string) => {
+      const app = buildApp({ serverUrl, allowedOrigins, resolvedHost });
+      app.route('/i', controlledNodeInstallCommandRoutes);
+      return app;
+    };
+    const mint = (app: ReturnType<typeof buildApp>, delivery: ControlledNodeTicketDelivery = CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND) =>
+      app.request('http://backend.example.com/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({ version: 2, teamId: deskOf(userId), os: 'linux', arch: 'x64', delivery }),
+      });
+    const exchange = (app: ReturnType<typeof buildApp>, ticket: string) =>
+      app.request(CONTROLLED_NODE_INSTALL_PAYLOAD_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-host': 'unlisted.example.com' },
+        body: `ticket=${encodeURIComponent(ticket)}`,
+      });
+    const viaProxy = mount(canonical, proxyHost);
+    const minted = await mint(viaProxy);
+    expect(minted.status).toBe(200);
+    const body = await minted.json() as {
+      ticket: string; installCode: string; installCommand: string; installScriptSha256: string;
+    };
+    const scriptPath = `/i/${body.installCode}`;
+    expect(body.installCommand).toContain(`${proxy}${scriptPath}`);
+    const script = await viaProxy.request(scriptPath);
+    expect(script.status).toBe(200);
+    const scriptBody = await script.text();
+    expect(scriptBody).toContain(proxy);
+    expect(sha256(scriptBody)).toBe(body.installScriptSha256);
+    const payload = await exchange(viaProxy, body.ticket);
+    expect(payload.status).toBe(200);
+    expect(await payload.json()).toMatchObject({
+      artifactUrl: expect.stringContaining(`${proxy}${CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH}?`),
+      enrollment: { serverUrl: proxy },
+    });
+
+    // An untrusted resolved host wins over the URL for this check and falls back to SERVER_URL.
+    const untrusted = mount(canonical, 'unlisted.example.com');
+    const untrustedMint = await mint(untrusted);
+    expect(untrustedMint.status).toBe(200);
+    expect(await untrustedMint.json()).toMatchObject({ installCommand: expect.stringContaining(`${canonical}/i/`) });
+    const untrustedScript = await untrusted.request(`${proxy}${scriptPath}`);
+    expect(untrustedScript.status).toBe(200);
+    expect(await untrustedScript.text()).toContain(canonical);
+    const untrustedPayload = await exchange(untrusted, body.ticket);
+    expect(untrustedPayload.status).toBe(200);
+    expect(await untrustedPayload.json()).toMatchObject({
+      artifactUrl: expect.stringContaining(`${canonical}${CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH}?`),
+      enrollment: { serverUrl: canonical },
+    });
+
+    // Hono-only callers can use the request URL when no proxy middleware set a host.
+    const direct = mount(canonical);
+    expect(await (await direct.request(`${proxy}${scriptPath}`)).text()).toBe(scriptBody);
+    const spoof = await direct.request(`https://unlisted.example.com${scriptPath}`, {
+      headers: { host: 'unlisted.example.com', 'x-forwarded-host': proxyHost },
+    });
+    expect(await spoof.text()).toContain(canonical);
+
+    const browserMint = await mint(viaProxy, CONTROLLED_NODE_TICKET_DELIVERY.BROWSER);
+    expect(browserMint.status).toBe(200);
+    const { ticket: browserTicket } = await browserMint.json() as { ticket: string };
+    const browserDownload = await viaProxy.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${browserTicket}` },
+    });
+    expect(browserDownload.status).toBe(200);
+    expect(decodeEnrollmentTrailer(Buffer.from(await browserDownload.arrayBuffer()))?.serverUrl).toBe(canonical);
+
+    const missingCanonical = mount(null, proxyHost);
+    expect((await mint(missingCanonical)).status).toBe(403);
+    expect((await missingCanonical.request(scriptPath)).status).toBe(500);
+    expect((await exchange(missingCanonical, body.ticket)).status).toBe(403);
+  });
+
   it('exchanges a ticket for static artifact metadata + enrollment payload, serves unmodified bytes, and redeems cleanly', async () => {
     const { app, bytes, ticket, userId } = await abiTicketFixture(CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND);
     await db.execute('UPDATE users SET display_name = $1 WHERE id = $2', ['Test Desk Owner', userId]);
@@ -3716,7 +3806,7 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
       },
     };
     await writeFile(manifestPath, JSON.stringify(manifestPayload));
-    setR2ManifestFetchForTests(async () => new Response(JSON.stringify(manifestPayload), { status: 200 }));
+    setR2ManifestFetchForTests(async () => Response.json({ version: linuxVersion }));
 
     try {
       // Tier 1 (default): R2 base URL defaults to https://dl.im.codes with empty distribution env.
@@ -3739,18 +3829,9 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
 
       // Tier 1 drifted R2 manifest (R2 advanced ahead of bundled Docker version):
       // node-artifact falls back to Tier 3 direct origin stream, and install-payload mints origin install-executable token!
-      setR2ManifestFetchForTests(async () => new Response(JSON.stringify({
-        ...manifestPayload,
-        version: '2099.1.9999-dev.9999',
-        artifacts: {
-          'node:linux:x64': {
-            ...manifestPayload.artifacts['node:linux:x64'],
-            sha256: 'c'.repeat(64),
-            sizeBytes: linuxBytes.length + 512,
-            version: '2099.1.9999-dev.9999',
-          },
-        },
-      }), { status: 200 }));
+      setR2ManifestFetchForTests(async () => Response.json({
+        ...manifestPayload, version: '2099.1.9999-dev.9999',
+      }));
       await withDistributionEnv({}, async () => {
         const driftedRes = await app.request(
           `/api/enroll/v2/node-artifact?serverId=${encodeURIComponent(serverId)}&os=linux&arch=x64`,

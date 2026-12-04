@@ -6,6 +6,7 @@ import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import type { Env } from '../env.js';
 import { createUser, getSetting, getUserByPlatformId, updateUserStatus, upsertPlatformIdentity, withTransaction } from '../db/queries.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
+import { allowedServerOrigins as allowedOAuthOrigins } from '../security/server-url.js';
 import { alignedSessionIssuedAt, evaluateUserAccess } from '../security/user-status.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { isSecureCookieRequest, upsertAccountSlotCookie } from './account-slots.js';
@@ -38,16 +39,7 @@ function safeInlineJson(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-/** Builds the set of allowed origins from env (`SERVER_URL` + `ALLOWED_ORIGINS`). */
-export function allowedOAuthOrigins(env: { SERVER_URL: string; ALLOWED_ORIGINS?: string }): Set<string> {
-  const list = new Set<string>();
-  if (env.SERVER_URL) list.add(env.SERVER_URL.replace(/\/$/, ''));
-  for (const o of (env.ALLOWED_ORIGINS ?? '').split(',')) {
-    const t = o.trim();
-    if (t) list.add(t.replace(/\/$/, ''));
-  }
-  return list;
-}
+export { allowedOAuthOrigins };
 
 /**
  * Resolves the current origin using the proxy-aware `resolvedHost` set by middleware

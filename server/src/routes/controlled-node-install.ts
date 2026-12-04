@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { sha256Hex } from '../security/crypto.js';
-import { resolveCanonicalServerUrl } from './enroll.js';
+import { resolveRequestServerUrl } from './enroll.js';
 import { renderControlledNodeInstallScript } from '../services/controlled-node-install-command.js';
 import {
   defaultArtifactCatalog,
@@ -45,8 +45,8 @@ export function createControlledNodeInstallCommandRoutes(
   const routes = new Hono<{ Bindings: Env }>();
 
   routes.get('/:code', async (c) => {
-    const serverUrl = resolveCanonicalServerUrl(c);
-    if (!serverUrl) return c.text('not found\n', 404);
+    const serverUrl = resolveRequestServerUrl(c);
+    if (!serverUrl) return c.text('installer server URL is not configured\n', 500);
 
     // Fold the hand-typed forms (lowercase, l-for-1, O-for-0) before validating.
     const installCode = normalizeControlledNodeInstallCode(c.req.param('code') ?? '');

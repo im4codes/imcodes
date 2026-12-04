@@ -576,7 +576,7 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     }
   });
 
-  it('skips drifted, missing, or timed-out R2 live manifests (falling back to Tier 2 GitHub or Tier 3 origin), coalesces concurrent checks, and caches TTLs cleanly', async () => {
+  it('matches only the R2 release version, coalesces concurrent checks, and caches errors and successful versions', async () => {
     const dir = makeTempDir('imcodes-r2-drift-');
     const serverVersion = '2026.11.7114-dev.7008';
     const { pkgBytes, linuxRdBytes, manifest: serverManifest } = writeDesktopAndRdFixtures(dir, serverVersion);
@@ -651,14 +651,15 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     invalidateR2ReleaseManifestCache();
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-24T10:00:00Z'));
-    let concurrentFetchCount = 0;
+    let signal: AbortSignal | null | undefined;
     let releaseManifestFetch!: (res: Response) => void;
-    setR2ManifestFetchForTests(vi.fn(async () => {
-      concurrentFetchCount += 1;
+    const concurrentFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      signal = init?.signal;
       return await new Promise<Response>((resolve) => {
         releaseManifestFetch = resolve;
       });
-    }) as unknown as typeof fetch);
+    });
+    setR2ManifestFetchForTests(concurrentFetch);
 
     const pending30 = Promise.all(
       Array.from({ length: 30 }, () => resolveControlledNodeExternalArtifact(dir, {}, {
@@ -671,11 +672,16 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
       })),
     );
     await vi.waitFor(() => {
-      expect(concurrentFetchCount).toBe(1);
+      expect(concurrentFetch).toHaveBeenCalledTimes(1);
     });
-    releaseManifestFetch(new Response(JSON.stringify(serverManifest), { status: 200 }));
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(signal?.aborted).toBe(false);
+    releaseManifestFetch(Response.json({ version: serverVersion }));
     const results30 = await pending30;
-    expect(concurrentFetchCount).toBe(1);
+    expect(concurrentFetch).toHaveBeenCalledExactlyOnceWith(
+      `${DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL}/dev/release-artifacts-manifest.json`,
+      expect.objectContaining({ method: 'GET' }),
+    );
     for (const r of results30) {
       expect(r?.tier).toBe('r2');
     }
@@ -690,19 +696,35 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
       sizeBytes: linuxRdBytes.length,
       version: serverVersion,
     }))?.tier).toBe('r2');
-    expect(concurrentFetchCount).toBe(1);
+    expect(concurrentFetch).toHaveBeenCalledTimes(1);
+
+    // Stale per-asset rows are ignored. The destination and identity come from the shipped manifest.
+    setR2ManifestFetchForTests(async () => Response.json({ ...driftedManifest, version: serverVersion }));
+    expect(await resolveControlledNodeExternalArtifact(dir, {}, rdEntry)).toEqual({
+      tier: 'r2',
+      url: `${DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL}/dev/${rdEntry.assetFilename}?v=${rdEntry.sha256.slice(0, 16)}`,
+      entry: rdEntry,
+    });
+
+    setR2ManifestFetchForTests(async () => Response.json({ ...serverManifest, version: undefined }));
+    expect(await resolveControlledNodeExternalArtifact(dir, {}, rdEntry)).toBeNull();
 
     // 3. Unreachable/404 R2 fails open to Tier 3 without hanging, caches negative for 15s, and USE_R2_ARTIFACT=false skips R2 fetch entirely.
-    setR2ManifestFetchForTests(vi.fn(async () => new Response('not found', { status: 404 })) as unknown as typeof fetch);
-    const notFoundResult = await resolveControlledNodeExternalArtifact(dir, {}, {
-      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
-      os: 'linux',
-      arch: 'x64',
-      sha256: sha256(linuxRdBytes),
-      sizeBytes: linuxRdBytes.length,
-      version: serverVersion,
-    });
-    expect(notFoundResult).toBeNull();
+    const notFoundFetch = vi.fn<typeof fetch>(async () => new Response('not found', { status: 404 }));
+    setR2ManifestFetchForTests(notFoundFetch);
+    const customEnv = {
+      CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: 'https://cdn.example.com',
+      R2_ACCOUNT_ID: 'b'.repeat(32),
+      R2_BUCKET: 'release-fixture',
+      R2_ACCESS_KEY_ID: 'fixture-access-id',
+      R2_SECRET_ACCESS_KEY: 'fixture-secret',
+    };
+    expect(await resolveControlledNodeExternalArtifact(dir, customEnv, rdEntry)).toBeNull();
+    expect(await resolveControlledNodeExternalArtifact(dir, customEnv, rdEntry)).toBeNull();
+    expect(notFoundFetch).toHaveBeenCalledExactlyOnceWith(
+      'https://cdn.example.com/dev/release-artifacts-manifest.json',
+      expect.objectContaining({ method: 'GET' }),
+    );
 
     const optOutFetch = vi.fn(async () => {
       throw new Error('should_not_fetch_when_r2_disabled');
@@ -718,19 +740,21 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     })).toBeNull();
     expect(optOutFetch).not.toHaveBeenCalled();
 
-    // Network/timeout failure also falls back cleanly to Tier 3.
-    invalidateR2ReleaseManifestCache();
-    setR2ManifestFetchForTests(vi.fn(async () => {
-      throw new DOMException('aborted', 'AbortError');
-    }) as unknown as typeof fetch);
-    expect(await resolveControlledNodeExternalArtifact(dir, {}, {
-      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
-      os: 'linux',
-      arch: 'x64',
-      sha256: sha256(linuxRdBytes),
-      sizeBytes: linuxRdBytes.length,
-      version: serverVersion,
-    })).toBeNull();
+    let started!: () => void;
+    const requestStarted = new Promise<void>((resolve) => { started = resolve; });
+    const timedFetch = vi.fn<typeof fetch>(async (_url, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      started();
+    }));
+    setR2ManifestFetchForTests(timedFetch);
+    const timed = resolveControlledNodeExternalArtifact(dir, {}, rdEntry);
+    await requestStarted;
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(timedFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await timed).toBeNull();
+    expect(await resolveControlledNodeExternalArtifact(dir, {}, rdEntry)).toBeNull();
+    expect(timedFetch).toHaveBeenCalledTimes(1);
   });
 
   it('supports ?resolve=json on /api/downloads/latest/:target for redirects, local streams, and 404s without altering default responses', async () => {
