@@ -68,7 +68,8 @@ import {
   wasMobileNavigationGestureRecentlyActive,
 } from '../mobile-navigation-gestures.js';
 import { h, type ComponentChildren } from 'preact';
-import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback, useContext } from 'preact/hooks';
+import { AskQuestionDismissContext, getPendingQuestionKey, hasPendingQuestionIdentity } from '../ask-question-dismiss.js';
 import { useCoalescedFrame } from '../hooks/useCoalescedFrame.js';
 import { memo, createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -3193,6 +3194,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const ev = events[i];
       if (ev.hidden) continue;
       if (resolveAskQuestionEventToolUseId(ev) !== trailingAskQuestion.toolUseId) continue;
+      if (!trailingAskQuestion.toolUseId.trim() && trailingAskQuestion.eventId && ev.eventId !== trailingAskQuestion.eventId) continue;
       if (ev.type === 'ask.question' && normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
         return ev;
       }
@@ -3203,6 +3205,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return fallbackToolCallEvent;
   }, [events, trailingAskQuestion, onAskAnswer, preview]);
   const activeAskQuestionEventId = activeAskQuestionEvent?.eventId ?? null;
+  const askQuestionDismissal = useContext(AskQuestionDismissContext);
+  const closedQuestions = askQuestionDismissal?.serverId === serverId ? askQuestionDismissal?.closedQuestions : undefined;
+  const isDismissedAsk = activeAskQuestionEvent && closedQuestions?.has(getPendingQuestionKey(
+    activeAskQuestionEvent.sessionId,
+    resolveAskQuestionEventToolUseId(activeAskQuestionEvent),
+    activeAskQuestionEvent.eventId,
+  ));
   const [submittedAskEventId, setSubmittedAskEventId] = useState<string | null>(null);
   const [submittedAskAnswers, setSubmittedAskAnswers] = useState<Record<string, string>>({});
   useEffect(() => {
@@ -3217,6 +3226,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const isDockedPendingAsk = Boolean(
     activeAskQuestionEvent
     && activeAskQuestionEventId
+    && !isDismissedAsk
     && submittedAskEventId !== activeAskQuestionEventId,
   );
   const recordSubmittedAskAnswer = useCallback((eventId: string | undefined, toolUseId: string, answer: string) => {
@@ -4112,8 +4122,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const viewItems = derivedTail.items;
   const windowEvents = derivedTail.windowEvents;
   const askAnswerMap = useMemo(
-    () => resolveAskQuestionAnswerMap(windowEvents, submittedAskAnswers),
-    [windowEvents, submittedAskAnswers],
+    () => resolveAskQuestionAnswerMap(windowEvents, submittedAskAnswers, closedQuestions && sessionId
+      ? (eventId, toolUseId) => closedQuestions.get(getPendingQuestionKey(sessionId, toolUseId, eventId)) === 'dismissed'
+      : undefined),
+    [windowEvents, submittedAskAnswers, closedQuestions, sessionId],
   );
   const assistantBlockTextById = useMemo(() => {
     const map = new Map<string, string>();
@@ -6818,6 +6830,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
               <AskQuestionTimelineCard
                 event={activeAskQuestionEvent}
+                serverId={serverId}
                 showTime
                 isPending
                 onAskAnswer={handleDockedAskAnswer}
@@ -8660,6 +8673,7 @@ const ChatEvent = memo(function ChatEvent({
           return (
             <AskQuestionTimelineCard
               event={event}
+              serverId={serverId}
               showTime={showTime}
               isPending={Boolean(isPendingAskQuestion)}
               answeredText={answeredText}
@@ -8814,6 +8828,7 @@ const ChatEvent = memo(function ChatEvent({
       return (
         <AskQuestionTimelineCard
           event={event}
+          serverId={serverId}
           showTime={showTime}
           isPending={Boolean(isPendingAskQuestion)}
           answeredText={answeredText}
@@ -8834,6 +8849,7 @@ function isAskQuestionToolCallEvent(event: TimelineEvent): boolean {
 
 const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   event,
+  serverId,
   showTime,
   isPending = false,
   answeredText,
@@ -8842,6 +8858,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   toolUseIdOverride,
 }: {
   event: TimelineEvent;
+  serverId?: string;
   showTime?: boolean;
   isPending?: boolean;
   answeredText?: string;
@@ -8850,6 +8867,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   toolUseIdOverride?: string;
 }) {
   const { t } = useTranslation();
+  const dismissal = useContext(AskQuestionDismissContext);
   const rawQuestions = useMemo(
     () => questionsOverride ?? normalizeAskQuestionsPayload(event.payload?.questions),
     [questionsOverride, event.payload?.questions],
@@ -8883,8 +8901,12 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
   const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0 && !submitted;
   const isMultiQuestions = displayQuestions.length > 1;
-  const toolUseId = toolUseIdOverride ?? (typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : String(event.payload?.toolUseId ?? ''));
+  const toolUseId = toolUseIdOverride ?? resolveAskQuestionEventToolUseId(event);
   const effectiveAnsweredText = answeredText?.trim() || submittedAnswer?.trim() || '';
+  const scopedDismissal = dismissal?.serverId === serverId ? dismissal : null;
+  const isUnansweredDismissal = !effectiveAnsweredText && scopedDismissal?.closedQuestions?.get(
+    getPendingQuestionKey(event.sessionId, toolUseId, event.eventId),
+  ) === 'dismissed';
 
   function submitInlineAnswer() {
     if (!onAskAnswer || !isInteractive) return;
@@ -8897,9 +8919,9 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
 
   return (
     <div
-      class={`chat-event ask-question-timeline-card${isInteractive ? ' ask-question-timeline-card-interactive' : ' ask-question-timeline-card-compact ask-question-timeline-card-answered'}${isInteractive && isMultiQuestions ? ' is-multi-questions' : ''}`}
+      class={`chat-event ask-question-timeline-card${isInteractive ? ' ask-question-timeline-card-interactive' : ' ask-question-timeline-card-compact'}${!isInteractive && !isUnansweredDismissal ? ' ask-question-timeline-card-answered' : ''}${isInteractive && isMultiQuestions ? ' is-multi-questions' : ''}`}
       data-event-id={event.eventId}
-      data-ask-state={isInteractive ? 'pending' : 'answered'}
+      data-ask-state={isInteractive ? 'pending' : isUnansweredDismissal ? 'unanswered' : 'answered'}
     >
       {displayQuestions.length === 0 ? (
         <div class="ask-question-timeline-empty">
@@ -9008,6 +9030,11 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
       )}
       {isInteractive && (
         <div class="ask-actions ask-question-timeline-actions">
+          {scopedDismissal && hasPendingQuestionIdentity(toolUseId, event.eventId) && (
+            <button type="button" class="ask-btn-cancel" onClick={() => scopedDismissal.dismiss(event.sessionId, toolUseId, event.eventId)}>
+              {t('common.cancel', { defaultValue: 'Cancel' })}
+            </button>
+          )}
           <button type="button" class="ask-btn-submit" onClick={submitInlineAnswer}>
             {t('askQuestion.answer', { defaultValue: 'Answer' })}
           </button>

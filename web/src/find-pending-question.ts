@@ -164,11 +164,13 @@ function readToolResultAnswerText(payload: Record<string, unknown> | undefined):
  * 3. For raw `tool.call`, matching `tool.result` output (or pre-merged output).
  * 4. Immediate unattributed visible human `user.message`, stopping at any visible
  *    `assistant.text`, any subsequent ask (including empty payloads), or a
- *    human `user.message` bound to another `askToolUseId`.
+ *    human `user.message` bound to another `askToolUseId`. A locally dismissed
+ *    question never claims an unattributed reply.
  */
 export function resolveAskQuestionAnswerMap(
   events: readonly MinimalEvent[],
   submittedAskAnswers?: Readonly<Record<string, string>>,
+  wasDismissed?: (eventId: string, toolUseId: string) => boolean,
 ): Map<string, string> {
   const answers = new Map<string, string>();
   for (let i = 0; i < events.length; i++) {
@@ -224,7 +226,7 @@ export function resolveAskQuestionAnswerMap(
       }
       if (isHumanUserMessage(next) && isUserVisible(next)) {
         const msgToolUseId = readUserMessageAskToolUseId(next.payload);
-        if (msgToolUseId) break;
+        if (msgToolUseId || wasDismissed?.(event.eventId, toolUseId)) break;
         const text = String(next.payload?.text ?? '').trim();
         if (text) resolvedFallback = text;
         break;

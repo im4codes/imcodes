@@ -263,7 +263,7 @@ import { SessionSettingsDialog, type PeerAuditSettingsSession } from './componen
 import type { SessionSettingsOpenIntent } from './session-settings-open-intent.js';
 import { StartDiscussionDialog, type DiscussionPrefs, type SubSessionOption } from './components/StartDiscussionDialog.js';
 import { AskQuestionDialog, resolveAskQuestionSource, type AskQuestionDeckItem, type PendingQuestion } from './components/AskQuestionDialog.js';
-import { getPendingQuestionKey, hasPendingQuestionIdentity, shouldDismissPendingQuestion } from './ask-question-dismiss.js';
+import { AskQuestionDismissContext, getPendingQuestionKey, hasPendingQuestionIdentity, shouldDismissPendingQuestion, type AskQuestionDisposition } from './ask-question-dismiss.js';
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
 import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
@@ -4463,7 +4463,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const pendingQuestionAtMapRef = useRef<Map<string, number>>(new Map());
   // Questions the user already answered/dismissed this session — so re-hydrating
   // from history (below) never re-pops a question they've dealt with.
-  const dismissedQuestionsRef = useRef<Set<string>>(new Set());
+  const dismissedQuestionsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionDisposition>>());
   // Answers sent to the daemon but not yet confirmed, and the one (if any) that
   // turned out refused/lost — shown with the user's text so it is never silent.
   const [askAnswerFailure, setAskAnswerFailure] = useState<AskAnswerFailure | null>(null);
@@ -6267,7 +6267,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const resetServerScopedOverlaysAndTargets = useCallback((preservePendingNavForServerId?: string | null) => {
     askAnswerTrackerRef.current?.dispose();
-    dismissedQuestionsRef.current.clear();
+    if (!preservePendingNavForServerId) dismissedQuestionsRef.current.clear();
     pendingQuestionAtMapRef.current.clear();
     detectedModelsRef.current = new Map();
     subUsageBatcherRef.current?.cancel();
@@ -7214,14 +7214,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // bringSubToFront so the callback can close over it). Just sync each render.
   subSessionsRef.current = subSessions;
 
-  const dismissPendingQuestionCard = useCallback((sessionName: string, toolUseId: string, eventId?: string) => {
+  const dismissPendingQuestionCard = useCallback((sessionName: string, toolUseId: string, eventId?: string, disposition: AskQuestionDisposition = 'dismissed') => {
+    const serverId = selectedServerIdRef.current ?? '';
+    const rememberDismissal = (key: string) => {
+      const dismissed = dismissedQuestionsRef.current.get(serverId);
+      const previous = dismissed?.get(key);
+      if (previous === disposition || previous === 'answered') return false;
+      dismissedQuestionsRef.current.set(serverId, new Map(dismissed).set(key, disposition));
+      return true;
+    };
     if (hasPendingQuestionIdentity(toolUseId, eventId)) {
       const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
-      dismissedQuestionsRef.current.add(cardKey);
+      const newlyDismissed = rememberDismissal(cardKey);
       pendingQuestionAtMapRef.current.delete(cardKey);
       setPendingQuestions((prev) => {
         const next = prev.filter((p) => getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) !== cardKey);
-        return next.length === prev.length ? prev : next;
+        // The inline dock may be open without an entry in the dialog deck.
+        return newlyDismissed || next.length !== prev.length ? next : prev;
       });
       return;
     }
@@ -7236,7 +7245,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           changed = true;
           const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
           if (hasPendingQuestionIdentity(pq.toolUseId, pq.eventId)) {
-            dismissedQuestionsRef.current.add(pqKey);
+            rememberDismissal(pqKey);
           }
           pendingQuestionAtMapRef.current.delete(pqKey);
         } else {
@@ -7246,6 +7255,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return changed ? next : prev;
     });
   }, []);
+  const closedQuestions = dismissedQuestionsRef.current.get(selectedServerId ?? '');
+  const askQuestionDismissal = useMemo(() => selectedServerId ? {
+    serverId: selectedServerId,
+    closedQuestions,
+    dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
+      if (selectedServerIdRef.current === selectedServerId) {
+        dismissPendingQuestionCard(sessionName, toolUseId, eventId);
+      }
+    },
+  } : null, [selectedServerId, closedQuestions, dismissPendingQuestionCard]);
 
   const submitAskQuestionAnswer = useCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string): boolean => {
     const ws = wsRef.current;
@@ -7274,7 +7293,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         answer,
       });
     }
-    dismissPendingQuestionCard(sessionName, toolUseId, eventId);
+    dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'answered');
     return true;
   }, [dismissPendingQuestionCard]);
 
@@ -7288,7 +7307,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!q || typeof q.toolUseId !== 'string') return;
     const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
     const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, eventId);
-    if (hasPendingQuestionIdentity(q.toolUseId, eventId) && dismissedQuestionsRef.current.has(cardKey)) return;
+    if (dismissedQuestionsRef.current.get(selectedServerIdRef.current ?? '')?.has(cardKey)) return;
     if (isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return;
     setPendingQuestions((prev) => {
       if (prev.some((p) => p.sessionName === sessionName || getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) === cardKey)) {
@@ -7795,7 +7814,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // device's copy of the card (answered from another tab/device).
         const answeredId = msg.event.payload.askToolUseId;
         if (typeof answeredId === 'string' && msg.event.sessionId && isHumanUserMessage(msg.event)) {
-          dismissPendingQuestionCard(msg.event.sessionId, answeredId);
+          dismissPendingQuestionCard(msg.event.sessionId, answeredId, undefined, 'answered');
         }
       }
       if (msg.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS
@@ -8199,8 +8218,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             ? event.eventId.trim()
             : undefined;
           const cardKey = getPendingQuestionKey(event.sessionId, toolUseId, eventId);
-          const isDismissed = hasPendingQuestionIdentity(toolUseId, eventId)
-            && dismissedQuestionsRef.current.has(cardKey);
+          const isDismissed = dismissedQuestionsRef.current.get(targetServerId)?.has(cardKey);
           if (
             !isDismissed
             && !isAskQuestionSessionVisible(event.sessionId, askQuestionUiStateRef.current)
@@ -13577,6 +13595,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   return (
     <NodeGroupsNavContext.Provider value={openControlledNodes}>
+    <AskQuestionDismissContext.Provider value={askQuestionDismissal}>
     <div
       class={`layout${isMobile ? ' layout-mobile' : ''}${isMobile && isExpandedMobile ? ' layout-mobile-expanded' : ''}${mobileRemoteSurfaceActive ? ' layout-mobile-remote-surface-active' : ''}`}
       key={selectedServerId ?? ''}
@@ -16238,6 +16257,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </div>
       )}
     </div>
+    </AskQuestionDismissContext.Provider>
     </NodeGroupsNavContext.Provider>
   );
 }

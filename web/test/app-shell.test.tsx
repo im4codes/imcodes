@@ -780,9 +780,30 @@ vi.mock('../src/components/SessionTabs.js', () => ({
     </div>
   ),
 }));
+let inlineAskChatView: typeof import('../src/components/ChatView.js').ChatView | null = null;
+
+function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer }: {
+  serverId: string;
+  sessionId: string;
+  eventId: string;
+  onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
+}) {
+  const ChatView = inlineAskChatView;
+  if (!ChatView) return null;
+  return (
+    <div data-testid={`inline-ask-${sessionId}`}>
+      <ChatView serverId={serverId} sessionId={sessionId} loading={false} onAskAnswer={onAskAnswer} events={[{
+        eventId, sessionId, ts: 1_700_000_000_000, seq: 1, epoch: 1, source: 'daemon', confidence: 'high',
+        type: 'ask.question', payload: { toolUseId: '', questions: [{ question: 'Fixture question?' }] },
+      }]} />
+    </div>
+  );
+}
+
 vi.mock('../src/components/SessionPane.js', () => ({
   SessionPane: ({
     isActive,
+    serverId,
     session,
     mobileFileBrowserOpen,
     onAfterAction,
@@ -885,6 +906,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
       <button onClick={onRenameSession}>pane-rename</button>
       {onAskAnswer && (
         <>
+          <InlineAskFixture serverId={serverId} sessionId={session.name} eventId="evt-alpha-inline-a" onAskAnswer={onAskAnswer} />
           <button onClick={() => onAskAnswer('toolu_inline', 'inline answer')}>
             pane-ask-inline-{session.name}
           </button>
@@ -1104,7 +1126,7 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
   ),
 }));
 vi.mock('../src/components/SubSessionWindow.js', () => ({
-  SubSessionWindow: ({ sub, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer }: any) => {
+  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer }: any) => {
     const incomingViewer = !!sharedState
       && sharedState.outgoing !== true
       && sharedState.effectiveRole !== 'participant';
@@ -1168,9 +1190,12 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
       <button onClick={onViewRepo}>sub-window-repo-{sub?.id}</button>
       <button onClick={() => onSettings?.({ surface: 'session' })}>sub-window-settings-{sub?.id}</button>
       {onAskAnswer && (
-        <button onClick={() => onAskAnswer('', 'sub inline empty A', 'evt-sub-inline-a')}>
-          sub-ask-inline-empty-a-{sub?.id}
-        </button>
+        <>
+          <InlineAskFixture serverId={serverId} sessionId={sub.sessionName} eventId="evt-sub-inline-a" onAskAnswer={onAskAnswer} />
+          <button onClick={() => onAskAnswer('', 'sub inline empty A', 'evt-sub-inline-a')}>
+            sub-ask-inline-empty-a-{sub?.id}
+          </button>
+        </>
       )}
       {onPendingQuestion && (
         <>
@@ -1287,7 +1312,8 @@ vi.mock('../src/components/CloneSessionGroupDialog.js', () => ({
   ),
 }));
 vi.mock('../src/components/StartDiscussionDialog.js', () => ({ StartDiscussionDialog: textComponent('start-discussion-dialog') }));
-vi.mock('../src/components/AskQuestionDialog.js', () => ({
+vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/components/AskQuestionDialog.js')>(),
   resolveAskQuestionSource: (sessionName: string, sessions: any[], subSessions: any[]) => {
     if (sessionName.startsWith('deck_sub_')) {
       const sub = subSessions.find((s) => s.sessionName === sessionName);
@@ -1525,6 +1551,11 @@ vi.mock('../src/components/SidebarPinnedPanel.js', () => ({
       <button data-testid={`pinned-quote-${panel?.id ?? 'unknown'}`} onClick={() => ctx?.onQuote?.('quoted from pinned')}>pinned-quote</button>
       {ctx?.onAskAnswer && panel?.props?.sessionName && (
         <>
+          {panel.props.sessionName === 'deck_sub_alpha_helper' && (
+            <InlineAskFixture serverId={ctx.serverId} sessionId={panel.props.sessionName} eventId="evt-pinned-inline-a"
+              onAskAnswer={(toolUseId, answer, eventId) => ctx.onAskAnswer(panel.props.sessionName, toolUseId, answer, eventId)}
+            />
+          )}
           <button
             data-testid={`pinned-ask-inline-${String(panel.props.sessionName)}`}
             onClick={() => ctx.onAskAnswer(String(panel.props.sessionName), 'toolu_pinned_inline', 'pinned inline answer')}
@@ -1642,6 +1673,7 @@ async function getActiveWsClient() {
 
 beforeEach(() => {
   vi.resetModules();
+  inlineAskChatView = null;
   syncedPrefs.enabled = false;
   syncedPrefs.get.mockReset().mockResolvedValue(null);
   syncedPrefs.save.mockReset().mockResolvedValue(undefined);
@@ -7706,7 +7738,8 @@ describe('App shell', () => {
       expect(screen.getByText('Beta empty C?')).toBeTruthy();
     }, 20_000);
 
-    it('does not re-surface an already submitted inline ask with empty toolUseId when history re-projects, while allowing subsequent empty-toolUseId events across main, sub-session, and pinned views', async () => {
+    it.each(['answer', 'cancel'])('does not re-surface inline asks after %s with empty toolUseId across main, sub-session, and pinned views', async (action) => {
+      if (action === 'cancel') inlineAskChatView = (await import('../src/components/ChatView.js')).ChatView;
       localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_alpha_brain');
@@ -7785,16 +7818,28 @@ describe('App shell', () => {
       });
       expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
 
-      // 2. Submit inline answers across SessionPane, SubSessionWindow, and SidebarPinnedPanel with eventId preserved
-      fireEvent.click(screen.getByText('pane-ask-inline-empty-a-deck_alpha_brain'));
-      fireEvent.click(screen.getByText('sub-ask-inline-empty-a-sub-inline-1'));
-      fireEvent.click(screen.getByTestId('pinned-ask-inline-empty-deck_sub_alpha_helper'));
-      expect(ws.askAnswer).toHaveBeenCalledWith('deck_alpha_brain', 'inline empty answer A', { toolUseId: '' });
-      expect(ws.askAnswer).toHaveBeenCalledWith('deck_sub_alpha_inline', 'sub inline empty A', { toolUseId: '' });
-      expect(ws.askAnswer).toHaveBeenCalledWith('deck_sub_alpha_helper', 'pinned empty answer A', { toolUseId: '' });
+      if (action === 'cancel') {
+        for (const sessionId of ['deck_alpha_brain', 'deck_sub_alpha_inline', 'deck_sub_alpha_helper']) {
+          const paneId = `inline-ask-${sessionId}`;
+          const [paneToCancel] = screen.getAllByTestId(paneId);
+          await act(async () => fireEvent.click(within(paneToCancel!).getByRole('button', { name: 'common.cancel' })));
+          for (const pane of screen.getAllByTestId(paneId)) {
+            expect(within(pane).queryByTestId('chat-pending-ask-dock')).toBeNull();
+            expect(within(pane).queryByRole('textbox')).toBeNull();
+          }
+        }
+        expect(ws.askAnswer).not.toHaveBeenCalled();
+      } else {
+        fireEvent.click(screen.getByText('pane-ask-inline-empty-a-deck_alpha_brain'));
+        fireEvent.click(screen.getByText('sub-ask-inline-empty-a-sub-inline-1'));
+        fireEvent.click(screen.getByTestId('pinned-ask-inline-empty-deck_sub_alpha_helper'));
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_alpha_brain', 'inline empty answer A', { toolUseId: '' });
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_sub_alpha_inline', 'sub inline empty A', { toolUseId: '' });
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_sub_alpha_helper', 'pinned empty answer A', { toolUseId: '' });
+      }
 
       // 3. Open task-mode overlay so visible sessions become obscured by full-screen overlay,
-      // then re-project the exact same history events -> NONE of the already-answered inline prompts may reopen!
+      // then re-project the same history events. The settled inline prompts stay closed.
       fireEvent.click(screen.getByTestId('desktop-task-mode-btn'));
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('false');

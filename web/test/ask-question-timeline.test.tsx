@@ -19,6 +19,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ChatView } from '../src/components/ChatView.js';
+import { AskQuestionDismissContext, getPendingQuestionKey, type AskQuestionDisposition } from '../src/ask-question-dismiss.js';
 
 afterEach(() => {
   cleanup();
@@ -64,6 +65,58 @@ function makeTextEvent(
 }
 
 describe('ask.question timeline card in ChatView', () => {
+  it.each([
+    { choice: false, draft: '', toolUseId: '' },
+    { choice: false, draft: 'unsent text', toolUseId: '' },
+    { choice: true, draft: 'unsent text', toolUseId: 'ask-choice' },
+  ])('cancels an inline ask with choice=$choice and draft="$draft" without answering', ({ choice, draft, toolUseId }) => {
+    const sessionId = 'deck_proj_brain';
+    const serverId = 'test-server';
+    const questions = [{ question: 'Proceed?', ...(choice ? { options: [{ label: 'Yes' }] } : {}) }];
+    const event = makeAskEvent('cancel-1', questions, toolUseId);
+    const later = makeAskEvent('cancel-2', questions, '');
+    const answer = vi.fn();
+    const dismiss = vi.fn();
+    const renderPane = (events: TimelineEvent[], closedQuestions?: ReadonlyMap<string, AskQuestionDisposition>, scope = serverId, preview = false) => (
+      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions, dismiss }}>
+        <ChatView key={scope} serverId={scope} sessionId={events.at(-1)?.sessionId} events={events} loading={false} preview={preview} onAskAnswer={answer} />
+      </AskQuestionDismissContext.Provider>
+    );
+    const { container, rerender } = render(renderPane([event]));
+    expect(screen.getByRole('button', { name: 'Answer' })).toBeTruthy();
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    expect(cancel.getAttribute('type')).toBe('button');
+    if (draft) fireEvent.input(screen.getByRole('textbox'), { target: { value: draft } });
+    fireEvent.click(cancel);
+    expect(dismiss).toHaveBeenCalledExactlyOnceWith(sessionId, toolUseId, 'cancel-1');
+    expect(answer).not.toHaveBeenCalled();
+
+    const dismissed = new Map([[getPendingQuestionKey(sessionId, toolUseId, 'cancel-1'), 'dismissed' as const]]);
+    rerender(renderPane([{ ...event }], dismissed));
+    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    const history = container.querySelector('[data-event-id="cancel-1"]');
+    expect(history?.getAttribute('data-ask-state')).toBe('unanswered');
+    expect(history?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Question asked');
+    expect(history?.querySelector('.ask-question-compact-answer')).toBeNull();
+
+    rerender(renderPane([event, makeTextEvent('u-2', 'user.message', 'An unrelated message')], dismissed));
+    expect(container.querySelector('[data-event-id="cancel-1"]')?.getAttribute('data-ask-state')).toBe('unanswered');
+    expect(container.querySelector('.ask-question-compact-answer')).toBeNull();
+    rerender(renderPane([later], dismissed, serverId, true));
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    rerender(renderPane([{ ...event, sessionId: 'deck_proj_other' }], dismissed));
+    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeTruthy();
+    // The same identity on a different server does not inherit dismissal.
+    rerender(renderPane([event], dismissed, 'other-server'));
+    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeTruthy();
+    rerender(renderPane([event, later], dismissed));
+    expect(screen.getByTestId('chat-pending-ask-dock').querySelector('[data-event-id]')?.getAttribute('data-event-id')).toBe('cancel-2');
+    fireEvent.input(screen.getByRole('textbox'), { target: { value: 'reply' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Answer' }));
+    expect(answer).toHaveBeenCalledExactlyOnceWith('', expect.stringContaining('reply'), 'cancel-2');
+  });
+
   it('renders single-question header, text, and option labels + descriptions inline', () => {
     const events = [
       makeAskEvent('ask-1', [
