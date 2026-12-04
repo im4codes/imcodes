@@ -7,6 +7,7 @@ import {
   isGlobalTaskServerSessionScoped,
   isGlobalTaskTerminalStatus,
   isGlobalTaskWithinSyncWindow,
+  pickGlobalTaskGroupMetadata,
   type CloudDocAccessChangedEvent,
   type CloudDocLiveOpEvent,
   type CloudDocUpdatedEvent,
@@ -14,6 +15,7 @@ import {
   type GlobalTaskBrainSummary,
   type GlobalTaskBrainTextEvent,
   type GlobalTaskCompletionStats,
+  type GlobalTaskGroupMetadata,
   type GlobalTaskNotificationEvent,
   type GlobalTaskSchedulingSummary,
   type GlobalTaskServerFrame,
@@ -31,6 +33,7 @@ import { notifyQuickDataReconnect, notifyQuickDataUpdatedFromServer } from './st
 import { ApiError, apiFetch, closeServerTaskPair, getApiBaseUrl, getUserPref, saveUserPref, sendSessionViaHttp } from './api.js';
 import { isNative } from './native.js';
 import { isPcAppDesktop } from './native-platform.js';
+import { resolveDescendantGroupIds } from './global-task-groups.js';
 
 export const GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY = 'imcodes.global-task-mode.muted-servers';
 export const GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY = 'imcodes.global-task-mode.muted-projects';
@@ -57,7 +60,7 @@ export interface GlobalTaskRecentBrain extends GlobalTaskPinnedBrain {
   lastUsedAt: number;
 }
 
-export interface GlobalTaskQuickDispatchBrain {
+export interface GlobalTaskQuickDispatchBrain extends GlobalTaskGroupMetadata {
   serverId: string;
   serverName: string;
   serverOnline: boolean;
@@ -73,8 +76,6 @@ export interface GlobalTaskQuickDispatchBrain {
   sessionPinned?: boolean;
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
-  groupId?: string;
-  groupName?: string;
 }
 
 export interface GlobalTaskQuickDispatchPinContext {
@@ -668,8 +669,7 @@ export function resolveQuickDispatchBrains(
       sessionPinned: isSessionPinned,
       ...(live?.accessScope ? { accessScope: live.accessScope } : {}),
       ...(live?.shareRole ? { shareRole: live.shareRole } : {}),
-      ...(live?.groupId ? { groupId: live.groupId } : {}),
-      ...(live?.groupName ? { groupName: live.groupName } : {}),
+      ...(live ? pickGlobalTaskGroupMetadata(live) : {}),
       ...(entry.lastUsedAt ?? recentEntry?.lastUsedAt ? { lastUsedAt: entry.lastUsedAt ?? recentEntry?.lastUsedAt } : {}),
     });
   };
@@ -1451,8 +1451,9 @@ export class GlobalTaskModeStore {
   toggleMutedGroup(groupId: string): void {
     const trimmed = groupId.trim();
     if (!trimmed) return;
+    const groupIds = resolveDescendantGroupIds(this.state.servers, trimmed);
     const groupServerIds = this.state.servers
-      .filter((s) => s.groupId === trimmed)
+      .filter((s) => s.groupId && groupIds.has(s.groupId.trim()))
       .map((s) => s.id);
     if (groupServerIds.length === 0) return;
     const mutedSet = new Set(this.state.mutedServerIds);
@@ -1859,7 +1860,7 @@ export class GlobalTaskModeStore {
 
     const nextBrains = this.state.brains
       .filter((b) => isAllowedExistingSession(b.serverId, b.sessionName))
-      .map((b) => {
+      .map(({ parentGroupId: _oldParentId, parentGroupName: _oldParentName, ...b }) => {
         const snapBrain = snapshotBrainsByKey.get(brainKey(b.serverId, b.sessionName));
         const srv = allowedServerById.get(b.serverId)!;
         const effectiveRole = snapBrain?.shareRole ?? srv.sessionRoles?.[b.sessionName] ?? srv.shareRole;
@@ -1869,19 +1870,19 @@ export class GlobalTaskModeStore {
           serverOnline: srv.online,
           ...(effectiveRole ? { shareRole: effectiveRole } : {}),
           ...(snapBrain?.accessScope ? { accessScope: snapBrain.accessScope } : srv.accessScope ? { accessScope: srv.accessScope } : {}),
-          ...(srv.groupId ? { groupId: srv.groupId } : {}),
-          ...(srv.groupName ? { groupName: srv.groupName } : {}),
+          ...pickGlobalTaskGroupMetadata(srv),
         };
       });
 
     const nextTasks = this.state.tasks
       .filter((t) => isAllowedExistingSession(t.serverId, t.brainSession))
-      .map((t) => {
+      .map(({ parentGroupId: _oldParentId, parentGroupName: _oldParentName, ...t }) => {
         const snapTask = aclChanged ? snapshotTaskByKey.get(taskKey(t.serverId, t.taskId)) : undefined;
         const snapBrain = snapshotBrainsByKey.get(brainKey(t.serverId, t.brainSession));
         const srv = allowedServerById.get(t.serverId)!;
         const effectiveRole = snapTask?.shareRole ?? snapBrain?.shareRole ?? srv.sessionRoles?.[t.brainSession] ?? srv.shareRole;
         const effectiveScope = snapTask?.accessScope ?? snapBrain?.accessScope ?? srv.accessScope;
+        const groupFields = pickGlobalTaskGroupMetadata(srv);
         if (!aclChanged) {
           return {
             ...t,
@@ -1889,6 +1890,7 @@ export class GlobalTaskModeStore {
             serverOnline: srv.online,
             ...(effectiveRole ? { shareRole: effectiveRole } : {}),
             ...(effectiveScope ? { accessScope: effectiveScope } : {}),
+            ...groupFields,
           };
         }
         const { scheduling: _oldScheduling, ...restTask } = t;
@@ -1901,6 +1903,7 @@ export class GlobalTaskModeStore {
           serverOnline: srv.online,
           ...(effectiveRole ? { shareRole: effectiveRole } : {}),
           ...(effectiveScope ? { accessScope: effectiveScope } : {}),
+          ...groupFields,
           ...(nextScheduling ? { scheduling: nextScheduling } : {}),
         };
       });

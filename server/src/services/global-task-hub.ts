@@ -5,11 +5,13 @@ import {
   GLOBAL_TASK_MODE_MSG,
   GLOBAL_TASK_NOTIFY_CHANNEL,
   GLOBAL_TASK_PG_NOTIFY_MAX_BYTES,
+  pickGlobalTaskGroupMetadata,
   serializeBoundedPgNotifyPayload,
   truncateGlobalBrainText,
   type CloudDocUpdatedEvent,
   type GlobalTaskAccessScope,
   type GlobalTaskBrainTextEvent,
+  type GlobalTaskGroupMetadata,
   type GlobalTaskNotificationEvent,
   type GlobalTaskServerFrame,
   type GlobalTaskShareRole,
@@ -78,15 +80,13 @@ interface CloudDocSubMeta {
   role: CloudDocShareRole | null;
 }
 
-interface ClientServerAccessEntry {
+interface ClientServerAccessEntry extends GlobalTaskGroupMetadata {
   scope: 'full' | 'sessions';
   accessScope: GlobalTaskAccessScope;
   shareRole: GlobalTaskShareRole;
   hasDirectShare?: boolean;
   allowedBrainSessions?: Set<string>;
   sessionRoles?: Map<string, GlobalTaskShareRole>;
-  groupId?: string;
-  groupName?: string;
 }
 
 const MAX_EXPIRY_TIMER_DELAY_MS = 0x7fffffff;
@@ -150,8 +150,7 @@ function toClientAccessMap(accesses: readonly ResolvedGlobalTaskServerAccess[]):
       ...(a.hasDirectShare ? { hasDirectShare: true } : {}),
       ...(a.allowedBrainSessions ? { allowedBrainSessions: new Set(a.allowedBrainSessions) } : {}),
       ...(a.sessionRoles ? { sessionRoles: new Map(a.sessionRoles) } : {}),
-      ...(a.groupId ? { groupId: a.groupId } : {}),
-      ...(a.groupName ? { groupName: a.groupName } : {}),
+      ...pickGlobalTaskGroupMetadata(a),
     });
   }
   return out;
@@ -161,14 +160,9 @@ function cloneClientAccessMap(src: ReadonlyMap<string, ClientServerAccessEntry>)
   const out = new Map<string, ClientServerAccessEntry>();
   for (const [id, entry] of src) {
     out.set(id, {
-      scope: entry.scope,
-      accessScope: entry.accessScope,
-      shareRole: entry.shareRole,
-      ...(entry.hasDirectShare ? { hasDirectShare: true } : {}),
+      ...entry,
       ...(entry.allowedBrainSessions ? { allowedBrainSessions: new Set(entry.allowedBrainSessions) } : {}),
       ...(entry.sessionRoles ? { sessionRoles: new Map(entry.sessionRoles) } : {}),
-      ...(entry.groupId ? { groupId: entry.groupId } : {}),
-      ...(entry.groupName ? { groupName: entry.groupName } : {}),
     });
   }
   return out;
@@ -194,7 +188,9 @@ function diffClientAccessMaps(
     if (prevEntry.hasDirectShare && !nextEntry.hasDirectShare) lost = true;
     else if (!prevEntry.hasDirectShare && nextEntry.hasDirectShare) gained = true;
 
-    if (prevEntry.accessScope !== nextEntry.accessScope || prevEntry.groupId !== nextEntry.groupId || prevEntry.groupName !== nextEntry.groupName) {
+    if (prevEntry.accessScope !== nextEntry.accessScope
+      || prevEntry.groupId !== nextEntry.groupId || prevEntry.groupName !== nextEntry.groupName
+      || prevEntry.parentGroupId !== nextEntry.parentGroupId || prevEntry.parentGroupName !== nextEntry.parentGroupName) {
       gained = true;
     }
 
@@ -250,14 +246,14 @@ function isClientAccessEntryEqual(a: ClientServerAccessEntry, b: ClientServerAcc
 
 function decorateTaskForClientAccess(task: GlobalTaskSummaryRow, entry: ClientServerAccessEntry): GlobalTaskSummaryRow {
   const effectiveRole = (task.brainSession ? entry.sessionRoles?.get(task.brainSession) : undefined) ?? entry.shareRole;
-  const needsMeta = entry.accessScope !== 'owner' || effectiveRole !== 'owner' || Boolean(entry.groupId) || Boolean(entry.groupName);
+  const needsMeta = entry.accessScope !== 'owner' || effectiveRole !== 'owner'
+    || Boolean(entry.groupId || entry.groupName || entry.parentGroupId || entry.parentGroupName);
   if (!needsMeta) return task;
   return {
     ...task,
     accessScope: entry.accessScope,
     shareRole: effectiveRole,
-    ...(entry.groupId ? { groupId: entry.groupId } : {}),
-    ...(entry.groupName ? { groupName: entry.groupName } : {}),
+    ...pickGlobalTaskGroupMetadata(entry),
   };
 }
 

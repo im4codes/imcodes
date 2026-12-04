@@ -64,6 +64,7 @@ import {
 import type { TaskPairCloseAction } from '@shared/task-pair-close.js';
 import { GlobalTaskBriefModal, type GlobalTaskBriefTab } from './GlobalTaskBriefModal.js';
 import { TaskAuditVerdictStrip } from './TaskAuditVerdictStrip.js';
+import { buildGlobalTaskGroupRows } from '../global-task-groups.js';
 
 export type GlobalTaskStatusFilter = 'all' | 'attention' | 'working' | 'audit' | 'done';
 
@@ -848,26 +849,8 @@ export function GlobalTaskModeView({
     () => sortedServers.filter((s) => !mutedSet.has(s.id)),
     [sortedServers, mutedSet],
   );
-  const serverGroups = useMemo(() => {
-    const map = new Map<string, { id: string; name: string; serverIds: string[]; enabledCount: number }>();
-    for (const s of sortedServers) {
-      if (!s.groupId) continue;
-      const existing = map.get(s.groupId);
-      const enabled = !mutedSet.has(s.id) ? 1 : 0;
-      if (existing) {
-        existing.serverIds.push(s.id);
-        existing.enabledCount += enabled;
-      } else {
-        map.set(s.groupId, {
-          id: s.groupId,
-          name: s.groupName?.trim() || s.groupId,
-          serverIds: [s.id],
-          enabledCount: enabled,
-        });
-      }
-    }
-    return [...map.values()];
-  }, [mutedSet, sortedServers]);
+  const serverGroups = useMemo(() => buildGlobalTaskGroupRows(sortedServers, mutedSet), [mutedSet, sortedServers]);
+  const hasGroupHierarchy = serverGroups.some((group) => group.depth > 0);
   const pinnedBrainKeys = useMemo(
     () => new Set(state.pinnedBrains.map((p) => brainKey(p.serverId, p.sessionName))),
     [state.pinnedBrains],
@@ -2240,18 +2223,25 @@ export function GlobalTaskModeView({
                   {serverGroups.length > 0 && (
                     <div class="global-task-filter-section">
                       <div class="global-task-server-filter-title">{t('taskMode.group_filter_heading', 'Groups')}</div>
-                      <div class="global-task-server-filter-list" data-testid="task-mode-group-filter-list">
+                      <div class={`global-task-server-filter-list${hasGroupHierarchy ? ' global-task-group-tree' : ''}`} data-testid="task-mode-group-filter-list">
                         {serverGroups.map((group) => {
-                          const allEnabled = group.enabledCount === group.serverIds.length;
+                          const allEnabled = group.enabled === group.total;
+                          const partiallyEnabled = hasGroupHierarchy && group.enabled > 0 && !allEnabled;
                           return (
-                            <label key={group.id} class="global-task-server-filter-item">
+                            <label
+                              key={group.id}
+                              class="global-task-server-filter-item"
+                              style={hasGroupHierarchy ? { paddingInlineStart: `${6 + Math.min(group.depth, 6) * 12}px` } : undefined}
+                            >
                               <input
                                 type="checkbox"
                                 checked={allEnabled}
+                                ref={(el) => { if (el) el.indeterminate = partiallyEnabled; }}
                                 data-testid={`task-mode-group-toggle-${group.id}`}
                                 onChange={() => globalTaskModeStore.toggleMutedGroup(group.id)}
                               />
                               <span class="global-task-server-filter-name" title={group.name}>{group.name}</span>
+                              {hasGroupHierarchy && <span class="global-task-filter-tag">{group.enabled}/{group.total}</span>}
                             </label>
                           );
                         })}

@@ -1198,6 +1198,31 @@ describe('task mode open-state persistence', () => {
     expect(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)).toBeNull();
   });
 
+  it('cascades group filters from a virtual root across three levels, without touching unrelated or cyclic groups', () => {
+    const store = new GlobalTaskModeStore();
+    const servers = [
+      { id: 'mid-server', groupId: 'mid', parentGroupId: 'root', parentGroupName: 'Root' },
+      { id: 'leaf-server', groupId: 'leaf', parentGroupId: 'mid' },
+      { id: 'deep-server', groupId: 'deep', parentGroupId: 'leaf' },
+      { id: 'unrelated', groupId: 'flat' },
+      { id: 'cycle-a', groupId: 'a', parentGroupId: 'b' },
+      { id: 'cycle-b', groupId: 'b', parentGroupId: 'a' },
+      { id: 'self-cycle', groupId: 'self', parentGroupId: 'self' },
+    ].map((server) => ({ ...server, name: server.id, online: true }));
+    (store as any).applySnapshot({ servers, brains: [], tasks: [] });
+
+    store.toggleMutedServer('deep-server');
+    store.toggleMutedGroup('root');
+    expect(store.getState().mutedServerIds).toEqual([]);
+    store.toggleMutedGroup('root');
+    expect(new Set(store.getState().mutedServerIds)).toEqual(new Set(['mid-server', 'leaf-server', 'deep-server']));
+    store.toggleMutedGroup('leaf');
+    expect(store.getState().mutedServerIds).toEqual(['mid-server']);
+    store.toggleMutedGroup('a');
+    store.toggleMutedGroup('self');
+    expect(new Set(store.getState().mutedServerIds)).toEqual(new Set(['mid-server', 'cycle-a', 'self-cycle']));
+  });
+
   it('prunes latestBrainTexts, rejects stale BRAIN_TEXT, and excludes pinned brains when a session is revoked on the same server (P0-4)', async () => {
     MockWebSocket.instances = [];
     vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);

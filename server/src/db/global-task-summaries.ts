@@ -12,10 +12,12 @@ import {
   normalizeGlobalChecklist,
   normalizeGlobalTaskAuditSummary,
   normalizeGlobalTaskSchedulingSummary,
+  pickGlobalTaskGroupMetadata,
   type GlobalTaskAccessScope,
   type GlobalTaskAuditSummary,
   type GlobalTaskBrainSummary,
   type GlobalTaskChecklistProgress,
+  type GlobalTaskGroupMetadata,
   type GlobalTaskSchedulingSummary,
   type GlobalTaskServerSummary,
   type GlobalTaskShareRole,
@@ -134,7 +136,7 @@ function cleanModelOptional(value: string | null | undefined): string | undefine
   return trimmed;
 }
 
-export interface ResolvedGlobalTaskServerAccess {
+export interface ResolvedGlobalTaskServerAccess extends GlobalTaskGroupMetadata {
   server: DbServer;
   scope: 'full' | 'sessions';
   accessScope: GlobalTaskAccessScope;
@@ -142,8 +144,6 @@ export interface ResolvedGlobalTaskServerAccess {
   hasDirectShare?: boolean;
   allowedBrainSessions?: Set<string>;
   sessionRoles?: Map<string, GlobalTaskShareRole>;
-  groupId?: string;
-  groupName?: string;
 }
 
 function higherShareRole(a: GlobalTaskShareRole, b: GlobalTaskShareRole): GlobalTaskShareRole {
@@ -164,18 +164,15 @@ function isRowAllowedByAccess(
 function buildMetaAccessFields(
   access: ResolvedGlobalTaskServerAccess,
   sessionName?: string,
-): {
+): GlobalTaskGroupMetadata & {
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
-  groupId?: string;
-  groupName?: string;
 } {
   const effectiveRole = (sessionName ? access.sessionRoles?.get(sessionName) : undefined) ?? access.shareRole;
   const includeScope = access.accessScope !== 'owner' || effectiveRole !== 'owner';
   return {
     ...(includeScope ? { accessScope: access.accessScope, shareRole: effectiveRole } : {}),
-    ...(access.groupId ? { groupId: access.groupId } : {}),
-    ...(access.groupName ? { groupName: access.groupName } : {}),
+    ...pickGlobalTaskGroupMetadata(access),
   };
 }
 
@@ -368,15 +365,13 @@ export interface ResolvedGlobalTaskAccessResult {
   earliestExpiresAt: number | null;
 }
 
-interface ServerAccessAccumulator {
+interface ServerAccessAccumulator extends GlobalTaskGroupMetadata {
   server: DbServer;
   isOwner: boolean;
   serverShareRole?: GlobalTaskShareRole;
   sessionShareRoles: Map<string, GlobalTaskShareRole>;
   pluginFullRole?: 'viewer';
   pluginSessions: Set<string>;
-  groupId?: string;
-  groupName?: string;
 }
 
 /**
@@ -517,6 +512,13 @@ export async function resolveGlobalTaskAccessDetailsForUser(
     const groupName = cleanOptionalStr(extra.groupName);
     if (groupId && !acc.groupId) acc.groupId = groupId;
     if (groupName && !acc.groupName) acc.groupName = groupName;
+    const parentGroupId = cleanOptionalStr(extra.parentGroupId);
+    if (groupId && groupId === acc.groupId && parentGroupId) {
+      acc.parentGroupId ??= parentGroupId;
+      if (parentGroupId === acc.parentGroupId) {
+        acc.parentGroupName ??= cleanOptionalStr(extra.parentGroupName);
+      }
+    }
     if (acc.isOwner) continue;
 
     if (extra.scope === 'full') {
@@ -534,10 +536,7 @@ export async function resolveGlobalTaskAccessDetailsForUser(
 
   const accesses: ResolvedGlobalTaskServerAccess[] = [];
   for (const acc of accByServer.values()) {
-    const groupFields = {
-      ...(acc.groupId ? { groupId: acc.groupId } : {}),
-      ...(acc.groupName ? { groupName: acc.groupName } : {}),
-    };
+    const groupFields = pickGlobalTaskGroupMetadata(acc);
     if (acc.isOwner) {
       accesses.push({
         server: acc.server,

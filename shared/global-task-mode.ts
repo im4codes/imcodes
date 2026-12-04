@@ -102,7 +102,23 @@ export interface GlobalTaskSchedulingSummary {
   note?: string;
 }
 
-export interface GlobalTaskSummaryRow {
+export interface GlobalTaskGroupMetadata {
+  groupId?: string;
+  groupName?: string;
+  parentGroupId?: string;
+  parentGroupName?: string;
+}
+
+export function pickGlobalTaskGroupMetadata(meta: GlobalTaskGroupMetadata): GlobalTaskGroupMetadata {
+  return {
+    ...(meta.groupId ? { groupId: meta.groupId } : {}),
+    ...(meta.groupName ? { groupName: meta.groupName } : {}),
+    ...(meta.parentGroupId ? { parentGroupId: meta.parentGroupId } : {}),
+    ...(meta.parentGroupName ? { parentGroupName: meta.parentGroupName } : {}),
+  };
+}
+
+export interface GlobalTaskSummaryRow extends GlobalTaskGroupMetadata {
   serverId: string;
   serverName: string;
   serverOnline: boolean;
@@ -131,11 +147,9 @@ export interface GlobalTaskSummaryRow {
   needsAttention: boolean;
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
-  groupId?: string;
-  groupName?: string;
 }
 
-export interface GlobalTaskBrainSummary {
+export interface GlobalTaskBrainSummary extends GlobalTaskGroupMetadata {
   serverId: string;
   serverName: string;
   serverOnline: boolean;
@@ -146,11 +160,9 @@ export interface GlobalTaskBrainSummary {
   agentType: string;
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
-  groupId?: string;
-  groupName?: string;
 }
 
-export interface GlobalTaskServerSummary {
+export interface GlobalTaskServerSummary extends GlobalTaskGroupMetadata {
   id: string;
   name: string;
   online: boolean;
@@ -160,8 +172,6 @@ export interface GlobalTaskServerSummary {
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
   hasDirectShare?: boolean;
-  groupId?: string;
-  groupName?: string;
 }
 
 export interface GlobalTaskAppliedFilter {

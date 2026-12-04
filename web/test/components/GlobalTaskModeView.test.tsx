@@ -4272,6 +4272,61 @@ describe('GlobalTaskModeView', () => {
     expect(screen.queryByTestId('task-mode-scheduling-tsk_dep_needs_input')).toBeNull();
   });
 
+  it('renders a named virtual parent, nested groups and mixed subtree checkboxes', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: Date.now(),
+        servers: [
+          { id: 'srv-a', name: 'Alpha', online: true, groupId: 'mid', groupName: 'Middle', parentGroupId: 'root', parentGroupName: 'Root Group' },
+          { id: 'srv-b', name: 'Beta', online: true, groupId: 'leaf', groupName: 'Leaf', parentGroupId: 'mid' },
+          { id: 'srv-c', name: 'Gamma', online: true, groupId: 'deep', groupName: 'Deep', parentGroupId: 'leaf' },
+          { id: 'srv-cycle-a', name: 'Other A', online: true, groupId: 'cycle-a', parentGroupId: 'cycle-b' },
+          { id: 'srv-cycle-b', name: 'Other B', online: true, groupId: 'cycle-b', parentGroupId: 'cycle-a' },
+          { id: 'srv-self', name: 'Other C', online: true, groupId: 'self', parentGroupId: 'self' },
+        ],
+        brains: [],
+        tasks: [],
+        mutedServerIds: [],
+      });
+    });
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    const list = screen.getByTestId('task-mode-group-filter-list');
+    expect(list.classList.contains('global-task-group-tree')).toBe(true);
+    const groupToggle = (id: string) => screen.getByTestId(`task-mode-group-toggle-${id}`) as HTMLInputElement;
+    const root = groupToggle('root');
+    const leaf = groupToggle('leaf');
+    const deep = groupToggle('deep');
+    expect(root.closest('label')?.textContent).toContain('Root Group');
+    expect(list.textContent).toContain('3/3');
+    expect(root.closest('label')?.style.paddingInlineStart).toBe('6px');
+    expect(leaf.closest('label')?.style.paddingInlineStart).toBe('30px');
+    expect(deep.closest('label')?.style.paddingInlineStart).toBe('42px');
+    for (const id of ['cycle-a', 'cycle-b', 'self']) {
+      expect(groupToggle(id).closest('label')?.style.paddingInlineStart).toBe('6px');
+    }
+
+    fireEvent.click(deep);
+    expect(root.checked).toBe(false);
+    expect(root.indeterminate).toBe(true);
+    expect(root.closest('label')?.textContent).toContain('2/3');
+    expect(leaf.indeterminate).toBe(true);
+    fireEvent.click(root);
+    expect(root.checked).toBe(true);
+    expect(root.indeterminate).toBe(false);
+    expect(deep.checked).toBe(true);
+    fireEvent.click(root);
+    expect(root.closest('label')?.textContent).toContain('0/3');
+    expect(root.indeterminate).toBe(false);
+    expect(deep.checked).toBe(false);
+    expect(groupToggle('cycle-a').checked).toBe(true);
+  });
+
   it('renders device and group filters with optional conversation drawers and enforces shared roles', async () => {
     const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
     const onJumpToSession = vi.fn();
@@ -4411,6 +4466,7 @@ describe('GlobalTaskModeView', () => {
     // The participant's conversation is selectable only after expanding its device.
     fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
     expect(screen.getByTestId('task-mode-group-toggle-grp-ops')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-group-filter-list').classList.contains('global-task-group-tree')).toBe(false);
     expect(screen.queryByTestId('task-mode-project-filter-list')).toBeNull();
     expect(screen.queryByTestId(/^task-mode-project-toggle-/)).toBeNull();
     fireEvent.click(screen.getByTestId('task-mode-server-expand-srv-part'));

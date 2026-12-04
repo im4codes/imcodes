@@ -29018,6 +29018,10 @@ html.native-ios-mac .global-task-mode-entry-btn {
   border-radius: 6px;
 }
 
+.global-task-server-filter-list.global-task-group-tree {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .global-task-server-filter-item:hover {
   background: rgba(148, 163, 184, 0.12);
 }

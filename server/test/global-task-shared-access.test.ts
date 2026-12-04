@@ -969,6 +969,83 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     await hub.stop();
   });
 
+  it('projects optional group parents for owners and direct shares, and refreshes after a parent-only change', async () => {
+    const now = Date.now();
+    memDb.serverShares.push({
+      id: 'group-test-share',
+      server_id: 'srv-full',
+      target_user_id: 'member-server-part',
+      role: 'participant',
+      exec_granted: false,
+      created_by: 'owner-1',
+      created_at: now - 1_000,
+      expires_at: null,
+      revoked_at: null,
+    });
+    let parentGroupId: string | undefined = 'group-parent';
+    let parentGroupName: string | undefined = 'Parent Group';
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'group-test',
+      schemaCompat: { pluginName: 'group-test', expectedSchemaVersion: 1 },
+      resolveGlobalTaskExtraAccess: async () => [{
+        serverId: 'srv-full',
+        scope: 'full',
+        groupId: 'group-child',
+        groupName: 'Child Group',
+        parentGroupId,
+        parentGroupName,
+      }],
+    });
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-full', taskId: 'tsk_group_test', brainSession: 'deck_projA_brain',
+      title: 'Test group metadata', status: 'working', createdAt: now, updatedAt: now,
+    });
+    const hub = new GlobalTaskHub();
+    try {
+      const owner = await listGlobalTaskSnapshotForUser(db, 'owner-1');
+      const shared = await listGlobalTaskSnapshotForUser(db, 'member-server-part');
+      const expectedParent = { parentGroupId, parentGroupName };
+      for (const snapshot of [owner, shared]) {
+        expect(snapshot.servers[0]).toMatchObject(expectedParent);
+        expect(snapshot.brains[0]).toMatchObject(expectedParent);
+        expect(snapshot.tasks[0]).toMatchObject(expectedParent);
+      }
+      expect(shared.servers[0]?.shareRole).toBe('participant');
+
+      const frames: GlobalTaskServerFrame[] = [];
+      await hub.handleConnection(makeMockSocket(frames), 'member-server-part', db);
+      const task = (await getGlobalTaskSummaryForServerTask(db, 'srv-full', 'tsk_group_test'))!;
+      await hub.broadcastTaskUpsert(task);
+      expect(frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.UPSERT)).toMatchObject({ task: expectedParent });
+
+      // Same access and group membership, only the parent label changes.
+      frames.length = 0;
+      parentGroupName = 'Renamed Parent';
+      await hub.notifyAccessChanged(db, { userId: 'member-server-part', serverId: 'srv-full' });
+      expect(frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toMatchObject({
+        servers: [expect.objectContaining({ parentGroupId, parentGroupName })],
+      });
+
+      // Treat hierarchy as metadata. A cycle can be forwarded and an older
+      // plugin returning only the original group fields is still supported.
+      frames.length = 0;
+      parentGroupId = 'group-child';
+      await hub.notifyAccessChanged(db, { userId: 'member-server-part', serverId: 'srv-full' });
+      expect(frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toMatchObject({
+        servers: [expect.objectContaining({ parentGroupId })],
+      });
+      frames.length = 0;
+      parentGroupId = parentGroupName = undefined;
+      await hub.notifyAccessChanged(db, { userId: 'member-server-part', serverId: 'srv-full' });
+      const legacy = frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT);
+      expect(legacy?.servers[0]?.groupId).toBe('group-child');
+      expect(legacy?.servers[0]).not.toHaveProperty('parentGroupId');
+      expect(legacy?.tasks[0]).not.toHaveProperty('parentGroupName');
+    } finally {
+      await hub.stop();
+    }
+  });
+
   it('supports optional EnterpriseServerPlugin.resolveGlobalTaskExtraAccess strictly read-only, preserves per-session share precedence, and revokes live access on share delete or account disable', async () => {
     const now = Date.now();
     // Grant member-proj-part a direct session_share (participant) on projA AND plugin viewer oversight on projA + projC.

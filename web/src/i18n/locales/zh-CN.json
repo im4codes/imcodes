@@ -6281,7 +6281,7 @@
     "audit_label_proposal": "修复建议",
     "audit_label_tradeoffs": "权衡",
     "audit_label_raw_notice": "完整审计反馈",
-    "group_filter_heading": "分组 / 部门",
+    "group_filter_heading": "分组",
     "server_filter_conversations": "{{server}} 上的会话",
     "scope_shared_server": "已共享",
     "scope_shared_project": "共享项目",

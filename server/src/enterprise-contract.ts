@@ -15,7 +15,7 @@ import type {
   RemoteMcpExtensionInvokeRequest,
   RemoteMcpExtensionInvokeResponse,
 } from '../../shared/mcp-extensions.js';
-import type { GlobalTaskAuditSummary, GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
+import type { GlobalTaskAuditSummary, GlobalTaskGroupMetadata, GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
 import type { TaskPairVerdictJudgement } from '../../shared/task-pair.js';
 import type {
   EnterpriseDelegationPayload,
@@ -240,15 +240,13 @@ export interface EnrichedTeamItem {
   displayPath?: string;
 }
 
-export interface GlobalTaskExtraAccessEntry {
+export interface GlobalTaskExtraAccessEntry extends GlobalTaskGroupMetadata {
   serverId: string;
   scope: 'full' | 'sessions';
   /** Main session names allowed when scope is `'sessions'`. */
   allowedBrainSessions?: readonly string[];
   /** Extra organizational oversight is strictly read-only (`viewer`). */
   role?: 'viewer';
-  groupId?: string;
-  groupName?: string;
 }
 
 export interface EnterpriseMcpCallerContext {
