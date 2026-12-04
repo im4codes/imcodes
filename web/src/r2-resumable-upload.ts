@@ -664,7 +664,8 @@ export async function executeResumableR2Upload<TAttachment>(
               partNumber = initialSpec.partNumber;
               const startOffset = (partNumber - 1) * partSize;
               const endOffset = Math.min(file.size, startOffset + partSize);
-              const slice = file.slice(startOffset, endOffset, file.type);
+              // CreateMultipartUpload sets the object type. Part PUTs need no Content-Type.
+              const slice = file.slice(startOffset, endOffset);
               let currentSpec = initialSpec;
               await runWithR2TransientRetry(deps, batchSignal, R2_RELAY_LIMITS.PART_MAX_RETRIES, true, async (attempt) => {
                 throwIfAborted(batchSignal);

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { resetPendingUploadStoreForTests } from '../src/pending-upload-store.js';
+import * as pendingUploadStore from '../src/pending-upload-store.js';
 import {
   getCurrentServerDefaultUploadTransport,
   readServerDefaultUploadTransport,
@@ -118,6 +118,7 @@ vi.mock('../src/api.js', () => ({
 }));
 
 import { SessionControls, resetPendingUploadRecoveryForTests } from '../src/components/SessionControls.js';
+import { FILE_UPLOAD_TRANSPORT_MODE } from '../src/direct-file-transfer.js';
 import { resetUploadLifecycleForTests } from '../src/upload-suspend-wait.js';
 
 const makeQuickData = () => ({
@@ -177,7 +178,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
-    resetPendingUploadStoreForTests();
+    pendingUploadStore.resetPendingUploadStoreForTests();
     resetPendingUploadRecoveryForTests();
     resetUploadLifecycleForTests();
     vi.stubGlobal('indexedDB', new IDBFactory());
@@ -203,7 +204,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     cleanup();
     setServerR2RelayEnabled(false);
     setFileRelayUser(null);
-    resetPendingUploadStoreForTests();
+    pendingUploadStore.resetPendingUploadStoreForTests();
     resetPendingUploadRecoveryForTests();
     resetUploadLifecycleForTests();
     vi.restoreAllMocks();
@@ -659,6 +660,98 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
     expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).not.toHaveProperty('preferRelay', true);
+  });
+
+  it('keeps desktop relay uploads on relay with a saved Direct default, even while waiting or failing', async () => {
+    setServerR2RelayEnabled(true);
+    saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.DIRECT);
+    const ws = makeWs();
+    const session = makeSession('desktop-direct-default');
+    const quickData = makeQuickData();
+    const controls = (connected: boolean) => (
+      <SessionControls
+        ws={ws as never}
+        connected={connected}
+        activeSession={session}
+        quickData={quickData as never}
+        serverId="srv-1"
+      />
+    );
+    const { container, rerender } = render(controls(true));
+    const composer = screen.getByRole('textbox');
+    const directInput = container.querySelector<HTMLInputElement>('input[type="file"]:not([data-testid="composer-r2-upload-input"])')!;
+    const directClick = vi.spyOn(directInput, 'click');
+    const directUploads = [
+      { name: 'pasted.txt', select: (file: File) => fireEvent.paste(composer, { clipboardData: { files: [file], getData: () => '' } }) },
+      { name: 'dropped.txt', select: (file: File) => fireEvent.drop(composer, { dataTransfer: { files: [file], types: ['Files'], dropEffect: 'copy' } }) },
+      {
+        name: 'direct.txt',
+        select: (file: File) => {
+          fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+          expect(directClick).toHaveBeenCalledOnce();
+          Object.defineProperty(directInput, 'files', { configurable: true, value: [file] });
+          fireEvent(directInput, new Event('change', { bubbles: true }));
+        },
+      },
+    ];
+    const completeDirectUpload = directMocks.uploadFileWithDirectFallback.getMockImplementation()!;
+    for (const [index, { name, select }] of directUploads.entries()) {
+      const finish = Promise.withResolvers<void>();
+      directMocks.uploadFileWithDirectFallback.mockImplementationOnce(async (options) => {
+        await finish.promise;
+        return completeDirectUpload(options);
+      });
+      select(new File(['data'], name, { type: 'text/plain' }));
+      expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(index + 1));
+      expect(screen.getByTestId('composer-upload-row').getAttribute('data-transport')).toBe(FILE_UPLOAD_TRANSPORT_MODE.CONNECTING);
+      const options = directMocks.uploadFileWithDirectFallback.mock.calls[index]?.[0];
+      expect(options.file.name).toBe(name);
+      expect(options).not.toHaveProperty('preferRelay');
+      await act(async () => finish.resolve());
+      await waitFor(() => expect(screen.queryByTestId('composer-upload-row')).toBeNull());
+    }
+
+    const persistence = Promise.withResolvers<Awaited<ReturnType<typeof pendingUploadStore.persistPendingUploadFile>>>();
+    const persist = vi.spyOn(pendingUploadStore, 'persistPendingUploadFile').mockReturnValueOnce(persistence.promise);
+    const relay = Promise.withResolvers<never>();
+    directMocks.uploadFileWithDirectFallback.mockReturnValueOnce(relay.promise);
+    const relayInput = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+    const relayClick = vi.spyOn(relayInput, 'click');
+    const file = new File(['data'], 'relay.txt', { type: 'text/plain' });
+    const expectRelayRow = () => {
+      expect(screen.getByTestId('composer-upload-row').getAttribute('data-transport')).toBe(FILE_UPLOAD_TRANSPORT_MODE.RELAY);
+      expect(screen.getByTestId('composer-upload-transport').textContent).toContain('upload.transport.relay');
+    };
+
+    fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+    expect(relayClick).toHaveBeenCalledOnce();
+    Object.defineProperty(relayInput, 'files', { configurable: true, value: [file] });
+    fireEvent(relayInput, new Event('change', { bubbles: true }));
+    await screen.findByTestId('composer-upload-row');
+    expectRelayRow();
+    expect(persist).toHaveBeenLastCalledWith(expect.objectContaining({ file, preferRelay: true }));
+    expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(3);
+
+    rerender(controls(false));
+    await act(async () => persistence.resolve({ persisted: false, snapshotFile: null }));
+    expectRelayRow();
+    expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(3);
+
+    rerender(controls(true));
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(4));
+    expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(expect.objectContaining({
+      file,
+      preferRelay: true,
+      serverId: 'srv-1',
+    }));
+    expectRelayRow();
+
+    await act(async () => relay.reject(new Error('relay_failed')));
+    expect(screen.getByText('upload.upload_failed')).toBeTruthy();
+    expectRelayRow();
+    expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(4);
+    expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(FILE_RELAY_MODE.DIRECT);
   });
 
   it('uses the new machine default synchronously on first-frame switch in parent layout effect without stale fallback', async () => {

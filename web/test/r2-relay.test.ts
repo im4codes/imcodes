@@ -851,6 +851,7 @@ describe('auditor round 2 R2 resume boundaries', () => {
     const file = new File([bigBytes], 'big.zip', { type: 'application/zip', lastModified: 1700000000000 });
 
     const seenPartUrls: string[] = [];
+    const partBodyTypes: string[] = [];
     let part2UrlSeq = 0;
     let part2FailedOnce = false;
     let part3StalledOnce = false;
@@ -909,6 +910,7 @@ describe('auditor round 2 R2 resume boundaries', () => {
       setRequestHeader = vi.fn();
       abort = vi.fn();
       send(blob: Blob) {
+        partBodyTypes.push(blob.type);
         if (this.currentUrl === 'https://r2.example/part-2-v1' && !part2FailedOnce) {
           part2FailedOnce = true;
           this.status = 503;
@@ -942,6 +944,7 @@ describe('auditor round 2 R2 resume boundaries', () => {
     );
 
     expect(res).toMatchObject({ ok: true, attachment: { id: 'att-big' } });
+    expect(partBodyTypes).toEqual(seenPartUrls.map(() => ''));
     // Part 2 failed on v1 and retried on freshly signed v2 URL:
     expect(seenPartUrls).toContain('https://r2.example/part-2-v1');
     expect(seenPartUrls).toContain('https://r2.example/part-2-v2');

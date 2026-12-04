@@ -10827,7 +10827,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           name: entry.file.name || 'file',
           progress: 0,
           status: 'uploading' as const,
-          transport: FILE_UPLOAD_TRANSPORT_MODE.CONNECTING,
+          transport: entry.preferRelay ? FILE_UPLOAD_TRANSPORT_MODE.RELAY : FILE_UPLOAD_TRANSPORT_MODE.CONNECTING,
           totalBytes: entry.file.size,
           startedAt: now,
           lastSampleAt: now,
@@ -10867,7 +10867,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadAbortControllers.set(uploadItem.id, abortController);
       try {
         // Stream 4 MiB chunks into IndexedDB (up to 128 MiB total budget) on both
-        // web and native before starting transport so the CONNECTING row survives
+        // web and native before starting transport so the upload survives
         // app-switching, WebView reload, and OS temporary-URI eviction.
         if (!fromPersistedStore && !activeSessionIncognito && initialFile.size <= PENDING_UPLOAD_MAX_FILE_BYTES) {
           const persisted = await persistPendingUploadFile({
@@ -10897,7 +10897,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (!connectedRef.current || isUploadEnvironmentSuspended()) {
           updateComposerUploadItem(uploadKey, uploadItem.id, {
             status: 'uploading',
-            transport: FILE_UPLOAD_TRANSPORT_MODE.CONNECTING,
             waitingForConnection: true,
           });
           return null;
