@@ -3847,17 +3847,21 @@ describe('App shell', () => {
   }, 20_000);
 
   it('offers remote control once in the desktop sidebar, beside AI Desk, while retaining the toolbar entry', async () => {
+    const { buildAccountScope, writeCachedDaemonCapabilities } = await import('../src/daemon-capability-cache.js');
+    const { REMOTE_DESKTOP_CAPABILITY } = await import('@shared/remote-desktop.js');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    writeCachedDaemonCapabilities('srv-1', [REMOTE_DESKTOP_CAPABILITY], { accountScope: buildAccountScope('http://localhost', 'user-1') });
 
     const { App } = await importApp();
     const view = render(<App />);
     const ws = await getActiveWsClient();
+    await act(async () => ws.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' }));
 
     const toolbar = () => view.container.querySelector('.desktop-view-toggle');
     await waitFor(() => expect(toolbar()).toBeTruthy());
-    // Nothing claimed yet, so nothing offered.
+    // Cached capabilities and a browser WebSocket cannot prove daemon liveness.
     expect(toolbar()!.querySelector('.daemon-remote-desktop-btn')).toBeNull();
 
     await act(async () => {
@@ -3885,7 +3889,11 @@ describe('App shell', () => {
     expect(aiDeskGroup!.compareDocumentPosition(sidebarButtons[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it('keeps remote control out of the mobile sidebar footer while retaining the toolbar entry', async () => {
+  it('opens the linked node from the mobile toolbar after daemon offline and keeps remote control out of the sidebar footer', async () => {
+    const { __resetMachinesForTests } = await import('../src/hooks/useMachines.js');
+    const { MSG_DAEMON_OFFLINE } = await import('@shared/ack-protocol.js');
+    const { REMOTE_DESKTOP_CAPABILITY } = await import('@shared/remote-desktop.js');
+    __resetMachinesForTests();
     const originalUserAgent = navigator.userAgent;
     const originalInnerWidth = window.innerWidth;
     Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'Android' });
@@ -3895,6 +3903,14 @@ describe('App shell', () => {
       localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      const loadDefault = apiFetchMock.getMockImplementation()!;
+      apiFetchMock.mockImplementation(async (path: string) => path === '/api/machines' ? {
+        machines: [{
+          serverId: 'node-mobile', nodeId: '1000000203', refName: 'mobile-node', displayName: 'Mobile Node',
+          online: true, execEnabled: true, accessRole: 'owner',
+          capabilities: [REMOTE_DESKTOP_CAPABILITY], hostServerId: 'srv-1',
+        }],
+      } : loadDefault(path));
 
       const { App } = await importApp();
       const view = render(<App />);
@@ -3935,7 +3951,14 @@ describe('App shell', () => {
         footer.querySelector('.mobile-sidebar-watch-sync')?.textContent,
       ).toBe('⌚'));
       expect(footer.querySelector('.mobile-sidebar-daemon-status')?.textContent).toContain('CPU 28% · Load 2.78');
+      fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
+      await act(async () => ws.emit({ type: MSG_DAEMON_OFFLINE }));
+      const linked = view.container.querySelector('.mobile-server-actions .daemon-remote-desktop-btn');
+      expect(linked?.getAttribute('title')).toBe('remote_desktop.daemon_control_linked');
+      fireEvent.click(linked!);
+      expect((await screen.findByTestId('remote-desktop-workspace')).getAttribute('data-active-tab')).toBe('node-mobile');
     } finally {
+      __resetMachinesForTests();
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth });
     }
@@ -11775,7 +11798,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
   }, 25000);
 
   it('toggles current server Remote Desktop (linked node & daemon RD) with Ctrl+Shift+D, prevents keydown/keyup leaks, restores workbench focus, supports custom bindings, and toasts when unavailable', async () => {
-    const { __resetMachinesForTests } = await import('../src/hooks/useMachines.js');
+    const { __resetMachinesForTests, reloadMachines } = await import('../src/hooks/useMachines.js');
     const { REMOTE_DESKTOP_CAPABILITY } = await import('@shared/remote-desktop.js');
     __resetMachinesForTests();
 
@@ -11785,6 +11808,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux x86_64' });
 
     try {
+      let gammaNodeOnline = true;
       localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_alpha_brain');
@@ -11841,7 +11865,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
                 refName: 'gamma-node',
                 displayName: 'Gamma Online Node',
                 os: 'win',
-                online: true,
+                online: gammaNodeOnline,
                 execEnabled: true,
                 accessRole: 'owner',
                 capabilities: [REMOTE_DESKTOP_CAPABILITY],
@@ -11953,12 +11977,30 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(betaWorkspace.getAttribute('data-active-tab')).toBe('srv-2');
       expect(screen.getByText('remote-desktop-minimized:false')).toBeTruthy();
 
-      // Close and switch to offline daemon server (even with an online linked controlled node) -> matches top-bar guard: offline toast, no launch
+      // The toolbar and custom shortcut still open Gamma's independent node.
       fireEvent.click(screen.getByText('remote-desktop-close'));
       await waitFor(() => expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull());
       fireEvent.click(screen.getByTestId('server-icon-srv-off'));
       await screen.findByTestId('pane-composer-deck_gamma_brain');
-      expect(view.container.querySelector('.daemon-remote-desktop-btn')).toBeNull();
+      const gammaButton = view.container.querySelector('.desktop-view-toggle .daemon-remote-desktop-btn');
+      expect(gammaButton?.getAttribute('title')).toBe('remote_desktop.daemon_control_linked');
+      fireEvent.click(gammaButton!);
+      expect((await screen.findByTestId('remote-desktop-workspace')).getAttribute('data-active-tab')).toBe('node-off-linked');
+      fireEvent.click(screen.getByText('remote-desktop-close'));
+      await waitFor(() => expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull());
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, bubbles: true, cancelable: true }));
+      expect((await screen.findByTestId('remote-desktop-workspace')).getAttribute('data-active-tab')).toBe('node-off-linked');
+      fireEvent.click(screen.getByText('remote-desktop-close'));
+      await waitFor(() => expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull());
+
+      // Stale daemon capabilities and a now-offline machine cannot launch either target.
+      gammaNodeOnline = false;
+      await act(async () => {
+        wsInstances.at(-1)?.emitDaemonCapabilities([REMOTE_DESKTOP_CAPABILITY]);
+        await reloadMachines();
+      });
+      expect(view.container.querySelector('.desktop-view-toggle .daemon-remote-desktop-btn')).toBeNull();
 
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, bubbles: true, cancelable: true }));
       await waitFor(() => {

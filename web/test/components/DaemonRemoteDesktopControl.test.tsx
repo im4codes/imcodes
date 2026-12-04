@@ -699,25 +699,32 @@ describe('DaemonRemoteDesktopControl', () => {
       machines: [linkedOffline],
     })).toMatchObject({ target: null, unavailableReason: 'offline' });
 
-    // Offline daemon + ONLINE linked node -> STILL offline reason (matches DaemonRemoteDesktopControl top-bar guard)
+    // A shared or stale sibling must not mask the openable independent node.
     expect(resolveServerRemoteDesktopTarget({
       serverId: 'srv-1',
       serverName: 'Srv 1',
       daemonOnline: false,
       capabilities: [REMOTE_DESKTOP_CAPABILITY],
-      machines: [linkedOnline],
-    })).toMatchObject({ target: null, unavailableReason: 'offline' });
+      machines: [
+        { ...linkedOnline, serverId: 'viewer-sibling', accessRole: 'viewer' },
+        { ...linkedOffline, serverId: 'offline-sibling' },
+        linkedOnline,
+      ],
+    })).toMatchObject({ target: linkedOnline, linkedNode: linkedOnline, linkedOpenable: true, unavailableReason: null });
 
-    const { DaemonRemoteDesktopControl: RDControl } = await import('../../src/components/DaemonRemoteDesktopControl.js');
-    const offlineView = render(h(RDControl as never, {
-      ws: null,
-      serverId: 'srv-1',
-      serverName: 'Srv 1',
-      daemonOnline: false,
-      onOpen: vi.fn(),
-      machines: [linkedOnline],
-    }));
-    expect(offlineView.container.querySelector('.daemon-remote-desktop-btn')).toBeNull();
+    for (const unusable of [
+      { ...linkedOnline, accessRole: 'viewer' as const },
+      { ...linkedOnline, execEnabled: false },
+      { ...linkedOnline, capabilities: [] },
+      { ...linkedOnline, hostServerId: 'another-server' },
+    ]) {
+      expect(resolveServerRemoteDesktopTarget({
+        serverId: 'srv-1',
+        daemonOnline: false,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+        machines: [unusable],
+      })).toMatchObject({ target: null, linkedOpenable: false, unavailableReason: 'offline' });
+    }
 
     // Online daemon without RD capability and no openable linked node -> unavailable reason
     expect(resolveServerRemoteDesktopTarget({
@@ -735,6 +742,34 @@ describe('DaemonRemoteDesktopControl', () => {
       capabilities: [],
       machines: [],
     })).toMatchObject({ target: null, unavailableReason: 'no_server' });
+  });
+
+  it('keeps the linked control usable after the daemon goes offline and suppresses setup', () => {
+    const linked = {
+      serverId: 'linked-node', displayName: 'Linked Node', refName: '', hostServerId: 'srv-1',
+      online: true, execEnabled: true, accessRole: 'participant' as const, capabilities: [REMOTE_DESKTOP_CAPABILITY],
+    };
+    const ws = createSwitchableWsStub([controlledNodeInstallHereCapability({ os: 'linux', arch: 'x64' })]);
+    const onOpen = vi.fn();
+    const control = (daemonOnline: boolean) => h(DaemonRemoteDesktopControl, {
+      ws: ws.client as never, serverId: 'srv-1', daemonOnline, onOpen, machines: [linked], compact: true,
+    });
+    const view = render(control(true));
+    const button = () => view.getByRole('button', { name: 'remote_desktop.daemon_control_linked' });
+    fireEvent.contextMenu(button());
+    expect(view.getByRole('dialog')).toBeTruthy();
+
+    view.rerender(control(false));
+    expect(view.queryByRole('dialog')).toBeNull();
+    expect(button().textContent?.trim()).toBe('');
+    fireEvent.contextMenu(button());
+    fireEvent.click(button());
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(linked);
+    expect(view.queryByRole('dialog')).toBeNull();
+    expect(view.getAllByRole('button')).toHaveLength(1);
+    expect(mintInstallCommand).not.toHaveBeenCalled();
+    expect(mintTicket).not.toHaveBeenCalled();
+    expect(ws.sent).toEqual([]);
   });
 
   describe('server switching, capability caching, and state isolation', () => {
@@ -783,26 +818,32 @@ describe('DaemonRemoteDesktopControl', () => {
 
       // 3. Switch back to Server A: wsA is fresh or reconnected with null snapshot before hello
       const wsA2 = createSwitchableWsStub(null); // null before hello
+      const onOpen = vi.fn();
       rerender(h(DaemonRemoteDesktopControl as never, {
         ws: wsA2.client as never,
         serverId: 'server_A',
         serverName: 'Server A',
         daemonOnline: true,
         accountScope: TEST_SCOPE,
-        onOpen: vi.fn(),
+        onOpen,
         machines: [],
       }));
 
       // Server A button does NOT vanish to null; it immediately restores from cache!
-      const btnA = container.querySelector('.daemon-remote-desktop-btn');
+      const btnA = container.querySelector<HTMLButtonElement>('.daemon-remote-desktop-btn')!;
       expect(btnA).toBeTruthy();
-      expect(btnA?.getAttribute('title')).toBe('remote_desktop.daemon_control');
+      expect(btnA.getAttribute('title')).toBe('remote_desktop.daemon_control');
+      expect(btnA.disabled).toBe(true);
+      fireEvent.click(btnA);
+      expect(onOpen).not.toHaveBeenCalled();
 
       // When Server A hello arrives, stays stable
       act(() => {
         wsA2.emitSnapshot([REMOTE_DESKTOP_CAPABILITY]);
       });
-      expect(container.querySelector('.daemon-remote-desktop-btn')).toBeTruthy();
+      expect(btnA.disabled).toBe(false);
+      fireEvent.click(btnA);
+      expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ serverId: 'server_A' }));
     });
 
     it('updates button state and cache when live capabilities change (e.g. revoked or uninstalled)', async () => {
@@ -847,6 +888,22 @@ describe('DaemonRemoteDesktopControl', () => {
       }));
 
       expect(container.firstChild).toBeNull();
+    });
+
+    it('drops a late login-screen install ticket when the daemon goes offline', async () => {
+      let resolveTicket!: (value: { ticket: string }) => void;
+      mintTicket.mockReturnValueOnce(new Promise((resolve) => { resolveTicket = resolve; }));
+      const ws = createSwitchableWsStub([REMOTE_DESKTOP_CAPABILITY]);
+      const control = (daemonOnline: boolean) => h(DaemonRemoteDesktopControl, {
+        ws: ws.client as never, serverId: 'srv-1', daemonOnline, onOpen: vi.fn(), machines: [],
+      });
+      const view = render(control(true));
+      fireEvent.click(view.getByTitle('remote_desktop.login_screen_hint'));
+      expect(mintTicket).toHaveBeenCalledOnce();
+      view.rerender(control(false));
+      await act(async () => { resolveTicket({ ticket: 'late-ticket' }); });
+      expect(ws.sent).toEqual([]);
+      expect(view.queryByRole('button')).toBeNull();
     });
 
     it('resets install, loginScreen, and setupOpen state on serverId switch so states do not leak from A to B', async () => {

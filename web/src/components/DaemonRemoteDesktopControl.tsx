@@ -144,24 +144,24 @@ export function resolveServerRemoteDesktopTarget({
       unavailableReason: 'no_server',
     };
   }
+  const openableNode = machines.find((machine) => machine.hostServerId === serverId && canOpenRemoteDesktopMachine(machine));
+  if (openableNode) {
+    return {
+      target: openableNode,
+      linkedNode: openableNode,
+      linkedOpenable: true,
+      ready,
+      unavailableReason: null,
+    };
+  }
   const linkedNode = machines.find((machine) => machine.hostServerId === serverId) ?? null;
-  const linkedOpenable = linkedNode !== null && canOpenRemoteDesktopMachine(linkedNode);
   if (!daemonOnline) {
     return {
       target: null,
       linkedNode,
-      linkedOpenable,
+      linkedOpenable: false,
       ready,
       unavailableReason: 'offline',
-    };
-  }
-  if (linkedOpenable && linkedNode) {
-    return {
-      target: linkedNode,
-      linkedNode,
-      linkedOpenable: true,
-      ready,
-      unavailableReason: null,
     };
   }
   if (ready) {
@@ -256,8 +256,8 @@ export function DaemonRemoteDesktopControl({
 }: DaemonRemoteDesktopControlProps) {
   const { t } = useTranslation();
 
-  // Bind connection strictly to the current serverId to avoid reading or persisting cross-server snapshots
-  const matchingWs = ws && serverId && (typeof ws.targetsServer !== 'function' || ws.targetsServer(serverId))
+  // Losing the daemon invalidates pending setup even if the browser socket stays open.
+  const matchingWs = daemonOnline && ws && serverId && (typeof ws.targetsServer !== 'function' || ws.targetsServer(serverId))
     ? ws
     : null;
 
@@ -457,12 +457,12 @@ export function DaemonRemoteDesktopControl({
   const configuring = !ready && capabilities.includes(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
   const installable = capabilities.includes(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
     || capabilities.includes(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY);
-  if (!serverId || !daemonOnline) return null;
+  if (!serverId || (!daemonOnline && !resolvedTarget)) return null;
 
   // A Linux or macOS daemon that can install the controlled node itself: the
   // owner confirms once, the daemon runs the same install as the copyable
   // command, and the node enrols linked to this daemon.
-  const installHereTarget = canSetUp ? readControlledNodeInstallHereTarget(capabilities) : null;
+  const installHereTarget = daemonOnline && canSetUp ? readControlledNodeInstallHereTarget(capabilities) : null;
   const installHere = installHereTarget && canSetUp ? {
     state: loginScreen,
     start: () => {
@@ -521,7 +521,7 @@ export function DaemonRemoteDesktopControl({
         });
     },
   } : undefined;
-  const setup = setupOpen && canSetUp ? (
+  const setup = daemonOnline && setupOpen && canSetUp ? (
     <DaemonRemoteDesktopSetup
       serverId={serverId}
       serverName={serverName}
@@ -534,7 +534,7 @@ export function DaemonRemoteDesktopControl({
   ) : null;
   // Where the daemon has no remote desktop of its own, right-click reopens the
   // setup: the only way to change which node is this computer once it opens.
-  const openSetupFromContextMenu = !ready && canSetUp
+  const openSetupFromContextMenu = daemonOnline && !ready && canSetUp
     ? (event: MouseEvent) => {
       event.preventDefault();
       setSetupOpen(true);
@@ -542,6 +542,7 @@ export function DaemonRemoteDesktopControl({
     : undefined;
 
   if (resolvedTarget) {
+    const daemonReadyToOpen = () => matchingWs?.getDaemonCapabilitySnapshot()?.capabilities.includes(REMOTE_DESKTOP_CAPABILITY) === true;
     const control = (
       <>
         <button
@@ -552,7 +553,10 @@ export function DaemonRemoteDesktopControl({
           aria-label={linkedOpenable && linkedNode
             ? t('remote_desktop.daemon_control_linked', { machine: linkedNode.displayName })
             : t('remote_desktop.daemon_control')}
-          onClick={() => onOpen(resolvedTarget)}
+          disabled={!linkedOpenable && !daemonReadyToOpen()}
+          onClick={() => {
+            if (linkedOpenable || daemonReadyToOpen()) onOpen(resolvedTarget);
+          }}
           onContextMenu={openSetupFromContextMenu}
         >
           <RemoteDesktopGlyphIcon size={17} />{compact ? '' : ` ${t('remote_desktop.daemon_control')}`}
@@ -565,7 +569,7 @@ export function DaemonRemoteDesktopControl({
     // Only where there is room, and only while no controlled node already shares
     // this machine — in which case that node serves the sign-in screen already.
     // Also restricted strictly to users who can set up (owner only, never viewers).
-    if (!offerLoginScreenSetup || linkedNode || !ready || !canSetUp) return control;
+    if (!daemonOnline || !offerLoginScreenSetup || linkedNode || !ready || !canSetUp) return control;
     const failed = loginScreen?.state === REMOTE_DESKTOP_LOGIN_SCREEN_STATE.FAILED;
     return (
       <>

@@ -4,6 +4,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import type { MachineListItem } from '../../src/api/machines.js';
+
+const linkedMachines: MachineListItem[] = [];
+vi.mock('../../src/hooks/useMachines.js', () => ({
+  useMachines: () => ({ machines: linkedMachines }),
+}));
+
+afterEach(() => { linkedMachines.length = 0; });
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -2065,16 +2073,23 @@ describe('SubSessionWindow remote-desktop quick-open', () => {
     } as any;
   }
 
-  it("renders the remote-desktop button to the LEFT of the file-browser toggle, opening THIS sub-session's own machine directly", () => {
+  it.each([
+    { daemonOnline: true, target: 'srv-1' },
+    { daemonOnline: false, target: 'linked-node' },
+  ])("routes the sub-session's remote-desktop button to $target", ({ daemonOnline, target }) => {
     const ws = wsWithCapabilities([REMOTE_DESKTOP_CAPABILITY]);
     const sub = makeSubSession();
     const onOpenRemoteDesktop = vi.fn();
+    if (!daemonOnline) linkedMachines.push({
+      serverId: 'linked-node', displayName: 'Linked Node', refName: '', hostServerId: 'srv-1',
+      online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_CAPABILITY],
+    });
     const { container } = render(
       <SubSessionWindow
         sub={sub}
         ws={ws}
         connected={true}
-        daemonOnline={true}
+        daemonOnline={daemonOnline}
         onOpenRemoteDesktop={onOpenRemoteDesktop}
         active={true}
         onDiff={vi.fn()}
@@ -2100,7 +2115,7 @@ describe('SubSessionWindow remote-desktop quick-open', () => {
     buttons[rdIndex].click();
     expect(onOpenRemoteDesktop).toHaveBeenCalledTimes(1);
     // "This sub-session's own machine" — the same serverId its own FileBrowser is rooted on.
-    expect(onOpenRemoteDesktop.mock.calls[0][0]).toMatchObject({ serverId: 'srv-1' });
+    expect(onOpenRemoteDesktop.mock.calls[0][0]).toMatchObject({ serverId: target });
   });
 
   function renderWithoutDaemonRemoteDesktop(remoteDesktopCanSetUp: boolean) {

@@ -399,7 +399,6 @@ import {
 import {
   buildAccountScope,
   clearCachedDaemonCapabilities,
-  readCachedDaemonCapabilities,
 } from './daemon-capability-cache.js';
 import { isAskQuestionSessionVisible, type AskQuestionSessionVisibilityState } from './ask-question-visibility.js';
 import { resolveSessionInfoRuntimeType, resolveSubSessionRuntimeType } from './runtime-type.js';
@@ -11963,7 +11962,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const serverName = resolvedSelectedServerNameNavRef.current
       || serversRef.current.find((srv) => srv.id === serverId)?.name
       || serverId;
-    const capabilities = wsRef.current?.getDaemonCapabilitySnapshot()?.capabilities ?? [];
     let machinesSnapshot = peekMachinesSnapshot();
     if (!machinesSnapshot.loaded) {
       const refreshed = await reloadMachines().catch(() => null);
@@ -11980,6 +11978,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
 
+    const ws = wsRef.current;
+    const capabilities = ws && (typeof ws.targetsServer !== 'function' || ws.targetsServer(serverId))
+      ? ws.getDaemonCapabilitySnapshot()?.capabilities
+      : undefined;
     const resolution = resolveServerRemoteDesktopTarget({
       serverId,
       serverName,
@@ -13396,11 +13398,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const busyDaemonSessionCount = sessions.filter((session) => session.state === 'running' || session.state === 'queued').length;
   const daemonBadgeState = getDaemonBadgeState(connected, connecting, daemonOnline, selectedServerInfo);
   const accountScope = buildAccountScope(auth?.baseUrl, auth?.userId);
-  const cachedCapabilities = selectedServerId ? readCachedDaemonCapabilities(selectedServerId, { accountScope }) : null;
-  const isCached = cachedCapabilities !== null;
-  const serverOnline = isServerOnline(selectedServerInfo);
-  const transitionOnline = isCached && (connecting || connected) && serverOnline;
-  const effectiveDaemonOnline = daemonOnline || transitionOnline;
   const matchingWs = selectedServerId && wsRef.current && (typeof wsRef.current.targetsServer !== 'function' || wsRef.current.targetsServer(selectedServerId))
     ? wsRef.current
     : null;
@@ -13723,7 +13720,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ws={matchingWs}
                 serverId={selectedServerId}
                 serverName={selectedServerInfo?.name}
-                daemonOnline={effectiveDaemonOnline}
+                daemonOnline={daemonOnline}
                 accountScope={accountScope}
                 onOpen={openRemoteDesktop}
                 canSetUp={!selectedShareTarget}
@@ -14081,7 +14078,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     ws={matchingWs}
                     serverId={selectedServerId}
                     serverName={selectedServerInfo?.name}
-                    daemonOnline={effectiveDaemonOnline}
+                    daemonOnline={daemonOnline}
                     accountScope={accountScope}
                     onOpen={openRemoteDesktop}
                     canSetUp={!selectedShareTarget}
@@ -14217,7 +14214,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   ws={matchingWs}
                   serverId={selectedServerId}
                   serverName={selectedServerInfo?.name}
-                  daemonOnline={effectiveDaemonOnline}
+                  daemonOnline={daemonOnline}
                   accountScope={accountScope}
                   onOpen={openRemoteDesktop}
                   canSetUp={!selectedShareTarget}
@@ -14240,7 +14237,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   ws={matchingWs}
                   serverId={selectedServerId}
                   serverName={selectedServerInfo?.name}
-                  daemonOnline={effectiveDaemonOnline}
+                  daemonOnline={daemonOnline}
                   accountScope={accountScope}
                   onOpen={openRemoteDesktop}
                   canSetUp={!selectedShareTarget}
@@ -15609,7 +15606,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               sub={sub}
               ws={wsRef.current}
               connected={connected}
-              daemonOnline={effectiveDaemonOnline}
+              daemonOnline={daemonOnline}
               accountScope={accountScope}
               onOpenRemoteDesktop={openRemoteDesktop}
               remoteDesktopCanSetUp={!selectedShareTarget}
