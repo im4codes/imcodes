@@ -58,6 +58,8 @@ import {
   SDK_SUBAGENT_TASK_TYPES,
 } from '@shared/sdk-subagent-status.js';
 import { markTimelineHistoryReset, markTimelineTailUpdate } from '../../src/timeline/timeline-history-meta.js';
+import { PRE_ASK_FLUSH_REORDER_WINDOW_MS } from '../../src/find-pending-question.js';
+import type { TimelineEvent } from '../../src/ws-client.js';
 
 const chatMarkdownRenderSpy = vi.hoisted(() => vi.fn());
 const showToolCallsPref = vi.hoisted(() => ({
@@ -4360,6 +4362,60 @@ describe('ChatView', () => {
     );
     expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
       .toBe('validated');
+  });
+
+  it('keeps the ask card open across a CI callback and renders it unanswered after the assistant continues', () => {
+    const sessionId = 'deck_ci_ask';
+    const onAskAnswer = vi.fn();
+    const question: TimelineEvent = {
+      eventId: 'ci-ask',
+      type: 'ask.question',
+      ts: 1_700_000_040_000,
+      epoch: 1,
+      seq: 1,
+      sessionId,
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: 'ci-question',
+        questions: [{ question: 'Deploy now?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const callback: TimelineEvent = {
+      ...question,
+      eventId: 'ci-callback',
+      type: 'user.message',
+      ts: question.ts + 100,
+      seq: 2,
+      payload: {
+        text: 'CI failed\n[Callback ID: cb_repo_failed | source: repo]',
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      },
+    };
+    const continued: TimelineEvent = {
+      ...question,
+      eventId: 'ci-continued',
+      type: 'assistant.text',
+      ts: question.ts + PRE_ASK_FLUSH_REORDER_WINDOW_MS + 1,
+      seq: 3,
+      payload: { text: 'Continuing after the question expired.' },
+    };
+    const initial = markTimelineHistoryReset([question], true);
+    const renderChat = (events: TimelineEvent[]) => (
+      <ChatView events={events} loading={false} sessionId={sessionId} onAskAnswer={onAskAnswer} />
+    );
+    const { container, rerender } = render(renderChat(initial));
+    const card = () => container.querySelector('.ask-question-timeline-card[data-event-id="ci-ask"]');
+    expect(card()?.getAttribute('data-ask-state')).toBe('pending');
+
+    const withCallback = markTimelineTailUpdate(initial, [...initial, callback], initial.length);
+    rerender(renderChat(withCallback));
+    expect(card()?.getAttribute('data-ask-state')).toBe('pending');
+    expect(card()?.querySelector('.ask-question-compact-answer')).toBeNull();
+
+    rerender(renderChat(markTimelineTailUpdate(withCallback, [...withCallback, continued], withCallback.length)));
+    expect(card()?.querySelector('.ask-question-compact-badge.is-unanswered')).toBeTruthy();
+    expect(card()?.querySelector('.ask-question-compact-answer')).toBeNull();
   });
 
   it('forwards event.eventId alongside empty toolUseId when submitting an inline ask answer from ChatView', () => {

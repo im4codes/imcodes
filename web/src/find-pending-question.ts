@@ -5,6 +5,7 @@ import {
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
+import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 
 export const PRE_ASK_FLUSH_REORDER_WINDOW_MS = 2000;
 
@@ -23,6 +24,11 @@ interface MinimalEvent {
   payload?: Record<string, unknown> & { streaming?: boolean };
 }
 
+export function isHumanUserMessage(event: MinimalEvent): boolean {
+  return event.type === 'user.message'
+    && classifyUserMessageOrigin(event.payload) === CHAT_MESSAGE_ORIGINS.USER;
+}
+
 function isWithinPreAskFlushWindow(askTs: number | undefined, trailingAssistantTextTs: readonly number[]): boolean {
   if (trailingAssistantTextTs.length === 0) return true;
   if (typeof askTs !== 'number' || !Number.isFinite(askTs)) return false;
@@ -38,12 +44,13 @@ function isWithinPreAskFlushWindow(askTs: number | undefined, trailingAssistantT
  * the timeline: if the most recent user-visible event is an `ask.question` (or a
  * fallback raw `tool.call` for `ask_question` / `AskUserQuestion` from an older
  * daemon without a subsequent result or reply), the agent asked and nothing has
- * followed — it's still pending. Any later visible message (or matching
- * `tool.result`) means it's no longer awaiting input, so return null.
+ * followed — it's still pending. Skip system and agent `user.message` events.
+ * A later visible message from the conversation (or a matching `tool.result`)
+ * means it's no longer awaiting input, so return null.
  *
  * Legacy daemon tolerance: older daemons can flush a pre-ask `assistant.text`
  * slightly after `ask.question` in the same turn (observed ~59ms later). When no
- * `user.message` or `tool.result` follows and the trailing `assistant.text`
+ * human `user.message` or matching `tool.result` follows and the trailing `assistant.text`
  * carries a finite `ts` within `0 <= text.ts - ask.ts <= 2000`, tolerate it
  * without reopening older questions that lack timestamps or arrive later.
  */
@@ -91,6 +98,7 @@ export function findTrailingAskQuestionWithBoundary(
       };
     }
     if (!isUserVisible(event)) continue;
+    if (event.type === 'user.message' && !isHumanUserMessage(event)) continue;
     if (event.type === 'assistant.text') {
       if (typeof event.ts !== 'number' || !Number.isFinite(event.ts)) return { question: null, stopIndex: i };
       trailingAssistantTextTs.push(event.ts);
@@ -152,11 +160,11 @@ function readToolResultAnswerText(payload: Record<string, unknown> | undefined):
  *
  * Precedence:
  * 1. Local just-submitted answer in this ChatView instance (`submittedAskAnswers`).
- * 2. Explicit `user.message` whose `payload.askToolUseId` matches `toolUseId`.
+ * 2. Explicit human `user.message` whose `payload.askToolUseId` matches `toolUseId`.
  * 3. For raw `tool.call`, matching `tool.result` output (or pre-merged output).
- * 4. Immediate unattributed visible `user.message`, stopping at any visible
- *    `assistant.text`, any subsequent ask (including empty payloads), or any
- *    `user.message` bound to another `askToolUseId`.
+ * 4. Immediate unattributed visible human `user.message`, stopping at any visible
+ *    `assistant.text`, any subsequent ask (including empty payloads), or a
+ *    human `user.message` bound to another `askToolUseId`.
  */
 export function resolveAskQuestionAnswerMap(
   events: readonly MinimalEvent[],
@@ -180,7 +188,9 @@ export function resolveAskQuestionAnswerMap(
       for (let j = i + 1; j < events.length; j++) {
         const next = events[j];
         if (next.hidden) continue;
-        if (next.type === 'user.message' && readUserMessageAskToolUseId(next.payload) === toolUseId) {
+        if (next.type === 'user.message'
+          && readUserMessageAskToolUseId(next.payload) === toolUseId
+          && isHumanUserMessage(next)) {
           const text = String(next.payload?.text ?? '').trim();
           if (text) {
             explicitReply = text;
@@ -212,7 +222,7 @@ export function resolveAskQuestionAnswerMap(
           break;
         }
       }
-      if (next.type === 'user.message' && isUserVisible(next)) {
+      if (isHumanUserMessage(next) && isUserVisible(next)) {
         const msgToolUseId = readUserMessageAskToolUseId(next.payload);
         if (msgToolUseId) break;
         const text = String(next.payload?.text ?? '').trim();

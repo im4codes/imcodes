@@ -8,6 +8,7 @@ import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
+import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { clearAllSupervisionTaskConsoleCaches } from '../src/supervision-task-console-cache.js';
 import { SUPERVISION_TASK_CONSOLE_PREFERENCES_STORAGE_KEY } from '../src/supervision-task-console-preferences.js';
 import {
@@ -6974,8 +6975,22 @@ describe('App shell', () => {
       expect(screen.queryByText('ask-question-dialog')).toBeNull();
     }, 20_000);
 
-    it("closes this device's card when the answer's timeline echo names the question (answered elsewhere)", async () => {
+    it("closes this device's card only when a human answer's timeline echo names the question", async () => {
       const ws = await openQuestion('toolu_elsewhere');
+
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-agent-message',
+            ts: Date.now(),
+            sessionId: 'deck_alpha_brain',
+            type: 'user.message',
+            payload: { text: 'Agent update', askToolUseId: 'toolu_elsewhere', messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT },
+          },
+        });
+      });
+      expect(screen.queryByText('ask-question-dialog')).toBeTruthy();
 
       await act(async () => {
         ws.emit({

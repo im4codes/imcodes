@@ -266,7 +266,7 @@ import { getPendingQuestionKey, hasPendingQuestionIdentity, shouldDismissPending
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
 import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
-import type { TrailingAskQuestion } from './find-pending-question.js';
+import { isHumanUserMessage, type TrailingAskQuestion } from './find-pending-question.js';
 import { ServerContextMenu, DeleteServerDialog } from './components/ServerContextMenu.js';
 import { RepoPage, type RepoPageTabKey } from './pages/RepoPage.js';
 import { buildRepoCallbackTargetOptions, resolveFloatingRepoPanelScope } from './repo-callback-prefs.js';
@@ -7746,7 +7746,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // The echo of an answer names the question it settled: close this
         // device's copy of the card (answered from another tab/device).
         const answeredId = msg.event.payload.askToolUseId;
-        if (typeof answeredId === 'string' && msg.event.sessionId) {
+        if (typeof answeredId === 'string' && msg.event.sessionId && isHumanUserMessage(msg.event)) {
           dismissPendingQuestionCard(msg.event.sessionId, answeredId);
         }
       }
