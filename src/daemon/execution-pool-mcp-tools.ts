@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import type { SupervisorDefaultsMutation } from './supervisor-defaults-cache.js';
+import { SupervisorDefaultsAuthorityError, type SupervisorDefaultsMutation } from './supervisor-defaults-cache.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import { HookAuthorityUnavailableError } from './hook-port.js';
 import { HookRateLimitError } from './shared-machine-authority.js';
@@ -236,7 +236,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     return { probe, knowledge };
   };
 
-  const classifyDaemonRpcError = (err: unknown): {
+  const classifyExecutionPoolError = (err: unknown): {
     kind: 'legacy_404' | 'unreachable_or_timeout' | 'auth_refusal' | 'other';
     message: string;
   } => {
@@ -251,6 +251,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       || statusCode === 403
       || statusCode === 409
       || statusCode === 429
+      || err instanceof SupervisorDefaultsAuthorityError
       || err instanceof HookRateLimitError
       || message === DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR
       || message.startsWith(HOOK_SESSION_CREDENTIAL_ERROR)
@@ -278,7 +279,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     try {
       return await deps.invokeDaemonTool(EXECUTION_POOL_MCP_TOOLS.GET, {});
     } catch (err) {
-      const classified = classifyDaemonRpcError(err);
+      const classified = classifyExecutionPoolError(err);
       if (classified.kind === 'legacy_404' || classified.kind === 'unreachable_or_timeout') {
         return localFallback();
       }
@@ -297,7 +298,7 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     try {
       return await deps.invokeDaemonTool(EXECUTION_POOL_MCP_TOOLS.SET, input);
     } catch (err) {
-      const classified = classifyDaemonRpcError(err);
+      const classified = classifyExecutionPoolError(err);
       if (classified.kind === 'legacy_404') {
         return localFallback();
       }
@@ -310,6 +311,16 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
           MCP_ERROR_REASONS.INTERNAL_ERROR,
         );
       }
+      throw err;
+    }
+  };
+
+  const withLocalAuthorityHandling = async (run: () => Promise<ToolResult>): Promise<ToolResult> => {
+    try {
+      return await run();
+    } catch (err) {
+      const classified = classifyExecutionPoolError(err);
+      if (classified.kind === 'auth_refusal') return error(classified.message, MCP_ERROR_REASONS.SCOPE_FORBIDDEN);
       throw err;
     }
   };
@@ -332,13 +343,6 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
     const parsed = validateExecutionPoolMcpPatch(input);
     if ('error' in parsed) return error(parsed.error);
 
-    let updatedKnowledgeCount: number | undefined;
-    let latestKnowledge: LearnedModelTierRecord[] | undefined;
-    if (parsed.learnedModelTiers && parsed.learnedModelTiers.length > 0) {
-      latestKnowledge = await Promise.resolve(saveKnowledge(parsed.learnedModelTiers));
-      updatedKnowledgeCount = parsed.learnedModelTiers.length;
-    }
-
     const hasPoolOrPolicyChange = parsed.entries !== undefined
       || parsed.primaryEntries !== undefined
       || parsed.economyEntries !== undefined
@@ -357,6 +361,8 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       targetDefaults = await getDefaults(caller);
     }
 
+    const learnedTiers = parsed.learnedModelTiers ?? [];
+    const latestKnowledge = learnedTiers.length > 0 ? await saveKnowledge(learnedTiers) : undefined;
     const [probe, loadedKnowledge] = await Promise.all([
       Promise.resolve(probeSdks(caller)).catch(() => null),
       latestKnowledge ? Promise.resolve(latestKnowledge) : Promise.resolve(loadKnowledge()).catch(() => [] as LearnedModelTierRecord[]),
@@ -365,13 +371,13 @@ export function createExecutionPoolMcpToolHandlers(caller: McpRuntimeCaller, dep
       targetDefaults,
       probe,
       loadedKnowledge,
-      updatedKnowledgeCount !== undefined ? { learnedModelsUpdated: updatedKnowledgeCount } : undefined,
+      latestKnowledge !== undefined ? { learnedModelsUpdated: learnedTiers.length } : undefined,
     );
   };
 
   return {
-    [EXECUTION_POOL_MCP_TOOLS.GET]: () => invokeGetThroughDaemon(localGet),
-    [EXECUTION_POOL_MCP_TOOLS.SET]: (input) => invokeSetThroughDaemon(input, () => localSet(input)),
+    [EXECUTION_POOL_MCP_TOOLS.GET]: () => invokeGetThroughDaemon(() => withLocalAuthorityHandling(localGet)),
+    [EXECUTION_POOL_MCP_TOOLS.SET]: (input) => invokeSetThroughDaemon(input, () => withLocalAuthorityHandling(() => localSet(input))),
   };
 }
 

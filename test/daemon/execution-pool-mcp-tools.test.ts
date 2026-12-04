@@ -13,6 +13,7 @@ import {
   __resetSupervisorDefaultsCacheForTests,
   __setCachedSupervisorDefaultsForTests,
   getCachedSupervisorDefaults,
+  SupervisorDefaultsAuthorityError,
 } from '../../src/daemon/supervisor-defaults-cache.js';
 import { configuredPools } from '../../src/daemon/supervision-auto-provision.js';
 import { loadModelTierKnowledge, upsertModelTierKnowledge } from '../../src/daemon/model-tier-knowledge.js';
@@ -22,6 +23,9 @@ import { buildSupervisionExecutionCapabilityId } from '../../shared/supervision-
 import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
 import { IMCODES_RUNTIME_EPOCH_ENV, IMCODES_SESSION_INSTANCE_ID_ENV } from '../../shared/session-resource-lifecycle.js';
 import { HookAuthorityUnavailableError } from '../../src/daemon/hook-port.js';
+import { bindProcessSharedMachineActivity, clearProcessSharedMachineAuthoritiesForTests } from '../../src/daemon/shared-machine-authority-context.js';
+import { SHARED_MACHINE_ACTIVITY_KIND, SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 
 const tmpKnowledgeDirs: string[] = [];
 function makeKnowledgeFile(): string {
@@ -47,6 +51,20 @@ describe('execution pool MCP tools', () => {
   it('gets the configured pool and preserves explicit role', async () => {
     const handlers = createExecutionPoolMcpToolHandlers(caller, { getDefaults: defaults, isProjectBrain: () => true });
     await expect(handlers.execution_pool_get()).resolves.toMatchObject({ status: 'ok', configured: true, entries: [{ role: 'executor', enabled: true }], autoPairingEnabled: true });
+  });
+
+  it('refuses local GET and SET when authority cannot be resolved, including learning-only edits', async () => {
+    const reject = async () => { throw new SupervisorDefaultsAuthorityError('authority lookup failed'); };
+    const saveKnowledge = vi.fn();
+    const handlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: reject, setDefaults: reject, saveKnowledge, isProjectBrain: () => true,
+    });
+    const forbidden = { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN };
+    const learnedModelTiers = [{ provider: 'codex-sdk', model: 'test-model', tier: 'secondary' }];
+    await expect(handlers.execution_pool_get()).resolves.toMatchObject(forbidden);
+    await expect(handlers.execution_pool_set({ learnedModelTiers })).resolves.toMatchObject(forbidden);
+    await expect(handlers.execution_pool_set({ learnedModelTiers, concurrencyCap: 2 })).resolves.toMatchObject(forbidden);
+    expect(saveKnowledge).not.toHaveBeenCalled();
   });
   it('sets entries and policy through the Brain-only gate', async () => {
     let saved = defaults();
@@ -284,7 +302,7 @@ describe('execution pool MCP tools', () => {
     })).resolves.toMatchObject({ status: 'error', reason: 'validation_failed' });
   });
 
-  it('publishes execution_pool_set from stdio MCP through daemon hook RPC so configuredPools sees it immediately without waiting for WS notification', async () => {
+  it.each(['daemon RPC', 'legacy stdio fallback'])('reads and saves a shared host pool with live owner authority through %s', async (path) => {
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-pool-rpc-'));
     tmpKnowledgeDirs.push(dir);
     const rpcSessionName = 'deck_brain_rpc_test';
@@ -307,6 +325,12 @@ describe('execution pool MCP tools', () => {
     const persistedBrain = getSession(rpcSessionName)!;
     const sessionInstanceId = persistedBrain.sessionInstanceId ?? 'inst-rpc-1';
     const runtimeEpoch = persistedBrain.runtimeEpoch ?? 'epoch-rpc-1';
+    const identity = { sessionInstanceId, runtimeEpoch };
+    const ownerAuthority = 'test-owner-authority';
+    bindProcessSharedMachineActivity(rpcSessionName, identity, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER,
+      authority: ownerAuthority,
+    });
     __resetSupervisorDefaultsCacheForTests();
     const initialUnconfigured = normalizeSupervisorDefaultConfig({
       backend: 'claude-code-sdk',
@@ -325,8 +349,13 @@ describe('execution pool MCP tools', () => {
       serverId: 's',
       token: 'tok-test',
     } as any);
-    vi.stubGlobal('fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+    let rejectWrite = false;
+    const fetchDefaults = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (new Headers(init?.headers).get(SHARED_MACHINE_AUTHORITY_HEADER) !== ownerAuthority) {
+        return Response.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, { status: 403 });
+      }
       if ((init?.method ?? 'GET') === 'PUT') {
+        if (rejectWrite) return Response.json({ error: 'forbidden' }, { status: 403 });
         const body = JSON.parse(String(init?.body ?? '{}')) as { defaults?: Record<string, unknown> };
         if (body.defaults) remoteDefaults = body.defaults;
       }
@@ -335,6 +364,7 @@ describe('execution pool MCP tools', () => {
         headers: { 'Content-Type': 'application/json' },
       });
     });
+    vi.stubGlobal('fetch', fetchDefaults);
 
     const started = await startHookServer(vi.fn(), {
       authorityHome: dir,
@@ -371,6 +401,11 @@ describe('execution pool MCP tools', () => {
         resolveHookAuthority: async () => ({ ok: true, port: started.port, source: 'test' } as any),
       },
     );
+    if (path === 'legacy stdio fallback') {
+      mergedDeps.invokeDaemonExecutionPoolTool = async () => {
+        throw Object.assign(new Error('legacy hook status 404'), { statusCode: 404 });
+      };
+    }
     const server = createMemoryMcpServer(rpcCaller, mergedDeps, {}, { isProjectBrain: () => true }, { toolCatalogMode: 'static_full' });
     const client = new Client({ name: 'pool-rpc-test', version: '1' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -411,10 +446,41 @@ describe('execution pool MCP tools', () => {
         { agentType: 'codex-sdk', model: 'gpt-6.2-sol', role: 'auditor' },
       ]);
       expect(getCachedSupervisorDefaults()?.executionPools.state).toBe('configured');
+
+      const read = () => client.callTool({ name: 'execution_pool_get', arguments: {} });
+      const setCap = () => client.callTool({ name: 'execution_pool_set', arguments: { concurrencyCap: 6 } });
+      await expect(read()).resolves.toMatchObject({ structuredContent: { status: 'ok', configured: true } });
+      expect(fetchDefaults.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'PUT', 'GET']);
+
+      const forbidden = { structuredContent: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } };
+      rejectWrite = true;
+      await expect(setCap()).resolves.toMatchObject(forbidden);
+      expect(fetchDefaults.mock.calls.at(-1)?.[1]?.method).toBe('PUT');
+      rejectWrite = false;
+
+      clearProcessSharedMachineAuthoritiesForTests();
+      // A missing owner token is refused by the shared host despite the warm cache.
+      await expect(read()).resolves.toMatchObject(forbidden);
+      await expect(setCap()).resolves.toMatchObject(forbidden);
+      expect(fetchDefaults.mock.calls.at(-1)?.[1]?.method).toBe('GET');
+
+      bindProcessSharedMachineActivity(rpcSessionName, identity, {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: 'participant', authority: 'test-participant-authority',
+      });
+      const beforeParticipantRequests = fetchDefaults.mock.calls.length;
+      await expect(read()).resolves.toMatchObject(forbidden);
+      await expect(setCap()).resolves.toMatchObject(forbidden);
+      bindProcessSharedMachineActivity(rpcSessionName, identity, {
+        kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: ownerAuthority,
+      });
+      await expect(read()).resolves.toMatchObject(forbidden);
+      await expect(setCap()).resolves.toMatchObject(forbidden);
+      expect(fetchDefaults).toHaveBeenCalledTimes(beforeParticipantRequests);
     } finally {
       await client.close();
       await new Promise<void>((resolveClose) => started.server.close(() => resolveClose()));
       removeSession(rpcSessionName);
+      clearProcessSharedMachineAuthoritiesForTests();
       __resetSupervisorDefaultsCacheForTests();
       vi.unstubAllGlobals();
       vi.restoreAllMocks();

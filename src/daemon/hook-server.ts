@@ -1193,12 +1193,13 @@ async function invokeDaemonExecutionPoolMcpTool(
     import('./sdk-execution-pool-probe.js'),
   ]);
   const supervisionDeps = createSupervisionMcpToolDeps();
+  const defaultsOptions = { loadSharedMachineAuthority: createDaemonSessionSharedMachineAuthorityLoader(caller) };
   const handlers = createExecutionPoolMcpToolHandlers(caller, {
     getDefaults: async () => {
-      await refreshSupervisorDefaultsCache();
+      await refreshSupervisorDefaultsCache(defaultsOptions);
       return getCachedSupervisorDefaults();
     },
-    setDefaults: (_runtimeCaller, mutate) => updateSupervisorDefaultsCache(mutate),
+    setDefaults: (_runtimeCaller, mutate) => updateSupervisorDefaultsCache(mutate, defaultsOptions),
     isProjectBrain: supervisionDeps.isProjectBrain,
     probeSdks: (runtimeCaller) => probeExecutionPoolSdks({ callerSessionName: runtimeCaller.sessionName ?? undefined }),
   });

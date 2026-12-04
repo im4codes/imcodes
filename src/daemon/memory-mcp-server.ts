@@ -522,15 +522,16 @@ export function createMemoryMcpServer(
     || executionPoolToolDeps.loadKnowledge
     || executionPoolToolDeps.saveKnowledge,
   );
+  const defaultsOptions = { loadSharedMachineAuthority: toolDeps.cronOptions?.loadSharedMachineAuthority };
   for (const [name, tool] of registerExecutionPoolMcpTools(server, caller, {
     ...(toolDeps.invokeDaemonExecutionPoolTool && !hasCustomExecutionPoolPersistence
       ? { invokeDaemonTool: toolDeps.invokeDaemonExecutionPoolTool }
       : {}),
     getDefaults: executionPoolToolDeps.getDefaults ?? (async () => {
-      await refreshSupervisorDefaultsCache();
+      await refreshSupervisorDefaultsCache(defaultsOptions);
       return getCachedSupervisorDefaults();
     }),
-    setDefaults: executionPoolToolDeps.setDefaults ?? ((_runtimeCaller, mutate) => updateSupervisorDefaultsCache(mutate)),
+    setDefaults: executionPoolToolDeps.setDefaults ?? ((_runtimeCaller, mutate) => updateSupervisorDefaultsCache(mutate, defaultsOptions)),
     isProjectBrain: executionPoolToolDeps.isProjectBrain ?? supervisionToolDeps.isProjectBrain,
     participantTurnRequired: toolDeps.participantTurnRequired,
     probeSdks: executionPoolToolDeps.probeSdks ?? (async (runtimeCaller) => {
