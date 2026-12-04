@@ -1179,6 +1179,10 @@ describe('styles.css regression contracts', () => {
     const serverItemRule = css.match(/\.mobile-server-menu-server\s*\{[^}]*\}/);
     expect(serverItemRule).not.toBeNull();
     expect(serverItemRule![0]).toMatch(/grid-column:\s*auto/);
+    expect(serverItemRule![0]).toMatch(/box-sizing:\s*border-box/);
+    expect(serverItemRule![0]).toMatch(/border-right:\s*1px solid rgba\(148,\s*163,\s*184,\s*0\.18\)/);
+    const rightmostColumnRule = css.match(/\.mobile-server-menu-server:nth-of-type\(3n\)\s*\{[^}]*\}/);
+    expect(rightmostColumnRule?.[0]).toMatch(/border-right-color:\s*transparent/);
 
     const sharedEntriesRule = css.match(/\.mobile-server-menu-shared\s*\{[^}]*\}/);
     expect(sharedEntriesRule).not.toBeNull();

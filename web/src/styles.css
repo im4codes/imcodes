@@ -6049,7 +6049,8 @@ html.native-ios-mac .chat-dl-btn {
 .mobile-server-menu-body::-webkit-scrollbar-thumb { background: rgba(125, 211, 252, 0.28); border-radius: 999px; }
 .mobile-server-menu-item { display: flex; align-items: center; gap: 7px; grid-column: 1 / -1; width: 100%; min-width: 0; padding: 10px 14px; background: none; border: none; color: #cbd5e1; font-size: 13px; font-family: inherit; text-align: left; cursor: pointer; }
 .mobile-server-menu-folded { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.mobile-server-menu-server { position: relative; grid-column: auto; box-sizing: border-box; height: 35px; padding: 0 6px; border-top: 1px solid rgba(148, 163, 184, 0.18); }
+.mobile-server-menu-server { position: relative; grid-column: auto; box-sizing: border-box; height: 35px; padding: 0 6px; border-top: 1px solid rgba(148, 163, 184, 0.18); border-right: 1px solid rgba(148, 163, 184, 0.18); }
+.mobile-server-menu-server:nth-of-type(3n) { border-right-color: transparent; }
 .mobile-server-menu-name { min-width: 0; flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 15px; }
 .mobile-server-menu-badges { top: -5px; left: 6px; height: 10px; padding: 0 2px; border-radius: 3px; background: #1e293b; }
 .mobile-server-menu-badges-right { left: auto; right: 6px; }
