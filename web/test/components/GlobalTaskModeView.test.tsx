@@ -8,7 +8,12 @@ import {
   type GlobalTaskServerFrame,
 } from '@shared/global-task-mode.js';
 import { configure as configureApi, configureApiKey, clearApiKey } from '../../src/api.js';
-import { clearGlobalTaskModeSessionState, GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY } from '../../src/global-task-mode-store.js';
+import {
+  clearGlobalTaskModeSessionState,
+  globalTaskModeStore,
+  GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY,
+  GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY,
+} from '../../src/global-task-mode-store.js';
 import en from '../../src/i18n/locales/en.json';
 import es from '../../src/i18n/locales/es.json';
 import ja from '../../src/i18n/locales/ja.json';
@@ -702,53 +707,125 @@ describe('GlobalTaskModeView', () => {
     }
   });
 
-  it('renders a scrollable 2/3-column grid server filter menu for 24+ servers with truncation, click-outside containment, and empty state', async () => {
-    const servers = Array.from({ length: 24 }, (_, idx) => ({
+  it('lists only devices and device groups, including 28 devices and repeated conversations on one device', async () => {
+    const servers = Array.from({ length: 28 }, (_, idx) => ({
       id: `srv-${idx + 1}`,
       name: idx === 0 ? '1d5c5b1f8ce8-very-long-server-name' : `Node-${idx + 1}`,
       online: idx % 2 === 0,
+      ...(idx < 2 ? { groupId: 'grp-ops', groupName: 'Operations' } : {}),
     }));
 
     const { ws } = await mountWithSnapshot();
 
-    await act(async () => {
+    const publishSnapshot = (ts: number) => act(async () => {
       ws.simulateMessage({
         type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
-        ts: 11_000,
+        ts,
         servers,
-        brains: [],
+        brains: [
+          ...Array.from({ length: 16 }, (_, index) => ({
+            serverId: servers[0]!.id,
+            serverName: servers[0]!.name,
+            serverOnline: true,
+            sessionName: `deck_ops_${index}`,
+            projectName: 'operations',
+            label: 'Operations Task',
+            state: 'idle',
+            agentType: 'claude-code',
+          })),
+          {
+            serverId: servers[0]!.id,
+            serverName: servers[0]!.name,
+            serverOnline: true,
+            sessionName: 'deck_sub_ops_worker',
+            projectName: 'operations',
+            label: 'Operations Worker',
+            state: 'idle',
+            agentType: 'claude-code',
+          },
+          {
+            serverId: servers[27]!.id,
+            serverName: servers[27]!.name,
+            serverOnline: true,
+            sessionName: 'deck_other_brain',
+            projectName: 'other',
+            label: 'Other conversation',
+            state: 'idle',
+            agentType: 'claude-code',
+          },
+        ],
         tasks: [],
         mutedServerIds: [],
       });
     });
+    await publishSnapshot(11_000);
 
     const filterBtn = screen.getByTestId('task-mode-server-filter-btn');
-    expect(filterBtn.textContent).toContain('24/24');
+    expect(filterBtn.textContent).toContain('28/28');
     fireEvent.click(filterBtn);
 
     const menu = screen.getByTestId('task-mode-server-filter-menu');
     const list = screen.getByTestId('task-mode-server-filter-list');
-    expect(menu.contains(list)).toBe(true);
-    expect(list.querySelectorAll('.global-task-server-filter-item')).toHaveLength(24);
-    const longNameEl = list.querySelector('.global-task-server-filter-name');
-    expect(longNameEl?.getAttribute('title')).toBe('1d5c5b1f8ce8-very-long-server-name');
+    const scroll = menu.querySelector('.global-task-filter-scroll');
+    expect(list.parentElement).toBe(scroll);
+    expect(list.querySelectorAll('input[type="checkbox"]')).toHaveLength(28);
+    const groups = screen.getByTestId('task-mode-group-filter-list');
+    expect(scroll?.contains(groups)).toBe(true);
+    expect(groups.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
+    expect(menu.querySelectorAll('input[type="checkbox"]')).toHaveLength(29);
+    expect(screen.queryByTestId('task-mode-project-filter-list')).toBeNull();
+    expect(screen.queryByTestId(/^task-mode-project-toggle-/)).toBeNull();
+    expect(list.querySelector('.global-task-server-filter-name')?.getAttribute('title'))
+      .toBe('1d5c5b1f8ce8-very-long-server-name (Operations)');
+
+    const expand = screen.getByTestId('task-mode-server-expand-srv-1');
+    expect(expand.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(expand);
+    expect(expand.getAttribute('aria-expanded')).toBe('true');
+    const conversations = screen.getByTestId('task-mode-server-projects-srv-1');
+    expect(conversations.parentElement).toBe(list);
+    expect(conversations.querySelectorAll('input[type="checkbox"]:checked')).toHaveLength(16);
+    expect(conversations.querySelectorAll('.global-task-server-filter-session-name')).toHaveLength(16);
+    expect(conversations.textContent).toContain('(deck_ops_0)');
+    expect(conversations.textContent).toContain('(deck_ops_15)');
+    expect(conversations.textContent).not.toContain('Operations Worker');
+    expect(screen.queryByTestId('task-mode-server-projects-srv-28')).toBeNull();
+    expect(screen.queryByTestId('task-mode-project-toggle-srv-28-deck_other_brain')).toBeNull();
+
+    fireEvent.click(expand);
+    expect(expand.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('task-mode-server-projects-srv-1')).toBeNull();
 
     // Clicking inside scrollable list does NOT trigger click-outside close
     fireEvent.pointerDown(list);
     expect(screen.queryByTestId('task-mode-server-filter-menu')).not.toBeNull();
 
-    // Toggling the 24th server updates active count & stays open
-    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-24'));
-    expect(filterBtn.textContent).toContain('23/24');
+    // Toggling the last server updates the active count and keeps the menu open.
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-28'));
+    expect(filterBtn.textContent).toContain('27/28');
+    expect(screen.queryByTestId('task-mode-server-expand-srv-28')).toBeNull();
     expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
       type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
-      mutedServerIds: ['srv-24'],
+      mutedServerIds: ['srv-28'],
     });
     expect(screen.queryByTestId('task-mode-server-filter-menu')).not.toBeNull();
 
-    // Pointer down outside closes the menu
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-28'));
+    await publishSnapshot(11_001);
+    const lastServerExpand = screen.getByTestId('task-mode-server-expand-srv-28');
+    expect(lastServerExpand.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(lastServerExpand);
+    expect((screen.getByTestId('task-mode-project-toggle-srv-28-deck_other_brain') as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(lastServerExpand);
+
+    // Reopening starts with the conversation drawers collapsed again.
+    fireEvent.click(expand);
     fireEvent.pointerDown(document.body);
     expect(screen.queryByTestId('task-mode-server-filter-menu')).toBeNull();
+    fireEvent.click(filterBtn);
+    expect(screen.getByTestId('task-mode-server-expand-srv-1').getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('task-mode-server-projects-srv-1')).toBeNull();
+    fireEvent.click(filterBtn);
 
     // Empty server list renders empty placeholder without list grid collapse
     await act(async () => {
@@ -764,15 +841,36 @@ describe('GlobalTaskModeView', () => {
     fireEvent.click(filterBtn);
     expect(screen.getByTestId('task-mode-server-filter-menu').textContent).toContain('No servers');
     expect(screen.queryByTestId('task-mode-server-filter-list')).toBeNull();
+    expect(screen.queryByTestId('task-mode-group-filter-list')).toBeNull();
+  });
 
-    // CSS contract: scrollable list with touch containment, 3-col desktop / 2-col mobile grid, ellipsis truncation
-    const { readFileSync } = await import('node:fs');
-    const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
-    expect(css).toMatch(/\.global-task-server-filter-menu\s*\{[^}]*max-height:[^}]*overflow:\s*hidden;/s);
-    expect(css).toMatch(/\.global-task-server-filter-list\s*\{[^}]*overflow-y:\s*auto;[^}]*overscroll-behavior:\s*contain;[^}]*touch-action:\s*pan-y;[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/s);
-    expect(css).toMatch(/@media\s*\(max-width:\s*640px\)\s*\{[^}]*\.global-task-server-filter-menu\s*\{[^}]*position:\s*fixed;[^}]*left:\s*10px;[^}]*right:\s*10px;[^}]*\}\s*\.global-task-server-filter-list\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/s);
-    expect(css).toMatch(/\.global-task-server-filter-name\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s);
+  it('reads saved conversation filters in the server drawer and saves an explicit recheck', async () => {
+    const projectKey = 'srv-1\u0000deck_imcodes_brain';
+    globalTaskModeStore.setMutedServerIds(['srv-2']);
+    globalTaskModeStore.setMutedProjectKeys([projectKey]);
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)).toBe(JSON.stringify([projectKey]));
+
+    const { ws } = await mountWithSnapshot();
+    expect(globalTaskModeStore.getState().mutedProjectKeys).toEqual([projectKey]);
+    expect(screen.queryByTestId('task-mode-card-tsk_pair_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_no_checklist')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    expect(screen.queryByTestId('task-mode-server-expand-srv-2')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-mode-server-expand-srv-1'));
+    const checkbox = screen.getByTestId('task-mode-project-toggle-srv-1-deck_imcodes_brain') as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+    expect(globalTaskModeStore.getState().mutedProjectKeys).toEqual([]);
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)).toBe('[]');
+    expect(globalTaskModeStore.getState().mutedServerIds).toEqual(['srv-2']);
+    expect(ws.sent.map((raw) => JSON.parse(raw))
+      .filter((frame) => frame.type === GLOBAL_TASK_MODE_MSG.SET_FILTER).at(-1)).toEqual({
+      type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+      mutedServerIds: ['srv-2'],
+      mutedProjectKeys: [],
+    });
   });
 
   it('prevents body horizontal scroll, packs mobile topbar into 2 rows with dot-only sync indicator, and renders compact 2-row quick-dispatch grid with + button', async () => {
@@ -4174,7 +4272,7 @@ describe('GlobalTaskModeView', () => {
     expect(screen.queryByTestId('task-mode-scheduling-tsk_dep_needs_input')).toBeNull();
   });
 
-  it('renders shared server/project/group filters, persists hidden projects, and enforces viewer read-only vs participant vs owner controls', async () => {
+  it('renders device and group filters with optional conversation drawers and enforces shared roles', async () => {
     const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
     const onJumpToSession = vi.fn();
 
@@ -4310,9 +4408,12 @@ describe('GlobalTaskModeView', () => {
     expect(screen.queryByTestId('task-mode-ctx-done-tsk_part_1')).toBeNull();
     expect(screen.getByTestId('task-mode-ctx-reply-tsk_part_1')).toBeTruthy();
 
-    // Filter menu exposes Server, Group, and Project toggles; unchecking a project hides its tasks while keeping checkbox toggleable
+    // The participant's conversation is selectable only after expanding its device.
     fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
     expect(screen.getByTestId('task-mode-group-toggle-grp-ops')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-project-filter-list')).toBeNull();
+    expect(screen.queryByTestId(/^task-mode-project-toggle-/)).toBeNull();
+    fireEvent.click(screen.getByTestId('task-mode-server-expand-srv-part'));
     const projToggle = screen.getByTestId('task-mode-project-toggle-srv-part-deck_proj_part_brain') as HTMLInputElement;
     expect(projToggle.checked).toBe(true);
     fireEvent.click(projToggle);
@@ -4320,9 +4421,19 @@ describe('GlobalTaskModeView', () => {
     expect(screen.queryByTestId('task-mode-card-tsk_part_1')).toBeNull();
     expect(screen.getByTestId('task-mode-card-tsk_viewer_1')).toBeTruthy();
 
-    // Re-checking project restores task immediately
-    fireEvent.click(screen.getByTestId('task-mode-project-toggle-srv-part-deck_proj_part_brain'));
+    fireEvent.click(projToggle);
     expect(screen.getByTestId('task-mode-card-tsk_part_1')).toBeTruthy();
+
+    // Muting the viewer's device sends a server filter without changing participant permissions.
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-view'));
+    expect(ws.sent.map((raw) => JSON.parse(raw))).toContainEqual({
+      type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+      mutedServerIds: ['srv-view'],
+    });
+    expect(screen.queryByTestId('task-mode-card-tsk_viewer_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-server-expand-srv-view')).toBeNull();
+    expect(screen.getByTestId('task-mode-reply-tsk_part_1')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-view'));
 
     // Pure viewer-only state hides + Add / Dispatch button completely
     await act(async () => {
@@ -4472,14 +4583,21 @@ describe('GlobalTaskModeView', () => {
 
     // P0-5: Muting viewer project sends mutedProjectKeys via WS SET_FILTER while keeping server-backed stats intact
     fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
-    fireEvent.click(screen.getByTestId('task-mode-project-toggle-srv-mixed-deck_view_brain'));
+    const expand = screen.getByTestId('task-mode-server-expand-srv-mixed');
+    expect(screen.queryByTestId(/^task-mode-project-toggle-/)).toBeNull();
+    fireEvent.click(expand);
+    const viewerToggle = screen.getByTestId('task-mode-project-toggle-srv-mixed-deck_view_brain');
+    expect(viewerToggle.closest('label')?.textContent).toContain('Read-only');
+    fireEvent.click(viewerToggle);
     const lastSetFilter = ws.sent
       .map((raw) => JSON.parse(raw) as { type: string; mutedProjectKeys?: string[] })
       .reverse()
       .find((msg) => msg.type === GLOBAL_TASK_MODE_MSG.SET_FILTER);
-    expect(lastSetFilter?.mutedProjectKeys).toEqual(['srv-mixed\u0000deck_view_brain']);
+    expect(lastSetFilter).toMatchObject({ mutedServerIds: [], mutedProjectKeys: ['srv-mixed\u0000deck_view_brain'] });
     expect(screen.getByTestId('task-mode-stat-h24').textContent).toContain('3');
     expect(screen.getByTestId('task-mode-stat-m1').textContent).toContain('12');
+    fireEvent.click(expand);
+    expect(screen.queryByTestId('task-mode-server-projects-srv-mixed')).toBeNull();
     fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
 
     // P0-3: Server with serverRole=viewer but participant Brain stays selectable in Add/Dispatch modal, exposing ONLY deck_part_brain

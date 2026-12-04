@@ -6282,7 +6282,7 @@
     "audit_label_tradeoffs": "Compromisos",
     "audit_label_raw_notice": "Texto completo",
     "group_filter_heading": "Grupos",
-    "project_filter_heading": "Proyectos visibles",
+    "server_filter_conversations": "Conversaciones en {{server}}",
     "scope_shared_server": "Compartido",
     "scope_shared_project": "Proyecto compartido",
     "role_participant": "Participante",

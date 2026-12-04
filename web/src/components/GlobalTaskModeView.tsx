@@ -1,5 +1,7 @@
+import { Fragment } from 'preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import { isSubSessionRecord } from '@shared/agent-types.js';
 import {
   computeGlobalTaskCompletionStats,
   isGlobalTaskServerSessionScoped,
@@ -473,6 +475,7 @@ export function GlobalTaskModeView({
   const [finishedExpanded, setFinishedExpanded] = useState(true);
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<Set<string>>(() => new Set());
   const [serverMenuOpen, setServerMenuOpen] = useState(false);
+  const [expandedServerFilterIds, setExpandedServerFilterIds] = useState<Set<string>>(() => new Set());
 
   const [ttsAutoRead, setTtsAutoRead] = useState<boolean>(() => getTtsAutoReadEnabled());
   const [ttsState, setTtsState] = useState<TtsPlaybackState>(() => getTtsState());
@@ -812,6 +815,7 @@ export function GlobalTaskModeView({
   useEffect(() => {
     if (!serverMenuOpen) {
       setServerMenuTop(null);
+      setExpandedServerFilterIds((open) => open.size > 0 ? new Set() : open);
       return;
     }
     const updateMenuTop = () => {
@@ -880,6 +884,18 @@ export function GlobalTaskModeView({
     resolveReadableSessionName([b.label, b.projectName], b.sessionName)
   ), []);
 
+  const brainsByServer = useMemo(() => {
+    const byServer = new Map<string, Array<{ brain: GlobalTaskBrainSummary; label: string }>>();
+    for (const brain of state.brains) {
+      if (isSubSessionRecord({ name: brain.sessionName })) continue;
+      const item = { brain, label: resolveBrainLabel(brain) };
+      const entries = byServer.get(brain.serverId);
+      if (entries) entries.push(item);
+      else byServer.set(brain.serverId, [item]);
+    }
+    return byServer;
+  }, [resolveBrainLabel, state.brains]);
+
   const resolveTaskBrainLabel = useCallback((task: GlobalTaskSummaryRow): string => {
     const liveBrain = brainsByKey.get(brainKey(task.serverId, task.brainSession));
     return resolveReadableSessionName(
@@ -887,20 +903,6 @@ export function GlobalTaskModeView({
       task.brainSession,
     );
   }, [brainsByKey]);
-
-  const visibleFilterProjects = useMemo(() => {
-    const serverRank = new Map<string, number>();
-    sortedServers.forEach((s, idx) => serverRank.set(s.id, idx));
-    return state.brains
-      .filter((b) => !mutedSet.has(b.serverId))
-      .slice()
-      .sort((a, b) => {
-        const ra = serverRank.get(a.serverId) ?? Number.MAX_SAFE_INTEGER;
-        const rb = serverRank.get(b.serverId) ?? Number.MAX_SAFE_INTEGER;
-        if (ra !== rb) return ra - rb;
-        return resolveBrainLabel(a).localeCompare(resolveBrainLabel(b));
-      });
-  }, [mutedSet, resolveBrainLabel, sortedServers, state.brains]);
 
   const sendableBrains = useMemo(
     () => state.brains.filter((b) => canSendWithShareRole(resolveEffectiveShareRole(b.shareRole, serversById.get(b.serverId)?.shareRole))),
@@ -2144,6 +2146,16 @@ export function GlobalTaskModeView({
                     <div class="global-task-server-filter-list" data-testid="task-mode-server-filter-list">
                       {sortedServers.map((server) => {
                         const enabled = !mutedSet.has(server.id);
+                        const conversations = brainsByServer.get(server.id) ?? [];
+                        const canExpand = enabled && conversations.length > 0;
+                        const isExpanded = canExpand && expandedServerFilterIds.has(server.id);
+                        const conversationsId = `task-mode-server-projects-${server.id}`;
+                        const labelCounts = new Map<string, number>();
+                        if (isExpanded) {
+                          for (const { label } of conversations) {
+                            labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+                          }
+                        }
                         const scopeTag = server.shareRole === 'viewer'
                           ? t('taskMode.role_viewer', 'Read-only')
                           : isGlobalTaskServerSessionScoped(server)
@@ -2152,21 +2164,74 @@ export function GlobalTaskModeView({
                               ? t('taskMode.scope_shared_server', 'Shared')
                               : null;
                         return (
-                          <label key={server.id} class="global-task-server-filter-item">
-                            <input
-                              type="checkbox"
-                              checked={enabled}
-                              data-testid={`task-mode-server-toggle-${server.id}`}
-                              onChange={() => globalTaskModeStore.toggleMutedServer(server.id)}
-                            />
-                            <span class={`global-task-dot${server.online ? ' is-online' : ' is-offline'}`} aria-hidden="true" />
-                            <span class="global-task-server-filter-name" title={server.groupName ? `${server.name} (${server.groupName})` : server.name}>
-                              {server.name}
-                            </span>
-                            {scopeTag && (
-                              <span class="global-task-filter-tag">{scopeTag}</span>
+                          <Fragment key={server.id}>
+                            <div class="global-task-server-filter-entry">
+                              <label class="global-task-server-filter-item">
+                                <input
+                                  type="checkbox"
+                                  checked={enabled}
+                                  data-testid={`task-mode-server-toggle-${server.id}`}
+                                  onChange={() => globalTaskModeStore.toggleMutedServer(server.id)}
+                                />
+                                <span class={`global-task-dot${server.online ? ' is-online' : ' is-offline'}`} aria-hidden="true" />
+                                <span class="global-task-server-filter-name" title={server.groupName ? `${server.name} (${server.groupName})` : server.name}>
+                                  {server.name}
+                                </span>
+                                {scopeTag && (
+                                  <span class="global-task-filter-tag">{scopeTag}</span>
+                                )}
+                              </label>
+                              {canExpand && (
+                                <button
+                                  type="button"
+                                  class="global-task-server-filter-expand"
+                                  data-testid={`task-mode-server-expand-${server.id}`}
+                                  aria-label={t('taskMode.server_filter_conversations', { server: server.name })}
+                                  aria-expanded={isExpanded}
+                                  aria-controls={isExpanded ? conversationsId : undefined}
+                                  onClick={() => setExpandedServerFilterIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(server.id)) next.delete(server.id);
+                                    else next.add(server.id);
+                                    return next;
+                                  })}
+                                >
+                                  <span aria-hidden="true">{isExpanded ? '▾' : '▸'}</span>
+                                </button>
+                              )}
+                            </div>
+                            {isExpanded && (
+                              <div
+                                class="global-task-server-filter-list global-task-server-filter-conversations"
+                                id={conversationsId}
+                                data-testid={conversationsId}
+                              >
+                                {conversations.map(({ brain, label }) => {
+                                  const key = brainKey(brain.serverId, brain.sessionName);
+                                  const effectiveRole = resolveEffectiveShareRole(brain.shareRole, server.shareRole);
+                                  return (
+                                    <label key={key} class="global-task-server-filter-item">
+                                      <input
+                                        type="checkbox"
+                                        checked={!mutedProjectSet.has(key)}
+                                        data-testid={`task-mode-project-toggle-${brain.serverId}-${brain.sessionName}`}
+                                        onChange={() => globalTaskModeStore.toggleMutedProject(key)}
+                                      />
+                                      <span class="global-task-server-filter-conversation">
+                                        <span class="global-task-server-filter-name" title={label}>{label}</span>
+                                        {(labelCounts.get(label) ?? 0) > 1 && (
+                                          <span class="global-task-server-filter-session-name">({brain.sessionName})</span>
+                                        )}
+                                      </span>
+                                      {effectiveRole === 'viewer' && (
+                                        <span class="global-task-filter-tag">{t('taskMode.role_viewer', 'Read-only')}</span>
+                                      )}
+                                    </label>
+                                  );
+                                })}
+                              </div>
                             )}
-                          </label>
+                          </Fragment>
                         );
                       })}
                     </div>
@@ -2187,35 +2252,6 @@ export function GlobalTaskModeView({
                                 onChange={() => globalTaskModeStore.toggleMutedGroup(group.id)}
                               />
                               <span class="global-task-server-filter-name" title={group.name}>{group.name}</span>
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {visibleFilterProjects.length > 0 && (
-                    <div class="global-task-filter-section">
-                      <div class="global-task-server-filter-title">{t('taskMode.project_filter_heading', 'Visible projects')}</div>
-                      <div class="global-task-server-filter-list" data-testid="task-mode-project-filter-list">
-                        {visibleFilterProjects.map((brain) => {
-                          const pKey = brainKey(brain.serverId, brain.sessionName);
-                          const enabled = !mutedProjectSet.has(pKey);
-                          const displayLabel = resolveBrainLabel(brain);
-                          const fullLabel = `${brain.serverName} · ${displayLabel}`;
-                          const effectiveRole = resolveEffectiveShareRole(brain.shareRole, serversById.get(brain.serverId)?.shareRole);
-                          return (
-                            <label key={pKey} class="global-task-server-filter-item">
-                              <input
-                                type="checkbox"
-                                checked={enabled}
-                                data-testid={`task-mode-project-toggle-${brain.serverId}-${brain.sessionName}`}
-                                onChange={() => globalTaskModeStore.toggleMutedProject(pKey)}
-                              />
-                              <span class="global-task-server-filter-name" title={fullLabel}>{fullLabel}</span>
-                              {effectiveRole === 'viewer' && (
-                                <span class="global-task-filter-tag">{t('taskMode.role_viewer', 'Read-only')}</span>
-                              )}
                             </label>
                           );
                         })}

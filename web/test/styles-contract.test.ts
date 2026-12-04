@@ -2091,6 +2091,36 @@ describe('styles.css regression contracts', () => {
     expect(mobile350).toMatch(/\.chat-titlebar:has\([^)]*\.task-pair-status-panel\.is-mobile\.is-collapsed\)\s+\.chat-tts-settings-btn\s*\{[^}]*width:\s*15px/);
   });
 
+  it('scrolls the Task Mode filter as one surface and gives each conversation drawer the full server grid width', () => {
+    const topLevelCss = `{\n${cssWithoutComments}\n}`;
+    const menu = extractDirectStyleRule(topLevelCss, /\.global-task-server-filter-menu\s*/) ?? '';
+    expect(menu).toMatch(/max-height:/);
+    expect(menu).toMatch(/overflow:\s*hidden/);
+
+    const scroll = extractDirectStyleRule(topLevelCss, /\.global-task-filter-scroll\s*/) ?? '';
+    expect(scroll).toMatch(/min-height:\s*0/);
+    expect(scroll).toMatch(/overflow-y:\s*auto/);
+    expect(scroll).toMatch(/overscroll-behavior:\s*contain/);
+    expect(scroll).toMatch(/touch-action:\s*pan-y/);
+
+    const grid = extractDirectStyleRule(topLevelCss, /\.global-task-server-filter-list\s*/) ?? '';
+    expect(grid).toMatch(/flex:\s*0\s+0\s+auto/);
+    expect(grid).toMatch(/overflow:\s*visible/);
+    expect(grid).not.toMatch(/flex:\s*1\s+1\s+auto|min-height:\s*0|overflow-y:\s*auto/);
+    expect(grid).toMatch(/grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+    const drawer = extractDirectStyleRule(topLevelCss, /\.global-task-server-filter-conversations\s*/) ?? '';
+    expect(drawer).toMatch(/grid-column:\s*1\s*\/\s*-1/);
+
+    const mobile640 = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobile640).toMatch(/\.global-task-server-filter-menu\s*\{[^}]*position:\s*fixed;[^}]*left:\s*10px;[^}]*right:\s*10px;/);
+    expect(mobile640).toMatch(/\.global-task-server-filter-list\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+
+    const name = extractDirectStyleRule(topLevelCss, /\.global-task-server-filter-name\s*/) ?? '';
+    expect(name).toMatch(/overflow:\s*hidden/);
+    expect(name).toMatch(/text-overflow:\s*ellipsis/);
+    expect(name).toMatch(/white-space:\s*nowrap/);
+  });
+
   it('gives outgoing human user bubbles a distinct soft pale-blue palette separated from assistant/agent/system and failed bubbles', () => {
     const topLevelCss = `{\n${cssWithoutComments}\n}`;
 

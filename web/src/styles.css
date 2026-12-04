@@ -28955,16 +28955,55 @@ html.native-ios-mac .global-task-mode-entry-btn {
 }
 
 .global-task-server-filter-list {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
-  touch-action: pan-y;
+  flex: 0 0 auto;
+  overflow: visible;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px 10px;
   padding-right: 2px;
+}
+
+.global-task-server-filter-entry {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.global-task-server-filter-entry > .global-task-server-filter-item {
+  flex: 1 1 auto;
+}
+
+.global-task-server-filter-expand {
+  flex: 0 0 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.global-task-server-filter-expand:hover {
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.global-task-server-filter-conversations {
+  grid-column: 1 / -1;
+  padding: 4px;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.global-task-server-filter-conversation {
+  display: grid;
+  min-width: 0;
+}
+
+.global-task-server-filter-session-name {
+  font-size: 10px;
+  color: #94a3b8;
+  overflow-wrap: anywhere;
 }
 
 .global-task-server-filter-item {
