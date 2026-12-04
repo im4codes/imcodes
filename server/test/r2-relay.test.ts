@@ -4,6 +4,7 @@ import {
   presignR2,
   presignR2PartUpload,
   signR2Request,
+  r2Request,
   createR2MultipartUpload,
   listR2MultipartParts,
   completeR2MultipartUpload,
@@ -20,6 +21,93 @@ const env = { USE_R2_RELAY: 'true', R2_ACCOUNT_ID: config.accountId, R2_BUCKET: 
 const now = Date.parse('2026-11-13T00:00:00Z');
 const key = `staging/2026-11-12/${'b'.repeat(32)}-hello & 世界.txt`;
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+describe('R2 request retries', () => {
+  it('cancels transient HTTP responses and re-signs each attempt with the current time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now);
+    const first = new Response('bad gateway', { status: 502 });
+    const second = new Response('unavailable', { status: 503 });
+    let attempt = 0;
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => {
+      const response = [first, second][attempt++];
+      vi.setSystemTime(Date.now() + 1000);
+      return response ?? new Response('ok');
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const response = await r2Request(config, 'GET', key);
+    expect(await response.text()).toBe('ok');
+    expect(first.bodyUsed).toBe(true);
+    expect(second.bodyUsed).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    const headers = fetch.mock.calls.map(([, init]) => new Headers(init.headers));
+    expect(headers.map((value) => value.get('x-amz-date'))).toEqual([
+      '20261113T000000Z', '20261113T000001Z', '20261113T000002Z',
+    ]);
+    expect(new Set(headers.map((value) => value.get('authorization'))).size).toBe(3);
+  });
+
+  it.each([408, 425, 429, 500, 504])('retries HTTP %s', async (status) => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status }))
+      .mockResolvedValueOnce(new Response('ok'));
+    vi.stubGlobal('fetch', fetch);
+    const response = await r2Request(config, 'GET', key);
+    expect(await response.text()).toBe('ok');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers from a socket reset and an attempt timeout', async () => {
+    const fetch = vi.fn().mockRejectedValueOnce(new TypeError('fetch failed', { cause: new Error('ECONNRESET') }))
+      .mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'))
+      .mockResolvedValueOnce(new Response('ok'));
+    vi.stubGlobal('fetch', fetch);
+    expect(await (await r2Request(config, 'GET', key)).text()).toBe('ok');
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('reports the final failure after exactly three attempts', async () => {
+    const fetch = vi.fn(async () => new Response(null, { status: 503 }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(r2Request(config, 'GET', key)).rejects.toThrow('r2_status_503');
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([400, 401, 403, 404, 409, 412])('fails immediately on HTTP %s', async (status) => {
+    const response = new Response('rejected', { status });
+    const fetch = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal('fetch', fetch);
+    await expect(r2Request(config, 'HEAD', key)).rejects.toThrow(`r2_status_${status}`);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(response.bodyUsed).toBe(true);
+  });
+
+  it('does not dispatch a pre-aborted request or retry an aborted fetch', async () => {
+    const reason = new DOMException('canceled', 'AbortError');
+    const fetch = vi.fn().mockRejectedValue(reason);
+    vi.stubGlobal('fetch', fetch);
+    await expect(r2Request(config, 'GET', key, {}, { signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(r2Request(config, 'GET', key)).rejects.toBe(reason);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels retry backoff and preserves the caller abort reason', async () => {
+    const response = new Response('bad gateway', { status: 502 });
+    const fetch = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal('fetch', fetch);
+    const controller = new AbortController();
+    const reason = new DOMException('caller canceled', 'AbortError');
+    const request = r2Request(config, 'GET', key, {}, { signal: controller.signal });
+    const rejected = expect(request).rejects.toBe(reason);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(response.bodyUsed).toBe(true);
+    controller.abort(reason);
+    await rejected;
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('R2 signing and lifecycle', () => {
   it('requires explicit opt-in plus complete config and emits no disabled cleanup requests', () => {
     const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
@@ -94,7 +182,10 @@ describe('R2 signing and lifecycle', () => {
     const other = key.replace('hello', 'other');
     const xml = `<ListBucketResult>${[key, other].map((k) => `<Contents><Key>${k.replace(/&/g, '&amp;').replace('世界', '&#x4e16;&#30028;')}</Key><LastModified>${new Date(now - R2_RELAY_LIMITS.OBJECT_TTL_MS).toISOString()}</LastModified></Contents>`).join('')}</ListBucketResult>`;
     const emptyMp = '<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>';
-    const fetch = vi.fn().mockResolvedValueOnce(new Response(xml)).mockResolvedValueOnce(new Response(null, { status: 503 }))
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(xml))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
       .mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(new Response(emptyMp))
       .mockResolvedValueOnce(new Response(xml))
       .mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(new Response(null, { status: 204 }))
@@ -102,7 +193,7 @@ describe('R2 signing and lifecycle', () => {
     vi.stubGlobal('fetch', fetch);
     expect(await sweepR2Staging(config, now)).toBe(1);
     expect(await sweepR2Staging(config, now)).toBe(2);
-    expect(fetch).toHaveBeenCalledTimes(8);
+    expect(fetch).toHaveBeenCalledTimes(10);
   });
 
   it('surfaces failed sweeps for retry rather than treating an HTTP error as an empty listing', async () => {

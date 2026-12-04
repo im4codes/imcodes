@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { EnvConfig } from '../env.js';
 import { R2_RELAY_LIMITS, type R2RelayConfig } from '../../../shared/r2-relay.js';
 import logger from '../util/logger.js';
@@ -98,6 +99,10 @@ export interface R2RequestOptions {
   signal?: AbortSignal;
 }
 
+const R2_REQUEST_TIMEOUT_MS = 30_000;
+const R2_RETRY_DELAYS_MS = [200, 500];
+const R2_RETRYABLE_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+
 export function signR2Request(
   config: R2RelayConfig,
   method: string,
@@ -173,15 +178,42 @@ export async function r2Request(
   query: Record<string, string> = {},
   options: R2RequestOptions = {},
 ): Promise<Response> {
-  const { url, headers } = signR2Request(config, method, key, query, options);
-  const response = await fetch(url, {
-    method,
-    headers,
-    ...(options.body !== undefined ? { body: options.body } : {}),
-    signal: options.signal ?? AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) { await response.body?.cancel(); throw new Error(`r2_status_${response.status}`); }
-  return response;
+  for (let attempt = 0; ; attempt++) {
+    options.signal?.throwIfAborted();
+    if (attempt > 0) {
+      await sleep(R2_RETRY_DELAYS_MS[attempt - 1], undefined, { signal: options.signal }).catch((err) => {
+        options.signal?.throwIfAborted();
+        throw err;
+      });
+    }
+    options.signal?.throwIfAborted();
+    const { url, headers } = signR2Request(config, method, key, query, options);
+    // An explicit signal is the caller's budget across all attempts. Otherwise
+    // retain the default timeout per attempt, including response body reads.
+    const signal = options.signal ?? AbortSignal.timeout(R2_REQUEST_TIMEOUT_MS);
+    const canRetry = attempt < R2_RETRY_DELAYS_MS.length;
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        ...(options.body !== undefined ? { body: options.body } : {}),
+        signal,
+      });
+    } catch (err) {
+      options.signal?.throwIfAborted();
+      if (!canRetry || (err instanceof Error && err.name === 'AbortError')) throw err;
+      continue;
+    }
+    if (response.ok && !options.signal?.aborted) return response;
+    // A failed response is never read by the caller. Do not let body cleanup
+    // obscure its status or hold up retries and cancellation.
+    void response.body?.cancel().catch(() => {});
+    options.signal?.throwIfAborted();
+    if (!canRetry || !R2_RETRYABLE_STATUSES.has(response.status)) {
+      throw new Error(`r2_status_${response.status}`);
+    }
+  }
 }
 const xmlDecode = (v: string) => v.replace(/&(amp|lt|gt|quot|apos|#x[0-9a-f]+|#[0-9]+);/gi, (match, k: string) => {
   if (!k.startsWith('#')) return ({amp:'&',lt:'<',gt:'>',quot:'"',apos:"'"} as Record<string, string>)[k] ?? match;

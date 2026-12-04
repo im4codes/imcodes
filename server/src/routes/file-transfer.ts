@@ -116,7 +116,8 @@ import { pipeline } from 'node:stream/promises';
 import { PayloadTooLargeError } from '../util/bounded-stream.js';
 import { attachmentContentDisposition, resolveAttachmentDelivery } from '../../../shared/attachment-delivery.js';
 
-export const fileTransferRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+type FileTransferEnv = { Bindings: Env; Variables: { userId: string; role: string } };
+export const fileTransferRoutes = new Hono<FileTransferEnv>();
 
 // ── Native download tokens (in-memory, 15min expiry) ─────────────────────────
 // Allows native apps to open download URLs in a system browser/download manager
@@ -2229,6 +2230,26 @@ const r2StagingInFlight = new Map<string, R2InFlightStage>();
 const R2_COMMIT_PREFLIGHT_TIMEOUT_MS = 15_000;
 fileTransferRoutes.use(`/:id/${R2_RELAY_API.ROOT}/*`, authMiddleware);
 
+function r2RelayFailureCode(err: unknown): string {
+  if (err instanceof Error) {
+    const status = /^r2_status_[1-5]\d{2}$/.exec(err.message);
+    if (status) return status[0];
+    if (err.message === 'r2_missing_upload_id' || err.message === 'r2_repeated_page' || err.message === 'r2_complete_failed') {
+      return err.message;
+    }
+    if (err.name === 'TimeoutError') return 'r2_timeout';
+    if (err.name === 'AbortError') return 'r2_aborted';
+    if (err instanceof TypeError) return 'r2_network_error';
+  }
+  return R2_RELAY_ERROR.FAILED;
+}
+
+function r2RelayBadGateway(c: Context<FileTransferEnv>, serverId: string, operation: string, err: unknown) {
+  // Fetch messages, causes and upstream response bodies may include signed URLs.
+  logger.warn({ serverId, operation, err: r2RelayFailureCode(err) }, 'R2 relay request failed');
+  return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+}
+
 function r2DaemonFetchTtlSeconds(sizeBytes: number): number {
   const budgetMs = fileTransferUploadTimeoutMs(sizeBytes);
   if (budgetMs <= FILE_TRANSFER_LIMITS.UPLOAD_TIMEOUT_MS) {
@@ -2484,7 +2505,12 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
         });
       } catch (err) {
         if (err instanceof Error && err.message === 'r2_status_404') {
-          const headStatus = await headR2StagingObject(access.config, existing.key, fileSize).catch(() => null);
+          let headStatus: Awaited<ReturnType<typeof headR2StagingObject>>;
+          try {
+            headStatus = await headR2StagingObject(access.config, existing.key, fileSize);
+          } catch (headErr) {
+            return r2RelayBadGateway(c, access.serverId, 'resume_head', headErr);
+          }
           if (headStatus === 'match') {
             existing.completedInR2 = true;
             existing.expiresAt = Date.now() + R2_RELAY_LIMITS.OBJECT_TTL_MS;
@@ -2498,12 +2524,10 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
               completed: true,
             });
           }
-          if (headStatus === 'missing' || headStatus === 'mismatch') {
-            r2UploadTickets.delete(existingId);
-            return undefined;
-          }
+          r2UploadTickets.delete(existingId);
+          return undefined;
         }
-        return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+        return r2RelayBadGateway(c, access.serverId, 'resume_list_parts', err);
       }
     };
 
@@ -2547,11 +2571,11 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
           uploadedParts: [],
           resumed: false,
         });
-      } catch {
+      } catch (err) {
         if (existingInFlight.aborted || reqSignal?.aborted) {
           return c.json({ error: 'upload_canceled' }, 409);
         }
-        return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+        return r2RelayBadGateway(c, access.serverId, 'join_multipart_create', err);
       } finally {
         reqSignal?.removeEventListener('abort', onJoinerAbort);
         if (!decremented) {
@@ -2644,7 +2668,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
       if (err instanceof Error && err.message === 'upload_canceled') {
         return c.json({ error: 'upload_canceled' }, 409);
       }
-      return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+      return r2RelayBadGateway(c, access.serverId, 'create_multipart', err);
     } finally {
       reqSignal?.removeEventListener('abort', onOwnerAbort);
       if (!ownerDecremented) {
@@ -2993,7 +3017,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
     if (msg === 'upload_canceled') {
       return c.json({ error: 'upload_canceled' }, 409);
     }
-    return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+    return r2RelayBadGateway(c, access.serverId, 'commit', err);
   }
 });
 fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:attachmentId`, async (c) => {

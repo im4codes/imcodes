@@ -1,4 +1,4 @@
-import { R2_RELAY_MSG, R2_RELAY_PHASE, R2_RELAY_LIMITS } from '../../shared/r2-relay.js';
+import { R2_RELAY_ERROR, R2_RELAY_MSG, R2_RELAY_PHASE, R2_RELAY_LIMITS } from '../../shared/r2-relay.js';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -98,6 +98,7 @@ vi.mock('../src/security/crypto.js', () => ({
 }));
 
 import { fileTransferRoutes } from '../src/routes/file-transfer.js';
+import logger from '../src/util/logger.js';
 
 function makeApp(serverUrl = 'http://localhost', r2Enabled = false): Hono {
   const app = new Hono();
@@ -2441,6 +2442,96 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
     }
   });
 
+  it('recovers multipart creation from transient R2 failures and logs an exhausted HTTP status', async () => {
+    const app = makeApp('http://localhost', true);
+    const stage = (filename: string) => app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test' },
+      body: JSON.stringify({ filename, size: R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 1, multipart: true }),
+    });
+    const fetch = vi.fn(async () => new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>r2-retried</UploadId></InitiateMultipartUploadResult>'));
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(logger.warn).mockClear();
+    try {
+      const recovered = await stage('retry-create.zip');
+      expect(recovered.status).toBe(200);
+      await expect(recovered.json()).resolves.toMatchObject({ mode: 'multipart', resumed: false });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(logger.warn).not.toHaveBeenCalled();
+
+      const failed = await stage('failed-create.zip');
+      expect(failed.status).toBe(502);
+      await expect(failed.json()).resolves.toEqual({ error: R2_RELAY_ERROR.FAILED });
+      expect(fetch).toHaveBeenCalledTimes(5);
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { serverId: 'srv-1', operation: 'create_multipart', err: 'r2_status_503' }, 'R2 relay request failed',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not retry ListParts 404 and logs the actual failure of the fallback HEAD without credentials', async () => {
+    const app = makeApp('http://localhost', true);
+    const body = { filename: 'resume-head.zip', size: R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 1, multipart: true };
+    const stage = (resumeUploadId?: string) => app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ ...body, resumeUploadId }),
+    });
+    const fetch = vi.fn(async (_url: string, _init: RequestInit): Promise<Response> => {
+      throw new TypeError('https://example.test/?X-Amz-Signature=fake-signature', {
+        cause: { accessKeyId: 'fake-access', secretAccessKey: 'fake-secret', authorization: 'fake-auth' },
+      });
+    }).mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>r2-resume</UploadId></InitiateMultipartUploadResult>'))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(logger.warn).mockClear();
+    try {
+      const staged = await stage();
+      expect(staged.status).toBe(200);
+      const { id } = await staged.json() as { id: string };
+      const failed = await stage(id);
+      expect(failed.status).toBe(502);
+      expect(fetch.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'GET', 'HEAD', 'HEAD', 'HEAD']);
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { serverId: 'srv-1', operation: 'resume_head', err: 'r2_network_error' }, 'R2 relay request failed',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('handles commit HEAD 404 on the first attempt and logs exhausted preflight retries', async () => {
+    const app = makeApp('http://localhost', true);
+    const headers = { Authorization: 'Bearer test' };
+    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers, body: JSON.stringify({ filename: 'commit-head.txt', size: 4 }),
+    });
+    expect(staged.status).toBe(200);
+    const { id } = await staged.json() as { id: string };
+    const commit = () => app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers });
+    const fetch = vi.fn(async () => new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(logger.warn).mockClear();
+    try {
+      expect((await commit()).status).toBe(400);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(logger.warn).not.toHaveBeenCalled();
+
+      const failed = await commit();
+      expect(failed.status).toBe(502);
+      await expect(failed.json()).resolves.toEqual({ error: R2_RELAY_ERROR.FAILED });
+      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { serverId: 'srv-1', operation: 'commit', err: 'r2_status_502' }, 'R2 relay request failed',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('supports resumable R2 multipart uploads, part batch signing, 409 missingParts, idempotent commit, NDJSON progress, and delete abort', async () => {
     const app = makeApp('http://localhost', true);
     const largeSize = R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 123; // 2 parts: 8 MiB + 123 bytes
@@ -2623,7 +2714,7 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
       expect(b1.id).toBe(b2.id);
       expect(createCalls).toBe(1);
 
-      // 2) Lost Complete response + retry NoSuchUpload (ListParts 404) recovers via HEAD without recreating upload
+      // 2) Lost Complete response + retried Complete 404 recovers via HEAD without recreating upload
       let stagePhase: 'complete_dropped' | 'lost_404' = 'complete_dropped';
       let completeCalls = 0;
       fetchMock.mockImplementation((input: string, init?: RequestInit) => {
@@ -2636,15 +2727,16 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
         }
         if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
           completeCalls += 1;
+          if (stagePhase === 'lost_404') return Promise.resolve(new Response('NoSuchUpload', { status: 404 }));
           stagePhase = 'lost_404';
-          return Promise.reject(new Error('socket hang up'));
+          return Promise.reject(new TypeError('socket hang up'));
         }
         if (init?.method === 'HEAD') {
           return Promise.resolve(new Response(null, { status: 200, headers: { 'content-length': String(largeSize) } }));
         }
         return Promise.resolve(new Response(null, { status: 204 }));
       });
-      // First commit hits dropped Complete socket, falls back to HEAD -> object exists -> proceeds directly to daemon pull
+      // After the lost response the same upload is already complete; HEAD confirms the object exists.
       sendFileTransferRequestMock.mockResolvedValueOnce({
         type: FILE_TRANSFER_MSG.UPLOAD_DONE,
         attachment: { id: 'att-head-rec', source: 'upload', serverId: '', daemonPath: '/uploads/race.zip', originalName: 'race.zip', size: largeSize, createdAt: new Date().toISOString(), downloadable: true },
@@ -2653,7 +2745,7 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
         method: 'POST', headers: { Authorization: 'Bearer test' },
       });
       expect(recCommit.status).toBe(200);
-      expect(completeCalls).toBe(1);
+      expect(completeCalls).toBe(2);
 
       // Re-staging same upload after R2 completion sees completed: true via HEAD (never deletes ticket)
       const stageCompleted = await stageReq();
