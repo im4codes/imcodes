@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test';
 test('native Copy preserves a hoisted image reference and a labeled file link', async ({ context, page }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.route('**/api/**', (route) => route.fulfill({ json: { pins: [], tasks: [], records: [] } }));
-  await page.goto('/src/fixtures/chat-timeline/index.html?size=smoke&rows=1');
+  await page.goto('/src/fixtures/chat-timeline/index.html?size=smoke&rows=1&pairControls=1');
   await page.waitForFunction(() => window.__chatTimelineHarness?.ready);
   await page.evaluate(() => {
     window.__chatTimelineHarness.setEvents([

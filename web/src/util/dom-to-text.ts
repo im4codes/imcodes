@@ -33,6 +33,7 @@ const IGNORED_CLASSES: ReadonlySet<string> = new Set([
   'chat-code-copy-btn',
   'chat-dl-btn',
   'chat-attachment-dl-btn',
+  'chat-attachment-dl-btn',
   'chat-code-lang',
   'chat-code-titlebar',
   'chat-code-header',
@@ -46,7 +47,8 @@ const IGNORED_CLASSES: ReadonlySet<string> = new Set([
   'chat-sel-menu',
 ]);
 
-const COPY_REFERENCE = '[data-copy-text]';
+const COPY_TEXT_ATTR = 'data-copy-text';
+const COPY_REFERENCE = `[${COPY_TEXT_ATTR}]`;
 const LOCAL_IMAGE_PREVIEW = '.chat-local-image-preview';
 const SELECTION_BOUNDARY = [
   COPY_REFERENCE,
@@ -123,7 +125,7 @@ function walk(node: Node, out: CopyPart[], ctx: WalkContext): void {
 
   const tag = el.tagName;
   if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
-  const copyText = el.getAttribute('data-copy-text')?.trim();
+  const copyText = el.getAttribute(COPY_TEXT_ATTR)?.trim();
   if (copyText) {
     if (BLOCK_TAGS.has(tag)) out.push('\n');
     out.push({ reference: copyText });
@@ -286,11 +288,9 @@ export function selectionToPlainText(sel: Selection | null): string {
 
 /** Recover chat text from a browser-provided HTML fragment during mixed file paste. */
 export function readChatClipboardText(html: string, plainText: string): string | null {
-  if (!html || !plainText.trim()) return null;
+  if (!plainText.trim() || (!html.includes(COPY_TEXT_ATTR) && !html.includes('chat-event'))) return null;
   const template = document.createElement('template');
   template.innerHTML = html;
-  if (template.content.querySelector(COPY_REFERENCE)) {
-    return domNodeToPlainText(template.content) || plainText;
-  }
-  return template.content.querySelector('.chat-event') ? plainText : null;
+  if (!template.content.querySelector(`${COPY_REFERENCE}, .chat-event`)) return null;
+  return domNodeToPlainText(template.content) || plainText;
 }

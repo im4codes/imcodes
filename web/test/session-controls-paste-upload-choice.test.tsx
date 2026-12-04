@@ -117,7 +117,7 @@ vi.mock('../src/api.js', () => ({
   onUserPrefChanged: vi.fn(() => () => {}),
 }));
 
-import { SessionControls, resetPendingUploadRecoveryForTests } from '../src/components/SessionControls.js';
+import { SessionControls, readComposerElementText, resetPendingUploadRecoveryForTests } from '../src/components/SessionControls.js';
 import { FILE_UPLOAD_TRANSPORT_MODE } from '../src/direct-file-transfer.js';
 import { resetUploadLifecycleForTests } from '../src/upload-suspend-wait.js';
 
@@ -266,8 +266,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
           : 'Look at this:\nimage.png',
       },
     });
-    expect(input.textContent).toContain('#1:(/repo/image.png)');
-    expect(input.textContent).toContain('Look at this:');
+    expect(readComposerElementText(input, { preserveEditingLines: true })).toBe('Look at this:\n#1:(/repo/image.png)');
     expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
 
     fireEvent.paste(input, {

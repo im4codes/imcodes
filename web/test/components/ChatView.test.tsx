@@ -3199,6 +3199,7 @@ describe('ChatView', () => {
           loading={false}
           sessionId="deck_main_brain"
           serverId="srv-copy"
+          ws={{ fsReadFile: vi.fn() } as any}
           onQuote={onQuote}
           onCloudDocClick={vi.fn()}
         />,
@@ -3226,11 +3227,15 @@ describe('ChatView', () => {
       expect(fireEvent(document.body, copy)).toBe(false);
       expect(setData).toHaveBeenCalledWith('text/plain', copied);
 
-      const input = document.createElement('input');
-      event.appendChild(input);
-      setData.mockClear();
-      expect(fireEvent.copy(input, { clipboardData: { setData } })).toBe(true);
-      expect(setData).not.toHaveBeenCalled();
+      for (const tag of ['input', 'textarea', 'div']) {
+        const input = document.createElement(tag);
+        if (tag === 'div') input.setAttribute('contenteditable', 'true');
+        event.appendChild(input);
+        setData.mockClear();
+        expect(fireEvent.copy(input, { clipboardData: { setData } })).toBe(true);
+        expect(setData).not.toHaveBeenCalled();
+        input.remove();
+      }
 
       fireEvent.click(view.getByText('common.quote'));
       expect(onQuote).toHaveBeenCalledTimes(2);
@@ -3250,9 +3255,11 @@ describe('ChatView', () => {
           events={[{ eventId: 'copy-zoom', type: 'user.message', ts: 1000, payload: { text: '#7:(/repo/zoom.png)' } }] as any}
           loading={false}
           sessionId="deck_main_brain"
+          ws={{ fsReadFile: vi.fn() } as any}
         />,
       );
       const bubble = app.container.querySelector('[data-event-id="copy-zoom"]')!;
+      expect(bubble.querySelector('.chat-local-image-preview-caption')).toBeTruthy();
       fireEvent.click(bubble);
       fireEvent.click(bubble);
       expect(document.querySelector('.zoom-text-content')?.textContent).toBe('#7:(/repo/zoom.png)');
