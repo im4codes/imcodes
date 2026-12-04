@@ -2,6 +2,13 @@ import { DAEMON_MSG } from './daemon-events.js';
 import { compareImcodesVersions, getReleaseChannel, isImcodesVersionOutdated } from './imcodes-version.js';
 
 export const DAEMON_UPGRADE_TARGET_LATEST = 'latest';
+export const SERVER_HEALTH_PATH = '/health';
+
+export interface ServerHealthResponse {
+  ok: boolean;
+  ts: number;
+  appVersion?: string;
+}
 
 /**
  * Deployment-level opt-out for server-driven automatic upgrades. The image

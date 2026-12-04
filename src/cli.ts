@@ -65,7 +65,7 @@ import { Argument, Command } from 'commander';
 // These modules are imported lazily to avoid eager tmux backend detection on Windows.
 // Commands like `bind` don't need tmux/conpty and shouldn't crash when node-pty is missing.
 // Use dynamic import() at point of use instead of top-level imports.
-import { bindFlow } from './bind/bind-flow.js';
+import { bindFlow, loadCredentials } from './bind/bind-flow.js';
 import logger from './util/logger.js';
 import { execFileSync, execSync } from 'child_process';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'os';
@@ -97,6 +97,7 @@ import {
 
 import { PROJECT_ROOT } from './util/project-root.js';
 import { asReleaseChannel, getReleaseChannel } from '../shared/imcodes-version.js';
+import { DAEMON_UPGRADE_TARGET_LATEST } from '../shared/daemon-upgrade.js';
 import { INSTALLER_CONFIG_BASENAME, normalizeRegistryBase } from '../shared/installer-contract.js';
 import { daemonProcessAppearsRunning, isRecordedProcessIdentityCurrent, readInstanceLockMetadata } from './daemon/instance-lock.js';
 import { markNonDaemonProcess } from './daemon/process-role.js';
@@ -996,43 +997,57 @@ program
 
 program
   .command('upgrade')
-  .description('Upgrade imcodes and restart daemon (auto-detects dev vs stable channel)')
+  .description('Upgrade imcodes and restart the daemon (defaults to the bound server version for packaged installs)')
   // Positional version, NOT a `--version` flag: commander reserves `--version`
   // for the program-level `.version()` (top of file), so a subcommand
   // `--version <ver>` is shadowed — `imcodes upgrade --version X` just prints
   // the running version and exits without upgrading. A positional argument
   // sidesteps that entirely. Accepts a full version or a dist-tag (latest|dev).
   .argument('[version]', 'Version or dist-tag to install (e.g. 2026.5.2477-dev.2586, latest, dev); overrides --channel')
-  .option('--channel <channel>', 'Release channel: latest (stable) | dev — defaults to the channel this build is on')
+  .option('--channel <channel>', 'Override the target with latest (stable) or dev. Unbound installs default to their current channel.')
   .action(async (versionArg: string | undefined, opts: { channel?: string }) => {
     const platform = process.platform;
+    const {
+      inspectDaemonRuntimeMode,
+      resolveLegacyNpmCliFallback,
+      upgradeBundledDaemonRuntime,
+    } = await import('./daemon/daemon-runtime-upgrade.js');
+    const { isPathInsideGitCheckout } = await import('./node/desktop-installer-probe.js');
+    const runtimeMode = inspectDaemonRuntimeMode({ entryScriptPath: process.argv[1] });
+    const selfPath = realpathSync(process.argv[1]);
+    const isGlobal = selfPath.includes('node_modules');
+    const isPackaged = runtimeMode.mode === 'bundled' || (runtimeMode.mode !== 'dev_exempt' && isGlobal);
 
-    // ── Resolve target package spec + channel ──────────────────────────────
-    // Stable builds are clean MAJOR.MINOR.PATCH (npm dist-tag `latest`); dev
-    // builds carry a `-dev.N` prerelease (dist-tag `dev`). Default to whichever
-    // channel THIS build is on, so `imcodes upgrade` keeps a dev box on dev and
-    // a stable box on stable unless explicitly told otherwise.
     let pkgTag: string;
     let channelLabel: string;
     if (versionArg) {
       pkgTag = versionArg;
       channelLabel = `pinned ${versionArg}`;
-    } else {
-      let channel = getReleaseChannel(version);
-      if (opts.channel) {
-        const requested = asReleaseChannel(opts.channel.toLowerCase());
-        if (!requested) {
-          console.error(`Invalid --channel '${opts.channel}' (use: latest | dev)`);
-          process.exit(1);
-        }
-        channel = requested;
-        channelLabel = `${channel} channel (requested)`;
-      } else {
-        channelLabel = `${channel} channel (auto-detected from v${version})`;
+    } else if (opts.channel) {
+      const channel = asReleaseChannel(opts.channel.toLowerCase());
+      if (!channel) {
+        console.error(`Invalid --channel '${opts.channel}' (use: latest | dev)`);
+        process.exit(1);
       }
       pkgTag = channel;
+      channelLabel = `${channel} channel (requested)`;
+    } else {
+      const credentials = isPackaged ? await loadCredentials() : null;
+      if (credentials) {
+        const { resolveBoundServerUpgradeVersion } = await import('./cli/upgrade-server-version.js');
+        pkgTag = await resolveBoundServerUpgradeVersion(credentials.workerUrl, version).catch((error: Error) => {
+          console.error(error.message);
+          process.exit(1);
+        });
+        channelLabel = 'bound server version';
+      } else {
+        pkgTag = getReleaseChannel(version);
+        channelLabel = `${pkgTag} channel (auto-detected from v${version})`;
+      }
     }
     const pkg = `imcodes@${pkgTag}`;
+    // Dist-tags follow their channel. A concrete version stays pinned through R2 and npm fallback.
+    const targetVersion = /^\d/.test(pkgTag) ? pkgTag : DAEMON_UPGRADE_TARGET_LATEST;
 
     // Resolve the npm registry the installer recorded for this machine
     // (~/.imcodes/install.json), so a manual upgrade in a restricted-network
@@ -1043,24 +1058,14 @@ program
       registry = normalizeRegistryBase((JSON.parse(raw) as { npmRegistry?: unknown }).npmRegistry);
     } catch { /* no install.json — use npm's ambient/default registry */ }
 
-    // Detect package manager / runtime mode: bundled daemon-runtime, npm global, or git clone
-    const {
-      inspectDaemonRuntimeMode,
-      resolveLegacyNpmCliFallback,
-      upgradeBundledDaemonRuntime,
-    } = await import('./daemon/daemon-runtime-upgrade.js');
-    const { isPathInsideGitCheckout } = await import('./node/desktop-installer-probe.js');
-    const runtimeMode = inspectDaemonRuntimeMode({ entryScriptPath: process.argv[1] });
-    const selfPath = realpathSync(process.argv[1]);
-    const isGlobal = selfPath.includes('node_modules');
     let fallbackNodeBin: string | undefined;
     let fallbackPrefixDir: string | undefined;
 
     if (runtimeMode.mode === 'bundled') {
-      console.log(`Checking bundled daemon-runtime upgrade (target: ${/^\d/.test(pkgTag) ? pkgTag : 'latest'})...`);
+      console.log(`Checking bundled daemon-runtime upgrade (target: ${targetVersion})...`);
       const res = await upgradeBundledDaemonRuntime({
         currentVersion: version,
-        targetVersion: /^\d/.test(pkgTag) ? pkgTag : 'latest',
+        targetVersion,
         entryScriptPath: process.argv[1],
         allowLegacyCliFallback: true,
         detachedHandoff: true,
@@ -1124,8 +1129,7 @@ program
       const { runDetachedPosixUpgrade } = await import('./cli/upgrade-detached.js');
       const code = await runDetachedPosixUpgrade({
         pkgSpec: pkg,
-        // A dist-tag (latest|dev) resolves to whatever it points at; only a concrete version is pinned.
-        targetVer: /^\d/.test(pkgTag) ? pkgTag : 'latest',
+        targetVer: targetVersion,
         registry,
         currentVer: version,
         platform,
@@ -1143,7 +1147,7 @@ program
       const { runDetachedWindowsUpgrade } = await import('./cli/upgrade-detached.js');
       process.exit(await runDetachedWindowsUpgrade({
         pkgSpec: pkg,
-        targetVer: /^\d/.test(pkgTag) ? pkgTag : 'latest',
+        targetVer: targetVersion,
         registry,
         currentVer: version,
         ...(r2ChannelHint ? { channel: r2ChannelHint } : {}),

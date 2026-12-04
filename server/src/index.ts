@@ -1,6 +1,7 @@
 import { startR2RelayCleanup } from './services/r2-relay.js';
 import { taskPairTitleAuthorityRoutes } from './routes/task-pair-title-authority.js';
 import { TASK_PAIR_TITLE_AUTHORITY_PATH } from '../../shared/task-pair-title-access.js';
+import { SERVER_HEALTH_PATH, type ServerHealthResponse } from '../../shared/daemon-upgrade.js';
 import {
   MachineGroupInvalidationRuntime,
   machineGroupInvalidationReady,
@@ -793,7 +794,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     credentials: true,
   });
   app.use('/api/*', corsMiddleware);
-  app.use('/health', corsMiddleware);
+  app.use(SERVER_HEALTH_PATH, corsMiddleware);
 
   // CSRF protection for all API write operations (skips Bearer auth and safe methods)
   app.use('/api/*', csrfMiddleware());
@@ -963,7 +964,14 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     );
   }
 
-  app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
+  app.get(SERVER_HEALTH_PATH, (c) => {
+    const appVersion = process.env.APP_VERSION?.trim();
+    return c.json<ServerHealthResponse>(
+      { ok: true, ts: Date.now(), ...(appVersion ? { appVersion } : {}) },
+      200,
+      { 'Cache-Control': 'no-store' },
+    );
+  });
 
   app.get('/readyz', (c) => {
     if (isEnterpriseDrainRequested()) {
