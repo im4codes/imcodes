@@ -2925,6 +2925,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
     }
 
     let canceled = false;
+    let stopProgress = () => {};
     const encoder = new TextEncoder();
     return new Response(new ReadableStream<Uint8Array>({
       async start(controller) {
@@ -2950,6 +2951,10 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
           }
         }, Math.min(R2_RELAY_LIMITS.COMMIT_HEARTBEAT_MS, 2_000));
         heartbeat.unref?.();
+        stopProgress = () => {
+          clearInterval(heartbeat);
+          ticket.progressListeners?.delete(listener);
+        };
         try {
           const attachment = await ensureCompleteAndPull();
           write({ phase: R2_RELAY_PHASE.DONE, ok: true, attachment });
@@ -2964,12 +2969,14 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
             write({ phase: R2_RELAY_PHASE.ERROR, error: R2_RELAY_ERROR.FAILED });
           }
         } finally {
-          clearInterval(heartbeat);
-          ticket.progressListeners?.delete(listener);
+          stopProgress();
           if (!canceled) controller.close();
         }
       },
-      cancel() { canceled = true; },
+      cancel() {
+        canceled = true;
+        stopProgress();
+      },
     }), {
       headers: {
         'Content-Type': 'application/x-ndjson; charset=utf-8',

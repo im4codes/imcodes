@@ -237,7 +237,11 @@ export async function completeR2MultipartUpload(
     'POST',
     key,
     { uploadId: s3UploadId },
-    { body, headers: { 'content-type': 'application/xml' } },
+    {
+      body,
+      headers: { 'content-type': 'application/xml' },
+      signal: AbortSignal.timeout(Math.min(300_000, 60_000 + parts.length * 500)),
+    },
   );
   const xml = await response.text();
   if (/<Error>[\s\S]*?<Code>/i.test(xml)) {

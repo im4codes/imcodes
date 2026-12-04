@@ -1,4 +1,5 @@
-import { isFileRelaySelected, isServerR2RelayEnabled } from './r2-relay-preference.js';
+import { getFileRelayUser, isFileRelaySelected, isServerR2RelayEnabled } from './r2-relay-preference.js';
+import { hasSavedR2MultipartUpload } from './r2-resumable-upload.js';
 import { R2_RELAY_ERROR, FILE_RELAY_MODE, type R2RelayProgress } from '@shared/r2-relay.js';
 import {
   directFileTransferAttemptBindingMatches,
@@ -2783,7 +2784,12 @@ export function uploadFileWithDirectFallback(options: {
 }): Promise<{ ok: boolean; attachment: AttachmentRefResponse }> {
   return withBackgroundTransferKeepAlive(async () => {
     const { clientUploadId, storageKey } = resumableUploadIdentity(options);
-    const preferR2First = Boolean(options.preferRelay && isServerR2RelayEnabled() && !options.destinationDirectory);
+    // A newly requested upload can use the old-server path. An existing R2
+    // ticket must survive a temporary feature/capability loss on reconnect.
+    const preferR2First = Boolean(options.preferRelay && !options.destinationDirectory && (
+      isServerR2RelayEnabled()
+      || hasSavedR2MultipartUpload(getFileRelayUser(), options.serverId, options.file, clientUploadId, options.sessionName)
+    ));
     let r2Attempted = false;
     const tryR2Upload = async (): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> => {
       if (!isServerR2RelayEnabled() || options.destinationDirectory) return null;
@@ -2806,14 +2812,16 @@ export function uploadFileWithDirectFallback(options: {
         }
         return null;
       } catch (error) {
-        if (isR2FallbackTerminalError(error, options.signal)) throw error;
+        if (preferR2First || isR2FallbackTerminalError(error, options.signal)) throw error;
         return null;
       }
     };
 
     if (preferR2First) {
+      if (options.signal?.aborted) throw directError(DIRECT_FILE_TRANSFER_ERROR.CANCELED, false);
       const r2 = await tryR2Upload();
       if (r2) return r2;
+      throw new ApiError(503, R2_RELAY_ERROR.FAILED);
     }
 
     let broker: ReturnType<typeof getBroker> | null = null;

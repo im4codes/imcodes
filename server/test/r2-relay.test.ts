@@ -162,6 +162,25 @@ describe('R2 signing and lifecycle', () => {
     await abortR2MultipartUpload(config, mpKey, 's3-mp-99');
     expect(fetch.mock.calls[4]![1]).toMatchObject({ method: 'DELETE' });
   });
+  it('allows multipart completion longer than metadata requests and scales with the part count', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const fetch = vi.fn(async () => new Response('<CompleteMultipartUploadResult/>'));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      await completeR2MultipartUpload(config, key, 'one-part', [{ partNumber: 1, etag: 'etag' }]);
+      await completeR2MultipartUpload(config, key, 'large-upload', Array.from({ length: 256 }, (_, index) => ({
+        partNumber: index + 1, etag: 'etag',
+      })));
+      const [singleBudget, largeBudget] = timeout.mock.calls.map(([ms]) => ms);
+      expect(singleBudget).toBeGreaterThan(30_000);
+      expect(largeBudget).toBeGreaterThan(singleBudget!);
+      expect(largeBudget).toBeLessThanOrEqual(300_000);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it('preserves trailing spaces in expired multipart keys and opaque pagination cursors during sweep', async () => {
     const trailingKey = `staging/2026-11-12/${'f'.repeat(32)}-archive `;
     const nextKeyCursor = `staging/2026-11-12/${'f'.repeat(32)}-next `;

@@ -35,6 +35,8 @@ export interface R2ResumableUploadDeps {
   runWithLifecycleRecovery: <T>(signal: AbortSignal | undefined, run: () => Promise<T>) => Promise<T>;
   getExpectedUserId: () => string | null;
   partStallTimeoutMs?: number;
+  fetchTimeoutMs?: number;
+  commitStallTimeoutMs?: number;
   retryBaseDelayMs?: number;
 }
 
@@ -136,6 +138,17 @@ function readSavedR2UploadId(storageKey: string, now = Date.now()): string | und
   } catch {
     return undefined;
   }
+}
+
+export function hasSavedR2MultipartUpload(
+  userId: string | null,
+  serverId: string,
+  file: File,
+  clientUploadId?: string,
+  sessionName?: string,
+): boolean {
+  return file.size > R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES
+    && Boolean(readSavedR2UploadId(makeResumeStorageKey(userId, serverId, sessionName, file, clientUploadId)));
 }
 
 function saveR2UploadId(storageKey: string, uploadId: string, now = Date.now()): void {
@@ -332,10 +345,49 @@ function uploadBlobViaXhr(
   });
 }
 
+/**
+ * Bound the entire attempt, including its response body. Commit streams extend
+ * the deadline when bytes arrive; metadata attempts use a fixed deadline.
+ */
+async function withR2RequestWatchdog<T>(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  createError: R2ResumableUploadDeps['createError'],
+  run: (attemptSignal: AbortSignal, onBytes: () => void) => Promise<T>,
+): Promise<T> {
+  throwIfAborted(signal);
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectAttempt!: (error: Error) => void;
+  const aborted = new Promise<never>((_, reject) => { rejectAttempt = reject; });
+
+  const abort = (error: Error) => {
+    rejectAttempt(error);
+    controller.abort(error);
+  };
+  const onAbort = () => abort(createAbortError());
+  const arm = () => {
+    if (controller.signal.aborted) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => abort(createError(408, R2_RELAY_ERROR.FAILED)), timeoutMs);
+  };
+
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    arm();
+    return await Promise.race([aborted, run(controller.signal, arm)]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 async function consumeCommitResponse<TAttachment>(
   response: Response,
   createError: R2ResumableUploadDeps['createError'],
   onCommitProgress: (loadedBytes: number, totalBytes: number) => void,
+  signal: AbortSignal,
+  onBytes: () => void,
 ): Promise<{ ok: boolean; attachment: TAttachment }> {
   if (response.status === 409) {
     const text = await response.text();
@@ -359,6 +411,9 @@ async function consumeCommitResponse<TAttachment>(
   }
   const reader = response.body?.getReader();
   if (!reader) throw createError(502, R2_RELAY_ERROR.FAILED);
+  // A stalled underlying source may never settle cancel().
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
   const decoder = new TextDecoder();
   let pending = '';
   let result: { ok: boolean; attachment: TAttachment } | null = null;
@@ -380,10 +435,13 @@ async function consumeCommitResponse<TAttachment>(
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      throwIfAborted(signal);
+      if (value?.byteLength) onBytes();
       pending += decoder.decode(value, { stream: !done });
       const lines = pending.split('\n');
       pending = lines.pop()!;
       for (const line of lines) consume(line);
+      if (result) return result;
       if (pending.length > 65536) throw createError(502, R2_RELAY_ERROR.INVALID);
       if (done) {
         consume(pending);
@@ -393,7 +451,8 @@ async function consumeCommitResponse<TAttachment>(
     if (!result) throw createError(502, R2_RELAY_ERROR.FAILED);
     return result;
   } finally {
-    await reader.cancel().catch(() => undefined);
+    signal.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
 }
@@ -404,6 +463,8 @@ export async function executeResumableR2Upload<TAttachment>(
   const { serverId, file, onProgress, clientUploadId, signal, sessionName, destinationDirectory, deps } = params;
   throwIfAborted(signal);
   const stallTimeoutMs = deps.partStallTimeoutMs ?? R2_RELAY_LIMITS.PART_STALL_TIMEOUT_MS;
+  const fetchTimeoutMs = deps.fetchTimeoutMs ?? 30_000;
+  const commitStallTimeoutMs = deps.commitStallTimeoutMs ?? R2_RELAY_LIMITS.PART_STALL_TIMEOUT_MS;
   const basePath = `/api/server/${encodeURIComponent(serverId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`;
   const stageUrl = deps.withSessionName(basePath, sessionName);
   const storageKey = makeResumeStorageKey(deps.getExpectedUserId(), serverId, sessionName, file, clientUploadId);
@@ -418,23 +479,47 @@ export async function executeResumableR2Upload<TAttachment>(
     onProgress?.(clamped);
   };
 
-  const stageUpload = async (resumeId?: string): Promise<R2RelayUploadStageResponse | null> => {
-    return deps.runWithLifecycleRecovery(signal, async () => {
-      const response = await deps.rawFetch(stageUrl, {
-        method: 'POST',
-        signal,
-        body: JSON.stringify({
-          filename: file.name,
-          size: file.size,
-          clientUploadId,
-          destinationDirectory,
-          ...(wantsMultipart ? { multipart: true, ...(resumeId ? { resumeUploadId: resumeId } : {}) } : {}),
-        }),
-      });
-      if (response.status === 204 || response.status === 404) return null;
-      if (!response.ok) throw deps.createError(response.status, await response.text());
-      return await response.json() as R2RelayUploadStageResponse;
-    });
+  const stageUpload = (resumeId?: string): Promise<R2RelayUploadStageResponse | null> =>
+    runWithR2TransientRetry(deps, signal, 2, false, () =>
+      withR2RequestWatchdog(signal, fetchTimeoutMs, deps.createError, async (attemptSignal) => {
+        const response = await deps.rawFetch(stageUrl, {
+          method: 'POST',
+          signal: attemptSignal,
+          body: JSON.stringify({
+            filename: file.name,
+            size: file.size,
+            clientUploadId,
+            destinationDirectory,
+            ...(wantsMultipart ? { multipart: true, ...(resumeId ? { resumeUploadId: resumeId } : {}) } : {}),
+          }),
+        });
+        throwIfAborted(attemptSignal);
+        if (response.status === 204 || response.status === 404) return null;
+        if (!response.ok) throw deps.createError(response.status, await response.text());
+        return await response.json() as R2RelayUploadStageResponse;
+      }),
+    );
+
+  const commitUpload = (uploadId: string): Promise<{ ok: boolean; attachment: TAttachment }> => {
+    const commitUrl = deps.withSessionName(
+      `${basePath}/${encodeURIComponent(uploadId)}/commit`,
+      sessionName,
+    );
+    return runWithR2TransientRetry(deps, signal, 3, false, () =>
+      withR2RequestWatchdog(signal, commitStallTimeoutMs, deps.createError, async (attemptSignal, onBytes) => {
+        const response = await deps.rawFetch(commitUrl, {
+          method: 'POST',
+          signal: attemptSignal,
+          headers: { Accept: 'application/x-ndjson' },
+        });
+        throwIfAborted(attemptSignal);
+        onBytes();
+        return await consumeCommitResponse<TAttachment>(response, deps.createError, (loaded, total) => {
+          const pct = 50 + (loaded * 50) / Math.max(1, total);
+          emitProgress(Math.min(99.9, pct));
+        }, attemptSignal, onBytes);
+      }),
+    );
   };
 
   const cancelRemoteUpload = (uploadId: string) => {
@@ -494,15 +579,18 @@ export async function executeResumableR2Upload<TAttachment>(
           `${basePath}/${encodeURIComponent(multipartStage.id)}/parts`,
           sessionName,
         );
-        const result = await runWithR2TransientRetry(deps, batchSignal, R2_RELAY_LIMITS.PART_MAX_RETRIES, false, async () => {
-          const res = await deps.rawFetch(partsUrl, {
-            method: 'POST',
-            signal: batchSignal,
-            body: JSON.stringify({ partNumbers }),
-          });
-          if (!res.ok) throw deps.createError(res.status, await res.text());
-          return await res.json() as R2RelayPartUrlsResponse;
-        });
+        const result = await runWithR2TransientRetry(deps, batchSignal, R2_RELAY_LIMITS.PART_MAX_RETRIES, false, () =>
+          withR2RequestWatchdog(batchSignal, fetchTimeoutMs, deps.createError, async (attemptSignal) => {
+            const res = await deps.rawFetch(partsUrl, {
+              method: 'POST',
+              signal: attemptSignal,
+              body: JSON.stringify({ partNumbers }),
+            });
+            throwIfAborted(attemptSignal);
+            if (!res.ok) throw deps.createError(res.status, await res.text());
+            return await res.json() as R2RelayPartUrlsResponse;
+          }),
+        );
         const map = new Map<number, R2MultipartPartSpec>();
         for (const spec of result.parts) map.set(spec.partNumber, spec);
         return map;
@@ -620,23 +708,9 @@ export async function executeResumableR2Upload<TAttachment>(
 
       emitProgress(50);
 
-      const commitUrl = deps.withSessionName(
-        `${basePath}/${encodeURIComponent(multipartStage.id)}/commit`,
-        sessionName,
-      );
       for (let repairAttempt = 0; repairAttempt < 3; repairAttempt++) {
         try {
-          const committed = await runWithR2TransientRetry(deps, signal, 3, false, async () => {
-            const commit = await deps.rawFetch(commitUrl, {
-              method: 'POST',
-              signal,
-              headers: { Accept: 'application/x-ndjson' },
-            });
-            return await consumeCommitResponse<TAttachment>(commit, deps.createError, (loaded, total) => {
-              const pct = 50 + (loaded * 50) / Math.max(1, total);
-              emitProgress(Math.min(99.9, pct));
-            });
-          });
+          const committed = await commitUpload(multipartStage.id);
           clearSavedR2UploadId(storageKey);
           emitProgress(100);
           return committed;
@@ -656,18 +730,7 @@ export async function executeResumableR2Upload<TAttachment>(
     }
 
     emitProgress(50);
-    const commitUrl = deps.withSessionName(`${basePath}/${encodeURIComponent(stage.id)}/commit`, sessionName);
-    const result = await runWithR2TransientRetry(deps, signal, 3, false, async () => {
-      const commit = await deps.rawFetch(commitUrl, {
-        method: 'POST',
-        signal,
-        headers: { Accept: 'application/x-ndjson' },
-      });
-      return await consumeCommitResponse<TAttachment>(commit, deps.createError, (loaded, total) => {
-        const pct = 50 + (loaded * 50) / Math.max(1, total);
-        emitProgress(Math.min(99.9, pct));
-      });
-    });
+    const result = await commitUpload(stage.id);
     emitProgress(100);
     return result;
   } catch (err) {

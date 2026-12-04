@@ -1029,7 +1029,8 @@ async function fetchRelayUpload(
   downloadUrl: string,
   resolved: string,
   expectedSize: number,
-  onProgress?: (loaded: number, total: number) => void,
+  onProgress: (loaded: number, total: number) => void,
+  onBytes: () => void,
 ): Promise<number> {
   let lastErr: unknown;
   let maxReported = 0;
@@ -1055,6 +1056,7 @@ async function fetchRelayUpload(
       }
       maxReported = Math.max(maxReported, loaded);
       const resumeFrom = loaded;
+      armStallWatchdog();
       const response = await withPreConnectRetry(() => fetch(downloadUrl, {
         ...(resumeFrom > 0 ? { headers: { Range: formatFileTransferRangeRequest(resumeFrom) } } : {}),
         signal: attemptController.signal,
@@ -1094,7 +1096,7 @@ async function fetchRelayUpload(
         if (force || (pct !== lastPct && (now - lastSentAt >= 250 || pct >= 100))) {
           lastPct = pct;
           lastSentAt = now;
-          onProgress?.(reported, expectedSize);
+          onProgress(reported, expectedSize);
         }
       };
       reportProgress(true);
@@ -1103,6 +1105,7 @@ async function fetchRelayUpload(
         transform(chunk: Buffer, _encoding, callback) {
           armStallWatchdog();
           loaded += chunk.length;
+          onBytes();
           reportProgress();
           callback(null, chunk);
         },
@@ -1353,9 +1356,16 @@ export async function handleFileUploadFetch(cmd: Record<string, unknown>, server
       throw new Error('missing_download_url');
     }
 
-    const size = await fetchRelayUpload(downloadUrl, resolved, msg.size, (loaded, total) => {
-      sendUploadProgress(serverLink, uploadId, loaded, total);
-    });
+    const size = await fetchRelayUpload(
+      downloadUrl,
+      resolved,
+      msg.size,
+      (loaded, total) => sendUploadProgress(serverLink, uploadId, loaded, total),
+      () => {
+        // Byte activity can be healthy without moving the reported percentage.
+        if (msg.clientUploadId && uploadClaim) touchClientUploadClaim(msg.clientUploadId, uploadClaim);
+      },
+    );
     await finalizeUploadedFile({
       uploadId,
       filename: storageId,

@@ -639,10 +639,10 @@ describe('auditor R2 boundary counterexamples', () => {
     vi.stubGlobal('XMLHttpRequest', HttpAttachmentXhr);
 
     // 1. 503 on R2 upload ticket falls back to app-server HTTP XHR even when download toggle is DIRECT
-    fetchMock.mockReset().mockResolvedValueOnce(new Response('r2 down', { status: 503 }));
+    fetchMock.mockReset().mockImplementation(async () => new Response('r2 down', { status: 503 }));
     const httpResult = await uploadFile('srv', new File(['hello'], 'fallback.txt'), undefined, undefined);
     expect(httpResult.attachment.id).toBe('att-http-fallback');
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls[0]![0]).toContain('/r2-relay/uploads');
     expect(open).toHaveBeenCalledWith('POST', expect.stringContaining('/api/server/srv/upload'));
 
@@ -1168,5 +1168,162 @@ describe('auditor round 2 R2 resume boundaries', () => {
     await vi.waitFor(() => {
       expect(fetchMock.mock.calls.some(([u, init]) => String(u).includes('/r2-relay/uploads?clientUploadId=cid-pre-abort') && init?.method === 'DELETE')).toBe(true);
     });
+  });
+});
+
+describe('R2 upload liveness', () => {
+  const partSize = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+
+  afterEach(() => vi.useRealTimers());
+
+  function commitStream(start: UnderlyingSource<Uint8Array>['start'], cancel?: UnderlyingSource<Uint8Array>['cancel']) {
+    return new Response(new ReadableStream<Uint8Array>({ start, cancel }), {
+      headers: { 'content-type': 'application/x-ndjson' },
+    });
+  }
+
+  const frame = (event: unknown) => new TextEncoder().encode(JSON.stringify(event) + '\n');
+
+  it('retries stalled stage headers and a shared part-URL response body without wedging concurrent workers', async () => {
+    vi.useFakeTimers();
+    const file = new File([new Uint8Array(2 * partSize + 1)], 'stall-prefetch.bin');
+    const stageSignals: AbortSignal[] = [];
+    const partSignals: AbortSignal[] = [];
+    const uploads: string[] = [];
+    class Xhr {
+      status = 200;
+      upload = {};
+      onload?: () => void;
+      open(_method: string, url: string) { uploads.push(url); }
+      send() { this.onload?.(); }
+    }
+    vi.stubGlobal('XMLHttpRequest', Xhr);
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (url.endsWith('/commit')) return Response.json({ ok: true, attachment: { id: 'done' } });
+      if (url.endsWith('/parts')) {
+        partSignals.push(init.signal!);
+        if (partSignals.length === 1) return new Response(new ReadableStream());
+        const { partNumbers } = JSON.parse(String(init.body)) as { partNumbers: number[] };
+        return Response.json({ parts: partNumbers.map((n) => ({
+          partNumber: n, url: 'https://r2.example/part-' + n,
+        })) });
+      }
+      stageSignals.push(init.signal!);
+      if (stageSignals.length === 1) return new Promise<Response>(() => {});
+      return Response.json({ id: 'mp-stall', mode: 'multipart', partSize, totalParts: 3, uploadedParts: [] });
+    });
+
+    const pending = tryUploadR2File('srv', file, undefined, 'stall-prefetch', undefined, undefined, undefined, {
+      allowServerR2: true, fetchTimeoutMs: 100, retryBaseDelayMs: 0,
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(stageSignals).toHaveLength(2);
+    expect(stageSignals[0]?.aborted).toBe(true);
+    expect(partSignals).toHaveLength(2);
+    expect(partSignals[0]?.aborted).toBe(true);
+    expect(uploads.sort()).toEqual([
+      'https://r2.example/part-1', 'https://r2.example/part-2', 'https://r2.example/part-3',
+    ]);
+    await expect(pending).resolves.toMatchObject({ attachment: { id: 'done' } });
+  });
+
+  it('aborts a stalled commit, resumes the same ticket, and keeps repeated heartbeats alive', async () => {
+    vi.useFakeTimers();
+    const file = new File([new Uint8Array(partSize + 1)], 'stall-commit.bin');
+    const progress = vi.fn();
+    const stalledReader = vi.fn();
+    const commitAttempts: { url: string; signal: AbortSignal }[] = [];
+    const preparing = frame({ phase: R2_RELAY_PHASE.PREPARING, loadedBytes: 1, totalBytes: 2 });
+    let heartbeatStream!: ReadableStreamDefaultController<Uint8Array>;
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (!url.endsWith('/commit')) {
+        return Response.json({ id: 'mp-commit', mode: 'multipart', partSize, totalParts: 2, completed: true });
+      }
+      commitAttempts.push({ url, signal: init.signal! });
+      return commitAttempts.length === 1
+        ? commitStream((stream) => stream.enqueue(preparing), stalledReader)
+        : commitStream((stream) => { heartbeatStream = stream; });
+    });
+
+    const pending = tryUploadR2File('srv', file, progress, 'stall-commit', undefined, undefined, undefined, {
+      allowServerR2: true, commitStallTimeoutMs: 45_000, retryBaseDelayMs: 0,
+    });
+    await vi.advanceTimersByTimeAsync(45_001);
+    expect(commitAttempts).toHaveLength(2);
+    expect(commitAttempts[0]?.signal.aborted).toBe(true);
+    expect(commitAttempts[1]?.url).toBe(commitAttempts[0]?.url);
+    expect(stalledReader).toHaveBeenCalledTimes(1);
+
+    for (let i = 0; i < 6; i++) {
+      heartbeatStream.enqueue(preparing);
+      await vi.advanceTimersByTimeAsync(R2_RELAY_LIMITS.COMMIT_HEARTBEAT_MS);
+    }
+    heartbeatStream.enqueue(frame({ phase: R2_RELAY_PHASE.DONE, ok: true, attachment: { id: 'done' } }));
+    // A terminal frame is authoritative even if the server does not close the stream.
+    await expect(pending).resolves.toMatchObject({ attachment: { id: 'done' } });
+    expect(commitAttempts).toHaveLength(2);
+    expect(progress.mock.calls.flat()).toEqual([50, 75, 100]);
+  });
+
+  it('cancels a stalled commit immediately without retrying or retaining the multipart ticket', async () => {
+    const abort = new AbortController();
+    const file = new File([new Uint8Array(partSize + 1)], 'cancel-commit.bin');
+    const cancelStream = vi.fn();
+    let startCommit!: () => void;
+    const commitStarted = new Promise<void>((resolve) => { startCommit = resolve; });
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ id: 'cancel-me', mode: 'multipart', partSize, totalParts: 2, completed: true }))
+      .mockImplementationOnce(async () => commitStream(() => startCommit(), cancelStream))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const pending = tryUploadR2File('srv', file, undefined, 'cancel-commit', abort.signal, undefined, undefined, {
+      allowServerR2: true,
+    });
+    const canceled = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await commitStarted;
+    // Let the mocked fetch response reach the stream reader.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    abort.abort();
+    await canceled;
+    expect(cancelStream).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({ method: 'DELETE' });
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('keeps explicit R2 failures on the same multipart ticket and avoids legacy HTTP upload', async () => {
+    const { uploadFileWithDirectFallback } = await import('../src/direct-file-transfer.js');
+    const file = new File([new Uint8Array(partSize + 1)], 'no-fallback.bin');
+    const request = { ws: null, serverId: 'srv', clientUploadId: 'explicit-retry', file, preferRelay: true };
+    const openXhr = vi.fn();
+    class LegacyXhr {
+      open() {
+        openXhr();
+        throw new Error('legacy HTTP upload was attempted');
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', LegacyXhr);
+    const stage = () => Response.json({ id: 'keep-me', mode: 'multipart', partSize, totalParts: 2, completed: true });
+    fetchMock.mockResolvedValueOnce(stage()).mockResolvedValueOnce(new Response('commit failed', { status: 400 }));
+    await expect(uploadFileWithDirectFallback(request)).rejects.toMatchObject({ status: 400 });
+    expect(openXhr).not.toHaveBeenCalled();
+
+    // Capability loss between attempts must not consume the saved R2 progress.
+    setServerR2RelayEnabled(false);
+    await expect(uploadFileWithDirectFallback(request)).rejects.toMatchObject({ status: 503 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(openXhr).not.toHaveBeenCalled();
+
+    setServerR2RelayEnabled(true);
+    fetchMock.mockResolvedValueOnce(stage()).mockResolvedValueOnce(Response.json({ ok: true, attachment: { id: 'resumed' } }));
+    await expect(uploadFileWithDirectFallback(request)).resolves.toMatchObject({ attachment: { id: 'resumed' } });
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1].body))).toMatchObject({ resumeUploadId: 'keep-me' });
+  });
+
+  it('preserves explicit R2 errors from the standalone upload entry point', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    await expect(uploadFile('srv', new File(['x'], 'explicit.txt'), undefined, undefined, undefined, undefined, undefined, {
+      preferRelay: true,
+    })).rejects.toMatchObject({ status: 503 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

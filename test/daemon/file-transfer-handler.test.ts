@@ -725,6 +725,63 @@ describe('file-transfer local handle hardening', () => {
     }));
   });
 
+  it('refreshes the relay upload claim on bytes below the next reported percentage', async () => {
+    const transfer = await loadFileTransferHandler(fakeHome);
+    const done = createServerLinkMock();
+    const clientUploadId = 'relay-claim-progress';
+    const size = 1024;
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream)));
+    const upload = transfer.handleFileUploadFetch({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      relayMode: FILE_RELAY_MODE.R2,
+      uploadId: 'relay-claim-1',
+      clientUploadId,
+      filename: 'claim-progress.bin',
+      size,
+      downloadUrl: 'https://relay.example/upload-staged/claim-progress',
+    }, done.serverLink as never);
+
+    let retry: Promise<void> | undefined;
+    const joined = createServerLinkMock();
+    try {
+      await vi.waitFor(() => expect(done.sent).toContainEqual(expect.objectContaining({
+        type: FILE_TRANSFER_MSG.UPLOAD_PROGRESS, loaded: 0,
+      })));
+      const claimedAt = transfer.clientUploadClaimLastProgressAt(clientUploadId);
+      expect(claimedAt).not.toBeNull();
+      const nextTick = claimedAt! + 1_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(nextTick);
+      try {
+        source.enqueue(new Uint8Array([7]));
+        const filePath = path.join(fakeHome, '.imcodes', 'uploads', 'claim-progress.bin');
+        await vi.waitFor(async () => expect((await stat(filePath)).size).toBe(1));
+        expect(transfer.clientUploadClaimLastProgressAt(clientUploadId)).toBe(nextTick);
+        expect(done.sent).toHaveLength(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+      retry = transfer.handleFileUploadFetch({
+        type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+        relayMode: FILE_RELAY_MODE.R2,
+        uploadId: 'relay-claim-2',
+        clientUploadId,
+        filename: 'claim-retry.bin',
+        size,
+        downloadUrl: 'https://relay.example/upload-staged/claim-retry',
+      }, joined.serverLink as never);
+    } finally {
+      source.enqueue(new Uint8Array(size - 1));
+      source.close();
+      await Promise.all([upload, retry]);
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(joined.sent).toContainEqual(expect.objectContaining({
+      type: FILE_TRANSFER_MSG.UPLOAD_DONE, uploadId: 'relay-claim-2',
+    }));
+  });
+
   it('resumes a broken relay upload fetch from the bytes already written', async () => {
     const transfer = await loadFileTransferHandler(fakeHome);
     let breakConnection!: () => void;

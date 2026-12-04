@@ -40,7 +40,7 @@ import {
 import { FILE_RELAY_MODE, R2_RELAY_API, R2_RELAY_PHASE, R2_RELAY_ERROR, type R2RelayProgress, type R2RelayReady } from '@shared/r2-relay.js';
 import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
 import { isServerR2RelayEnabled, readFileRelayMode, setFileRelayUser } from './r2-relay-preference.js';
-import { executeResumableR2Upload } from './r2-resumable-upload.js';
+import { executeResumableR2Upload, hasSavedR2MultipartUpload, type R2ResumableUploadDeps } from './r2-resumable-upload.js';
 import {
   registerVoiceHotwordsSyncClient,
   setVoiceHotwordsAuthScope,
@@ -3283,10 +3283,11 @@ export async function uploadFile(
   options?: { skipR2Fallback?: boolean; preferRelay?: boolean },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse }> {
   return withBackgroundTransferKeepAlive(async () => {
-    const useR2 = !options?.skipR2Fallback
-      && !destinationDirectory
-      && isServerR2RelayEnabled();
-    if (useR2) {
+    const canUseR2 = !options?.skipR2Fallback && !destinationDirectory;
+    const preferR2 = canUseR2 && options?.preferRelay;
+    if (canUseR2 && (isServerR2RelayEnabled()
+      || (preferR2 && hasSavedR2MultipartUpload(getExpectedUserId(), serverId, file, clientUploadId, sessionName)))) {
+      throwIfAborted(signal);
       try {
         const relayResult = await tryUploadR2File(
           serverId,
@@ -3300,8 +3301,9 @@ export async function uploadFile(
         );
         if (relayResult) return relayResult;
       } catch (error) {
-        if (isR2TerminalError(error, signal)) throw error;
+        if (preferR2 || isR2TerminalError(error, signal)) throw error;
       }
+      if (preferR2) throw new ApiError(503, R2_RELAY_ERROR.FAILED);
     }
     let highestProgress = -1;
     const emitProgress = (pct: number) => {
@@ -5076,7 +5078,7 @@ async function runR2StepWithLifecycleRecovery<T>(
 
 export async function tryUploadR2File(serverId: string, file: File, onProgress?: (pct: number) => void,
   clientUploadId?: string, signal?: AbortSignal, sessionName?: string, destinationDirectory?: string,
-  options?: { allowServerR2?: boolean; partStallTimeoutMs?: number; retryBaseDelayMs?: number },
+  options?: Pick<R2ResumableUploadDeps, 'partStallTimeoutMs' | 'fetchTimeoutMs' | 'commitStallTimeoutMs' | 'retryBaseDelayMs'> & { allowServerR2?: boolean },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> {
   const allowed = options?.allowServerR2 ? isServerR2RelayEnabled() : isR2RelaySelected();
   if (!allowed || destinationDirectory) return null;
@@ -5098,6 +5100,8 @@ export async function tryUploadR2File(serverId: string, file: File, onProgress?:
       runWithLifecycleRecovery: (stepSignal, run) => runR2StepWithLifecycleRecovery(lifecycleState, stepSignal, run),
       getExpectedUserId,
       partStallTimeoutMs: options?.partStallTimeoutMs,
+      fetchTimeoutMs: options?.fetchTimeoutMs,
+      commitStallTimeoutMs: options?.commitStallTimeoutMs,
       retryBaseDelayMs: options?.retryBaseDelayMs,
     },
   });
