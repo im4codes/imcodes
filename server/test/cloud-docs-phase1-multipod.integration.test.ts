@@ -611,6 +611,8 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       });
       expect(await release.json()).toMatchObject({ ok: true, roomClosed: leaving === 'clean' });
       if (leaving === 'saving') {
+        expect(await getCloudDocEditorSessionById(dbB, docId, fileId, sessionId))
+          .toMatchObject({ status: 'closed', closed_seq: null });
         expect((await writeMarkdown(app, docId)).status).toBe(409);
         expect((await wopi('PUT', '/contents', '# Saved by Collabora')).status).toBe(200);
         expect((await wopi('UNLOCK')).status).toBe(200);
@@ -618,7 +620,13 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     }
     expect((await writeMarkdown(app, docId)).status).toBe(200);
     expect(await listActiveWopiLocksForDoc(dbB, docId, Date.now())).toHaveLength(0);
-    expect((await getCloudDocEditorSessionById(dbB, docId, fileId, sessionId))?.status).toBe('closed');
+    const released = await getCloudDocEditorSessionById(dbB, docId, fileId, sessionId);
+    if (leaving === 'abandoned') {
+      expect(released?.status).toBe('closed');
+    } else {
+      // A proven room with no pending live operation is removed by reconciliation.
+      expect(released).toBeNull();
+    }
   });
 
   it('recovers a stale OnlyOffice session before an idempotent POST /ops writes', async () => {

@@ -3177,7 +3177,7 @@ describe('Phase 2 Multi-Pod L2 PostgreSQL Integration', () => {
             `INSERT INTO cloud_doc_wopi_locks (
                file_id, doc_id, lock_id, lock_instance_id, expires_at, updated_at, base_version
              ) VALUES ($1, $2, 'lock-legacy-124', NULL, $3, $4, 1)`,
-            [fileId, coolLegDocId, legExp, Date.now() - 10_000],
+            [fileId, coolLegDocId, legExp, Date.now()],
           );
           await adminDb.execute(
             `INSERT INTO cloud_doc_editor_sessions (
@@ -3204,7 +3204,7 @@ describe('Phase 2 Multi-Pod L2 PostgreSQL Integration', () => {
             3600,
           ).accessToken;
 
-          // Blocked while legacy lock/session active
+          // A recent native WOPI lock still fences writes during the reconnect grace period.
           const coolBlocked = await fetch(`${cPodA.baseUrl}/api/cloud-docs/${coolLegDocId}/ops`, {
             method: 'POST',
             headers: { ...bearer('mp2-owner'), 'Content-Type': 'application/json' },

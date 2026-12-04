@@ -581,7 +581,7 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
   onEditorReady?: () => void;
   onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
-  saveCollaboraOnReleaseRef: { current: (() => boolean) | null };
+  saveCollaboraOnReleaseRef: { current: ((editorSessionToken: string) => boolean) | null };
   allocateEditorGeneration?: () => number;
   onEditorGenerationChange?: (generation: number) => void;
   liveOpHandlerRef?: { current: ((event: CloudDocLiveOpEvent) => void) | null };
@@ -990,7 +990,8 @@ function OnlyOfficeEmbeddedEditor({
     };
 
     const iframeEl = collaboraIframeRef.current;
-    saveCollaboraOnReleaseRef.current = () => {
+    saveCollaboraOnReleaseRef.current = (editorSessionToken) => {
+      if (ooConfig.editorSessionToken !== editorSessionToken) return false;
       const frameWindow = iframeEl?.contentWindow;
       if (!frameWindow || !readyFired) return false;
       try {
@@ -1041,7 +1042,7 @@ function OnlyOfficeEmbeddedEditor({
       window.removeEventListener('message', onWindowMessage);
       iframeEl?.removeEventListener('load', onIframeLoad);
     };
-  }, [isCollabora, scriptError, ooConfig.collaboraUrl, ooConfig.wopiAccessToken, ooConfig.wopiAccessTokenTtl, resolvedFileType, retryCount, saveCollaboraOnReleaseRef]);
+  }, [isCollabora, scriptError, ooConfig.collaboraUrl, ooConfig.wopiAccessToken, ooConfig.wopiAccessTokenTtl, ooConfig.editorSessionToken, resolvedFileType, retryCount, saveCollaboraOnReleaseRef]);
 
   useEffect(() => {
     if (isCollabora) return;
@@ -1703,7 +1704,7 @@ function OfficePreviewDocument({
   const [reloadingCollabora, setReloadingCollabora] = useState(false);
   const fallbackRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
   const editSyncStateRef = useRef<OfficeEditSyncState>(effectiveInitialMode === 'view' ? 'clean' : 'unknown');
-  const saveCollaboraOnReleaseRef = useRef<(() => boolean) | null>(null);
+  const saveCollaboraOnReleaseRef = useRef<((editorSessionToken: string) => boolean) | null>(null);
   const loadedRevisionRef = useRef<LoadedDocRevision | null>(null);
   const pendingExternalRevisionRef = useRef<LoadedDocRevision | null>(null);
   const docStateGenRef = useRef(0);
@@ -2154,7 +2155,7 @@ function OfficePreviewDocument({
       if (!cloudDocId || !editorSessionToken || released) return;
       released = true;
       const collaboraSaving = editorEngine === 'collabora' && editSyncStateRef.current === 'dirty'
-        && saveCollaboraOnReleaseRef.current?.() === true;
+        && saveCollaboraOnReleaseRef.current?.(editorSessionToken) === true;
       globalTaskModeStore.releaseCloudDocEditorSession?.(cloudDocId, editorSessionToken, collaboraSaving);
       void releaseCloudDocEditorSession(cloudDocId, editorSessionToken, collaboraSaving).catch(() => {});
     };
