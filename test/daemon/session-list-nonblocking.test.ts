@@ -6,6 +6,7 @@ const quotaMocks = vi.hoisted(() => {
     hangingResolvers.push(() => resolve(null));
   });
   return {
+    pendingHangingCount: () => hangingResolvers.length,
     releaseHanging: () => {
       while (hangingResolvers.length > 0) {
         hangingResolvers.pop()?.();
@@ -101,8 +102,8 @@ import { listSessions, removeSession, upsertSession } from '../../src/store/sess
 describe('non-blocking buildSessionList & buildSubSessionSyncPayload', () => {
   beforeEach(() => {
     quotaMocks.releaseHanging();
-    for (const [key, fn] of Object.entries(quotaMocks)) {
-      if (key !== 'releaseHanging') (fn as ReturnType<typeof vi.fn>).mockClear();
+    for (const fn of Object.values(quotaMocks)) {
+      if (vi.isMockFunction(fn)) fn.mockClear();
     }
     __resetBackgroundQuotaRefreshForTests();
     for (const s of listSessions()) removeSession(s.name);
@@ -112,7 +113,7 @@ describe('non-blocking buildSessionList & buildSubSessionSyncPayload', () => {
     quotaMocks.releaseHanging();
   });
 
-  it('returns cached quotas/models in milliseconds even when agy/claude/grok/muse probes hang and deduplicates background refreshes', async () => {
+  it('returns cached quotas/models while probes hang and deduplicates background refreshes', async () => {
     const now = Date.now();
     for (const [name, agentType] of [
       ['deck_agy_brain', 'agy-sdk'],
@@ -141,7 +142,9 @@ describe('non-blocking buildSessionList & buildSubSessionSyncPayload', () => {
     const sessions = await buildSessionList();
     const elapsedMs = Date.now() - startMs;
 
-    expect(elapsedMs).toBeLessThan(100);
+    // The four quota probes and the Qwen OAuth refresh are still pending.
+    expect(quotaMocks.pendingHangingCount()).toBe(5);
+    expect(elapsedMs).toBeLessThan(1_000);
     expect(sessions).toHaveLength(5);
     expect(quotaMocks.getQwenRuntimeConfig).toHaveBeenCalledWith({ probe: false });
     expect(sessions.find((s) => s.name === 'deck_agy_brain')).toMatchObject({
@@ -204,7 +207,8 @@ describe('non-blocking buildSessionList & buildSubSessionSyncPayload', () => {
     ]);
     const elapsedMs = Date.now() - startMs;
 
-    expect(elapsedMs).toBeLessThan(100);
+    expect(quotaMocks.pendingHangingCount()).toBe(4);
+    expect(elapsedMs).toBeLessThan(1_000);
     expect(payloads[0]).toMatchObject({ quotaLabel: 'Gemini 15% · Claude 25%' });
     expect(payloads[1]).toMatchObject({ quotaLabel: '5h 12% · 7d 34%' });
     expect(payloads[2]).toMatchObject({ quotaLabel: '31d 8% 12d' });
@@ -234,6 +238,7 @@ describe('non-blocking buildSessionList & buildSubSessionSyncPayload', () => {
     });
 
     let cachedClaudeQuota: { quotaLabel: string; quotaMeta: Record<string, unknown> } | null = null;
+    let claudeProbeResolved = false;
     let resolveClaudeProbe!: (v: typeof cachedClaudeQuota) => void;
     const claudeProbePromise = new Promise<typeof cachedClaudeQuota>((resolve) => {
       resolveClaudeProbe = resolve;
@@ -253,7 +258,8 @@ describe('non-blocking buildSessionList & buildSubSessionSyncPayload', () => {
     const startMs = Date.now();
     handleWebCommand({ type: 'get_sessions' }, serverLink as never);
     await vi.waitFor(() => expect(sentFrames).toHaveLength(1));
-    expect(Date.now() - startMs).toBeLessThan(200);
+    expect(claudeProbeResolved).toBe(false);
+    expect(Date.now() - startMs).toBeLessThan(1_000);
     expect(sentFrames[0]).toMatchObject({ type: 'session_list' });
     const firstSessions = sentFrames[0]!.sessions as Array<Record<string, unknown>>;
     expect(firstSessions.find((s) => s.name === 'deck_claude_push_brain')?.quotaLabel).toBeUndefined();
@@ -267,6 +273,7 @@ describe('non-blocking buildSessionList & buildSubSessionSyncPayload', () => {
       },
     };
     cachedClaudeQuota = freshQuota;
+    claudeProbeResolved = true;
     resolveClaudeProbe(freshQuota);
 
     await vi.waitFor(() => expect(sentFrames).toHaveLength(2));
@@ -353,6 +360,7 @@ describe('non-blocking buildSessionList & buildSubSessionSyncPayload', () => {
 
     handleWebCommand({ type: 'get_sessions' }, serverLink as never);
     await vi.waitFor(() => expect(sentFrames).toHaveLength(1));
+    expect(qwenProbeResolved).toBe(false);
     const firstQwen = (sentFrames[0]!.sessions as Array<Record<string, unknown>>)
       .find((s) => s.name === 'deck_qwen_oauth_push_brain');
     expect(firstQwen?.qwenAuthType).toBe('qwen-oauth');
