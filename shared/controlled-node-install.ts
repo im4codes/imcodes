@@ -23,6 +23,11 @@ export const CONTROLLED_NODE_INSTALL_EXECUTABLE_PATH = `/api/enroll${CONTROLLED_
 export const CONTROLLED_NODE_INSTALL_EXECUTABLE_TOKEN_PARAM = 'token' as const;
 export const CONTROLLED_NODE_INSTALL_TICKET_FIELD = 'ticket' as const;
 
+export const CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE = {
+  PAYLOAD: 'IM.codes: enrollment payload download timed out.',
+  BINARY: 'IM.codes: binary download timed out.',
+} as const;
+
 export const CONTROLLED_NODE_ENROLL_STDIN_MAX_BYTES = ENROLLMENT_BLOB_MAX_BODY_BYTES;
 export const CONTROLLED_NODE_ENROLL_TOKEN_MAX_BYTES = 4096;
 export const CONTROLLED_NODE_SERVER_URL_MAX_CHARS = 512;

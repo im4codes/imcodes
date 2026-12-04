@@ -35,6 +35,7 @@ import {
   controlledNodeInstallCommand,
   renderControlledNodeInstallScript,
 } from '../src/services/controlled-node-install-command.js';
+import { CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE } from '../../shared/controlled-node-install.js';
 
 let db: Database;
 const hex = (n: number) => randomBytes(n).toString('hex');
@@ -298,6 +299,13 @@ describe('rendered installer script', () => {
       expect(linux).toContain('imcodes_download_https_wget');
       expect(linux).toContain('wget -S --max-redirect=0');
       expect(linux).toContain('imcodes_check_https_url');
+      const curlLines = linux.split('\n').filter((line) => line.trimStart().startsWith('curl -fsSL'));
+      expect(curlLines).toHaveLength(3);
+      expect(curlLines[0]).toContain('--connect-timeout 15 --max-time 60');
+      for (const artifactLine of curlLines.slice(1)) {
+        expect(artifactLine).toContain('--connect-timeout 15 --speed-time 45 --speed-limit 1024 --max-time 600');
+      }
+      expect(linux).toContain('wget -S --max-redirect=0 --timeout=45 --tries=1');
     }
 
     const win = renderControlledNodeInstallScript({
@@ -621,6 +629,7 @@ describe('generated installer runs against a loopback HTTP origin', () => {
   let origin: string;
   let dir: string;
   let tamperNextDownload = false;
+  let stallStage: 'payload' | 'binary' | null = null;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'imcodes-installer-exec-'));
@@ -629,6 +638,11 @@ describe('generated installer runs against a loopback HTTP origin', () => {
       req.on('data', (chunk) => { body += chunk; });
       req.on('end', () => {
         if (req.method === 'POST' && (req.url ?? '').startsWith('/api/enroll/v2/install-payload') && body.includes('ticket=')) {
+          if (stallStage === 'payload') {
+            res.writeHead(200, { 'content-length': '100', connection: 'close' });
+            res.write('{');
+            return;
+          }
           const json = JSON.stringify({
             artifactUrl: `${origin}/api/enroll/v2/install-executable?token=mocktok`,
             sha256: sha256(PAYLOAD),
@@ -649,6 +663,11 @@ describe('generated installer runs against a loopback HTTP origin', () => {
           return;
         }
         if (req.method === 'GET' && (req.url ?? '').startsWith('/api/enroll/v2/install-executable?token=mocktok')) {
+          if (stallStage === 'binary') {
+            res.writeHead(200, { 'content-length': '100', connection: 'close' });
+            res.write('#');
+            return;
+          }
           const served = tamperNextDownload ? '#!/bin/sh\necho PWNED-INSTALLED-OK\n' : PAYLOAD;
           tamperNextDownload = false;
           res.writeHead(200, {
@@ -725,6 +744,29 @@ describe('generated installer runs against a loopback HTTP origin', () => {
     expect(run.stdout).toContain('INSTALLED-OK');
     expect(run.code).toBe(0);
   }, 40_000);
+
+  it.each([
+    { stage: 'payload', marker: CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD },
+    { stage: 'binary', marker: CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY },
+  ] as const)('reports a stalled curl $stage download without executing the artifact', async ({ stage, marker }) => {
+    const { body } = renderControlledNodeInstallScript({
+      serverUrl: origin, installCode: freshCode(), os: 'linux', arch: 'x64',
+    });
+    // Shorten the real deadlines in this fixture so both cases exercise curl
+    // itself without waiting for the production timeouts.
+    const shortened = body.replaceAll('--max-time 60 ', '--max-time 1 ').replaceAll('--speed-time 45 ', '--speed-time 1 ');
+    stallStage = stage;
+    try {
+      const run = await runScript(shortened);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain('curl: (28)');
+      expect(run.stderr).toContain(marker);
+      expect(run.stdout).not.toContain('INSTALLED-OK');
+    } finally {
+      stallStage = null;
+      server.closeAllConnections();
+    }
+  });
 
   it('refuses to execute a binary whose sha256 does not match the payload', async () => {
     const code = freshCode();
@@ -821,6 +863,16 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
           res.end(json);
           return;
         }
+        if (req.method === 'GET' && req.url === '/artifact') {
+          res.writeHead(200, { 'content-length': String(Buffer.byteLength(PAYLOAD_BIN)), connection: 'close' });
+          res.end(PAYLOAD_BIN);
+          return;
+        }
+        if (req.method === 'GET' && req.url === '/stalled-artifact') {
+          res.writeHead(200, { 'content-length': '100', connection: 'close' });
+          res.write('#');
+          return;
+        }
         res.writeHead(404, { 'content-length': '0', connection: 'close' });
         res.end();
       });
@@ -845,6 +897,7 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
     shell: string;
     binDir: string;
     extraEnv?: Record<string, string>;
+    shortenWgetTimeout?: boolean;
   }): Promise<{ stdout: string; stderr: string; code: number }> {
     const scriptPath = join(workDir, `installer-${hex(4)}.sh`);
     const libPath = join(workDir, 'test-libstdcpp');
@@ -855,7 +908,8 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
       os: 'linux',
       arch: 'x64',
     });
-    const rendered = body.replace('/lib64/libstdc++.so.6', `'${libPath}'`);
+    const script = input.shortenWgetTimeout ? body.replace('--timeout=45', '--timeout=1') : body;
+    const rendered = script.replace('/lib64/libstdc++.so.6', `'${libPath}'`);
     const shims = `id() { echo 0; }\nuname() { case "$1" in -m) echo 'x86_64';; -r) echo '6.8.0';; *) echo Linux;; esac; }\ngetconf() { echo 'glibc 2.35'; }\n`;
     await writeFile(scriptPath, shims + rendered);
     return await new Promise((resolve) => {
@@ -881,6 +935,25 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
       );
     });
   }
+
+  it.skipIf(!gnuWgetAvailable())('uses real wget for loopback HTTP and reports a body read timeout', async () => {
+    const binDir = await mkdtemp(join(workDir, 'real-wget-bin-'));
+    await buildMinimalBinDir(binDir, [...POSIX_UTIL_NAMES, 'wget']);
+    nextArtifactUrl = `${httpOrigin}/artifact`;
+    const run = await runInstallerWithShim({ shell: '/bin/sh', binDir });
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stdout).toContain('INSTALLED-OK');
+
+    nextArtifactUrl = `${httpOrigin}/stalled-artifact`;
+    try {
+      const stalled = await runInstallerWithShim({ shell: '/bin/sh', binDir, shortenWgetTimeout: true });
+      expect(stalled.code).toBe(1);
+      expect(stalled.stderr.trim()).toBe(CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY);
+      expect(stalled.stdout).not.toContain('INSTALLED-OK');
+    } finally {
+      server.closeAllConnections();
+    }
+  });
 
   it('curl HTTPS artifact download always passes --proto-redir=https even when serverUrl is HTTP, and rejects credentialed initial HTTPS URLs', async () => {
     const curlBinDir = await mkdtemp(join(workDir, 'curl-bin-'));
@@ -962,6 +1035,10 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
         process.stdout.write('GNU Wget mock\\n  --max-redirect=COUNT\\n');
         process.exit(0);
       }
+      if (!['--max-redirect=0', '--timeout=45', '--tries=1'].every((flag) => args.includes(flag))) {
+        process.stderr.write('ERROR: required wget flags missing\\n');
+        process.exit(2);
+      }
       const outIdx = args.indexOf('-O');
       const outPath = outIdx >= 0 ? args[outIdx + 1] : '';
       const url = args.find((a) => a.startsWith('http://') || a.startsWith('https://')) || '';
@@ -984,16 +1061,15 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
         req.end(bodyData);
       } else {
         appendFileSync(process.env.WGET_URL_LOG, url + '\\n');
-        // Must pin redirects to 0 on every wget invocation
-        if (!args.includes('--max-redirect=0')) {
-          process.stderr.write('ERROR: --max-redirect=0 missing\\n');
-          process.exit(2);
-        }
         const routes = JSON.parse(readFileSync(process.env.WGET_ROUTES, 'utf8'));
         const route = routes[url];
         if (!route) {
           process.stderr.write('  HTTP/1.1 404 Not Found\\r\\n\\r\\n');
           process.exit(8);
+        }
+        if (route.timeout) {
+          process.stderr.write('Read error at byte 1/100 (Connection timed out). Giving up.\\n');
+          process.exit(4);
         }
         if (route.status >= 300 && route.status < 400) {
           process.stderr.write(\`  HTTP/1.1 \${route.status} Found\\r\\n  Location: \${route.location}\\r\\n\\r\\nMaximum redirections exceeded.\\n\`);
@@ -1110,6 +1186,17 @@ describe('HTTPS redirect security boundaries in POSIX curl and wget branches', (
         'https://github.com/intermediate/artifact',
         'https://objects.githubusercontent.com/final/bin',
       ]);
+
+      nextArtifactUrl = 'https://cdn.example.test/stall';
+      await writeFile(routesPath, JSON.stringify({ [nextArtifactUrl]: { timeout: true } }));
+      const stalled = await runInstallerWithShim({
+        shell,
+        binDir: wgetBinDir,
+        extraEnv: { WGET_ROUTES: routesPath, WGET_URL_LOG: urlLogPath },
+      });
+      expect(stalled.code).toBe(1);
+      expect(stalled.stderr.trim()).toBe(CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY);
+      expect(stalled.stdout).not.toContain('INSTALLED-OK');
     }
   }, 40_000);
 });

@@ -10,6 +10,7 @@ import {
   CONTROLLED_NODE_OS_MAC,
   type ControlledNodeArtifactPair,
 } from '../../shared/controlled-node-artifacts.js';
+import { CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE } from '../../shared/controlled-node-install.js';
 import {
   REMOTE_DESKTOP_LOGIN_SCREEN_ERROR,
   type RemoteDesktopLoginScreenError,
@@ -55,6 +56,7 @@ export type ControlledNodeInstallFailureCode =
   | 'no_download_tool'
   | 'wget_cannot_pin_redirects'
   | 'payload_download_failed'
+  | 'payload_download_timeout'
   | 'payload_empty'
   | 'payload_invalid'
   | 'payload_incomplete'
@@ -62,6 +64,7 @@ export type ControlledNodeInstallFailureCode =
   | 'mismatched_artifact_url_refused'
   | 'abi_not_acknowledged'
   | 'binary_download_failed'
+  | 'binary_download_timeout'
   | 'binary_empty'
   | 'no_sha256_tool'
   | 'binary_checksum_mismatch'
@@ -88,10 +91,12 @@ const KNOWN_ERRNO_CODES = new Set([
 ]);
 
 const STDERR_FAILURE_PATTERNS: ReadonlyArray<{
-  pattern: RegExp;
+  pattern: RegExp | string;
   installStage: ControlledNodeInstallStage;
   failureCode: ControlledNodeInstallFailureCode;
 }> = [
+  { pattern: CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD, installStage: 'payload_download', failureCode: 'payload_download_timeout' },
+  { pattern: CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY, installStage: 'binary_download', failureCode: 'binary_download_timeout' },
   { pattern: /this installer needs root/i, installStage: 'preflight', failureCode: 'needs_root' },
   { pattern: /unsupported system/i, installStage: 'preflight', failureCode: 'unsupported_os' },
   { pattern: /this command installs the .* build/i, installStage: 'preflight', failureCode: 'wrong_os_build' },
@@ -154,7 +159,7 @@ function classifyAdminExecError(error: unknown): {
   let installStage: ControlledNodeInstallStage = 'unknown';
   let failureCode: ControlledNodeInstallFailureCode = 'unknown_failure';
   for (const entry of STDERR_FAILURE_PATTERNS) {
-    if (entry.pattern.test(rawStderr)) {
+    if (typeof entry.pattern === 'string' ? rawStderr.includes(entry.pattern) : entry.pattern.test(rawStderr)) {
       installStage = entry.installStage;
       failureCode = entry.failureCode;
       break;

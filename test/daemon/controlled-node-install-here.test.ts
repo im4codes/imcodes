@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE } from '../../shared/controlled-node-install.js';
 import { REMOTE_DESKTOP_LOGIN_SCREEN_ERROR } from '../../shared/remote-desktop-login-screen.js';
 import {
   controlledNodeInstallHereTarget,
@@ -310,6 +311,35 @@ describe('runControlledNodeInstallScriptAsAdmin', () => {
     });
     expect(JSON.stringify(logSudo.warn.mock.calls)).not.toContain('RAW_S');
     expect(JSON.stringify(logSudo.warn.mock.calls)).not.toContain('secret_payload');
+  });
+
+  it.each([
+    ['payload_download', 'payload_download_timeout', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD],
+    ['binary_download', 'binary_download_timeout', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY],
+  ])('diagnoses %s timeouts through sudo without logging subprocess output', async (installStage, failureCode, marker) => {
+    const error = Object.assign(new Error('Command failed: ticket=fixture-ticket'), {
+      code: 1,
+      stderr: `curl: (28) requested imcodes_code=fixture-install-code\n${marker}\n`,
+      stdout: 'IM.codes: downloading...\ntoken=fixture-download-token',
+    });
+    const { run } = recorder({ '/usr/bin/sudo true': 'ok', '/usr/bin/sudo /bin/sh': error });
+    const log = { warn: vi.fn() };
+
+    expect(await runControlledNodeInstallScriptAsAdmin('linux', '/tmp/install.sh', run, false, log)).toBe('failed');
+    expect(log.warn.mock.calls).toEqual([[
+      {
+        platform: 'linux',
+        elevation: 'sudo',
+        exitCode: 1,
+        errnoCode: null,
+        signal: null,
+        killed: false,
+        installStage,
+        failureCode,
+        redeemHttpStatus: null,
+      },
+      'controlled-node install script failed',
+    ]]);
   });
 
   it('logs download validation failure strictly via allowlisted fields without leaking installCode', async () => {
