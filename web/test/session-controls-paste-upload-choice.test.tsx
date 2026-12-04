@@ -245,6 +245,40 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     expect(directMocks.uploadFileWithDirectFallback.mock.calls[1]?.[0]).not.toHaveProperty('preferRelay', true);
   });
 
+  it('pastes annotated chat text and paths alongside a synthesized image but uploads a normal screenshot', async () => {
+    setServerR2RelayEnabled(false);
+    render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected={true}
+        activeSession={makeSession('direct-only')}
+        quickData={makeQuickData() as never}
+        serverId="srv-1"
+      />,
+    );
+    const input = screen.getByRole('textbox');
+    const file = new File(['image'], 'image.png', { type: 'image/png' });
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [file],
+        getData: (type: string) => type === 'text/html'
+          ? '<div class="chat-event"><p>Look at this:</p><span data-copy-text="#1:(/repo/image.png)">image.png</span></div>'
+          : 'Look at this:\nimage.png',
+      },
+    });
+    expect(input.textContent).toContain('#1:(/repo/image.png)');
+    expect(input.textContent).toContain('Look at this:');
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [file],
+        getData: (type: string) => type === 'text/html' ? '<img alt="Screenshot">' : 'Screenshot',
+      },
+    });
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+  });
+
   it('blocks sends until the pasted file transport choice is resolved', () => {
     setServerR2RelayEnabled(true);
     const ws = makeWs();

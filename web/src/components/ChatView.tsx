@@ -6015,7 +6015,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // on what `Selection.toString()` does at block boundaries (Safari often
       // flattens), which is the bug that was dropping newlines from copied
       // multi-paragraph assistant messages.
-      const text = selectionToPlainText(sel) || sel.toString().trim();
+      const text = selectionToPlainText(sel);
       if (!text) { setSelMenu(null); return; }
       const selRect = typeof range.getBoundingClientRect === 'function'
         ? range.getBoundingClientRect()
@@ -6040,6 +6040,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     document.addEventListener('selectionchange', onSelChange);
     return () => document.removeEventListener('selectionchange', onSelChange);
   }, [isTouchDevice]);
+
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (preview || !container) return;
+    const doc = container.ownerDocument;
+    const onCopy = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || !event.clipboardData) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+      const selection = doc.getSelection();
+      if (!selection || selection.isCollapsed || !selection.rangeCount
+        || !container.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+      const text = selectionToPlainText(selection);
+      if (!text) return;
+      event.clipboardData.setData('text/plain', text);
+      event.preventDefault();
+    };
+    // Native Copy may target the focused element (including the page body)
+    // while the range is in the chat, so scope it by the selection itself.
+    doc.addEventListener('copy', onCopy);
+    return () => doc.removeEventListener('copy', onCopy);
+  }, [preview]);
 
   // Show custom context menu (Copy/Quote) at given position for given target element.
   const openCtxMenu = useCallback((target: HTMLElement, clientX: number, clientY: number): boolean => {
@@ -7949,12 +7971,14 @@ const AssistantBlock = memo(function AssistantBlock({
 
 function AttachmentDownloadButton({
   att,
+  copyReference,
   serverId,
   onPathClick,
   onHtmlPreview,
   sessionName,
 }: {
   att: { id?: string; originalName?: string; size?: number; daemonPath?: string };
+  copyReference?: string;
   serverId: string;
   onPathClick?: (p: string) => void;
   onHtmlPreview?: (p: string) => void;
@@ -7977,14 +8001,13 @@ function AttachmentDownloadButton({
   };
 
   return (
-    <span class="chat-attachment-row" style={error ? { color: '#ef4444' } : undefined}>
+    <span class="chat-attachment-row" data-copy-text={copyReference || att.daemonPath || label} style={error ? { color: '#ef4444' } : undefined}>
       <button
         class="chat-attachment-dl"
         onClick={() => {
           setError(null);
           // Relative source references are still opened in the file browser.
-          // Uploaded attachments use their opaque download handle; never send
-          // a host absolute path to the browser or to the download route.
+          // Uploaded attachments use their opaque handle on the download route.
           if (!downloadId && att.daemonPath && !isAbsoluteAttachmentPath(att.daemonPath) && onPathClick) {
             onPathClick(att.daemonPath);
             return;
@@ -8398,20 +8421,19 @@ const ChatEvent = memo(function ChatEvent({
       }
       let userText = parseTimelineDisplayText(rawUserText);
       const attachments = event.payload.attachments as Array<{ id?: string; originalName?: string; mime?: string; size?: number; daemonPath?: string }> | undefined;
-      // Strip @path references from text when they're shown as attachment badges
-      if (attachments && attachments.length > 0) {
-        for (const att of attachments) {
-          if (att.daemonPath) {
-            const path = escapeRegExp(att.daemonPath);
-            // Attachment references are model-facing metadata.  Do not paint
-            // the daemon's absolute host path into the browser history.
-            userText = userText
-              .replace(new RegExp(`#\\d+:\\(${path}\\)`, 'g'), '')
-              .replace(new RegExp(`@${path}`, 'g'), '')
-              .trim();
-          }
+      // Move the original reference to the badge's copy text when the badge
+      // replaces it in the visible message.
+      const attachmentBadges = serverId ? attachments?.map((att) => {
+        const refs = new Set<string>();
+        if (att.daemonPath) {
+          const path = escapeRegExp(att.daemonPath);
+          userText = userText.replace(new RegExp(`#\\d+:\\(${path}\\)|@${path}(?=\\s|$|[,;!?)])`, 'g'), (ref) => {
+            refs.add(ref);
+            return '';
+          }).trim();
         }
-      }
+        return { att, copyReference: Array.from(refs).join(' ') };
+      }) : undefined;
       const isPending = !!event.payload.pending;
       const isFailed = !!event.payload.failed;
       const isQueued = event.payload.queued === true && !isFailed && !isPending;
@@ -8469,10 +8491,10 @@ const ChatEvent = memo(function ChatEvent({
               {sharedActorLabel}
             </div>
           )}
-          {attachments && serverId && attachments.length > 0 && (
+          {attachmentBadges && serverId && attachmentBadges.length > 0 && (
             <div class="chat-user-attachments">
-              {attachments.map((att) => (
-                <AttachmentDownloadButton key={att.id} att={att} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
+              {attachmentBadges.map(({ att, copyReference }) => (
+                <AttachmentDownloadButton key={att.id} att={att} copyReference={copyReference} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
               ))}
             </div>
           )}

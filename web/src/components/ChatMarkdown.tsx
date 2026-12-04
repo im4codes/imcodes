@@ -361,6 +361,7 @@ function renderToken(
           key,
           path,
           content: renderInlineTokens(t.tokens, ctx, true),
+          copyLabel: t.text,
           onPathClick: ctx.onPathClick,
           onDownload: ctx.onDownload,
           onHtmlPreview: ctx.onHtmlPreview,
@@ -391,6 +392,7 @@ function renderToken(
       const link = (
         <ChatLoopbackLink
           href={safeHref}
+          copyLabel={isAutoLinkLike ? undefined : inlineText}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -404,6 +406,7 @@ function renderToken(
         <ChatLoopbackLink
           key={key}
           href={safeHref}
+          copyLabel={isAutoLinkLike ? undefined : inlineText}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -430,7 +433,7 @@ function renderToken(
       }
       const safeSrc = sanitizePublicImageSrc(t.href);
       if (!safeSrc) {
-        return <span key={key} class="chat-unsafe-link">{t.text || t.href}</span>;
+        return <span key={key} class="chat-unsafe-link">{t.text || (/^data:/i.test(t.href.trim()) ? '' : t.href)}</span>;
       }
       return <img key={key} src={safeSrc} alt={t.text} title={t.title ?? undefined} style={{ maxWidth: '100%' }} />;
     }

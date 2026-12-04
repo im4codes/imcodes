@@ -17,6 +17,7 @@ import {
   splitTextByRemoteDesktopCitations,
 } from '@shared/remote-desktop-reference.js';
 import { splitTextByHttpUrls } from './link-detection.js';
+import { formatCopyReference } from './util/dom-to-text.js';
 import {
   ChatLocalImagePreview,
   type ChatLocalImagePreviewLoader,
@@ -45,6 +46,7 @@ export interface ChatPathActionOptions {
   path: string;
   children?: ComponentChildren;
   content?: ComponentChildren;
+  copyLabel?: string;
   asCode?: boolean;
   code?: boolean;
   pathClass?: string;
@@ -97,6 +99,7 @@ function ChatPathActions({
   path,
   children,
   content,
+  copyLabel,
   asCode = false,
   code,
   pathClass,
@@ -121,6 +124,8 @@ function ChatPathActions({
     htmlPreview: htmlPreviewLabel ?? '',
   };
   const nodeContent = children ?? content ?? (compactPathBadge ? chatPathBasename(path) : path);
+  const label = copyLabel ?? (typeof nodeContent === 'string' && !compactPathBadge ? nodeContent : undefined);
+  const copyText = badgePrefix ? `${badgePrefix}:(${path})` : formatCopyReference(path, label);
   const shouldRenderCode = asCode || code;
   const resolvedPathClass = pathClass ?? (shouldRenderCode ? 'chat-inline-code chat-path-link' : 'chat-path-link');
   const pathLabel = resolvedHandlers.onPathClick
@@ -140,7 +145,7 @@ function ChatPathActions({
 
   return (
     <>
-      <span class={actionsClass}>
+      <span class={actionsClass} data-copy-text={copyText}>
         {compactPathBadge && badgePrefix && (
           <span class="chat-path-badge-index">{badgePrefix}</span>
         )}

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { domNodeToPlainText } from '../src/util/dom-to-text.js';
+import { domNodeToPlainText, selectionToPlainText } from '../src/util/dom-to-text.js';
 
 /**
  * dom-to-text walks a DOM tree and returns plain text that preserves
@@ -125,6 +125,39 @@ describe('domNodeToPlainText', () => {
       '</div>',
     );
     expect(domNodeToPlainText(el)).toBe('./shots/result.png');
+  });
+
+  it('copies annotated references, preview captions and image URLs without duplicate chrome or embedded data', () => {
+    const el = makeEl(
+      '<span data-copy-text="@/repo/file.txt"><button>📎 file.txt</button><button>⬇</button></span>' +
+      '<span data-copy-text="#2:(/repo/next.txt)">next.txt</span>' +
+      '<span class="chat-local-image-preview">' +
+        '<span class="chat-local-image-preview-error-label">Image unavailable</span>' +
+        '<span class="chat-local-image-preview-caption"><span data-copy-text="#3:(/repo/pic.png)">pic.png</span></span>' +
+      '</span>' +
+      '<p>See <img src="https://example.test/image.png" alt="Remote screenshot">.' +
+        '<img src="data:image/png;base64,aW1n"></p>',
+    );
+    expect(domNodeToPlainText(el)).toBe(
+      '@/repo/file.txt #2:(/repo/next.txt)\n#3:(/repo/pic.png)\n\nSee Remote screenshot (https://example.test/image.png).',
+    );
+  });
+
+  it('keeps partial prose and the full reference when the selection ends inside a badge', () => {
+    const el = makeEl('<p>Before <span data-copy-text="#1:(/repo/report.pdf)">report.pdf</span> after</p>');
+    document.body.appendChild(el);
+    const range = document.createRange();
+    range.setStart(el.firstElementChild!.firstChild!, 3);
+    range.setEnd(el.querySelector('[data-copy-text]')!.firstChild!, 3);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    try {
+      expect(selectionToPlainText(selection)).toBe('ore #1:(/repo/report.pdf)');
+    } finally {
+      selection.removeAllRanges();
+      el.remove();
+    }
   });
 
   it('omits loopback-link action buttons while preserving the URL', () => {

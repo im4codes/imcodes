@@ -61,6 +61,7 @@ import { moveCaretToEnd, registerComposerFocusHandler, type FocusComposerOptions
 import { triggerHaptic } from '../util/haptics.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../composer-inline-limit.js';
+import { readChatClipboardText } from '../util/dom-to-text.js';
 import {
   buildNotepadInlineMessage,
   buildNotepadTranscriptFileName,
@@ -11585,14 +11586,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const ce = e as ClipboardEvent;
     invalidateInlineVoiceIfPendingEdit();
     closeQuickSuggestions();
-    const files = ce.clipboardData?.files;
-    if (files && files.length > 0) {
-      e.preventDefault();
+    const clipboard = ce.clipboardData;
+    const files = clipboard?.files;
+    const plainText = clipboard?.getData('text/plain') ?? '';
+    const chatText = files?.length ? readChatClipboardText(clipboard?.getData('text/html') ?? '', plainText) : null;
+    e.preventDefault();
+    if (files?.length && chatText === null) {
       requestOrUploadFiles(files, 'paste');
       return;
     }
-    e.preventDefault();
-    const text = ce.clipboardData?.getData('text/plain') ?? '';
+    const text = chatText ?? plainText;
     if (!text) return;
     if (text.length > INLINE_PASTE_TEXT_CHAR_LIMIT && !isShellLike) {
       if (!serverId) {

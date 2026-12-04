@@ -3157,6 +3157,113 @@ describe('ChatView', () => {
     }
   });
 
+  it.each([
+    {
+      name: 'hoisted image with prose',
+      type: 'user.message',
+      payload: { text: '#1:(/repo/screen.png) Review this screenshot.' },
+      expectedParts: ['#1:(/repo/screen.png)', 'Review this screenshot.'],
+    },
+    {
+      name: 'image-only message',
+      type: 'user.message',
+      payload: { text: '#3:(/repo/only.png)' },
+      expectedParts: ['#3:(/repo/only.png)'],
+    },
+    {
+      name: 'attachment badges',
+      type: 'user.message',
+      payload: {
+        text: '#9:(/repo/a report.pdf) @/repo/data.txt\nRead these results.',
+        attachments: [{ id: 'att-1', daemonPath: '/repo/a report.pdf' }, { id: 'att-2', daemonPath: '/repo/data.txt' }],
+      },
+      expectedParts: ['#9:(/repo/a report.pdf)', '@/repo/data.txt', 'Read these results.'],
+    },
+    {
+      name: 'assistant local and external media',
+      type: 'assistant.text',
+      payload: {
+        text: 'See [**Report**](/repo/report.pdf), ![Local screenshot](/repo/preview.png), and ![Remote screenshot](https://example.test/screen.png).',
+      },
+      expectedParts: ['Report', '/repo/report.pdf', 'Local screenshot (/repo/preview.png)', 'Remote screenshot (https://example.test/screen.png)'],
+    },
+  ])('copies and quotes $name through the context menu and native Copy', async ({ type, payload, expectedParts }) => {
+    const previousTouchStart = Object.getOwnPropertyDescriptor(window, 'ontouchstart');
+    Reflect.deleteProperty(window, 'ontouchstart');
+    const onQuote = vi.fn();
+    const selection = window.getSelection()!;
+    try {
+      const view = render(
+        <ChatView
+          events={[{ eventId: 'copy-event', type, ts: 1000, payload }] as any}
+          loading={false}
+          sessionId="deck_main_brain"
+          serverId="srv-copy"
+          onQuote={onQuote}
+          onCloudDocClick={vi.fn()}
+        />,
+      );
+      const event = view.container.querySelector('[data-event-id="copy-event"]')!;
+      fireEvent.contextMenu(event);
+      fireEvent.click(view.getByText('common.copy'));
+      const copied = clipboardWriteText.mock.lastCall?.[0];
+      for (const part of expectedParts) expect(copied).toContain(part);
+      expect(copied).not.toMatch(/📎|⬇|👁|data:image/);
+      fireEvent.click(view.getByText('common.quote'));
+      expect(onQuote).toHaveBeenCalledWith(copied);
+
+      const range = document.createRange();
+      range.selectNodeContents(event);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      act(() => document.dispatchEvent(new Event('selectionchange')));
+      fireEvent.click(view.getByText('common.copy'));
+      expect(clipboardWriteText).toHaveBeenLastCalledWith(copied);
+
+      const setData = vi.fn();
+      const copy = new Event('copy', { bubbles: true, cancelable: true });
+      Object.defineProperty(copy, 'clipboardData', { value: { setData } });
+      expect(fireEvent(document.body, copy)).toBe(false);
+      expect(setData).toHaveBeenCalledWith('text/plain', copied);
+
+      const input = document.createElement('input');
+      event.appendChild(input);
+      setData.mockClear();
+      expect(fireEvent.copy(input, { clipboardData: { setData } })).toBe(true);
+      expect(setData).not.toHaveBeenCalled();
+
+      fireEvent.click(view.getByText('common.quote'));
+      expect(onQuote).toHaveBeenCalledTimes(2);
+      expect(onQuote).toHaveBeenLastCalledWith(copied);
+    } finally {
+      selection.removeAllRanges();
+      if (previousTouchStart) Object.defineProperty(window, 'ontouchstart', previousTouchStart);
+    }
+  });
+
+  it('copies a hoisted image path from the mobile double-tap zoom dialog', () => {
+    const previousTouchStart = Object.getOwnPropertyDescriptor(window, 'ontouchstart');
+    Object.defineProperty(window, 'ontouchstart', { configurable: true, value: null });
+    try {
+      const app = render(
+        <ChatView
+          events={[{ eventId: 'copy-zoom', type: 'user.message', ts: 1000, payload: { text: '#7:(/repo/zoom.png)' } }] as any}
+          loading={false}
+          sessionId="deck_main_brain"
+        />,
+      );
+      const bubble = app.container.querySelector('[data-event-id="copy-zoom"]')!;
+      fireEvent.click(bubble);
+      fireEvent.click(bubble);
+      expect(document.querySelector('.zoom-text-content')?.textContent).toBe('#7:(/repo/zoom.png)');
+      fireEvent.click(screen.getByText('chat.zoom_copy_all'));
+      expect(clipboardWriteText).toHaveBeenCalledWith('#7:(/repo/zoom.png)');
+    } finally {
+      if (previousTouchStart) Object.defineProperty(window, 'ontouchstart', previousTouchStart);
+      else Reflect.deleteProperty(window, 'ontouchstart');
+    }
+  });
+
   it('shows date and time with seconds in the pinned last-sent banner', async () => {
     const originalIntersectionObserver = globalThis.IntersectionObserver;
     let observerCallback: IntersectionObserverCallback | null = null;

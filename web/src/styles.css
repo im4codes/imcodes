@@ -10249,6 +10249,9 @@ html.native-ios-mac .chat-dl-btn {
     touch-action: manipulation;
   }
 }
+@media (pointer: fine) {
+  .chat-view [data-copy-text] { -webkit-user-select: all; user-select: all; }
+}
 /* Lock chat surface interactions while an active 2-finger or 1-finger long-press-drag
    mobile navigation gesture is tracking/completing so it never scrolls, selects text,
    or opens browser/app long-press callouts. Inherit via `.chat-view` without `*`
