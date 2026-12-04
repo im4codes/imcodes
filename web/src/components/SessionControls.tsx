@@ -169,7 +169,7 @@ import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
 import { getPcAppBridge, isAndroidDevice, isNativeMacDesktop, isPcAppInlineVoiceSupported, type PcAppLocalNodeStatus, type PcAppVoiceInputDevice } from '../native-platform.js';
 import { setBackgroundTransferKeepAliveLabels } from '../background-transfer-keepalive.js';
-import { getUploadBackgroundEpoch, isUploadEnvironmentSuspended } from '../upload-suspend-wait.js';
+import { getUploadBackgroundEpoch, isUploadEnvironmentSuspended, subscribeToNativeUploadResume } from '../upload-suspend-wait.js';
 import {
   deletePendingUpload,
   listPendingUploadsForKey,
@@ -2525,6 +2525,7 @@ type ComposerUploadSnapshot = {
 
 type ComposerUploadItem = {
   id: string;
+  scope: UploadScope;
   name: string;
   progress: number;
   status: 'uploading' | 'done' | 'error';
@@ -2554,7 +2555,7 @@ type ComposerUploadEntry = {
   listeners: Set<(snapshot: ComposerUploadSnapshot) => void>;
 };
 
-type UploadChoiceScope = {
+type UploadScope = {
   userId: string | null;
   serverId: string | null;
   sessionName: string | null;
@@ -2563,10 +2564,10 @@ type UploadChoiceScope = {
 type PendingUploadChoice = {
   files: File[];
   source: 'paste' | 'drop';
-  scope: UploadChoiceScope;
+  scope: UploadScope;
 };
 
-function matchesUploadChoiceScope(a: UploadChoiceScope, b: UploadChoiceScope): boolean {
+function matchesUploadScope(a: UploadScope, b: UploadScope): boolean {
   return a.userId === b.userId && a.serverId === b.serverId && a.sessionName === b.sessionName;
 }
 
@@ -4462,8 +4463,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const showAndroidMediaPickerRef = useRef(false);
   const uploadMenuRef = useRef<HTMLDivElement>(null);
-  const [uploadMenuScope, setUploadMenuScope] = useState<UploadChoiceScope | null>(null);
-  const uploadMenuScopeRef = useRef<UploadChoiceScope | null>(null);
+  const [uploadMenuScope, setUploadMenuScope] = useState<UploadScope | null>(null);
+  const uploadMenuScopeRef = useRef<UploadScope | null>(null);
   uploadMenuScopeRef.current = uploadMenuScope;
   const [pendingUploadChoice, setPendingUploadChoice] = useState<PendingUploadChoice | null>(null);
   const pendingUploadChoiceRef = useRef<PendingUploadChoice | null>(null);
@@ -4493,7 +4494,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // server/account transitions never reuse the previous machine's or account's transport default.
   const r2RelayAvailable = isServerR2RelayEnabled();
   const currentRelayUserId = getFileRelayUser();
-  const currentUploadChoiceScope: UploadChoiceScope = {
+  const currentUploadChoiceScope: UploadScope = {
     userId: currentRelayUserId,
     serverId: serverId ?? null,
     sessionName: activeSession?.name ?? null,
@@ -8072,7 +8073,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (uploading) return t('upload.uploading');
     const choice = pendingUploadChoiceRef.current;
     if (choice && !inputDisabledRef.current && serverId && isServerR2RelayEnabled()
-      && matchesUploadChoiceScope(choice.scope, {
+      && matchesUploadScope(choice.scope, {
         userId: getFileRelayUser(),
         serverId,
         sessionName: activeSession?.name ?? null,
@@ -10860,6 +10861,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
     const uploadKey = composerUploadKey;
     const uploadAttachmentDraftKey = attachmentDraftKey;
+    const uploadScope: UploadScope = { userId: getFileRelayUser(), serverId, sessionName: activeSession?.name ?? null };
     const uploadSessionName = isShareScopedSession && activeSession?.name ? activeSession.name : undefined;
     const prepared = entries.map((entry) => {
       const now = Date.now();
@@ -10877,6 +10879,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         preferRelay: !!entry.preferRelay,
         item: {
           id,
+          scope: uploadScope,
           name: entry.file.name || 'file',
           progress: 0,
           status: 'uploading' as const,
@@ -10947,7 +10950,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
         }
 
-        if (!connectedRef.current || isUploadEnvironmentSuspended()) {
+        if (
+          !connectedRef.current
+          || isUploadEnvironmentSuspended()
+          || getFileRelayUser() !== uploadScope.userId
+        ) {
           updateComposerUploadItem(uploadKey, uploadItem.id, {
             status: 'uploading',
             waitingForConnection: true,
@@ -11146,11 +11153,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [composerUploadKey]);
 
   const autoRetryFailedUploads = useCallback((waitingOnly = false) => {
-    if (!connected || isUploadEnvironmentSuspended()) return;
+    if (!connected || ws?.connected === false || isUploadEnvironmentSuspended()) return;
+    const scope: UploadScope = { userId: getFileRelayUser(), serverId: serverId ?? null, sessionName: activeSession?.name ?? null };
     const wakeEpoch = getComposerUploadWakeEpoch();
     const snapshot = getComposerUploadSnapshot(composerUploadKey);
     const candidates = snapshot.uploads.filter((item) => {
-      if (!composerUploadRetryFiles.has(item.id)) return false;
+      if (!matchesUploadScope(item.scope, scope) || !composerUploadRetryFiles.has(item.id)) return false;
       if (item.status === 'uploading' && item.waitingForConnection) return true;
       if (waitingOnly) return false;
       return item.status === 'error'
@@ -11184,7 +11192,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       });
     }
     void startComposerUploads(entries, replaceIds);
-  }, [composerUploadKey, connected, startComposerUploads]);
+  }, [activeSession?.name, composerUploadKey, connected, serverId, startComposerUploads, ws]);
 
   const autoRetryFailedUploadsRef = useRef(autoRetryFailedUploads);
   autoRetryFailedUploadsRef.current = autoRetryFailedUploads;
@@ -11201,6 +11209,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!connected) return;
     autoRetryFailedUploadsRef.current(wasConnected);
     const onWake = () => autoRetryFailedUploadsRef.current(false);
+    const unsubscribeNativeResume = subscribeToNativeUploadResume(() => {
+      // The native resume handler may replace a stale WebSocket in this turn.
+      queueMicrotask(() => {
+        if (mountedRef.current) autoRetryFailedUploadsRef.current(true);
+      });
+    });
     const onOnline = () => {
       composerUploadOnlineEpoch += 1;
       autoRetryFailedUploadsRef.current(false);
@@ -11214,6 +11228,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       window.addEventListener('online', onOnline);
     }
     return () => {
+      unsubscribeNativeResume();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onWake);
       }
@@ -11223,7 +11238,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         window.removeEventListener('online', onOnline);
       }
     };
-  }, [composerUploadKey, connected]);
+  }, [composerUploadKey, connected, currentRelayUserId, serverId]);
 
   useEffect(() => {
     if (!serverId || !composerUploadKey || activeSessionIncognito) return;
@@ -11453,7 +11468,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     closeQuickSuggestions();
     const liveR2Available = isServerR2RelayEnabled();
     const liveUserId = getFileRelayUser();
-    const liveScope: UploadChoiceScope = {
+    const liveScope: UploadScope = {
       userId: liveUserId,
       serverId: serverId ?? null,
       sessionName: activeSession?.name ?? null,
@@ -11471,7 +11486,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return;
       }
       const prev = pendingUploadChoiceRef.current;
-      const sameScopePrev = prev && matchesUploadChoiceScope(prev.scope, liveScope) ? prev : null;
+      const sameScopePrev = prev && matchesUploadScope(prev.scope, liveScope) ? prev : null;
       if (!sameScopePrev) setRememberUploadDefault(false);
       const next: PendingUploadChoice = {
         files: sameScopePrev ? [...sameScopePrev.files, ...snapshot] : snapshot,
@@ -11884,7 +11899,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && r2RelayAvailable
     && !inputDisabled
     && !!serverId
-    && matchesUploadChoiceScope(pendingUploadChoice.scope, currentUploadChoiceScope)
+    && matchesUploadScope(pendingUploadChoice.scope, currentUploadChoiceScope)
   )
     ? pendingUploadChoice
     : null;
@@ -11905,7 +11920,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!choice) return;
     const shouldRemember = rememberUploadDefault;
     const liveR2Available = isServerR2RelayEnabled();
-    const liveScope: UploadChoiceScope = {
+    const liveScope: UploadScope = {
       userId: getFileRelayUser(),
       serverId: serverId ?? null,
       sessionName: activeSession?.name ?? null,
@@ -11914,7 +11929,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       !liveR2Available
       || inputDisabled
       || !liveScope.serverId
-      || !matchesUploadChoiceScope(choice.scope, liveScope)
+      || !matchesUploadScope(choice.scope, liveScope)
     ) {
       clearPendingUploadChoice();
       focusComposerForTyping();
@@ -11934,7 +11949,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const openUploadMenu = useCallback(() => {
     const liveUserId = getFileRelayUser();
     if ((!isServerR2RelayEnabled() && !showAndroidMediaPickerRef.current) || !serverId || uploadDisabled) return;
-    const nextScope: UploadChoiceScope = {
+    const nextScope: UploadScope = {
       userId: liveUserId,
       serverId,
       sessionName: activeSession?.name ?? null,
@@ -11948,12 +11963,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, []);
   const toggleUploadMenu = useCallback(() => {
     const cur = uploadMenuScopeRef.current;
-    const liveScope: UploadChoiceScope = {
+    const liveScope: UploadScope = {
       userId: getFileRelayUser(),
       serverId: serverId ?? null,
       sessionName: activeSession?.name ?? null,
     };
-    if (cur && matchesUploadChoiceScope(cur, liveScope)) {
+    if (cur && matchesUploadScope(cur, liveScope)) {
       closeUploadMenu();
     } else {
       openUploadMenu();
@@ -11964,7 +11979,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && (r2RelayAvailable || showAndroidMediaPicker)
     && !uploadDisabled
     && !!serverId
-    && matchesUploadChoiceScope(uploadMenuScope, currentUploadChoiceScope)
+    && matchesUploadScope(uploadMenuScope, currentUploadChoiceScope)
   );
   const handleClearDefaultUploadTransport = useCallback((
     expectedUserId: string | null,
