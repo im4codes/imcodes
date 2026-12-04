@@ -4,6 +4,7 @@
  * automatic PG disconnect reconnect + doc.resync, and live ACL 4003 enforcement.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -46,9 +47,29 @@ import {
 } from '../../shared/global-task-mode.js';
 import { verifyJwt } from '../src/security/crypto.js';
 import { OFFICE_ENGINE_DEFAULTS } from '../../shared/office-engine.js';
-import { signCloudDocEditorSessionToken, verifyCloudDocEditorSessionToken } from '../src/services/cloud-doc-live-ops.js';
+import {
+  setCloudDocLiveOpsTestFaultHooksForTests,
+  signCloudDocEditorSessionToken,
+  verifyCloudDocEditorSessionToken,
+} from '../src/services/cloud-doc-live-ops.js';
+import { buildCloudDocBytesFromContent, extractCloudDocContent } from '../src/services/cloud-doc-content.js';
 import { handleWopiGetFile } from '../src/routes/wopi.js';
 import { buildWopiCloudDocFileId, issueWopiAccessCredential } from '../src/services/collabora-wopi.js';
+
+const podScope = new AsyncLocalStorage<string>();
+
+// Both apps share a Vitest worker. Keep the real mutex, but give each simulated
+// pod its own lock keys so only PostgreSQL can coordinate across the two pods.
+vi.mock('../src/services/cloud-doc-commit.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/cloud-doc-commit.js')>();
+  return {
+    ...actual,
+    lockCloudDocCommit<T>(docId: string, fn: () => Promise<T>) {
+      const pod = podScope.getStore();
+      return actual.lockCloudDocCommit(pod ? `${pod}:${docId}` : docId, fn);
+    },
+  };
+});
 
 const JWT_KEY = 'multipod-pg-integration-signing-key-32c!';
 const OO_SECRET = 'multipod-pg-onlyoffice-jwt-secret-32c!';
@@ -165,6 +186,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
   let cmdServiceHandler: ((url: string, init?: RequestInit) => Promise<Response>) | null = null;
   let origFetch: typeof globalThis.fetch;
   let editedMarkdown: string | null = null;
+  let editedDocx: Buffer | null = null;
 
   beforeAll(async () => {
     const url = process.env.TEST_DATABASE_URL!;
@@ -175,6 +197,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
 
     await createUser(adminDb, 'mp-owner', 'mp_owner', 'Owner');
     await createUser(adminDb, 'mp-bob', 'mp_bob', 'Bob');
+    await createUser(adminDb, 'mp-carol', 'mp_carol', 'Carol');
     await adminDb.execute(
       `INSERT INTO servers (id, user_id, name, token_hash, created_at)
        VALUES ($1, $2, 'MP Server', $3, $4)
@@ -190,6 +213,9 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (editedMarkdown !== null && targetUrl.endsWith('/cache/files/native-flush.md')) {
       return new Response(editedMarkdown);
+    }
+    if (editedDocx && targetUrl.endsWith('/cache/files/native-flush.docx')) {
+      return new Response(editedDocx);
     }
     if (targetUrl.includes('/coauthoring/CommandService.ashx') && cmdServiceHandler) {
       return cmdServiceHandler(targetUrl, init);
@@ -214,6 +240,8 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     resetOnlyOfficeDocumentKeyCacheForTests();
     cmdServiceHandler = null;
     editedMarkdown = null;
+    editedDocx = null;
+    setCloudDocLiveOpsTestFaultHooksForTests(null);
     vi.spyOn(globalThis, 'fetch').mockImplementation(commandFetch);
     delete process.env.OFFICECLI_BIN;
     await setCloudDocWopiDbLocksReady(adminDb, false).catch(() => {});
@@ -332,13 +360,344 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
     };
   }
 
-  const writeMarkdown = (
+  const writeContent = (
     app: ReturnType<typeof buildApp>, docId: string,
     body: { content: string; mode?: 'append'; expectedVersion?: number } = { content: '# Written after leaving' },
   ) => app.request(`/api/cloud-docs/${docId}/content`, {
     method: 'PUT',
     headers: { ...bearer('mp-owner'), 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+  });
+
+  type TestEditor = Awaited<ReturnType<typeof admitEditor>>;
+
+  function releaseEditor(app: ReturnType<typeof buildApp>, editor: TestEditor) {
+    return app.request(`/api/cloud-docs/${editor.claims.docId}/editor-session/release`, {
+      method: 'POST', headers: { ...bearer(editor.claims.userId), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ editorSessionToken: editor.token }),
+    });
+  }
+
+  function postEditorCallback(
+    app: ReturnType<typeof buildApp>,
+    editor: TestEditor,
+    payload: { status: number; url?: string; userdata?: string; users?: string[]; actions?: { type: number; userid: string }[] },
+  ) {
+    const token = signJwt({ key: editor.claims.sessionKey, ...payload }, OO_SECRET, 300);
+    return app.request(editor.callbackPath, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
+    });
+  }
+
+  it.each([false, true])('serializes concurrent HTTP/WS leaves and signed presence across pods (join during probe=%s)', async (joinDuringProbe) => {
+    const docId = 'cdoc_mp_concurrent_leaves_' + joinDuringProbe;
+    await seedMarkdown(docId);
+    for (const userId of ['mp-bob', 'mp-carol']) {
+      await upsertCloudDocShare(adminDb, {
+        targetKind: 'doc', targetId: docId, shareMode: 'user', targetUserId: userId,
+        role: 'editor', allowDownload: true, createdBy: 'mp-owner',
+      });
+    }
+    const a = buildApp(makeEnv(dbA), { cloudDocStorage: storage, globalTaskHub: new GlobalTaskHub() });
+    const hubB = new GlobalTaskHub();
+    const podB = await podScope.run('B', () => attachPodHttpAndWs(dbB, makeEnv(dbB), storage, hubB));
+    const { app: b } = podB;
+    const probeStarted = Promise.withResolvers<void>();
+    const respondToProbe = Promise.withResolvers<void>();
+    let roomClosures = 0;
+    setCloudDocLiveOpsTestFaultHooksForTests({
+      onBeforeRoomCloseSql: async (_tx, closingDoc) => {
+        if (closingDoc === docId) roomClosures++;
+      },
+    });
+    const ticket = signJwt({ sub: 'mp-bob' }, JWT_KEY, 60);
+    const bobWs = new WebSocket(`${podB.wsBase}${GLOBAL_TASK_WS_PATH}?ticket=${encodeURIComponent(ticket)}`);
+    let departures: Promise<Response[]> | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => { bobWs.once('open', resolve); bobWs.once('error', reject); });
+      const [owner, bob] = await Promise.all([admitEditor(a, docId), admitEditor(b, docId, 'mp-bob')]);
+      expect(bob.claims.roomId).toBe(owner.claims.roomId);
+      const opened = await Promise.all([a.request(owner.filePath), b.request(bob.filePath)]);
+      expect(opened.map((response) => response.status)).toEqual([200, 200]);
+      bobWs.send(JSON.stringify({
+        type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE, docId, mode: 'edit', engine: 'onlyoffice',
+        editorSessionKey: bob.claims.sessionKey, editorSessionToken: bob.token, editorGeneration: 1,
+      }));
+      await vi.waitFor(async () => {
+        expect((await listActiveCloudDocLiveSockets(dbA, docId)).map((socket) => socket.editor_session_id))
+          .toEqual([bob.claims.sessionId]);
+      });
+
+      cmdServiceHandler = async (_url, init) => {
+        expect(JSON.parse(String(init?.body)).c).toBe('info');
+        probeStarted.resolve();
+        await respondToProbe.promise;
+        return Response.json({ error: 0, users: [] });
+      };
+      const unsubscribe = new Promise<void>((resolve, reject) => bobWs.send(JSON.stringify({
+        type: GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE, docId, releaseSession: true, editorSessionToken: bob.token,
+      }), (error) => error ? reject(error) : resolve()));
+      departures = Promise.all([
+        podScope.run('A', () => releaseEditor(a, owner)),
+        podScope.run('B', () => releaseEditor(b, bob)),
+        postEditorCallback(b, owner, { status: 1, users: ['mp-bob'], actions: [{ type: 0, userid: 'mp-owner' }] }),
+        unsubscribe,
+      ]).then(([ownerExit, bobExit, presence]) => [ownerExit, bobExit, presence]);
+      await Promise.race([
+        probeStarted.promise,
+        departures.then(() => { throw new Error('Both releases completed without the empty-room probe'); }),
+      ]);
+      expect(roomClosures).toBe(0);
+
+      const joining = joinDuringProbe ? await admitEditor(b, docId, 'mp-carol') : null;
+      if (joining) {
+        expect(joining.claims.sessionKey).toBe(owner.claims.sessionKey);
+        expect(joining.claims.roomId).toBe(owner.claims.roomId);
+        expect((await b.request(joining.filePath)).status).toBe(200);
+        const latePresence = await postEditorCallback(a, owner, {
+          status: 1, users: [], actions: [{ type: 0, userid: 'mp-owner' }, { type: 0, userid: 'mp-bob' }],
+        });
+        expect(await latePresence.json()).toEqual({ error: 0 });
+      }
+      respondToProbe.resolve();
+      const [ownerExit, bobExit, presence] = await departures;
+      expect([ownerExit!.status, bobExit!.status, presence!.status]).toEqual([200, 200, 200]);
+      expect(await presence!.json()).toEqual({ error: 0 });
+      expect(await listActiveCloudDocLiveSockets(dbA, docId)).toEqual([]);
+
+      if (joining) {
+        expect(roomClosures).toBe(0);
+        expect(await getCloudDocEditorSessionById(dbA, docId, joining.claims.sessionKey, joining.claims.sessionId))
+          .toMatchObject({ status: 'room_active', closed_seq: null });
+        const last = await podScope.run('B', () => releaseEditor(b, joining));
+        expect(last.status).toBe(200);
+        expect(await last.json()).toMatchObject({ roomClosed: true });
+      }
+      await vi.waitFor(async () => {
+        expect(await adminDb.query('SELECT session_id FROM cloud_doc_editor_sessions WHERE doc_id = $1', [docId])).toEqual([]);
+      });
+      expect(roomClosures).toBe(1);
+      expect((await writeContent(a, docId)).status).toBe(200);
+    } finally {
+      respondToProbe.resolve();
+      await departures?.catch(() => {});
+      bobWs.terminate();
+      await podB.close();
+      await hubB.stop();
+    }
+  });
+
+  it('admits just one writer across pods while a dirty native save is in flight', async () => {
+    const docId = 'cdoc_mp_concurrent_native_write';
+    const original = await buildCloudDocBytesFromContent('.docx', 'Original content');
+    const storageKey = buildCloudDocStorageKey('mp-owner', docId, 1);
+    const written = await storage.write(storageKey, original);
+    await insertCloudDoc(adminDb, {
+      id: docId, userId: 'mp-owner', folderId: null, name: 'Concurrent.docx', ext: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      storageKey, sizeBytes: written.sizeBytes, contentSha256: written.sha256,
+    });
+    await setCloudDocWopiDbLocksReady(adminDb, true);
+    const a = buildApp(makeEnv(dbA), { cloudDocStorage: storage });
+    const b = buildApp(makeEnv(dbB), { cloudDocStorage: storage });
+    const editor = await admitEditor(b, docId);
+    expect((await b.request(editor.filePath)).status).toBe(200);
+    editedDocx = await buildCloudDocBytesFromContent('.docx', 'Native human edits');
+
+    const forceStarted = Promise.withResolvers<string>();
+    const replyToForce = Promise.withResolvers<void>();
+    const commands: string[] = [];
+    cmdServiceHandler = async (_url, init) => {
+      const { c, userdata } = JSON.parse(String(init?.body));
+      commands.push(c);
+      if (c === 'info') return Response.json({ error: 0, users: ['mp-owner'] });
+      forceStarted.resolve(userdata);
+      await replyToForce.promise;
+      return Response.json({ error: 0 });
+    };
+    const writer = podScope.run('A', () => writeContent(a, docId, { content: 'AI appendix', mode: 'append' }));
+    try {
+      const userdata = await Promise.race([
+        forceStarted.promise,
+        writer.then((response) => { throw new Error(`Writer returned ${response.status} before forcesave`); }),
+      ]);
+      const held = (await getCloudDocById(dbB, docId))!;
+      const [, token, epoch] = userdata.split(':');
+      expect(held.write_lease_token).toBe(token);
+      expect(Number(held.write_lease_epoch)).toBe(Number(epoch));
+      expect(Number(held.save_seq)).toBe(0);
+
+      const form = new FormData();
+      form.append('file', new Blob([new Uint8Array(original)]), 'Concurrent.docx');
+      const losing = await Promise.all([
+        podScope.run('B', () => b.request(`/api/cloud-docs/${docId}/file`, {
+          method: 'PUT', headers: bearer('mp-owner'), body: form,
+        })),
+        podScope.run('B', () => b.request(`/api/cloud-docs/${docId}/ops`, {
+          method: 'POST', headers: { ...bearer('mp-owner'), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idempotencyKey: 'concurrent-officecli', ops: [
+            { command: 'add', parent: '/body', type: 'paragraph', props: { text: 'Losing edit' } },
+          ] }),
+        })),
+        podScope.run('B', () => b.request(`/api/cloud-docs/${docId}/docbuilder`, {
+          method: 'POST', headers: { ...bearer('mp-owner'), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ script: 'builder.OpenFile(Argument.inputUrl);' }),
+        })),
+      ]);
+      for (const result of losing) {
+        expect(result.status).toBe(409);
+        expect(await result.json()).toEqual({ error: CLOUD_DOC_ERROR_CODES.WRITE_IN_PROGRESS });
+      }
+      expect(await getCloudDocById(dbB, docId)).toMatchObject({
+        write_lease_token: held.write_lease_token, write_lease_epoch: held.write_lease_epoch,
+        storage_key: storageKey, save_seq: held.save_seq,
+      });
+      const flushed = await postEditorCallback(b, editor, {
+        status: 6, userdata, url: 'https://app.im.codes/onlyoffice/cache/files/native-flush.docx',
+      });
+      expect(flushed.status).toBe(200);
+      expect(await flushed.json()).toEqual({ error: 0 });
+      replyToForce.resolve();
+      expect((await writer).status).toBe(200);
+      expect(commands).toEqual(['info', 'forcesave']);
+
+      const committed = (await getCloudDocById(dbB, docId))!;
+      expect(committed.write_lease_token).toBeNull();
+      expect(Number(committed.save_seq)).toBe(1);
+      expect(Number(committed.doc_version)).toBe(2);
+      const { content } = await extractCloudDocContent('.docx', await storage.read(committed.storage_key));
+      expect(content).toContain('Native human edits');
+      expect(content).toContain('AI appendix');
+      expect(content).not.toContain('Losing edit');
+      cmdServiceHandler = async () => Response.json({ error: 1 });
+      expect((await writeContent(b, docId, { content: 'Follow-up', mode: 'append' })).status).toBe(200);
+    } finally {
+      replyToForce.resolve();
+      await writer.catch(() => {});
+    }
+  });
+
+  it('rejects stale forcesave epochs and commits exactly one duplicate callback across pods', async () => {
+    const docId = 'cdoc_mp_concurrent_flush_epochs';
+    await seedMarkdown(docId);
+    const a = buildApp(makeEnv(dbA), { cloudDocStorage: storage });
+    const b = buildApp(makeEnv(dbB), { cloudDocStorage: storage });
+    const editor = await admitEditor(a, docId);
+    expect((await a.request(editor.filePath)).status).toBe(200);
+    const oldForce = Promise.withResolvers<string>();
+    const newForce = Promise.withResolvers<string>();
+    const finishOld = Promise.withResolvers<void>();
+    const finishNew = Promise.withResolvers<void>();
+    const oldCallbackStaged = Promise.withResolvers<void>();
+    const allowOldCallbackCommit = Promise.withResolvers<void>();
+    const bothCallbacksStaged = Promise.withResolvers<void>();
+    const allowCallbackCommit = Promise.withResolvers<void>();
+    const url = 'https://app.im.codes/onlyoffice/cache/files/native-flush.md';
+    let forceCount = 0;
+    cmdServiceHandler = async (_url, init) => {
+      const { c, userdata } = JSON.parse(String(init?.body));
+      if (c === 'info') return Response.json({ error: 0, users: ['mp-owner'] });
+      if (++forceCount === 1) {
+        oldForce.resolve(userdata);
+        await finishOld.promise;
+      } else {
+        newForce.resolve(userdata);
+        await finishNew.promise;
+      }
+      return Response.json({ error: 0 });
+    };
+    const oldWriter = podScope.run('A', () => writeContent(a, docId, { content: 'Old writer', mode: 'append' }));
+    const requests: Promise<unknown>[] = [oldWriter];
+    let stagedWrite: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const prior = await Promise.race([
+        oldForce.promise, oldWriter.then(() => { throw new Error('Old writer never reached forcesave'); }),
+      ]);
+      const [prefix, priorToken, priorEpoch, seq] = prior.split(':');
+      editedMarkdown = '# Stale bytes';
+      const write = storage.write.bind(storage);
+      stagedWrite = vi.spyOn(storage, 'write').mockImplementationOnce(async (key, bytes) => {
+        const result = await write(key, bytes);
+        oldCallbackStaged.resolve();
+        await allowOldCallbackCommit.promise;
+        return result;
+      });
+      const oldCallback = postEditorCallback(b, editor, { status: 6, url, userdata: prior });
+      requests.push(oldCallback);
+      await Promise.race([
+        oldCallbackStaged.promise,
+        oldCallback.then(() => { throw new Error('Old callback did not stage its snapshot before expiry'); }),
+      ]);
+      // Expire this specific lease directly so the test does not depend on wall-clock sleep.
+      const expired = await adminDb.query('UPDATE cloud_docs SET write_lease_expires_at = 0 WHERE id = $1 AND write_lease_token = $2 RETURNING id', [docId, priorToken]);
+      expect(expired).toEqual([{ id: docId }]);
+
+      const newWriter = podScope.run('B', () => writeContent(b, docId, { content: 'New AI writer', mode: 'append' }));
+      requests.push(newWriter);
+      const current = await Promise.race([
+        newForce.promise, newWriter.then(() => { throw new Error('New writer never reached forcesave'); }),
+      ]);
+      const [, currentToken, currentEpoch] = current.split(':');
+      expect(currentToken).not.toBe(priorToken);
+      expect(Number(currentEpoch)).toBe(Number(priorEpoch) + 1);
+      allowOldCallbackCommit.resolve();
+      const stale = await Promise.all([
+        oldCallback,
+        postEditorCallback(a, editor, { status: 6, url, userdata: prior }),
+        postEditorCallback(b, editor, { status: 6, url, userdata: [prefix, currentToken, priorEpoch, seq].join(':') }),
+        postEditorCallback(a, editor, { status: 6, url, userdata: [prefix, priorToken, currentEpoch, seq].join(':') }),
+      ]);
+      for (const response of stale) {
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ message: 'stale_external_forcesave' });
+      }
+      finishOld.resolve();
+      expect((await oldWriter).status).toBe(409);
+      const held = (await getCloudDocById(dbA, docId))!;
+      expect(held.write_lease_token).toBe(currentToken);
+      expect(Number(held.save_seq)).toBe(0);
+      expect((await storage.read(held.storage_key)).toString()).toBe('# Initial content');
+
+      editedMarkdown = '# Latest native save';
+      let writes = 0;
+      stagedWrite.mockImplementation(async (key: string, bytes: Buffer) => {
+        const result = await write(key, bytes);
+        if (++writes === 2) bothCallbacksStaged.resolve();
+        await allowCallbackCommit.promise;
+        return result;
+      });
+      const duplicates = Promise.all([
+        postEditorCallback(a, editor, { status: 6, url, userdata: current }),
+        postEditorCallback(b, editor, { status: 6, url, userdata: current }),
+      ]);
+      requests.push(duplicates);
+      await Promise.race([
+        bothCallbacksStaged.promise,
+        duplicates.then(() => { throw new Error('Duplicate callbacks did not concurrently stage two snapshots'); }),
+      ]);
+      allowCallbackCommit.resolve();
+      const callbacks = await duplicates;
+      expect(callbacks.map((response) => response.status).sort()).toEqual([200, 409]);
+      const flushed = (await getCloudDocById(dbB, docId))!;
+      expect(flushed.write_lease_token).toBe(currentToken);
+      expect(Number(flushed.save_seq)).toBe(1);
+      expect((await storage.read(flushed.storage_key)).toString()).toBe('# Latest native save');
+
+      finishNew.resolve();
+      expect((await newWriter).status).toBe(200);
+      const final = (await getCloudDocById(dbA, docId))!;
+      expect(Number(final.doc_version)).toBe(2);
+      expect(Number(final.save_seq)).toBe(1);
+      expect(final.write_lease_token).toBeNull();
+      expect((await storage.read(final.storage_key)).toString()).toBe('# Latest native save\nNew AI writer');
+    } finally {
+      allowOldCallbackCommit.resolve();
+      allowCallbackCommit.resolve();
+      finishOld.resolve();
+      finishNew.resolve();
+      await Promise.allSettled(requests);
+      stagedWrite?.mockRestore();
+    }
   });
 
   it('releases only the departing editor and the matching socket across pods, then immediately permits Markdown writes', async () => {
@@ -397,11 +756,11 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       .toMatchObject({ status: 'closed', closed_seq: null });
     expect(await getCloudDocEditorSessionById(dbA, docId, bob.claims.sessionKey, bob.claims.sessionId))
       .toMatchObject({ status: 'room_active', room_id: bob.claims.roomId });
-    expect((await writeMarkdown(b, docId)).status).toBe(409);
+    expect((await writeContent(b, docId)).status).toBe(409);
 
     cmdServiceHandler = async () => Response.json({ error: 0, users: [] });
     expect(await (await release(bob.token, 'mp-bob')).json()).toMatchObject({ ok: true, roomClosed: true });
-    expect((await writeMarkdown(a, docId)).status).toBe(200);
+    expect((await writeContent(a, docId)).status).toBe(200);
     const reopened = await admitEditor(a, docId);
     expect((await release(bob.token, 'mp-bob')).status).toBe(200);
     expect(await getCloudDocEditorSessionById(dbB, docId, reopened.claims.sessionKey, reopened.claims.sessionId))
@@ -419,7 +778,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       commands.push(JSON.parse(String(init?.body)));
       return Response.json({ error: 1 });
     };
-    expect((await writeMarkdown(b, docId)).status).toBe(200);
+    expect((await writeContent(b, docId)).status).toBe(200);
     expect(commands).toEqual([expect.objectContaining({ c: 'info', key: first.claims.sessionKey })]);
     expect(await getCloudDocEditorSessionById(dbB, docId, first.claims.sessionKey, first.claims.sessionId))
       .toMatchObject({ status: 'closed' });
@@ -432,7 +791,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       if (command.c === 'info') return Response.json({ error: 0, users: ['mp-owner'] });
       return Response.json({ error: command.c === 'forcesave' ? 4 : 0 });
     };
-    expect((await writeMarkdown(b, docId)).status).toBe(200);
+    expect((await writeContent(b, docId)).status).toBe(200);
     expect(commands.slice(1)).toEqual([
       expect.objectContaining({ c: 'info', key: active.claims.sessionKey }),
       expect.objectContaining({ c: 'forcesave', key: active.claims.sessionKey }),
@@ -469,7 +828,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       return Response.json({ error: 0 });
     };
 
-    const result = await writeMarkdown(b, docId, {
+    const result = await writeContent(b, docId, {
       content: 'AI appendix', mode: 'append', ...(useExpectedVersion ? { expectedVersion: 1 } : {}),
     });
     expect(callbackResult?.status).toBe(200);
@@ -498,12 +857,12 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       JSON.parse(String(init?.body)).c === 'info' ? { error: 0, users: ['mp-owner'] } : { error: 0 },
     );
     const startedAt = Date.now();
-    const response = await writeMarkdown(app, docId);
+    const response = await writeContent(app, docId);
     expect(response.status).toBe(409);
     expect(Date.now() - startedAt).toBeLessThan(5_000);
     expect((await getCloudDocById(dbB, docId))?.write_lease_token).toBeNull();
     cmdServiceHandler = async () => Response.json({ error: 1 });
-    expect((await writeMarkdown(app, docId)).status).toBe(200);
+    expect((await writeContent(app, docId)).status).toBe(200);
   });
 
   it('renews an active edit lease with PING and releases an explicitly unsubscribed session across pods', async () => {
@@ -540,7 +899,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       await vi.waitFor(async () => expect(Number((await editRow())?.last_seen_at)).toBeGreaterThan(before));
 
       cmdServiceHandler = async () => new Response(null, { status: 503 });
-      expect((await writeMarkdown(writer, docId)).status).toBe(409);
+      expect((await writeContent(writer, docId)).status).toBe(409);
       const orphan = await admitEditor(pod.app, docId);
       expect((await pod.app.request(orphan.filePath)).status).toBe(200);
       const losingSocket = await connect();
@@ -566,7 +925,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
         type: GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE, docId, releaseSession: true, editorSessionToken: editor.token,
       }));
       await vi.waitFor(async () => expect(await listActiveCloudDocLiveSockets(dbB, docId)).toHaveLength(0));
-      expect((await writeMarkdown(writer, docId)).status).toBe(200);
+      expect((await writeContent(writer, docId)).status).toBe(200);
     } finally {
       for (const socket of sockets) socket.terminate();
       await pod.close();
@@ -613,12 +972,12 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       if (leaving === 'saving') {
         expect(await getCloudDocEditorSessionById(dbB, docId, fileId, sessionId))
           .toMatchObject({ status: 'closed', closed_seq: null });
-        expect((await writeMarkdown(app, docId)).status).toBe(409);
+        expect((await writeContent(app, docId)).status).toBe(409);
         expect((await wopi('PUT', '/contents', '# Saved by Collabora')).status).toBe(200);
         expect((await wopi('UNLOCK')).status).toBe(200);
       }
     }
-    expect((await writeMarkdown(app, docId)).status).toBe(200);
+    expect((await writeContent(app, docId)).status).toBe(200);
     expect(await listActiveWopiLocksForDoc(dbB, docId, Date.now())).toHaveLength(0);
     const released = await getCloudDocEditorSessionById(dbB, docId, fileId, sessionId);
     if (leaving === 'abandoned') {

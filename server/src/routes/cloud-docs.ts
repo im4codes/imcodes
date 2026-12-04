@@ -130,6 +130,7 @@ import {
   releaseCloudDocAutoSummaryDispatchClaim,
   isDescendantFolder,
   listActiveCloudDocEditorSessions,
+  listUnconfirmedCloudDocEditorSessionsByKey,
   hasActiveCloudDocEditSockets,
   clearAbandonedCloudDocWopiLocksInTx,
   listActiveCloudDocLiveOpsForDoc,
@@ -3418,7 +3419,9 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         if (empty) {
           if (Number(doc.write_lease_expires_at ?? 0) > now || await hasActiveCloudDocEditSockets(tx, claims.cloudDocId, now)) return;
           const sessions = await listActiveCloudDocEditorSessions(tx, claims.cloudDocId, now, claims.documentKey);
-          if (sessions.some((s) => s.status === 'admitted' || (s.room_id && s.room_id !== target?.room_id))) return;
+          // A delayed empty notification can describe the room before a new editor joined.
+          // Only the users listed as departing above may be retired by this event.
+          if (sessions.length > 0) return;
           if (!target?.room_id) {
             await deleteLegacyNullRoomSessionsByKeyInTx(tx, { docId: claims.cloudDocId, sessionKey: claims.documentKey });
             return;
@@ -3986,10 +3989,16 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           listActiveCloudDocEditorSessions(tx, lockedRow.id, now, sessionKey),
           engine === 'collabora' ? listActiveWopiLocksForDoc(tx, lockedRow.id, now) : Promise.resolve([]),
         ]);
-        const roomId =
-          (engine === 'collabora' ? activeLocks.find((l) => l.lock_instance_id)?.lock_instance_id : null)
-          ?? existingOpenSessions.find((s) => s.room_id)?.room_id
-          ?? randomUUID();
+        let roomId = (engine === 'collabora' ? activeLocks.find((l) => l.lock_instance_id)?.lock_instance_id : null)
+          ?? existingOpenSessions.find((s) => s.room_id)?.room_id;
+        if (!roomId && engine === 'onlyoffice') {
+          // Last-editor release probes ONLYOFFICE outside this transaction.
+          // A new admission keeps the native room identity until closure is confirmed.
+          const unconfirmed = await listUnconfirmedCloudDocEditorSessionsByKey(tx, lockedRow.id, sessionKey);
+          roomId = unconfirmed.find((s) => s.engine === 'onlyoffice' && s.room_id
+            && s.status !== 'admitted' && s.closed_at == null)?.room_id;
+        }
+        roomId ??= randomUUID();
         await upsertCloudDocEditorSession(tx, {
           docId: lockedRow.id,
           userId: auth.userId,

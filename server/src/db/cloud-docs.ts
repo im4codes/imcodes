@@ -3390,24 +3390,17 @@ export async function closeCloudDocEditorSessionsByRoomIdInTx(
   return inserted ? [inserted] : [];
 }
 
-export async function listCloudDocEditorSessionsByKeyAnyTtl(
+export async function listUnconfirmedCloudDocEditorSessionsByKey(
   db: Database,
   docId: string,
-  sessionKey?: string,
+  sessionKey: string,
 ): Promise<DbCloudDocEditorSessionRow[]> {
-  if (sessionKey) {
-    return db.query<DbCloudDocEditorSessionRow>(
-      `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at, user_id
-       FROM cloud_doc_editor_sessions
-       WHERE doc_id = $1 AND session_key = $2 AND status IN ('admitted', 'room_active')`,
-      [docId, sessionKey],
-    );
-  }
   return db.query<DbCloudDocEditorSessionRow>(
-    `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at, user_id
+    `SELECT doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at, user_id, closed_at
      FROM cloud_doc_editor_sessions
-     WHERE doc_id = $1 AND status IN ('admitted', 'room_active')`,
-    [docId],
+     WHERE doc_id = $1 AND session_key = $2 AND closed_seq IS NULL
+     ORDER BY last_seen_at DESC, session_id DESC`,
+    [docId, sessionKey],
   );
 }
 

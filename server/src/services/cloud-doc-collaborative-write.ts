@@ -3,7 +3,7 @@ import { resolveOfficeEngine } from '../../../shared/office-engine.js';
 import type { Database } from '../db/client.js';
 import {
   deleteLegacyNullRoomSessionsByKeyInTx, getCloudDocById, getCloudDocByIdForUpdate,
-  hasActiveCloudDocEditSockets, listCloudDocEditorSessionsByKeyAnyTtl, type CloudDocRow,
+  hasActiveCloudDocEditSockets, listUnconfirmedCloudDocEditorSessionsByKey, type CloudDocRow,
 } from '../db/cloud-docs.js';
 import type { Env } from '../env.js';
 import { confirmCloudDocRoomClosedInTx, runWithCloudDocTx } from './cloud-doc-editor-sessions.js';
@@ -70,7 +70,7 @@ export async function closeSupersededOnlyOfficeRooms(
     const doc = await getCloudDocByIdForUpdate(tx, base.id);
     if (!doc || Number(doc.doc_version) <= Number(base.doc_version)) return;
     const now = Date.now();
-    const sessions = await listCloudDocEditorSessionsByKeyAnyTtl(tx, doc.id, documentKey);
+    const sessions = await listUnconfirmedCloudDocEditorSessionsByKey(tx, doc.id, documentKey);
     if (sessions.some((s) => s.engine === 'onlyoffice' && !s.room_id)) {
       await deleteLegacyNullRoomSessionsByKeyInTx(tx, { docId: doc.id, sessionKey: documentKey });
     }
