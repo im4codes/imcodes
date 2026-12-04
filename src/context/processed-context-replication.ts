@@ -11,8 +11,7 @@ import { getContextModelConfig } from './context-model-config.js';
 import logger from '../util/logger.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import { redactSensitiveText } from '../util/redact-secrets.js';
-import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { resolveDaemonServerAuthHeaders } from '../daemon/shared-machine-authority.js';
 import {
   sanitizeNonPersonalContentObject,
   sanitizeSharedText,
@@ -214,19 +213,11 @@ interface ReplicationAck {
   error?: string;
 }
 
-async function resolveReplicationAuthHeaders(
-  credentials: ProcessedContextReplicationCredentials,
-): Promise<Record<string, string>> {
-  const sharedMachineAuthority = credentials.sharedMachineAuthority !== undefined
-    ? credentials.sharedMachineAuthority
-    : (credentials.loadSharedMachineAuthority
-        ? await credentials.loadSharedMachineAuthority()
-        : null);
-  return {
-    'Content-Type': 'application/json',
-    ...daemonServerAuthHeaders({ serverId: credentials.serverId, token: credentials.token }),
-    ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-  };
+function resolveReplicationAuthHeaders(credentials: ProcessedContextReplicationCredentials): Promise<Record<string, string>> {
+  return resolveDaemonServerAuthHeaders(credentials, {
+    loadSharedMachineAuthority: credentials.loadSharedMachineAuthority,
+    extraHeaders: { 'Content-Type': 'application/json' },
+  });
 }
 
 async function postProcessedContext(

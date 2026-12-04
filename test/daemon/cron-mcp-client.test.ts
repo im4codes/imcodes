@@ -598,6 +598,7 @@ describe('cron MCP client', () => {
     }, {
       ...boundIdentity,
       fetchImpl,
+      deviceTimezone: 'America/Denver',
       loadSharedMachineAuthority: async () => { throw new Error('should_not_be_called_directly'); },
       loadCronAuthority: async () => ({ authority: null, restrictedExternalCli: true }),
     });
@@ -608,6 +609,7 @@ describe('cron MCP client', () => {
     expect(url).not.toContain('/api/server/srv-bound/cron?');
     const headers = init.headers as Record<string, string>;
     expect(headers[CRON_RESTRICTED_ACTOR_HEADER]).toBe(CRON_RESTRICTED_ACTOR_EXTERNAL_CLI);
+    expect(headers[DEVICE_TIMEZONE_HEADER]).toBe('America/Denver');
     expect(headers[SHARED_MACHINE_AUTHORITY_HEADER]).toBeUndefined();
 
     const legacyRejected = await cronMcpCreateSelf({

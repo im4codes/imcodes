@@ -1,3 +1,4 @@
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
@@ -509,7 +510,7 @@ async function persistSessionToWorker(
   const payload = buildWorkerSessionPersistBody(record);
   const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
+    headers: daemonServerAuthHeaders({ serverId, token }, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new WorkerPersistHttpError(`persistSessionToWorker non-ok response: ${res.status}`, res.status);
@@ -518,7 +519,7 @@ async function persistSessionToWorker(
 async function deleteSessionFromWorker(workerUrl: string, serverId: string, token: string, name: string): Promise<void> {
   const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
     method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
+    headers: daemonServerAuthHeaders({ serverId, token }),
   });
   if (!res.ok) throw new WorkerPersistHttpError(`deleteSessionFromWorker non-ok response: ${res.status}`, res.status);
 }
@@ -633,7 +634,7 @@ async function deleteSubSessionFromWorker(workerUrl: string, serverId: string, t
   try {
     const res = await fetch(`${workerUrl}/api/server/${serverId}/sub-sessions/${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
+      headers: daemonServerAuthHeaders({ serverId, token }),
     });
     if (!res.ok) throw new Error(`deleteSubSessionFromWorker non-ok response: ${res.status}`);
   } catch (e) {
@@ -744,7 +745,7 @@ export async function syncSessionsFromWorker(
 ): Promise<WorkerSessionSyncOutcome> {
   try {
     const timeoutMs = options.timeoutMs ?? WORKER_SESSION_SYNC_TIMEOUT_MS;
-    const headers = { Authorization: `Bearer ${token}`, 'X-Server-Id': serverId };
+    const headers = daemonServerAuthHeaders({ serverId, token });
     const snapshotRes = await fetch(`${workerUrl}/api/server/${serverId}/${WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT}`, {
         headers,
         signal: AbortSignal.timeout(timeoutMs),
@@ -1607,7 +1608,7 @@ export async function startup(): Promise<DaemonContext> {
     try {
       const res = await fetch(`${workerUrl}/api/server/${serverId}/bindings`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        headers: daemonServerAuthHeaders({ serverId, token }, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ platform, channelId, botId, bindingType, target }),
       });
       if (!res.ok) {
@@ -1626,7 +1627,7 @@ export async function startup(): Promise<DaemonContext> {
     try {
       const res = await fetch(`${workerUrl}/api/server/${serverId}/bindings`, {
         method: 'DELETE',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        headers: daemonServerAuthHeaders({ serverId, token }, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ platform, channelId, botId }),
       });
       if (!res.ok) {
@@ -1673,7 +1674,7 @@ export async function startup(): Promise<DaemonContext> {
         try {
           const res = await fetch(`${workerUrl}/api/outbound`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+            headers: daemonServerAuthHeaders({ serverId, token }, { 'Content-Type': 'application/json' }),
             body: JSON.stringify({ platform, botId, channelId, content }),
           });
           if (!res.ok) {

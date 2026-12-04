@@ -11,10 +11,9 @@ import {
 } from '../../shared/mcp-extensions.js';
 import { daemonApiUrl } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { loadCloudDocsDaemonCredential } from './cloud-docs-mcp-deps.js';
 import type { DaemonCredential } from './machine-mcp-deps.js';
-import type { TurnAuthorityState } from './shared-machine-authority.js';
+import { resolveDaemonSharedMachineAuthority, type TurnAuthorityState } from './shared-machine-authority.js';
 import { isRealImcodesPath, isUnderTestRunner } from '../util/test-home-guard.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import {
@@ -355,7 +354,7 @@ export function createRemoteMcpExtensionsClient(
       };
     }
     try {
-      const authority = await options.loadSharedMachineAuthority();
+      const authority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
       if (reqAuthSeq < authorityCommittedSeq) {
         return { ok: false, stale: true };
       }
@@ -385,11 +384,8 @@ export function createRemoteMcpExtensionsClient(
     }
   };
 
-  const buildHeaders = (creds: DaemonCredential, authority: string | null, hasBody: boolean): Record<string, string> => ({
-    ...daemonServerAuthHeaders({ serverId: creds.serverId, token: creds.token }),
-    ...(authority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: authority } : {}),
-    ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
-  });
+  const buildHeaders = (creds: DaemonCredential, authority: string | null, hasBody: boolean) =>
+    daemonServerAuthHeaders({ ...creds, sharedMachineAuthority: authority }, hasBody ? { 'Content-Type': 'application/json' } : undefined);
 
   const buildPartitionKey = (
     creds: DaemonCredential,

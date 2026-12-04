@@ -5,7 +5,7 @@ import { MEMORY_MCP_DEGRADED_REASON } from '../../shared/memory-ws.js';
 import type { MemorySearchQuery, MemorySearchResultItem } from '../context/memory-search.js';
 import { searchLocalMemoryForManagement, searchLocalMemorySemanticForManagement } from '../context/memory-recall-client.js';
 import { projectionOwnerCache } from './memory-projection-owner-cache.js';
-import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
+import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import {
@@ -169,6 +169,19 @@ async function resolveCredentialsOnce(options: MemoryMcpSearchOptions): Promise<
   return (options.loadCredentials ?? defaultLoadCredentials)();
 }
 
+async function resolveCloudMemoryHeaders(
+  credentials: NonNullable<MemoryMcpSearchOptions['credentials']>,
+  options: MemoryMcpSearchOptions,
+): Promise<Record<string, string> | null> {
+  try {
+    const headers = await resolveDaemonServerAuthHeaders(credentials, options);
+    return options.requireSharedMachineAuthority && !headers[SHARED_MACHINE_AUTHORITY_HEADER] ? null : headers;
+  } catch (err) {
+    if (err instanceof DaemonSharedMachineAuthorityError) return null;
+    throw err;
+  }
+}
+
 async function searchCloudMemoryRecall(
   query: MemorySearchQuery,
   options: MemoryMcpSearchOptions,
@@ -179,17 +192,8 @@ async function searchCloudMemoryRecall(
   if (!requestedProjectId) return [];
 
   const fetchImpl = options.fetchImpl ?? fetch;
-  let sharedMachineAuthority: string | null = null;
-  if (options.loadSharedMachineAuthority) {
-    try {
-      sharedMachineAuthority = await options.loadSharedMachineAuthority();
-    } catch {
-      return null;
-    }
-  }
-  if (options.requireSharedMachineAuthority && !sharedMachineAuthority) {
-    return null;
-  }
+  const headers = await resolveCloudMemoryHeaders(credentials, options);
+  if (!headers) return null;
   const aclSelector = {
     actorUserId: query.userId,
     scope: query.namespace?.scope,
@@ -199,11 +203,7 @@ async function searchCloudMemoryRecall(
   try {
     const response = await fetchImpl(cloudRecallUrl(credentials.workerUrl, credentials.serverId), {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...daemonServerAuthHeaders(credentials),
-        ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-      },
+      headers: { ...headers, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         query: query.query,
         projectId: requestedProjectId,
@@ -255,17 +255,8 @@ async function listCloudMemorySummaries(
   if (!requestedProjectId) return [];
   const projectionClass = query.projectionClass ?? 'recent_summary';
   const fetchImpl = options.fetchImpl ?? fetch;
-  let sharedMachineAuthority: string | null = null;
-  if (options.loadSharedMachineAuthority) {
-    try {
-      sharedMachineAuthority = await options.loadSharedMachineAuthority();
-    } catch {
-      return null;
-    }
-  }
-  if (options.requireSharedMachineAuthority && !sharedMachineAuthority) {
-    return null;
-  }
+  const headers = await resolveCloudMemoryHeaders(credentials, options);
+  if (!headers) return null;
   const requestedScope = query.namespace?.scope;
   const aclSelector = {
     actorUserId: query.userId,
@@ -277,11 +268,7 @@ async function listCloudMemorySummaries(
     if (isEnterpriseSharedScope(requestedScope)) {
       const response = await fetchImpl(cloudSharedMemorySearchUrl(credentials.workerUrl), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...daemonServerAuthHeaders(credentials),
-          ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-        },
+        headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: 'list',
           scope: requestedScope,
@@ -337,10 +324,7 @@ async function listCloudMemorySummaries(
       limit,
     }), {
       method: 'GET',
-      headers: {
-        ...daemonServerAuthHeaders(credentials),
-        ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-      },
+      headers,
       signal: acl.signal,
     });
     if (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch) return null;

@@ -5,6 +5,7 @@ import { HOOK_SESSION_CREDENTIAL_ENV, hookCredentialHeaders } from '../../shared
 import { IMCODES_DAEMON_SESSION_NAME_ENV } from '../../shared/memory-mcp-env.js';
 import { IMCODES_SESSION_ENV } from '../../shared/imcodes-send.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
+import { daemonServerAuthHeaders, type DaemonServerAuthCredentials } from '../../shared/daemon-server-auth.js';
 import {
   SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
   type SharedMachineAuthorityActorKind,
@@ -40,6 +41,34 @@ export class HookRateLimitError extends Error {
     this.retryAfterMs = retryAfterMs;
     this.retryAt = retryAfterMs === undefined ? undefined : Date.now() + retryAfterMs;
   }
+}
+
+export class DaemonSharedMachineAuthorityError extends Error {
+  readonly name = 'DaemonSharedMachineAuthorityError';
+  readonly code = 'shared_machine_authority_unavailable';
+}
+
+export async function resolveDaemonSharedMachineAuthority(
+  loadSharedMachineAuthority?: () => Promise<string | null>,
+): Promise<string | null> {
+  try {
+    return await loadSharedMachineAuthority?.() ?? null;
+  } catch (cause) {
+    throw new DaemonSharedMachineAuthorityError('shared machine authority unavailable', { cause });
+  }
+}
+
+export async function resolveDaemonServerAuthHeaders(
+  credentials: DaemonServerAuthCredentials,
+  options: {
+    loadSharedMachineAuthority?: () => Promise<string | null>;
+    extraHeaders?: Record<string, string>;
+  } = {},
+): Promise<Record<string, string>> {
+  const sharedMachineAuthority = credentials.sharedMachineAuthority === undefined
+    ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
+    : credentials.sharedMachineAuthority;
+  return daemonServerAuthHeaders({ ...credentials, sharedMachineAuthority }, options.extraHeaders);
 }
 
 export async function postHookSend(

@@ -1,6 +1,5 @@
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
-import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
 import {
   VERIFICATION_MACHINE_API_PATH,
   VERIFICATION_MACHINE_KIND_LIST,
@@ -69,25 +68,16 @@ async function request(options: Options, path: string, init: RequestInit) {
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   timer.unref?.();
   try {
-    let sharedMachineAuthority: string | null = null;
-    if (options.loadSharedMachineAuthority) {
-      try {
-        sharedMachineAuthority = await options.loadSharedMachineAuthority();
-      } catch {
-        return failure(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
-      }
-    }
     const sep = path.includes('?') ? '&' : '?';
     const stickyPath = `${VERIFICATION_MACHINE_API_PATH}${path}${sep}serverId=${encodeURIComponent(endpoint.serverId)}`;
     const response = await (options.fetchImpl ?? fetch)(
       daemonApiUrl(endpoint.workerUrl, (init.method ?? 'GET') as DaemonHttpMethod, stickyPath),
       {
         ...init,
-        headers: {
-          ...daemonServerAuthHeaders(endpoint),
-          ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-          ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-        },
+        headers: await resolveDaemonServerAuthHeaders(endpoint, {
+          loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+          extraHeaders: init.body ? { 'Content-Type': 'application/json' } : undefined,
+        }),
         signal: controller.signal,
       },
     );
@@ -101,6 +91,9 @@ async function request(options: Options, path: string, init: RequestInit) {
     }
     return { status: 'ok' as const, body };
   } catch (err) {
+    if (err instanceof DaemonSharedMachineAuthorityError) {
+      return failure(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, err.message);
+    }
     return failure(MCP_ERROR_REASONS.INTERNAL_ERROR, err instanceof Error ? err.message : String(err));
   } finally {
     clearTimeout(timer);

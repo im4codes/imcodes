@@ -48,7 +48,6 @@ import {
 } from '../../shared/cloud-docs.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 
@@ -834,15 +833,13 @@ async function executeCloudDocsFetch<T extends object>(
 
   try {
     const url = daemonApiUrl(creds.serverUrl, method, apiPath);
-    const headers: Record<string, string> = {
-      ...daemonServerAuthHeaders({ serverId: creds.serverId, token: creds.token }),
-      ...(creds.sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: creds.sharedMachineAuthority } : {}),
+    const headers = daemonServerAuthHeaders(creds, {
       ...(creds.sessionName?.trim() ? { [CLOUD_DOCS_SESSION_NAME_HEADER]: creds.sessionName.trim() } : {}),
       ...(creds.actorHistoryIsolated !== undefined
         ? { [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: creds.actorHistoryIsolated ? '1' : '0' }
         : {}),
       ...(init.jsonBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
-    };
+    });
     const body = init.formData !== undefined
       ? init.formData
       : init.jsonBody !== undefined

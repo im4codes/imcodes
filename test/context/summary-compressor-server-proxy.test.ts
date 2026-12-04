@@ -164,7 +164,11 @@ describe('summary-compressor — server-proxy backend & summarizeTextWithCompres
     expect(out!.summary).not.toMatch(/[<>]/);
     expect(out!.summary).not.toContain('\n');
     expect(out!.summary.endsWith('...')).toBe(true);
-    expect(recordedHeaders[0]![SHARED_MACHINE_AUTHORITY_HEADER]).toBe('auth-tok');
+    expect(recordedHeaders[0]).toMatchObject({
+      Authorization: 'Bearer tok-9',
+      'X-Server-Id': 'srv-9',
+      [SHARED_MACHINE_AUTHORITY_HEADER]: 'auth-tok',
+    });
     // Sensitive tokens were redacted before outbound prompt dispatch.
     expect(String(recordedBodies[0]!.userPrompt)).not.toContain('sk-secret1234567890abcdef1234567890');
     expect(String(recordedBodies[0]!.userPrompt)).not.toContain('secret-bearer-token-abcdef123456');

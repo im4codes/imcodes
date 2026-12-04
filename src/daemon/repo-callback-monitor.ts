@@ -1,3 +1,4 @@
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -541,10 +542,7 @@ export class RepoCallbackMonitor {
         res = await this.fetchImpl(
           `${creds.workerUrl}/api/server/${creds.serverId}/repo-callbacks/daemon`,
           {
-            headers: {
-              Authorization: `Bearer ${creds.token}`,
-              'X-Server-Id': creds.serverId,
-            },
+            headers: daemonServerAuthHeaders(creds),
             signal: controller.signal,
           },
         );

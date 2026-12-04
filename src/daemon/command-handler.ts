@@ -485,7 +485,7 @@ import {
   sanitizeCloudDocAutoAiSummary,
   truncateUtf8ByBytes,
 } from '../../shared/cloud-docs.js';
-import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { loadCredentials } from '../bind/bind-flow.js';
 import { closeLiveContextMaterializationAdmission, reopenLiveContextMaterializationAdmission } from '../context/live-context-ingestion.js';
 import { getInflightMasterCompactionCount, resumeAcceptingMasterCompactions, stopAcceptingMasterCompactions } from './master-compaction-registry.js';
@@ -17882,11 +17882,7 @@ async function postCloudDocSummaryJson(
     });
     const fetchPromise = fetchFn(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${creds.token}`,
-        ...(creds.serverId ? { [SERVER_ID_HEADER]: creds.serverId } : {}),
-      },
+      headers: daemonServerAuthHeaders(creds, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
       signal: controller.signal,
     }).catch(() => null);

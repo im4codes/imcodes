@@ -4,7 +4,7 @@ import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import type { CloudDocsHttpCredentials } from './cloud-docs-mcp-client.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
-import { createSessionSharedMachineAuthorityLoader } from './shared-machine-authority.js';
+import { DaemonSharedMachineAuthorityError, createSessionSharedMachineAuthorityLoader, resolveDaemonSharedMachineAuthority } from './shared-machine-authority.js';
 
 export interface CloudDocsCredentialResolutionOptions {
   serverUrl?: string;
@@ -100,12 +100,13 @@ export async function resolveCloudDocsCredentials(
     ?? createSessionSharedMachineAuthorityLoader({ env: env as NodeJS.ProcessEnv });
   let sharedMachineAuthority: string | null = null;
   try {
-    sharedMachineAuthority = await authorityLoader();
+    sharedMachineAuthority = await resolveDaemonSharedMachineAuthority(authorityLoader);
   } catch (err) {
+    const cause = err instanceof DaemonSharedMachineAuthorityError ? err.cause : err;
     return {
       status: 'error',
       reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
-      message: err instanceof Error ? err.message : 'shared turn authority unavailable',
+      message: cause instanceof Error ? cause.message : 'shared turn authority unavailable',
     };
   }
 

@@ -29,7 +29,7 @@ import { ensurePinnedNotesSection, redactSummaryPreservingPinned } from '../util
 import { incrementCounter } from '../util/metrics.js';
 import { warnOncePerHour } from '../util/rate-limited-warn.js';
 import { getContextModelConfig } from './context-model-config.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import {
   buildCloudDocAutoSummaryPrompts,
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
@@ -317,11 +317,7 @@ async function sendViaServerProxy(
       `${baseUrl}/api/server/${encodeURIComponent(creds.serverId)}/shared-context/compress-proxy`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${creds.token}`,
-          ...(creds.sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: creds.sharedMachineAuthority } : {}),
-        },
+        headers: daemonServerAuthHeaders(creds, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           purpose: options?.purpose ?? 'memory_compression',
           systemPrompt: options?.systemPrompt ?? COMPRESSOR_SYSTEM_PROMPT,

@@ -60,7 +60,7 @@ describe('supervisor defaults cache', () => {
       'https://worker.example/api/server/server-1/supervision/user-defaults/daemon',
       expect.objectContaining({
         method: 'GET',
-        headers: { Authorization: 'Bearer server-token' },
+        headers: { Authorization: 'Bearer server-token', 'X-Server-Id': 'server-1' },
       }),
     );
     expect(getCachedSupervisorDefaults()).toMatchObject({
@@ -101,6 +101,7 @@ describe('supervisor defaults cache', () => {
 
     const headers = {
       Authorization: 'Bearer server-token',
+      'X-Server-Id': 'server-1',
       ...(authority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: authority } : {}),
     };
     expect(fetchMock.mock.calls.map(([, init]) => init)).toEqual([
@@ -152,6 +153,7 @@ describe('supervisor defaults cache', () => {
     expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'PUT']);
     expect(fetchMock.mock.calls[2]?.[1].headers).toEqual({
       Authorization: 'Bearer server-token',
+      'X-Server-Id': 'server-1',
       'Content-Type': 'application/json',
     });
   });

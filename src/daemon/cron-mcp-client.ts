@@ -11,7 +11,7 @@ import { validateMcpCronAction } from './cron-action-validator.js';
 import { DEVICE_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
 import { normalizeClientTimezone } from '../../shared/client-timezone.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
-import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
+import { resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
 import {
   CRON_RESTRICTED_ACTOR_EXTERNAL_CLI,
   CRON_RESTRICTED_ACTOR_HEADER,
@@ -261,7 +261,7 @@ async function requestCron(
   endpoint: CronServerEndpoint,
   runtimeServerId: string,
   pathSuffix: string,
-  init: RequestInit,
+  init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> },
   options: CronMcpClientOptions,
 ): Promise<CronMcpResult<{ body: unknown }>> {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -271,34 +271,28 @@ async function requestCron(
       ? options.deviceTimezone
       : Intl.DateTimeFormat().resolvedOptions().timeZone,
   );
-  let sharedMachineAuthority: string | null = null;
-  let restrictedExternalCli = false;
-  if (options.loadCronAuthority) {
-    try {
-      const resolved = await options.loadCronAuthority();
-      sharedMachineAuthority = resolved.authority;
-      restrictedExternalCli = resolved.restrictedExternalCli;
-    } catch {
-      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
-    }
-  } else if (options.loadSharedMachineAuthority) {
-    try {
-      sharedMachineAuthority = await options.loadSharedMachineAuthority();
-    } catch {
-      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
-    }
+  let headers: Record<string, string>;
+  let useRestrictedRoute: boolean;
+  try {
+    const cronAuthority = await options.loadCronAuthority?.();
+    // The credential belongs to the bound server, while the route names the job's server.
+    headers = await resolveDaemonServerAuthHeaders(
+      cronAuthority ? { ...endpoint, sharedMachineAuthority: cronAuthority.authority ?? null } : endpoint,
+      {
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        extraHeaders: {
+          'Content-Type': 'application/json',
+          ...(deviceTimezone ? { [DEVICE_TIMEZONE_HEADER]: deviceTimezone } : {}),
+          ...init.headers,
+        },
+      },
+    );
+    useRestrictedRoute = cronAuthority?.restrictedExternalCli === true && !headers[SHARED_MACHINE_AUTHORITY_HEADER];
+    if (useRestrictedRoute) headers[CRON_RESTRICTED_ACTOR_HEADER] = CRON_RESTRICTED_ACTOR_EXTERNAL_CLI;
+  } catch {
+    return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
   }
-  const useRestrictedRoute = restrictedExternalCli && !sharedMachineAuthority;
   const url = cronUrl(endpoint, runtimeServerId, pathSuffix, method, useRestrictedRoute);
-  const headers = {
-    // The credential names the BOUND server (the token belongs to it); the route names the server the job is for.
-    ...daemonServerAuthHeaders(endpoint),
-    ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-    ...(useRestrictedRoute ? { [CRON_RESTRICTED_ACTOR_HEADER]: CRON_RESTRICTED_ACTOR_EXTERNAL_CLI } : {}),
-    'Content-Type': 'application/json',
-    ...(deviceTimezone ? { [DEVICE_TIMEZONE_HEADER]: deviceTimezone } : {}),
-    ...init.headers,
-  };
   try {
     return await withPreConnectRetry(async () => {
       const controller = new AbortController();
