@@ -272,7 +272,7 @@ const sandbox = vi.hoisted(() => {
       "            conn.write(JSON.stringify({ id: req.id, ok: Boolean(s), hookCredential: s?.hookCredential ?? null, sessionInstanceId: s?.sessionInstanceId ?? null, runtimeEpoch: s?.runtimeEpoch ?? null, state: s?.state ?? null }) + '\\n');",
       "          } else if (req.op === 'inspectTreeSanitized') {",
       '            const tree = readActiveTreeAuthorityForSession(req.sessionName);',
-      "            conn.write(JSON.stringify({ id: req.id, ok: true, projection: tree ? { kind: tree.kind, hasAuthority: Boolean(tree.authority), generation: tree.generation } : null }) + '\\n');",
+      "            conn.write(JSON.stringify({ id: req.id, ok: true, projection: tree ? { kind: tree.kind, hasAuthority: Boolean(tree.authority), generation: tree.generation, activeSessionCount: tree.activeSessionCount } : null }) + '\\n');",
       "          } else if (req.op === 'disconnectLink') {",
       '            ctx.serverLink?.disconnect();',
       "            conn.write(JSON.stringify({ id: req.id, ok: true }) + '\\n');",
@@ -435,6 +435,7 @@ interface SanitizedTreeProjection {
   kind: 'owner' | 'participant' | 'mixed';
   hasAuthority: boolean;
   generation: number;
+  activeSessionCount?: number;
 }
 
 interface RealHostDaemonHandle {
@@ -1122,19 +1123,21 @@ async function openShareBrowserWs(userId: string, target: ShareTarget): Promise<
 }
 
 async function settleProcessTreeViaHook(hostDaemon: RealHostDaemonHandle, sessionNames: string[]): Promise<void> {
+  const isSettled = (st: SanitizedTreeProjection | null): boolean =>
+    st === null || (st.kind === 'owner' && (st.activeSessionCount ?? 0) === 0);
   const initial = await Promise.all(sessionNames.map((s) => hostDaemon.inspectTreeSanitized(s).catch(() => null)));
-  if (initial.every((st) => st === null)) return;
+  if (initial.every(isSettled)) return;
   let lastNotifyAt = 0;
   await waitFor(
     async () => {
       const states = await Promise.all(sessionNames.map((s) => hostDaemon.inspectTreeSanitized(s).catch(() => null)));
-      if (states.every((st) => st === null)) return true;
+      if (states.every(isSettled)) return true;
       if (Date.now() - lastNotifyAt >= 350) {
         lastNotifyAt = Date.now();
         await Promise.all(sessionNames.map((s) => hostDaemon.notifyIdle(s).catch(() => {})));
       }
       const after = await Promise.all(sessionNames.map((s) => hostDaemon.inspectTreeSanitized(s).catch(() => null)));
-      return after.every((st) => st === null);
+      return after.every(isSettled);
     },
     8_000,
     `real HookServer idle settle ${sessionNames.join(',')}`,
@@ -1880,28 +1883,37 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP2) })).status).toBe(403);
       recordScenario(4, 'Sequential Sender Switching O -> P1 -> P2 -> O Immediate Revocation & Narrow Scope', 'PASS');
 
-      // ── Scenario 5: Real HookServer idle POST -> real daemon idle guard -> real ServerLink turn_authority.revoke ──
-      // Ensure async handleSend (`onTyped()`) has settled before the single HookServer `/notify` idle arrives,
-      // just like a real agent finishes processing a delivered prompt before firing its Stop hook.
+      // ── Scenario 5: Real HookServer idle POST retains Pure Owner while strictly revoking Participant via real ServerLink ──
+      // Pure Owner grant gO2 stays retained across idle (so timers/subagents/callbacks never hit 403).
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await daemonA.notifyIdle(PROJ1_MAIN)).toBe('ok');
+      await new Promise((r) => setTimeout(r, 1_800));
+      expect(await daemonA.inspectTreeSanitized(PROJ1_MAIN)).toMatchObject({ kind: 'owner', hasAuthority: true, activeSessionCount: 0 });
+      expect(daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gO2))).toBe(false);
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gO2) })).status).toBe(200);
+
+      // Switching O -> P1 revokes gO2, and P1 going idle fires real idle guard -> ServerLink TURN_AUTHORITY_REVOKE -> 403!
+      const gP1Idle = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_MAIN, actorKind: 'participant' });
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gO2) })).status).toBe(403);
       await new Promise((r) => setTimeout(r, 200));
       const idleReply = await daemonA.notifyIdle(PROJ1_MAIN);
       expect(idleReply).toBe('ok');
       // Real PROCESS_SHARED_MACHINE_IDLE_GUARD_MS (1500ms) in child daemon fires naturally and sends TURN_AUTHORITY_REVOKE via real ServerLink!
       try {
         await waitFor(
-          () => daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gO2)),
+          () => daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gP1Idle)),
           6_000,
-          'real HookServer + idle-guard WS turn_authority.revoke emission',
+          'real HookServer + idle-guard WS turn_authority.revoke emission for participant',
         );
       } catch (err) {
         throw new Error(`${(err as Error).message} diag=${await safeTurnDiag(daemonA, PROJ1_MAIN, 200)} frames=${daemonA.serverReceivedFromDaemon.map((m) => m.type).slice(-10).join(',')}`);
       }
       await waitFor(
-        async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gO2) })).status === 403,
+        async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1Idle) })).status === 403,
         4_000,
         'server grant revocation via real WS frame',
       );
-      recordScenario(5, 'Idle / Full-Tree Completion Instant Revocation via Real HookServer + ServerLink WS', 'PASS');
+      recordScenario(5, 'Pure Owner Retained Across Idle + Participant Instant Idle Revocation via Real HookServer + ServerLink WS', 'PASS');
 
       // ── Scenario 6: Unified Main + Nested Sub-session Inheritance (Production Main -> Sub Dispatch) & Active Cross-Session Revocation ──
       const gTreeO = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
@@ -1962,18 +1974,19 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
         method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO), body: JSON.stringify({ command: 'echo nested-ok' }),
       })).status).toBe(200);
 
-      // Nested finishes -> entire tree becomes idle and revokes ORIGINAL gTreeO over real WS!
+      // Nested finishes -> pure owner tree STILL retains original gTreeO across full-tree idle for timers/callbacks until participant/disconnect!
       expect(await daemonA.notifyIdle(PROJ1_NESTED)).toBe('ok');
-      await waitFor(
-        () => daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeO)),
-        6_000,
-        'nested idle revoke of inherited main grant',
-      );
-      await waitFor(
-        async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO) })).status === 403,
-        4_000,
-        'inherited main server grant revocation',
-      );
+      await new Promise((r) => setTimeout(r, 1_800));
+      expect(await daemonA.inspectTreeSanitized(PROJ1_MAIN)).toMatchObject({ kind: 'owner', hasAuthority: true, activeSessionCount: 0 });
+      expect(daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeO))).toBe(false);
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO) })).status).toBe(200);
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
+        sessionName: PROJ1_MAIN,
+        run: async (client) => {
+          expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_B.nodeId, command: 'echo idle-wakeup-ok' } }))).toMatchObject({ outcome: 'completed', stdout: 'idle-wakeup-ok\n' });
+        },
+      });
 
       // Start another active Owner turn, prove gTreeO2 works BEFORE sending to sub-session as P1,
       // then send P1 directly to PROJ1_NESTED while MAIN is STILL active -> proves sub-session send itself revokes gTreeO2 and moves tree to mixed!

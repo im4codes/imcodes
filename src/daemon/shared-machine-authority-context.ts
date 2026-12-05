@@ -230,6 +230,15 @@ function isAnyTreeSessionStillActive(rootSessionName: string, entry: TreeAuthori
   return false;
 }
 
+function hasParticipantWindowInTree(rootSessionName: string): boolean {
+  for (const [sName, win] of windows.entries()) {
+    if (win.participants.size > 0 && resolveDaemonRootSessionName(sName) === rootSessionName) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function maybeRevokeIdleTreeAuthority(
   rootSessionName: string,
   expectedTokenHash: string | null,
@@ -239,6 +248,18 @@ function maybeRevokeIdleTreeAuthority(
   if (!entry) return;
   if (expectedGeneration !== undefined && entry.generation !== expectedGeneration) return;
   if (entry.tokenHash !== expectedTokenHash) return;
+  if (entry.kind === 'owner' && !hasParticipantWindowInTree(rootSessionName)) {
+    if (entry.pendingRevokeHashes.size > 0) {
+      flushConflictRevokeHashes(
+        rootSessionName,
+        entry.supersededTokenHashes,
+        entry.pendingRevokeHashes,
+        getActiveServerLink()?.getConnectionGeneration?.(),
+        [],
+      );
+    }
+    return;
+  }
   if (isAnyTreeSessionStillActive(rootSessionName, entry)) return;
   treeAuthorities.delete(rootSessionName);
   const queued = new Set<string>();
@@ -687,14 +708,13 @@ export function bindTreeTurnAuthority(
       recordSupersededHash(supersededTokenHashes, hash);
     }
   }
-  if (existing?.tokenHash) recordSupersededHash(supersededTokenHashes, existing.tokenHash);
-  if (existing && pendingRevokeHashes.size > 0) {
+  if (existing && (existing.tokenHash || pendingRevokeHashes.size > 0)) {
     flushConflictRevokeHashes(
       rootSessionName,
       supersededTokenHashes,
       pendingRevokeHashes,
       currentLinkGeneration,
-      [],
+      existing.tokenHash ? [[existing.tokenHash, existing.linkGeneration]] : [],
     );
   }
   if (markActive) activeSessions.add(sessionName);
@@ -825,6 +845,7 @@ export function readActiveTreeAuthorityForSession(
   rootSessionName: string;
   generation: number;
   pureExternalCli?: boolean;
+  activeSessionCount: number;
 } | null {
   const rootSessionName = resolveDaemonRootSessionName(sessionName);
   const entry = treeAuthorities.get(rootSessionName);
@@ -836,6 +857,7 @@ export function readActiveTreeAuthorityForSession(
     rootSessionName: entry.rootSessionName,
     generation: entry.generation,
     ...(entry.pureExternalCli ? { pureExternalCli: true } : {}),
+    activeSessionCount: entry.activeSessions.size,
   };
 }
 

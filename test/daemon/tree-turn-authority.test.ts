@@ -258,17 +258,43 @@ describe('daemon unified main-tree turn authority', () => {
     expect(sentFrames).toEqual([]);
     expect(readActiveTreeAuthorityForSession(nested.name)?.authority).toBe(token);
 
-    // Last session in tree finishes -> immediate RAM deletion + WS turn_authority.revoke with sha256(token)!
+    // Last session in pure owner tree finishes -> owner grant stays alive across idle (waiting for callbacks/timers/subagents)!
     t += 5_000;
     upsertSession({ ...nested, state: 'idle' });
     releaseProcessSharedMachineAuthority(nested.name, t);
     await flushMicrotasks();
 
-    expect(readActiveTreeAuthorityForSession(brain.name)).toBeNull();
+    expect(sentFrames).toEqual([]);
+    expect(readActiveTreeAuthorityForSession(brain.name)).toMatchObject({ kind: 'owner', authority: token });
+    expect(readSenderOwnerMachineAuthority(brain.name)).toBe(token);
+    expect(readSenderOwnerMachineAuthority(nested.name)).toBe(token);
+
+    // By contrast, a participant tree STILL revokes immediately once all sessions in the tree go idle!
+    const partMain = seed({ name: 'deck_part_tree_main', projectName: 'part-tree', role: 'brain' });
+    const partSub = seed({ name: 'deck_sub_part_tree_w1', projectName: 'part-tree', role: 'w1', parentSession: partMain.name });
+    const partTok = 'trg_part_tree_keepalive_123456';
+    bindProcessSharedMachineActivity(partMain.name, idOf(partMain), {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
+      authority: partTok,
+    }, { now: t }).typed(t);
+    bindTreeTurnAuthority(partSub.name, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
+      authority: partTok,
+    }, { now: t, markActive: true });
+    upsertSession({ ...partMain, state: 'idle' });
+    releaseProcessSharedMachineAuthority(partMain.name, t + 5_000);
+    await flushMicrotasks();
+    expect(readActiveTreeAuthorityForSession(partSub.name)?.authority).toBe(partTok);
+    upsertSession({ ...partSub, state: 'idle' });
+    releaseProcessSharedMachineAuthority(partSub.name, t + 10_000);
+    await flushMicrotasks();
+    expect(readActiveTreeAuthorityForSession(partMain.name)).toBeNull();
     expect(sentFrames).toEqual([{
       type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
-      rootSessionName: brain.name,
-      tokenHash: sha256(token),
+      rootSessionName: partMain.name,
+      tokenHash: sha256(partTok),
     }]);
   });
 
@@ -321,17 +347,14 @@ describe('daemon unified main-tree turn authority', () => {
     expect(readSenderParticipantTurn(p2Brain.name)).toEqual({ actorUserId: 'user-p1', authority: tokP1 });
     expect(readSenderParticipantTurn(p3Brain.name)).toEqual({ actorUserId: 'user-p2', authority: tokP2 });
 
-    // Finish Tree 1's owner turn before P1 starts a serial turn on Tree 1 (O -> P1), while Trees 2 & 3 stay isolated.
+    // Finish Tree 1's owner turn (stays retained across idle), then P1 enters Tree 1 (O -> P1): revokes tokO!
     t += 5_000;
     releaseProcessSharedMachineAuthority(p1Brain.name, t);
     await flushMicrotasks();
-    expect(sentFrames.pop()).toEqual({
-      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
-      rootSessionName: p1Brain.name,
-      tokenHash: sha256(tokO),
-    });
+    expect(sentFrames).toEqual([]);
+    expect(readSenderOwnerMachineAuthority(p1Brain.name)).toBe(tokO);
 
-    // Participant P1 sends a message into Tree 1's sub-session (O -> P1): Tree 1 switches to P1 while Trees 2 & 3 stay untouched.
+    // Participant P1 sends a message into Tree 1's sub-session (O -> P1): Tree 1 revokes tokO and switches to P1 while Trees 2 & 3 stay untouched.
     const tokP1Tree1 = 'trg_part1_switch_tree1_abcdef12';
     t += 5_000;
     bindProcessSharedMachineActivity(p1Sub.name, idOf(p1Sub), {
@@ -339,6 +362,11 @@ describe('daemon unified main-tree turn authority', () => {
       actorUserId: 'user-p1',
       authority: tokP1Tree1,
     }, { now: t }).typed(t);
+    expect(sentFrames.pop()).toEqual({
+      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
+      rootSessionName: p1Brain.name,
+      tokenHash: sha256(tokO),
+    });
     expect(readSenderParticipantTurn(p1Brain.name)).toEqual({ actorUserId: 'user-p1', authority: tokP1Tree1 });
     expect(readSenderOwnerMachineAuthority(p1Brain.name)).toBeNull();
     expect(readSenderParticipantTurn(p3Brain.name)).toEqual({ actorUserId: 'user-p2', authority: tokP2 });
@@ -438,7 +466,8 @@ describe('daemon unified main-tree turn authority', () => {
     const token = 'trg_probe_keepalive_1234567890';
     const t = 5_000_000;
     bindProcessSharedMachineActivity(brain.name, idOf(brain), {
-      kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER,
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
       authority: token,
     }, { now: t }).typed(t);
 
@@ -738,13 +767,14 @@ describe('daemon unified main-tree turn authority', () => {
 
     const t0 = Date.now();
     bindProcessSharedMachineActivity(fastSess.name, idOf(fastSess), {
-      kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER,
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
       authority: tokFast,
     }, { now: t0 }).typed(t0);
     const epoch1 = readProcessSharedMachineActivityEpoch(fastSess.name)!;
     expect(typeof epoch1).toBe('number');
 
-    // Turn finishes in 300ms (< 1500ms) with matching activityEpoch -> revokes IMMEDIATELY (0ms wait)!
+    // Participant turn finishes in 300ms (< 1500ms) with matching activityEpoch -> revokes IMMEDIATELY (0ms wait)!
     upsertSession({ ...fastSess, state: 'idle' });
     releaseProcessSharedMachineAuthority(fastSess.name, { now: t0 + 300, expectedActivityEpoch: epoch1 });
     await flushMicrotasks();
@@ -759,7 +789,8 @@ describe('daemon unified main-tree turn authority', () => {
     const tokTurn2 = 'trg_turn2_keep_alive_2222222222';
     upsertSession({ ...fastSess, state: 'running' });
     bindProcessSharedMachineActivity(fastSess.name, idOf(fastSess), {
-      kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER,
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
       authority: tokTurn2,
     }, { now: t0 + 400 }).typed(t0 + 400);
     const epoch2 = readProcessSharedMachineActivityEpoch(fastSess.name)!;
@@ -770,7 +801,7 @@ describe('daemon unified main-tree turn authority', () => {
     expect(sentFrames).toEqual([]);
     expect(readActiveTreeAuthorityForSession(fastSess.name)?.authority).toBe(tokTurn2);
 
-    // Stop / error path uses `forceSettle: true`: clears window (`turns > 0`) AND revokes tree authority immediately!
+    // Stop / error path uses `forceSettle: true`: clears window (`turns > 0`) AND revokes participant tree authority immediately!
     upsertSession({ ...fastSess, state: 'stopped' });
     releaseProcessSharedMachineAuthority(fastSess.name, { forceSettle: true });
     await flushMicrotasks();
@@ -781,13 +812,17 @@ describe('daemon unified main-tree turn authority', () => {
     }]);
     expect(readActiveTreeAuthorityForSession(fastSess.name)).toBeNull();
 
-    // Errored runtime + failed task-pair dispatch (`markTreeSessionIdleIfInactive`) both revoke cleanly
+    // Errored runtime + failed task-pair dispatch (`markTreeSessionIdleIfInactive`) both revoke participant trees cleanly
     sentFrames.length = 0;
     const errTok = 'trg_error_turn_22222222222222222';
     const errSub = seed({ name: 'deck_sub_err', projectName: 'fast', role: 'w1', parentSession: fastSess.name });
     let probeBusy = false;
     unregisterProbe = registerTreeSessionActivityProbe((name) => name === errSub.name && probeBusy);
-    bindTreeTurnAuthority(fastSess.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: errTok }, { now: Date.now() });
+    bindTreeTurnAuthority(fastSess.name, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
+      authority: errTok,
+    }, { now: Date.now() });
     markTreeSessionActive(errSub.name);
     markTreeSessionIdleIfInactive(errSub.name);
     markTreeSessionIdle(fastSess.name);
@@ -797,6 +832,22 @@ describe('daemon unified main-tree turn authority', () => {
       rootSessionName: fastSess.name,
       tokenHash: sha256(errTok),
     }]);
+
+    // Pure owner tree stays alive across fast idle AND child `forceSettle`, only scrubbed on disconnect!
+    sentFrames.length = 0;
+    const ownerSlowTok = 'trg_owner_keep_idle_3333333333333';
+    upsertSession({ ...fastSess, state: 'running' });
+    bindProcessSharedMachineActivity(fastSess.name, idOf(fastSess), {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER,
+      authority: ownerSlowTok,
+    }, { now: t0 + 1000 }).typed(t0 + 1000);
+    const ownerEpoch = readProcessSharedMachineActivityEpoch(fastSess.name)!;
+    upsertSession({ ...fastSess, state: 'idle' });
+    releaseProcessSharedMachineAuthority(fastSess.name, { now: t0 + 1100, expectedActivityEpoch: ownerEpoch });
+    releaseProcessSharedMachineAuthority(errSub.name, { forceSettle: true });
+    await flushMicrotasks();
+    expect(sentFrames).toEqual([]);
+    expect(readActiveTreeAuthorityForSession(fastSess.name)).toMatchObject({ kind: 'owner', authority: ownerSlowTok });
 
     // Disconnect scrubs treeAuthorities, windows, and resend RAM tokens + fences old link generation
     sentFrames.length = 0;
@@ -1362,7 +1413,11 @@ describe('daemon unified main-tree turn authority', () => {
     });
     const retrySess = seed({ name: 'deck_r5_samegen', projectName: 'r5-sg', role: 'brain', state: 'running' });
     const tokSameGen = 'trg_r5_samegen_5555555555555555';
-    bindTreeTurnAuthority(retrySess.name, { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: tokSameGen });
+    bindTreeTurnAuthority(retrySess.name, {
+      kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
+      authority: tokSameGen,
+    });
     upsertSession({ ...retrySess, state: 'idle' });
     markTreeSessionIdle(retrySess.name);
     await flushMicrotasks();

@@ -28,7 +28,7 @@ import {
 } from './machine-access.js';
 import { resolveHostCliControlPolicy } from './host-cli-control.js';
 
-/** Active turn-grant idle ceiling; verified use slides the expiry forward while full-tree idle or sender switch deletes it immediately. */
+/** Active participant turn-grant idle ceiling; verified use slides expiry forward while owner grants remain bound to live WS/owner status. */
 export const TURN_AUTHORITY_TTL_MS = 30 * 60 * 1000;
 const MAX_SUB_SESSION_TREE_DEPTH = 16;
 
@@ -45,7 +45,8 @@ export interface TurnAuthorityGrantRecord {
   actionId: string;
   createdAt: number;
   lastUsedAt: number;
-  expiresAt: number;
+  /** `null` for `kind === 'owner'` (never wall-clock expires while WS & owner status remain valid). */
+  expiresAt: number | null;
 }
 
 const STORE_SYMBOL = Symbol.for('imcodes.server.turnAuthorityGrantStore.v1');
@@ -134,12 +135,15 @@ function confirmAndSlideLocalGrantRecord(
   now: number,
 ): boolean {
   const live = grantsByHash.get(tokenHash);
-  if (live !== expectedGrant || live.expiresAt <= now) {
-    if (live && live.expiresAt <= now) deleteGrantByHash(tokenHash);
+  if (live !== expectedGrant) return false;
+  if (live.expiresAt !== null && live.expiresAt <= now) {
+    deleteGrantByHash(tokenHash);
     return false;
   }
   live.lastUsedAt = now;
-  live.expiresAt = Math.max(live.expiresAt, now + TURN_AUTHORITY_TTL_MS);
+  if (live.kind !== 'owner' && live.expiresAt !== null) {
+    live.expiresAt = Math.max(live.expiresAt, now + TURN_AUTHORITY_TTL_MS);
+  }
   return true;
 }
 
@@ -151,7 +155,7 @@ function reconfirmLocalTurnAuthorityGrantLiveness(input: {
 }): boolean {
   const live = grantsByHash.get(input.tokenHash);
   if (!live || live.serverId !== input.serverId || live.createdAt !== input.expectedCreatedAt) return false;
-  if (live.expiresAt <= input.now) {
+  if (live.expiresAt !== null && live.expiresAt <= input.now) {
     deleteGrantByHash(input.tokenHash);
     return false;
   }
@@ -173,7 +177,8 @@ export function revokeAllTurnAuthorityGrantsForServer(serverId: string): number 
 export function isTurnAuthorityGrantActive(token: string | undefined | null, now = Date.now()): boolean {
   if (!token) return false;
   const grant = grantsByHash.get(sha256Hex(token));
-  return Boolean(grant && grant.expiresAt > now);
+  if (!grant) return false;
+  return grant.expiresAt === null || grant.expiresAt > now;
 }
 
 export function clearTurnAuthorityGrantsForTests(): void {
@@ -217,7 +222,7 @@ function mintTreeAuthorityGrant(input: {
     actionId: input.actionId,
     createdAt: now,
     lastUsedAt: now,
-    expiresAt: now + TURN_AUTHORITY_TTL_MS,
+    expiresAt: input.kind === 'owner' ? null : now + TURN_AUTHORITY_TTL_MS,
   };
   grantsByHash.set(tokenHash, record);
   const tKey = treeKey(input.serverId, input.rootSessionName);
@@ -516,7 +521,7 @@ export async function resolveSharedMachineAuthority(
   if (!grant || grant.serverId !== input.authenticatedSourceServerId) {
     return { kind: 'invalid' };
   }
-  if (grant.expiresAt <= now) {
+  if (grant.expiresAt !== null && grant.expiresAt <= now) {
     deleteGrantByHash(tokenHash);
     return { kind: 'invalid' };
   }

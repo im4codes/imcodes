@@ -41,9 +41,11 @@ import {
   TURN_AUTHORITY_TTL_MS,
   admitMachineAction,
   clearTurnAuthorityGrantsForTests,
+  isTurnAuthorityGrantActive,
   issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthorityForSession,
   resolveSharedMachineAuthority,
+  revokeTurnAuthorityGrantByToken,
   revokeTurnAuthorityGrantsForTree,
 } from '../src/share/shared-machine-authority.js';
 import { WsBridge } from '../src/ws/bridge.js';
@@ -592,40 +594,94 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
     expect(((await rP2.json()) as { aliases: Array<{ name: string }> }).aliases.map((a) => a.name)).toEqual([ALIAS_P2]);
   });
 
-  it('slides TTL across active long turns and preserves unshared personal hosts + browser UI', async () => {
+  it('never expires active owner grants across 24h while keeping 30m sliding TTL on participant grants and preserving personal hosts + browser UI', async () => {
     const t0 = Date.now();
-    const longTok = (await issueOwnerMachineAuthorityForSession(db, {
+    const ownerLongTok = (await issueOwnerMachineAuthorityForSession(db, {
       actorUserId: OWNER_O,
       sourceServerId: M_SHARED,
       sessionName: PROJ1_MAIN,
-      actionId: 'long-1',
+      actionId: 'long-owner-1',
       now: t0,
     }))!;
-    // Active use near TTL boundary slides deadline cleanly
+    // Even 24 hours later with zero intermediate touches, pure owner grant remains valid while WS + owner stay active!
+    const t24h = t0 + 24 * 60 * 60 * 1000;
+    expect(isTurnAuthorityGrantActive(ownerLongTok, t24h)).toBe(true);
+    await expect(resolveSharedMachineAuthority(db, {
+      token: ownerLongTok,
+      authenticatedSourceServerId: M_SHARED,
+      sourceOwnerUserId: OWNER_O,
+      now: t24h,
+    })).resolves.toMatchObject({ kind: 'owner', actorUserId: OWNER_O });
+
+    // Participant grant preserves strict 30-minute sliding TTL!
+    const partTok = (await issueSharedMachineAuthorityForSession(db, {
+      actorUserId: PART_P1,
+      sourceServerId: M_SHARED,
+      sessionName: PROJ2_MAIN,
+      shareTarget: SHARE_P1_PROJ2,
+      actionId: 'long-part-1',
+      now: t0,
+    }))!;
+    // Active use near TTL boundary slides participant deadline forward
     const tMid = t0 + TURN_AUTHORITY_TTL_MS - 1_000;
     await expect(resolveSharedMachineAuthority(db, {
-      token: longTok,
+      token: partTok,
       authenticatedSourceServerId: M_SHARED,
       sourceOwnerUserId: OWNER_O,
       now: tMid,
-    })).resolves.toMatchObject({ kind: 'owner', actorUserId: OWNER_O });
+    })).resolves.toMatchObject({ kind: 'participant', actorUserId: PART_P1 });
 
     const tPastInitialButStillActive = t0 + TURN_AUTHORITY_TTL_MS + 10_000;
     await expect(resolveSharedMachineAuthority(db, {
-      token: longTok,
+      token: partTok,
       authenticatedSourceServerId: M_SHARED,
       sourceOwnerUserId: OWNER_O,
       now: tPastInitialButStillActive,
-    })).resolves.toMatchObject({ kind: 'owner', actorUserId: OWNER_O });
+    })).resolves.toMatchObject({ kind: 'participant', actorUserId: PART_P1 });
 
-    // Prolonged inactivity > TTL cleanly expires grant
+    // Prolonged inactivity > TTL cleanly expires participant grant while owner grant stays alive!
     const tExpired = tPastInitialButStillActive + TURN_AUTHORITY_TTL_MS + 1;
+    expect(isTurnAuthorityGrantActive(partTok, tExpired)).toBe(false);
     await expect(resolveSharedMachineAuthority(db, {
-      token: longTok,
+      token: partTok,
       authenticatedSourceServerId: M_SHARED,
       sourceOwnerUserId: OWNER_O,
       now: tExpired,
     })).resolves.toMatchObject({ kind: 'invalid' });
+    await expect(resolveSharedMachineAuthority(db, {
+      token: ownerLongTok,
+      authenticatedSourceServerId: M_SHARED,
+      sourceOwnerUserId: OWNER_O,
+      now: tExpired,
+    })).resolves.toMatchObject({ kind: 'owner', actorUserId: OWNER_O });
+
+    // Disabled / revoked owner fails closed immediately despite non-expiring grant!
+    await db.execute(`UPDATE users SET status = 'disabled' WHERE id = $1`, [OWNER_O]);
+    await expect(resolveSharedMachineAuthority(db, {
+      token: ownerLongTok,
+      authenticatedSourceServerId: M_SHARED,
+      sourceOwnerUserId: OWNER_O,
+      now: tExpired + 10,
+    })).resolves.toMatchObject({ kind: 'invalid' });
+    await db.execute(`UPDATE users SET status = 'active' WHERE id = $1`, [OWNER_O]);
+
+    // Participant takeover on PROJ1_MAIN immediately invalidates ownerLongTok!
+    const p1TakeoverTok = (await issueSharedMachineAuthorityForSession(db, {
+      actorUserId: PART_P1,
+      sourceServerId: M_SHARED,
+      sessionName: PROJ1_MAIN,
+      shareTarget: { kind: 'main', serverId: M_SHARED, sessionName: PROJ1_MAIN },
+      actionId: 'takeover-1',
+      now: tExpired + 20,
+    }))!;
+    expect(isTurnAuthorityGrantActive(ownerLongTok, tExpired + 20)).toBe(false);
+    await expect(resolveSharedMachineAuthority(db, {
+      token: ownerLongTok,
+      authenticatedSourceServerId: M_SHARED,
+      sourceOwnerUserId: OWNER_O,
+      now: tExpired + 20,
+    })).resolves.toMatchObject({ kind: 'invalid' });
+    revokeTurnAuthorityGrantByToken(M_SHARED, p1TakeoverTok);
 
     // Unshared personal FULL host (no header) keeps working seamlessly across owner routes
     expect((await app.request('/api/aliases', { headers: daemonHeaders(M_PRIV_HOST, TOK_PRIV_HOST) })).status).toBe(200);
