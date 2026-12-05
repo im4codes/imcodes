@@ -2204,7 +2204,11 @@ function OfficePreviewDocument({
         let resolvedUrl = res.fileUrl || res.config?.document?.url || '';
         if (!resolvedUrl && cloudDocId && res.enabled === false && res.allowDownload !== false && isLocallyPreviewableFormat(path, mimeType)) {
           try {
-            resolvedUrl = await mintCloudDocDownloadUrl(cloudDocId, true, { accountUserId });
+            resolvedUrl = await mintCloudDocDownloadUrl(
+              cloudDocId,
+              true,
+              ...(accountUserId !== undefined ? [{ accountUserId }] : []),
+            );
           } catch {
             // Fall through with empty resolvedUrl -> bounded error if local preview lacks source
           }
@@ -2319,7 +2323,11 @@ function OfficePreviewDocument({
   const fileName = path.split('/').pop() || 'document';
   const handleCloudDocDownload = cloudDocId
     ? () => {
-        downloadCloudDocApi(cloudDocId, fileName, { accountUserId }).catch((dlErr: unknown) => {
+        downloadCloudDocApi(
+          cloudDocId,
+          fileName,
+          ...(accountUserId !== undefined ? [{ accountUserId }] : []),
+        ).catch((dlErr: unknown) => {
           if (isFileUploadCanceled(dlErr)) return;
           setError(dlErr instanceof Error ? dlErr.message : String(dlErr));
         });

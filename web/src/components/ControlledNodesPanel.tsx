@@ -15,6 +15,8 @@ import {
   downloadControlledNodeExecutable,
   beginControlledNodeDesktopDownload,
   getAuthIdentityEpoch,
+  getControlledNodeAccountUserId,
+  getServerAccountUserId,
   listControlledNodeRemoteInstallLinks,
   listMintableDesks,
   revokeControlledNodeRemoteInstallLink,
@@ -243,10 +245,18 @@ export function ControlledNodesPanel({
     }
     return out;
   }, [rawMachines, companionMachines, primaryAccountBadge]);
-  const accountUserIdForMachine = useCallback(
-    (serverId: string): string | null => machines.find((m) => m.serverId === serverId)?.accountUserId ?? null,
-    [machines],
-  );
+  const machineScopeArgs = useCallback((serverId: string): [{ accountUserId: string | null }] | [] => {
+    const matched = machines.find((m) => m.serverId === serverId);
+    if (matched?.accountUserId) return [{ accountUserId: matched.accountUserId }];
+    if (
+      (companionMachines && companionMachines.length > 0)
+      || getControlledNodeAccountUserId(serverId) !== null
+      || getServerAccountUserId(serverId) !== null
+    ) {
+      return [{ accountUserId: null }];
+    }
+    return [];
+  }, [machines, companionMachines]);
   const onRefreshCompanionMachinesRef = useRef(onRefreshCompanionMachines);
   onRefreshCompanionMachinesRef.current = onRefreshCompanionMachines;
   const [savedRemoteDevices, setSavedRemoteDevices] = useState<SavedRemoteDesktopDevice[]>([]);
@@ -411,7 +421,7 @@ export function ControlledNodesPanel({
       try {
         return [
           machine.serverId,
-          await getMachineUpgradeStatus(machine.serverId, { accountUserId: machine.accountUserId ?? null }),
+          await getMachineUpgradeStatus(machine.serverId, ...machineScopeArgs(machine.serverId)),
         ] as const;
       } catch {
         return null;
@@ -756,7 +766,7 @@ export function ControlledNodesPanel({
     upgradeBusyRef.current = serverId;
     setUpgradeBusyServerId(serverId);
     try {
-      const result = await requestMachineUpgrade(serverId, { accountUserId: accountUserIdForMachine(serverId) });
+      const result = await requestMachineUpgrade(serverId, ...machineScopeArgs(serverId));
       setUpgradeResultByServerId((current) => ({ ...current, [serverId]: result.reason ?? result.deliveryStatus }));
       setUpgradeStatusByServerId((current) => ({
         ...current,
@@ -773,7 +783,7 @@ export function ControlledNodesPanel({
       upgradeBusyRef.current = null;
       setUpgradeBusyServerId(null);
     }
-  }, [accountUserIdForMachine, refreshPresence, t]);
+  }, [machineScopeArgs, refreshPresence, t]);
 
   const onDownload = async (target: ControlledNodeArtifactSelection) => {
     const key = artifactSelectionKey(target);
@@ -989,7 +999,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await setMachineExecEnabled(serverId, next, { accountUserId: accountUserIdForMachine(serverId) });
+      await setMachineExecEnabled(serverId, next, ...machineScopeArgs(serverId));
     } catch {
       setActionError(t('controlled_nodes.error_generic'));
       setBusyServerId(null);
@@ -1009,7 +1019,7 @@ export function ControlledNodesPanel({
     setConfiguringTracking((prev) => beginConfiguringRequest(prev, machine, requestId));
     setBusyServerId(machine.serverId);
     try {
-      await installMachineRemoteDesktopWorker(machine.serverId, { accountUserId: machine.accountUserId ?? null });
+      await installMachineRemoteDesktopWorker(machine.serverId, ...machineScopeArgs(machine.serverId));
     } catch {
       setConfiguringTracking((prev) => failConfiguringRequest(prev, machine.serverId, requestId));
       setActionError(t('remote_desktop.install_failed'));
@@ -1031,7 +1041,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await refreshMachineRemoteDesktopWorker(serverId, { accountUserId: accountUserIdForMachine(serverId) });
+      await refreshMachineRemoteDesktopWorker(serverId, ...machineScopeArgs(serverId));
       await refreshPresence();
     } catch {
       setActionError(t('remote_desktop.worker_refresh_failed'));
@@ -1044,7 +1054,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await upgradeControlledMachine(serverId, { accountUserId: accountUserIdForMachine(serverId) });
+      await upgradeControlledMachine(serverId, ...machineScopeArgs(serverId));
       await refreshPresence();
     } catch {
       setActionError(t('controlled_nodes.upgrade_retry_failed'));
@@ -1065,7 +1075,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await requestMachineRemoteDesktopPermissions(serverId, { accountUserId: accountUserIdForMachine(serverId) });
+      await requestMachineRemoteDesktopPermissions(serverId, ...machineScopeArgs(serverId));
     } catch {
       setActionError(t('remote_desktop.request_permission_failed'));
     } finally {
@@ -1088,7 +1098,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await setMachineAutoUnlock(serverId, secret, { accountUserId: accountUserIdForMachine(serverId) });
+      await setMachineAutoUnlock(serverId, secret, ...machineScopeArgs(serverId));
     } catch {
       setActionError(t('controlled_nodes.error_generic'));
       setBusyServerId(null);
@@ -1123,7 +1133,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await renameMachine(serverId, displayName, { accountUserId: accountUserIdForMachine(serverId) });
+      await renameMachine(serverId, displayName, ...machineScopeArgs(serverId));
       cancelRename();
     } catch {
       setActionError(t('controlled_nodes.error_generic'));
@@ -1139,7 +1149,7 @@ export function ControlledNodesPanel({
     setActionError(null);
     setBusyServerId(serverId);
     try {
-      await revokeMachine(serverId, { accountUserId: accountUserIdForMachine(serverId) });
+      await revokeMachine(serverId, ...machineScopeArgs(serverId));
     } catch {
       setActionError(t('controlled_nodes.error_generic'));
       setBusyServerId(null);
