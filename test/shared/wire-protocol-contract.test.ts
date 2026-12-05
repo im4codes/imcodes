@@ -14,6 +14,7 @@ import {
 } from '../../shared/ack-protocol.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { isAuthenticatedMemoryManagementContext } from '../../shared/memory-management-context.js';
 import {
   MEMORY_MANAGEMENT_REQUEST_TYPES,
   MEMORY_MANAGEMENT_RESPONSE_TYPES,
@@ -23,6 +24,14 @@ import {
 } from '../../shared/memory-ws.js';
 
 describe('shared daemon/server/web wire protocol contracts', () => {
+  it('accepts an optional boolean owner assertion without requiring old servers to send it', () => {
+    const legacy = { actorId: 'owner', userId: 'owner', role: 'user', source: 'server_bridge' };
+    expect(isAuthenticatedMemoryManagementContext(legacy)).toBe(true);
+    expect(isAuthenticatedMemoryManagementContext({ ...legacy, isServerOwner: true })).toBe(true);
+    expect(isAuthenticatedMemoryManagementContext({ ...legacy, isServerOwner: false })).toBe(true);
+    expect(isAuthenticatedMemoryManagementContext({ ...legacy, isServerOwner: 'true' })).toBe(false);
+  });
+
   it('pins ack reliability message names and failure reasons', () => {
     expect([
       MSG_COMMAND_ACK,

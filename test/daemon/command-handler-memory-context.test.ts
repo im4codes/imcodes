@@ -1506,6 +1506,34 @@ describe('handleWebCommand memory context timeline', () => {
     }));
   });
 
+  it.each([true, false])('bounds daemon-local private namespaces to the verified owner (isServerOwner=%s)', async (isServerOwner) => {
+    listContextNamespacesMock.mockReturnValue([
+      { id: 'ns-daemon-local', scope: 'user_private', userId: 'daemon-local' },
+      { id: 'ns-bob-private', scope: 'user_private', userId: 'user-bob' },
+      { id: 'ns-alice-private', scope: 'user_private', userId: 'user-alice' },
+    ]);
+    listContextObservationsMock.mockReturnValue([]);
+    handleWebCommand({
+      type: MEMORY_WS.OBSERVATION_QUERY,
+      requestId: 'observations-private-bounded',
+      scope: 'user_private',
+      [MEMORY_MANAGEMENT_CONTEXT_FIELD]: {
+        actorId: 'user-bob',
+        userId: 'user-bob',
+        role: 'user',
+        source: 'server_bridge',
+        isServerOwner,
+      },
+    }, serverLink as any);
+
+    await flushAsync();
+
+    expect(listContextObservationsMock).toHaveBeenCalledWith(expect.objectContaining({
+      namespaceIds: isServerOwner ? ['ns-daemon-local', 'ns-bob-private'] : ['ns-bob-private'],
+      scope: 'user_private',
+    }));
+  });
+
   it('degrades observation and preference worker failures without unhandled rejections', async () => {
     listContextNamespacesMock.mockRejectedValueOnce(new Error('context-store worker unavailable'));
     handleWebCommand({

@@ -78,6 +78,8 @@ import { routeMessage, type InboundMessage, type RouterContext } from '../router
 import { terminalStreamer, type StreamSubscriber } from './terminal-streamer.js';
 import { terminalInputNeedsSessionMutex } from './terminal-input.js';
 import type { ServerLink } from './server-link.js';
+import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
+import { LEGACY_DAEMON_LOCAL_USER_ID as DAEMON_LOCAL_PREFERENCE_USER_ID } from '../../shared/memory-namespace.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import { registerProcessQueueDrainer } from './hook-server.js';
 import {
@@ -513,6 +515,7 @@ import {
   PREFERENCE_INGEST_ORIGIN,
   PREFERENCE_INGEST_SCOPE,
   PREFERENCE_IDEMPOTENCY_PREFIX,
+  PREFERENCE_MCP_IDEMPOTENCY_PREFIX,
   prependPreferenceProviderContext,
   processPreferenceLines,
   renderPreferenceProviderContext,
@@ -689,7 +692,6 @@ interface InFlightSessionSend {
 // imports (e.g. session-manager -> command-handler) never hit TDZ ReferenceErrors.
 const inFlightSessionSends = new Map<string, InFlightSessionSend>();
 const processRecallRepositoryIdentityService = new GitOriginRepositoryIdentityService();
-const DAEMON_LOCAL_PREFERENCE_USER_ID = 'daemon-local';
 const processPreferenceContextSignatures = new Map<string, string>();
 const TAGGED_ATTACHMENT_REFERENCE_RE = /#(\d+):\(([^)\r\n]+)\)/g;
 const pendingSessionRelaunches = new Map<string, Promise<void>>();
@@ -1062,9 +1064,14 @@ function isPreferenceFeatureEnabled(): boolean {
   return isMemoryFeatureEnabled(PREFERENCE_FEATURE_FLAG);
 }
 
-function preferenceUserIdForSend(cmd: Record<string, unknown>, record: SessionRecord | null | undefined): string {
+function preferenceUserIdForSend(cmd: Record<string, unknown>, record: SessionRecord | null | undefined): string | undefined {
+  if (cmd.sharedActor && typeof cmd.sharedActor === 'object') {
+    const actor = metadataUserId((cmd.sharedActor as Partial<SharedActorEnvelope>).actorUserId);
+    // A shared send must never inherit the session's owner identity.
+    return actor === DAEMON_LOCAL_PREFERENCE_USER_ID ? undefined : actor;
+  }
   const fromCommand = typeof cmd.userId === 'string' ? cmd.userId.trim() : '';
-  if (fromCommand) return fromCommand;
+  if (fromCommand) return fromCommand === DAEMON_LOCAL_PREFERENCE_USER_ID ? undefined : fromCommand;
   const fromNamespace = record?.contextNamespace?.userId?.trim();
   return fromNamespace || DAEMON_LOCAL_PREFERENCE_USER_ID;
 }
@@ -1182,6 +1189,7 @@ function normalizeDedicatedExecutionRoutingPayload(
 async function loadPreferenceProviderContext(input: {
   enabled: boolean;
   userId: string;
+  allowDaemonLocal: boolean;
   currentRecords: readonly PreferenceIngestRecord[];
 }): Promise<string> {
   if (!input.enabled) return '';
@@ -1189,13 +1197,6 @@ async function loadPreferenceProviderContext(input: {
     text: record.text,
     fingerprint: record.fingerprint,
   }));
-  const scopeKey = `${PREFERENCE_INGEST_SCOPE}:${input.userId}`;
-  const idempotencyPrefix = [
-    PREFERENCE_IDEMPOTENCY_PREFIX,
-    input.userId,
-    scopeKey,
-    '',
-  ].join('\u0000');
   try {
     const observations = await getContextStoreClient().run<ContextObservationRow[]>(
       'listContextObservations',
@@ -1207,10 +1208,8 @@ async function loadPreferenceProviderContext(input: {
         ? observation.content.text
         : '';
       if (!preferenceText.trim()) continue;
-      const idempotencyKey = typeof observation.content.idempotencyKey === 'string'
-        ? observation.content.idempotencyKey
-        : '';
-      if (!idempotencyKey.startsWith(idempotencyPrefix)) continue;
+      const owner = preferenceOwnerFromObservation(observation);
+      if (!preferenceMatchesUser(owner, input.userId, input.allowDaemonLocal)) continue;
       records.push({
         text: preferenceText,
         fingerprint: observation.fingerprint,
@@ -6325,8 +6324,9 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
     return;
   }
 
-  const preferenceUserId = preferenceUserIdForSend(cmd, record);
-  const preferenceFeatureEnabled = isPreferenceFeatureEnabled();
+  const resolvedPreferenceUserId = preferenceUserIdForSend(cmd, record);
+  const preferenceUserId = resolvedPreferenceUserId ?? DAEMON_LOCAL_PREFERENCE_USER_ID;
+  const preferenceFeatureEnabled = isPreferenceFeatureEnabled() && resolvedPreferenceUserId !== undefined;
   const preferenceIngest = processPreferenceLines({
     text,
     featureEnabled: preferenceFeatureEnabled,
@@ -6417,9 +6417,16 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   // no-alias path stays byte-identical. Values are never logged or emitted.
   const aliasAudit: AliasSendAudit | undefined = buildAliasSendAudit(displayText, resolvedAliases, resolvedAliasNotes);
   const aliasAuditExtra: Record<string, unknown> = aliasAudit ? { aliasAudit } : {};
+  const preferenceServerId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
+  const allowDaemonLocalPreference = !isSharedParticipantActor(cmd.sharedActor) && (
+    preferenceUserId === DAEMON_LOCAL_PREFERENCE_USER_ID
+      ? !cmd.sharedActor && !metadataUserId(cmd.userId)
+      : !!preferenceServerId && getAuthenticatedCapabilityOwner(preferenceServerId) === preferenceUserId
+  );
   const preferenceMessagePreamble = await loadPreferenceProviderContext({
     enabled: preferenceFeatureEnabled,
     userId: preferenceUserId,
+    allowDaemonLocal: allowDaemonLocalPreference,
     currentRecords: preferenceIngest.records,
   });
   const attachmentRetentionPreamble = buildAttachmentRetentionPreamble(displayText);
@@ -15911,12 +15918,36 @@ function recordOwnedOrCreatedByUser(content: Record<string, unknown>, namespace:
   return ownerUserId === userId || createdByUserId === userId;
 }
 
-function preferenceOwnerFromObservation(observation: { content: Record<string, unknown> }): string {
+function preferenceOwnerFromObservation(observation: { content: Record<string, unknown> }): string | undefined {
   const explicitOwner = trustedRecordOwnerUserIdFromContent(observation.content);
   if (explicitOwner) return explicitOwner;
+
+  // Older preference rows may predate explicit ownership metadata. Only
+  // infer ownership from a recognized key with the matching private scope.
   const idempotencyKey = typeof observation.content.idempotencyKey === 'string' ? observation.content.idempotencyKey : '';
-  const parts = idempotencyKey.split('\u0000');
-  return typeof parts[1] === 'string' && parts[1].trim() ? parts[1] : DAEMON_LOCAL_PREFERENCE_USER_ID;
+  const [prefix, owner, scopeKey] = idempotencyKey.split('\u0000');
+  if ((prefix === PREFERENCE_IDEMPOTENCY_PREFIX || prefix === PREFERENCE_MCP_IDEMPOTENCY_PREFIX)
+    && owner && scopeKey === PREFERENCE_INGEST_SCOPE + ':' + owner) {
+    return owner;
+  }
+  return undefined;
+}
+
+function isVerifiedDaemonOwnerManagementContext(ctx: AuthenticatedMemoryManagementContext): boolean {
+  if (ctx.isServerOwner === false) return false;
+  const boundOwner = typeof ctx.serverId === 'string' ? getAuthenticatedCapabilityOwner(ctx.serverId) : undefined;
+  if (boundOwner && boundOwner !== ctx.userId) return false;
+  return ctx.source === 'local_daemon' || ctx.isServerOwner === true || boundOwner === ctx.userId;
+}
+
+function preferenceMatchesUser(ownerUserId: string | undefined, userId: string, allowDaemonLocal: boolean): boolean {
+  if (ownerUserId === DAEMON_LOCAL_PREFERENCE_USER_ID) return allowDaemonLocal;
+  return ownerUserId === userId;
+}
+
+function preferenceMatchesManagementUser(ownerUserId: string | undefined, ctx: AuthenticatedMemoryManagementContext): boolean {
+  return preferenceMatchesUser(ownerUserId, ctx.userId,
+    ownerUserId === DAEMON_LOCAL_PREFERENCE_USER_ID && isVerifiedDaemonOwnerManagementContext(ctx));
 }
 
 async function observationNamespace(namespaceId: string): Promise<ContextNamespace | undefined> {
@@ -15933,7 +15964,7 @@ function personalOwnerMatchesManagementUser(namespaceUserId: string | undefined,
 function managementContextCanAccessNamespace(namespace: ContextNamespace | undefined, ctx: AuthenticatedMemoryManagementContext): boolean {
   if (!namespace) return false;
   if (namespace.scope === 'user_private') {
-    return namespace.userId === ctx.userId;
+    return preferenceMatchesManagementUser(namespace.userId, ctx);
   }
   const boundProjects = ctx.boundProjects ?? [];
   if (namespace.scope === 'personal') {
@@ -16526,8 +16557,9 @@ async function handleMemoryPreferencesQuery(cmd: Record<string, unknown>, server
         updatedAt: observation.updatedAt,
       };
     })
-    .filter((record) => record.userId === ctx.userId)
-    .filter((record) => !userIdFilter || userIdFilter === ctx.userId && record.userId === userIdFilter)
+    .filter((record) => preferenceMatchesManagementUser(record.userId, ctx))
+    .filter((record) => !userIdFilter || userIdFilter === ctx.userId
+      || (userIdFilter === DAEMON_LOCAL_PREFERENCE_USER_ID && record.userId === userIdFilter))
     .slice(0, 100);
   serverLink.send({ type: MEMORY_WS.PREF_RESPONSE, requestId, records, featureEnabled: isPreferenceFeatureEnabled() });
 }
@@ -16610,21 +16642,22 @@ async function handleMemoryPreferenceUpdate(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_NOT_FOUND) });
     return;
   }
-  if (preferenceOwnerFromObservation(existingPreference) !== ctx.userId) {
+  const recordOwner = preferenceOwnerFromObservation(existingPreference);
+  if (!recordOwner || !preferenceMatchesManagementUser(recordOwner, ctx)) {
     incrementCounter('mem.preferences.unauthorized_delete', { source: 'memory_management' });
     serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER) });
     return;
   }
   try {
-    const scopeKey = `${PREFERENCE_INGEST_SCOPE}:${ctx.userId}`;
+    const scopeKey = `${PREFERENCE_INGEST_SCOPE}:${recordOwner}`;
     const fingerprint = computeMemoryFingerprint({ kind: 'preference', content: text, scopeKey });
     const updateArgs = {
       observationId: id,
       text,
       observationClass: PREFERENCE_INGEST_OBSERVATION_CLASS,
       fingerprint,
-      ownerUserId: ctx.userId,
-      createdByUserId: trustedRecordCreatedByUserIdFromContent(existingPreference.content, ctx.userId),
+      ownerUserId: recordOwner,
+      createdByUserId: trustedRecordCreatedByUserIdFromContent(existingPreference.content, recordOwner),
       updatedByUserId: ctx.actorId,
     };
     const row = await getContextStoreClient().run<ContextObservationRow | null>('updateContextObservationText', [updateArgs]);
@@ -16664,7 +16697,8 @@ async function handleMemoryPreferenceDelete(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_NOT_FOUND) });
     return;
   }
-  if (preferenceOwnerFromObservation(existingPreference) !== ctx.userId) {
+  const recordOwner = preferenceOwnerFromObservation(existingPreference);
+  if (!recordOwner || !preferenceMatchesManagementUser(recordOwner, ctx)) {
     incrementCounter('mem.preferences.unauthorized_delete', { source: 'memory_management' });
     serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER) });
     return;

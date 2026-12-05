@@ -1,7 +1,7 @@
 import type { ContextNamespace, ProcessedContextProjection } from '../../shared/context-types.js';
 import { computeMemoryFingerprint, normalizeSummaryForFingerprint } from '../../shared/memory-fingerprint.js';
 import { attachMemoryMcpSourceProvenance } from '../../shared/memory-mcp-provenance.js';
-import { PREFERENCE_INGEST_OBSERVATION_CLASS, PREFERENCE_INGEST_OBSERVATION_STATE, PREFERENCE_INGEST_ORIGIN, PREFERENCE_INGEST_SCOPE, PREFERENCE_MAX_BYTES } from '../../shared/preference-ingest.js';
+import { PREFERENCE_MCP_IDEMPOTENCY_PREFIX, PREFERENCE_INGEST_OBSERVATION_CLASS, PREFERENCE_INGEST_OBSERVATION_STATE, PREFERENCE_INGEST_ORIGIN, PREFERENCE_INGEST_SCOPE, PREFERENCE_MAX_BYTES } from '../../shared/preference-ingest.js';
 import {
   MEMORY_MCP_CAPS,
   buildMcpErrorResult,
@@ -466,7 +466,7 @@ export async function savePreference(input: unknown, caller: MemoryToolCaller, d
     ? await client.callOrElse('ensureContextNamespace', [namespaceInput, now], () => ensureNamespace(namespaceInput, now))
     : await client.run<ContextNamespaceRow>('ensureContextNamespace', [namespaceInput, now]);
   const idempotencyKey = readString(args, 'idempotencyKey')?.trim()
-    ?? ['pref:mcp:v1', caller.userId, scopeKey, fingerprint].join('\u0000');
+    ?? [PREFERENCE_MCP_IDEMPOTENCY_PREFIX, caller.userId, scopeKey, fingerprint].join('\u0000');
   const observationInput = {
     namespaceId: namespaceRow.id,
     scope: PREFERENCE_INGEST_SCOPE,

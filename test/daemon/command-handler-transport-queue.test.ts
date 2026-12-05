@@ -32,6 +32,10 @@ import {
   MEMORY_WS,
 } from '../../shared/memory-ws.js';
 import { MEMORY_MANAGEMENT_CONTEXT_FIELD } from '../../shared/memory-management-context.js';
+import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
+import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
+import { createIsolatedSharedContextDb, cleanupIsolatedSharedContextDb } from '../util/shared-context-db.js';
+import { clearCapabilityAuthorizationKeys, setCapabilityAuthority } from '../../src/capability/capability-authorization.js';
 import { MEMORY_MANAGEMENT_ERROR_CODES } from '../../shared/memory-management.js';
 import { MEMORY_FEATURE_CONFIG_MSG, MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from '../../shared/feature-flags.js';
 import {
@@ -45,6 +49,7 @@ import {
   PREFERENCE_CONTEXT_START,
   PREFERENCE_FEATURE_ENV_KEY,
   PREFERENCE_IDEMPOTENCY_PREFIX,
+  PREFERENCE_MCP_IDEMPOTENCY_PREFIX,
   PREFERENCE_INGEST_OBSERVATION_CLASS,
   PREFERENCE_INGEST_OBSERVATION_STATE,
   PREFERENCE_INGEST_ORIGIN,
@@ -98,6 +103,7 @@ const {
   recordMemoryHitsMock,
   listContextObservationsMock,
   deleteContextObservationMock,
+  updateContextObservationTextMock,
   ensureContextNamespaceMock,
   promoteContextObservationMock,
   writeContextObservationMock,
@@ -149,6 +155,7 @@ const {
   recordMemoryHitsMock: vi.fn(),
   listContextObservationsMock: vi.fn(() => []),
   deleteContextObservationMock: vi.fn(() => true),
+  updateContextObservationTextMock: vi.fn(),
   ensureContextNamespaceMock: vi.fn(() => ({
     id: 'pref-namespace',
     key: 'pref-key',
@@ -325,6 +332,7 @@ vi.mock('../../src/context/memory-search.js', () => ({
 vi.mock('../../src/store/context-store.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/store/context-store.js')>()),
   deleteContextObservation: deleteContextObservationMock,
+  updateContextObservationText: updateContextObservationTextMock,
   getProcessedProjectionStats: getProcessedProjectionStatsMock,
   queryPendingContextEvents: queryPendingContextEventsMock,
   queryProcessedProjections: queryProcessedProjectionsMock,
@@ -8576,6 +8584,225 @@ describe('handleWebCommand transport queue behavior', () => {
       errorCode: MEMORY_MANAGEMENT_ERROR_CODES.MANAGEMENT_REQUEST_UNROUTED,
       error: MEMORY_MANAGEMENT_ERROR_CODES.MANAGEMENT_REQUEST_UNROUTED,
     });
+  });
+
+  function storedPreference(id: string, userId: string, text: string) {
+    return {
+      id,
+      namespaceId: 'pref-' + userId,
+      scope: PREFERENCE_INGEST_SCOPE,
+      class: PREFERENCE_INGEST_OBSERVATION_CLASS,
+      origin: PREFERENCE_INGEST_ORIGIN,
+      fingerprint: id + '-fingerprint',
+      content: {
+        text,
+        ownerUserId: userId,
+        createdByUserId: userId,
+        idempotencyKey: [PREFERENCE_MCP_IDEMPOTENCY_PREFIX, userId, PREFERENCE_INGEST_SCOPE + ':' + userId, id].join('\u0000'),
+      },
+      textHash: id + '-hash',
+      sourceEventIds: [id],
+      state: PREFERENCE_INGEST_OBSERVATION_STATE,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+  }
+
+  it.each([true, undefined])('queries, edits, injects and deletes legacy preferences for a verified owner (isServerOwner=%s)', async (isServerOwner) => {
+    enablePreferenceFeature();
+    const owner = 'preference-owner';
+    const serverId = 'pref-owner-server';
+    const link = { ...serverLink, getServerId: () => serverId };
+    expect(setCapabilityAuthority(owner, serverId, 1, [], [])).toBe(true);
+    const legacyOwner = LEGACY_DAEMON_LOCAL_USER_ID;
+    const realStore = await vi.importActual<typeof import('../../src/store/context-store.js')>('../../src/store/context-store.js');
+    const dbDir = await createIsolatedSharedContextDb('legacy-preferences');
+    const seed = (id: string, userId: string, text: string) => {
+      const observation = storedPreference(id, userId, text);
+      const namespace = realStore.ensureContextNamespace({ scope: PREFERENCE_INGEST_SCOPE, userId, name: 'preferences' });
+      return realStore.writeContextObservation({
+        namespaceId: namespace.id,
+        scope: observation.scope,
+        class: observation.class,
+        origin: observation.origin,
+        fingerprint: computeMemoryFingerprint({ kind: 'preference', content: text, scopeKey: PREFERENCE_INGEST_SCOPE + ':' + userId }),
+        content: observation.content,
+        text,
+        sourceEventIds: observation.sourceEventIds,
+        state: observation.state,
+      });
+    };
+    listContextObservationsMock.mockImplementation(realStore.listContextObservations);
+    updateContextObservationTextMock.mockImplementation(realStore.updateContextObservationText);
+    deleteContextObservationMock.mockImplementation(realStore.deleteContextObservation);
+    const wire = {
+      actorId: owner, userId: owner, role: 'user', source: 'server_bridge', serverId,
+      ...(isServerOwner !== undefined ? { isServerOwner } : {}),
+    };
+    const manage = async (type: string, requestId: string, args: Record<string, unknown> = {}) => {
+      handleWebCommand({ type, requestId, ...args, [MEMORY_MANAGEMENT_CONTEXT_FIELD]: wire }, link as any);
+      await waitForAsync(() => link.send.mock.calls.some(([message]) => message.requestId === requestId));
+      return link.send.mock.calls.find(([message]) => message.requestId === requestId)![0];
+    };
+    const transportSend = vi.fn(() => 'sent');
+    getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send: transportSend, pendingCount: 0 });
+    const sendAsOwner = async (id: string) => {
+      const commandId = id + '-' + String(isServerOwner);
+      handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: 'Run tests',
+        commandId, userId: owner, origin: 'user_keyboard' }, link as any);
+      await waitForAsync(() => transportSend.mock.calls.some((call) => call[1] === commandId));
+      return transportSend.mock.calls.find((call) => call[1] === commandId)?.[3];
+    };
+    try {
+      const legacy = seed('legacy-pref', legacyOwner, 'Legacy preference text');
+      const own = seed('owner-pref', owner, 'Canonical preference text');
+      const other = seed('other-pref', 'other-user', 'Another user preference text');
+      const all = await manage(MEMORY_WS.PREF_QUERY, 'legacy-pref-query', { userId: owner });
+      expect(all.records.map((record: { id: string }) => record.id).sort()).toEqual([legacy.id, own.id].sort());
+      const onlyLegacy = await manage(MEMORY_WS.PREF_QUERY, 'legacy-only-query', { userId: legacyOwner });
+      expect(onlyLegacy.records.map((record: { id: string }) => record.id)).toEqual([legacy.id]);
+      expect((await manage(MEMORY_WS.PREF_QUERY, 'other-pref-query', { userId: other.content.ownerUserId })).records).toEqual([]);
+      const before = await sendAsOwner('legacy-pref-before');
+      expect(before).toContain(legacy.content.text);
+      expect(before).toContain(own.content.text);
+      expect(before).not.toContain(other.content.text);
+
+      const newText = 'Edited legacy preference';
+      expect(await manage(MEMORY_WS.PREF_UPDATE, 'legacy-pref-update', { id: legacy.id, text: newText })).toMatchObject({ success: true });
+      expect(updateContextObservationTextMock).toHaveBeenCalledWith(expect.objectContaining({
+        observationId: legacy.id, ownerUserId: legacyOwner, createdByUserId: legacyOwner, updatedByUserId: owner,
+      }));
+      const updatedRecords = (await manage(MEMORY_WS.PREF_QUERY, 'legacy-pref-updated')).records;
+      expect(updatedRecords).toHaveLength(2);
+      expect(updatedRecords).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: legacy.id, userId: legacyOwner, text: newText }),
+        expect.objectContaining({ id: own.id }),
+      ]));
+      expect(realStore.listContextObservations().find((row) => row.id === legacy.id)).toMatchObject({
+        namespaceId: legacy.namespaceId,
+        content: { ownerUserId: legacyOwner, idempotencyKey: legacy.content.idempotencyKey, text: newText },
+      });
+      const after = await sendAsOwner('legacy-pref-after');
+      expect(after).not.toContain(legacy.content.text);
+      expect(after).toContain(newText);
+      expect(after).toContain(own.content.text);
+      expect(await manage(MEMORY_WS.PREF_UPDATE, 'legacy-pref-duplicate', {
+        id: legacy.id, text: own.content.text,
+      })).toMatchObject({ success: true });
+      const deduplicated = await sendAsOwner('legacy-pref-deduplicated');
+      expect(deduplicated?.split(String(own.content.text))).toHaveLength(2);
+      expect(await manage(MEMORY_WS.PREF_DELETE, 'legacy-pref-delete', { id: legacy.id })).toMatchObject({ success: true });
+      expect(deleteContextObservationMock).toHaveBeenCalledWith(legacy.id);
+      expect(realStore.listContextObservations({ state: 'active' }).find((row) => row.id === legacy.id)).toBeUndefined();
+    } finally {
+      clearCapabilityAuthorizationKeys(owner, serverId);
+      listContextObservationsMock.mockImplementation(() => []);
+      updateContextObservationTextMock.mockReset();
+      deleteContextObservationMock.mockImplementation(() => true);
+      await cleanupIsolatedSharedContextDb(dbDir);
+    }
+  });
+
+  it.each([
+    { userId: 'collaborator', binding: 'preference-owner', isServerOwner: false },
+    { userId: 'collaborator', binding: 'preference-owner', isServerOwner: undefined },
+    { userId: 'collaborator', binding: 'preference-owner', isServerOwner: true },
+    { userId: 'preference-owner', binding: 'preference-owner', isServerOwner: false },
+    { userId: 'preference-owner', binding: undefined, isServerOwner: undefined },
+  ])('denies unverified legacy preference management: %o', async ({ userId, binding, isServerOwner }) => {
+    enablePreferenceFeature();
+    const serverId = 'pref-unverified-server';
+    if (binding) expect(setCapabilityAuthority(binding, serverId, 1, [], [])).toBe(true);
+    const legacy = storedPreference('legacy-private-pref', LEGACY_DAEMON_LOCAL_USER_ID, 'Private historical preference');
+    const own = storedPreference('own-private-pref', userId, 'User preference');
+    listContextObservationsMock.mockImplementation(() => [legacy, own]);
+    const wire = {
+      actorId: userId, userId, role: 'user', source: 'server_bridge', serverId,
+      ...(isServerOwner !== undefined ? { isServerOwner } : {}),
+      boundProjects: [{ canonicalRepoId: 'github.com/acme/repo' }],
+    };
+    try {
+      for (const request of [
+        { type: MEMORY_WS.PREF_QUERY, requestId: 'denied-pref-query' },
+        { type: MEMORY_WS.PREF_QUERY, requestId: 'denied-pref-filter', userId: LEGACY_DAEMON_LOCAL_USER_ID },
+        { type: MEMORY_WS.PREF_UPDATE, requestId: 'denied-pref-update', id: legacy.id, text: 'Updated text' },
+        { type: MEMORY_WS.PREF_DELETE, requestId: 'denied-pref-delete', id: legacy.id },
+      ]) {
+        handleWebCommand({ ...request, [MEMORY_MANAGEMENT_CONTEXT_FIELD]: wire }, serverLink as any);
+        await waitForAsync(() => serverLink.send.mock.calls.some(([message]) => message.requestId === request.requestId));
+      }
+      const byId = (id: string) => serverLink.send.mock.calls.find(([message]) => message.requestId === id)![0];
+      expect(byId('denied-pref-query').records).toEqual([expect.objectContaining({ id: own.id })]);
+      expect(byId('denied-pref-filter').records).toEqual([]);
+      for (const id of ['denied-pref-update', 'denied-pref-delete']) {
+        expect(byId(id)).toMatchObject({ success: false, errorCode: MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER });
+      }
+      expect(updateContextObservationTextMock).not.toHaveBeenCalled();
+      expect(deleteContextObservationMock).not.toHaveBeenCalled();
+    } finally {
+      if (binding) clearCapabilityAuthorizationKeys(binding, serverId);
+      listContextObservationsMock.mockImplementation(() => []);
+    }
+  });
+
+  it.each([false, true])('loads only the participant’s own preferences for collaborative sends (sharedActor=%s)', async (hasSharedActor) => {
+    enablePreferenceFeature();
+    const owner = 'preference-owner';
+    const participant = 'preference-participant';
+    const serverId = 'pref-shared-server';
+    expect(setCapabilityAuthority(owner, serverId, 1, [], [])).toBe(true);
+    try {
+      listContextObservationsMock.mockReturnValueOnce([
+        storedPreference('legacy-shared-pref', LEGACY_DAEMON_LOCAL_USER_ID, 'Historical owner preference'),
+        storedPreference('canonical-shared-pref', owner, 'Canonical owner preference'),
+        storedPreference('participant-pref', participant, 'Participant preference'),
+      ]);
+      const transportSend = vi.fn(() => 'sent');
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send: transportSend, pendingCount: 0 });
+      getSessionMock.mockReturnValue({
+        ...getSessionMock(), contextNamespace: { scope: 'personal', userId: owner, projectId: 'github.com/acme/repo' },
+      });
+      handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: 'Run tests',
+        commandId: 'participant-pref-send-' + hasSharedActor, origin: 'user_keyboard',
+        ...(hasSharedActor
+          ? { sharedActor: { actorUserId: participant, effectiveActorRole: 'participant', origin: 'shared-server' } }
+          : { userId: participant }),
+      }, { ...serverLink, getServerId: () => serverId } as any);
+      await waitForAsync(() => transportSend.mock.calls.length > 0);
+      const context = transportSend.mock.calls[0]?.[3];
+      expect(context).toContain('Participant preference');
+      expect(context).not.toContain('Historical owner preference');
+      expect(context).not.toContain('Canonical owner preference');
+    } finally {
+      clearCapabilityAuthorizationKeys(owner, serverId);
+    }
+  });
+
+  it('accepts an explicit bridge owner context before a capability owner binding arrives, but sends without the binding exclude daemon-local', async () => {
+    enablePreferenceFeature();
+    const userId = 'preference-owner';
+    const serverId = 'pref-unbound-server';
+    const legacy = storedPreference('legacy-unbound-pref', LEGACY_DAEMON_LOCAL_USER_ID, 'Legacy preference text');
+    const own = storedPreference('own-unbound-pref', userId, 'Explicit owner preference');
+    const link = { ...serverLink, getServerId: () => serverId };
+    listContextObservationsMock.mockReturnValueOnce([legacy, own]).mockReturnValueOnce([legacy, own]);
+    handleWebCommand({
+      type: MEMORY_WS.PREF_QUERY,
+      requestId: 'bridge-owner-pref',
+      [MEMORY_MANAGEMENT_CONTEXT_FIELD]: { actorId: userId, userId, role: 'user', source: 'server_bridge', serverId, isServerOwner: true },
+    }, link as any);
+    await waitForAsync(() => link.send.mock.calls.some(([message]) => message.requestId === 'bridge-owner-pref'));
+    expect(link.send.mock.calls.find(([message]) => message.requestId === 'bridge-owner-pref')![0].records).toEqual([
+      expect.objectContaining({ id: legacy.id }), expect.objectContaining({ id: own.id }),
+    ]);
+
+    const transportSend = vi.fn(() => 'sent');
+    getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send: transportSend, pendingCount: 0 });
+    handleWebCommand({ type: 'session.send', session: 'deck_transport_brain', text: 'Run tests',
+      commandId: 'pref-unbound-send', origin: 'user_keyboard', userId }, link as any);
+    await waitForAsync(() => transportSend.mock.calls.length > 0);
+    expect(transportSend.mock.calls[0]?.[3]).toContain(own.content.text);
+    expect(transportSend.mock.calls[0]?.[3]).not.toContain(legacy.content.text);
   });
 
   it('exposes trusted preference records through shared memory management messages', async () => {

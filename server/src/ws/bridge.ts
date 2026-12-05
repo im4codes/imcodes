@@ -6267,6 +6267,7 @@ export class WsBridge {
       userId,
       role: authorization.role,
       serverId: this.serverId,
+      ...(this.daemonOwnerUserId ? { isServerOwner: this.daemonOwnerUserId === userId } : {}),
       requestId,
       source: 'server_bridge',
       boundProjects: authorization.boundProjects,
@@ -8129,6 +8130,12 @@ export class WsBridge {
       const browserMessageType = typeof msg.type === 'string' ? msg.type : '';
       if (!browserMessageType) {
         return;
+      }
+      // Preferences are private to the authenticated sender, including
+      // ordinary server-group member sockets and queued/replayed sends.
+      if (browserMessageType === 'session.send' && userId) {
+        msg = { ...msg, userId };
+        raw = JSON.stringify(msg);
       }
 
       // Clamp browser-controlled history page sizes before the daemon or
