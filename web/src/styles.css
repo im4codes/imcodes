@@ -1781,6 +1781,11 @@ html.native-ios-mac .chat-dl-btn {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.composer-upload-trigger {
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
 .composer-upload-trigger.has-default-transport {
   position: relative;
 }

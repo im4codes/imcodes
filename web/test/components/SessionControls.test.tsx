@@ -13190,8 +13190,8 @@ afterEach(() => {
       const directBtn = screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement;
       const r2Btn = screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement;
       expect(directBtn.textContent).toContain('📎');
-      expect(directBtn.getAttribute('aria-label')).toBe('upload_file');
-      expect(directBtn.getAttribute('title')).toBe('upload_file');
+      expect(directBtn.getAttribute('aria-label')).toBe('choice_direct_btn');
+      expect(directBtn.getAttribute('title')).toBe('choice_direct_btn');
       expect(r2Btn.querySelector('svg.composer-upload-relay-icon')).toBeTruthy();
       expect(r2Btn.textContent ?? '').not.toMatch(/R2/i);
       expect(r2Btn.getAttribute('aria-label')).toBeTruthy();

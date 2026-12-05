@@ -213,6 +213,48 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           await menu.waitFor({ state: 'hidden' });
         }
 
+        // Exercise the touch gesture through Chromium's actual input pipeline
+        // with a saved default (no synthetic click shortcut).
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.evaluate((opts) => (window as unknown as { __mountScenario: (o: unknown) => Promise<void> }).__mountScenario(opts), {
+          lang: 'en', mode: 'mobile', zoomScale: 100, defaultTransport: 'r2_relay',
+        });
+        const touchTrigger = page.getByTestId('composer-upload-menu-btn');
+        await touchTrigger.waitFor({ state: 'visible' });
+        expect(await touchTrigger.evaluate(button => getComputedStyle(button).userSelect)).toBe('none');
+        const touchBox = await touchTrigger.boundingBox();
+        expect(touchBox).not.toBeNull();
+        await page.evaluate(() => {
+          (window as unknown as { __pickerClicks: number }).__pickerClicks = 0;
+          document.querySelectorAll('input[type="file"]').forEach(input => {
+            input.addEventListener('click', event => {
+              event.preventDefault();
+              (window as unknown as { __pickerClicks: number }).__pickerClicks++;
+            });
+          });
+        });
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+        try {
+          const x = touchBox!.x + touchBox!.width / 2;
+          const y = touchBox!.y + touchBox!.height / 2;
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+          await page.getByTestId('composer-upload-default-toggle').waitFor({ state: 'visible' });
+          // A native contextmenu and the trailing release click must not launch
+          // a picker or close the menu, even after a long hold.
+          await page.waitForTimeout(500);
+          await touchTrigger.dispatchEvent('contextmenu', { button: 0, bubbles: true, cancelable: true });
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          // Chromium generates the trailing click from touchEnd itself.
+          await page.getByTestId('composer-upload-default-toggle').waitFor({ state: 'visible' });
+          expect(await page.evaluate(() => (window as unknown as { __pickerClicks: number }).__pickerClicks)).toBe(0);
+          await page.getByTestId('composer-upload-default-toggle').click();
+          expect(await touchTrigger.getAttribute('data-default-transport')).toBeNull();
+        } finally {
+          await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+          await cdp.detach();
+        }
+
         // Desktop 1280x800: split buttons in .session-pane, dragged .subsession-window (320px), and narrow compact subcard (300px).
         await page.setViewportSize({ width: 1280, height: 800 });
         for (const mode of ['desktop-pane', 'subsession-float', 'subcard-compact'] as const) {

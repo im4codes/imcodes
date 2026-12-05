@@ -35,9 +35,9 @@ const { directMocks, stableT, stableI18n } = vi.hoisted(() => ({
     if (key === 'upload.choice_more') return `+${String(opts?.count ?? 0)} more`;
     if (key === 'upload.choice_direct_btn') return 'Direct upload';
     if (key === 'upload.choice_remember_label') return 'Set as default for this machine';
-    if (key === 'upload.choice_remember_hint') return 'Right-click the upload button anytime to change or clear.';
+    if (key === 'upload.choice_remember_hint') return 'Right-click or long-press the upload button anytime to change or clear the default.';
     if (key === 'upload.default_active_menu') return `Default: ${String(opts?.mode ?? '')}`;
-    if (key === 'upload.upload_menu_with_default') return `${String(opts?.mode ?? '')} (right-click to change default)`;
+    if (key === 'upload.upload_menu_with_default') return `${String(opts?.mode ?? '')} (right-click or long-press to change or clear the default)`;
     if (key === 'r2_relay.upload_btn') return 'Relay upload';
     if (key === 'common.cancel') return 'Cancel';
     return key;
@@ -976,6 +976,14 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       });
       expect(directBtn.textContent).toBe('...');
       expect(r2Btn.textContent).toBe('...');
+      vi.useFakeTimers();
+      try {
+        uploadPointer(directBtn, 'down');
+        await act(async () => vi.advanceTimersByTimeAsync(450));
+        expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
       await act(async () => {
         resolveUpload!({ ok: true, attachment: { id: 'att-done', serverId: 'srv-1', daemonPath: '/tmp/up.txt' } });
       });
@@ -986,7 +994,218 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     }
   });
 
-  it('shows Take photo, Photo library, and Choose files menu on Android (portrait, landscape, tablet) with or without R2 and routes all 3 via active default transport', async () => {
+  function uploadPointer(target: EventTarget, type: 'down' | 'move' | 'up' | 'cancel', x = 20, pointerId = 1) {
+    const name = target instanceof HTMLElement && !('onpointer' + type in target)
+      ? 'Pointer' + type[0].toUpperCase() + type.slice(1)
+      : 'pointer' + type;
+    fireEvent(target, Object.assign(new Event(name, { bubbles: true, cancelable: true }), {
+      button: 0, buttons: type === 'up' || type === 'cancel' ? 0 : 1,
+      clientX: x, clientY: 30, pointerId, pointerType: 'touch', isPrimary: true,
+    }));
+  }
+
+  it.each([
+    { platform: 'ios', mode: FILE_RELAY_MODE.DIRECT },
+    { platform: 'ios', mode: FILE_RELAY_MODE.R2 },
+    { platform: 'android', mode: FILE_RELAY_MODE.DIRECT },
+    { platform: 'android', mode: FILE_RELAY_MODE.R2 },
+  ])('long-press opens the default menu on $platform with $mode and consumes the release click', async ({ platform, mode }) => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    vi.stubGlobal('Capacitor', { isNativePlatform: () => true, getPlatform: () => platform });
+    setServerR2RelayEnabled(true);
+    saveServerDefaultUploadTransport('user-a', 'srv-1', mode);
+    vi.useFakeTimers();
+    try {
+      const { container } = render(<SessionControls ws={makeWs() as never} connected={true} activeSession={makeSession('mobile-hold')}
+        quickData={makeQuickData() as never} serverId="srv-1" />);
+      const trigger = screen.getByTestId('composer-upload-menu-btn');
+      const pickers = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="file"]'))
+        .map(input => vi.spyOn(input, 'click').mockImplementation(() => {}));
+      uploadPointer(trigger, 'down');
+      await act(async () => vi.advanceTimersByTimeAsync(449));
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByTestId('composer-upload-default-toggle')).toBeTruthy();
+
+      // Native long-press may synthesize contextmenu before and after pointerup.
+      // Keep the finger down well beyond the 400ms post-release click guard.
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      fireEvent.contextMenu(trigger);
+      uploadPointer(window, 'up');
+      fireEvent.click(trigger);
+      fireEvent.contextMenu(trigger);
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+      for (const click of pickers) expect(click).not.toHaveBeenCalled();
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByTestId('composer-upload-default-toggle'));
+      expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
+      expect(screen.queryByTestId('composer-upload-default-toggle')).toBeNull();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth });
+    }
+  });
+
+  it('keeps short taps normal, cancels moved and interrupted gestures, and preserves desktop split right-click', async () => {
+    const originalWidth = window.innerWidth;
+    const ws = makeWs();
+    const props = (name: string) => ({ ws: ws as never, connected: true, activeSession: makeSession(name), quickData: makeQuickData() as never, serverId: 'srv-1' });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    vi.stubGlobal('Capacitor', { isNativePlatform: () => true, getPlatform: () => 'ios' });
+    setServerR2RelayEnabled(true);
+    saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<SessionControls {...props('tap-and-drag')} />);
+      const trigger = screen.getByTestId('composer-upload-menu-btn');
+      const relayClick = vi.spyOn(screen.getByTestId('composer-r2-upload-input') as HTMLInputElement, 'click').mockImplementation(() => {});
+
+      uploadPointer(trigger, 'down');
+      await act(async () => vi.advanceTimersByTimeAsync(100));
+      uploadPointer(window, 'up');
+      fireEvent.click(trigger);
+      await act(async () => vi.advanceTimersByTimeAsync(450));
+      expect(relayClick).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      // A touch that scrolls/moves must not turn into a long press or upload,
+      // even if the browser still synthesizes contextmenu and click events.
+      uploadPointer(trigger, 'down', 20, 2);
+      uploadPointer(window, 'move', 31, 2);
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      fireEvent.contextMenu(trigger);
+      uploadPointer(window, 'up', 31, 2);
+      fireEvent.click(trigger);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      expect(relayClick).toHaveBeenCalledTimes(1);
+
+      uploadPointer(trigger, 'down', 20, 3);
+      uploadPointer(window, 'cancel', 20, 3);
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      // The next deliberate tap immediately works, even within click guard time.
+      uploadPointer(trigger, 'down', 20, 4);
+      uploadPointer(window, 'up', 20, 4);
+      fireEvent.click(trigger);
+      expect(relayClick).toHaveBeenCalledTimes(2);
+
+      vi.stubGlobal('Capacitor', { isNativePlatform: () => false, getPlatform: () => 'web' });
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      rerender(<SessionControls {...props('desktop-split')} />);
+      const direct = screen.getByTestId('composer-upload-direct-btn');
+      const relay = screen.getByTestId('composer-r2-upload-btn');
+      for (const button of [direct, relay]) {
+        uploadPointer(button, 'down');
+        await act(async () => vi.advanceTimersByTimeAsync(450));
+        expect(screen.getByTestId('composer-upload-default-toggle')).toBeTruthy();
+        uploadPointer(window, 'up');
+        fireEvent.click(button);
+        expect(screen.getByTestId('composer-upload-default-toggle')).toBeTruthy();
+        fireEvent.keyDown(document, { key: 'Escape' });
+      }
+      fireEvent.contextMenu(relay);
+      expect(screen.getByTestId('composer-upload-default-toggle')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('composer-upload-default-toggle'));
+      expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth });
+    }
+  });
+
+  it.each(['server', 'session', 'account', 'disabled', 'unmount'] as const)(
+    'cancels an in-flight long press on %s change', async (boundary) => {
+      const originalWidth = window.innerWidth;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      vi.stubGlobal('Capacitor', { isNativePlatform: () => true, getPlatform: () => 'ios' });
+      setServerR2RelayEnabled(true);
+      saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+      saveServerDefaultUploadTransport('user-a', 'srv-2', FILE_RELAY_MODE.R2);
+      saveServerDefaultUploadTransport('user-b', 'srv-1', FILE_RELAY_MODE.R2);
+      vi.useFakeTimers();
+      try {
+        const ws = makeWs();
+        const renderControls = (serverId = 'srv-1', name = 'old-session', writable = true) => (
+          <SessionControls ws={ws as never} connected={true}
+            activeSession={writable ? makeSession(name) : { ...makeSession(name), sharedState: { status: 'active', effectiveRole: 'viewer' } }}
+            quickData={makeQuickData() as never} serverId={serverId} />
+        );
+        const { rerender, unmount } = render(renderControls());
+        const trigger = screen.getByTestId('composer-upload-menu-btn');
+        uploadPointer(trigger, 'down');
+        await act(async () => vi.advanceTimersByTimeAsync(200));
+        if (boundary === 'server') rerender(renderControls('srv-2'));
+        else if (boundary === 'session') rerender(renderControls('srv-1', 'new-session'));
+        else if (boundary === 'account') await act(async () => setFileRelayUser('user-b'));
+        else if (boundary === 'disabled') rerender(renderControls('srv-1', 'old-session', false));
+        else unmount();
+        await act(async () => vi.advanceTimersByTimeAsync(500));
+        expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+        if (boundary === 'disabled') {
+          const disabled = screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement;
+          expect(disabled.disabled).toBe(true);
+          uploadPointer(disabled, 'down', 20, 2);
+          await act(async () => vi.advanceTimersByTimeAsync(450));
+          expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+        } else if (boundary !== 'unmount') {
+          // A fresh press in the replacement scope can still open its own menu.
+          const next = screen.getByTestId('composer-upload-menu-btn');
+          uploadPointer(next, 'down', 20, 2);
+          await act(async () => vi.advanceTimersByTimeAsync(450));
+          expect(screen.getByTestId('composer-upload-default-toggle')).toBeTruthy();
+          uploadPointer(window, 'up', 20, 2);
+        }
+      } finally {
+        cleanup();
+        vi.useRealTimers();
+        Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth });
+      }
+    },
+  );
+
+  it.each([390, 1280])('keeps explicit direct/relay and default media routes distinct on Android at %ipx', async (width) => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+    vi.stubGlobal('Capacitor', { isNativePlatform: () => true, getPlatform: () => 'android' });
+    setServerR2RelayEnabled(true);
+    try {
+      saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+      render(<SessionControls ws={makeWs() as never} connected={true} activeSession={makeSession('android-routes')}
+        quickData={makeQuickData() as never} serverId="srv-1" />);
+      const entries = [
+        { button: 'composer-upload-direct-btn', input: 'composer-android-file-upload-input', relay: false },
+        { button: 'composer-r2-upload-btn', input: 'composer-r2-upload-input', relay: true },
+        { button: 'composer-upload-camera-btn', input: 'composer-camera-upload-input', relay: true },
+        { button: 'composer-upload-gallery-btn', input: 'composer-gallery-upload-input', relay: true },
+      ];
+      for (const [index, entry] of entries.entries()) {
+        fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+        const input = screen.getByTestId(entry.input) as HTMLInputElement;
+        const clicked = vi.spyOn(input, 'click').mockImplementation(() => {});
+        fireEvent.click(screen.getByTestId(entry.button));
+        expect(clicked).toHaveBeenCalledTimes(1);
+        const file = new File(['payload'], 'selection-' + index + '.jpg', { type: 'image/jpeg' });
+        Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+        fireEvent(input, new Event('change', { bubbles: true }));
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(index + 1));
+        const args = directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0];
+        expect(args.file.name).toBe(file.name);
+        expect(args.file.size).toBe(file.size);
+        if (entry.relay) expect(args).toHaveProperty('preferRelay', true);
+        else expect(args).not.toHaveProperty('preferRelay', true);
+        await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
+      }
+      expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(FILE_RELAY_MODE.R2);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth });
+    }
+  });
+
+  it('shows Take photo, Photo library, and Choose files menu on Android (portrait, landscape, tablet) with or without R2 and routes media via default and explicit file buttons independently', async () => {
     setServerR2RelayEnabled(false);
     const ws = makeWs();
     const prevInnerWidth = window.innerWidth;
@@ -1058,7 +1277,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       fireEvent.click(screen.getByTestId('composer-upload-gallery-btn'));
       expect(galClickSpy).toHaveBeenCalledTimes(1);
 
-      // 2. Capacitor Android with R2 + saved defaultTransport='r2' routes Gallery AND Choose Files via R2 relay
+      // 2. Capacitor Android with R2 + saved defaultTransport='r2' routes Gallery through relay but explicit Direct through direct
       (globalThis as Record<string, unknown>).Capacitor = {
         isNativePlatform: () => true,
         getPlatform: () => 'android',
@@ -1092,7 +1311,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       );
       await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
 
-      // Choose Files under active default='r2' also clicks androidFileInput and routes via R2 relay
+      // Explicit Direct under active relay default must never inherit relay preference
       fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
       await screen.findByTestId('composer-upload-menu');
       const androidFileInputR2 = screen.getByTestId('composer-android-file-upload-input') as HTMLInputElement;
@@ -1102,9 +1321,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       Object.defineProperty(androidFileInputR2, 'files', { configurable: true, value: [new File(['pdf'], 'spec.pdf', { type: 'application/pdf' })] });
       fireEvent(androidFileInputR2, new Event('change', { bubbles: true }));
       await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(4));
-      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
-        expect.objectContaining({ preferRelay: true }),
-      );
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
       await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
 
       // 3. Landscape / Tablet Android (innerWidth = 844 and 1280) keeps media inputs mounted and uses menu (not split)
@@ -1127,20 +1344,22 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
         expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
       }
 
-      // Open menu in landscape/tablet Android (1280px) and verify Choose Files respects active default R2
+      // Explicit Direct remains direct on landscape/tablet Android
       fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
       await screen.findByTestId('composer-upload-menu');
       expect(screen.getByTestId('composer-upload-camera-btn')).toBeDefined();
       expect(screen.getByTestId('composer-upload-gallery-btn')).toBeDefined();
       expect(screen.getByTestId('composer-upload-direct-btn')).toBeDefined();
       expect(screen.getByTestId('composer-r2-upload-btn')).toBeDefined();
+      expect(screen.getByTestId('composer-upload-direct-btn').textContent).toContain('Direct upload');
       const wideAndroidFileInput = screen.getByTestId('composer-android-file-upload-input') as HTMLInputElement;
+      const wideFileClick = vi.spyOn(wideAndroidFileInput, 'click');
+      fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      expect(wideFileClick).toHaveBeenCalledTimes(1);
       Object.defineProperty(wideAndroidFileInput, 'files', { configurable: true, value: [new File(['zip'], 'bundle.zip', { type: 'application/zip' })] });
       fireEvent(wideAndroidFileInput, new Event('change', { bubbles: true }));
       await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(5));
-      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
-        expect.objectContaining({ preferRelay: true }),
-      );
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
       await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
 
       // 4. Clearing default (and explicit default='direct') routes Take Photo & Choose Files direct, while Relay button still forces R2

@@ -1188,6 +1188,7 @@ interface ComposerUploadActionProps {
   defaultCheckedLabel?: string;
   buttonTitle?: string;
   menuRef: { current: HTMLDivElement | null };
+  scope: UploadScope;
   disabled: boolean;
   uploading: boolean;
   uploadingText: string;
@@ -1211,6 +1212,136 @@ interface UploadMenuPlacement {
   maxWidth?: number;
 }
 
+const UPLOAD_MENU_LONG_PRESS_MS = 450;
+const UPLOAD_MENU_MOVE_CANCEL_PX = 10;
+const UPLOAD_MENU_CLICK_GUARD_MS = 400;
+
+function useComposerUploadMenuGesture(
+  scope: UploadScope,
+  enabled: boolean,
+  canOpen: () => boolean,
+  onOpenMenu: () => void,
+  preventFocusLoss?: (e: { preventDefault(): void }) => void,
+) {
+  const pressRef = useRef<{
+    button: HTMLButtonElement;
+    opened: boolean;
+    moved: boolean;
+    cancelTimer: () => void;
+    dispose: () => void;
+  } | null>(null);
+  const clickGuardRef = useRef<{ button: HTMLButtonElement; until: number } | null>(null);
+  const reset = useCallback(() => {
+    pressRef.current?.dispose();
+    clickGuardRef.current = null;
+  }, []);
+  // A timer belongs to the exact composer and account where the press began.
+  // If the button survives a scope change, consume the old press's click; a
+  // fresh pointerdown always resets the guard.
+  useLayoutEffect(() => () => {
+    const button = pressRef.current?.button;
+    reset();
+    if (button) clickGuardRef.current = { button, until: Infinity };
+  }, [scope.userId, scope.serverId, scope.sessionName, enabled, reset]);
+
+  const eligible = () => enabled && scope.userId === getFileRelayUser() && canOpen();
+  const guardClick = (button: HTMLButtonElement, until: number) => {
+    clickGuardRef.current = { button, until };
+  };
+  const isGuarded = (button: HTMLButtonElement) => {
+    const guard = clickGuardRef.current;
+    return guard?.button === button && guard.until >= Date.now();
+  };
+
+  const onPointerDown = (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
+    preventFocusLoss?.(e);
+    if (e.button !== 0 || e.isPrimary === false) return;
+    reset();
+    if (!eligible()) return;
+
+    const button = e.currentTarget;
+    const { pointerId, clientX, clientY } = e;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cancelTimer = () => {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    };
+    const press = {
+      button,
+      opened: false,
+      moved: false,
+      cancelTimer,
+      dispose: () => {
+        cancelTimer();
+        window.removeEventListener('pointermove', move, true);
+        window.removeEventListener('pointerup', finish, true);
+        window.removeEventListener('pointercancel', finish, true);
+        window.removeEventListener('blur', reset);
+        if (pressRef.current === press) pressRef.current = null;
+      },
+    };
+    const movedTooFar = (ev: PointerEvent) =>
+      Math.hypot(ev.clientX - clientX, ev.clientY - clientY) > UPLOAD_MENU_MOVE_CANCEL_PX;
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId || !movedTooFar(ev)) return;
+      press.moved = true;
+      cancelTimer();
+      guardClick(button, Infinity);
+    };
+    const finish = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      // Cover release outside the button, including browsers that omit a move.
+      if (press.opened || press.moved || movedTooFar(ev) || ev.type === 'pointercancel') {
+        guardClick(button, Date.now() + UPLOAD_MENU_CLICK_GUARD_MS);
+      }
+      press.dispose();
+    };
+    pressRef.current = press;
+    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointerup', finish, true);
+    window.addEventListener('pointercancel', finish, true);
+    window.addEventListener('blur', reset);
+    timer = setTimeout(() => {
+      timer = null;
+      if (!eligible() || !button.isConnected || button.disabled) return;
+      press.opened = true;
+      // Keep suppression active for the entire hold, even if the finger stays
+      // down for several seconds. The short guard starts at pointer release.
+      guardClick(button, Infinity);
+      onOpenMenu();
+    }, UPLOAD_MENU_LONG_PRESS_MS);
+  };
+
+  const onContextMenu = (e: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
+    if (!eligible()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const button = e.currentTarget;
+    if (isGuarded(button)) return;
+    const press = pressRef.current;
+    if (press?.button === button) {
+      press.cancelTimer();
+      if (press.moved) return;
+      press.opened = true;
+      guardClick(button, Infinity);
+    } else {
+      guardClick(button, Date.now() + UPLOAD_MENU_CLICK_GUARD_MS);
+    }
+    onOpenMenu();
+  };
+  const handleClick = (e: JSX.TargetedMouseEvent<HTMLButtonElement>, action: () => void) => {
+    if (isGuarded(e.currentTarget)) {
+      clickGuardRef.current = null;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (scope.userId !== getFileRelayUser() || e.currentTarget.disabled) return;
+    action();
+  };
+  return { onPointerDown, onContextMenu, handleClick };
+}
+
 function ComposerUploadAction({
   layout = 'menu',
   buttonClass,
@@ -1226,6 +1357,7 @@ function ComposerUploadAction({
   defaultCheckedLabel,
   buttonTitle,
   menuRef,
+  scope,
   disabled,
   uploading,
   uploadingText,
@@ -1249,6 +1381,13 @@ function ComposerUploadAction({
   const isSplit = layout === 'split';
   const hasAndroidMediaMenu = !isSplit && Boolean(showMediaActions);
   const hasMenu = r2RelayAvailable || hasAndroidMediaMenu;
+  const gesture = useComposerUploadMenuGesture(
+    scope,
+    hasMenu && !disabled && !uploading && (!isSplit || Boolean(defaultTransport)),
+    () => !isSplit || Boolean(resolveDefaultTransport ? resolveDefaultTransport() : defaultTransport),
+    onOpenMenu,
+    preventFocusLoss,
+  );
   const showMenuInCurrentLayout = uploadMenuOpen && !disabled && hasMenu && (!isSplit || Boolean(defaultTransport));
 
   useLayoutEffect(() => {
@@ -1350,26 +1489,18 @@ function ComposerUploadAction({
   if (isSplit) {
     const isDirectDefault = defaultTransport === FILE_RELAY_MODE.DIRECT;
     const isRelayDefault = defaultTransport === FILE_RELAY_MODE.R2;
-    const handleSplitContextMenu = (e: { preventDefault(): void; stopPropagation(): void }) => {
-      if (disabled) return;
-      const activeDefault = resolveDefaultTransport ? resolveDefaultTransport() : defaultTransport;
-      if (!activeDefault) return;
-      e.preventDefault();
-      e.stopPropagation();
-      onOpenMenu();
-    };
     return (
       <div ref={menuRef} class="composer-upload-menu-anchor composer-upload-split">
         <button
           type="button"
-          class={`${buttonClass}${isDirectDefault ? ' composer-upload-trigger has-default-transport' : ''}`}
+          class={`${buttonClass} composer-upload-trigger${isDirectDefault ? ' has-default-transport' : ''}`}
           data-testid="composer-upload-direct-btn"
           data-default-transport={isDirectDefault ? FILE_RELAY_MODE.DIRECT : undefined}
           aria-haspopup={defaultTransport ? 'menu' : undefined}
           aria-expanded={defaultTransport ? showMenuInCurrentLayout : undefined}
-          onPointerDown={preventFocusLoss}
-          onClick={onDirectUpload}
-          onContextMenu={handleSplitContextMenu}
+          onPointerDown={gesture.onPointerDown}
+          onClick={(e) => gesture.handleClick(e, onDirectUpload)}
+          onContextMenu={gesture.onContextMenu}
           disabled={disabled}
           title={uploading ? uploadingText : directLabel}
           aria-label={uploading ? uploadingText : directLabel}
@@ -1381,14 +1512,14 @@ function ComposerUploadAction({
         </button>
         <button
           type="button"
-          class={`${buttonClass}${isRelayDefault ? ' composer-upload-trigger has-default-transport' : ''}`}
+          class={`${buttonClass} composer-upload-trigger${isRelayDefault ? ' has-default-transport' : ''}`}
           data-testid="composer-r2-upload-btn"
           data-default-transport={isRelayDefault ? FILE_RELAY_MODE.R2 : undefined}
           aria-haspopup={defaultTransport ? 'menu' : undefined}
           aria-expanded={defaultTransport ? showMenuInCurrentLayout : undefined}
-          onPointerDown={preventFocusLoss}
-          onClick={onRelayUpload}
-          onContextMenu={handleSplitContextMenu}
+          onPointerDown={gesture.onPointerDown}
+          onClick={(e) => gesture.handleClick(e, onRelayUpload)}
+          onContextMenu={gesture.onContextMenu}
           disabled={disabled}
           title={uploading ? uploadingText : relayLabel}
           aria-label={uploading ? uploadingText : relayLabel}
@@ -1434,8 +1565,8 @@ function ComposerUploadAction({
         data-default-transport={defaultTransport ?? undefined}
         aria-haspopup="menu"
         aria-expanded={uploadMenuOpen}
-        onPointerDown={preventFocusLoss}
-        onClick={() => {
+        onPointerDown={gesture.onPointerDown}
+        onClick={(e) => gesture.handleClick(e, () => {
           if (hasAndroidMediaMenu) {
             onToggleMenu();
             return;
@@ -1450,13 +1581,8 @@ function ComposerUploadAction({
             return;
           }
           onToggleMenu();
-        }}
-        onContextMenu={(e) => {
-          if (disabled) return;
-          e.preventDefault();
-          e.stopPropagation();
-          onOpenMenu();
-        }}
+        })}
+        onContextMenu={gesture.onContextMenu}
         disabled={disabled}
         title={resolvedMenuTitle}
         aria-label={resolvedMenuTitle}
@@ -12119,6 +12245,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     closeUploadMenu();
     galleryInputRef.current?.click();
   };
+  const handleDirectUploadInputChange = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    void handleFileUpload(input.files);
+    input.value = '';
+  };
   const handleAndroidUploadInputChange = (e: Event) => {
     const input = e.target as HTMLInputElement;
     const preferRelay = resolveLiveDefaultUploadTransport() === FILE_RELAY_MODE.R2;
@@ -12152,10 +12283,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ? t('upload.upload_menu_with_default', { mode: defaultUploadModeLabel })
       : undefined,
     menuRef: uploadMenuRef,
+    scope: currentUploadChoiceScope,
     disabled: uploadDisabled,
     uploading,
     uploadingText: t('upload.uploading'),
-    directLabel: t('upload.upload_file'),
+    directLabel: t(r2RelayAvailable ? 'upload.choice_direct_btn' : 'upload.upload_file'),
     relayLabel: t('r2_relay.upload_btn'),
     menuLabel: r2RelayAvailable ? t('upload.upload_menu') : t('upload.upload_file'),
     preferAlignRight: isMobileLayout || showAndroidMediaPicker,
@@ -15271,11 +15403,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               type="file"
               multiple
               style={{ display: 'none' }}
-              onChange={(e) => {
-                const input = e.target as HTMLInputElement;
-                void handleFileUpload(input.files);
-                input.value = '';
-              }}
+              onChange={handleDirectUploadInputChange}
             />
             {r2RelayAvailable && (
               <input
@@ -15317,7 +15445,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   type="file"
                   multiple
                   style={{ display: 'none' }}
-                  onChange={handleAndroidUploadInputChange}
+                  onChange={handleDirectUploadInputChange}
                 />
               </>
             )}

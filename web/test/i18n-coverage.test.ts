@@ -1452,6 +1452,18 @@ describe('generic i18n coverage guard', () => {
       expect(String(readPath(messages, 'upload.choice_direct_btn')), `${locale}:upload.choice_direct_btn`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'upload.choice_remember_label')), `${locale}:upload.choice_remember_label`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'upload.choice_remember_hint')), `${locale}:upload.choice_remember_hint`).not.toMatch(/\bR2\b/i);
+      const longPressWords: Record<string, RegExp> = {
+        en: /long-press/i, es: /mantén pulsado|pulsación larga/i, ja: /長押し/, ko: /길게 눌러/,
+        ru: /удерживайте|долгое нажатие/i, 'zh-CN': /长按/, 'zh-TW': /長按/,
+      };
+      const rightClickWords: Record<string, RegExp> = {
+        en: /right-click/i, es: /clic derecho/i, ja: /右クリック/, ko: /오른쪽 클릭/,
+        ru: /правой кнопкой|правый щелчок/i, 'zh-CN': /右键/, 'zh-TW': /右鍵/,
+      };
+      for (const key of ['upload.choice_remember_hint', 'upload.upload_menu_with_default']) {
+        expect(String(readPath(messages, key)), `${locale}:${key}`).toMatch(longPressWords[locale]);
+        expect(String(readPath(messages, key)), `${locale}:${key}`).toMatch(rightClickWords[locale]);
+      }
       expect(String(readPath(messages, 'upload.default_active_menu')), `${locale}:upload.default_active_menu`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'upload.upload_menu_with_default')), `${locale}:upload.upload_menu_with_default`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'upload.default_active_menu'))).toContain('{{mode}}');

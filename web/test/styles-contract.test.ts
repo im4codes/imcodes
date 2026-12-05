@@ -2491,6 +2491,11 @@ describe('styles.css regression contracts', () => {
   });
 
   it('positions the unified + upload menu rightward on desktop, leftward/downward on mobile, with clip-aware modifier overrides', () => {
+    const triggerRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-trigger\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(triggerRule).toMatch(/-webkit-touch-callout:\s*none/);
+    expect(triggerRule).toMatch(/-webkit-user-select:\s*none/);
+    expect(triggerRule).toMatch(/(?:^|[;{]\s*)user-select:\s*none/);
+
     const anchorRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-menu-anchor\s*\{[^}]*\}/)?.[0] ?? '';
     expect(anchorRule).toMatch(/position:\s*relative/);
     expect(anchorRule).toMatch(/display:\s*inline-flex/);
