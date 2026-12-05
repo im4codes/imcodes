@@ -45,6 +45,7 @@ import { createMemoryMcpServerFromEnv } from '../../src/daemon/memory-mcp-server
 import {
   bindProcessSharedMachineActivity,
   bindSdkTurnOriginsAuthority,
+  cleanupSessionSharedMachineAuthorityOnRemoval,
   clearProcessSharedMachineAuthoritiesForTests,
   markTreeSessionIdle,
   releaseProcessSharedMachineAuthority,
@@ -1021,10 +1022,11 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
     expect(obsBefore.some((o) => o.projectionId === firstProjId && o.state === 'active')).toBe(true);
     expect(getReplicationState(sharedNs)?.pendingProjectionIds ?? []).toEqual([]);
 
-    // Now clear turn authority (idle session -> server rejects with 403 shared_host_daemon_authority_required).
+    // Now explicitly revoke owner tree authority via session removal cleanup while keeping an idle session
+    // record so `postRpc` reaches the shared host without turn authority (`403 shared_host_daemon_authority_required`).
     releaseProcessSharedMachineAuthority(BRAIN_SESSION, { forceSettle: true });
+    cleanupSessionSharedMachineAuthorityOnRemoval(BRAIN_SESSION);
     upsertSession({ ...ownerSession, state: 'idle' });
-    markTreeSessionIdle(BRAIN_SESSION);
 
     // Retry with IDENTICAL content: must fail closed and NEVER delete/corrupt `firstProjId` locally or remotely!
     const retryRejected = await postRpc(ownerSession, {
