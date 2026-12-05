@@ -389,6 +389,22 @@ export interface EnterpriseHostDeps {
   normalizeCanonicalRepoId?: (raw: string) => string | null;
 }
 
+/**
+ * An unclaimed WebSocket upgrade. The plugin owns authentication and policy
+ * checks before settlement. The signal bounds the pending upgrade only;
+ * an accepted connection's subsequent lifetime belongs to its handler.
+ * accept/reject return true only for the first settlement attempt.
+ */
+export interface EnterpriseWsUpgradeContext {
+  readonly request: import('node:http').IncomingMessage;
+  readonly url: URL;
+  readonly db: Database;
+  readonly signal: AbortSignal;
+  validateOrigin: (origin: string) => boolean;
+  accept: (onConnection: (ws: import('ws').WebSocket) => void) => boolean;
+  reject: (status: 400 | 401 | 403 | 404 | 429 | 500 | 503) => boolean;
+}
+
 export interface EnterpriseServerPlugin {
   readonly name: string;
   readonly schemaCompat: EnterpriseSchemaCompat;
@@ -537,6 +553,8 @@ export interface EnterpriseServerPlugin {
     enterpriseId: string,
     userId: string,
   ) => Promise<EnterpriseSharedContextRoleResult>;
+  /** Return false for unknown paths; a claimed path must call accept or reject. */
+  handleWsUpgrade?: (ctx: EnterpriseWsUpgradeContext) => Promise<boolean> | boolean;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

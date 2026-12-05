@@ -65,7 +65,7 @@ import { promisify } from 'node:util';
 import { gzip as gzipCallback } from 'node:zlib';
 
 const gzipAsync = promisify(gzipCallback);
-import type { IncomingMessage } from 'node:http';
+import { STATUS_CODES, type IncomingMessage } from 'node:http';
 
 import { createConfiguredSshAliasResolver, loadEnv, isAutoMigrateEnabled, type Env, type EnvConfig } from './env.js';
 import { createDatabase, type Database } from './db/client.js';
@@ -216,7 +216,7 @@ import {
   isEnterpriseDrainRequested,
   loadEnterpriseServerPlugin,
 } from './enterprise-host.js';
-import type { EnterpriseHostDeps } from './enterprise-contract.js';
+import type { EnterpriseHostDeps, EnterpriseWsUpgradeContext } from './enterprise-contract.js';
 import { parseAndNormalizeCanonicalRepoId } from '../../shared/canonical-repo.js';
 
 export function buildEnterpriseHostDeps(options: {
@@ -1175,8 +1175,116 @@ async function authenticateUserWsTicketUpgrade(
   };
 }
 
+const ENTERPRISE_WS_UPGRADE_TIMEOUT_MS = 5_000;
+
+/** Bound plugin-owned authorization without handing over the raw upgrade. */
+async function handleEnterpriseWsUpgrade(
+  req: IncomingMessage,
+  socket: import('node:stream').Duplex,
+  head: Buffer,
+  url: URL,
+  env: Env,
+  wss: WebSocketServer,
+  hook: (ctx: EnterpriseWsUpgradeContext) => Promise<boolean> | boolean,
+  pending: Set<() => void>,
+): Promise<void> {
+  const controller = new AbortController();
+  let settled = false;
+  let finish!: () => void;
+  const completion = new Promise<void>((resolve) => { finish = resolve; });
+  const settle = (): boolean => {
+    if (settled || controller.signal.aborted || socket.destroyed || socket.writableEnded || socket.readableEnded) return false;
+    settled = true;
+    finish();
+    return true;
+  };
+  const disconnect = () => {
+    if (settled) return;
+    settled = true;
+    controller.abort();
+    socket.destroy();
+    finish();
+  };
+  const reject: EnterpriseWsUpgradeContext['reject'] = (status) => {
+    if (!settle()) return false;
+    // Flush the response before destroying the socket, including on a
+    // backpressured connection. Keep an error handler through that flush.
+    socket.once('error', () => socket.destroy());
+    try {
+      socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy());
+    } catch {
+      socket.destroy();
+    }
+    controller.abort();
+    return true;
+  };
+  const failClosed = () => {
+    if (settled) return;
+    if (!reject(503)) disconnect();
+  };
+  const accept: EnterpriseWsUpgradeContext['accept'] = (onConnection) => {
+    if (!settle()) return false;
+    try {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        try {
+          onConnection(ws);
+        } catch {
+          ws.once('error', () => ws.terminate());
+          try { ws.close(1011); } catch { ws.terminate(); }
+        }
+      });
+    } catch {
+      socket.destroy();
+      controller.abort();
+    }
+    return true;
+  };
+
+  socket.once('close', disconnect);
+  socket.once('error', disconnect);
+  socket.once('end', disconnect);
+  pending.add(disconnect);
+  const timer = setTimeout(failClosed, ENTERPRISE_WS_UPGRADE_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    if (socket.destroyed || socket.writableEnded || socket.readableEnded) {
+      disconnect();
+      return;
+    }
+    // A plugin may settle before its promise completes, or never complete it.
+    // Race settlement as well as hook completion so listeners and the deadline
+    // are released promptly. Observe later hook rejections without retrying.
+    const handling = Promise.resolve().then(() => controller.signal.aborted ? false : hook({
+      request: req,
+      url,
+      db: env.DB,
+      signal: controller.signal,
+      validateOrigin: (origin) => validateOrigin(origin, env),
+      accept,
+      reject,
+    })).then((claimed) => {
+      if (settled) return;
+      if (claimed) failClosed();
+      else disconnect();
+    }, failClosed);
+    await Promise.race([handling, completion]);
+  } finally {
+    clearTimeout(timer);
+    pending.delete(disconnect);
+    socket.off('close', disconnect);
+    socket.off('error', disconnect);
+    socket.off('end', disconnect);
+  }
+}
+
 export function setupWebSocketUpgrade(server: import('node:http').Server, env: Env) {
   const wss = createServerWebSocketServer();
+  const pendingEnterpriseUpgrades = new Set<() => void>();
+  let extensionUpgradesClosed = false;
+  wss.once('close', () => {
+    extensionUpgradesClosed = true;
+    for (const disconnect of pendingEnterpriseUpgrades) disconnect();
+  });
   // Compile trust function once — same proxy-addr library used by HTTP middleware
   const wsTrust = proxyAddr.compile(
     env.TRUSTED_PROXIES
@@ -1261,7 +1369,18 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
     const remoteDesktopServerId = url.pathname === REMOTE_DESKTOP_SIGNALING_PATH
       ? url.searchParams.get(REMOTE_DESKTOP_SERVER_ID_QUERY)
       : null;
-    if (!match && !remoteDesktopServerId) { socket.destroy(); return; }
+    if (!match && !remoteDesktopServerId) {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      const hook = plugin?.handleWsUpgrade;
+      // The reserved path stays owned by its built-in handler even when the
+      // required routing query parameter is absent.
+      if (url.pathname === REMOTE_DESKTOP_SIGNALING_PATH || typeof hook !== 'function' || extensionUpgradesClosed) {
+        socket.destroy();
+        return;
+      }
+      await handleEnterpriseWsUpgrade(req, socket, head, url, env, wss, hook.bind(plugin), pendingEnterpriseUpgrades);
+      return;
+    }
 
     const serverId = remoteDesktopServerId ?? match![1]!;
     const hasBrowserTicket = url.searchParams.has('ticket');
