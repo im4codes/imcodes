@@ -288,7 +288,7 @@ describe.skipIf(process.platform !== 'darwin')('macOS native peer verifier bridg
   it('leaves the verified socket non-blocking, so a worker that is not reading cannot freeze the node', async () => {
     // Handing a socket to a child as stdio leaves the shared open file in
     // blocking mode; the node's next write to a worker that was not reading
-    // then blocked its event loop until the watchdog killed it (workstation.example.com,
+    // then blocked its event loop until the watchdog killed it (pro.example.com,
     // on every connect). Run in a child so a regression fails, not hangs.
     const root = await mkdtemp(join(tmpdir(), 'imcodes-peer-verifier-'));
     tempRoots.push(root);

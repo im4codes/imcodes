@@ -53,20 +53,37 @@ export function buildWindowsUpgradeRunnerVbs(input: {
   nodeExe: string;
   runnerPath: string;
   args: readonly string[];
+  resultFile?: string;
 }): string {
-  const { nodeExe, runnerPath, args } = input;
+  const { nodeExe, runnerPath, args, resultFile } = input;
   // Each command-line token wraps in `""..""`: opens a string, embeds
   // a literal `"`, then the token, then closes with another literal `"`.
   // The OUTER `"` of the WshShell.Run argument is the literal pair we
   // generate at join time.
   const tokens = [nodeExe, runnerPath, ...args].map((s) => `""${s}""`);
   const cmdLine = tokens.join(' ');
-  return [
+  const lines = [
     'On Error Resume Next',
     'Set WshShell = CreateObject("WScript.Shell")',
+    'If Err.Number = 0 Then',
     `WshShell.Run "${cmdLine}", 0, False`,
-    '',
-  ].join('\r\n');
+    'End If',
+    'If Err.Number <> 0 Then',
+  ];
+  if (resultFile) {
+    const escapedResultFile = resultFile.replaceAll('"', '""');
+    lines.push(
+      'Err.Clear',
+      'Set Fso = CreateObject("Scripting.FileSystemObject")',
+      `Set OutFile = Fso.CreateTextFile("${escapedResultFile}", True, False)`,
+      'If Err.Number = 0 Then',
+      'OutFile.WriteLine "{""status"":""failed"",""error"":""vbs_launch_failed""}"',
+      'OutFile.Close',
+      'End If',
+    );
+  }
+  lines.push('WScript.Quit 1', 'End If', '');
+  return lines.join('\r\n');
 }
 
 /** Resolve the absolute path to the bundled JS upgrade runner.
@@ -135,7 +152,7 @@ export function launchWindowsUpgrade(input: {
   fallbackPkgSpec?: string;
   /** Optional unpacked size estimate in bytes when installing a local tarball (avoids `npm view`). */
   expectedBytes?: number;
-}): { runnerCopy: string } {
+}): { runnerCopy: string; resultFile: string; wscriptChild: ReturnType<typeof spawn> } {
   const nodeExe = input.nodeBin?.trim() || process.execPath;
   const npmBin = join(dirname(nodeExe), 'npm.cmd');
   const trimmedPrefix = input.npmPrefix?.trim() || '';
@@ -162,12 +179,15 @@ export function launchWindowsUpgrade(input: {
         : '',
     );
   }
+  const resultFile = join(input.scriptDir, 'upgrade-result.json');
   writeFileSync(upgradeVbsPath, encodeVbsAsUtf16(buildWindowsUpgradeRunnerVbs({
     nodeExe,
     runnerPath: runnerCopy,
     args: runnerArgs,
+    resultFile,
   })));
 
-  spawn('wscript', [upgradeVbsPath], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-  return { runnerCopy };
+  const wscriptChild = spawn('wscript', [upgradeVbsPath], { detached: true, stdio: 'ignore', windowsHide: true });
+  wscriptChild.unref();
+  return { runnerCopy, resultFile, wscriptChild };
 }

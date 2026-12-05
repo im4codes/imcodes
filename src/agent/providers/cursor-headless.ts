@@ -33,10 +33,13 @@ import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import logger from '../../util/logger.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import {
+  hasPendingCursorStagedUpdate,
   normalizeTransportCwd,
-  resolveBinaryWithWindowsFallbacks,
-  resolveExecutableForSpawn,
+  resolveCursorLaunchPlan,
+  resolveCursorPathForSdk,
+  type ResolvedExecutable,
 } from '../transport-paths.js';
 import {
   parseCursorStreamLine,
@@ -66,7 +69,7 @@ const MIN_CURSOR_VERSION = { major: 1, minor: 0, patch: 0 };
 // builds report a human label such as "Claude Sonnet 5 300K Medium No
 // Thinking" there.  Passing that label back to `--model` makes the next turn
 // fail with "Cannot use this model".
-const CURSOR_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CURSOR_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]*$/;
 
 export interface CursorHeadlessRuntimeHooks {
   loadChildProcess(): Promise<typeof import('node:child_process')>;
@@ -186,16 +189,39 @@ export class CursorHeadlessProvider implements TransportProvider {
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
 
   async connect(config: ProviderConfig): Promise<void> {
-    const resolved = resolveExecutableForSpawn(this.resolveBinaryPath(config));
+    const binaryPath = this.resolveBinaryPath(config);
+    const plan = resolveCursorLaunchPlan(binaryPath);
+    const initialDirect = plan.direct;
+    const versionRunner = plan.promoteStep ?? initialDirect;
+    if (!versionRunner) {
+      throw this.makeError(
+        PROVIDER_ERROR_CODES.CONFIG_ERROR,
+        'Cursor has no active executable entrypoint',
+        false,
+      );
+    }
     let versionOutput = '';
     try {
-      const versionProbe = await this.runExecFile(resolved.executable, [...resolved.prependArgs, '--version'], {
+      const versionProbe = await this.runExecFile(versionRunner.executable, [...versionRunner.prependArgs, '--version'], {
         windowsHide: true,
         timeout: CONNECT_PROBE_TIMEOUT_MS,
       });
       versionOutput = `${versionProbe.stdout}\n${versionProbe.stderr}`.trim();
     } catch (err) {
-      throw this.normalizeConnectError(err, 'Cursor binary not found or not executable');
+      if (plan.promoteStep && initialDirect) {
+        logger.debug({ err }, 'Cursor staged launcher --version promote failed during connect; retrying with active entrypoint');
+        try {
+          const fallbackProbe = await this.runExecFile(initialDirect.executable, [...initialDirect.prependArgs, '--version'], {
+            windowsHide: true,
+            timeout: CONNECT_PROBE_TIMEOUT_MS,
+          });
+          versionOutput = `${fallbackProbe.stdout}\n${fallbackProbe.stderr}`.trim();
+        } catch (fallbackErr) {
+          throw this.normalizeConnectError(fallbackErr, 'Cursor binary not found or not executable');
+        }
+      } else {
+        throw this.normalizeConnectError(err, 'Cursor binary not found or not executable');
+      }
     }
     const parsedVersion = this.parseCursorVersion(versionOutput);
     if (!parsedVersion) {
@@ -215,6 +241,16 @@ export class CursorHeadlessProvider implements TransportProvider {
           actualVersion: parsedVersion.raw,
           minimumVersion: `${MIN_CURSOR_VERSION.major}.${MIN_CURSOR_VERSION.minor}.${MIN_CURSOR_VERSION.patch}`,
         },
+      );
+    }
+    const resolved = plan.promoteStep
+      ? resolveCursorLaunchPlan(binaryPath).direct
+      : initialDirect;
+    if (!resolved) {
+      throw this.makeError(
+        PROVIDER_ERROR_CODES.CONFIG_ERROR,
+        'Cursor staged update did not activate an executable entrypoint; no active non-.new version is available',
+        false,
       );
     }
     try {
@@ -465,11 +501,13 @@ export class CursorHeadlessProvider implements TransportProvider {
     state.lastStatusSignature = null;
 
     const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
-    const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
-    const includeSessionSystemText = !!sessionSystemText && state.sessionSystemTextInjected !== sessionSystemText;
-    const prompt = this.composePrompt(payload, includeSessionSystemText);
-    const resolved = resolveExecutableForSpawn(this.resolveBinaryPath(this.config));
+    const resolved = await this.resolveDirectExecutableWithStagedPromote();
     const resumeId = await this.ensureResumeId(state, resolved);
+    const { spawn } = await cursorHeadlessRuntimeHooks.loadChildProcess();
+    const outboundPayload = rematerializeOutboundPayload(payload);
+    const sessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+    const includeSessionSystemText = !!sessionSystemText && state.sessionSystemTextInjected !== sessionSystemText;
+    const prompt = this.composePrompt(outboundPayload, includeSessionSystemText);
     const args = [
       ...resolved.prependArgs,
       '-p',
@@ -479,12 +517,14 @@ export class CursorHeadlessProvider implements TransportProvider {
       'stream-json',
       '--stream-partial-output',
       '--approve-mcps',
+      '--workspace',
+      state.cwd,
       '--resume',
       resumeId,
       ...(state.model ? ['--model', state.model] : []),
+      '--',
       prompt,
     ];
-    const { spawn } = await cursorHeadlessRuntimeHooks.loadChildProcess();
     const child = spawn(resolved.executable, args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
@@ -575,6 +615,16 @@ export class CursorHeadlessProvider implements TransportProvider {
         return;
       }
 
+      if (event.kind === 'thinking.delta') {
+        statusCleared = false;
+        this.emitStatus(sessionKey, 'thinking', 'Thinking…');
+        return;
+      }
+
+      if (event.kind === 'thinking.completed') {
+        return;
+      }
+
       if (event.kind === 'assistant.delta') {
         // Adopt a new message id and reset the accumulator BEFORE accumulating,
         // so a new message's deltas start clean and emit under the right id.
@@ -623,10 +673,11 @@ export class CursorHeadlessProvider implements TransportProvider {
       }
 
       if (event.kind === 'tool.completed') {
+        statusCleared = false;
         emitTool({
           id: event.id,
           name: event.name,
-          status: 'complete',
+          status: event.isError ? 'error' : 'complete',
           ...(event.input !== undefined ? { input: event.input } : {}),
           ...(event.output !== undefined ? { output: stringifyUnknown(event.output) } : {}),
           detail: {
@@ -765,17 +816,36 @@ export class CursorHeadlessProvider implements TransportProvider {
   private resolveBinaryPath(config: ProviderConfig | null): string {
     const explicit = isTruthyString(config?.binaryPath) ? config.binaryPath.trim() : undefined;
     if (explicit) return explicit;
-    if (process.platform === 'win32') {
-      const localAppData = process.env.LOCALAPPDATA;
-      const windowsCandidates = localAppData
-        ? [
-            path.join(localAppData, 'cursor-agent', 'cursor-agent.exe'),
-            path.join(localAppData, 'cursor-agent', 'agent.exe'),
-          ]
-        : [];
-      return resolveBinaryWithWindowsFallbacks(CURSOR_BIN, windowsCandidates);
+    return resolveCursorPathForSdk(CURSOR_BIN);
+  }
+
+  private async resolveDirectExecutableWithStagedPromote(): Promise<ResolvedExecutable> {
+    const binaryPath = this.resolveBinaryPath(this.config);
+    let plan = resolveCursorLaunchPlan(binaryPath);
+    let promoteError: unknown = null;
+    if (hasPendingCursorStagedUpdate(plan) && plan.promoteStep) {
+      try {
+        await this.runExecFile(plan.promoteStep.executable, [...plan.promoteStep.prependArgs, '--version'], {
+          windowsHide: true,
+          timeout: CONNECT_PROBE_TIMEOUT_MS,
+          env: {
+            ...process.env,
+            ...toProcessEnv(this.config?.env),
+          },
+        });
+      } catch (err) {
+        promoteError = err;
+        logger.debug({ err }, 'Cursor staged launcher promote check failed; checking for active entrypoint');
+      }
+      plan = resolveCursorLaunchPlan(binaryPath);
     }
-    return CURSOR_BIN;
+    if (plan.direct) {
+      return plan.direct;
+    }
+    const message = promoteError
+      ? `Cursor staged update promotion failed and no active executable is available: ${promoteError instanceof Error ? promoteError.message : String(promoteError)}`
+      : 'Cursor staged update did not activate an executable entrypoint; no active non-.new version is available';
+    throw this.makeError(PROVIDER_ERROR_CODES.CONFIG_ERROR, message, false, promoteError ?? undefined);
   }
 
   private resolveDefaultModel(): string | undefined {
@@ -812,7 +882,7 @@ export class CursorHeadlessProvider implements TransportProvider {
   }
 
   private async createRemoteChat(config: SessionConfig, model?: string): Promise<string> {
-    const resolved = resolveExecutableForSpawn(this.resolveBinaryPath(this.config));
+    const resolved = await this.resolveDirectExecutableWithStagedPromote();
     const { stdout, stderr } = await this.runExecFile(resolved.executable, [...resolved.prependArgs, 'create-chat'], {
       windowsHide: true,
       timeout: CONNECT_PROBE_TIMEOUT_MS,
@@ -935,7 +1005,7 @@ export class CursorHeadlessProvider implements TransportProvider {
   ): Promise<{ stdout: string; stderr: string }> {
     const { execFile } = await cursorHeadlessRuntimeHooks.loadChildProcess();
     return await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-      execFile(executable, args, options, (error, stdout, stderr) => {
+      const child = execFile(executable, args, options, (error, stdout, stderr) => {
         if (error) {
           reject(error);
           return;
@@ -945,12 +1015,13 @@ export class CursorHeadlessProvider implements TransportProvider {
           stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
         });
       });
+      child?.stdin?.end?.();
     });
   }
 
   private normalizeConnectError(err: unknown, fallbackMessage: string): ProviderError {
     const message = err instanceof Error ? err.message : String(err);
-    if (/ENOENT|not found|spawn .*cursor-agent/i.test(message)) {
+    if (/ENOENT|not found|spawn .*(?:cursor-agent|agent)/i.test(message)) {
       return this.makeError(PROVIDER_ERROR_CODES.PROVIDER_NOT_FOUND, `Cursor binary not found: ${message}`, false, err);
     }
     if (/not\s+logged\s+in|sign\s*in|log\s+in|unauth/i.test(message)) {

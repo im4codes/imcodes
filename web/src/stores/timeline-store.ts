@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from 'preact/compat';
 import type { TimelineEvent } from '../../../src/shared/timeline/types.js';
 import { mergeTimelineEvents } from '../../../src/shared/timeline/merge.js';
+import {
+  getTimelineHistoryMeta,
+  isTimelineHistoryCanonicalOrdered,
+  markTimelineHistoryReset,
+} from '../timeline/timeline-history-meta.js';
 
 export interface TimelineStoreSnapshot {
   events: TimelineEvent[];
@@ -30,10 +35,14 @@ function createStore(): TimelineStore {
   };
   const merge = (incoming: readonly TimelineEvent[], maxEvents = 300): boolean => {
     if (incoming.length === 0) return false;
-    const bounded = [...mergeTimelineEvents(snapshot.events, incoming as TimelineEvent[], maxEvents)] as TimelineEvent[];
+    const merged = mergeTimelineEvents(snapshot.events, incoming as TimelineEvent[], maxEvents);
+    const bounded = merged === snapshot.events ? snapshot.events : [...merged];
     const epoch = incoming.reduce((max, event) => Math.max(max, event.epoch), snapshot.epoch);
     const seq = incoming.reduce((max, event) => Math.max(max, event.seq), snapshot.seq);
     if (bounded === snapshot.events && epoch === snapshot.epoch && seq === snapshot.seq) return false;
+    if (bounded !== snapshot.events) {
+      markTimelineHistoryReset(bounded, true);
+    }
     publish({ events: bounded, epoch, seq });
     return true;
   };
@@ -43,16 +52,21 @@ function createStore(): TimelineStore {
     ingest: (event, maxEvents = 300) => merge([event], maxEvents),
     merge,
     replace: (events, epoch = 0, seq = 0, maxEvents = 300) => {
+      const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
       const bounded = events.length > maxEvents ? events.slice(-maxEvents) : events;
+      if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
       const nextEpoch = events.reduce((max, event) => Math.max(max, event.epoch), epoch);
       const nextSeq = events.reduce((max, event) => Math.max(max, event.seq), seq);
       publish({ events: bounded, epoch: nextEpoch, seq: nextSeq });
     },
     remove: (eventId) => {
+      const wasCanonical = isTimelineHistoryCanonicalOrdered(snapshot.events);
       const next = snapshot.events.filter((event) => event.eventId !== eventId);
-      if (next.length !== snapshot.events.length) publish({ ...snapshot, events: next });
+      if (next.length !== snapshot.events.length) {
+        publish({ ...snapshot, events: markTimelineHistoryReset(next, wasCanonical) });
+      }
     },
-    reset: () => publish({ events: [], epoch: 0, seq: 0 }),
+    reset: () => publish({ events: markTimelineHistoryReset([]), epoch: 0, seq: 0 }),
   };
 }
 

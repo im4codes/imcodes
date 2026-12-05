@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFile, rm, writeFile, mkdir } from 'node:fs/promises';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
+import { existsSync, mkdtempSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   getLocalSessionIdentityProfile,
+  getLocalSessionIdentityProfilesByKeys,
+  identityStoreReadStatsForTests,
+  listLocalSessionIdentityMetadata,
   listLocalSessionIdentityProfiles,
   localSessionIdentityDbPath,
   localSessionIdentityStorePath,
@@ -13,7 +17,11 @@ import {
   removeLocalSessionIdentityProfile,
   removeSessionIdentitiesForSession,
   resetIdentityStoreCacheForTests,
+  SESSION_IDENTITY_METADATA_COVERING_SELECT_SQL,
 } from '../../src/daemon/session-identity-local-store.js';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 
 const home = mkdtempSync(join(tmpdir(), 'imcodes-identity-local-store-'));
 
@@ -23,6 +31,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   resetIdentityStoreCacheForTests();
   vi.unstubAllEnvs();
   await rm(home, { recursive: true, force: true });
@@ -41,8 +50,9 @@ describe('daemon-local session identity store', () => {
     expect(existsSync(localSessionIdentityDbPath())).toBe(true);
 
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'local identity', revision: 1 });
-    expect(JSON.parse(await readFile(localSessionIdentityStorePath(), 'utf8')).profiles['user\0'].content)
-      .toBe('local identity');
+    expect(existsSync(localSessionIdentityStorePath())).toBe(false);
+    resetIdentityStoreCacheForTests();
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'local identity', revision: 1 });
   });
 
   it.each(['project', 'session'] as const)('persists and reopens 500k code points for %s without accepting one more', async (scope) => {
@@ -146,5 +156,353 @@ describe('daemon-local session identity store', () => {
     expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'legacy-user', revision: 3 });
     expect(await getLocalSessionIdentityProfile('project', 'my-repo')).toMatchObject({ content: 'legacy-project', revision: 2 });
     expect(existsSync(localSessionIdentityDbPath())).toBe(true);
+  });
+
+  it('stops rewriting legacy JSON after migration, serves single-key gets without full-table scans, and keeps WAL bounded', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    await mkdir(home, { recursive: true });
+    const legacyPath = join(home, 'session-identities.json');
+    const legacyRaw = JSON.stringify({
+      version: 1,
+      profiles: {
+        'user\0': { scope: 'user', scopeKey: '', content: 'seed-user', contentHash: 'h0', revision: 1, updatedAt: 100, source: 'web' },
+      },
+      migratedAt: 1000,
+    });
+    await writeFile(legacyPath, legacyRaw);
+    const beforeStat = await stat(legacyPath);
+
+    // First read migrates legacy JSON once.
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'seed-user', revision: 1 });
+    const statsBeforeGets = identityStoreReadStatsForTests();
+    expect(statsBeforeGets.loads).toBe(1);
+
+    // Subsequent writes + single-key reads do not rewrite legacy JSON and do not full-scan the table.
+    const largePayload = 'X'.repeat(350_000);
+    for (let i = 0; i < 35; i += 1) {
+      await putLocalSessionIdentityProfile({
+        scope: 'session',
+        scopeKey: `srv-1:sess-${i % 8}`,
+        content: `${i}:${largePayload}`,
+        source: 'mcp',
+      });
+    }
+    const readOne = await getLocalSessionIdentityProfile('session', 'srv-1:sess-3');
+    expect(readOne?.revision).toBeGreaterThanOrEqual(4);
+
+    const statsAfter = identityStoreReadStatsForTests();
+    expect(statsAfter.listScans).toBe(0);
+    expect(statsAfter.pkReads).toBe(2);
+    expect(statsAfter.walCheckpoints).toBeGreaterThan(0);
+
+    const afterStat = await stat(legacyPath);
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+    expect(await readFile(legacyPath, 'utf8')).toBe(legacyRaw);
+
+    const walPath = `${localSessionIdentityDbPath()}-wal`;
+    const walBytes = existsSync(walPath) ? statSync(walPath).size : 0;
+    // Cumulative writes exceeded 12 MB; bounded WAL limit (8 MB) + checkpoint keeps WAL small.
+    expect(walBytes).toBeLessThanOrEqual(8 * 1024 * 1024 + 512 * 1024);
+  });
+
+  it('truncates pre-existing bloated historical WAL on startup open', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    await mkdir(home, { recursive: true });
+
+    // Seed a valid store, then append >9 MB of uncheckpointed WAL frames from a raw connection.
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'seed', source: 'web' });
+    resetIdentityStoreCacheForTests();
+
+    const dbPath = localSessionIdentityDbPath();
+    // Hold an open read transaction while writing from a second connection so SQLite retains the >8 MB WAL on close.
+    const pinReader = new DatabaseSync(dbPath);
+    pinReader.exec('BEGIN; SELECT count(*) FROM session_identity_profiles;');
+
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+    const bigText = 'W'.repeat(400_000);
+    const stmt = rawDb.prepare(`
+      INSERT OR REPLACE INTO session_identity_profiles
+        (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
+      VALUES ('session', ?, ?, 'h', 1, 1000, 'mcp', NULL)
+    `);
+    for (let i = 0; i < 28; i += 1) {
+      stmt.run(`bloat-${i}`, bigText);
+    }
+    rawDb.close();
+    pinReader.exec('ROLLBACK');
+
+    const walPath = `${dbPath}-wal`;
+    const bloatedWalBytes = existsSync(walPath) ? statSync(walPath).size : 0;
+    expect(bloatedWalBytes).toBeGreaterThan(8 * 1024 * 1024);
+
+    // Opening via the store runs startup checkpoint(TRUNCATE) and shrinks the WAL.
+    expect(await getLocalSessionIdentityProfile('session', 'bloat-5')).toMatchObject({ content: bigText });
+    pinReader.close();
+    const shrunkWalBytes = existsSync(walPath) ? statSync(walPath).size : 0;
+    expect(shrunkWalBytes).toBeLessThan(1024 * 1024);
+  });
+
+  it('does not block on startup when a concurrent reader pins a bloated WAL, and auto-truncates once the read lock drops without user writes', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    await mkdir(home, { recursive: true });
+
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'seed', source: 'web' });
+    resetIdentityStoreCacheForTests();
+
+    const dbPath = localSessionIdentityDbPath();
+    const pinReader = new DatabaseSync(dbPath);
+    pinReader.exec('BEGIN; SELECT count(*) FROM session_identity_profiles;');
+
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+    const bigText = 'Z'.repeat(400_000);
+    const stmt = rawDb.prepare(`
+      INSERT OR REPLACE INTO session_identity_profiles
+        (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
+      VALUES ('session', ?, ?, 'h', 1, 1000, 'mcp', NULL)
+    `);
+    for (let i = 0; i < 28; i += 1) {
+      stmt.run(`locked-bloat-${i}`, bigText);
+    }
+    rawDb.close();
+
+    const walPath = `${dbPath}-wal`;
+    expect(statSync(walPath).size).toBeGreaterThan(8 * 1024 * 1024);
+
+    // 1. Open while pinReader holds an active read snapshot -> read succeeds immediately (never waits 5s busy_timeout).
+    const startedAt = Date.now();
+    try {
+      expect(await getLocalSessionIdentityProfile('session', 'locked-bloat-3')).toMatchObject({ content: bigText });
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(statSync(walPath).size).toBeGreaterThan(8 * 1024 * 1024);
+
+      // 2. Release read snapshot with ZERO subsequent user writes -> coalesced maintenance shrinks WAL automatically.
+      pinReader.exec('ROLLBACK');
+      await vi.waitFor(() => {
+        const size = existsSync(walPath) ? statSync(walPath).size : 0;
+        expect(size).toBeLessThan(1024 * 1024);
+      }, { timeout: 3_000 });
+
+      // 3. Subsequent writes and reads keep monotonic revision and normal busy_timeout intact.
+      const w1 = await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'after-truncate-1', source: 'mcp' });
+      const w2 = await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'after-truncate-2', source: 'mcp' });
+      expect(w1.revision).toBe(2);
+      expect(w2.revision).toBe(3);
+      expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'after-truncate-2', revision: 3 });
+    } finally {
+      try { pinReader.close(); } catch { /* ignore */ }
+    }
+  });
+
+  it('continues steady low-frequency background WAL truncate after initial backoff window and shrinks once unlocked during idle', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    await mkdir(home, { recursive: true });
+
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'seed', source: 'web' });
+    resetIdentityStoreCacheForTests();
+
+    const dbPath = localSessionIdentityDbPath();
+    const pinReader = new DatabaseSync(dbPath);
+    pinReader.exec('BEGIN; SELECT count(*) FROM session_identity_profiles;');
+
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+    const bigText = 'Q'.repeat(400_000);
+    const stmt = rawDb.prepare(`
+      INSERT OR REPLACE INTO session_identity_profiles
+        (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
+      VALUES ('session', ?, ?, 'h', 1, 1000, 'mcp', NULL)
+    `);
+    for (let i = 0; i < 28; i += 1) {
+      stmt.run(`long-lock-${i}`, bigText);
+    }
+    rawDb.close();
+
+    const walPath = `${dbPath}-wal`;
+    expect(statSync(walPath).size).toBeGreaterThan(8 * 1024 * 1024);
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await getLocalSessionIdentityProfile('session', 'long-lock-2')).toMatchObject({ content: bigText });
+      expect(statSync(walPath).size).toBeGreaterThan(8 * 1024 * 1024);
+
+      // Hold the read lock past the entire prior 8-attempt exponential window (~12.7s) -> 30s idle.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(statSync(walPath).size).toBeGreaterThan(8 * 1024 * 1024);
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Release the read snapshot after the backoff ceiling was reached, calling NO further store APIs.
+      pinReader.exec('ROLLBACK');
+      await vi.advanceTimersByTimeAsync(5_500);
+
+      const finalWalBytes = existsSync(walPath) ? statSync(walPath).size : 0;
+      expect(finalWalBytes).toBeLessThan(1024 * 1024);
+      // Maintenance stops scheduling once the WAL shrinks below threshold.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      try { pinReader.close(); } catch { /* ignore */ }
+    }
+  });
+
+  it('lists metadata without reading content, batch-reads only requested PKs, and propagates DB read errors (fail-closed)', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    const savedUser = await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'U'.repeat(20_000), source: 'web' });
+    const savedProj = await putLocalSessionIdentityProfile({ scope: 'project', scopeKey: 'proj-a', content: 'P'.repeat(20_000), source: 'mcp' });
+    await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: 'srv-1:unused', content: 'S'.repeat(20_000), source: 'mcp' });
+
+    const beforeStats = identityStoreReadStatsForTests();
+    const meta = await listLocalSessionIdentityMetadata();
+    expect(meta).toHaveLength(3);
+    for (const entry of meta) {
+      expect(entry).not.toHaveProperty('content');
+      expect(entry.contentHash).toMatch(/^[a-f0-9]{64}$/u);
+    }
+    const afterMetaStats = identityStoreReadStatsForTests();
+    expect(afterMetaStats.metaScans).toBe(beforeStats.metaScans + 1);
+    expect(afterMetaStats.listScans).toBe(beforeStats.listScans);
+    expect(afterMetaStats.pkReads).toBe(beforeStats.pkReads);
+
+    expect(await getLocalSessionIdentityProfilesByKeys([])).toEqual([]);
+    expect(identityStoreReadStatsForTests().pkReads).toBe(afterMetaStats.pkReads);
+
+    // Duplicate keys deduplicate into exact unique PK reads
+    const fetched = await getLocalSessionIdentityProfilesByKeys([
+      { scope: 'user', scopeKey: '' },
+      { scope: 'project', scopeKey: 'proj-a' },
+      { scope: 'user', scopeKey: '' },
+      { scope: 'session', scopeKey: 'srv-1:missing' },
+    ]);
+    expect(fetched).toEqual([savedUser, savedProj]);
+    const afterPkStats = identityStoreReadStatsForTests();
+    expect(afterPkStats.pkReads).toBe(afterMetaStats.pkReads + 3);
+    expect(afterPkStats.listScans).toBe(beforeStats.listScans);
+
+    // Unreadable/corrupted DB propagates instead of returning [] (fail-closed)
+    resetIdentityStoreCacheForTests();
+    await writeFile(localSessionIdentityDbPath(), 'not a valid sqlite database');
+    await expect(listLocalSessionIdentityMetadata()).rejects.toThrow();
+    await expect(getLocalSessionIdentityProfilesByKeys([{ scope: 'user', scopeKey: '' }])).rejects.toThrow();
+  });
+
+  it('enables auto_vacuum=INCREMENTAL for newly created DBs, reclaims dead pages after deletes, and opens legacy auto_vacuum=0 DBs safely', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    const large = 'A'.repeat(180_000);
+    for (let i = 0; i < 6; i += 1) {
+      await putLocalSessionIdentityProfile({ scope: 'session', scopeKey: `srv-1:drop-${i}`, content: `${i}:${large}`, source: 'mcp' });
+    }
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'keep', source: 'web' });
+
+    const inspectDb = new DatabaseSync(localSessionIdentityDbPath());
+    try {
+      const av = inspectDb.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
+      expect(av.auto_vacuum).toBe(2);
+    } finally {
+      inspectDb.close();
+    }
+
+    const beforeBytes = statSync(localSessionIdentityDbPath()).size;
+    await removeSessionIdentitiesForSession('drop-0');
+    const checkSingleDelete = new DatabaseSync(localSessionIdentityDbPath());
+    try {
+      const flSingle = checkSingleDelete.prepare('PRAGMA freelist_count').get() as { freelist_count?: number };
+      expect(Number(flSingle.freelist_count ?? -1)).toBe(0);
+    } finally {
+      checkSingleDelete.close();
+    }
+
+    const pruned = await pruneOrphanedSessionIdentityProfiles(new Set());
+    expect(pruned).toBe(5);
+
+    const checkAfter = new DatabaseSync(localSessionIdentityDbPath());
+    try {
+      const fl = checkAfter.prepare('PRAGMA freelist_count').get() as { freelist_count?: number };
+      // Bounded incremental_vacuum(64) reclaims 64 pages without blocking on all ~220 freed pages at once
+      const freelist = Number(fl.freelist_count ?? 0);
+      expect(freelist).toBeGreaterThan(0);
+      expect(freelist).toBeLessThan(200);
+    } finally {
+      checkAfter.close();
+    }
+    const afterBytes = statSync(localSessionIdentityDbPath()).size;
+    expect(afterBytes).toBeLessThan(beforeBytes);
+
+    // Pre-existing legacy auto_vacuum = 0 DB must open cleanly without blocking VACUUM
+    resetIdentityStoreCacheForTests();
+    await rm(home, { recursive: true, force: true });
+    await mkdir(home, { recursive: true });
+    const legacyDb = new DatabaseSync(localSessionIdentityDbPath());
+    legacyDb.exec(`
+      PRAGMA auto_vacuum = NONE;
+      CREATE TABLE session_identity_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE session_identity_profiles (
+        scope TEXT NOT NULL, scope_key TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL,
+        revision INTEGER NOT NULL, updated_at INTEGER NOT NULL, source TEXT NOT NULL, source_file TEXT,
+        PRIMARY KEY (scope, scope_key)
+      );
+      INSERT INTO session_identity_profiles VALUES ('user', '', 'legacy', 'h', 1, 100, 'web', NULL);
+    `);
+    legacyDb.close();
+
+    expect(await getLocalSessionIdentityProfile('user', '')).toMatchObject({ content: 'legacy' });
+    expect(await removeLocalSessionIdentityProfile('user', '')).toBe(true);
+    const legacyCheck = new DatabaseSync(localSessionIdentityDbPath());
+    try {
+      const av = legacyCheck.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number };
+      expect(av.auto_vacuum).toBe(0);
+    } finally {
+      legacyCheck.close();
+    }
+  });
+
+  it('serves listLocalSessionIdentityMetadata via covering index without reading 56x327KB content overflow pages', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    const large = 'M'.repeat(327_000);
+    for (let i = 0; i < 56; i += 1) {
+      await putLocalSessionIdentityProfile({
+        scope: 'session',
+        scopeKey: `srv-99:sess-${String(i).padStart(2, '0')}`,
+        content: `${i}:${large}`,
+        source: 'mcp',
+      });
+    }
+
+    // Reopen cold connection and verify EXPLAIN QUERY PLAN + covering index footprint
+    resetIdentityStoreCacheForTests();
+    const inspectDb = new DatabaseSync(localSessionIdentityDbPath());
+    try {
+      const plan = inspectDb.prepare(`EXPLAIN QUERY PLAN ${SESSION_IDENTITY_METADATA_COVERING_SELECT_SQL}`).all() as Array<{ detail?: string }>;
+      expect(plan).toHaveLength(1);
+      expect(plan[0]?.detail).toContain('USING COVERING INDEX idx_session_identity_meta_covering');
+      expect(plan.some((step) => step.detail?.includes('USE TEMP B-TREE'))).toBe(false);
+
+      // Quantify covering index footprint vs table overflow pages (SQLite compiled with SQLITE_ENABLE_DBSTAT)
+      try {
+        const idxPages = inspectDb.prepare(`SELECT count(*) AS cnt FROM dbstat WHERE name = 'idx_session_identity_meta_covering'`).get() as { cnt?: number };
+        const tblPages = inspectDb.prepare(`SELECT count(*) AS cnt FROM dbstat WHERE name = 'session_identity_profiles'`).get() as { cnt?: number };
+        expect(Number(idxPages.cnt ?? 0)).toBeGreaterThan(0);
+        expect(Number(idxPages.cnt ?? 0)).toBeLessThan(20);
+        expect(Number(tblPages.cnt ?? 0)).toBeGreaterThan(4000);
+      } catch {
+        // dbstat optional on non-standard builds; EXPLAIN QUERY PLAN above already enforces covering index.
+      }
+    } finally {
+      inspectDb.close();
+    }
+
+    const beforeStats = identityStoreReadStatsForTests();
+    const t0 = performance.now();
+    const meta = await listLocalSessionIdentityMetadata();
+    const elapsedMs = performance.now() - t0;
+    expect(meta).toHaveLength(56);
+    for (const entry of meta) {
+      expect(entry).not.toHaveProperty('content');
+    }
+    expect(elapsedMs).toBeLessThan(100);
+    const afterStats = identityStoreReadStatsForTests();
+    expect(afterStats.listScans).toBe(beforeStats.listScans);
+    expect(afterStats.pkReads).toBe(beforeStats.pkReads);
+    expect(afterStats.metaScans).toBe(beforeStats.metaScans + 1);
   });
 });

@@ -60,10 +60,17 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // Adding `send_im_message` (host-collision-safe alias of `send_message`) adds
 // one full `send_message` schema (~4.1 KiB authored / ~6 KiB raw with SDK
 // framing on full stdio: 62,614 authored / 70,654 raw bytes measured).
-// Keep tight reviewable headroom above that measured surface.
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 64_500;
-// Raw = authored + the MCP SDK framing (measured 70,654 bytes on full stdio).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 72_500;
+// Adding the 3 on-demand port-forwarding tools (`port_forward_open`,
+// `port_forward_list`, `port_forward_close` + group:port-forwarding) adds
+// ~5.2 KiB authored / ~5.7 KiB raw on full stdio (76,377 raw bytes measured);
+// Adding the 4 on-demand Team P2P discussion tools (`p2p_start`, `p2p_status`,
+// `p2p_list`, `p2p_cancel` + group:p2p) adds ~4.0 KiB raw (80,444 raw bytes
+// measured across all groups including capabilityService); keep tight reviewable
+// headroom above that measured surface while leaving
+// MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES unchanged (on-demand only).
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 72_500;
+// Raw = authored + the MCP SDK framing (80,444 bytes measured across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 82_500;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,
@@ -72,11 +79,12 @@ export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 72_500;
  * The bound is intentionally tight so a new eager schema cannot quietly erase
  * the lazy-loading reduction. Adding `send_im_message` (the host-collision-safe
  * core alias sharing `send_message`'s schema, including required automatic-pool
- * execution identity) raises the measured dynamic bootstrap surface from ~24.7 KiB
- * to 28,564 bytes; keep tight reviewable headroom above that measured size.
+ * execution identity) raised the measured dynamic bootstrap surface to 28,564 bytes,
+ * and adding `pair_create` raises it to 32,543 bytes; keep tight reviewable headroom
+ * above that measured size (well under ~48 KB eager host caps).
  * Full-surface authored/raw dual accounting above remains unchanged.
  */
-export const MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES = 29_500;
+export const MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES = 34_000;
 
 export interface McpSurfaceRemoval {
   /** Dotted path of the containing object, for diagnosis when an assert fails. */

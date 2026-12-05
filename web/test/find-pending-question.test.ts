@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { findTrailingAskQuestion, resolveAskQuestionAnswerMap } from '../src/find-pending-question.js';
+import { AGENT_DELEGATION_SENDER_MARKER } from '@shared/agent-delegation.js';
+import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
+import { CRON_RUN_TIMELINE } from '@shared/cron-types.js';
+import {
+  PRE_ASK_FLUSH_REORDER_WINDOW_MS,
+  findPendingAsyncQuestions,
+  findTrailingAskQuestion,
+  resolveAskQuestionAnswerMap,
+} from '../src/find-pending-question.js';
 
 const ask = (over: Record<string, unknown> = {}) => ({
   type: 'ask.question',
@@ -9,6 +17,68 @@ const text = (streaming = false) => ({ type: 'assistant.text', payload: { text: 
 const user = () => ({ type: 'user.message', payload: { text: 'A' } });
 const usage = () => ({ type: 'usage.update', payload: { inputTokens: 1 } });
 const state = () => ({ type: 'session.state', payload: { state: 'idle' } });
+
+const ciCallback = {
+  type: 'user.message',
+  payload: {
+    text: 'CI failed\n[Callback ID: cb_repo_failed | source: repo]',
+    messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+  },
+};
+
+it('recovers every unresolved async question without treating other user messages as answers', () => {
+  const q1 = { ...ask({ nonBlocking: true, toolUseId: 'q1' }), eventId: 'async-1' };
+  const q2 = { ...ask({ nonBlocking: true, toolUseId: 'q2' }), eventId: 'async-2' };
+  const events = [q1, q2, q2, text(), state(), user()];
+  expect(findTrailingAskQuestion(events)).toBeNull();
+  expect(findPendingAsyncQuestions(events).map(q => q.toolUseId)).toEqual(['q1', 'q2']);
+  expect(resolveAskQuestionAnswerMap(events).size).toBe(0);
+  const answer = { ...user(), payload: { text: 'A', askToolUseId: 'q1' } };
+  expect(findPendingAsyncQuestions([...events, answer]).map(q => q.toolUseId)).toEqual(['q2']);
+  expect(resolveAskQuestionAnswerMap([...events, answer]).get('async-1')).toBe('A');
+});
+
+describe('non-human messages after an ask', () => {
+  const question = { ...ask(), eventId: 'ask-1', ts: 1000 };
+
+  it.each([
+    { kind: 'CI callback', ...ciCallback.payload },
+    { kind: 'agent message', text: 'Agent update', messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT },
+    { kind: 'legacy delegation', text: `${AGENT_DELEGATION_SENDER_MARKER}\nMessage from IM.codes session: deck_sub_agent (label: Agent)\n\nUpdate` },
+    { kind: 'legacy supervision', text: 'Supervision heartbeat', automation: true },
+    { kind: 'legacy cron', text: 'Scheduled prompt', [CRON_RUN_TIMELINE.PAYLOAD_KEY]: { scheduleId: 's1' } },
+    { kind: 'legacy P2P', text: 'Peer discussion', p2pRunId: 'run_1' },
+  ])('ignores a $kind as a reply or a pending-question boundary', ({ kind: _kind, ...payload }) => {
+    const events = [question, { type: 'user.message', payload }];
+    expect(findTrailingAskQuestion(events)?.eventId).toBe(question.eventId);
+    expect(resolveAskQuestionAnswerMap(events).has(question.eventId)).toBe(false);
+  });
+
+  it('recognizes a genuine human fallback answer after a CI callback', () => {
+    const events = [question, ciCallback, user()];
+    expect(findTrailingAskQuestion(events)).toBeNull();
+    expect(resolveAskQuestionAnswerMap(events).get(question.eventId)).toBe('A');
+  });
+
+  it('requires human origin even when a message names the question explicitly', () => {
+    const callbackWithId = { ...ciCallback, payload: { ...ciCallback.payload, askToolUseId: 't1' } };
+    const events = [question, callbackWithId];
+    expect(resolveAskQuestionAnswerMap(events).has(question.eventId)).toBe(false);
+    const humanAnswer = {
+      ...user(),
+      payload: { text: 'A', askToolUseId: 't1', messageOrigin: CHAT_MESSAGE_ORIGINS.USER },
+    };
+    expect(resolveAskQuestionAnswerMap([...events, humanAnswer]).get(question.eventId)).toBe('A');
+  });
+
+  it('still closes the question unanswered when the assistant continues after a CI callback', () => {
+    const flushed = { ...text(), ts: question.ts + PRE_ASK_FLUSH_REORDER_WINDOW_MS };
+    expect(findTrailingAskQuestion([question, ciCallback, flushed])?.eventId).toBe(question.eventId);
+    const events = [question, ciCallback, { ...flushed, ts: flushed.ts + 1 }];
+    expect(findTrailingAskQuestion(events)).toBeNull();
+    expect(resolveAskQuestionAnswerMap(events).has(question.eventId)).toBe(false);
+  });
+});
 
 describe('findTrailingAskQuestion', () => {
   it('returns the question when it is the trailing visible event', () => {
@@ -71,6 +141,7 @@ describe('findTrailingAskQuestion', () => {
     ]);
     expect(q).toEqual({
       toolUseId: 'tc-99',
+      eventId: 'ev-call-1',
       questions: [{ question: 'Proceed?', multiSelect: true, options: [{ label: 'Yes' }, { label: 'No' }] }],
     });
   });
@@ -106,6 +177,7 @@ describe('findTrailingAskQuestion', () => {
     };
     expect(findTrailingAskQuestion([user(), runCall])).toEqual({
       toolUseId: 'tc-run-1',
+      eventId: 'ev-run-1',
       questions: [{ question: 'Proceed?', multiSelect: false, options: [{ label: 'Yes' }, { label: 'No' }] }],
     });
 
@@ -119,6 +191,7 @@ describe('findTrailingAskQuestion', () => {
     };
     expect(findTrailingAskQuestion([inlineCall])).toEqual({
       toolUseId: 'tc-run-inline',
+      eventId: 'ev-run-inline',
       questions: [{ question: 'Pick inline?', multiSelect: false, options: [{ label: 'A' }, { label: 'B' }] }],
     });
 
@@ -147,6 +220,22 @@ describe('findTrailingAskQuestion', () => {
       waitMs: 5000,
     });
     expect(findTrailingAskQuestion([ask(), { type: 'tool.result', payload: { toolCallId: 't1', output: 'A' } }])).toBeNull();
+  });
+
+  it('preserves eventId when canonical ask.question carries empty toolUseId', () => {
+    const q = findTrailingAskQuestion([{
+      eventId: 'evt-empty-1',
+      type: 'ask.question',
+      payload: {
+        toolUseId: '',
+        questions: [{ question: 'No call id?', options: ['A', 'B'] }],
+      },
+    }]);
+    expect(q).toEqual({
+      toolUseId: '',
+      eventId: 'evt-empty-1',
+      questions: [{ question: 'No call id?', options: [{ label: 'A' }, { label: 'B' }] }],
+    });
   });
 
   it('tolerates legacy daemon pre-ask assistant.text flushed within 2000ms after ask.question (and raw ask_question tool.call)', () => {

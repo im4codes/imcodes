@@ -188,13 +188,13 @@ const MULTILINGUAL_TEMPLATE_MARKERS: readonly RegExp[] = [
   /전체 OpenSpec 워크플로/, // ko
 
   // ── p2p.post_summary_execute_prompt ───────────────────────────────────
-  /\bThe P2P discussion is complete\b/i, // en
-  /P2P 讨论已经完成/, // zh-CN
-  /P2P 討論已完成/, // zh-TW
-  /\bLa discusión P2P ha terminado\b/i, // es
-  /P2P-обсуждение завершено/i, // ru
-  /P2P議論は完了しました/, // ja
-  /P2P 토론이 완료되었습니다/, // ko
+  /\bThe (?:P2P|Team) discussion is complete\b/i, // en
+  /(?:P2P|团队) 讨论已经完成/, // zh-CN
+  /(?:P2P|團隊) 討論已完成/, // zh-TW
+  /\bLa discusión (?:P2P|Team) ha terminado\b/i, // es
+  /(?:P2P|Team)-обсуждение завершено/i, // ru
+  /(?:P2P|Team)議論は完了しました/, // ja
+  /(?:P2P|Team) 토론이 완료되었습니다/, // ko
 
   // ── p2p.final_original_request_reminder ───────────────────────────────
   /\bAfter synthesizing the discussion\b/i, // en

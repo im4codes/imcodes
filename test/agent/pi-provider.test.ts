@@ -22,6 +22,8 @@ vi.mock('../../src/util/kill-process-tree.js', () => ({
 }));
 
 import { PiProvider } from '../../src/agent/providers/pi.js';
+import { onConfirmedProviderStop } from '../../src/agent/provider-stop-confirmation.js';
+import { dispatchSharedContextSend } from '../../src/agent/transport-runtime-assembly.js';
 import {
   PI_SUPPORTED_PACKAGE,
   buildPiRpcArgs,
@@ -30,6 +32,7 @@ import {
   resolvePiExtensionEntry,
 } from '../../src/agent/providers/pi/runtime.js';
 import {
+  PI_ASSISTANT_EVENT,
   PI_MCP_CONFIG_ENV,
   PI_PROVIDER_API_KEY_ENV,
   PI_RPC_COMMAND,
@@ -401,8 +404,8 @@ describe('PiProvider', () => {
     }
   });
 
-  it('targets Pi 1.6.0, dynamically lists/caches models, hot-switches idle models, and clamps unsupported thinking levels', async () => {
-    expect(PI_SUPPORTED_PACKAGE).toBe('@earendil-works/pi-coding-agent@1.6.0');
+  it('targets Pi 1.7.0, dynamically lists/caches models, hot-switches idle models, and clamps unsupported thinking levels', async () => {
+    expect(PI_SUPPORTED_PACKAGE).toBe('@earendil-works/pi-coding-agent@1.7.0');
     expect(await provider.listModels()).toEqual({ models: [] });
 
     let availableModels = [
@@ -733,5 +736,768 @@ describe('PiProvider', () => {
     expect(clearIdx).toBeGreaterThan(-1);
     expect(abortIdx).toBeGreaterThan(clearIdx);
     expect(errors).toHaveLength(0);
+  });
+
+  it('populates contextWindow from get_state/set_model for Pi 1.7.0 exact usage and handles threshold compaction', async () => {
+    const usageUpdates: Array<{ usage?: Record<string, unknown>; model?: string }> = [];
+    const statuses: ProviderStatusUpdate[] = [];
+    provider.onUsage((_id, u) => usageUpdates.push(u as { usage?: Record<string, unknown>; model?: string }));
+    provider.onStatus((_id, s) => statuses.push(s));
+
+    child.onCommand = (cmd) => {
+      if (cmd.type === PI_RPC_COMMAND.GET_STATE) {
+        return {
+          success: true,
+          data: {
+            sessionId: 'pi-170-session',
+            model: { id: 'claude-sonnet-4', provider: 'anthropic', contextWindow: 200_000 },
+            thinkingLevel: 'medium',
+          },
+        };
+      }
+      if (cmd.type === PI_RPC_COMMAND.SET_MODEL) {
+        return {
+          success: true,
+          data: { id: 'gpt-6.2', provider: 'openai', contextWindow: 400_000 },
+        };
+      }
+      return undefined;
+    };
+
+    const sessionId = await start();
+    await provider.send(sessionId, {
+      userMessage: 'usage check',
+      assembledMessage: 'usage check',
+      sessionSystemText: 'SYS_CONTRACT_170',
+      turnSystemText: undefined,
+      systemText: 'SYS_CONTRACT_170',
+      messagePreamble: undefined,
+      context: {
+        sessionSystemText: 'SYS_CONTRACT_170',
+        turnSystemText: undefined,
+        systemText: 'SYS_CONTRACT_170',
+        messagePreamble: undefined,
+        requiredAuthoredContext: [],
+        advisoryAuthoredContext: [],
+        appliedDocumentVersionIds: [],
+        diagnostics: [],
+      },
+      authority: { namespace: { scope: 'personal', projectId: 'p1' }, authoritySource: 'none', freshness: 'missing', fallbackAllowed: true, retryScheduled: false, providerPolicyOutcome: 'allowed', diagnostics: [] },
+      supportClass: 'degraded-message-side-context-mapping',
+      diagnostics: [],
+    });
+
+    // Streaming message_update picks up contextWindow learned from get_state without listModels()
+    child.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_UPDATE,
+      usage: {
+        input: 1200,
+        output: 45,
+        cacheRead: 300,
+        cacheWrite: 150,
+        cacheWrite1h: 50,
+        reasoning: 10,
+        totalTokens: 1695,
+      },
+      assistantMessageEvent: { type: PI_ASSISTANT_EVENT.TEXT_DELTA, contentIndex: 0, delta: 'Hi' },
+    });
+    expect(usageUpdates.at(-1)).toMatchObject({
+      model: 'claude-sonnet-4',
+      usage: {
+        input_tokens: 1200,
+        output_tokens: 45,
+        cache_read_input_tokens: 300,
+        cache_creation_input_tokens: 150,
+        model_context_window: 200_000,
+      },
+    });
+
+    // Threshold auto-compaction updates status cleanly during active turn and clears injected contract
+    child.emitFrame({ type: PI_RPC_FRAME.COMPACTION_START, reason: 'threshold' });
+    expect(statuses.at(-1)).toEqual({ status: 'working', label: 'Compacting...' });
+    child.emitFrame({
+      type: PI_RPC_FRAME.COMPACTION_END,
+      reason: 'threshold',
+      result: {
+        summary: 'auto compacted',
+        firstKeptEntryId: 'entry-99',
+        tokensBefore: 160_000,
+        estimatedTokensAfter: 24_000,
+      },
+      aborted: false,
+      willRetry: false,
+    });
+    expect(statuses.at(-1)).toEqual({ status: 'working', label: null });
+
+    child.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+
+    // Switching model while idle records the new model's contextWindow from SET_MODEL response
+    provider.setSessionAgentId(sessionId, 'openai/gpt-6.2');
+    await flush();
+
+    await provider.send(sessionId, {
+      userMessage: 'after auto-compact',
+      assembledMessage: 'after auto-compact',
+      sessionSystemText: 'SYS_CONTRACT_170',
+      turnSystemText: undefined,
+      systemText: 'SYS_CONTRACT_170',
+      messagePreamble: undefined,
+      context: {
+        sessionSystemText: 'SYS_CONTRACT_170',
+        turnSystemText: undefined,
+        systemText: 'SYS_CONTRACT_170',
+        messagePreamble: undefined,
+        requiredAuthoredContext: [],
+        advisoryAuthoredContext: [],
+        appliedDocumentVersionIds: [],
+        diagnostics: [],
+      },
+      authority: { namespace: { scope: 'personal', projectId: 'p1' }, authoritySource: 'none', freshness: 'missing', fallbackAllowed: true, retryScheduled: false, providerPolicyOutcome: 'allowed', diagnostics: [] },
+      supportClass: 'degraded-message-side-context-mapping',
+      diagnostics: [],
+    });
+
+    const promptsAfterCompaction = child.written.filter((c) => c.type === PI_RPC_COMMAND.PROMPT);
+    expect(String(promptsAfterCompaction.at(-1)?.message)).toContain('SYS_CONTRACT_170');
+
+    child.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        model: 'gpt-6.2',
+        content: [{ type: 'text', text: 'done' }],
+        usage: { input: 500, output: 20, cacheRead: 100, cacheWrite: 0, totalTokens: 620 },
+      },
+    });
+    child.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+
+    expect(usageUpdates.at(-1)).toMatchObject({
+      model: 'gpt-6.2',
+      usage: {
+        input_tokens: 500,
+        output_tokens: 20,
+        cache_read_input_tokens: 100,
+        cache_creation_input_tokens: 0,
+        model_context_window: 400_000,
+      },
+    });
+  });
+
+  it('isolates contextWindow per session and (provider, rawModelId) across interleaved sessions, slash IDs, and 1.6.x fallback', async () => {
+    const childA = new FakePiChild();
+    const childB = new FakePiChild();
+    let spawnIndex = 0;
+    spawnMock.mockImplementation(() => {
+      spawnIndex += 1;
+      return spawnIndex === 1 ? childA : childB;
+    });
+
+    childA.onCommand = (cmd) => {
+      if (cmd.type === PI_RPC_COMMAND.GET_STATE) {
+        return {
+          success: true,
+          data: {
+            sessionId: 'pi-a',
+            model: { id: 'shared-preset', provider: 'custom-llm', contextWindow: 100_000 },
+            thinkingLevel: 'medium',
+          },
+        };
+      }
+      if (cmd.type === PI_RPC_COMMAND.SET_MODEL) {
+        // Switching to a legacy Pi 1.6.x model with no contextWindow reported
+        return { success: true };
+      }
+      if (cmd.type === PI_RPC_COMMAND.GET_AVAILABLE_MODELS) {
+        return {
+          success: true,
+          data: {
+            models: [
+              { id: 'a', provider: 'direct', contextWindow: 111_000 },
+              { id: 'direct/a', provider: 'router', contextWindow: 222_000 },
+              { id: 'shared-bare', provider: 'alpha', contextWindow: 333_000 },
+            ],
+          },
+        };
+      }
+      return undefined;
+    };
+    childB.onCommand = (cmd) => {
+      if (cmd.type === PI_RPC_COMMAND.GET_STATE) {
+        return {
+          success: true,
+          data: {
+            sessionId: 'pi-b',
+            model: { id: 'shared-preset', provider: 'custom-llm', contextWindow: 200_000 },
+            thinkingLevel: 'medium',
+          },
+        };
+      }
+      return undefined;
+    };
+
+    const usageBySession: Record<string, Array<{ usage?: Record<string, unknown>; model?: string }>> = {};
+    provider.onUsage((sid, u) => {
+      (usageBySession[sid] ??= []).push(u as { usage?: Record<string, unknown>; model?: string });
+    });
+
+    const sessionA = await provider.createSession({ sessionKey: 'route-a', sessionName: 'deck_a', cwd: '/tmp' });
+    await provider.send(sessionA, 'turn A1');
+    childA.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        model: 'shared-preset',
+        content: [{ type: 'text', text: 'a1' }],
+        usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 },
+      },
+    });
+    expect(usageBySession[sessionA]?.at(-1)?.usage).toMatchObject({
+      input_tokens: 100,
+      output_tokens: 10,
+      model_context_window: 100_000,
+    });
+
+    // Start Session B with same (provider, modelId) but different contextWindow (200_000)
+    const sessionB = await provider.createSession({ sessionKey: 'route-b', sessionName: 'deck_b', cwd: '/tmp' });
+    await provider.send(sessionB, 'turn B1');
+    childB.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        model: 'shared-preset',
+        content: [{ type: 'text', text: 'b1' }],
+        usage: { input: 200, output: 20, cacheRead: 0, cacheWrite: 0 },
+      },
+    });
+    expect(usageBySession[sessionB]?.at(-1)?.usage).toMatchObject({
+      input_tokens: 200,
+      output_tokens: 20,
+      model_context_window: 200_000,
+    });
+
+    // Session A's subsequent usage must remain bound to 100_000 (not overwritten by B's 200_000)
+    childA.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_UPDATE,
+      usage: { input: 150, output: 15, cacheRead: 0, cacheWrite: 0 },
+      assistantMessageEvent: { type: PI_ASSISTANT_EVENT.TEXT_DELTA, contentIndex: 0, delta: 'still A' },
+    });
+    expect(usageBySession[sessionA]?.at(-1)?.usage).toMatchObject({
+      input_tokens: 150,
+      output_tokens: 15,
+      model_context_window: 100_000,
+    });
+    childA.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    childB.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+
+    // Switching Session A to a Pi 1.6.x model without contextWindow clears old 100_000 window
+    // while still reporting actual token usage
+    provider.setSessionAgentId(sessionA, 'legacy/old-model');
+    await flush();
+    await provider.send(sessionA, 'turn A2');
+    childA.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        model: 'old-model',
+        content: [{ type: 'text', text: 'a2' }],
+        usage: { input: 300, output: 30, cacheRead: 5, cacheWrite: 2 },
+      },
+    });
+    const legacyUsage = usageBySession[sessionA]?.at(-1)?.usage;
+    expect(legacyUsage).toEqual({
+      input_tokens: 300,
+      output_tokens: 30,
+      cache_read_input_tokens: 5,
+      cache_creation_input_tokens: 2,
+    });
+    expect(legacyUsage).not.toHaveProperty('model_context_window');
+    childA.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+
+    // Probe catalog via Session A (first live session): disambiguate direct/a vs router/direct/a and block cross-provider bare-ID fallback
+    await provider.listModels(true);
+    await provider.send(sessionA, 'turn A3');
+    // Update A to router + direct/a via message_end (clear old snapshot, fall back to A's catalog tuple)
+    childA.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        provider: 'router',
+        model: 'direct/a',
+        content: [{ type: 'text', text: 'a3' }],
+        usage: { input: 400, output: 40 },
+      },
+    });
+    expect(usageBySession[sessionA]?.at(-1)?.usage).toMatchObject({
+      input_tokens: 400,
+      output_tokens: 40,
+      model_context_window: 222_000,
+    });
+
+    // direct + a resolves its own 111_000 tuple on Session A
+    childA.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        provider: 'direct',
+        model: 'a',
+        content: [{ type: 'text', text: 'a4' }],
+        usage: { input: 410, output: 41 },
+      },
+    });
+    expect(usageBySession[sessionA]?.at(-1)?.usage).toMatchObject({
+      input_tokens: 410,
+      output_tokens: 41,
+      model_context_window: 111_000,
+    });
+
+    // Different provider (beta) with same bare ID (shared-bare) must NOT borrow alpha's 333_000
+    childA.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        provider: 'beta',
+        model: 'shared-bare',
+        content: [{ type: 'text', text: 'a5' }],
+        usage: { input: 420, output: 42 },
+      },
+    });
+    const crossProviderUsage = usageBySession[sessionA]?.at(-1)?.usage;
+    expect(crossProviderUsage).toEqual({ input_tokens: 420, output_tokens: 42 });
+    expect(crossProviderUsage).not.toHaveProperty('model_context_window');
+
+    // Session B must NOT borrow Session A's probed catalog either
+    await provider.send(sessionB, 'turn B2');
+    childB.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        provider: 'direct',
+        model: 'a',
+        content: [{ type: 'text', text: 'b2' }],
+        usage: { input: 500, output: 50 },
+      },
+    });
+    const sessionBUsingACatalog = usageBySession[sessionB]?.at(-1)?.usage;
+    expect(sessionBUsingACatalog).toEqual({ input_tokens: 500, output_tokens: 50 });
+    expect(sessionBUsingACatalog).not.toHaveProperty('model_context_window');
+  });
+
+  it('resolves provider-prefixed and slash-containing preset model switches cleanly and completes Stop during compact cancel', async () => {
+    const customChild = new FakePiChild();
+    spawnMock.mockReturnValue(customChild);
+    customChild.onCommand = (cmd) => {
+      if (cmd.type === PI_RPC_COMMAND.GET_STATE) {
+        return {
+          success: true,
+          data: {
+            sessionId: 'pi-or-1',
+            model: { id: 'openai/gpt-4o', provider: 'openrouter', contextWindow: 128_000 },
+            thinkingLevel: 'medium',
+          },
+        };
+      }
+      if (cmd.type === PI_RPC_COMMAND.SET_MODEL) {
+        return {
+          success: true,
+          data: { id: cmd.modelId, provider: cmd.provider, contextWindow: 200_000 },
+        };
+      }
+      if (cmd.type === PI_RPC_COMMAND.COMPACT) {
+        return { success: false, error: 'Compaction cancelled' };
+      }
+      return undefined;
+    };
+
+    await provider.connect({});
+    const sid = await provider.createSession({
+      sessionKey: 'route-or',
+      sessionName: 'deck_or',
+      cwd: '/tmp',
+      agentId: 'openrouter/openai/gpt-4o',
+      piLlm: {
+        provider: 'openrouter',
+        model: 'openai/gpt-4o',
+        availableModels: ['openai/gpt-4o', 'anthropic/claude-3.5-sonnet'],
+      },
+    });
+    expect(buildPiRpcArgs({
+      sessionId: 'pi-or-1',
+      requestedModel: 'openrouter/openai/gpt-4o',
+      llm: { provider: 'openrouter', model: 'openai/gpt-4o' },
+    })).toEqual(expect.arrayContaining(['--provider', 'openrouter', '--model', 'openai/gpt-4o']));
+
+    await provider.send(sid, 'hello');
+    customChild.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+
+    // Slash-bearing preset model stays on openrouter provider instead of splitting on anthropic/
+    provider.setSessionAgentId(sid, 'anthropic/claude-3.5-sonnet');
+    await flush();
+    // Provider-prefixed preset model strips only matching provider prefix
+    provider.setSessionAgentId(sid, 'openrouter/openai/gpt-4o');
+    await flush();
+
+    const setModels = customChild.written.filter((c) => c.type === PI_RPC_COMMAND.SET_MODEL);
+    expect(setModels.map((c) => ({ provider: c.provider, modelId: c.modelId }))).toEqual([
+      { provider: 'openrouter', modelId: 'anthropic/claude-3.5-sonnet' },
+      { provider: 'openrouter', modelId: 'openai/gpt-4o' },
+    ]);
+
+    // Stopping an in-flight /compact resolves cancelAndWait cleanly when Pi aborts compact
+    const origWrite = customChild.stdin.write;
+    customChild.stdin.write = (chunk: string) => {
+      const command = JSON.parse(chunk.trim()) as Record<string, unknown>;
+      if (command.type === PI_RPC_COMMAND.COMPACT) {
+        customChild.written.push(command);
+        return true;
+      }
+      return origWrite(chunk);
+    };
+    customChild.onCommand = (cmd) => {
+      if (cmd.type === PI_RPC_COMMAND.ABORT) {
+        const pendingCompact = customChild.written.findLast((w) => w.type === PI_RPC_COMMAND.COMPACT);
+        if (pendingCompact) {
+          customChild.emitFrame({
+            type: PI_RPC_FRAME.RESPONSE,
+            id: pendingCompact.id,
+            command: PI_RPC_COMMAND.COMPACT,
+            success: false,
+            error: 'Compaction cancelled',
+          });
+        }
+        return { success: true };
+      }
+      return undefined;
+    };
+    const compactPromise = provider.send(sid, '/compact');
+    await flush();
+    await expect(Promise.all([provider.cancelAndWait(sid), compactPromise])).resolves.toBeDefined();
+  });
+
+  it('does not confirm Stop on local compact RPC timeout during hung compact cancel (only real response or exit confirms)', async () => {
+    const customChild = new FakePiChild();
+    spawnMock.mockReturnValue(customChild);
+    const errors: Array<{ error: ProviderError }> = [];
+    provider.onError((_id, error) => errors.push({ error }));
+    await provider.connect({});
+    const sid = await provider.createSession({
+      sessionKey: 'route-compact-hang',
+      sessionName: 'deck_compact_hang',
+      cwd: '/tmp',
+      agentId: 'minimax/MiniMax-M2.7',
+    });
+
+    await provider.send(sid, 'hello');
+    customChild.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+
+    // Hold both COMPACT and ABORT unanswered so Pi's local COMPACT_RPC_TIMEOUT_MS (180s) fires.
+    const origWrite = customChild.stdin.write;
+    customChild.stdin.write = (chunk: string) => {
+      const command = JSON.parse(chunk.trim()) as Record<string, unknown>;
+      if (command.type === PI_RPC_COMMAND.COMPACT || command.type === PI_RPC_COMMAND.ABORT) {
+        customChild.written.push(command);
+        return true;
+      }
+      return origWrite(chunk);
+    };
+
+    vi.useFakeTimers();
+    try {
+      await provider.send(sid, '/compact');
+      await vi.advanceTimersByTimeAsync(20);
+
+      let stopTimedOut = false;
+      const stopPromise = provider.cancelAndWait(sid);
+      const stopCaught = stopPromise.catch(() => { stopTimedOut = true; });
+      const confirmed = vi.fn();
+      onConfirmedProviderStop(stopPromise, confirmed);
+
+      // Advance to t=29s (past TRANSPORT_STOP_QUEUE_TIMEOUT_MS, before Pi's compact RPC timeout).
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(stopTimedOut).toBe(true);
+      expect(confirmed).not.toHaveBeenCalled();
+
+      // Advance past Pi's 180s compact RPC timeout: emits PROVIDER_ERROR without confirming Stop.
+      await vi.advanceTimersByTimeAsync(152_000);
+      await stopCaught;
+      expect(errors.at(-1)?.error).toMatchObject({
+        code: 'PROVIDER_ERROR',
+        message: expect.stringContaining('timed out'),
+      });
+      expect(confirmed).not.toHaveBeenCalled();
+
+      // Real captured child exit later DOES confirm Stop.
+      customChild.emit('exit', 1, null);
+      expect(confirmed).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not trip sendProviderWithTimeout when Pi /compact completes after the admission window', async () => {
+    const customChild = new FakePiChild();
+    spawnMock.mockReturnValue(customChild);
+    let capturedCompactCmd: Record<string, unknown> | undefined;
+    const origWrite = customChild.stdin.write;
+    customChild.stdin.write = (chunk: string) => {
+      const command = JSON.parse(chunk.trim()) as Record<string, unknown>;
+      if (command.type === PI_RPC_COMMAND.COMPACT) {
+        capturedCompactCmd = command;
+        customChild.written.push(command);
+        return true;
+      }
+      return origWrite(chunk);
+    };
+    const errors: Array<{ error: ProviderError }> = [];
+    provider.onError((_id, error) => errors.push({ error }));
+    await provider.connect({});
+    const sid = await provider.createSession({
+      sessionKey: 'route-compact-slow',
+      sessionName: 'deck_compact_slow',
+      cwd: '/tmp',
+      agentId: 'minimax/MiniMax-M2.7',
+    });
+
+    const dispatched = await dispatchSharedContextSend(provider, sid, {
+      userMessage: '/compact',
+      namespace: { scope: 'personal', projectId: 'p1' },
+    }, { sendTimeoutMs: 40 });
+    expect(dispatched.disposition).toBe('sent');
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(errors).toHaveLength(0);
+
+    expect(capturedCompactCmd).toBeDefined();
+    customChild.emitFrame({
+      type: PI_RPC_FRAME.RESPONSE,
+      id: capturedCompactCmd!.id,
+      command: PI_RPC_COMMAND.COMPACT,
+      success: true,
+      data: { summary: 'slow summary', firstKeptEntryId: 'entry-slow' },
+    });
+    await flush();
+    expect(completions.at(-1)?.metadata).toMatchObject({
+      [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact',
+      firstKeptEntryId: 'entry-slow',
+    });
+  });
+
+  it('defers busy model switches until after the active turn finishes and awaits SET_MODEL before next PROMPT', async () => {
+    const customChild = new FakePiChild();
+    spawnMock.mockReturnValue(customChild);
+    const errors: Array<{ error: ProviderError }> = [];
+    provider.onError((_id, error) => errors.push({ error }));
+    customChild.onCommand = (cmd) => {
+      if (cmd.type === PI_RPC_COMMAND.GET_STATE) {
+        return {
+          success: true,
+          data: {
+            sessionId: 'pi-busy-switch',
+            model: { id: 'glm-5.3-flash', provider: 'glm5.3', contextWindow: 1_000_000 },
+            thinkingLevel: 'medium',
+          },
+        };
+      }
+      if (cmd.type === PI_RPC_COMMAND.SET_MODEL) {
+        return {
+          success: true,
+          data: { id: cmd.modelId, provider: cmd.provider, contextWindow: 128_000 },
+        };
+      }
+      return undefined;
+    };
+
+    await provider.connect({});
+    const sid = await provider.createSession({
+      sessionKey: 'route-busy-switch',
+      sessionName: 'deck_busy_switch',
+      cwd: '/tmp',
+      agentId: 'glm5.3/glm-5.3-flash',
+      piLlm: {
+        provider: 'glm5.3',
+        model: 'glm-5.3-flash',
+        availableModels: ['glm-5.3-flash', 'glm-4.5-air'],
+      },
+    });
+
+    await provider.send(sid, 'turn 1 active');
+    const writtenBeforeSwitch = customChild.written.length;
+
+    // Model switch during active turn must NOT kill/detach child or send SET_MODEL mid-turn.
+    provider.setSessionAgentId(sid, 'glm5.3/glm-4.5-air');
+    await flush();
+    expect(killProcessTreeMock).not.toHaveBeenCalled();
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(customChild.written.slice(writtenBeforeSwitch)).toEqual([]);
+
+    // Active turn completes normally on original model.
+    customChild.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: {
+        role: 'assistant',
+        model: 'glm-5.3-flash',
+        content: [{ type: 'text', text: 'turn-1-ok' }],
+      },
+    });
+    customChild.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+    expect(errors).toHaveLength(0);
+    expect(completions.at(-1)?.content).toBe('turn-1-ok');
+
+    // Next turn sends and awaits SET_MODEL ACK before PROMPT on the exact same child.
+    await provider.send(sid, 'turn 2 switched');
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    expect(killProcessTreeMock).not.toHaveBeenCalled();
+    const tail = customChild.written.slice(writtenBeforeSwitch);
+    expect(tail.map((c) => c.type)).toEqual([
+      PI_RPC_COMMAND.SET_MODEL,
+      PI_RPC_COMMAND.GET_AVAILABLE_THINKING_LEVELS,
+      PI_RPC_COMMAND.PROMPT,
+    ]);
+    expect(tail[0]).toMatchObject({ provider: 'glm5.3', modelId: 'glm-4.5-air' });
+  });
+
+  it('emits one terminal error when Pi exits mid-compact and suppresses stale continuations across recovery', async () => {
+    const firstChild = new FakePiChild();
+    const secondChild = new FakePiChild();
+    let spawnCount = 0;
+    spawnMock.mockImplementation(() => {
+      spawnCount += 1;
+      return spawnCount === 1 ? firstChild : secondChild;
+    });
+    const errors: Array<{ error: ProviderError }> = [];
+    const statuses: ProviderStatusUpdate[] = [];
+    provider.onError((_id, error) => errors.push({ error }));
+    provider.onStatus((_id, st) => statuses.push(st));
+
+    await provider.connect({});
+    const sid = await provider.createSession({
+      sessionKey: 'route-compact-exit',
+      sessionName: 'deck_compact_exit',
+      cwd: '/tmp',
+      agentId: 'minimax/MiniMax-M2.7',
+    });
+
+    const origWrite = firstChild.stdin.write;
+    firstChild.stdin.write = (chunk: string) => {
+      const command = JSON.parse(chunk.trim()) as Record<string, unknown>;
+      if (command.type === PI_RPC_COMMAND.COMPACT) {
+        firstChild.written.push(command);
+        return true;
+      }
+      return origWrite(chunk);
+    };
+
+    await provider.send(sid, '/compact');
+    expect(firstChild.written.some((c) => c.type === PI_RPC_COMMAND.COMPACT)).toBe(true);
+
+    // Unexpected child exit mid-compact must emit ONLY CONNECTION_LOST (never duplicate PROVIDER_ERROR).
+    firstChild.emit('exit', 1, null);
+    await flush();
+    expect(errors.map((e) => e.error.code)).toEqual(['CONNECTION_LOST']);
+    expect(statuses.at(-1)).toEqual({ status: null, label: null });
+
+    // Recover cleanly on replacement child without stale continuation interference.
+    await provider.send(sid, 'after recovery');
+    secondChild.emitFrame({
+      type: PI_RPC_FRAME.MESSAGE_END,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'recovered-ok' }] },
+    });
+    secondChild.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+    expect(errors).toHaveLength(1);
+    expect(completions.at(-1)?.content).toBe('recovered-ok');
+  });
+
+  it('retains the latest Pi model across rapid concurrent setSessionAgentId switches and applies it before next prompt', async () => {
+    const customChild = new FakePiChild();
+    spawnMock.mockReturnValue(customChild);
+    const infos: SessionInfoUpdate[] = [];
+    provider.onSessionInfo((_id, info) => infos.push(info));
+
+    const pendingA: Array<{ command: Record<string, unknown> }> = [];
+    const origWrite = customChild.stdin.write;
+    customChild.stdin.write = (chunk: string) => {
+      const command = JSON.parse(chunk.trim()) as Record<string, unknown>;
+      if (command.type === PI_RPC_COMMAND.SET_MODEL && command.modelId === 'model-a') {
+        // Hold SET_MODEL(model-a) unanswered until explicitly released to force an A->B race.
+        customChild.written.push(command);
+        pendingA.push({ command });
+        return true;
+      }
+      return origWrite(chunk);
+    };
+    customChild.onCommand = (cmd) => {
+      if (cmd.type === PI_RPC_COMMAND.GET_STATE) {
+        return {
+          success: true,
+          data: {
+            sessionId: 'pi-rapid-switch',
+            model: { id: 'model-init', provider: 'glm5.3', contextWindow: 1_000_000 },
+            thinkingLevel: 'medium',
+          },
+        };
+      }
+      if (cmd.type === PI_RPC_COMMAND.SET_MODEL) {
+        return {
+          success: true,
+          data: { id: cmd.modelId, provider: cmd.provider, contextWindow: 1_000_000 },
+        };
+      }
+      return undefined;
+    };
+
+    await provider.connect({});
+    const sid = await provider.createSession({
+      sessionKey: 'route-rapid-switch',
+      sessionName: 'deck_rapid_switch',
+      cwd: '/tmp',
+      agentId: 'glm5.3/model-init',
+      piLlm: {
+        provider: 'glm5.3',
+        model: 'model-init',
+        availableModels: ['model-init', 'model-a', 'model-b', 'model-c'],
+      },
+    });
+    // Boot child first so idle hot-switch path is active.
+    await provider.send(sid, 'warmup');
+    customChild.emitFrame({ type: PI_RPC_FRAME.AGENT_SETTLED });
+    await flush();
+    infos.length = 0;
+
+    // Rapid switches A -> B while SET_MODEL(A) is still in flight; B must NOT be sent concurrently
+    // and A's delayed response must NEVER overwrite sessionInfo to model-a.
+    provider.setSessionAgentId(sid, 'glm5.3/model-a');
+    provider.setSessionAgentId(sid, 'glm5.3/model-b');
+    await flush();
+
+    expect(pendingA).toHaveLength(1);
+    expect(customChild.written.filter((c) => c.type === PI_RPC_COMMAND.SET_MODEL).map((c) => c.modelId)).toEqual(['model-a']);
+
+    // Queue next prompt while model-a ACK is still pending; PROMPT must wait for A then B ACK.
+    const sendPromise = provider.send(sid, 'next turn');
+    await flush();
+    expect(customChild.written.filter((c) => c.type === PI_RPC_COMMAND.PROMPT)).toHaveLength(1);
+
+    // Late ACK for A arrives: stale A must not emit model-a, and B is dispatched cleanly next.
+    customChild.emitFrame({
+      type: PI_RPC_FRAME.RESPONSE,
+      id: pendingA[0]!.command.id,
+      command: PI_RPC_COMMAND.SET_MODEL,
+      success: true,
+      data: { id: 'model-a', provider: 'glm5.3', contextWindow: 1_000_000 },
+    });
+    await sendPromise;
+
+    const sentModels = customChild.written
+      .filter((c) => c.type === PI_RPC_COMMAND.SET_MODEL)
+      .map((c) => c.modelId);
+    expect(sentModels).toEqual(['model-a', 'model-b']);
+    expect(infos.map((i) => i.model).filter(Boolean)).toEqual(['model-b']);
+    expect(customChild.written.at(-1)).toMatchObject({ type: PI_RPC_COMMAND.PROMPT });
   });
 });

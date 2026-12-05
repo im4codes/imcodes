@@ -1,4 +1,5 @@
 import { USER_STATUS } from '../../../shared/user-status.js';
+import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import { verifyJwt } from '../security/crypto.js';
@@ -42,6 +43,10 @@ export type AccountSession = {
   /** `iat` of the login token behind a browser session: one minted before an admin ended the user's sessions is no longer current. */
   issuedAtSeconds?: number;
 };
+
+export type AccountSessionResolution =
+  | { session: AccountSession; denied?: undefined; identityChanged?: undefined }
+  | { session: null; denied?: AuthErrorCode; identityChanged?: boolean };
 
 /**
  * Bind the mobile app's account API key to the same step-up/session model used
@@ -210,6 +215,7 @@ async function accountSessionRemainsCurrent(
         WHERE session.id = $1 AND session.user_id = $2
           AND session.revoked_at IS NULL AND session.expires_at > $3
           AND account.status = '${USER_STATUS.ACTIVE}'
+          AND NOT COALESCE(account.password_must_change, FALSE)
         FOR UPDATE OF session`,
       [session.id, session.userId, now],
     );
@@ -226,6 +232,7 @@ async function accountSessionRemainsCurrent(
           AND api_key.revoked_at IS NULL
           AND (api_key.grace_expires_at IS NULL OR api_key.grace_expires_at > $3)
           AND account.status = '${USER_STATUS.ACTIVE}'
+          AND NOT COALESCE(account.password_must_change, FALSE)
         FOR UPDATE OF api_key`,
       [apiKeyId, session.userId, now],
     );
@@ -235,6 +242,7 @@ async function accountSessionRemainsCurrent(
     `SELECT account.id
        FROM users AS account
       WHERE account.id = $1 AND account.status = '${USER_STATUS.ACTIVE}'
+        AND NOT COALESCE(account.password_must_change, FALSE)
         AND ($4::bigint IS NULL OR $4::bigint * 1000 >= account.sessions_valid_after)
         AND NOT EXISTS (
           SELECT 1 FROM remote_desktop_web_session_revocations AS revoked
@@ -251,6 +259,7 @@ export async function resolveBrowserAccountSession(
   jwtSigningKey: string,
   cookieHeader: string | undefined,
   now = Date.now(),
+  onDenied?: (code: AuthErrorCode) => void,
 ): Promise<AccountSession | null> {
   const token = parseCookie(cookieHeader, COOKIE_SESSION);
   if (!token) return null;
@@ -262,8 +271,60 @@ export async function resolveBrowserAccountSession(
     userId: payload.sub,
     ...(typeof payload.iat === 'number' ? { issuedAtSeconds: payload.iat } : {}),
   } as const;
-  if (!await accountSessionRemainsCurrent(db, session, now)) return null;
+  const row = await db.queryOne<{ id: string; password_must_change?: boolean | null }>(
+    `SELECT account.id, COALESCE(account.password_must_change, FALSE) AS password_must_change
+       FROM users AS account
+      WHERE account.id = $1 AND account.status = '${USER_STATUS.ACTIVE}'
+        AND ($4::bigint IS NULL OR $4::bigint * 1000 >= account.sessions_valid_after)
+        AND NOT EXISTS (
+          SELECT 1 FROM remote_desktop_web_session_revocations AS revoked
+           WHERE revoked.session_hash = $2 AND revoked.user_id = account.id
+             AND revoked.expires_at > $3
+        )`,
+    [session.userId, session.id, now, session.issuedAtSeconds ?? null],
+  );
+  if (!row) return null;
+  if (row.password_must_change) {
+    onDenied?.(AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED);
+    return null;
+  }
   return session;
+}
+
+export async function isBrowserSessionRevoked(
+  db: Database,
+  token: string,
+  userId: string,
+  now = Date.now(),
+): Promise<boolean> {
+  const sessionHash = hashDomain(WEB_SESSION_HASH_DOMAIN, token);
+  const row = await db.queryOne<{ revoked?: unknown }>(
+    `SELECT 1 AS revoked
+       FROM remote_desktop_web_session_revocations
+      WHERE session_hash = $1 AND user_id = $2 AND expires_at > $3`,
+    [sessionHash, userId, now],
+  );
+  return Boolean(row && ('revoked' in row ? row.revoked : '1' in row));
+}
+
+export async function isRequestAccountWebSessionRevoked(
+  c: { req: { header(name: string): string | undefined }; env: { DB: Database } },
+  userId: string,
+  now = Date.now(),
+  auth?: { keyId?: string; serverId?: string },
+): Promise<boolean> {
+  if (auth?.keyId || auth?.serverId) return false;
+  const rawAuthHeader = c.req.header('Authorization');
+  let token: string | undefined;
+  if (rawAuthHeader && rawAuthHeader.trim().length > 0) {
+    if (rawAuthHeader.startsWith('Bearer ')) {
+      token = rawAuthHeader.slice(7);
+    }
+  } else {
+    token = parseCookie(c.req.header('Cookie'), COOKIE_SESSION) ?? undefined;
+  }
+  if (!token) return false;
+  return isBrowserSessionRevoked(c.env.DB, token, userId, now);
 }
 
 export async function revokeBrowserAccountSession(
@@ -459,12 +520,13 @@ export async function resolveNativeShellSession(
   authorizationHeader: string | undefined,
   issuer: string,
   now = Date.now(),
+  onDenied?: (code: AuthErrorCode) => void,
 ): Promise<AccountSession | null> {
   if (!authorizationHeader?.startsWith('Bearer ')) return null;
   const token = authorizationHeader.slice('Bearer '.length);
   if (!token.startsWith(NATIVE_SESSION_PREFIX)) return null;
-  const row = await db.queryOne<{ id: string; user_id: string }>(
-    `SELECT session.id, session.user_id
+  const row = await db.queryOne<{ id: string; user_id: string; password_must_change?: boolean | null }>(
+    `SELECT session.id, session.user_id, COALESCE(account.password_must_change, FALSE) AS password_must_change
        FROM remote_desktop_native_sessions AS session
        JOIN users AS account ON account.id = session.user_id
       WHERE session.session_hash = $1
@@ -483,6 +545,10 @@ export async function resolveNativeShellSession(
     ],
   );
   if (!row) return null;
+  if (row.password_must_change) {
+    onDenied?.(AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED);
+    return null;
+  }
   await db.execute(
     'UPDATE remote_desktop_native_sessions SET last_used_at = $1 WHERE id = $2',
     [now, row.id],

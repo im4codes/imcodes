@@ -1,6 +1,5 @@
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
-import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
 // Daemon MCP → server channel for user-owned pinned messages. The daemon uses
 // its bound credential; the server derives the owner and re-authorizes every
 // referenced session. Tool callers never supply user/server/session identity.
@@ -137,18 +136,7 @@ async function request(
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   timer.unref?.();
   try {
-    let sharedMachineAuthority: string | null = null;
-    if (options.loadSharedMachineAuthority) {
-      try {
-        sharedMachineAuthority = await options.loadSharedMachineAuthority();
-      } catch {
-        return failure(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
-      }
-    }
-    const headers: Record<string, string> = {
-      ...daemonServerAuthHeaders(endpoint),
-      ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-    };
+    const headers = await resolveDaemonServerAuthHeaders(endpoint, options);
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const res = await (options.fetchImpl ?? fetch)(pinUrl(endpoint, suffix, params, method), {
       method,
@@ -158,6 +146,9 @@ async function request(
     });
     return { status: 'ok', httpStatus: res.status, body: await parseJson(res) };
   } catch (err) {
+    if (err instanceof DaemonSharedMachineAuthorityError) {
+      return failure(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, err.message);
+    }
     return failure(MCP_ERROR_REASONS.INTERNAL_ERROR, err instanceof Error ? err.message : String(err));
   } finally {
     clearTimeout(timer);

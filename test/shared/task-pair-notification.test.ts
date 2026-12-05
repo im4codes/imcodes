@@ -269,5 +269,173 @@ describe('multi-pair aggregate Brain digest notices', () => {
     });
     expect(single?.payload).not.toHaveProperty('aggregate');
   });
+
+  it('excludes PAUSE and RESUME scheduling projections from lifecycle correlation keys even when carrying toStatus', () => {
+    expect(taskPairNotificationKey({ taskId: 'tsk_abc', verb: 'READY_FOR_AUDIT', toStatus: 'in_audit' })).toBe('tsk_abc\u0000in_audit');
+    expect(taskPairNotificationKey({ taskId: 'tsk_abc', verb: 'REWORK', toStatus: 'rework' })).toBe('tsk_abc\u0000rework');
+    expect(taskPairNotificationKey({ taskId: 'tsk_abc', verb: 'PAUSE', toStatus: 'in_audit' })).toBeUndefined();
+    expect(taskPairNotificationKey({ taskId: 'tsk_abc', verb: 'RESUME', toStatus: 'in_audit' })).toBeUndefined();
+    expect(taskPairNotificationKey({ taskId: 'tsk_abc', verb: 'pause', toStatus: 'rework' })).toBeUndefined();
+    expect(taskPairNotificationKey({ taskId: 'tsk_abc', verb: 'resume', toStatus: 'rework' })).toBeUndefined();
+  });
+
+  it('parses numbered, heading, indexed, fullwidth, parenthesized, and bare findings while mapping Recommendation/Fix/修复建议 and guarding false positives', () => {
+    const details = parseTaskPairAuditDetails([
+      'Summary: Pass rate 100% under P0 budget constraint and P5 note.',
+      '1. [P0] Numbered bracketed defect',
+      'Location: shared/task-pair-notification.ts:110',
+      'Recommendation: Handle numbered list prefixes.',
+      '### [P1-2] Heading indexed issue',
+      'Fix: Strip heading and index suffix.',
+      '- 【P2】 Fullwidth bracket issue',
+      '修复建议: 兼容中文全角标签和修复建议字段。',
+      '- (P3) Parenthesized issue',
+      'Proposal: Normalize ASCII parentheses.',
+      '- （P4） Fullwidth parenthesized issue',
+      'Proposal: Normalize fullwidth parentheses.',
+      'P0-1: Bare indexed issue',
+      'Proposal: Parse bare P0-N prefixes.',
+    ].join('\n'));
+
+    expect(details?.findings).toHaveLength(6);
+    expect(details?.findings.map((f) => ({ severity: f.severity, summary: f.summary, proposal: f.proposal }))).toEqual([
+      { severity: 'P0', summary: 'Numbered bracketed defect', proposal: 'Handle numbered list prefixes.' },
+      { severity: 'P1', summary: 'Heading indexed issue', proposal: 'Strip heading and index suffix.' },
+      { severity: 'P2', summary: 'Fullwidth bracket issue', proposal: '兼容中文全角标签和修复建议字段。' },
+      { severity: 'P3', summary: 'Parenthesized issue', proposal: 'Normalize ASCII parentheses.' },
+      { severity: 'P4', summary: 'Fullwidth parenthesized issue', proposal: 'Normalize fullwidth parentheses.' },
+      { severity: 'P0', summary: 'Bare indexed issue', proposal: 'Parse bare P0-N prefixes.' },
+    ]);
+    expect(details?.findings[0]?.location).toBe('shared/task-pair-notification.ts:110');
+
+    const nonFindingOnly = parseTaskPairAuditDetails('Pass rate 100% under P0 budget constraint and P5 note.');
+    expect(nonFindingOnly?.findings ?? []).toEqual([]);
+  });
+
+  it('skips tagged items inside Validation/Tests/Next steps sections and resumes at Findings/Issues while preserving summaries', () => {
+    for (const block of [
+      'Validation:\n- (P0) Existing login smoke passed',
+      'Tests:\n### 【P0-1】 Existing login smoke passed',
+      'Next steps:\n1. [P0-1] Schedule follow-up coverage',
+      '## Validation\n- (P0) Existing login smoke passed\n\n### Tests\n### 【P0-1】 Smoke passed\n\n## Next steps\n1. [P0-1] Schedule follow-up',
+    ]) {
+      const parsed = parseTaskPairAuditDetails(block);
+      expect(parsed?.findings ?? []).toEqual([]);
+    }
+
+    const interleaved = parseTaskPairAuditDetails([
+      '- [P1] Prior finding before validation',
+      'Location: shared/task-pair-notification.ts:10',
+      'Proposal: Keep pre-validation finding.',
+      'Validation:',
+      '- (P0) Existing login smoke passed',
+      'Tests:',
+      '### 【P0-1】 Existing login smoke passed',
+      'Next steps:',
+      '1. [P0-1] Schedule follow-up coverage',
+      '## Findings',
+      '1. [P0-2] Defect after Findings heading',
+      'Proposal: Restore finding parsing.',
+      'Issues:',
+      '- (P2-1) Issue after Issues header',
+      'Proposal: Restore finding parsing under Issues.',
+    ].join('\n'));
+
+    expect(interleaved?.findings.map((f) => ({ severity: f.severity, summary: f.summary }))).toEqual([
+      { severity: 'P1', summary: 'Prior finding before validation' },
+      { severity: 'P0', summary: 'Defect after Findings heading' },
+      { severity: 'P2', summary: 'Issue after Issues header' },
+    ]);
+    expect(interleaved?.validation).toContain('Existing login smoke passed');
+    expect(interleaved?.nextStep).toContain('Schedule follow-up coverage');
+  });
+
+  it('rejects delimiterless numeric suffixes like [P42] and (P01) while preserving [P0-1] and 【P0 #2】', () => {
+    const parsed = parseTaskPairAuditDetails([
+      '[P42] Imported priority level',
+      '(P01) Numeric code label',
+      '【P42】 Fullwidth glued digits',
+      '（P01） Fullwidth paren glued digits',
+      'P42: Bare glued digits',
+      '1. [P42] Numbered glued digits',
+      '- (P01) Bullet glued digits',
+      '- [P5] Out of range level',
+      '- [P42-1] Invalid base level',
+      '- [P0-1] Valid dashed finding',
+      '- 【P1 #2】 Valid hash-indexed finding',
+    ].join('\n'));
+
+    expect(parsed?.findings.map((f) => ({ severity: f.severity, summary: f.summary }))).toEqual([
+      { severity: 'P0', summary: 'Valid dashed finding' },
+      { severity: 'P1', summary: 'Valid hash-indexed finding' },
+    ]);
+  });
+
+  it('keeps explicit findings after single-line Validation/Tests/Next steps summaries while preserving summary lines', () => {
+    for (const [labelLine, expectedField] of [
+      ['Validation: 12 tests passed.', 'validation'],
+      ['Tests: 83/83 passed.', 'validation'],
+      ['Next steps: deploy after timeout fix.', 'nextStep'],
+    ] as const) {
+      const parsed = parseTaskPairAuditDetails([
+        labelLine,
+        '',
+        '- [P0] Incorrect timeout handling',
+        'Evidence: timeout=0 wraps immediately.',
+        'Proposal: Require positive timeout.',
+      ].join('\n'));
+      expect(parsed?.findings).toHaveLength(1);
+      expect(parsed?.findings[0]).toMatchObject({
+        severity: 'P0',
+        summary: 'Incorrect timeout handling',
+        proposal: 'Require positive timeout.',
+      });
+      expect(parsed?.[expectedField]).toBeDefined();
+    }
+  });
+
+  it('ignores indented sub-items under inline Validation/Tests/Next steps lead-ins while parsing following top-level P0 findings', () => {
+    for (const [leadIn, expectedField] of [
+      ['Validation: The following checks passed.', 'validation'],
+      ['Tests: Ran the following checks.', 'validation'],
+      ['Next steps: Track the following actions.', 'nextStep'],
+    ] as const) {
+      const onlyIndented = parseTaskPairAuditDetails([
+        leadIn,
+        '  - (P0) Existing login smoke passed',
+        '  ### 【P0-1】 Nested verification heading',
+      ].join('\n'));
+      expect(onlyIndented?.findings ?? []).toEqual([]);
+      expect(onlyIndented?.[expectedField]).toContain('Existing login smoke passed');
+
+      const withTopLevel = parseTaskPairAuditDetails([
+        leadIn,
+        '  - (P0) Existing login smoke passed',
+        '- [P0] Top-level defect after indented item',
+        'Proposal: Resolve top-level defect.',
+      ].join('\n'));
+      expect(withTopLevel?.findings).toHaveLength(1);
+      expect(withTopLevel?.findings[0]).toMatchObject({
+        severity: 'P0',
+        summary: 'Top-level defect after indented item',
+        proposal: 'Resolve top-level defect.',
+      });
+
+      const blankSeparated = parseTaskPairAuditDetails([
+        leadIn,
+        '',
+        '  - (P0) Existing login smoke passed',
+        '',
+        '- [P0] Top-level defect after blank lines',
+        'Proposal: Resolve top-level defect.',
+      ].join('\n'));
+      expect(blankSeparated?.findings).toHaveLength(1);
+      expect(blankSeparated?.findings[0]).toMatchObject({
+        severity: 'P0',
+        summary: 'Top-level defect after blank lines',
+        proposal: 'Resolve top-level defect.',
+      });
+    }
+  });
 });
 

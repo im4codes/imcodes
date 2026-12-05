@@ -674,7 +674,7 @@ describe('ChatView tool payload formatting', () => {
     await waitFor(() => {
       // No save picker in this browser: the HTTP download is the fallback, now
       // cancellable from the download center.
-      expect(downloadAttachment).toHaveBeenCalledWith('server-1', 'dl-win-path', undefined, expect.any(AbortSignal));
+      expect(downloadAttachment).toHaveBeenCalledWith('server-1', 'dl-win-path', undefined, expect.any(AbortSignal), { skipR2Fallback: true });
     });
   });
 
@@ -735,7 +735,7 @@ describe('ChatView tool payload formatting', () => {
     await waitFor(() => {
       // No save picker in this browser: the HTTP download is the fallback, now
       // cancellable from the download center.
-      expect(downloadAttachment).toHaveBeenCalledWith('server-1', 'dl-cn-ppt', undefined, expect.any(AbortSignal));
+      expect(downloadAttachment).toHaveBeenCalledWith('server-1', 'dl-cn-ppt', undefined, expect.any(AbortSignal), { skipR2Fallback: true });
     });
     // A chat download now shows up in the download center like the file
     // browser's, which is where its Show in folder button lives.
@@ -1019,5 +1019,43 @@ describe('ChatView tool payload formatting', () => {
     expect(folds[2].querySelector('.chat-tool-meta .chat-tool-state.is-failed')?.textContent).toBe('×');
     expect(folds[2].querySelector('.chat-tool-meta .chat-bubble-time')).toBeNull();
     expect(container.textContent).not.toContain('NaN');
+  });
+
+  it('produces zero local file links or download buttons for protocol-relative, non-local file://, ftp://, IP:port/path, and uncommon domain paths in ChatView tool.call and tool.result outputs', () => {
+    const events: TimelineEvent[] = [
+      makeEvent({
+        eventId: 'non-local-tool-call',
+        type: 'tool.call',
+        payload: {
+          tool: 'Bash',
+          input: {
+            command: 'fetch //server/share/a.pdf file://server/share/a.pdf ftp://example.com/report.pdf 192.168.1.1:8080/report.pdf [::1]:8080/report.pdf [2001:db8::1]/report.pdf [::ffff:192.0.2.1]:8080/report.pdf localhost:8080/report.pdf',
+          },
+        },
+      }),
+      makeEvent({
+        eventId: 'non-local-tool-result',
+        type: 'tool.result',
+        payload: {
+          toolCallId: 'nl-tool-res',
+          output: '//server/share/a.pdf file://server/share/a.pdf ftp://example.com/report.pdf 192.168.1.1:8080/report.pdf [::1]:8080/report.pdf [2001:db8::1]/report.pdf [::ffff:192.0.2.1]:8080/report.pdf localhost:8080/report.pdf domain.photography/report.pdf ./local/ok.ts',
+        },
+      }),
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => vi.fn()) } as any}
+        serverId="server-1"
+        onPreviewFile={vi.fn()}
+      />,
+    );
+
+    expect(Array.from(container.querySelectorAll('.chat-path-link')).map((n) => n.textContent)).toEqual([
+      './local/ok.ts',
+    ]);
+    expect(container.querySelectorAll('.chat-dl-btn')).toHaveLength(1);
   });
 });

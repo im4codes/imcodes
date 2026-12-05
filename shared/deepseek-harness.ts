@@ -1,3 +1,5 @@
+import type { CcPresetAuthType, CcPresetWireApi } from './cc-presets.js';
+
 /**
  * Wire protocol between the IM.codes daemon and the DeepSeek Harness bridge
  * plugin.
@@ -24,6 +26,10 @@ export const DSH_BRIDGE_COMMAND = {
   PROMPT: 'prompt',
   /** Insert user text at the next safe boundary of the active agent turn. */
   STEER: 'steer',
+  /** Switch the live agent's active provider/model selection without restarting the child. */
+  SET_MODEL: 'setModel',
+  /** Manually compact conversation history through the harness compaction service. */
+  COMPACT: 'compact',
   /** Cancel the in-flight turn without tearing the agent down. */
   CANCEL: 'cancel',
   /** Tear the agent down and exit the process. */
@@ -34,16 +40,22 @@ export const DSH_BRIDGE_COMMAND = {
 export const DSH_BRIDGE_EVENT = {
   /** Agent created or resumed; carries the durable session id used for resume. */
   READY: 'ready',
-  /** Incremental assistant text (`assistant/chunk` → `text-delta`). */
+  /** Live agent accepted a `setModel` selection. */
+  MODEL_SELECTED: 'modelSelected',
+  /** Incremental assistant text (`agent/assistant-stream` or `assistant/chunk` → `text-delta`). */
   DELTA: 'delta',
-  /** Model is reasoning (`assistant/chunk` → `reasoning-delta`); carries no content. */
+  /** Model is reasoning (`agent/assistant-stream` or `assistant/chunk` → `reasoning-delta`); carries no content. */
   REASONING: 'reasoning',
   /** A committed assistant message — the authoritative text for the turn. */
   MESSAGE: 'message',
   /** Tool lifecycle, from `tool/call` and `tool/result`. */
   TOOL: 'tool',
-  /** Token accounting (`assistant/chunk` → `usage`). */
+  /** Token accounting (`agent/assistant-stream` / `assistant/chunk` → `usage`, or `assistant/message`). */
   USAGE: 'usage',
+  /** Context compaction lifecycle (`compaction/start` → true, `compaction/end` → false). */
+  COMPACTING: 'compacting',
+  /** Outcome of an explicit `compact` command. */
+  COMPACT_RESULT: 'compactResult',
   /** The agent returned to idle; `reason` mirrors the harness turn outcome. */
   TURN_END: 'turnEnd',
   /** A failure the bridge could not attribute to a turn. */
@@ -78,6 +90,16 @@ export interface DshBridgeSteerCommand {
   text: string;
 }
 
+export interface DshBridgeSetModelCommand {
+  type: typeof DSH_BRIDGE_COMMAND.SET_MODEL;
+  provider?: string;
+  model: string;
+}
+
+export interface DshBridgeCompactCommand {
+  type: typeof DSH_BRIDGE_COMMAND.COMPACT;
+}
+
 export interface DshBridgeCancelCommand {
   type: typeof DSH_BRIDGE_COMMAND.CANCEL;
 }
@@ -89,6 +111,8 @@ export interface DshBridgeShutdownCommand {
 export type DshBridgeCommand =
   | DshBridgePromptCommand
   | DshBridgeSteerCommand
+  | DshBridgeSetModelCommand
+  | DshBridgeCompactCommand
   | DshBridgeCancelCommand
   | DshBridgeShutdownCommand;
 
@@ -99,6 +123,12 @@ export interface DshBridgeReadyEvent {
   model?: string;
   /** True when the agent was restored from a persisted session rather than created. */
   resumed: boolean;
+}
+
+export interface DshBridgeModelSelectedEvent {
+  type: typeof DSH_BRIDGE_EVENT.MODEL_SELECTED;
+  provider?: string;
+  model: string;
 }
 
 export interface DshBridgeDeltaEvent {
@@ -129,6 +159,28 @@ export interface DshBridgeUsageEvent {
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  totalTokens?: number;
+  contextWindow?: number;
+  model?: string;
+  finalized?: boolean;
+}
+
+export interface DshBridgeCompactingEvent {
+  type: typeof DSH_BRIDGE_EVENT.COMPACTING;
+  active: boolean;
+  /** True on `active: false` when compaction committed without error. */
+  committed?: boolean;
+}
+
+export interface DshBridgeCompactResultEvent {
+  type: typeof DSH_BRIDGE_EVENT.COMPACT_RESULT;
+  ok: boolean;
+  committed?: boolean;
+  cancelled?: boolean;
+  message?: string;
+  shadowedCount?: number;
+  shadowedTokenCount?: number;
 }
 
 export interface DshBridgeTurnEndEvent {
@@ -147,13 +199,24 @@ export interface DshBridgeErrorEvent {
 
 export type DshBridgeEvent =
   | DshBridgeReadyEvent
+  | DshBridgeModelSelectedEvent
   | DshBridgeDeltaEvent
   | DshBridgeReasoningEvent
   | DshBridgeMessageEvent
   | DshBridgeToolEvent
   | DshBridgeUsageEvent
+  | DshBridgeCompactingEvent
+  | DshBridgeCompactResultEvent
   | DshBridgeTurnEndEvent
   | DshBridgeErrorEvent;
+
+/**
+ * Harness agent-subject event names (`ctx.on(...)`).
+ * Verified against `@deepseek-ai/dsh@0.2.2-rc.5`.
+ */
+export const DSH_AGENT_EVENT = {
+  ASSISTANT_STREAM: 'agent/assistant-stream',
+} as const;
 
 /**
  * Harness `session/event` names the bridge consumes. These are internal to
@@ -166,6 +229,9 @@ export const DSH_SESSION_EVENT = {
   ASSISTANT_MESSAGE: 'assistant/message',
   TOOL_CALL: 'tool/call',
   TOOL_RESULT: 'tool/result',
+  COMPACTION_START: 'compaction/start',
+  COMPACTION_END: 'compaction/end',
+  REQUEST_CONTEXT: 'request/context',
   TURN_END: 'turn/end',
 } as const;
 
@@ -202,6 +268,12 @@ export interface DshLlmConfig {
   baseUrl?: string;
   /** API key / auth token for the provider. */
   apiKey?: string;
+  /** Wire protocol family of the preset endpoint ('anthropic' | 'openai'). */
+  authType?: CcPresetAuthType;
+  /** Optional OpenAI wire protocol variant ('chat' | 'responses'). */
+  wireApi?: CcPresetWireApi;
+  /** Full preset model catalogue registered under `provider` for runtime switching. */
+  availableModels?: string[];
   /** Context capacity advertised for the selected model. */
   contextWindow?: number;
 }

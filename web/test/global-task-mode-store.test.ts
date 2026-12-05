@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   GLOBAL_TASK_MODE_MSG,
+  GLOBAL_TASK_SNAPSHOT_PATH,
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
   GLOBAL_TASK_TICKET_PATH,
   GLOBAL_TASK_WS_PATH,
@@ -11,13 +12,16 @@ import {
   type GlobalTaskSummaryRow,
 } from '@shared/global-task-mode.js';
 import { SESSION_SEND_DELIVERY_MODES } from '@shared/session-send-delivery.js';
+import { registerQuickDataSyncListeners } from '../src/stores/quick-data-sync.js';
 import { configure as configureApi, configureApiKey, clearApiKey } from '../src/api.js';
 import {
+  brainKey,
   clearGlobalTaskModeSessionState,
   clearTaskModeOpenPersistence,
   computeDefaultMutedServerIds,
   formatTaskJumpQuote,
   formatTaskReplyMessage,
+  GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY,
   GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY,
   GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY,
   GlobalTaskModeStore,
@@ -587,15 +591,23 @@ describe('global-task-mode-store', () => {
     ]);
   });
 
-  it('computes default muted servers from pinnedServerIds and falls back cleanly when none match', () => {
+  it('computes default muted servers from pinnedServerIds, never auto-mutes direct shares (including org_oversight + direct share), and falls back cleanly when none match', () => {
     const servers: GlobalTaskServerSummary[] = [
       { id: 'srv-pin', name: 'Pinned', online: true },
       { id: 'srv-a', name: 'A', online: true },
       { id: 'srv-b', name: 'B', online: false },
+      { id: 'srv-org', name: 'Org Oversight', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' },
+      { id: 'srv-org-scoped', name: 'Org Scoped', online: true, scope: 'sessions', accessScope: 'org_oversight', shareRole: 'viewer', allowedBrainSessions: ['brain_org'] },
+      { id: 'srv-org-mixed-part', name: 'Org Mixed Part', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer', hasDirectShare: true, sessionRoles: { brain_part: 'participant' } },
+      { id: 'srv-org-mixed-legacy', name: 'Org Mixed Legacy', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer', sessionRoles: { brain_part: 'participant' } },
+      { id: 'srv-org-mixed-view', name: 'Org Mixed View', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer', hasDirectShare: true },
+      { id: 'srv-part', name: 'Shared Device', online: true, accessScope: 'server_share', shareRole: 'participant', hasDirectShare: true },
+      { id: 'srv-sess', name: 'Shared Project', online: true, scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', hasDirectShare: true, allowedBrainSessions: ['brain_1'] },
+      { id: 'srv-view', name: 'Shared Viewer', online: true, accessScope: 'server_share', shareRole: 'viewer', hasDirectShare: true },
     ];
 
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b']);
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b']))).toEqual([]);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b', 'srv-org', 'srv-org-scoped']);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b', 'srv-org', 'srv-org-scoped']))).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set())).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, undefined)).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set(['srv-missing']))).toEqual([]);
@@ -1092,5 +1104,986 @@ describe('task mode open-state persistence', () => {
     expect(matchesPendingTaskQuoteTarget(pending, 'srv-2', 'deck_sub_brain2')).toBe(true);
     expect(matchesPendingTaskQuoteTarget(pending, 'srv-2', 'deck_sub_other', 'brain2')).toBe(true);
     expect(matchesPendingTaskQuoteTarget(pending, 'srv-2', 'deck_other')).toBe(false);
+  });
+
+  it('persists mutedProjectKeys, toggles department groups, clears on logout, and respects muted projects & share roles in quick dispatch', () => {
+    const store = new GlobalTaskModeStore();
+    const s1: GlobalTaskServerSummary = {
+      id: 'srv-grp-1',
+      name: 'Eng Node 1',
+      online: true,
+      accessScope: 'org_oversight',
+      shareRole: 'viewer',
+      groupId: 'grp-eng',
+      groupName: 'Engineering',
+    };
+    const s2: GlobalTaskServerSummary = {
+      id: 'srv-grp-2',
+      name: 'Eng Node 2',
+      online: true,
+      accessScope: 'server_share',
+      shareRole: 'participant',
+      groupId: 'grp-eng',
+      groupName: 'Engineering',
+    };
+    // Exercise public store snapshot path cleanly
+    (store as any).applySnapshot({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 5_000,
+      servers: [s1, s2],
+      brains: [
+        {
+          serverId: 'srv-grp-1',
+          serverName: 'Eng Node 1',
+          serverOnline: true,
+          sessionName: 'deck_a_brain',
+          projectName: 'alpha',
+          label: 'Alpha',
+          state: 'idle',
+          agentType: 'claude-code',
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+          groupId: 'grp-eng',
+          groupName: 'Engineering',
+        },
+        {
+          serverId: 'srv-grp-2',
+          serverName: 'Eng Node 2',
+          serverOnline: true,
+          sessionName: 'deck_b_brain',
+          projectName: 'beta',
+          label: 'Beta',
+          state: 'idle',
+          agentType: 'claude-code',
+          accessScope: 'server_share',
+          shareRole: 'participant',
+          groupId: 'grp-eng',
+          groupName: 'Engineering',
+        },
+      ],
+      tasks: [],
+    });
+
+    const mutedProjKey = brainKey('srv-grp-1', 'deck_a_brain');
+    store.toggleMutedProject(mutedProjKey);
+    expect(store.getState().mutedProjectKeys).toEqual([mutedProjKey]);
+    expect(JSON.parse(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)!)).toEqual([mutedProjKey]);
+
+    const reloaded = new GlobalTaskModeStore();
+    expect(reloaded.getState().mutedProjectKeys).toEqual([mutedProjKey]);
+
+    const quick = resolveQuickDispatchBrains(
+      [
+        { serverId: 'srv-grp-1', sessionName: 'deck_a_brain', label: 'Alpha', projectName: 'alpha' },
+        { serverId: 'srv-grp-2', sessionName: 'deck_b_brain', label: 'Beta', projectName: 'beta' },
+      ],
+      [],
+      store.getState().brains,
+      [],
+      undefined,
+      store.getState().mutedProjectKeys,
+    );
+    expect(quick.map((b) => b.sessionName)).toEqual(['deck_b_brain']);
+    expect(quick[0]?.shareRole).toBe('participant');
+    expect(quick[0]?.groupId).toBe('grp-eng');
+
+    // Toggle entire department group off then on
+    store.toggleMutedGroup('grp-eng');
+    expect(store.getState().mutedServerIds.sort()).toEqual(['srv-grp-1', 'srv-grp-2']);
+    store.toggleMutedGroup('grp-eng');
+    expect(store.getState().mutedServerIds).toEqual([]);
+
+    store.clearSessionState();
+    expect(store.getState().mutedProjectKeys).toEqual([]);
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)).toBeNull();
+  });
+
+  it('cascades group filters from a virtual root across three levels, without touching unrelated or cyclic groups', () => {
+    const store = new GlobalTaskModeStore();
+    const servers = [
+      { id: 'mid-server', groupId: 'mid', parentGroupId: 'root', parentGroupName: 'Root' },
+      { id: 'leaf-server', groupId: 'leaf', parentGroupId: 'mid' },
+      { id: 'deep-server', groupId: 'deep', parentGroupId: 'leaf' },
+      { id: 'unrelated', groupId: 'flat' },
+      { id: 'cycle-a', groupId: 'a', parentGroupId: 'b' },
+      { id: 'cycle-b', groupId: 'b', parentGroupId: 'a' },
+      { id: 'self-cycle', groupId: 'self', parentGroupId: 'self' },
+    ].map((server) => ({ ...server, name: server.id, online: true }));
+    (store as any).applySnapshot({ servers, brains: [], tasks: [] });
+
+    store.toggleMutedServer('deep-server');
+    store.toggleMutedGroup('root');
+    expect(store.getState().mutedServerIds).toEqual([]);
+    store.toggleMutedGroup('root');
+    expect(new Set(store.getState().mutedServerIds)).toEqual(new Set(['mid-server', 'leaf-server', 'deep-server']));
+    store.toggleMutedGroup('leaf');
+    expect(store.getState().mutedServerIds).toEqual(['mid-server']);
+    store.toggleMutedGroup('a');
+    store.toggleMutedGroup('self');
+    expect(new Set(store.getState().mutedServerIds)).toEqual(new Set(['mid-server', 'cycle-a', 'self-cycle']));
+  });
+
+  it('prunes latestBrainTexts, rejects stale BRAIN_TEXT, and excludes pinned brains when a session is revoked on the same server (P0-4)', async () => {
+    MockWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 'tok-p04' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+
+    store.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_proj_b', label: 'ProjB', projectName: 'projB' });
+    store.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_proj_a', label: 'ProjA', projectName: 'projA' });
+
+    const now = Date.now();
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true, accessScope: 'server_share', shareRole: 'participant' }],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_proj_a', label: 'ProjA', projectName: 'projA', shareRole: 'participant' }),
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_proj_b', label: 'ProjB', projectName: 'projB', shareRole: 'participant' }),
+      ],
+      tasks: [],
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+      event: { serverId: 'srv-1', serverName: 'Host 1', sessionName: 'deck_proj_a', projectName: 'projA', eventId: 'evt-a-1', text: 'Allowed text', ts: now },
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+      event: { serverId: 'srv-1', serverName: 'Host 1', sessionName: 'deck_proj_b', projectName: 'projB', eventId: 'evt-b-1', text: 'Secret projB text', ts: now },
+    });
+    expect(Object.keys(store.getState().latestBrainTexts).sort()).toEqual([
+      brainKey('srv-1', 'deck_proj_a'),
+      brainKey('srv-1', 'deck_proj_b'),
+    ]);
+
+    // Narrow access on the SAME srv-1 from full -> sessions keeping ONLY deck_proj_a
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now + 1000,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true, accessScope: 'session_share', shareRole: 'participant' }],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_proj_a', label: 'ProjA', projectName: 'projA', accessScope: 'session_share', shareRole: 'participant' }),
+      ],
+      tasks: [],
+    });
+
+    expect(Object.keys(store.getState().latestBrainTexts)).toEqual([brainKey('srv-1', 'deck_proj_a')]);
+    // Late BRAIN_TEXT for revoked deck_proj_b MUST be dropped
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+      event: { serverId: 'srv-1', serverName: 'Host 1', sessionName: 'deck_proj_b', projectName: 'projB', eventId: 'evt-b-late', text: 'Late secret', ts: now + 2000 },
+    });
+    expect(store.getState().latestBrainTexts[brainKey('srv-1', 'deck_proj_b')]).toBeUndefined();
+
+    // Pinned deck_proj_b must be omitted from resolveQuickDispatchBrains!
+    const quick = resolveQuickDispatchBrains(
+      store.getState().pinnedBrains,
+      [],
+      store.getState().brains,
+      store.getState().mutedServerIds,
+      { servers: store.getState().servers },
+      store.getState().mutedProjectKeys,
+    );
+    expect(quick.map((q) => q.sessionName)).toEqual(['deck_proj_a']);
+    release();
+    vi.unstubAllGlobals();
+  });
+
+  it('partitions mutedServerIds and mutedProjectKeys per userId+baseUrl and preserves them across logout/account-switch while migrating legacy keys (P0-6)', () => {
+    localStorage.setItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY, JSON.stringify(['legacy-srv']));
+    localStorage.setItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY, JSON.stringify(['legacy-srv:legacy-proj']));
+
+    const store = new GlobalTaskModeStore();
+    // Account A on base1 migrates legacy keys once and customizes filters
+    store.setAuthScope({ userId: 'user-A', baseUrl: 'https://cloud.a.test/' }, { sync: false });
+    expect(store.getState().mutedServerIds).toEqual(['legacy-srv']);
+    expect(store.getState().mutedProjectKeys).toEqual(['legacy-srv:legacy-proj']);
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)).toBeNull();
+
+    store.setMutedServerIds(['srv-A']);
+    store.setMutedProjectKeys(['srv-A:projA']);
+
+    // Logout -> clearSessionState wipes in-memory state WITHOUT erasing user-A's scoped storage
+    store.clearSessionState();
+    expect(store.getState().mutedServerIds).toEqual([]);
+    expect(store.getState().mutedProjectKeys).toEqual([]);
+
+    // Login Account B on same server -> isolated clean state
+    store.setAuthScope({ userId: 'user-B', baseUrl: 'https://cloud.a.test' }, { sync: false });
+    expect(store.getState().mutedServerIds).toEqual([]);
+    expect(store.getState().mutedProjectKeys).toEqual([]);
+    store.setMutedServerIds(['srv-B']);
+    store.setMutedProjectKeys(['srv-B:projB']);
+
+    // Login Account A on a DIFFERENT server -> isolated by baseUrl origin
+    store.clearSessionState();
+    store.setAuthScope({ userId: 'user-A', baseUrl: 'https://other.b.test' }, { sync: false });
+    expect(store.getState().mutedServerIds).toEqual([]);
+
+    // Switch back to Account A on original server -> Account A's exact filters return!
+    store.clearSessionState();
+    store.setAuthScope({ userId: 'user-A', baseUrl: 'https://cloud.a.test' }, { sync: false });
+    expect(store.getState().mutedServerIds).toEqual(['srv-A']);
+    expect(store.getState().mutedProjectKeys).toEqual(['srv-A:projA']);
+  });
+
+  it('drops out-of-scope UPSERT alongside BRAIN_TEXT while keeping pinnedBrains preferences and owner/allowed UPSERTs (R3 P0-2)', async () => {
+    MockWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 'tok-p02-upsert' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    const store = new GlobalTaskModeStore();
+    configureApi('https://app.im.codes');
+    configureApiKey('test-bearer-key');
+    store.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_proj_b', label: 'ProjB', projectName: 'projB' });
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+
+    const now = Date.now();
+    // Narrowed to session_share with ONLY deck_proj_a; full owner server srv-owner keeps owner access
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now,
+      servers: [
+        { id: 'srv-1', name: 'Shared Host', online: true, accessScope: 'session_share', shareRole: 'participant' },
+        { id: 'srv-owner', name: 'Owner Host', online: true, accessScope: 'owner', shareRole: 'owner' },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_proj_a', label: 'ProjA', projectName: 'projA', accessScope: 'session_share', shareRole: 'participant' }),
+      ],
+      tasks: [],
+    });
+
+    // Negative controls: UPSERT for revoked deck_proj_b on srv-1 AND unknown server srv-revoked are DROPPED
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-1', brainSession: 'deck_proj_b', taskId: 'tsk_revoked_b' }),
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-revoked', brainSession: 'deck_any', taskId: 'tsk_revoked_srv' }),
+    });
+    expect(store.getState().tasks).toEqual([]);
+
+    // Positive controls: allowed session_share UPSERT and owner UPSERT apply; pinnedBrains preference stays intact
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-1', brainSession: 'deck_proj_a', taskId: 'tsk_allowed_a' }),
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-owner', brainSession: 'deck_new_own', taskId: 'tsk_owner_new' }),
+    });
+    expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_allowed_a', 'tsk_owner_new']);
+    expect(store.getState().pinnedBrains.map((p) => p.sessionName)).toEqual(['deck_proj_b']);
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('falls back to fenced HTTP snapshot when WS is closed or send throws and rejects out-of-order HTTP stats (R3 P0-3)', async () => {
+    MockWebSocket.instances = [];
+    configureApi('https://app.im.codes');
+    configureApiKey('test-bearer-key');
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    let resolveReq1!: (res: Response) => void;
+    let resolveReq2!: (res: Response) => void;
+    let resolveReq3!: (res: Response) => void;
+    const requestedUrls: string[] = [];
+    const abortedSignals: boolean[] = [];
+    let callIdx = 0;
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return Promise.resolve(new Response(JSON.stringify({ ticket: 'tok-p03-http' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      }
+      if (url.includes(GLOBAL_TASK_SNAPSHOT_PATH)) {
+        requestedUrls.push(url);
+        const idx = ++callIdx;
+        const idxZero = idx - 1;
+        abortedSignals[idxZero] = false;
+        init?.signal?.addEventListener('abort', () => { abortedSignals[idxZero] = true; });
+        return new Promise<Response>((resolve) => {
+          if (idx === 1) resolveReq1 = resolve;
+          else if (idx === 2) resolveReq2 = resolve;
+          else resolveReq3 = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    // Force WS send failure on filter mutation to test out-of-order HTTP fallback
+    ws.send = () => { throw new Error('ws send failed'); };
+
+    const projB = brainKey('srv-1', 'deck_b');
+    const projC = brainKey('srv-1', 'deck_c');
+    // Toggle 1 -> wait until HTTP request 1 is in-flight over fetch, then immediately Toggle 2 -> aborts req1!
+    store.setMutedProjectKeys([projB]);
+    await vi.waitFor(() => expect(requestedUrls.length).toBe(1));
+    store.setMutedProjectKeys([projB, projC]);
+
+    await vi.waitFor(() => expect(requestedUrls.length).toBe(2));
+    expect(abortedSignals[0]).toBe(true);
+
+    // Response 2 (newer filter) arrives FIRST with authoritative stats h24=4
+    resolveReq2(new Response(JSON.stringify({
+      ts: 2_000,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a', label: 'A', projectName: 'a' }),
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_b', label: 'B', projectName: 'b' }),
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_c', label: 'C', projectName: 'c' }),
+      ],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_new_filter' })],
+      stats: {
+        h24: { completedCount: 4, avgDurationMs: 12_000 },
+        h48: { completedCount: 4, avgDurationMs: 12_000 },
+        w1: { completedCount: 8, avgDurationMs: 12_000 },
+        m1: { completedCount: 16, avgDurationMs: 12_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    await vi.waitFor(() => expect(store.getState().stats?.h24.completedCount).toBe(4));
+
+    // Late Response 1 (stale filter) arrives OUT OF ORDER with stats h24=99 -> MUST be rejected!
+    resolveReq1(new Response(JSON.stringify({
+      ts: 1_000,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+      brains: [],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_c', taskId: 'tsk_stale_filter' })],
+      stats: {
+        h24: { completedCount: 99, avgDurationMs: 99_000 },
+        h48: { completedCount: 99, avgDurationMs: 99_000 },
+        w1: { completedCount: 99, avgDurationMs: 99_000 },
+        m1: { completedCount: 99, avgDurationMs: 99_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(store.getState().stats?.h24.completedCount).toBe(4);
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_new_filter']);
+    // Closed-WS toggle also falls back to HTTP snapshot & ignores late HTTP after WS reconnect snapshot
+    ws.simulateUnexpectedClose();
+    store.setMutedProjectKeys([projB]);
+    await vi.waitFor(() => expect(requestedUrls.length).toBe(3));
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(2), { timeout: 3_000 });
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 3_000,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+      brains: [makeBrain({ serverId: 'srv-1', sessionName: 'deck_a', label: 'A', projectName: 'a' })],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_ws_won' })],
+      stats: {
+        h24: { completedCount: 7, avgDurationMs: 5_000 },
+        h48: { completedCount: 7, avgDurationMs: 5_000 },
+        w1: { completedCount: 7, avgDurationMs: 5_000 },
+        m1: { completedCount: 7, avgDurationMs: 5_000 },
+      },
+    });
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_ws_won']);
+    expect(store.getState().stats?.h24.completedCount).toBe(7);
+    resolveReq3(new Response(JSON.stringify({
+      ts: 2_500,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+      brains: [],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_late_http' })],
+      stats: {
+        h24: { completedCount: 88, avgDurationMs: 88_000 },
+        h48: { completedCount: 88, avgDurationMs: 88_000 },
+        w1: { completedCount: 88, avgDurationMs: 88_000 },
+        m1: { completedCount: 88, avgDurationMs: 88_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_ws_won']);
+    expect(store.getState().stats?.h24.completedCount).toBe(7);
+
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('distinguishes full vs session-scoped org_oversight on events, cache pruning, and quick dispatch while preserving viewer role (R4 P0-2)', async () => {
+    MockWebSocket.instances = [];
+    configureApi('https://app.im.codes');
+    configureApiKey('test-bearer-key');
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(
+      new Response(JSON.stringify({ ticket: 'tok-p02-org' }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    )));
+    const store = new GlobalTaskModeStore();
+    await store.start();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 1_000,
+      servers: [
+        { id: 'srv-org-full', name: 'Org Full', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' },
+        { id: 'srv-org-scoped', name: 'Org Scoped', online: true, scope: 'sessions', accessScope: 'org_oversight', shareRole: 'viewer' },
+        { id: 'srv-org-legacy', name: 'Org Legacy', online: true, accessScope: 'org_oversight', shareRole: 'viewer' },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-org-full', sessionName: 'deck_known_full', label: 'Known Full', accessScope: 'org_oversight', shareRole: 'viewer' }),
+        makeBrain({ serverId: 'srv-org-scoped', sessionName: 'deck_known_scoped', label: 'Known Scoped', accessScope: 'org_oversight', shareRole: 'viewer' }),
+        makeBrain({ serverId: 'srv-org-legacy', sessionName: 'deck_known_legacy', label: 'Known Legacy', accessScope: 'org_oversight', shareRole: 'viewer' }),
+      ],
+      tasks: [],
+    });
+
+    // Post-snapshot events for newly created brains:
+    // Positive: full org_oversight accepts new brain UPSERT + BRAIN_TEXT
+    // Negative: scoped org_oversight & legacy org_oversight (omitted scope) reject unseen brain events
+    for (const [srvId, sessName, tid, evtId] of [
+      ['srv-org-full', 'deck_new_full', 'tsk_new_full', 'evt_new_full'],
+      ['srv-org-scoped', 'deck_new_scoped', 'tsk_new_scoped', 'evt_new_scoped'],
+      ['srv-org-legacy', 'deck_new_legacy', 'tsk_new_legacy', 'evt_new_legacy'],
+    ] as const) {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: makeTask({
+          serverId: srvId,
+          brainSession: sessName,
+          taskId: tid,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        }),
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+        event: {
+          serverId: srvId,
+          serverName: srvId,
+          sessionName: sessName,
+          eventId: evtId,
+          text: `msg ${srvId}`,
+          ts: 2_000,
+        },
+      });
+    }
+
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_new_full']);
+    expect(store.getLatestBrainText('srv-org-full', 'deck_new_full')?.text).toBe('msg srv-org-full');
+    expect(store.getLatestBrainText('srv-org-scoped', 'deck_new_scoped')).toBeUndefined();
+    expect(store.getLatestBrainText('srv-org-legacy', 'deck_new_legacy')).toBeUndefined();
+
+    // Viewer role remains non-sendable in quick dispatch
+    const quick = resolveQuickDispatchBrains(
+      [{ serverId: 'srv-org-full', sessionName: 'deck_known_full', label: 'Known Full' }],
+      [],
+      store.getState().brains,
+      [],
+      { servers: store.getState().servers },
+      [],
+    );
+    expect(quick).toEqual([]);
+
+    // Cache pruning on next snapshot keeps authorized full-scope brain text once listed and excludes revoked/unseen scoped brains
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 3_000,
+      servers: [
+        { id: 'srv-org-full', name: 'Org Full', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' },
+        { id: 'srv-org-scoped', name: 'Org Scoped', online: true, scope: 'sessions', accessScope: 'org_oversight', shareRole: 'viewer' },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-org-full', sessionName: 'deck_new_full', label: 'New Full', accessScope: 'org_oversight', shareRole: 'viewer' }),
+        makeBrain({ serverId: 'srv-org-scoped', sessionName: 'deck_known_scoped', label: 'Known Scoped', accessScope: 'org_oversight', shareRole: 'viewer' }),
+      ],
+      tasks: [],
+    });
+    expect(store.getLatestBrainText('srv-org-full', 'deck_new_full')?.text).toBe('msg srv-org-full');
+    expect(store.getLatestBrainText('srv-org-scoped', 'deck_new_scoped')).toBeUndefined();
+    expect(store.getLatestBrainText('srv-org-legacy', 'deck_new_legacy')).toBeUndefined();
+
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('prevents unconfirmed initial WS snapshot from overwriting filtered stats or aborting matching HTTP fallback when SET_FILTER fails on reconnect (R4 P0-3)', async () => {
+    MockWebSocket.instances = [];
+    configureApi('https://app.im.codes');
+    configureApiKey('test-bearer-key');
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+
+    const httpUrls: string[] = [];
+    const aborted: boolean[] = [];
+    const resolvers: Array<(res: Response) => void> = [];
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return Promise.resolve(new Response(JSON.stringify({ ticket: 'tok-r4-p03' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      }
+      if (url.includes(GLOBAL_TASK_SNAPSHOT_PATH)) {
+        httpUrls.push(url);
+        const idx = httpUrls.length - 1;
+        aborted[idx] = false;
+        init?.signal?.addEventListener('abort', () => { aborted[idx] = true; });
+        return new Promise<Response>((resolve) => {
+          resolvers[idx] = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+
+    const store = new GlobalTaskModeStore();
+    store.setMutedServerIds(['srv-2']);
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 1_000,
+      filterConfirmed: true,
+      appliedFilter: { mutedServerIds: ['srv-2'], mutedProjectKeys: [] },
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        { id: 'srv-2', name: 'Host 2', online: true },
+      ],
+      brains: [makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' })],
+      tasks: [
+        makeTask({
+          serverId: 'srv-1',
+          brainSession: 'deck_a',
+          taskId: 'tsk_initial_filtered',
+          scheduling: { dependsOn: ['tsk_dep_same'], dependencyTitles: { tsk_dep_same: 'Same ACL Dep' } },
+        }),
+      ],
+      stats: {
+        h24: { completedCount: 4, avgDurationMs: 10_000 },
+        h48: { completedCount: 4, avgDurationMs: 10_000 },
+        w1: { completedCount: 4, avgDurationMs: 10_000 },
+        m1: { completedCount: 4, avgDurationMs: 10_000 },
+      },
+    });
+    expect(store.getState().stats?.h24.completedCount).toBe(4);
+
+    // Disconnect and reconnect; first SET_FILTER on open fails -> unified fallback starts HTTP request!
+    ws1.simulateUnexpectedClose();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(2), { timeout: 3_000 });
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.send = () => { throw new Error('reconnect set_filter send failed'); };
+    ws2.simulateOpen();
+
+    // Sync open fallback launched HTTP snapshot with mutedServerIds=srv-2
+    await vi.waitFor(() => expect(httpUrls.length).toBe(1));
+    expect(httpUrls[0]).toContain('mutedServerIds=srv-2');
+
+    // Server sends initial unconfirmed WS SNAPSHOT (with SAME ACL [srv-1, srv-2], and unfiltered stats=99!) BEFORE HTTP resolves
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 2_000,
+      filterConfirmed: false,
+      appliedFilter: { mutedServerIds: [], mutedProjectKeys: [] },
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        { id: 'srv-2', name: 'Host 2', online: true },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
+        makeBrain({ serverId: 'srv-2', sessionName: 'deck_b' }),
+      ],
+      tasks: [
+        makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_initial_filtered' }),
+        makeTask({ serverId: 'srv-2', brainSession: 'deck_b', taskId: 'tsk_unfiltered_noise' }),
+      ],
+      stats: {
+        h24: { completedCount: 99, avgDurationMs: 99_000 },
+        h48: { completedCount: 99, avgDurationMs: 99_000 },
+        w1: { completedCount: 99, avgDurationMs: 99_000 },
+        m1: { completedCount: 99, avgDurationMs: 99_000 },
+      },
+    });
+
+    // Unconfirmed same-ACL initial WS snapshot preserves HTTP fallback, scheduling, and filtered stats!
+    expect(aborted[0]).toBe(false);
+    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-2']);
+    expect(store.getState().stats?.h24.completedCount).toBe(4);
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_initial_filtered']);
+    expect(store.getState().tasks[0]?.scheduling).toEqual({
+      dependsOn: ['tsk_dep_same'],
+      dependencyTitles: { tsk_dep_same: 'Same ACL Dep' },
+    });
+
+    // HTTP fallback arrives AFTER initial WS snapshot -> delivers authoritative filtered tasks, servers, and stats!
+    resolvers[0]!(new Response(JSON.stringify({
+      ts: 3_000,
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        { id: 'srv-2', name: 'Host 2', online: true },
+      ],
+      brains: [makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' })],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_http_authoritative' })],
+      stats: {
+        h24: { completedCount: 12, avgDurationMs: 6_000 },
+        h48: { completedCount: 12, avgDurationMs: 6_000 },
+        w1: { completedCount: 12, avgDurationMs: 6_000 },
+        m1: { completedCount: 12, avgDurationMs: 6_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    await vi.waitFor(() => expect(store.getState().stats?.h24.completedCount).toBe(12));
+    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-2']);
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_http_authoritative']);
+
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('invalidates in-flight older HTTP and clears stale stats when ACL-only WS snapshot revokes/narrows permissions, and uses mute-independent allowedBrainSessions (R5 P0-2)', async () => {
+    MockWebSocket.instances = [];
+    configureApi('https://app.im.codes');
+    configureApiKey('test-bearer-key');
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+
+    const httpUrls: string[] = [];
+    const aborted: boolean[] = [];
+    const resolvers: Array<(res: Response) => void> = [];
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return Promise.resolve(new Response(JSON.stringify({ ticket: 'tok-r5-p02' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      }
+      if (url.includes(GLOBAL_TASK_SNAPSHOT_PATH)) {
+        httpUrls.push(url);
+        const idx = httpUrls.length - 1;
+        aborted[idx] = false;
+        init?.signal?.addEventListener('abort', () => { aborted[idx] = true; });
+        return new Promise<Response>((resolve) => {
+          resolvers[idx] = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+
+    const store = new GlobalTaskModeStore();
+    store.setMutedServerIds(['srv-muted-proj']);
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 1_000,
+      filterConfirmed: true,
+      appliedFilter: { mutedServerIds: ['srv-muted-proj'], mutedProjectKeys: [] },
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        { id: 'srv-2', name: 'Host 2', online: true, scope: 'full', accessScope: 'server_share', shareRole: 'participant' },
+        {
+          id: 'srv-muted-proj',
+          name: 'Muted Project Server',
+          online: true,
+          scope: 'sessions',
+          allowedBrainSessions: ['deck_allowed'],
+          accessScope: 'session_share',
+          shareRole: 'participant',
+        },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
+        makeBrain({ serverId: 'srv-2', sessionName: 'deck_b', accessScope: 'server_share', shareRole: 'participant' }),
+      ],
+      tasks: [
+        makeTask({
+          serverId: 'srv-1',
+          brainSession: 'deck_a',
+          taskId: 'tsk_kept',
+          scheduling: {
+            dependsOn: ['tsk_dep_a', 'tsk_dep_b'],
+            dependencyTitles: { tsk_dep_a: 'Alpha Dep', tsk_dep_b: 'Beta Secret Dep' },
+            completedDepIds: ['tsk_dep_b'],
+            note: 'Waiting on deps',
+          },
+        }),
+        makeTask({
+          serverId: 'srv-1',
+          brainSession: 'deck_a',
+          taskId: 'tsk_omitted_from_acl_snap',
+          scheduling: {
+            manual: true,
+            dependsOn: ['tsk_dep_b'],
+            dependencyTitles: { tsk_dep_b: 'Beta Secret Dep' },
+            completedDepIds: ['tsk_dep_b'],
+            note: 'Manual wait preserved',
+          },
+        }),
+        makeTask({ serverId: 'srv-2', brainSession: 'deck_b', taskId: 'tsk_srv2_revoked', accessScope: 'server_share', shareRole: 'participant' }),
+      ],
+      stats: {
+        h24: { completedCount: 10, avgDurationMs: 10_000 },
+        h48: { completedCount: 10, avgDurationMs: 10_000 },
+        w1: { completedCount: 10, avgDurationMs: 10_000 },
+        m1: { completedCount: 10, avgDurationMs: 10_000 },
+      },
+    });
+    expect(store.getState().stats?.h24.completedCount).toBe(10);
+
+    // Closed WS + filter toggle starts HTTP fallback #0 BEFORE revocation happens on server!
+    ws1.simulateUnexpectedClose();
+    store.setMutedProjectKeys([brainKey('srv-1', 'deck_muted_p')]);
+    await vi.waitFor(() => expect(httpUrls.length).toBe(1));
+
+    // Reconnect WS where SET_FILTER fails, and initial unconfirmed WS SNAPSHOT delivers REVOKED srv-2!
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(2), { timeout: 3_000 });
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.send = () => { throw new Error('ws2 set_filter failed'); };
+    ws2.simulateOpen();
+    await vi.waitFor(() => expect(httpUrls.length).toBe(2));
+
+    // Initial unconfirmed WS SNAPSHOT has srv-2 revoked!
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 2_000,
+      filterConfirmed: false,
+      appliedFilter: { mutedServerIds: [], mutedProjectKeys: [] },
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        {
+          id: 'srv-muted-proj',
+          name: 'Muted Project Server',
+          online: true,
+          scope: 'sessions',
+          allowedBrainSessions: ['deck_allowed'],
+          accessScope: 'session_share',
+          shareRole: 'participant',
+        },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
+        makeBrain({ serverId: 'srv-muted-proj', sessionName: 'deck_allowed', accessScope: 'session_share', shareRole: 'participant' }),
+      ],
+      tasks: [
+        makeTask({
+          serverId: 'srv-1',
+          brainSession: 'deck_a',
+          taskId: 'tsk_kept',
+          scheduling: {
+            dependsOn: ['tsk_dep_a'],
+            dependencyTitles: { tsk_dep_a: 'Alpha Dep' },
+            hiddenDependencyCount: 1,
+            note: 'Waiting on deps',
+          },
+        }),
+      ],
+      stats: {
+        h24: { completedCount: 77, avgDurationMs: 77_000 },
+        h48: { completedCount: 77, avgDurationMs: 77_000 },
+        w1: { completedCount: 77, avgDurationMs: 77_000 },
+        m1: { completedCount: 77, avgDurationMs: 77_000 },
+      },
+    });
+
+    // Substantive ACL change resets stale stats to null, revokes srv-2 + task, aborts pre-revocation HTTP,
+    // replaces still-visible task scheduling with projected deps (or sanitizes omitted task scheduling),
+    // and triggers fresh HTTP refetch!
+    expect(aborted[1]).toBe(true);
+    expect(store.getState().stats).toBeNull();
+    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-muted-proj']);
+    expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_kept', 'tsk_omitted_from_acl_snap']);
+    expect(store.getState().tasks.find((t) => t.taskId === 'tsk_kept')?.scheduling).toEqual({
+      dependsOn: ['tsk_dep_a'],
+      dependencyTitles: { tsk_dep_a: 'Alpha Dep' },
+      hiddenDependencyCount: 1,
+      note: 'Waiting on deps',
+    });
+    expect(store.getState().tasks.find((t) => t.taskId === 'tsk_omitted_from_acl_snap')?.scheduling).toEqual({
+      manual: true,
+      hiddenDependencyCount: 1,
+      note: 'Manual wait preserved',
+    });
+    await vi.waitFor(() => expect(httpUrls.length).toBe(3));
+
+    // Stale pre-revocation HTTP #1 arrives late with srv-2, tsk_srv2_revoked, and stats=10 -> MUST NOT restore!
+    resolvers[1]!(new Response(JSON.stringify({
+      ts: 1_500,
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        { id: 'srv-2', name: 'Host 2', online: true, scope: 'full', accessScope: 'server_share', shareRole: 'participant' },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
+        makeBrain({ serverId: 'srv-2', sessionName: 'deck_b', accessScope: 'server_share', shareRole: 'participant' }),
+      ],
+      tasks: [
+        makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_kept' }),
+        makeTask({ serverId: 'srv-2', brainSession: 'deck_b', taskId: 'tsk_srv2_revoked', accessScope: 'server_share', shareRole: 'participant' }),
+      ],
+      stats: {
+        h24: { completedCount: 10, avgDurationMs: 10_000 },
+        h48: { completedCount: 10, avgDurationMs: 10_000 },
+        w1: { completedCount: 10, avgDurationMs: 10_000 },
+        m1: { completedCount: 10, avgDurationMs: 10_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(store.getState().stats).toBeNull();
+    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-muted-proj']);
+    expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_kept', 'tsk_omitted_from_acl_snap']);
+    expect(store.getState().tasks.find((t) => t.taskId === 'tsk_kept')?.scheduling?.dependencyTitles).toEqual({ tsk_dep_a: 'Alpha Dep' });
+
+    // Authoritative refetched HTTP #2 resolves -> applies clean narrowed stats & mute-independent allowedBrainSessions
+    resolvers[2]!(new Response(JSON.stringify({
+      ts: 3_000,
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        {
+          id: 'srv-muted-proj',
+          name: 'Muted Project Server',
+          online: true,
+          scope: 'sessions',
+          allowedBrainSessions: ['deck_allowed'],
+          accessScope: 'session_share',
+          shareRole: 'participant',
+        },
+      ],
+      brains: [makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' })],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_kept' })],
+      stats: {
+        h24: { completedCount: 3, avgDurationMs: 4_000 },
+        h48: { completedCount: 3, avgDurationMs: 4_000 },
+        w1: { completedCount: 3, avgDurationMs: 4_000 },
+        m1: { completedCount: 3, avgDurationMs: 4_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await vi.waitFor(() => expect(store.getState().stats?.h24.completedCount).toBe(3));
+
+    // Unmute srv-muted-proj (note brains list had zero entries for it while muted!) ->
+    // mute-independent allowedBrainSessions STILL allows deck_allowed and rejects deck_forbidden!
+    store.setMutedServerIds([]);
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-muted-proj', brainSession: 'deck_allowed', taskId: 'tsk_allowed_unmuted' }),
+    });
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-muted-proj', brainSession: 'deck_forbidden', taskId: 'tsk_forbidden_unmuted' }),
+    });
+    expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_allowed_unmuted', 'tsk_kept']);
+
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('forwards quick_data.updated frames over global-task WS to quick-data sync listeners', async () => {
+    const receivedVersions: Array<string | null | undefined> = [];
+    registerQuickDataSyncListeners({
+      onServerUpdate: (version) => {
+        receivedVersions.push(version);
+      },
+      onReconnect: () => {},
+    });
+
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      ts: 1000,
+      servers: [],
+      brains: [],
+      tasks: [],
+      stats: null,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })));
+    configureApi('https://hub.example');
+    configureApiKey('tok-qd-ws');
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws.simulateOpen();
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED,
+      version: 'qd-ver-123',
+    });
+
+    expect(receivedVersions).toEqual(['qd-ver-123']);
+
+    registerQuickDataSyncListeners({
+      onServerUpdate: () => {},
+      onReconnect: () => {},
+    });
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('signals quick-data reconnect lifecycle on global-task WS first open vs reconnect', async () => {
+    const reconnectFlags: Array<boolean | undefined> = [];
+    registerQuickDataSyncListeners({
+      onServerUpdate: () => {},
+      onReconnect: (opts) => {
+        reconnectFlags.push(opts?.isReconnect);
+      },
+    });
+
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      ts: 1000,
+      servers: [],
+      brains: [],
+      tasks: [],
+      stats: null,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })));
+    configureApi('https://hub.example');
+    configureApiKey('tok-qd-reconnect');
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws1 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws1.simulateOpen();
+    expect(reconnectFlags).toEqual([false]);
+
+    ws1.simulateUnexpectedClose(1006);
+    await new Promise((r) => setTimeout(r, 1100));
+    const ws2 = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws2.simulateOpen();
+    expect(reconnectFlags).toEqual([false, true]);
+
+    registerQuickDataSyncListeners({
+      onServerUpdate: () => {},
+      onReconnect: () => {},
+    });
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
   });
 });

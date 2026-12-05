@@ -110,8 +110,17 @@ function makeMockDb() {
         const member = teamMembers.get(params[0] as string)?.get(params[1] as string);
         return member ? ({ role: member.role } as T) : null;
       }
-      if (s.includes('select * from teams where id = $1')) {
+      if (s.includes('from users where id = $1')) {
+        return { id: String(params[0]) } as T;
+      }
+      if (s.includes('from teams where id = $1') && !s.startsWith('update')) {
         return (teams.get(params[0] as string) ?? null) as T | null;
+      }
+      if (s.includes('select team_id from team_invites where token = $1')) {
+        const now = Number(params[1]);
+        const invite = [...invites.values()].find((entry) => entry.token === params[0]);
+        if (!invite || invite.used_at != null || invite.expires_at <= now) return null;
+        return { team_id: invite.team_id } as T;
       }
       if (s.includes('update team_invites set used_at = $1 where token = $2 and used_at is null and expires_at > $1 returning')) {
         const now = Number(params[0]);
@@ -155,9 +164,17 @@ function makeMockDb() {
         const document = documents.get(version.document_id);
         return document && document.enterprise_id === params[2] ? ({ id: version.id } as T) : null;
       }
-      if (s.includes('select enterprise_id from shared_project_enrollments where id = $1')) {
+      if (
+        s.includes('select enterprise_id from shared_project_enrollments where id = $1')
+        || s.includes('select enterprise_id, canonical_repo_id, workspace_id, scope from shared_project_enrollments where id = $1')
+      ) {
         const enrollment = enrollments.get(params[0] as string);
-        return enrollment ? ({ enterprise_id: enrollment.enterprise_id } as T) : null;
+        return enrollment ? ({
+          enterprise_id: enrollment.enterprise_id,
+          canonical_repo_id: enrollment.canonical_repo_id,
+          workspace_id: enrollment.workspace_id,
+          scope: enrollment.scope,
+        } as T) : null;
       }
       if (s.includes('select allow_degraded_provider_support, allow_local_fallback, require_full_provider_support from shared_scope_policy_overrides where enrollment_id = $1')) {
         const override = policyOverrides.get(params[0] as string);
@@ -568,7 +585,13 @@ describe('shared-agent-context server control plane', () => {
     expect(res.status).toBe(201);
     const workspace = await res.json() as { id: string };
 
-    res = await app.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+    const trustedCrudEnv = makeEnv(mockDb.db);
+    trustedCrudEnv.resolveSshAliasEndpoint = (alias: string) => (
+      alias === 'github.com' ? { hostname: 'github.com', port: '22' } : null
+    );
+    const trustedCrudApp = await buildTestApp(trustedCrudEnv);
+
+    res = await trustedCrudApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
       canonicalRepoId: 'github.com/acme/repo',
       aliasRepoId: 'git@github.com:acme/repo.git',
       reason: 'ssh-https-equivalent',
@@ -861,6 +884,175 @@ describe('shared-agent-context server control plane', () => {
     }, 'user-admin'));
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: 'invalid_alias_target' });
+  });
+
+  it('never trusts client-reported resolvedAliasHost and enforces server-side endpoint+port checks with explicit migration fallback', async () => {
+    // 1. Client lies about resolvedAliasHost without server verification -> rejected (explicit_migration_required)
+    let res = await app.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: '10.20.30.211:2222/group/sub/repo',
+      aliasRepoId: 'git@gitlab-untrusted-alias:group/sub/repo.git',
+      resolvedAliasHost: '10.20.30.211:2222',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    // 2. Different explicit ports never silently equate (even on identical hostname + subgroup),
+    // and unverified SSH/SCP remotes (even public domains or explicit-port IPs) fail closed without trusted server proof.
+    res = await app.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: '10.20.30.211:2222/group/sub/repo',
+      aliasRepoId: 'ssh://git@10.20.30.211:2223/group/sub/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    res = await app.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: 'github.com/acme/repo',
+      aliasRepoId: 'git@github.com:acme/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    res = await app.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: '10.20.30.211:2222/group/sub/repo',
+      aliasRepoId: 'ssh://git@10.20.30.211:2222/group/sub/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    // Malformed percent-encoding in SSH alias returns 400 invalid_alias (never throws URIError).
+    res = await app.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: 'github.com/acme/repo',
+      aliasRepoId: 'ssh://%ZZ@github.com/acme/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'invalid_alias' });
+
+    // 3. Trusted server SSH resolver verifies real endpoint + port (including HostName/Port rewrites & missing port rejection)
+    const trustedEnv = makeEnv(mockDb.db);
+    trustedEnv.resolveSshAliasEndpoint = async (alias: string) => {
+      if (alias === 'gitlab-trusted-alias') return { hostname: '10.20.30.211', port: '2222' };
+      if (alias === 'github.com') return { hostname: 'ssh.github.com', port: '443' };
+      if (alias === '10.20.30.211') return { hostname: '10.99.99.99', port: '22' };
+      if (alias === 'missing-port-alias') return { hostname: 'missing-port-alias' };
+      return null;
+    };
+    const trustedApp = await buildTestApp(trustedEnv);
+
+    // Public domain & explicit-port IP rewritten by SSH config cannot silently equate with original host.
+    res = await trustedApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: 'github.com/acme/repo',
+      aliasRepoId: 'git@github.com:acme/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    res = await trustedApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: '10.20.30.211:2222/group/sub/repo',
+      aliasRepoId: 'ssh://git@10.20.30.211:2222/group/sub/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    // Resolver missing port for SCP alias without explicit port fails closed.
+    res = await trustedApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: 'missing-port-alias/group/sub/repo',
+      aliasRepoId: 'git@missing-port-alias:group/sub/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    // Explicit :0 with trusted default port 22 MUST reject cleanly instead of validating 22 and storing :0.
+    const zeroEnv = makeEnv(mockDb.db);
+    zeroEnv.resolveSshAliasEndpoint = () => ({ hostname: 'example.test', port: '22' });
+    const zeroApp = await buildTestApp(zeroEnv);
+    res = await zeroApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: 'example.test:0/acme/repo',
+      aliasRepoId: 'ssh://git@example.test:0/acme/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'invalid_canonical_repo_id' });
+
+    res = await zeroApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: 'example.test/acme/repo',
+      aliasRepoId: 'ssh://git@example.test:0/acme/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'invalid_alias' });
+
+    res = await trustedApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: '10.20.30.211:2222/group/sub/repo',
+      aliasRepoId: 'git@gitlab-trusted-alias:group/sub/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(201);
+
+    res = await trustedApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: '10.20.30.211:2222/group/sub/repo',
+      aliasRepoId: 'ssh://git@gitlab-trusted-alias:2223/group/sub/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    // Unverifiable / cross-port alias goes through explicit-migration path explicitly
+    res = await trustedApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: '10.20.30.211:2222/group/sub/repo',
+      aliasRepoId: 'ssh://git@gitlab-trusted-alias:2223/group/sub/repo.git',
+      reason: 'explicit-migration',
+    }, 'user-admin'));
+    expect(res.status).toBe(201);
+
+    // 4. Same-name SSH alias MUST fail closed without authoritative endpoint proof (never equate strings!)
+    res = await app.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: 'corp-alias/group/sub/repo',
+      aliasRepoId: 'git@corp-alias:group/sub/repo.git',
+      reason: 'ssh-https-equivalent',
+    }, 'user-admin'));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'explicit_migration_required' });
+
+    // Unproven same-name SSH alias is allowed via explicit-migration (not treated as redundant).
+    res = await app.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+      canonicalRepoId: 'corp-alias/group/sub/repo',
+      aliasRepoId: 'git@corp-alias:group/sub/repo.git',
+      reason: 'explicit-migration',
+    }, 'user-admin'));
+    expect(res.status).toBe(201);
+
+    // 5. Resolver null, sync throw, async rejection, or invalid port MUST fail closed and reject equivalence.
+    const edgeCases: Array<{
+      label: string;
+      resolver: Env['resolveSshAliasEndpoint'];
+    }> = [
+      { label: 'null', resolver: () => null },
+      { label: 'sync-throw', resolver: () => { throw new Error('sync boom'); } },
+      { label: 'async-reject', resolver: async () => { throw new Error('async boom'); } },
+      { label: 'port-out-of-range', resolver: () => ({ hostname: 'corp-alias', port: '99999' }) },
+      { label: 'port-non-numeric', resolver: () => ({ hostname: 'corp-alias', port: 'abc' }) },
+      { label: 'port-zero', resolver: () => ({ hostname: 'corp-alias', port: '0' }) },
+    ];
+    for (const edge of edgeCases) {
+      const edgeEnv = makeEnv(mockDb.db);
+      edgeEnv.resolveSshAliasEndpoint = edge.resolver;
+      const edgeApp = await buildTestApp(edgeEnv);
+      const r = await edgeApp.request(...req('/api/shared-context/enterprises/team-1/repository-aliases', 'POST', {
+        canonicalRepoId: 'corp-alias/group/sub/repo',
+        aliasRepoId: `git@corp-alias-${edge.label}:group/sub/repo.git`.replace(`-${edge.label}`, ''),
+        reason: 'ssh-https-equivalent',
+      }, 'user-admin'));
+      expect(r.status, edge.label).toBe(400);
+      expect(await r.json(), edge.label).toEqual({ error: 'explicit_migration_required' });
+    }
   });
 
   it('returns personal-only visibility when a member has no project enrollment', async () => {

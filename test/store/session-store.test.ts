@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { readFile } from 'node:fs/promises';
@@ -134,7 +134,10 @@ async function loadStoreInFreshProcess(sessionName: string): Promise<{
   };
 }
 
-async function importSessionStore() {
+type SessionStoreModule = typeof import('../../src/store/session-store.js');
+const importedStores: SessionStoreModule[] = [];
+
+async function importSessionStore(): Promise<SessionStoreModule> {
   // Full-suite workers can inherit partial session-store mocks from other test
   // files. `doUnmock` followed by a dynamic import is still order-sensitive in
   // Node 22 worker reuse: a concurrently registered mock can win before module
@@ -145,9 +148,11 @@ async function importSessionStore() {
   // the mock registry: some Vitest worker-reuse schedules can otherwise retain
   // a partial factory after resetModules() and hand it to importActual().
   vi.doUnmock('../../src/store/session-store.js');
-  return vi.importActual<typeof import('../../src/store/session-store.js')>(
+  const mod = await vi.importActual<SessionStoreModule>(
     '../../src/store/session-store.js',
   );
+  importedStores.push(mod);
+  return mod;
 }
 
 beforeEach(() => {
@@ -156,14 +161,25 @@ beforeEach(() => {
   vi.stubEnv('IMCODES_HOME', join(tempDir, '.imcodes')); // the state directory wins over HOME: move both
 });
 
-afterEach(() => {
-  // A fresh-process persistence test can finish while the filesystem is still
-  // settling its final sessions.json write. Let Node retry the recursive
-  // removal if that brief race recreates an entry during directory traversal.
-  rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
-  vi.unstubAllEnvs();
-  vi.doUnmock('../../src/store/session-store.js');
-  vi.resetModules();
+afterEach(async () => {
+  const storesToDrain = importedStores.splice(0).reverse();
+  try {
+    vi.useRealTimers();
+    for (const s of storesToDrain) {
+      await s.flushStore().catch(() => undefined);
+      await s.drainSessionStoreForTests().catch(() => undefined);
+      s.resetSessionStoreAuthorityForTests();
+    }
+  } finally {
+    for (const s of storesToDrain) {
+      try { s.resetSessionStoreAuthorityForTests(); } catch { /* best-effort */ }
+    }
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.doUnmock('../../src/store/session-store.js');
+    vi.resetModules();
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 describe('session-store', () => {
@@ -557,6 +573,7 @@ describe('session-store', () => {
       vi.doMock('../../src/daemon/timeline-emitter.js', () => {
         throw new Error('session-store startup probing must not load timeline-emitter');
       });
+      let store: SessionStoreModule | undefined;
       try {
         await writeSessionsFixture({
           sessions: {
@@ -567,7 +584,7 @@ describe('session-store', () => {
             },
           },
         });
-        const store = await importSessionStore();
+        store = await importSessionStore();
         await store.loadStore();
         expect(store.getSession('deck_probe_brain')?.state).toBe('running');
         await vi.waitFor(() => expect(detectStatus).toHaveBeenCalledWith('deck_probe_brain', 'claude-code'), { timeout: 5_000 });
@@ -599,7 +616,60 @@ describe('session-store', () => {
         vi.doUnmock('../../src/daemon/timeline-emitter.js');
         vi.stubEnv('HOME', firstHome);
         vi.stubEnv('IMCODES_HOME', join(firstHome, '.imcodes'));
-        rmSync(secondHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+        await store?.waitForCompatExportForTests().catch(() => undefined);
+        await store?.waitForSessionStoreSnapshotForTests().catch(() => undefined);
+        rmSync(secondHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      }
+    });
+
+    it('resetSessionStoreAuthorityForTests invalidates in-flight startup probeSessionStates so delayed probe neither mutates state nor recreates removed temp home', async () => {
+      let releaseDetection!: (state: 'running' | 'idle') => void;
+      const detection = new Promise<'running' | 'idle'>((resolve) => {
+        releaseDetection = resolve;
+      });
+      const detectStatus = vi.fn(() => detection);
+      vi.doMock('../../src/agent/detect.js', () => ({ detectStatusAsync: detectStatus }));
+      const { registerSessionStateProbeObserver } = await import('../../src/store/session-state-probe-events.js');
+      const observed = vi.fn();
+      const unregister = registerSessionStateProbeObserver(observed);
+      try {
+        await writeSessionsFixture({
+          sessions: {
+            deck_probe_teardown_brain: {
+              name: 'deck_probe_teardown_brain',
+              projectName: 'probe-td',
+              role: 'brain',
+              agentType: 'claude-code',
+              projectDir: '/tmp/probe-td',
+              state: 'running',
+              restarts: 0,
+              restartTimestamps: [],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          },
+        });
+        const store = await importSessionStore();
+        await store.loadStore();
+        await vi.waitFor(() => expect(detectStatus).toHaveBeenCalledWith('deck_probe_teardown_brain', 'claude-code'), { timeout: 5_000 });
+
+        await store.flushStore();
+        await store.drainSessionStoreForTests();
+        store.resetSessionStoreAuthorityForTests();
+        const stateDir = join(tempDir, '.imcodes');
+        rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        expect(existsSync(stateDir)).toBe(false);
+
+        releaseDetection('idle');
+        await new Promise((resolve) => setTimeout(resolve, 600));
+
+        expect(store.getSession('deck_probe_teardown_brain')?.state).toBe('running');
+        expect(observed).not.toHaveBeenCalled();
+        expect(existsSync(stateDir)).toBe(false);
+      } finally {
+        releaseDetection('idle');
+        unregister();
+        vi.doUnmock('../../src/agent/detect.js');
       }
     });
 
@@ -746,5 +816,32 @@ describe('session-store', () => {
     await flushStore();
     const persisted = persistedSessions(tempDir);
     expect(Object.keys(persisted)).toEqual(['deck_cd_brain']);
+  });
+
+  it('resetSessionStoreAuthorityForTests cancels pending debounced writeTimer so removed temp home is not recreated', async () => {
+    const store = await importSessionStore();
+    await store.loadStore();
+    store.upsertSession({
+      name: 'deck_debounce_brain',
+      projectName: 'debounce',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      projectDir: '/tmp/debounce',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    // Clear the armed writeTimer before deleting temp state, then verify the
+    // 500ms debounce window never recreates .imcodes on disk.
+    store.resetSessionStoreAuthorityForTests();
+    const stateDir = join(tempDir, '.imcodes');
+    rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    expect(existsSync(stateDir)).toBe(false);
+
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(existsSync(stateDir)).toBe(false);
   });
 });

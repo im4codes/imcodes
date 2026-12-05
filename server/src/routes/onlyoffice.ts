@@ -1,15 +1,13 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import { deflateRaw as deflateRawCallback } from 'node:zlib';
-
-const deflateRawAsync = promisify(deflateRawCallback);
+import { PassThrough, Readable } from 'node:stream';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { deleteCookie, getCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { authFailureResponse, resolveAuthOutcome } from '../security/authorization.js';
+import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import {
   getDocumentShareById,
   isPathWithinSharedFolder,
@@ -34,11 +32,52 @@ import type { Database } from '../db/client.js';
 import { WsBridge } from '../ws/bridge.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
-import { CLOUD_DOCS_MAX_UPLOAD_BYTES, isInternalUploadTempFilePath, isMarkdownFilePath } from '../../../shared/cloud-docs.js';
+import { CLOUD_DOCS_MAX_UPLOAD_BYTES, CLOUD_DOC_CONVERT_MAX_TIMEOUT_MS, CLOUD_DOC_ERROR_CODES, ONLYOFFICE_LIVE_PLUGIN_GUID, isConvertTargetType, isInternalUploadTempFilePath, isMarkdownFilePath, type ServerDocStateResponse } from '../../../shared/cloud-docs.js';
 import { attachmentContentDisposition } from '../../../shared/attachment-delivery.js';
 import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam } from '../../../shared/onlyoffice-service.js';
-import { upsertRecentDocument } from '../db/cloud-docs.js';
-import { PayloadTooLargeError, readResponseBytesBounded } from '../util/bounded-stream.js';
+import { FS_CONDITIONAL_WRITE_CAPABILITY_V1, resolveOfficeEngine } from '../../../shared/office-engine.js';
+import {
+  consumeCloudDocWsTicket,
+  issueCloudDocWsTicket,
+  upsertRecentDocument,
+} from '../db/cloud-docs.js';
+import { openStagedDaemonDownloadStream } from './file-transfer.js';
+import { globalTaskHub } from '../services/global-task-hub.js';
+import {
+  buildBlankDocumentBytes,
+  buildZipArchive,
+  crc32,
+} from '../services/ooxml-zip.js';
+import {
+  resolveOnlyOfficeJwtSecret,
+  checkOnlyOfficeDocumentInfoState,
+  evictOnlyOfficeDocumentSessions,
+  triggerOnlyOfficeForcesave,
+  type OnlyOfficeDocumentInfoTriState,
+} from '../services/onlyoffice-command.js';
+export {
+  buildBlankDocumentBytes,
+  buildZipArchive,
+  crc32,
+  resolveOnlyOfficeJwtSecret,
+  checkOnlyOfficeDocumentInfoState,
+  evictOnlyOfficeDocumentSessions,
+  triggerOnlyOfficeForcesave,
+  type OnlyOfficeDocumentInfoTriState,
+};
+import { PayloadTooLargeError, readResponseBytesBounded, readStreamBytesBounded } from '../util/bounded-stream.js';
+import {
+  buildCollaboraEditorUrl,
+  buildWopiServerFileId,
+  convertViaCollabora,
+  getCollaboraDiscoveryActionUrl,
+  issueWopiAccessCredential,
+  resolveCollaboraUrls,
+} from '../services/collabora-wopi.js';
+import {
+  OnlyOfficeServiceError,
+  convertViaOnlyOfficeConverter,
+} from '../services/onlyoffice-docbuilder.js';
 
 export const onlyofficeRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
@@ -159,12 +198,6 @@ export function getOnlyOfficeDocumentMeta(filePath: string): OnlyOfficeDocumentM
   const entry = EXTENSION_META[ext];
   if (!entry) return null;
   return { ext, ...entry };
-}
-
-export function resolveOnlyOfficeJwtSecret(env: Pick<Env, 'ONLYOFFICE_JWT_SECRET' | 'JWT_SIGNING_KEY'>): string {
-  const explicit = env.ONLYOFFICE_JWT_SECRET?.trim();
-  if (explicit) return explicit;
-  return createHmac('sha256', env.JWT_SIGNING_KEY).update('imcodes-onlyoffice-jwt-secret').digest('hex');
 }
 
 export interface VerifyOnlyOfficeFileJwtBinding {
@@ -441,7 +474,7 @@ export function resetOnlyOfficeDocumentKeyCacheForTests(): void {
 export async function resolveOnlyOfficeDocumentKey(
   serverId: string,
   normalizedPath: string,
-  options?: { allowedRoot?: string; db?: Database },
+  options?: { allowedRoot?: string; db?: Database; maxBytes?: number; requestUrl?: string; serverUrl?: string },
 ): Promise<string> {
   const mapKey = `${serverId}:${normalizedPath}`;
   try {
@@ -687,6 +720,7 @@ export interface OnlyOfficeDocTokenClaims {
   allowDownload: boolean;
   shareId: string | null;
   userId?: string | null;
+  sva?: number;
   externalShareToken?: string | null;
   deviceToken?: string | null;
   sessionName?: string | null;
@@ -738,6 +772,7 @@ export function verifyOnlyOfficeDocToken(
     allowDownload: Boolean(payload.allowDownload),
     shareId: typeof payload.shareId === 'string' ? payload.shareId : null,
     userId: typeof payload.userId === 'string' ? payload.userId : null,
+    sva: typeof payload.sva === 'number' ? payload.sva : undefined,
     externalShareToken: typeof payload.externalShareToken === 'string' ? payload.externalShareToken : null,
     deviceToken: typeof payload.deviceToken === 'string' ? payload.deviceToken : null,
     sessionName: typeof payload.sessionName === 'string' ? payload.sessionName : null,
@@ -757,9 +792,17 @@ export async function sendDaemonFsCommand<T extends Record<string, unknown> = Re
   kind: FsRouteKind,
   msg: Record<string, unknown> & { type: string; requestId: string },
   timeoutMs = 15_000,
+  options?: { expectedGeneration?: number; requireCapability?: string },
 ): Promise<T> {
   const bridge = WsBridge.get(serverId) as unknown as {
     isDaemonConnected?: () => boolean;
+    daemonConnectionGeneration?: () => number;
+    hasDaemonCapability?: (cap: string) => boolean;
+    trySendGenerationBoundToDaemon?: (
+      frameJson: string,
+      expectedGeneration: number,
+      requiredCapability?: string,
+    ) => 'sent' | 'offline' | 'generation_changed' | 'unsupported' | 'send_failed';
     daemonWs?: {
       readyState?: number;
       on?: (event: string, cb: (raw: Buffer | string) => void) => void;
@@ -772,11 +815,24 @@ export async function sendDaemonFsCommand<T extends Record<string, unknown> = Re
       m: Record<string, unknown>,
     ) => boolean;
     sendToDaemon: (raw: string) => void;
-    sendFileTransferRequest?: <R>(id: string, m: Record<string, unknown>, t?: number) => Promise<R>;
+    sendFileTransferRequest?: <R>(id: string, m: Record<string, unknown>, t?: number, onProgress?: (m: Record<string, unknown>) => void, expectedGeneration?: number) => Promise<R>;
   };
 
   if (typeof bridge.isDaemonConnected === 'function' && !bridge.isDaemonConnected()) {
     throw new Error('daemon_offline');
+  }
+  if (
+    options?.expectedGeneration !== undefined
+    && typeof bridge.daemonConnectionGeneration === 'function'
+    && bridge.daemonConnectionGeneration() !== options.expectedGeneration
+  ) {
+    throw new Error('daemon_generation_changed');
+  }
+  if (
+    options?.requireCapability
+    && (typeof bridge.hasDaemonCapability !== 'function' || !bridge.hasDaemonCapability(options.requireCapability))
+  ) {
+    throw new Error(DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
   }
 
   return new Promise<T>((resolve, reject) => {
@@ -850,7 +906,42 @@ export async function sendDaemonFsCommand<T extends Record<string, unknown> = Re
     }
 
     try {
-      bridge.sendToDaemon(JSON.stringify(msg));
+      const frame = JSON.stringify(msg);
+      if (options?.expectedGeneration !== undefined) {
+        if (typeof bridge.trySendGenerationBoundToDaemon === 'function') {
+          const sendStatus = bridge.trySendGenerationBoundToDaemon(
+            frame,
+            options.expectedGeneration,
+            options.requireCapability,
+          );
+          if (sendStatus === 'offline') throw new Error('daemon_offline');
+          if (sendStatus === 'generation_changed') throw new Error('daemon_generation_changed');
+          if (sendStatus === 'unsupported') throw new Error(DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
+          if (sendStatus === 'send_failed') throw new Error('daemon_send_failed');
+        } else {
+          if ((WsBridge.get(serverId) as unknown) !== bridge || (typeof bridge.isDaemonConnected === 'function' && !bridge.isDaemonConnected())) {
+            throw new Error('daemon_offline');
+          }
+          if (typeof bridge.daemonConnectionGeneration === 'function' && bridge.daemonConnectionGeneration() !== options.expectedGeneration) {
+            throw new Error('daemon_generation_changed');
+          }
+          if (
+            options.requireCapability
+            && (typeof bridge.hasDaemonCapability !== 'function' || !bridge.hasDaemonCapability(options.requireCapability))
+          ) {
+            throw new Error(DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
+          }
+          bridge.sendToDaemon(frame);
+        }
+      } else {
+        if (
+          options?.requireCapability
+          && (typeof bridge.hasDaemonCapability !== 'function' || !bridge.hasDaemonCapability(options.requireCapability))
+        ) {
+          throw new Error(DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
+        }
+        bridge.sendToDaemon(frame);
+      }
     } catch (err) {
       if (!settled) {
         settled = true;
@@ -862,11 +953,81 @@ export async function sendDaemonFsCommand<T extends Record<string, unknown> = Re
   });
 }
 
-export async function readFileFromDaemon(
+export async function statFileFromDaemon(
   serverId: string,
   filePath: string,
-  options?: { allowedRoot?: string },
-): Promise<{ bytes: Buffer; mtime?: number }> {
+  options?: { allowedRoot?: string; maxBytes?: number; expectedGeneration?: number; requireCapability?: string; includeSha256?: boolean },
+): Promise<{ size: number; mtime?: number; sha256?: string; dev?: number; ino?: number }> {
+  const norm = normalizeDocumentSharePath(filePath);
+  if (!norm) throw new Error('invalid_path');
+
+  const requestId = `oo-stat-${randomHex(10)}`;
+  const res = await sendDaemonFsCommand<{
+    type: string;
+    requestId: string;
+    status?: 'ok' | 'error';
+    size?: number;
+    content?: string;
+    encoding?: 'utf8' | 'base64';
+    mtime?: number;
+    sha256?: string;
+    dev?: number;
+    ino?: number;
+    error?: string;
+  }>(serverId, 'read', {
+    type: 'fs.read',
+    requestId,
+    path: norm,
+    statOnly: true,
+    ...(options?.includeSha256 ? { includeSha256: true } : {}),
+    ...(typeof options?.maxBytes === 'number' ? { maxBytes: options.maxBytes } : {}),
+    ...(options?.allowedRoot ? { allowedRoot: options.allowedRoot } : {}),
+  }, 15_000, {
+    ...(options?.expectedGeneration !== undefined ? { expectedGeneration: options.expectedGeneration } : {}),
+    ...(options?.requireCapability ? { requireCapability: options.requireCapability } : {}),
+  });
+
+  if (res.status === 'error') {
+    if (res.error === FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE) {
+      throw new PayloadTooLargeError();
+    }
+    throw new Error(res.error || 'daemon_file_read_failed');
+  }
+
+  const size =
+    typeof res.size === 'number'
+      ? res.size
+      : typeof res.content === 'string'
+        ? Buffer.byteLength(res.content, res.encoding === 'base64' ? 'base64' : 'utf8')
+        : null;
+
+  if (size === null || !Number.isFinite(size)) {
+    throw new Error('daemon_file_stat_unavailable');
+  }
+  if (typeof options?.maxBytes === 'number' && size > options.maxBytes) {
+    throw new PayloadTooLargeError();
+  }
+  return {
+    size,
+    mtime: res.mtime,
+    ...(typeof res.sha256 === 'string' && res.sha256 ? { sha256: res.sha256 } : {}),
+    ...(typeof res.dev === 'number' ? { dev: res.dev } : {}),
+    ...(typeof res.ino === 'number' ? { ino: res.ino } : {}),
+  };
+}
+
+export function formatServerWopiVersion(size: number, mtime?: number): string {
+  return mtime && Number.isFinite(mtime) && mtime > 0 ? `${Math.trunc(mtime)}:${size}` : `s:${size}`;
+}
+
+export async function openServerFileStreamFromDaemon(
+  serverId: string,
+  filePath: string,
+  options?: { allowedRoot?: string; maxBytes?: number; requestUrl?: string; serverUrl?: string },
+): Promise<
+  | { kind: 'buffer'; bytes: Buffer; size: number; mtime?: number }
+  | { kind: 'stream'; stream: PassThrough; size?: number; mtime?: number }
+> {
   const norm = normalizeDocumentSharePath(filePath);
   if (!norm) throw new Error('invalid_path');
 
@@ -878,6 +1039,98 @@ export async function readFileFromDaemon(
     content?: string;
     encoding?: 'utf8' | 'base64';
     downloadId?: string;
+    size?: number;
+    mtime?: number;
+    error?: string;
+  }>(serverId, 'read', {
+    type: 'fs.read',
+    requestId,
+    path: norm,
+    ...(typeof options?.maxBytes === 'number' ? { maxBytes: options.maxBytes } : {}),
+    ...(options?.allowedRoot ? { allowedRoot: options.allowedRoot } : {}),
+  });
+
+  if (res.status === 'error') {
+    if (res.error === FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE) {
+      throw new PayloadTooLargeError();
+    }
+    throw new Error(res.error || 'daemon_file_read_failed');
+  }
+
+  if (typeof options?.maxBytes === 'number' && typeof res.size === 'number' && res.size > options.maxBytes) {
+    throw new PayloadTooLargeError();
+  }
+
+  if (typeof res.content === 'string') {
+    const encoding = res.encoding === 'base64' ? 'base64' : 'utf8';
+    const declaredByteLen = Buffer.byteLength(res.content, encoding);
+    if (typeof options?.maxBytes === 'number' && declaredByteLen > options.maxBytes) {
+      throw new PayloadTooLargeError();
+    }
+    const bytes = encoding === 'base64'
+      ? Buffer.from(res.content, 'base64')
+      : Buffer.from(res.content, 'utf8');
+    if (typeof options?.maxBytes === 'number' && bytes.length > options.maxBytes) {
+      throw new PayloadTooLargeError();
+    }
+    return { kind: 'buffer', bytes, size: bytes.length, mtime: res.mtime };
+  }
+
+  if (typeof res.downloadId === 'string' && res.downloadId) {
+    const opened = await openStagedDaemonDownloadStream({
+      serverId,
+      attachmentId: res.downloadId,
+      requestUrl: options?.requestUrl ?? 'http://127.0.0.1:19139',
+      serverUrl: options?.serverUrl,
+      maxBytes: options?.maxBytes,
+    });
+    if (opened.kind === 'buffer') {
+      return { kind: 'buffer', bytes: opened.bytes, size: opened.bytes.length, mtime: res.mtime };
+    }
+    return {
+      kind: 'stream',
+      stream: opened.stream,
+      size: opened.size ?? res.size,
+      mtime: res.mtime,
+    };
+  }
+
+  throw new Error(res.error || 'daemon_file_read_failed');
+}
+
+export async function readFileFromDaemon(
+  serverId: string,
+  filePath: string,
+  options?: { allowedRoot?: string; maxBytes?: number; requestUrl?: string; serverUrl?: string },
+): Promise<{ bytes: Buffer; mtime?: number }> {
+  // Prefer bounded staged streaming whenever a byte ceiling or request origin is supplied
+  // so files > 16 MiB (e.g. 20 MiB–50 MiB) never hit the daemon WebSocket frame cap.
+  if (typeof options?.maxBytes === 'number' || options?.requestUrl) {
+    const opened = await openServerFileStreamFromDaemon(serverId, filePath, options);
+    if (opened.kind === 'buffer') {
+      return { bytes: opened.bytes, mtime: opened.mtime };
+    }
+    const webStream = Readable.toWeb(opened.stream) as unknown as ReadableStream<Uint8Array>;
+    const bytes = await readStreamBytesBounded(
+      webStream,
+      options?.maxBytes ?? Number.MAX_SAFE_INTEGER,
+      () => opened.stream.destroy(new PayloadTooLargeError()),
+    );
+    return { bytes, mtime: opened.mtime };
+  }
+
+  const norm = normalizeDocumentSharePath(filePath);
+  if (!norm) throw new Error('invalid_path');
+
+  const requestId = `oo-read-${randomHex(10)}`;
+  const res = await sendDaemonFsCommand<{
+    type: string;
+    requestId: string;
+    status?: 'ok' | 'error';
+    content?: string;
+    encoding?: 'utf8' | 'base64';
+    downloadId?: string;
+    size?: number;
     mtime?: number;
     error?: string;
   }>(serverId, 'read', {
@@ -892,7 +1145,8 @@ export async function readFileFromDaemon(
   }
 
   if (typeof res.content === 'string') {
-    const bytes = res.encoding === 'base64'
+    const encoding = res.encoding === 'base64' ? 'base64' : 'utf8';
+    const bytes = encoding === 'base64'
       ? Buffer.from(res.content, 'base64')
       : Buffer.from(res.content, 'utf8');
     return { bytes, mtime: res.mtime };
@@ -957,11 +1211,67 @@ function assertFileUploadSuccess(
   }
 }
 
+export const DAEMON_CONDITIONAL_WRITE_UNSUPPORTED = 'daemon_conditional_write_unsupported';
+
+/**
+ * True only when the currently open daemon WebSocket advertised `fs.conditional_write.v1`
+ * in its connection-scoped `daemon.hello`. Reconnecting as an older daemon clears capabilities.
+ */
+export function daemonSupportsConditionalWrite(serverId: string): boolean {
+  try {
+    const bridge = WsBridge.get(serverId);
+    return Boolean(
+      bridge
+      && bridge.isDaemonConnected?.()
+      && typeof bridge.hasDaemonCapability === 'function'
+      && bridge.hasDaemonCapability(FS_CONDITIONAL_WRITE_CAPABILITY_V1),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verify that the live bridge for `serverId` is connected, optionally matches `expectedGeneration`,
+ * and advertises `fs.conditional_write.v1` for the current socket generation.
+ */
+function assertConditionalWriteSession(
+  serverId: string,
+  expectedGeneration?: number,
+): { bridge: WsBridge; generation?: number } {
+  const bridge = WsBridge.get(serverId) as WsBridge & { daemonConnectionGeneration?: () => number };
+  if (!bridge || (typeof bridge.isDaemonConnected === 'function' && !bridge.isDaemonConnected())) {
+    throw new Error('daemon_offline');
+  }
+  const generation = typeof bridge.daemonConnectionGeneration === 'function'
+    ? bridge.daemonConnectionGeneration()
+    : undefined;
+  if (expectedGeneration !== undefined && generation !== undefined && generation !== expectedGeneration) {
+    throw new Error('daemon_generation_changed');
+  }
+  if (typeof bridge.hasDaemonCapability !== 'function' || !bridge.hasDaemonCapability(FS_CONDITIONAL_WRITE_CAPABILITY_V1)) {
+    throw new Error(DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
+  }
+  return { bridge, generation };
+}
+
 export async function writeFileToDaemon(
   serverId: string,
   filePath: string,
   bytes: Buffer,
-  options?: { createOnly?: boolean; isBinary?: boolean; mimeType?: string; allowedRoot?: string },
+  options?: {
+    createOnly?: boolean;
+    isBinary?: boolean;
+    mimeType?: string;
+    allowedRoot?: string;
+    requireExisting?: boolean;
+    expectedMtime?: number;
+    expectedSize?: number;
+    expectedDev?: number;
+    expectedIno?: number;
+    expectedGeneration?: number;
+    requireCapability?: string;
+  },
 ): Promise<{ mtime?: number }> {
   const norm = normalizeDocumentSharePath(filePath);
   if (!norm) throw new Error('invalid_path');
@@ -975,12 +1285,26 @@ export async function writeFileToDaemon(
   const isBinary = options?.isBinary ?? meta?.isBinary ?? false;
   const createOnly = Boolean(options?.createOnly);
 
+  let boundBridge: WsBridge | undefined;
+  let boundGeneration = options?.expectedGeneration;
+  const boundCapability = options?.requireExisting
+    ? (options.requireCapability ?? FS_CONDITIONAL_WRITE_CAPABILITY_V1)
+    : options?.requireCapability;
+
+  if (options?.requireExisting || boundCapability) {
+    const bound = assertConditionalWriteSession(serverId, boundGeneration);
+    boundBridge = bound.bridge;
+    if (boundGeneration === undefined) {
+      boundGeneration = bound.generation;
+    }
+  }
+
   if (!isBinary) {
     const requestId = `oo-write-${randomHex(10)}`;
     const res = await sendDaemonFsCommand<{
       type: string;
       requestId: string;
-      status?: 'ok' | 'error';
+      status?: 'ok' | 'error' | 'conflict';
       mtime?: number;
       error?: string;
     }>(serverId, 'write', {
@@ -990,8 +1314,19 @@ export async function writeFileToDaemon(
       content: bytes.toString('utf8'),
       encoding: 'utf8',
       ...(createOnly ? { createOnly: true } : {}),
+      ...(options?.requireExisting ? { requireExisting: true } : {}),
+      ...(typeof options?.expectedMtime === 'number' ? { expectedMtime: options.expectedMtime } : {}),
+      ...(typeof options?.expectedSize === 'number' ? { expectedSize: options.expectedSize } : {}),
+      ...(typeof options?.expectedDev === 'number' ? { expectedDev: options.expectedDev } : {}),
+      ...(typeof options?.expectedIno === 'number' ? { expectedIno: options.expectedIno } : {}),
       ...(allowedRoot ? { allowedRoot } : {}),
+    }, 15_000, {
+      ...(boundGeneration !== undefined ? { expectedGeneration: boundGeneration } : {}),
+      ...(boundCapability ? { requireCapability: boundCapability } : {}),
     });
+    if (res.status === 'conflict') {
+      throw new Error('version_conflict');
+    }
     if (res.status === 'error') {
       throw new Error(res.error || 'daemon_write_failed');
     }
@@ -1005,7 +1340,16 @@ export async function writeFileToDaemon(
   // without touching the original file, verify upload success, and then atomically commit via fs.rename(overwrite: true).
   const parentDir = path.posix.dirname(norm);
   const baseName = path.posix.basename(norm);
-  const bridge = WsBridge.get(serverId);
+  const bridge = WsBridge.get(serverId) as WsBridge & {
+    daemonConnectionGeneration?: () => number;
+    sendFileTransferRequest: (
+      id: string,
+      payload: Record<string, unknown>,
+      timeoutMs: number,
+      onProgress?: (msg: Record<string, unknown>) => void,
+      expectedGeneration?: number,
+    ) => Promise<Record<string, unknown>>;
+  };
   const mime = options?.mimeType || meta?.mimeType || 'application/octet-stream';
 
   if (createOnly) {
@@ -1025,6 +1369,8 @@ export async function writeFileToDaemon(
         ...(allowedRoot ? { allowedRoot } : {}),
       },
       15_000,
+      undefined,
+      boundGeneration,
     );
     assertFileUploadSuccess(upRes, { createOnly: true });
     return {};
@@ -1046,14 +1392,25 @@ export async function writeFileToDaemon(
       size: bytes.length,
       content: bytes.toString('base64'),
       destinationDirectory: parentDir,
+      stagingLeaseMs: 60_000,
       ...(allowedRoot ? { allowedRoot } : {}),
     },
     15_000,
+    undefined,
+    boundGeneration,
   );
   assertFileUploadSuccess(upRes, { createOnly: false });
 
   try {
-    const renRes = await sendDaemonFsCommand<{ status?: 'ok' | 'error'; error?: string }>(
+    // Re-verify exact socket identity, generation, and capability AFTER file.upload ACK
+    // so a disconnect/reconnect in the gap never sends fs.rename to a new or legacy daemon.
+    if (options?.requireExisting || boundCapability) {
+      const postAck = assertConditionalWriteSession(serverId, boundGeneration);
+      if (boundBridge && postAck.bridge !== boundBridge) {
+        throw new Error('daemon_generation_changed');
+      }
+    }
+    const renRes = await sendDaemonFsCommand<{ status?: 'ok' | 'error' | 'conflict'; mtime?: number; error?: string }>(
       serverId,
       'rename',
       {
@@ -1062,252 +1419,51 @@ export async function writeFileToDaemon(
         path: stagePath,
         newPath: norm,
         overwrite: true,
+        ...(options?.requireExisting ? { requireExisting: true } : {}),
+        ...(typeof options?.expectedMtime === 'number' ? { expectedMtime: options.expectedMtime } : {}),
+        ...(typeof options?.expectedSize === 'number' ? { expectedSize: options.expectedSize } : {}),
+        ...(typeof options?.expectedDev === 'number' ? { expectedDev: options.expectedDev } : {}),
+        ...(typeof options?.expectedIno === 'number' ? { expectedIno: options.expectedIno } : {}),
         ...(allowedRoot ? { allowedRoot } : {}),
       },
       10_000,
+      {
+        ...(boundGeneration !== undefined ? { expectedGeneration: boundGeneration } : {}),
+        ...(boundCapability ? { requireCapability: boundCapability } : {}),
+      },
     );
+    if (renRes.status === 'conflict') {
+      throw new Error('version_conflict');
+    }
     if (renRes.status !== 'ok') {
       throw new Error(renRes.error || 'atomic_rename_failed');
     }
-    return {};
+    return { mtime: renRes.mtime };
   } catch (commitErr) {
-    await sendDaemonFsCommand(
-      serverId,
-      'delete',
-      {
-        type: 'fs.delete',
-        requestId: `oo-cleanup-${randomHex(8)}`,
-        path: stagePath,
-        ...(allowedRoot ? { allowedRoot } : {}),
-      },
-      5_000,
-    ).catch(() => {});
+    // Bind stage-file cleanup to the same daemon generation so reconnect never dispatches fs.delete to a new socket.
+    const canCleanOnSameConnection = boundGeneration === undefined
+      || (
+        WsBridge.get(serverId) === bridge
+        && (typeof bridge.daemonConnectionGeneration !== 'function' || bridge.daemonConnectionGeneration() === boundGeneration)
+      );
+    if (canCleanOnSameConnection) {
+      await sendDaemonFsCommand(
+        serverId,
+        'delete',
+        {
+          type: 'fs.delete',
+          requestId: `oo-cleanup-${randomHex(8)}`,
+          path: stagePath,
+          ...(allowedRoot ? { allowedRoot } : {}),
+        },
+        5_000,
+        {
+          ...(boundGeneration !== undefined ? { expectedGeneration: boundGeneration } : {}),
+        },
+      ).catch(() => {});
+    }
     throw commitErr;
   }
-}
-
-// ── Minimal Valid OOXML (.docx / .xlsx / .pptx) & .md Generator ───────────────
-
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-export function crc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    crc = CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-export async function buildZipArchive(files: Array<{ name: string; content: string | Buffer }>): Promise<Buffer> {
-  const localParts: Buffer[] = [];
-  const centralParts: Buffer[] = [];
-  let offset = 0;
-
-  for (const file of files) {
-    const nameBuf = Buffer.from(file.name, 'utf8');
-    const rawBuf = typeof file.content === 'string' ? Buffer.from(file.content, 'utf8') : file.content;
-    const compressed = await deflateRawAsync(rawBuf);
-    const crc = crc32(rawBuf);
-
-    const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0); // Local file header signature
-    localHeader.writeUInt16LE(20, 4);         // Version needed to extract (2.0)
-    localHeader.writeUInt16LE(0, 6);          // General purpose bit flag
-    localHeader.writeUInt16LE(8, 8);          // Compression method: deflate (8)
-    localHeader.writeUInt16LE(0, 10);         // File last modification time
-    localHeader.writeUInt16LE(0x21, 12);      // File last modification date
-    localHeader.writeUInt32LE(crc, 14);       // CRC-32
-    localHeader.writeUInt32LE(compressed.length, 18); // Compressed size
-    localHeader.writeUInt32LE(rawBuf.length, 22);     // Uncompressed size
-    localHeader.writeUInt16LE(nameBuf.length, 26);    // File name length
-    localHeader.writeUInt16LE(0, 28);                 // Extra field length
-
-    localParts.push(localHeader, nameBuf, compressed);
-
-    const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0); // Central directory file header signature
-    centralHeader.writeUInt16LE(20, 4);         // Version made by
-    centralHeader.writeUInt16LE(20, 6);         // Version needed to extract
-    centralHeader.writeUInt16LE(0, 8);          // General purpose bit flag
-    centralHeader.writeUInt16LE(8, 10);         // Compression method: deflate
-    centralHeader.writeUInt16LE(0, 12);         // Last mod time
-    centralHeader.writeUInt16LE(0x21, 14);      // Last mod date
-    centralHeader.writeUInt32LE(crc, 16);       // CRC-32
-    centralHeader.writeUInt32LE(compressed.length, 20);
-    centralHeader.writeUInt32LE(rawBuf.length, 24);
-    centralHeader.writeUInt16LE(nameBuf.length, 28);
-    centralHeader.writeUInt16LE(0, 30); // Extra field length
-    centralHeader.writeUInt16LE(0, 32); // File comment length
-    centralHeader.writeUInt16LE(0, 34); // Disk number start
-    centralHeader.writeUInt16LE(0, 36); // Internal file attributes
-    centralHeader.writeUInt32LE(0, 38); // External file attributes
-    centralHeader.writeUInt32LE(offset, 42); // Relative offset of local header
-
-    centralParts.push(centralHeader, nameBuf);
-    offset += localHeader.length + nameBuf.length + compressed.length;
-  }
-
-  const centralDirSize = centralParts.reduce((acc, b) => acc + b.length, 0);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0); // End of central directory signature
-  eocd.writeUInt16LE(0, 4);          // Number of this disk
-  eocd.writeUInt16LE(0, 6);          // Disk where central directory starts
-  eocd.writeUInt16LE(files.length, 8);
-  eocd.writeUInt16LE(files.length, 10);
-  eocd.writeUInt32LE(centralDirSize, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
-
-  return Buffer.concat([...localParts, ...centralParts, eocd]);
-}
-
-export async function buildBlankDocumentBytes(ext: string): Promise<Buffer> {
-  const normalizedExt = ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`;
-
-  if (normalizedExt === '.md') {
-    return Buffer.from('# Untitled Document\n\n', 'utf8');
-  }
-
-  if (normalizedExt === '.docx') {
-    return buildZipArchive([
-      {
-        name: '[Content_Types].xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-          '<Default Extension="xml" ContentType="application/xml"/>' +
-          '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
-          '</Types>',
-      },
-      {
-        name: '_rels/.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'word/document.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
-          '<w:body><w:p><w:r><w:t></w:t></w:r></w:p><w:sectPr/></w:body>' +
-          '</w:document>',
-      },
-    ]);
-  }
-
-  if (normalizedExt === '.xlsx') {
-    return buildZipArchive([
-      {
-        name: '[Content_Types].xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-          '<Default Extension="xml" ContentType="application/xml"/>' +
-          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
-          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
-          '</Types>',
-      },
-      {
-        name: '_rels/.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'xl/workbook.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
-          '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>' +
-          '</workbook>',
-      },
-      {
-        name: 'xl/_rels/workbook.xml.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'xl/worksheets/sheet1.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
-          '<sheetData/>' +
-          '</worksheet>',
-      },
-    ]);
-  }
-
-  if (normalizedExt === '.pptx') {
-    return buildZipArchive([
-      {
-        name: '[Content_Types].xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-          '<Default Extension="xml" ContentType="application/xml"/>' +
-          '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>' +
-          '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' +
-          '</Types>',
-      },
-      {
-        name: '_rels/.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'ppt/presentation.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">' +
-          '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>' +
-          '<p:sldSz cx="9144000" cy="6858000"/>' +
-          '<p:notesSz cx="6858000" cy="9144000"/>' +
-          '</p:presentation>',
-      },
-      {
-        name: 'ppt/_rels/presentation.xml.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'ppt/slides/slide1.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">' +
-          '<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>' +
-          '</p:sld>',
-      },
-    ]);
-  }
-
-  throw new Error(`unsupported_blank_document_extension:${normalizedExt}`);
 }
 
 // ── Route Handlers ────────────────────────────────────────────────────────────
@@ -1341,6 +1497,8 @@ export async function resolveLiveOnlyOfficeAccess(
     deviceToken?: string | null;
     sessionName?: string | null;
     filePath: string;
+    userSva?: number | null;
+    userIssuedAt?: number | null;
   },
 ): Promise<EffectiveDocumentAccess> {
   const access = await resolveEffectiveDocumentAccess(db, {
@@ -1349,6 +1507,8 @@ export async function resolveLiveOnlyOfficeAccess(
     externalShareToken: params.externalShareToken ?? null,
     deviceToken: params.deviceToken ?? null,
     filePath: params.filePath,
+    userSva: params.userSva ?? null,
+    userIssuedAt: params.userIssuedAt ?? null,
   });
 
   if (access.allowed) {
@@ -1491,11 +1651,16 @@ onlyofficeRoutes.get('/onlyoffice/status', async (c): Promise<Response> => {
   if (!outcome.auth) {
     return authFailureResponse(c, outcome);
   }
-  if (c.env.ONLYOFFICE_ENABLED !== 'true') {
-    return c.json({ enabled: false });
+  const engine = resolveOfficeEngine(c.env);
+  if (engine === 'none') {
+    return c.json({ enabled: false, engine: 'none' });
+  }
+  if (engine === 'collabora') {
+    const { publicUrl } = resolveCollaboraUrls(c.env);
+    return c.json({ enabled: true, engine: 'collabora', publicUrl });
   }
   const { publicUrl, scriptUrl } = resolveOnlyOfficePublicUrls(c.env);
-  return c.json({ enabled: true, publicUrl, scriptUrl });
+  return c.json({ enabled: true, engine: 'onlyoffice', publicUrl, scriptUrl });
 });
 
 // GET /api/server/:id/onlyoffice/config?path=<encodedPath>&mode=<view|edit>&shareToken=<optionalToken>&sessionName=<optionalSession>
@@ -1512,7 +1677,11 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
     return c.json({ error: 'unsupported_document_type' }, 400);
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const outcome = await resolveAuthOutcome(c);
+  if (outcome.identityChanged || outcome.denied) {
+    return authFailureResponse(c, outcome);
+  }
+  const auth = outcome.auth;
   const shareToken = extractShareToken(c);
   const rawSuppliedDeviceToken = extractDeviceToken(c);
   const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
@@ -1527,6 +1696,8 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
     deviceToken,
     sessionName,
     filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
   });
 
   if (!access.allowed || !access.role) {
@@ -1558,27 +1729,60 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   let actorId = auth?.userId ?? (access.shareId ? `ext:${access.shareId}` : 'ext:guest');
   let actorName = access.participantLabel?.trim() || '';
 
+  let actorSva: number | undefined;
   if (auth?.userId) {
-    const userRow = await c.env.DB.queryOne<{ username: string | null; display_name: string | null }>(
-      'SELECT username, display_name FROM users WHERE id = $1',
+    const userRow = await c.env.DB.queryOne<{
+      username: string | null;
+      display_name: string | null;
+      status?: string | null;
+      password_must_change?: boolean | null;
+      sessions_valid_after?: string | number | null;
+    }>(
+      'SELECT username, display_name, status, password_must_change, sessions_valid_after FROM users WHERE id = $1',
       [auth.userId],
     );
+    if (userRow?.status !== undefined && userRow.status !== 'active') {
+      return c.json({ error: 'forbidden', reason: 'user_inactive' }, 403);
+    }
+    if (userRow?.password_must_change) {
+      return c.json({ error: 'password_change_required' }, 403);
+    }
+    const liveSva = Number(userRow?.sessions_valid_after ?? 0) || 0;
+    const verifiedSva = typeof auth.sva === 'number' ? auth.sva : 0;
+    if (
+      liveSva > 0
+      && (
+        (typeof auth.sva === 'number' ? liveSva > auth.sva : true)
+        || (typeof auth.issuedAt === 'number' && auth.issuedAt * 1000 < liveSva)
+      )
+    ) {
+      return c.json({ error: 'forbidden', reason: 'session_revoked' }, 403);
+    }
     if (!actorName) {
       actorName = userRow?.display_name || userRow?.username || auth.userId;
     }
+    actorSva = verifiedSva;
   }
   if (!actorName) {
     actorName = 'External Collaborator';
   }
 
+  const engine = resolveOfficeEngine(c.env);
   let documentKey: string;
-  try {
-    documentKey = await resolveOnlyOfficeDocumentKey(serverId, normPath, {
-      allowedRoot: access.targetPath ?? undefined,
-      db: c.env.DB,
-    });
-  } catch {
-    return c.json({ error: 1, message: 'durable_room_state_failed' }, 500);
+  if (engine === 'collabora') {
+    // Collabora uses WOPISrc + CheckFileInfo.Version; avoid buffering large files on config fetch.
+    documentKey = `srvcollab_${sha256Hex(`${serverId}:${normPath}`).slice(0, 20)}`;
+  } else {
+    try {
+      documentKey = await resolveOnlyOfficeDocumentKey(serverId, normPath, {
+        allowedRoot: access.targetPath ?? undefined,
+        db: c.env.DB,
+        requestUrl: c.req.url,
+        serverUrl: c.env.SERVER_URL,
+      });
+    } catch {
+      return c.json({ error: 1, message: 'durable_room_state_failed' }, 500);
+    }
   }
 
   const docToken = signOnlyOfficeDocToken(
@@ -1591,6 +1795,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
       allowDownload: access.allowDownload,
       shareId: access.shareId ?? null,
       userId: auth?.userId ?? null,
+      ...(typeof actorSva === 'number' ? { sva: actorSva } : {}),
       externalShareToken: shareToken,
       deviceToken,
       sessionName,
@@ -1606,9 +1811,10 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   // Include explicit ?serverId= on both file and callback URLs to satisfy pod-sticky routing
   const fileUrl = `${serverBaseUrl}/api/onlyoffice/file/${docToken}?serverId=${encodeURIComponent(serverId)}`;
 
-  if (c.env.ONLYOFFICE_ENABLED !== 'true') {
+  if (engine === 'none') {
     return c.json({
       enabled: false,
+      engine: 'none',
       fallbackReason: 'onlyoffice_disabled',
       role: access.role,
       allowDownload: access.allowDownload,
@@ -1617,6 +1823,114 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
       mode: effectiveMode,
       docToken,
       fileUrl,
+    });
+  }
+
+  const canEditDocument = effectiveMode === 'edit' && access.role === 'editor';
+  const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
+
+  if (engine === 'collabora') {
+    const supportsConditionalWrite = daemonSupportsConditionalWrite(serverId);
+    const requestedCollaboraMode: 'view' | 'edit' =
+      canEditDocument && supportsConditionalWrite ? 'edit' : 'view';
+    const discovery = await getCollaboraDiscoveryActionUrl(c.env, meta.fileType, requestedCollaboraMode);
+    if (discovery.status !== 'ok') {
+      return c.json({
+        enabled: false,
+        engine: 'collabora',
+        fallbackReason:
+          discovery.status === 'unsupported' ? 'collabora_unsupported_format' : 'collabora_unavailable',
+        role: access.role,
+        allowDownload: access.allowDownload,
+        canManageShare: access.canManageShare,
+        isOwner: access.isOwner,
+        mode: requestedCollaboraMode,
+        docToken,
+        ...(access.allowDownload ? { fileUrl } : {}),
+      });
+    }
+
+    const resolvedMode = discovery.resolvedMode;
+    const effectiveCanWrite = resolvedMode === 'edit' && canEditDocument && supportsConditionalWrite;
+
+    if (
+      auth?.userId
+      && auth.scope !== 'doc_collaborator'
+      && !shareToken
+      && !isInternalUploadTempFilePath(normPath)
+      && !isMarkdownFilePath(normPath, meta.mimeType)
+    ) {
+      try {
+        const serverRow = await c.env.DB.queryOne<{ name: string | null }>(
+          'SELECT name FROM servers WHERE id = $1',
+          [serverId],
+        );
+        await upsertRecentDocument(c.env.DB, {
+          userId: auth.userId,
+          sourceKind: 'server_file',
+          serverId,
+          serverName: serverRow?.name ?? null,
+          sessionName,
+          filePath: normPath,
+          title: path.posix.basename(normPath),
+          mimeType: meta.mimeType,
+          openMode: resolvedMode,
+          openedWithOnlyOffice: true,
+        });
+      } catch {
+        // Best-effort history recording must never block document preview/editing
+      }
+    }
+
+    const fileId = buildWopiServerFileId(serverId, normPath);
+    const { publicUrl: collaboraPublicUrl, wopiHostUrl } = resolveCollaboraUrls(c.env);
+    const wopiSrc = `${wopiHostUrl}/api/wopi/files/${encodeURIComponent(fileId)}?serverId=${encodeURIComponent(serverId)}`;
+    const { accessToken: wopiAccessToken, accessTokenTtl: wopiAccessTokenTtl } = issueWopiAccessCredential(
+      {
+        sourceKind: 'server_file',
+        fileId,
+        serverId,
+        filePath: normPath,
+        actorId,
+        actorName,
+        canWrite: effectiveCanWrite,
+        allowDownload: access.allowDownload,
+        shareId: access.shareId ?? null,
+        userId: auth?.userId ?? null,
+        ...(typeof actorSva === 'number' ? { sva: actorSva } : {}),
+        ...(typeof auth?.issuedAt === 'number' ? { authIssuedAt: auth.issuedAt } : {}),
+        externalShareToken: shareToken,
+        deviceToken,
+        sessionName,
+        allowedRoot: access.targetPath ?? null,
+      },
+      c.env,
+      4 * 3600,
+    );
+    const collaboraUrl = buildCollaboraEditorUrl(discovery.actionUrl, {
+      wopiSrc,
+      lang: c.req.query('lang') || 'en',
+      mobile: isMobile,
+    });
+
+    return c.json({
+      enabled: true,
+      engine: 'collabora',
+      role: access.role,
+      allowDownload: access.allowDownload,
+      canManageShare: access.canManageShare,
+      isOwner: access.isOwner,
+      mode: resolvedMode,
+      publicUrl: collaboraPublicUrl,
+      docToken,
+      ...(access.allowDownload ? { fileUrl } : {}),
+      fileType: meta.fileType,
+      documentType: meta.documentType,
+      wopiSrc,
+      wopiAccessToken,
+      wopiAccessTokenTtl,
+      collaboraUrl,
+      editorSessionKey: fileId,
     });
   }
 
@@ -1655,8 +1969,6 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
 
   const callbackUrl = `${serverBaseUrl}/api/onlyoffice/callback/${docToken}?serverId=${encodeURIComponent(serverId)}`;
 
-  const canEditDocument = effectiveMode === 'edit' && access.role === 'editor';
-  const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
   const presentation = buildOnlyOfficeEditorPresentation({
     mode: effectiveMode,
     mobile: isMobile,
@@ -1702,6 +2014,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
 
   return c.json({
     enabled: true,
+    engine: 'onlyoffice',
     role: access.role,
     allowDownload: access.allowDownload,
     canManageShare: access.canManageShare,
@@ -1711,6 +2024,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
     scriptUrl,
     docToken,
     fileUrl,
+    editorSessionKey: editorConfigPayload.document.key,
     token: ooJwt,
     config: {
       ...editorConfigPayload,
@@ -1719,10 +2033,32 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   });
 });
 
-async function verifyLiveClaimsAccess(
+export async function verifyLiveClaimsAccess(
   db: Database,
   claims: OnlyOfficeDocTokenClaims,
 ): Promise<{ allowed: boolean; role: DocumentShareRole | null; allowDownload: boolean; allowedRoot: string | null }> {
+  if (claims.userId) {
+    const userAccess = await loadUserAccess(db, claims.userId);
+    const decision = evaluateUserAccess(userAccess);
+    if (!decision.ok) {
+      return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+    }
+    if (
+      userAccess &&
+      userAccess.sessionsValidAfter > 0 &&
+      (typeof claims.sva === 'number'
+        ? userAccess.sessionsValidAfter > claims.sva
+        : typeof claims.iat === 'number'
+          ? claims.iat * 1000 < userAccess.sessionsValidAfter
+          : true)
+    ) {
+      return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+    }
+    if (userAccess?.passwordMustChange) {
+      return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+    }
+  }
+
   if (claims.userId || claims.externalShareToken || claims.sessionName) {
     const live = await resolveLiveOnlyOfficeAccess(db, {
       serverId: claims.serverId,
@@ -1731,6 +2067,8 @@ async function verifyLiveClaimsAccess(
       deviceToken: claims.deviceToken ?? null,
       sessionName: claims.sessionName ?? null,
       filePath: claims.path,
+      userSva: claims.sva ?? null,
+      userIssuedAt: claims.iat ?? null,
     });
     if (!live.allowed || !live.role) {
       return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
@@ -1747,6 +2085,24 @@ async function verifyLiveClaimsAccess(
     const share = await getDocumentShareById(db, claims.shareId, claims.serverId);
     if (!share || share.revokedAt !== null || (share.expiresAt !== null && share.expiresAt <= Date.now())) {
       return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+    }
+    if (share.shareMode === 'magic_invite' && share.redeemedByUserId) {
+      const redeemedAccess = await loadUserAccess(db, share.redeemedByUserId);
+      const decision = evaluateUserAccess(redeemedAccess);
+      if (!decision.ok) {
+        return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+      }
+      if (
+        redeemedAccess &&
+        redeemedAccess.sessionsValidAfter > 0 &&
+        (typeof claims.sva === 'number'
+          ? redeemedAccess.sessionsValidAfter > claims.sva
+          : typeof claims.iat === 'number'
+            ? claims.iat * 1000 < redeemedAccess.sessionsValidAfter
+            : true)
+      ) {
+        return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+      }
     }
     return {
       allowed: true,
@@ -1781,7 +2137,9 @@ async function handleOnlyOfficeFileDownload(c: RouteContext): Promise<Response> 
     return c.json({ error: 'share_revoked_or_expired' }, 403);
   }
 
-  // Verify ONLYOFFICE JWT when present, and require it when ONLYOFFICE_JWT_SECRET is configured and allowDownload is false
+  // Verify ONLYOFFICE JWT when present, and require it when ONLYOFFICE_JWT_SECRET is configured and allowDownload is false.
+  // Under non-ONLYOFFICE engines (e.g., Collabora/none), browsers cannot download via this fallback link when allowDownload is false.
+  const activeEngine = resolveOfficeEngine(c.env);
   const authHeader = c.req.header('Authorization');
   if (authHeader?.startsWith('Bearer ')) {
     if (!verifyOnlyOfficeRequestBearerJwt(authHeader, c.env, {
@@ -1791,8 +2149,13 @@ async function handleOnlyOfficeFileDownload(c: RouteContext): Promise<Response> 
     })) {
       return c.json({ error: 'invalid_onlyoffice_jwt' }, 401);
     }
-  } else if (c.env.ONLYOFFICE_JWT_SECRET?.trim() && (!claims.allowDownload || !liveAccess.allowDownload)) {
-    return c.json({ error: 'onlyoffice_jwt_required' }, 401);
+  } else if (!claims.allowDownload || !liveAccess.allowDownload) {
+    if (activeEngine !== 'onlyoffice') {
+      return c.json({ error: CLOUD_DOC_ERROR_CODES.DOWNLOAD_FORBIDDEN }, 403);
+    }
+    if (c.env.ONLYOFFICE_JWT_SECRET?.trim()) {
+      return c.json({ error: 'onlyoffice_jwt_required' }, 401);
+    }
   }
 
   const meta = getOnlyOfficeDocumentMeta(claims.path);
@@ -2151,6 +2514,13 @@ async function handleOnlyOfficeCallback(c: RouteContext): Promise<Response> {
         pendingCommitHashMap.delete(mapKey);
       }
 
+      void globalTaskHub.notifyServerDocUpdated(
+        c.env.DB ?? null,
+        claims.serverId,
+        claims.path,
+        claims.documentKey ?? undefined,
+        newDigest,
+      ).catch(() => {});
       return c.json({ error: 0 });
     });
   }
@@ -2187,3 +2557,1060 @@ async function handleOnlyOfficeCallback(c: RouteContext): Promise<Response> {
 
 onlyofficeRoutes.post('/onlyoffice/callback/:token', handleOnlyOfficeCallback);
 onlyofficeRoutes.post('/server/:id/onlyoffice/callback/:token', handleOnlyOfficeCallback);
+
+// ── Built-in ONLYOFFICE CE System Plugin for L2 single-cell live rendering (§E.3) ──
+
+const VALID_PLUGIN_DOC_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function resolvePluginOriginUrls(env: Pick<Env, 'SERVER_URL' | 'ONLYOFFICE_PUBLIC_URL' | 'ALLOWED_ORIGINS'>): {
+  serverBaseUrl: string;
+  serverOrigin: string;
+  ooPublicUrl: string;
+  ooOrigin: string;
+  ooOriginIfDifferent: string | null;
+  trustedCorsOrigins: Set<string>;
+} {
+  const serverBaseUrl = (env.SERVER_URL?.trim() || 'http://localhost:19138').replace(/\/+$/, '');
+  let serverOrigin = 'http://localhost:19138';
+  try {
+    serverOrigin = new URL(serverBaseUrl).origin;
+  } catch { /* keep default */ }
+
+  const ooPublicUrl = (env.ONLYOFFICE_PUBLIC_URL?.trim() || `${serverBaseUrl}/onlyoffice`).replace(/\/+$/, '');
+  let ooOrigin = serverOrigin;
+  try {
+    ooOrigin = new URL(ooPublicUrl).origin;
+  } catch { /* keep serverOrigin */ }
+
+  const trustedCorsOrigins = new Set<string>([serverOrigin, ooOrigin]);
+
+  return {
+    serverBaseUrl,
+    serverOrigin,
+    ooPublicUrl,
+    ooOrigin,
+    ooOriginIfDifferent: ooOrigin !== serverOrigin ? ooOrigin : null,
+    trustedCorsOrigins,
+  };
+}
+
+function buildPluginCorsHeaders(c: RouteContext): { headers: Record<string, string>; originTrusted: boolean } {
+  const { trustedCorsOrigins } = resolvePluginOriginUrls(c.env);
+  const reqOrigin = c.req.header('Origin')?.trim() ?? '';
+  if (!reqOrigin) {
+    return { headers: { Vary: 'Origin' }, originTrusted: true };
+  }
+  if (trustedCorsOrigins.has(reqOrigin)) {
+    return {
+      headers: {
+        'Access-Control-Allow-Origin': reqOrigin,
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+        Vary: 'Origin',
+      },
+      originTrusted: true,
+    };
+  }
+  return { headers: { Vary: 'Origin' }, originTrusted: false };
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+onlyofficeRoutes.options('/onlyoffice/live-plugin/*', (c) => {
+  const { headers, originTrusted } = buildPluginCorsHeaders(c);
+  if (!originTrusted) {
+    return c.text('forbidden_origin', 403, headers);
+  }
+  return new Response(null, { status: 204, headers });
+});
+
+onlyofficeRoutes.get('/onlyoffice/live-plugin/config.json', (c) => {
+  const { headers, originTrusted } = buildPluginCorsHeaders(c);
+  if (!originTrusted) {
+    return c.json({ error: 'forbidden_origin' }, 403, headers);
+  }
+  const rawDocKey = c.req.query('docKey')?.trim() ?? '';
+  const safeDocKey = VALID_PLUGIN_DOC_KEY_RE.test(rawDocKey) ? rawDocKey : '';
+  const entryUrl = safeDocKey ? `index.html?docKey=${encodeURIComponent(safeDocKey)}` : 'index.html';
+  return c.json(
+    {
+      name: 'IM.codes Live Cell Sync',
+      guid: ONLYOFFICE_LIVE_PLUGIN_GUID,
+      version: '1.0.0',
+      variations: [
+        {
+          description: 'IM.codes L2 single-cell live update bridge',
+          url: entryUrl,
+          icons: ['icon.svg'],
+          isViewer: false,
+          isDisplayedInViewer: false,
+          EditorsSupport: ['cell'],
+          isSystem: true,
+          isVisual: false,
+          initDataType: 'none',
+          initData: '',
+          buttons: [],
+        },
+      ],
+    },
+    200,
+    {
+      ...headers,
+      'Cache-Control': 'no-store',
+    },
+  );
+});
+
+onlyofficeRoutes.get('/onlyoffice/live-plugin/icon.svg', (c) => {
+  const { headers } = buildPluginCorsHeaders(c);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>';
+  return new Response(svg, {
+    status: 200,
+    headers: {
+      ...headers,
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'Cache-Control': 'public, max-age=300',
+    },
+  });
+});
+
+onlyofficeRoutes.get('/onlyoffice/live-plugin/index.html', (c) => {
+  const { headers, originTrusted } = buildPluginCorsHeaders(c);
+  if (!originTrusted) {
+    return c.text('forbidden_origin', 403, headers);
+  }
+  const { serverOrigin, ooPublicUrl, ooOriginIfDifferent } = resolvePluginOriginUrls(c.env);
+  const cspDirectives = [
+    "default-src 'none'",
+    `script-src 'self'${ooOriginIfDifferent ? ` ${ooOriginIfDifferent}` : ''}`,
+    "style-src 'self' 'unsafe-inline'",
+    "connect-src 'none'",
+    `frame-ancestors 'self'${ooOriginIfDifferent ? ` ${ooOriginIfDifferent}` : ''}`,
+  ];
+  const html = [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '  <meta charset="utf-8">',
+    `  <meta name="imcodes-parent-origin" content="${escapeHtmlAttr(serverOrigin)}">`,
+    '  <title>IM.codes Live Cell Bridge</title>',
+    `  <script type="text/javascript" src="${escapeHtmlAttr(ooPublicUrl)}/sdkjs-plugins/v1/plugins.js"></script>`,
+    '  <script type="text/javascript" src="./plugin.js"></script>',
+    '</head>',
+    '<body></body>',
+    '</html>',
+  ].join('\n');
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      ...headers,
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': cspDirectives.join('; '),
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
+    },
+  });
+});
+
+const ONLYOFFICE_LIVE_PLUGIN_SCRIPT = `'use strict';
+(function () {
+  var metaEl = document.querySelector('meta[name="imcodes-parent-origin"]');
+  var parentOrigin = metaEl ? String(metaEl.getAttribute('content') || '').trim() : '';
+  var params = new URLSearchParams(window.location.search);
+  var documentKey = String(params.get('docKey') || '').trim();
+  var hostWin = (window.top && window.top !== window)
+    ? window.top
+    : (window.parent && window.parent.parent && window.parent.parent !== window ? window.parent.parent : window.parent);
+
+  var boundChannelToken = '';
+  var boundGeneration = -1;
+  var boundSource = null;
+  var helloEmitted = false;
+
+  function postToParent(payload) {
+    if (!hostWin || !parentOrigin) return;
+    try {
+      hostWin.postMessage(payload, parentOrigin);
+    } catch (_err) {
+      // Ignore postMessage failure when parent frame has detached.
+    }
+  }
+
+  function emitHello() {
+    if (!documentKey || helloEmitted) return;
+    helloEmitted = true;
+    postToParent({
+      type: 'oo_live_hello',
+      documentKey: documentKey,
+    });
+  }
+
+  window.addEventListener('message', function (event) {
+    if (!parentOrigin || event.origin !== parentOrigin) return;
+    if (event.source !== hostWin) return;
+    var msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'oo_live_bind') {
+      if (typeof msg.channelToken !== 'string' || !msg.channelToken) return;
+      if (typeof msg.editorGeneration !== 'number' || !Number.isFinite(msg.editorGeneration)) return;
+      if (!documentKey || msg.documentKey !== documentKey) return;
+      if (boundChannelToken) {
+        if (
+          event.source === boundSource
+          && msg.channelToken === boundChannelToken
+          && msg.editorGeneration === boundGeneration
+        ) {
+          postToParent({
+            type: 'oo_live_ready',
+            channelToken: boundChannelToken,
+            editorGeneration: boundGeneration,
+            documentKey: documentKey,
+          });
+        }
+        return;
+      }
+      boundChannelToken = msg.channelToken;
+      boundGeneration = msg.editorGeneration;
+      boundSource = event.source;
+      postToParent({
+        type: 'oo_live_ready',
+        channelToken: boundChannelToken,
+        editorGeneration: boundGeneration,
+        documentKey: documentKey,
+      });
+      return;
+    }
+
+    if (msg.type === 'oo_live_apply') {
+      if (!boundChannelToken || event.source !== boundSource) return;
+      if (msg.channelToken !== boundChannelToken || msg.editorGeneration !== boundGeneration) return;
+      var opId = typeof msg.opId === 'string' ? msg.opId : '';
+      var sheetName = typeof msg.sheetName === 'string' ? msg.sheetName : '';
+      var cellRef = typeof msg.cellRef === 'string' ? msg.cellRef : '';
+      var val = msg.value;
+      var validVal = (typeof val === 'number' && Number.isFinite(val)) || (typeof val === 'string' && val.length > 0 && val.length <= 1000);
+      if (!opId || !sheetName || !cellRef || !validVal || !window.Asc || !window.Asc.plugin || typeof window.Asc.plugin.callCommand !== 'function') {
+        postToParent({
+          type: 'oo_live_ack',
+          channelToken: boundChannelToken,
+          editorGeneration: boundGeneration,
+          opId: opId,
+          applied: false,
+          reason: 'rejected_before_apply',
+        });
+        return;
+      }
+
+      window.Asc.scope.imcodesLive = { sheetName: sheetName, cellRef: cellRef, value: val };
+      window.Asc.plugin.callCommand(function () {
+        var args = Asc.scope.imcodesLive;
+        if (!args || typeof args.sheetName !== 'string' || typeof args.cellRef !== 'string') {
+          return { applied: false, reason: 'invalid_args' };
+        }
+        var sheet = Api.GetSheet(args.sheetName);
+        if (!sheet) {
+          return { applied: false, reason: 'missing_sheet' };
+        }
+        var range = sheet.GetRange(args.cellRef);
+        if (!range) {
+          return { applied: false, reason: 'invalid_range' };
+        }
+        range.SetValue(args.value);
+        return { applied: true };
+      }, false, true, function (res) {
+        var applied = Boolean(res && res.applied === true);
+        var reason = undefined;
+        if (!applied) {
+          var r = res && typeof res.reason === 'string' ? res.reason : '';
+          reason = (r === 'invalid_args' || r === 'missing_sheet' || r === 'invalid_range' || r === 'rejected_before_apply')
+            ? r
+            : 'plugin_callback_missing_result';
+        }
+        postToParent({
+          type: 'oo_live_ack',
+          channelToken: boundChannelToken,
+          editorGeneration: boundGeneration,
+          opId: opId,
+          applied: applied,
+          reason: reason,
+        });
+      });
+    }
+  });
+
+  if (window.Asc && window.Asc.plugin) {
+    window.Asc.plugin.init = function () {
+      emitHello();
+    };
+    window.Asc.plugin.button = function () {};
+  }
+})();
+`;
+
+onlyofficeRoutes.get('/onlyoffice/live-plugin/plugin.js', (c) => {
+  const { headers, originTrusted } = buildPluginCorsHeaders(c);
+  if (!originTrusted) {
+    return c.text('forbidden_origin', 403, headers);
+  }
+  return new Response(ONLYOFFICE_LIVE_PLUGIN_SCRIPT, {
+    status: 200,
+    headers: {
+      ...headers,
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+    },
+  });
+});
+
+// POST /api/server/:id/onlyoffice/convert — convert a server file using the active Office engine
+onlyofficeRoutes.post('/server/:id/onlyoffice/convert', async (c): Promise<Response> => {
+  const serverId = c.req.param('id') ?? '';
+  const outcome = await resolveAuthOutcome(c);
+  if (outcome.denied || !outcome.auth) {
+    return authFailureResponse(c, outcome);
+  }
+  const auth = outcome.auth;
+
+  let body: {
+    path?: unknown;
+    targetType?: unknown;
+    save?: unknown;
+    outputPath?: unknown;
+    sessionName?: unknown;
+    shareToken?: unknown;
+    deviceToken?: unknown;
+    timeoutMs?: unknown;
+  };
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+
+  const rawPath = typeof body.path === 'string' ? body.path : (c.req.query('path') ?? '');
+  const normPath = normalizeDocumentSharePath(rawPath);
+  if (!normPath) {
+    return c.json({ error: 'invalid_path' }, 400);
+  }
+
+  const meta = getOnlyOfficeDocumentMeta(normPath);
+  if (!meta) {
+    return c.json({ error: CLOUD_DOC_ERROR_CODES.UNSUPPORTED_FORMAT }, 400);
+  }
+
+  if (typeof body.targetType !== 'string' || !body.targetType.trim()) {
+    return c.json({ error: CLOUD_DOC_ERROR_CODES.UNSUPPORTED_FORMAT }, 400);
+  }
+  const targetType = body.targetType.trim().replace(/^\./, '').toLowerCase();
+  if (!isConvertTargetType(targetType)) {
+    return c.json({ error: CLOUD_DOC_ERROR_CODES.UNSUPPORTED_FORMAT }, 400);
+  }
+
+  let timeoutMs: number | undefined;
+  if (body.timeoutMs !== undefined) {
+    if (typeof body.timeoutMs !== 'number' || !Number.isFinite(body.timeoutMs) || body.timeoutMs < 50 || body.timeoutMs > CLOUD_DOC_CONVERT_MAX_TIMEOUT_MS) {
+      return c.json({ error: CLOUD_DOC_ERROR_CODES.INVALID_TIMEOUT }, 400);
+    }
+    timeoutMs = Math.trunc(body.timeoutMs);
+  }
+
+  const shareToken = typeof body.shareToken === 'string' ? body.shareToken.trim() || null : extractShareToken(c);
+  const rawDevice = typeof body.deviceToken === 'string' ? body.deviceToken.trim() : extractDeviceToken(c);
+  const clientCred = resolveClientDeviceCredential(rawDevice, auth.userId);
+  const deviceToken = clientCred.rejected ? rawDevice : (clientCred.deviceToken || null);
+  const sessionName = typeof body.sessionName === 'string' ? body.sessionName.trim() || null : null;
+
+  const access = await resolveLiveOnlyOfficeAccess(c.env.DB, {
+    serverId,
+    userId: auth.userId,
+    userScope: auth.scope ?? null,
+    externalShareToken: shareToken,
+    deviceToken,
+    sessionName,
+    filePath: normPath,
+    userSva: auth.sva ?? null,
+    userIssuedAt: auth.issuedAt ?? null,
+  });
+
+  if (!access.allowed || !access.role) {
+    const status =
+      access.reason === 'server_not_found' || access.reason === 'share_not_found'
+        ? 404
+        : access.reason === 'invalid_path'
+          ? 400
+          : 403;
+    return c.json({ error: 'forbidden', reason: access.reason ?? 'access_denied' }, status);
+  }
+
+  if (auth.userId) {
+    const userAccess = await loadUserAccess(c.env.DB, auth.userId);
+    const decision = evaluateUserAccess(userAccess);
+    if (!decision.ok) {
+      return c.json({ error: 'forbidden', reason: 'user_inactive' }, 403);
+    }
+    if (userAccess?.passwordMustChange) {
+      return c.json({ error: 'password_change_required' }, 403);
+    }
+    if (
+      userAccess
+      && userAccess.sessionsValidAfter > 0
+      && (typeof auth.sva === 'number'
+        ? userAccess.sessionsValidAfter > auth.sva
+        : typeof auth.issuedAt === 'number'
+          ? auth.issuedAt * 1000 < userAccess.sessionsValidAfter
+          : true)
+    ) {
+      return c.json({ error: 'forbidden', reason: 'session_revoked' }, 403);
+    }
+  }
+
+  const save = body.save === true;
+  // Returning derived bytes directly (`!save`) obeys download policy even for editors;
+  // server-side write-back (`save`) enforces edit role independently without returning bytes.
+  if (!save && !access.allowDownload) {
+    return c.json({ error: CLOUD_DOC_ERROR_CODES.DOWNLOAD_FORBIDDEN }, 403);
+  }
+  if (save && access.role !== 'editor') {
+    return c.json({ error: 'forbidden', reason: 'read_only' }, 403);
+  }
+
+  const engine = resolveOfficeEngine(c.env);
+  if (engine === 'none') {
+    return c.json({ error: CLOUD_DOC_ERROR_CODES.ONLYOFFICE_DISABLED }, 503);
+  }
+
+  let sourceBytes: Buffer;
+  try {
+    const read = await readFileFromDaemon(serverId, normPath, {
+      allowedRoot: access.targetPath ?? undefined,
+      maxBytes: CLOUD_DOCS_MAX_UPLOAD_BYTES,
+      requestUrl: c.req.url,
+      serverUrl: c.env.SERVER_URL,
+    });
+    sourceBytes = read.bytes;
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE, maxBytes: CLOUD_DOCS_MAX_UPLOAD_BYTES }, 413);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const errStatus = msg === FS_READ_ERROR_CODES.FORBIDDEN_PATH ? 403 : msg === 'ENOENT' || msg === 'enoent' ? 404 : 502;
+    return c.json({ error: msg || 'daemon_file_read_failed' }, errStatus);
+  }
+
+  let converted: { bytes: Buffer; fileType: string; mimeType: string };
+  try {
+    if (engine === 'collabora') {
+      converted = await convertViaCollabora({
+        env: c.env,
+        bytes: sourceBytes,
+        sourceFilename: path.posix.basename(normPath),
+        targetType,
+        timeoutMs,
+      });
+    } else {
+      const serverBaseUrl = (c.env.SERVER_URL || 'http://localhost:19138').replace(/\/$/, '');
+      const docToken = signOnlyOfficeDocToken(
+        {
+          serverId,
+          path: normPath,
+          actorId: auth.userId,
+          actorName: auth.userId,
+          role: access.role,
+          allowDownload: true,
+          shareId: access.shareId ?? null,
+          userId: auth.userId,
+          ...(typeof auth.sva === 'number' ? { sva: auth.sva } : {}),
+          externalShareToken: shareToken,
+          deviceToken,
+          sessionName,
+          allowedRoot: access.targetPath ?? null,
+          documentKey: `srvconv_${sha256Hex(`${serverId}:${normPath}`).slice(0, 16)}`,
+        },
+        c.env.JWT_SIGNING_KEY,
+        300,
+      );
+      const fileUrl = `${serverBaseUrl}/api/onlyoffice/file/${docToken}?serverId=${encodeURIComponent(serverId)}`;
+      converted = await convertViaOnlyOfficeConverter({
+        env: c.env,
+        fileUrl,
+        filetype: meta.fileType,
+        outputtype: targetType,
+        title: path.posix.basename(normPath),
+        key: `conv_${randomHex(8)}`,
+        timeoutMs,
+      });
+    }
+  } catch (err) {
+    if (err instanceof OnlyOfficeServiceError) {
+      return c.json({ error: err.code, message: err.message }, err.statusCode);
+    }
+    return c.json({ error: CLOUD_DOC_ERROR_CODES.CONVERTER_FAILED }, 502);
+  }
+
+  const baseName = path.posix.basename(normPath);
+  const stem = baseName.endsWith(meta.ext) ? baseName.slice(0, -meta.ext.length) : baseName;
+  const outputFileName = `${stem || 'Untitled'}.${converted.fileType}`;
+
+  if (save) {
+    const rawOutPath = typeof body.outputPath === 'string' && body.outputPath.trim()
+      ? normalizeDocumentSharePath(body.outputPath)
+      : path.posix.join(path.posix.dirname(normPath), outputFileName);
+    if (!rawOutPath) {
+      return c.json({ error: 'invalid_path' }, 400);
+    }
+    if (access.targetPath && !isPathWithinSharedFolder(rawOutPath, access.targetPath)) {
+      return c.json({ error: FS_READ_ERROR_CODES.FORBIDDEN_PATH }, 403);
+    }
+    try {
+      await writeFileToDaemon(serverId, rawOutPath, converted.bytes, {
+        createOnly: false,
+        isBinary: true,
+        mimeType: converted.mimeType,
+        allowedRoot: access.targetPath ?? undefined,
+      });
+      return c.json({
+        fileName: path.posix.basename(rawOutPath),
+        path: rawOutPath,
+        mimeType: converted.mimeType,
+        bytesWritten: converted.bytes.length,
+      });
+    } catch (writeErr) {
+      const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+      return c.json({ error: msg || 'daemon_write_failed' }, msg === FS_READ_ERROR_CODES.FORBIDDEN_PATH ? 403 : 502);
+    }
+  }
+
+  return c.json({
+    fileName: outputFileName,
+    mimeType: converted.mimeType,
+    bytesWritten: converted.bytes.length,
+    bytesBase64: converted.bytes.toString('base64'),
+  });
+});
+
+export function registerOnlyOfficeDocWsAccessVerifier(): void {
+  globalTaskHub.setServerDocAccessVerifier(async (db, claims) => {
+    const live = await resolveLiveOnlyOfficeAccess(db, {
+      serverId: claims.serverId,
+      userId: claims.userId ?? null,
+      userScope: claims.userScope ?? null,
+      externalShareToken: claims.externalShareToken ?? null,
+      deviceToken: claims.deviceToken ?? null,
+      sessionName: claims.sessionName ?? null,
+      filePath: claims.path,
+      userSva: claims.sva ?? null,
+      userIssuedAt: claims.iat ?? null,
+    });
+    return { allowed: live.allowed && Boolean(live.role) };
+  });
+}
+
+registerOnlyOfficeDocWsAccessVerifier();
+
+export const ONLYOFFICE_DOC_WS_TICKET_TYPE = 'onlyoffice-doc-ws-ticket';
+const serverDocStateCoalesceMap = new Map<string, { expiresAt: number; promise: Promise<ServerDocStateResponse> }>();
+
+// GET /api/onlyoffice/doc-state — pure read-only contentSha256 & file metadata for L1 hot-sync
+onlyofficeRoutes.get('/onlyoffice/doc-state', async (c): Promise<Response> => {
+  const serverId = c.req.query('serverId')?.trim() || '';
+  const rawPath = c.req.query('path')?.trim() || '';
+  const normPath = normalizeDocumentSharePath(rawPath);
+  if (!serverId || !normPath) {
+    return c.json({ error: 'invalid_path' }, 400);
+  }
+
+  const outcome = await resolveAuthOutcome(c);
+  if (outcome.identityChanged || outcome.denied) {
+    return authFailureResponse(c, outcome);
+  }
+  const auth = outcome.auth;
+  const shareToken = extractShareToken(c);
+  const rawSuppliedDeviceToken = extractDeviceToken(c);
+  const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
+  const deviceToken = clientCred.rejected ? rawSuppliedDeviceToken : (clientCred.deviceToken || null);
+  const sessionName = c.req.query('sessionName')?.trim() || null;
+
+  const access = await resolveLiveOnlyOfficeAccess(c.env.DB, {
+    serverId,
+    userId: auth?.userId ?? null,
+    userScope: auth?.scope ?? null,
+    externalShareToken: shareToken,
+    deviceToken,
+    sessionName,
+    filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
+  });
+
+  if (!access.allowed || !access.role) {
+    const status =
+      access.reason === 'unauthenticated'
+        ? 401
+        : access.reason === 'server_not_found' || access.reason === 'share_not_found'
+          ? 404
+          : access.reason === 'invalid_path'
+            ? 400
+            : 403;
+    return c.json({ error: 'forbidden', reason: access.reason ?? 'access_denied' }, status);
+  }
+
+  if (auth?.userId) {
+    const userAccess = await loadUserAccess(c.env.DB, auth.userId);
+    const decision = evaluateUserAccess(userAccess, auth.issuedAt ?? undefined);
+    if (!decision.ok || userAccess?.passwordMustChange) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    if (
+      userAccess
+      && userAccess.sessionsValidAfter > 0
+      && (typeof auth.sva === 'number'
+        ? userAccess.sessionsValidAfter > auth.sva
+        : typeof auth.issuedAt === 'number'
+          ? auth.issuedAt * 1000 < userAccess.sessionsValidAfter
+          : false)
+    ) {
+      return c.json({ error: 'forbidden', reason: 'session_revoked' }, 403);
+    }
+  }
+
+  const mapKey = `${serverId}:${normPath}`;
+  const now = Date.now();
+  const cached = serverDocStateCoalesceMap.get(mapKey);
+  if (cached && cached.expiresAt > now) {
+    try {
+      return c.json(await cached.promise);
+    } catch {
+      serverDocStateCoalesceMap.delete(mapKey);
+    }
+  }
+
+  const fetchStatePromise = (async (): Promise<ServerDocStateResponse> => {
+    const st = await statFileFromDaemon(serverId, normPath, {
+      allowedRoot: access.targetPath ?? undefined,
+      maxBytes: CLOUD_DOCS_MAX_UPLOAD_BYTES,
+      includeSha256: true,
+    });
+    let contentSha256 = st.sha256;
+    if (!contentSha256) {
+      const read = await readFileFromDaemon(serverId, normPath, {
+        allowedRoot: access.targetPath ?? undefined,
+        maxBytes: CLOUD_DOCS_MAX_UPLOAD_BYTES,
+        requestUrl: c.req.url,
+        serverUrl: c.env.SERVER_URL,
+      });
+      contentSha256 = createHash('sha256').update(read.bytes).digest('hex');
+    }
+    let activeKey = documentVersionStateMap.get(mapKey)?.activeKey ?? '';
+    if (!activeKey && c.env.DB) {
+      const persisted = await loadPersistentRoomFromDb(c.env.DB, serverId, normPath).catch(() => null);
+      if (persisted?.activeKey) activeKey = persisted.activeKey;
+    }
+    if (!activeKey) {
+      activeKey = computeDocumentKeyFromDigest(serverId, normPath, contentSha256, 0);
+    }
+    return {
+      contentSha256,
+      sizeBytes: st.size,
+      mtimeMs: typeof st.mtime === 'number' && Number.isFinite(st.mtime) ? st.mtime : null,
+      activeKey,
+      checkedAt: Date.now(),
+    };
+  })();
+
+  serverDocStateCoalesceMap.set(mapKey, { expiresAt: now + 250, promise: fetchStatePromise });
+  try {
+    const state = await fetchStatePromise;
+    return c.json(state);
+  } catch (err) {
+    serverDocStateCoalesceMap.delete(mapKey);
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE, maxBytes: CLOUD_DOCS_MAX_UPLOAD_BYTES }, 413);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const errStatus =
+      msg === FS_READ_ERROR_CODES.FORBIDDEN_PATH
+        ? 403
+        : msg === 'ENOENT' || msg === 'enoent' || msg === 'not_found'
+          ? 404
+          : 502;
+    return c.json({ error: msg || 'daemon_file_stat_failed' }, errStatus);
+  }
+});
+
+// POST /api/onlyoffice/doc-ws-ticket — issue a 15-second single-use WS ticket for server_file / external doc hot-sync
+onlyofficeRoutes.post('/onlyoffice/doc-ws-ticket', async (c): Promise<Response> => {
+  let body: {
+    serverId?: unknown;
+    path?: unknown;
+    shareToken?: unknown;
+    deviceToken?: unknown;
+    sessionName?: unknown;
+  };
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+
+  const serverId = typeof body.serverId === 'string' ? body.serverId.trim() : '';
+  const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
+  const normPath = normalizeDocumentSharePath(rawPath);
+  if (!serverId || !normPath) {
+    return c.json({ error: 'invalid_path' }, 400);
+  }
+
+  const outcome = await resolveAuthOutcome(c);
+  if (outcome.identityChanged || outcome.denied) {
+    return authFailureResponse(c, outcome);
+  }
+  const auth = outcome.auth;
+  const shareToken =
+    (typeof body.shareToken === 'string' ? body.shareToken.trim() : null)
+    || extractShareToken(c);
+  const rawSuppliedDeviceToken =
+    (typeof body.deviceToken === 'string' ? body.deviceToken.trim() : null)
+    || extractDeviceToken(c);
+  const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
+  const deviceToken = clientCred.rejected ? rawSuppliedDeviceToken : (clientCred.deviceToken || null);
+  const sessionName = typeof body.sessionName === 'string' && body.sessionName.trim() ? body.sessionName.trim() : null;
+
+  const access = await resolveLiveOnlyOfficeAccess(c.env.DB, {
+    serverId,
+    userId: auth?.userId ?? null,
+    userScope: auth?.scope ?? null,
+    externalShareToken: shareToken,
+    deviceToken,
+    sessionName,
+    filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
+  });
+  if (!access.allowed || !access.role) {
+    const status =
+      access.reason === 'unauthenticated'
+        ? 401
+        : access.reason === 'server_not_found' || access.reason === 'share_not_found'
+          ? 404
+          : access.reason === 'invalid_path'
+            ? 400
+            : 403;
+    return c.json({ error: 'forbidden', reason: access.reason ?? 'access_denied' }, status);
+  }
+
+  let effectiveSva: number | undefined = typeof auth?.sva === 'number' ? auth.sva : undefined;
+  let effectiveIat: number | undefined = typeof auth?.issuedAt === 'number' ? auth.issuedAt : undefined;
+  if (auth?.userId) {
+    const userAccess = await loadUserAccess(c.env.DB, auth.userId);
+    const decision = evaluateUserAccess(userAccess, auth.issuedAt ?? undefined);
+    if (!decision.ok || userAccess?.passwordMustChange) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    if (
+      userAccess
+      && userAccess.sessionsValidAfter > 0
+      && (typeof auth.sva === 'number'
+        ? userAccess.sessionsValidAfter > auth.sva
+        : typeof auth.issuedAt === 'number'
+          ? auth.issuedAt * 1000 < userAccess.sessionsValidAfter
+          : false)
+    ) {
+      return c.json({ error: 'forbidden', reason: 'session_revoked' }, 403);
+    }
+    if (userAccess) {
+      effectiveSva = userAccess.sessionsValidAfter;
+    }
+  }
+
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const ticket = randomBytes(32).toString('base64url');
+  const claims: import('../services/global-task-hub.js').DocWsSocketClaims = {
+    serverId,
+    path: normPath,
+    userId: auth?.userId ?? null,
+    userScope: auth?.scope ?? null,
+    shareId: access.shareId ?? null,
+    externalShareToken: shareToken ?? null,
+    deviceToken: deviceToken ?? null,
+    deviceTokenHash: deviceToken ? sha256Hex(deviceToken) : null,
+    sessionName,
+    sva: effectiveSva ?? null,
+    iat: effectiveIat ?? nowSec,
+  };
+  await issueCloudDocWsTicket(c.env.DB, {
+    tokenHash: sha256Hex(ticket),
+    claimsJson: JSON.stringify(claims),
+    expiresAt: nowMs + 15_000,
+    now: nowMs,
+  });
+  return c.json({ ticket });
+});
+
+export async function consumeOnlyOfficeDocWsTicket(
+  db: Database,
+  ticket: string,
+): Promise<import('../services/global-task-hub.js').DocWsSocketClaims | null> {
+  if (typeof ticket !== 'string' || ticket.length < 16 || ticket.length > 256) {
+    return null;
+  }
+  const rawJson = await consumeCloudDocWsTicket(db, {
+    tokenHash: sha256Hex(ticket),
+    now: Date.now(),
+  });
+  if (!rawJson) return null;
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(rawJson) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const serverId = typeof payload.serverId === 'string' ? payload.serverId : '';
+  const filePath = typeof payload.path === 'string' ? payload.path : '';
+  if (!serverId || !filePath) {
+    return null;
+  }
+  return {
+    serverId,
+    path: filePath,
+    userId: typeof payload.userId === 'string' ? payload.userId : null,
+    userScope: typeof payload.userScope === 'string' ? payload.userScope : null,
+    shareId: typeof payload.shareId === 'string' ? payload.shareId : null,
+    externalShareToken: typeof payload.externalShareToken === 'string' ? payload.externalShareToken : null,
+    deviceToken: typeof payload.deviceToken === 'string' ? payload.deviceToken : null,
+    deviceTokenHash: typeof payload.deviceTokenHash === 'string' ? payload.deviceTokenHash : null,
+    sessionName: typeof payload.sessionName === 'string' ? payload.sessionName : null,
+    sva: typeof payload.sva === 'number' ? payload.sva : null,
+    iat: typeof payload.iat === 'number' ? payload.iat : null,
+  };
+}
+
+export async function verifyLiveDocWsTicketAccess(
+  db: Database,
+  claims: import('../services/global-task-hub.js').DocWsSocketClaims,
+): Promise<boolean> {
+  if (claims.shareId) {
+    const share = await getDocumentShareById(db, claims.shareId, claims.serverId);
+    if (!share || share.revokedAt !== null || (share.expiresAt !== null && share.expiresAt <= Date.now())) {
+      return false;
+    }
+    if (share.deviceLockEnabled && share.boundDeviceHash) {
+      if (!claims.deviceTokenHash || share.boundDeviceHash !== claims.deviceTokenHash) {
+        return false;
+      }
+    }
+  }
+  const live = await resolveLiveOnlyOfficeAccess(db, {
+    serverId: claims.serverId,
+    userId: claims.userId ?? null,
+    userScope: claims.userScope ?? null,
+    externalShareToken: claims.externalShareToken ?? null,
+    deviceToken: claims.deviceToken ?? null,
+    sessionName: claims.sessionName ?? null,
+    filePath: claims.path,
+    userSva: claims.sva ?? null,
+    userIssuedAt: claims.iat ?? null,
+  });
+  return live.allowed && Boolean(live.role);
+}
+
+export class WopiServerCommitError extends Error {
+  constructor(
+    public readonly status: 403 | 404 | 409 | 413 | 502,
+    public readonly code: string,
+    public readonly currentLock?: string,
+  ) {
+    super(code);
+    this.name = 'WopiServerCommitError';
+  }
+}
+
+export async function commitServerFileFromWopi(
+  db: Database,
+  claims: OnlyOfficeDocTokenClaims,
+  params: {
+    bytes: Buffer;
+    mimeType?: string;
+    runWithWopiLockCheck: (
+      existingSize: number | null,
+      verifyLiveAccess: () => Promise<string | undefined>,
+      writeFn: (allowedRoot: string | undefined) => Promise<{ version: string }>,
+    ) => Promise<{ version: string }>;
+  },
+): Promise<{ version: string }> {
+  const norm = normalizeDocumentSharePath(claims.path);
+  if (!norm) {
+    throw new WopiServerCommitError(403, 'invalid_path');
+  }
+  const meta = getOnlyOfficeDocumentMeta(norm);
+  if (!(meta?.isEditable ?? false)) {
+    throw new WopiServerCommitError(403, 'share_revoked_or_read_only');
+  }
+  const mapKey = `${claims.serverId}:${norm}`;
+
+  return await lockDocumentCommit(mapKey, async () => {
+    let boundBridge: WsBridge;
+    let boundGeneration: number | undefined;
+    try {
+      const bound = assertConditionalWriteSession(claims.serverId);
+      boundBridge = bound.bridge;
+      boundGeneration = bound.generation;
+    } catch (bindErr) {
+      const msg = bindErr instanceof Error ? bindErr.message : String(bindErr);
+      if (msg === DAEMON_CONDITIONAL_WRITE_UNSUPPORTED) {
+        throw new WopiServerCommitError(403, DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
+      }
+      throw new WopiServerCommitError(502, msg || 'daemon_offline');
+    }
+
+    const initialLive = await verifyLiveClaimsAccess(db, claims);
+    if (!initialLive.allowed || initialLive.role !== 'editor') {
+      throw new WopiServerCommitError(403, 'share_revoked_or_read_only');
+    }
+
+    let existingStat: { size: number; mtime?: number; dev?: number; ino?: number };
+    let existingSize: number | null = null;
+    try {
+      existingStat = await statFileFromDaemon(claims.serverId, norm, {
+        allowedRoot: initialLive.allowedRoot ?? undefined,
+        expectedGeneration: boundGeneration,
+        requireCapability: FS_CONDITIONAL_WRITE_CAPABILITY_V1,
+      });
+      existingSize = Number.isFinite(existingStat.size) && existingStat.size >= 0 ? existingStat.size : null;
+    } catch (statErr) {
+      const msg = statErr instanceof Error ? statErr.message : String(statErr);
+      if (msg === DAEMON_CONDITIONAL_WRITE_UNSUPPORTED) {
+        throw new WopiServerCommitError(403, DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
+      }
+      if (msg === FS_READ_ERROR_CODES.FORBIDDEN_PATH) {
+        throw new WopiServerCommitError(403, msg);
+      }
+      if (msg === 'ENOENT' || msg === 'enoent' || msg === 'not_found') {
+        throw new WopiServerCommitError(404, 'not_found');
+      }
+      throw new WopiServerCommitError(502, msg || 'daemon_stat_failed');
+    }
+
+    if (typeof existingStat.mtime !== 'number' || !Number.isFinite(existingStat.mtime)) {
+      throw new WopiServerCommitError(502, 'daemon_stat_incomplete');
+    }
+
+    const verifyAtExecutionTime = async (): Promise<string | undefined> => {
+      try {
+        const current = assertConditionalWriteSession(claims.serverId, boundGeneration);
+        if (current.bridge !== boundBridge) {
+          throw new Error('daemon_generation_changed');
+        }
+      } catch (bindErr) {
+        const msg = bindErr instanceof Error ? bindErr.message : String(bindErr);
+        if (msg === DAEMON_CONDITIONAL_WRITE_UNSUPPORTED) {
+          throw new WopiServerCommitError(403, DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
+        }
+        throw new WopiServerCommitError(502, msg || 'daemon_generation_changed');
+      }
+      const finalLive = await verifyLiveClaimsAccess(db, claims);
+      if (!finalLive.allowed || finalLive.role !== 'editor') {
+        throw new WopiServerCommitError(403, 'share_revoked_or_read_only');
+      }
+      if (finalLive.allowedRoot && !isPathWithinSharedFolder(norm, finalLive.allowedRoot)) {
+        throw new WopiServerCommitError(403, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+      }
+      return finalLive.allowedRoot ?? undefined;
+    };
+
+    return await params.runWithWopiLockCheck(
+      existingSize,
+      verifyAtExecutionTime,
+      async (verifiedAllowedRoot) => {
+        try {
+          const checkBound = assertConditionalWriteSession(claims.serverId, boundGeneration);
+          if (checkBound.bridge !== boundBridge) {
+            throw new Error('daemon_generation_changed');
+          }
+          // Re-stat right before staging/commit on the same bound generation so preconditions
+          // stay close to commit and catch deletions/edits before uploading payloads.
+          const preCommitStat = await statFileFromDaemon(claims.serverId, norm, {
+            allowedRoot: verifiedAllowedRoot,
+            expectedGeneration: boundGeneration,
+            requireCapability: FS_CONDITIONAL_WRITE_CAPABILITY_V1,
+          });
+          if (typeof preCommitStat.mtime !== 'number' || !Number.isFinite(preCommitStat.mtime)) {
+            throw new WopiServerCommitError(502, 'daemon_stat_incomplete');
+          }
+          if (
+            preCommitStat.mtime !== existingStat.mtime
+            || preCommitStat.size !== existingStat.size
+            || (typeof existingStat.dev === 'number' && typeof preCommitStat.dev === 'number' && preCommitStat.dev !== existingStat.dev)
+            || (typeof existingStat.ino === 'number' && typeof preCommitStat.ino === 'number' && preCommitStat.ino !== existingStat.ino)
+          ) {
+            throw new WopiServerCommitError(409, 'version_conflict');
+          }
+          const res = await writeFileToDaemon(claims.serverId, norm, params.bytes, {
+            createOnly: false,
+            isBinary: meta?.isBinary ?? true,
+            mimeType: params.mimeType ?? meta?.mimeType,
+            allowedRoot: verifiedAllowedRoot,
+            requireExisting: true,
+            expectedMtime: preCommitStat.mtime,
+            ...(existingSize !== null ? { expectedSize: preCommitStat.size } : {}),
+            ...(typeof preCommitStat.dev === 'number' ? { expectedDev: preCommitStat.dev } : {}),
+            ...(typeof preCommitStat.ino === 'number' ? { expectedIno: preCommitStat.ino } : {}),
+            expectedGeneration: boundGeneration,
+            requireCapability: FS_CONDITIONAL_WRITE_CAPABILITY_V1,
+          });
+          let finalMtime = res.mtime;
+          if (!(typeof finalMtime === 'number' && Number.isFinite(finalMtime) && finalMtime > 0)) {
+            const postStat = await statFileFromDaemon(claims.serverId, norm, {
+              allowedRoot: verifiedAllowedRoot,
+              expectedGeneration: boundGeneration,
+            }).catch(() => null);
+            if (postStat?.mtime && Number.isFinite(postStat.mtime)) {
+              finalMtime = postStat.mtime;
+            }
+          }
+          const newDigest = createHash('sha256').update(params.bytes).digest('hex');
+          bumpOnlyOfficeDocumentRevision(claims.serverId, norm, newDigest);
+          const updatedState = documentVersionStateMap.get(mapKey);
+          if (db && updatedState) {
+            await savePersistentRoomToDb(db, claims.serverId, norm, {
+              ...updatedState,
+              active: false,
+            }).catch(() => {});
+          }
+          void globalTaskHub.notifyServerDocUpdated(
+        db ?? null,
+        claims.serverId,
+        norm,
+        buildWopiServerFileId(claims.serverId, norm),
+        newDigest,
+      ).catch(() => {});
+          return {
+            version: formatServerWopiVersion(params.bytes.length, finalMtime),
+          };
+        } catch (writeErr) {
+          if (writeErr instanceof WopiServerCommitError) throw writeErr;
+          const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+          if (msg === DAEMON_CONDITIONAL_WRITE_UNSUPPORTED) {
+            throw new WopiServerCommitError(403, DAEMON_CONDITIONAL_WRITE_UNSUPPORTED);
+          }
+          if (msg === 'ENOENT' || msg === 'enoent' || msg === 'not_found') {
+            throw new WopiServerCommitError(404, 'not_found');
+          }
+          if (msg === 'conflict' || msg === 'version_conflict') {
+            throw new WopiServerCommitError(409, 'version_conflict');
+          }
+          throw new WopiServerCommitError(msg === FS_READ_ERROR_CODES.FORBIDDEN_PATH ? 403 : 502, msg || 'daemon_write_failed');
+        }
+      },
+    );
+  });
+}

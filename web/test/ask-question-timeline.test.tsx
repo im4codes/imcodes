@@ -2,8 +2,8 @@
  * @vitest-environment jsdom
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
-import { h } from 'preact';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { h, render as preactRender } from 'preact';
 import type { TimelineEvent } from '../src/ws-client.js';
 import {
   isAskQuestionSessionVisible,
@@ -19,6 +19,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ChatView } from '../src/components/ChatView.js';
+import { AskQuestionDismissContext, getPendingQuestionKey, type AskQuestionDisposition } from '../src/ask-question-dismiss.js';
 
 afterEach(() => {
   cleanup();
@@ -64,6 +65,75 @@ function makeTextEvent(
 }
 
 describe('ask.question timeline card in ChatView', () => {
+  it('keeps parallel nonblocking questions interactive after later text and explicit unrelated replies', () => {
+    const q1 = makeAskEvent('async-1', [{ question: 'Region?', options: [{ label: 'West' }] }], 'codex-async-question:1');
+    const q2 = makeAskEvent('async-2', [{ question: 'Language?' }], 'codex-async-question:2');
+    q1.payload.nonBlocking = true;
+    q2.payload.nonBlocking = true;
+    const onAskAnswer = vi.fn();
+    const later = makeTextEvent('assistant-3', 'assistant.text', 'Continuing work', false, q2.ts + 5_000);
+    const { container, rerender } = render(<ChatView events={[q1, q2, later]} loading={false} onAskAnswer={onAskAnswer} />);
+    expect(container.querySelectorAll('.ask-question-timeline-card-interactive')).toHaveLength(2);
+    const human = makeTextEvent('user-4', 'user.message', 'West');
+    human.payload.askToolUseId = q1.payload.toolUseId;
+    rerender(<ChatView events={[q1, q2, later, human]} loading={false} onAskAnswer={onAskAnswer} />);
+    const open = container.querySelectorAll('.ask-question-timeline-card-interactive');
+    expect(open).toHaveLength(1);
+    expect(open[0]?.textContent).toContain('Language?');
+  });
+
+  it.each([
+    { choice: false, draft: '', toolUseId: '' },
+    { choice: false, draft: 'unsent text', toolUseId: '' },
+    { choice: true, draft: 'unsent text', toolUseId: 'ask-choice' },
+  ])('cancels an inline ask with choice=$choice and draft="$draft" without answering', ({ choice, draft, toolUseId }) => {
+    const sessionId = 'deck_proj_brain';
+    const serverId = 'test-server';
+    const questions = [{ question: 'Proceed?', ...(choice ? { options: [{ label: 'Yes' }] } : {}) }];
+    const event = makeAskEvent('cancel-1', questions, toolUseId);
+    const later = makeAskEvent('cancel-2', questions, '');
+    const answer = vi.fn();
+    const dismiss = vi.fn();
+    const renderPane = (events: TimelineEvent[], closedQuestions?: ReadonlyMap<string, AskQuestionDisposition>, scope = serverId, preview = false) => (
+      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions, dismiss }}>
+        <ChatView key={scope} serverId={scope} sessionId={events.at(-1)?.sessionId} events={events} loading={false} preview={preview} onAskAnswer={answer} />
+      </AskQuestionDismissContext.Provider>
+    );
+    const { container, rerender } = render(renderPane([event]));
+    expect(screen.getByRole('button', { name: 'Answer' })).toBeTruthy();
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    expect(cancel.getAttribute('type')).toBe('button');
+    if (draft) fireEvent.input(screen.getByRole('textbox'), { target: { value: draft } });
+    fireEvent.click(cancel);
+    expect(dismiss).toHaveBeenCalledExactlyOnceWith(sessionId, toolUseId, 'cancel-1');
+    expect(answer).not.toHaveBeenCalled();
+
+    const dismissed = new Map([[getPendingQuestionKey(sessionId, toolUseId, 'cancel-1'), 'dismissed' as const]]);
+    rerender(renderPane([{ ...event }], dismissed));
+    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    const history = container.querySelector('[data-event-id="cancel-1"]');
+    expect(history?.getAttribute('data-ask-state')).toBe('unanswered');
+    expect(history?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Question asked');
+    expect(history?.querySelector('.ask-question-compact-answer')).toBeNull();
+
+    rerender(renderPane([event, makeTextEvent('u-2', 'user.message', 'An unrelated message')], dismissed));
+    expect(container.querySelector('[data-event-id="cancel-1"]')?.getAttribute('data-ask-state')).toBe('unanswered');
+    expect(container.querySelector('.ask-question-compact-answer')).toBeNull();
+    rerender(renderPane([later], dismissed, serverId, true));
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    rerender(renderPane([{ ...event, sessionId: 'deck_proj_other' }], dismissed));
+    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeTruthy();
+    // The same identity on a different server does not inherit dismissal.
+    rerender(renderPane([event], dismissed, 'other-server'));
+    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeTruthy();
+    rerender(renderPane([event, later], dismissed));
+    expect(screen.getByTestId('chat-pending-ask-dock').querySelector('[data-event-id]')?.getAttribute('data-event-id')).toBe('cancel-2');
+    fireEvent.input(screen.getByRole('textbox'), { target: { value: 'reply' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Answer' }));
+    expect(answer).toHaveBeenCalledExactlyOnceWith('', expect.stringContaining('reply'), 'cancel-2');
+  });
+
   it('renders single-question header, text, and option labels + descriptions inline', () => {
     const events = [
       makeAskEvent('ask-1', [
@@ -585,7 +655,7 @@ describe('ask.question timeline card in ChatView', () => {
     expect(onAskAnswer).toHaveBeenCalledWith('tu-shared', '[Env] Prod');
   });
 
-  it('docks unanswered ask.question in the bottom fixed dock with interactive highlight border, keeps single instance on delayed pre-ask text / non-answer events, and restores inline read-only after submit', () => {
+  it('renders unanswered ask.question in-flow at the bottom of .chat-view with interactive highlight border, keeps single instance on delayed pre-ask text / non-answer events, and restores inline read-only after submit', () => {
     const onAskAnswer = vi.fn(() => true);
     const events: TimelineEvent[] = [
       makeTextEvent('u-prev', 'user.message', 'Start', false, 1_700_000_000_000),
@@ -619,13 +689,19 @@ describe('ask.question timeline card in ChatView', () => {
       />,
     );
 
-    const dock = container.querySelector('[data-testid="chat-pending-ask-dock"].chat-pending-ask-dock');
+    const chatView = container.querySelector('.chat-view') as HTMLElement;
+    expect(chatView).not.toBeNull();
+    const dock = chatView.querySelector('[data-testid="chat-pending-ask-dock"].chat-pending-ask-dock');
     expect(dock).not.toBeNull();
+    // Must not sit outside .chat-scroll-region
+    expect(container.querySelector('.chat-main > .chat-pending-ask-dock')).toBeNull();
     const dockedCard = dock!.querySelector('[data-event-id="ask-docked"].ask-question-timeline-card.ask-question-timeline-card-interactive');
     expect(dockedCard).not.toBeNull();
-    // Scrollable timeline must not render a duplicate interactive card while docked
+    // Scrollable timeline must render ask-docked only once, positioned AFTER earlier & delayed events
     expect(container.querySelectorAll('[data-event-id="ask-docked"]')).toHaveLength(1);
-    expect(container.querySelector('.chat-view [data-event-id="ask-docked"]')).toBeNull();
+    const a59El = chatView.querySelector('[data-event-id="a-59ms"]');
+    expect(a59El).not.toBeNull();
+    expect(Boolean(a59El!.compareDocumentPosition(dock!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
     const radios = dockedCard!.querySelectorAll('input[type="radio"]');
     fireEvent.click(radios[0]!);
@@ -649,6 +725,92 @@ describe('ask.question timeline card in ChatView', () => {
     expect(settledCard?.querySelector('button')).toBeNull();
     expect(settledCard?.querySelector('label')).toBeNull();
     expect(settledCard?.querySelector('.ask-question-timeline-options')).toBeNull();
+  });
+
+  it('does not let .chat-view onKeyDown intercept End/Home/Arrow/Space keys inside .ask-custom-input or radio/checkbox controls', () => {
+    const events: TimelineEvent[] = [
+      makeTextEvent('u-prev', 'user.message', 'Earlier context', false, 1_700_000_000_000),
+      makeAskEvent('ask-kb', [
+        {
+          header: 'Scope',
+          question: 'Pick scope',
+          options: [{ label: 'Web' }, { label: 'Daemon' }],
+        },
+      ], 'tu-kb', 1_700_000_001_000),
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        onAskAnswer={vi.fn(() => true)}
+      />,
+    );
+
+    const chatView = container.querySelector('.chat-view') as HTMLElement;
+    const customInput = chatView.querySelector('input.ask-custom-input') as HTMLInputElement;
+    const radioInput = chatView.querySelector('input[type="radio"]') as HTMLInputElement;
+    expect(customInput).not.toBeNull();
+    expect(radioInput).not.toBeNull();
+
+    for (const key of ['End', 'Home', 'ArrowUp', 'ArrowDown', ' ']) {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      const notPrevented = customInput.dispatchEvent(ev);
+      expect(notPrevented).toBe(true);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+
+    const radioSpace = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    expect(radioInput.dispatchEvent(radioSpace)).toBe(true);
+    expect(radioSpace.defaultPrevented).toBe(false);
+
+    // End directly on .chat-view still triggers scroll-to-bottom preventDefault
+    const chatEnd = new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true });
+    chatView.dispatchEvent(chatEnd);
+    expect(chatEnd.defaultPrevented).toBe(true);
+  });
+
+  it('preserves native contextmenu on interactive ask card inputs while keeping custom contextmenu for normal messages', () => {
+    const hadTouchStart = 'ontouchstart' in window;
+    const originalTouchStart = (window as Window & { ontouchstart?: unknown }).ontouchstart;
+    if (hadTouchStart) delete (window as Window & { ontouchstart?: unknown }).ontouchstart;
+    try {
+      const events: TimelineEvent[] = [
+        makeTextEvent('u-prev', 'user.message', 'Earlier message', false, 1_700_000_000_000),
+        makeAskEvent('ask-ctx', [
+          {
+            header: 'Scope',
+            question: 'Pick scope',
+            options: [{ label: 'Web' }, { label: 'Daemon' }],
+          },
+        ], 'tu-ctx', 1_700_000_001_000),
+      ];
+
+      const { container } = render(
+        <ChatView
+          events={events}
+          loading={false}
+          onAskAnswer={vi.fn(() => true)}
+        />,
+      );
+
+      const customInput = container.querySelector('.chat-pending-ask-dock input.ask-custom-input') as HTMLInputElement;
+      const normalMsg = container.querySelector('.chat-view [data-event-id="u-prev"]') as HTMLElement;
+      expect(customInput).not.toBeNull();
+      expect(normalMsg).not.toBeNull();
+
+      const inputCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      expect(customInput.dispatchEvent(inputCtx)).toBe(true);
+      expect(inputCtx.defaultPrevented).toBe(false);
+      expect(container.querySelector('.chat-sel-menu')).toBeNull();
+      expect(container.querySelector('.chat-highlight')).toBeNull();
+
+      const msgCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      expect(normalMsg.dispatchEvent(msgCtx)).toBe(false);
+      expect(msgCtx.defaultPrevented).toBe(true);
+    } finally {
+      if (hadTouchStart) (window as Window & { ontouchstart?: unknown }).ontouchstart = originalTouchStart;
+    }
   });
 
   it('never mounts the bottom ask dock in preview mode or read-only shared view without onAskAnswer', () => {
@@ -941,5 +1103,394 @@ describe('ask.question timeline card option clickability & indicators', () => {
       vi.useRealTimers();
       window.matchMedia = origMatchMedia;
     }
+  });
+
+  it('auto-preselects recommended options in inline AskQuestionTimelineCard, supports direct one-click submit, and preserves manual edits across re-renders', () => {
+    const onAskAnswer = vi.fn(() => true);
+    const events1 = [
+      makeAskEvent('ask-rec-1', [
+        {
+          header: 'Action',
+          question: 'Proceed with migration?',
+          options: [
+            { label: 'Not recommended' },
+            { label: '（推荐）安全迁移' },
+            { label: 'Skip migration' },
+          ],
+        },
+        {
+          header: 'Flags',
+          question: 'Select flags',
+          multiSelect: true,
+          options: [
+            { label: '(Recommended) Backup' },
+            { label: 'Dry run' },
+            { label: 'Verify [Recommended]' },
+          ],
+        },
+        {
+          header: 'Plain',
+          question: 'Optional pick',
+          options: [{ label: 'One' }, { label: 'Two' }],
+        },
+      ], 'tu-rec-inline-1', 1_700_000_001_000),
+    ];
+
+    const { container, rerender } = render(
+      <ChatView
+        events={events1}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+
+    const card1 = container.querySelector('[data-event-id="ask-rec-1"]')!;
+    const radios1 = Array.from(card1.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(radios1.map((r) => r.checked)).toEqual([false, true, false, false, false]);
+
+    const checkboxes1 = Array.from(card1.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+    expect(checkboxes1.map((c) => c.checked)).toEqual([true, false, true]);
+
+    // User changes selection, then parent re-renders with identical eventId -> user selection stays intact
+    fireEvent.click(radios1[2]!);
+    fireEvent.click(checkboxes1[0]!);
+    rerender(
+      <ChatView
+        events={[...events1]}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const card1After = container.querySelector('[data-event-id="ask-rec-1"]')!;
+    expect((card1After.querySelectorAll('input[type="radio"]')[2] as HTMLInputElement).checked).toBe(true);
+    expect((card1After.querySelectorAll('input[type="checkbox"]')[0] as HTMLInputElement).checked).toBe(false);
+    expect((card1After.querySelectorAll('input[type="checkbox"]')[2] as HTMLInputElement).checked).toBe(true);
+
+    // New inline ask.question eventId initializes directly to its recommended option and submits cleanly on click
+    const events2 = [
+      ...events1,
+      makeTextEvent('u-rec-1', 'user.message', 'Skip migration', false, 1_700_000_002_000),
+      makeAskEvent('ask-rec-2', [
+        {
+          header: 'Restart',
+          question: 'Restart worker?',
+          options: [
+            { label: 'Restart now', recommended: true },
+            { label: 'Later' },
+          ],
+        },
+      ], 'tu-rec-inline-2', 1_700_000_003_000),
+    ];
+    rerender(
+      <ChatView
+        events={events2}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const card2 = container.querySelector('[data-event-id="ask-rec-2"]')!;
+    const radios2 = Array.from(card2.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(radios2.map((r) => r.checked)).toEqual([true, false]);
+
+    fireEvent.click(card2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-rec-inline-2', '[Restart] Restart now');
+
+    // P0 #1: Single-select recommended option can be cleared so custom text submits alone in AskQuestionTimelineCard
+    const eventsClear = [
+      makeAskEvent('ask-rec-clear', [
+        {
+          header: 'Choice',
+          question: 'Pick or type custom',
+          options: [
+            { label: '(Recommended) Default path' },
+            { label: 'Alt path' },
+          ],
+        },
+      ], 'tu-rec-clear', 1_700_000_004_000),
+    ];
+    rerender(
+      <ChatView
+        events={eventsClear}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const cardClear = container.querySelector('[data-event-id="ask-rec-clear"]')!;
+    const clearBtn = cardClear.querySelector('button.ask-btn-clear') as HTMLButtonElement | null;
+    expect(clearBtn).not.toBeNull();
+    fireEvent.click(clearBtn!);
+    expect(
+      Array.from(cardClear.querySelectorAll('input[type="radio"]')).every((r) => !(r as HTMLInputElement).checked),
+    ).toBe(true);
+    expect(cardClear.querySelector('button.ask-btn-clear')).toBeNull();
+    fireEvent.input(cardClear.querySelector('input.ask-custom-input') as HTMLInputElement, {
+      target: { value: 'Only my custom answer' },
+    });
+    fireEvent.click(cardClear.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-rec-clear', '[Choice] Only my custom answer');
+
+    // P0 #2: Same eventId and question count with updated/moved recommended options resets selection cleanly
+    const eventsSameId1 = [
+      makeAskEvent('ask-same-id', [
+        {
+          header: 'Env',
+          question: 'Choose env',
+          options: [
+            { label: '(Recommended) Dev' },
+            { label: 'Staging' },
+          ],
+        },
+      ], 'tu-same-inline', 1_700_000_005_000),
+    ];
+    rerender(
+      <ChatView
+        events={eventsSameId1}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const sameCard1 = container.querySelector('[data-event-id="ask-same-id"]')!;
+    expect(
+      Array.from(sameCard1.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
+    ).toEqual([true, false]);
+
+    const eventsSameId2 = [
+      makeAskEvent('ask-same-id', [
+        {
+          header: 'Env',
+          question: 'Choose env',
+          options: [
+            { label: 'Dev' },
+            { label: '(Recommended) Staging' },
+          ],
+        },
+      ], 'tu-same-inline', 1_700_000_005_000),
+    ];
+    rerender(
+      <ChatView
+        events={eventsSameId2}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    const sameCard2 = container.querySelector('[data-event-id="ask-same-id"]')!;
+    expect(
+      Array.from(sameCard2.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
+    ).toEqual([false, true]);
+    fireEvent.click(sameCard2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-same-inline', '[Env] (Recommended) Staging');
+
+    // Same eventId transitioning from unrecommended -> recommended also applies recommendation cleanly
+    rerender(
+      <ChatView
+        events={[
+          makeAskEvent('ask-same-unrec', [
+            {
+              header: 'Step',
+              question: 'Next step?',
+              options: [{ label: 'Alpha' }, { label: 'Beta' }],
+            },
+          ], 'tu-same-unrec', 1_700_000_006_000),
+        ]}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    expect(
+      Array.from(container.querySelectorAll('[data-event-id="ask-same-unrec"] input[type="radio"]'))
+        .map((r) => (r as HTMLInputElement).checked),
+    ).toEqual([false, false]);
+
+    rerender(
+      <ChatView
+        events={[
+          makeAskEvent('ask-same-unrec', [
+            {
+              header: 'Step',
+              question: 'Next step?',
+              options: [{ label: 'Alpha' }, { label: '（推荐）Beta' }],
+            },
+          ], 'tu-same-unrec', 1_700_000_006_000),
+        ]}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+    expect(
+      Array.from(container.querySelectorAll('[data-event-id="ask-same-unrec"] input[type="radio"]'))
+        .map((r) => (r as HTMLInputElement).checked),
+    ).toEqual([false, true]);
+  });
+
+  it('immediately submits updated recommendation on the first render BEFORE post-paint useEffect flushes in AskQuestionTimelineCard', () => {
+    const onAskAnswer = vi.fn(() => true);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    try {
+      preactRender(
+        <ChatView
+          events={[
+            makeAskEvent('ask-pre-effect', [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: '(Recommended) Fast' }, { label: 'Safe' }],
+              },
+            ], 'tu-pre-inline', 1_700_000_007_000),
+          ]}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />,
+        host,
+      );
+
+      // Update options under same eventId + question count WITHOUT flushing Preact post-paint useEffect
+      preactRender(
+        <ChatView
+          events={[
+            makeAskEvent('ask-pre-effect', [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: 'Fast' }, { label: '(Recommended) Safe' }],
+              },
+            ], 'tu-pre-inline', 1_700_000_007_000),
+          ]}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />,
+        host,
+      );
+
+      const card = host.querySelector('[data-event-id="ask-pre-effect"]')!;
+      expect(card.textContent).toContain('(Recommended) Safe');
+      const radios = Array.from(card.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+      expect(radios.map((r) => r.checked)).toEqual([false, true]);
+      const submitBtn = card.querySelector('button.ask-btn-submit') as HTMLButtonElement;
+      submitBtn.click();
+      expect(onAskAnswer).toHaveBeenCalledTimes(1);
+      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-inline', '[Mode] (Recommended) Safe');
+    } finally {
+      preactRender(null, host);
+      host.remove();
+    }
+  });
+
+  it('keeps a manual clear made before delayed post-paint useEffect flushes in AskQuestionTimelineCard', async () => {
+    const onAskAnswer = vi.fn(() => true);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    try {
+      preactRender(
+        <ChatView
+          events={[
+            makeAskEvent('ask-pre-clear', [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: '(Recommended) Fast' }, { label: 'Safe' }],
+              },
+            ], 'tu-pre-clear-inline', 1_700_000_008_000),
+          ]}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />,
+        host,
+      );
+
+      preactRender(
+        <ChatView
+          events={[
+            makeAskEvent('ask-pre-clear', [
+              {
+                header: 'Mode',
+                question: 'Pick mode',
+                options: [{ label: 'Fast' }, { label: '(Recommended) Safe' }],
+              },
+            ], 'tu-pre-clear-inline', 1_700_000_008_000),
+          ]}
+          loading={false}
+          onAskAnswer={onAskAnswer}
+        />,
+        host,
+      );
+
+      const cardBefore = host.querySelector('[data-event-id="ask-pre-clear"]')!;
+      const clearBtn = cardBefore.querySelector('button.ask-btn-clear') as HTMLButtonElement;
+      expect(clearBtn).not.toBeNull();
+      clearBtn.click();
+      fireEvent.input(cardBefore.querySelector('input.ask-custom-input') as HTMLInputElement, {
+        target: { value: 'inline custom only' },
+      });
+
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      const cardAfter = host.querySelector('[data-event-id="ask-pre-clear"]')!;
+      expect(
+        Array.from(cardAfter.querySelectorAll('input[type="radio"]')).every((r) => !(r as HTMLInputElement).checked),
+      ).toBe(true);
+      expect(cardAfter.querySelector('button.ask-btn-clear')).toBeNull();
+
+      (cardAfter.querySelector('button.ask-btn-submit') as HTMLButtonElement).click();
+      expect(onAskAnswer).toHaveBeenCalledTimes(1);
+      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-clear-inline', '[Mode] inline custom only');
+    } finally {
+      preactRender(null, host);
+      host.remove();
+    }
+  });
+
+  it('renders AskQuestionTimelineCard multi-question grid + mobile pager while preserving all answers on submit', () => {
+    const onAskAnswer = vi.fn(() => true);
+    const { container } = render(
+      <ChatView
+        events={[
+          makeAskEvent('ask-multi-inline', [
+            {
+              header: 'Storage',
+              question: 'Choose backend',
+              options: [{ label: 'S3' }, { label: 'Local' }],
+            },
+            {
+              header: 'Region',
+              question: 'Custom region',
+            },
+            {
+              header: 'Mode',
+              question: 'Sync mode',
+              options: [{ label: '(Recommended) Async' }, { label: 'Sync' }],
+            },
+          ], 'tu-multi-inline', 1_700_000_009_000),
+        ]}
+        loading={false}
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+
+    const card = container.querySelector('[data-event-id="ask-multi-inline"].ask-question-timeline-card-interactive.is-multi-questions')!;
+    expect(card).not.toBeNull();
+    const list = card.querySelector('.ask-question-timeline-list.ask-questions-grid.is-multi')!;
+    expect(list).not.toBeNull();
+    expect(card.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('1 / 3');
+
+    fireEvent.click(card.querySelectorAll('label.ask-option')[1]!); // Local
+    const nextBtn = card.querySelector('.ask-question-pager .ask-pager-btn.is-next') as HTMLButtonElement;
+    fireEvent.click(nextBtn);
+    expect(card.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('2 / 3');
+    expect(list.getAttribute('data-active-index')).toBe('1');
+
+    const inputs = card.querySelectorAll('input.ask-custom-input');
+    fireEvent.input(inputs[1] as HTMLInputElement, { target: { value: 'ap-east-1' } });
+    fireEvent.click(nextBtn);
+    expect(card.querySelector('.ask-question-pager .ask-pager-counter')?.textContent).toBe('3 / 3');
+
+    fireEvent.click(card.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledTimes(1);
+    expect(onAskAnswer).toHaveBeenCalledWith(
+      'tu-multi-inline',
+      '[Storage] Local\n[Region] ap-east-1\n[Mode] (Recommended) Async',
+    );
   });
 });

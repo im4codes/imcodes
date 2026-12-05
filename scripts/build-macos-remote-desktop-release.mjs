@@ -29,7 +29,7 @@ import {
   buildMacosRemoteDesktopManifest,
   verifyBuiltMacosRemoteDesktopComponent,
 } from './macos-remote-desktop-build.mjs';
-import { notarizeExecutable } from './macos-release-signing.mjs';
+import { notarizeExecutable, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import { isModuleEntry } from './module-entry.mjs';
 // From the packaging module, not the TypeScript originals: this runs as
 // `node scripts/build-macos-remote-desktop-release.mjs` on a build machine,
@@ -62,7 +62,7 @@ function run(file, args, options = {}) {
  * named executables are copied out into the clean one.
  */
 export function compileComponents(input, dependencies = {}) {
-  const { sdkRoot, artifactRoot, arch, jobs, fileNames } = input;
+  const { sdkRoot, artifactRoot, arch, jobs, hostToolchainRoot, fileNames } = input;
   const execute = dependencies.run ?? run;
   const work = dependencies.workDirectory ?? mkdtempSync(join(tmpdir(), 'imcodes-macos-rd-build-'));
   execute('/bin/bash', [
@@ -70,6 +70,7 @@ export function compileComponents(input, dependencies = {}) {
     '--sdk-root', sdkRoot,
     '--artifact-root', work,
     '--target-cpu', arch,
+    ...(hostToolchainRoot ? ['--host-toolchain-root', resolve(hostToolchainRoot)] : []),
     ...(jobs === undefined ? [] : ['--jobs', String(jobs)]),
   ], { stdio: ['ignore', 'inherit', 'inherit'] });
   for (const fileName of fileNames) {
@@ -91,7 +92,6 @@ export function compileComponents(input, dependencies = {}) {
  * the same identifier would each satisfy the other's designated requirement.
  */
 export function signComponent(component, executablePath, dependencies = {}) {
-  const execute = dependencies.run ?? run;
   const entitlementsPath = join(
     repositoryRoot, 'native', 'macos-remote-desktop', component.entitlementsFile,
   );
@@ -107,7 +107,7 @@ export function signComponent(component, executablePath, dependencies = {}) {
   if (!resolved.includes(entitlementsPath)) {
     throw new Error(`codesign arguments for ${component.kind} carry no entitlements path to resolve`);
   }
-  execute(tool, [...resolved, executablePath]);
+  return runCodesignWithTimestampRetry(tool, [...resolved, executablePath], {}, dependencies);
 }
 
 /**
@@ -199,6 +199,7 @@ export async function buildMacosRemoteDesktopRelease(input, dependencies = {}) {
     artifactRoot,
     arch: input.arch,
     jobs: input.jobs,
+    hostToolchainRoot: input.hostToolchainRoot,
     fileNames: plan.components.map((component) => component.fileName),
   });
 
@@ -267,7 +268,7 @@ async function main() {
     if (!key || argv[index + 1] === undefined) {
       throw new Error(
         'usage: build-macos-remote-desktop-release.mjs --arch <arm64|x64> --sdk-root DIR '
-        + '--artifact-root DIR --worker-version V [--jobs N]',
+        + '--artifact-root DIR --worker-version V [--host-toolchain-root DIR] [--jobs N]',
       );
     }
     options[key] = argv[index + 1];
@@ -279,6 +280,7 @@ async function main() {
     sdkRoot: options['sdk-root'],
     artifactRoot: options['artifact-root'],
     workerVersion: options['worker-version'],
+    hostToolchainRoot: options['host-toolchain-root'],
     jobs: options.jobs === undefined ? undefined : Number(options.jobs),
     teamId,
     signingIdentity,

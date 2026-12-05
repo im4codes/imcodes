@@ -15,6 +15,7 @@ export interface AuthenticatedMemoryManagementContext {
   userId: string;
   role: MemoryManagementRole;
   serverId?: string;
+  isServerOwner?: boolean;
   requestId?: string;
   boundProjects?: readonly MemoryManagementBoundProject[];
   source: 'server_bridge' | 'local_daemon';
@@ -32,5 +33,6 @@ export function isAuthenticatedMemoryManagementContext(value: unknown): value is
     && typeof record.userId === 'string'
     && record.userId.trim().length > 0
     && isMemoryManagementRole(record.role)
+    && (record.isServerOwner === undefined || typeof record.isServerOwner === 'boolean')
     && (record.source === 'server_bridge' || record.source === 'local_daemon');
 }

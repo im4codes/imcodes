@@ -21,5 +21,11 @@
 			header_up X-Forwarded-Prefix /onlyoffice
 		}
 	}
+	handle /collabora/* {
+		reverse_proxy collabora:9980 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
 	reverse_proxy server:19138
 }

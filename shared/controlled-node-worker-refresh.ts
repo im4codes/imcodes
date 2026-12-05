@@ -29,6 +29,35 @@ export interface ControlledNodeWorkerRefreshStatusMessage {
   recordedAt: number;
 }
 
+export type ControlledNodeWorkerRefreshSummary = Omit<ControlledNodeWorkerRefreshStatusMessage, 'type'>;
+
+function isTerminalWorkerRefreshPhase(phase: ControlledNodeWorkerRefreshPhase): boolean {
+  return phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED
+    || phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED
+    || phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.DEFERRED;
+}
+
+/**
+ * Select the fresher worker-refresh state by `recordedAt`. When timestamps tie,
+ * terminal phases override `started`, and otherwise `candidate` wins.
+ */
+export function pickLatestControlledNodeWorkerRefresh<T extends ControlledNodeWorkerRefreshSummary>(
+  current?: T | null,
+  candidate?: T | null,
+): T | undefined {
+  if (!current) return candidate ?? undefined;
+  if (!candidate) return current;
+  if (candidate.recordedAt > current.recordedAt) return candidate;
+  if (current.recordedAt > candidate.recordedAt) return current;
+  if (isTerminalWorkerRefreshPhase(candidate.phase) && !isTerminalWorkerRefreshPhase(current.phase)) {
+    return candidate;
+  }
+  if (isTerminalWorkerRefreshPhase(current.phase) && !isTerminalWorkerRefreshPhase(candidate.phase)) {
+    return current;
+  }
+  return candidate;
+}
+
 const ATTEMPT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const VERSION_RE = /^[0-9]+(?:\.[0-9]+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;

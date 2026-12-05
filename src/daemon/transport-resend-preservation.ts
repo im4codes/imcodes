@@ -1,6 +1,6 @@
 import type { PendingTransportMessage, TransportSessionRuntime } from '../agent/transport-session-runtime.js';
 import { isDeepStrictEqual } from 'node:util';
-import { enqueueResend, getResendCount, getResendEntries, recipientFromSessionRecord } from './transport-resend-queue.js';
+import { enqueueResend, getResendCount, getResendEntries, recipientFromSessionRecord, type ResendEntry } from './transport-resend-queue.js';
 import { getSession } from '../store/session-store.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
 
@@ -12,6 +12,55 @@ export interface TransportRuntimeQueuePreservationResult {
   rejectedCount: number;
   activeCount: number;
   pendingCount: number;
+}
+
+function canonicalResendComparisonShape(entry: Pick<
+  ResendEntry,
+  | 'text'
+  | 'providerText'
+  | 'aliasAudit'
+  | 'messageOrigin'
+  | 'messagePreamble'
+  | 'attachments'
+  | 'sharedActor'
+  | 'sharedMachineAuthority'
+  | 'ownerMachineAuthority'
+  | 'deliveryMode'
+  | 'appendFallbackReason'
+  | 'activeTurnDeliveryKind'
+  | 'peerAudit'
+  | 'delegationReply'
+  | 'commandMode'
+  | 'askAnswer'
+  | 'askQuestionBlocked'
+  | 'supervisionReference'
+  | 'timelineCommitted'
+  | 'historyCommitted'
+  | 'registeredSystemContract'
+>) {
+  return {
+    text: entry.text,
+    providerText: entry.providerText,
+    aliasAudit: entry.aliasAudit,
+    messageOrigin: entry.messageOrigin,
+    messagePreamble: entry.messagePreamble,
+    attachments: entry.attachments,
+    sharedActor: entry.sharedActor,
+    sharedMachineAuthority: entry.sharedMachineAuthority,
+    ownerMachineAuthority: entry.ownerMachineAuthority,
+    deliveryMode: entry.deliveryMode,
+    appendFallbackReason: entry.appendFallbackReason,
+    activeTurnDeliveryKind: entry.activeTurnDeliveryKind,
+    peerAudit: entry.peerAudit,
+    delegationReply: entry.delegationReply,
+    commandMode: entry.commandMode,
+    askAnswer: entry.askAnswer,
+    askQuestionBlocked: entry.askQuestionBlocked,
+    supervisionReference: entry.supervisionReference,
+    timelineCommitted: entry.timelineCommitted,
+    historyCommitted: entry.historyCommitted,
+    registeredSystemContract: entry.registeredSystemContract,
+  };
 }
 
 function preserveEntries(
@@ -44,47 +93,9 @@ function preserveEntries(
     }
     const legacy = legacyByCommandId.get(entry.clientMessageId);
     if (legacy && legacy.clientMessageId !== entry.clientMessageId) {
-      const durableShape = {
-        text: legacy.text,
-        providerText: legacy.providerText,
-        aliasAudit: legacy.aliasAudit,
-        messageOrigin: legacy.messageOrigin,
-        messagePreamble: legacy.messagePreamble,
-        attachments: legacy.attachments,
-        sharedActor: legacy.sharedActor,
-        sharedMachineAuthority: legacy.sharedMachineAuthority,
-        ownerMachineAuthority: legacy.ownerMachineAuthority,
-        deliveryMode: legacy.deliveryMode,
-        activeTurnDeliveryKind: legacy.activeTurnDeliveryKind,
-        peerAudit: legacy.peerAudit,
-        delegationReply: legacy.delegationReply,
-        commandMode: legacy.commandMode,
-        supervisionReference: legacy.supervisionReference,
-        timelineCommitted: legacy.timelineCommitted,
-        historyCommitted: legacy.historyCommitted,
-        registeredSystemContract: legacy.registeredSystemContract,
-      };
-      const replayShape = {
-        text: entry.text,
-        providerText: entry.providerText,
-        aliasAudit: entry.aliasAudit,
-        messageOrigin: entry.messageOrigin,
-        messagePreamble: entry.messagePreamble,
-        attachments: entry.attachments,
-        sharedActor: entry.sharedActor,
-        sharedMachineAuthority: entry.sharedMachineAuthority,
-        ownerMachineAuthority: entry.ownerMachineAuthority,
-        deliveryMode: entry.deliveryMode,
-        activeTurnDeliveryKind: entry.activeTurnDeliveryKind,
-        peerAudit: entry.peerAudit,
-        delegationReply: entry.delegationReply,
-        commandMode: entry.commandMode,
-        supervisionReference: entry.supervisionReference,
-        timelineCommitted: entry.timelineCommitted,
-        historyCommitted: entry.historyCommitted,
-        registeredSystemContract: entry.registeredSystemContract,
-      };
-      if (!isDeepStrictEqual(durableShape, replayShape)) rejectedCount++;
+      if (!isDeepStrictEqual(canonicalResendComparisonShape(legacy), canonicalResendComparisonShape(entry))) {
+        rejectedCount++;
+      }
       continue;
     }
     const existed = existingIds.has(entry.clientMessageId);
@@ -105,15 +116,19 @@ function preserveEntries(
       ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
       ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
       ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
+      ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
       ...(entry.timelineCommitted ? { timelineCommitted: true } : {}),
       ...(entry.historyCommitted ? { historyCommitted: true } : {}),
       ...(entry.deliveryMode ? { deliveryMode: entry.deliveryMode } : {}),
+      ...(entry.appendFallbackReason ? { appendFallbackReason: entry.appendFallbackReason } : {}),
       ...(entry.activeTurnDeliveryKind
         ? { activeTurnDeliveryKind: entry.activeTurnDeliveryKind }
         : {}),
       ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
       ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
       ...(entry.commandMode ? { commandMode: true as const } : {}),
+      ...(entry.askAnswer ? { askAnswer: true as const } : {}),
+      ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }
         : {}),

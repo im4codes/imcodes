@@ -8,10 +8,13 @@ import {
   buildCompactCronControlRef,
   buildCronRunTimelineProjection,
   CRON_CONTROL_PROTOCOL,
+  CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   CRON_MSG,
+  isAllowedExternalCliRestrictedCronAction,
   normalizeCronCompletionPolicy,
   validateRegisteredCronControlAction,
 } from '../../shared/cron-types.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import { isRawCommandSessionAgentType } from '../../shared/agent-types.js';
 import {
   OWNER_MACHINE_AUTHORITY_FIELD,
@@ -46,6 +49,7 @@ import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
 import { createSendDispatchId, createSendMessageId } from '../../shared/send-message-id.js';
 import { normalizeCronSendActionForInterval } from '../../shared/cron-types.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
+import { getResendEntries } from './transport-resend-queue.js';
 
 /** Default retry budget when daemon admission returns `daemon_busy`. */
 const CRON_DAEMON_BUSY_DEFAULT_ATTEMPTS = 3;
@@ -181,8 +185,27 @@ async function loadCronSendDispatcher(): Promise<CronSendDispatcher> {
   return loaded.dispatchCronSend as CronSendDispatcher;
 }
 
+function isEnterpriseManagedCronDispatch(msg: CronDispatchMessage): boolean {
+  if (msg.enterpriseManaged === true) return true;
+  if (typeof msg.enterpriseId === 'string' && msg.enterpriseId.trim().length > 0) return true;
+  const sharedActorExtra = msg.sharedActor as { enterpriseManaged?: unknown; enterpriseId?: unknown } | undefined;
+  if (sharedActorExtra?.enterpriseManaged === true) return true;
+  return typeof sharedActorExtra?.enterpriseId === 'string' && sharedActorExtra.enterpriseId.trim().length > 0;
+}
+
 export async function executeCronJob(msg: CronDispatchMessage, serverLink: ServerLink): Promise<void> {
   const { jobId, executionId, jobName, projectName, targetRole, targetSessionName } = msg;
+  if (isEnterpriseManagedCronDispatch(msg)) {
+    logger.warn({ jobId, executionId, actionType: (msg.action as { type?: unknown })?.type }, 'Cron: enterprise local cron dispatch refused');
+    sendCommandResult(serverLink, {
+      type: CRON_MSG.COMMAND_RESULT,
+      jobId,
+      executionId,
+      status: 'error',
+      detail: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
+    });
+    return;
+  }
   const rawOwnerMachineAuthority = msg[OWNER_MACHINE_AUTHORITY_FIELD];
   const rawSharedMachineAuthority = msg[SHARED_MACHINE_AUTHORITY_FIELD];
   const sharedActor = msg.sharedActor && msg.sharedActor.effectiveActorRole === 'participant'
@@ -261,13 +284,55 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
     }
   }
 
+  if (sharedActor?.actorUserId === IMCODES_EXTERNAL_CLI_SENDER) {
+    if (!isAllowedExternalCliRestrictedCronAction(action)) {
+      logger.warn({ jobId, actionType: (action as { type?: unknown }).type }, 'Cron: unsupported action rejected for external_cli');
+      sendCommandResult(serverLink, {
+        type: CRON_MSG.COMMAND_RESULT,
+        jobId,
+        executionId,
+        status: 'error',
+        detail: 'Cron restricted action rejected: external_cli only allows structured send or selfManaged command',
+      });
+      return;
+    }
+    if (action.type === 'command') {
+      if (action.selfManaged !== true || isRawCommandSessionAgentType(session.agentType)) {
+        logger.warn({ jobId, sessionName: name, agentType: session.agentType }, 'Cron: external_cli command rejected for raw-command target');
+        sendCommandResult(serverLink, {
+          type: CRON_MSG.COMMAND_RESULT,
+          jobId,
+          executionId,
+          status: 'error',
+          detail: 'Cron restricted command rejected: external_cli selfManaged command requires a managed agent target',
+        });
+        return;
+      }
+      const control = validateRegisteredCronControlAction(action, jobId);
+      if (!control.ok) {
+        logger.error({ jobId, sessionName: name, reason: control.reason }, 'Cron: invalid registered control state for external_cli');
+        sendCommandResult(serverLink, {
+          type: CRON_MSG.COMMAND_RESULT,
+          jobId,
+          executionId,
+          status: 'error',
+          detail: `Cron registered control rejected: ${control.reason}`,
+        });
+        return;
+      }
+    }
+  }
+
   // Busy check — skip tmux detection for transport sessions
   if (action.type === 'command' && action.onlyWhenIdle === true && session.runtimeType === 'transport') {
-    const status = getTransportRuntime(name)?.getStatus?.();
-    if (status && status !== 'idle') {
+    const rt = getTransportRuntime(name);
+    const status = rt?.getStatus?.();
+    const hasPendingQuestion = typeof (rt as { hasPendingAskQuestion?: () => boolean } | undefined)?.hasPendingAskQuestion === 'function'
+      && Boolean((rt as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion());
+    if ((status && status !== 'idle') || hasPendingQuestion) {
       sendCommandResult(serverLink, {
         type: CRON_MSG.COMMAND_RESULT, jobId, executionId, status: 'skipped_busy',
-        detail: `Cron target session is busy: ${name} (${status})`,
+        detail: `Cron target session is busy: ${name} (${hasPendingQuestion ? 'pending_question' : status})`,
       });
       return;
     }
@@ -333,29 +398,44 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
       if (runtime) {
         const transportRuntime = runtime;
         let timelineProjected = false;
+        let queuedClientMessageId: string | null = null;
         const dispatchAttempt = async (attempt: number): Promise<void> => {
           const isBusy = typeof transportRuntime.getStatus === 'function' && transportRuntime.getStatus() !== 'idle';
-          if (attempt > 1 && isBusy) {
-            if (typeof transportRuntime.cancel === 'function') await transportRuntime.cancel();
-          } else if (managedAgent && isBusy && !sharedActor) {
-            const supportsAppend = (transportRuntime as any).provider?.capabilities?.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
-              && typeof (transportRuntime as any).provider?.notifyActiveDelegation === 'function';
-            if (!supportsAppend) {
+          const hasPendingQuestion = typeof (transportRuntime as { hasPendingAskQuestion?: () => boolean }).hasPendingAskQuestion === 'function'
+            && Boolean((transportRuntime as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion());
+          if (!hasPendingQuestion) {
+            if (attempt > 1 && isBusy) {
               if (typeof transportRuntime.cancel === 'function') await transportRuntime.cancel();
+            } else if (managedAgent && isBusy && !sharedActor) {
+              const supportsAppend = (transportRuntime as any).provider?.capabilities?.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
+                && typeof (transportRuntime as any).provider?.notifyActiveDelegation === 'function';
+              if (!supportsAppend) {
+                if (typeof transportRuntime.cancel === 'function') await transportRuntime.cancel();
+              }
             }
           }
-          const clientMessageId = `cron:${jobId}:${executionId ?? 'dispatch'}:attempt:${attempt}`;
-          await transportRuntime.send(command, clientMessageId, undefined, undefined, {
+          const clientMessageId = hasPendingQuestion && queuedClientMessageId
+            ? queuedClientMessageId
+            : `cron:${jobId}:${executionId ?? 'dispatch'}:attempt:${attempt}`;
+          const sendResult = await transportRuntime.send(command, clientMessageId, undefined, undefined, {
             timelineCommitted: true,
             messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
             ...(sharedActor
               ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE, sharedActor }
-              : managedAgent
-                ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
-                : {}),
+              : hasPendingQuestion
+                ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE }
+                : managedAgent
+                  ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
+                  : {}),
             ...(sharedActor && sharedMachineAuthority ? { sharedMachineAuthority } : {}),
             ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
           });
+          if (sendResult === 'queued' && (hasPendingQuestion || queuedClientMessageId !== null)) {
+            queuedClientMessageId = clientMessageId;
+            collector.waitForQueueDelivery(clientMessageId);
+          } else if (sendResult === 'queued' || hasPendingQuestion) {
+            queuedClientMessageId = clientMessageId;
+          }
           if (!timelineProjected && cronRun) {
             timelineEmitter.emit(name, 'user.message', {
               text: command,
@@ -371,6 +451,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
           retryDelayMs: CRON_TRANSIENT_RETRY_DELAY_MS,
           maxAttempts: CRON_TRANSIENT_MAX_ATTEMPTS,
           maxWaitMs: CRON_COMMAND_ATTEMPT_TIMEOUT_MS,
+          runtime: transportRuntime,
         });
         try {
           await dispatchAttempt(1);
@@ -866,7 +947,13 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
         }
         // Link cron execution to P2P discussion so frontend can navigate
         try {
-          serverLink.send({ type: 'cron.p2p_linked', jobId, discussionId: run.discussionId, runId: run.id });
+          serverLink.send({
+            type: 'cron.p2p_linked',
+            jobId,
+            ...(executionId ? { executionId } : {}),
+            discussionId: run.discussionId,
+            runId: run.id,
+          });
         } catch { /* not critical */ }
         return;
       } catch (err) {
@@ -900,6 +987,11 @@ interface CronCommandResultCollectorOptions {
   retryDelayMs?: number;
   maxAttempts?: number;
   maxWaitMs?: number;
+  runtime?: {
+    pendingEntries?: readonly { clientMessageId: string }[];
+    activeDispatchEntries?: readonly { clientMessageId: string }[];
+    providerSessionId?: string | null;
+  };
 }
 
 /** Collect assistant output after a cron command until session goes idle, then send result to server. */
@@ -909,7 +1001,7 @@ function collectCommandResult(
   executionId: string | undefined,
   serverLink: ServerLink,
   options: CronCommandResultCollectorOptions = {},
-): { cancel(): void } {
+): { cancel(): void; waitForQueueDelivery(clientMessageId: string): void } {
   const MAX_DETAIL_LEN = 4000;
   // `assistant.text` is an in-place timeline projection: transport providers
   // emit cumulative streaming snapshots and then a terminal update. Appending
@@ -926,6 +1018,11 @@ function collectCommandResult(
   let recoverableProviderErrorObserved = false;
   let retryScheduled = false;
   let finished = false;
+  let waitingForQueueDeliveryId: string | null = null;
+  const seenQueueDeliveryIds = new Set<string>();
+  const seenQueueFailures = new Map<string, string>();
+  let seenQueueResetReason: string | null = null;
+  let seenQueueStopped = false;
   let attemptTimer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let unsub = () => {};
@@ -970,7 +1067,8 @@ function collectCommandResult(
   };
 
   const canRetrySafely = () => (
-    !!options.retry
+    !waitingForQueueDeliveryId
+    && !!options.retry
     && attempt < maxAttempts
     && !toolObserved
     && !successfulAssistantObserved
@@ -1017,8 +1115,99 @@ function collectCommandResult(
     attemptTimer.unref?.();
   };
 
+  const formatQueueFailedDetail = (reason: unknown): string => {
+    const trimmed = typeof reason === 'string' && reason.trim() ? ` (${reason.trim()})` : '';
+    return `Cron queued command failed${trimmed} before delivery to ${sessionId}`;
+  };
+
   const handler = (e: TimelineEvent) => {
     if (finished || retryScheduled || e.sessionId !== sessionId) return;
+    if (e.type === 'transport.queue.delivery' && typeof e.payload.clientMessageId === 'string') {
+      seenQueueDeliveryIds.add(e.payload.clientMessageId);
+      if (waitingForQueueDeliveryId && e.payload.clientMessageId === waitingForQueueDeliveryId) {
+        waitingForQueueDeliveryId = null;
+        resetAttempt();
+        if (typeof e.ts === 'number') attemptStartTs = e.ts;
+        armAttemptTimeout();
+      }
+      return;
+    }
+    if (e.type === 'transport.queue.failure' && typeof e.payload.clientMessageId === 'string') {
+      const detail = formatQueueFailedDetail(e.payload.failureReason ?? e.payload.dropReason ?? 'dispatch_failed');
+      seenQueueFailures.set(e.payload.clientMessageId, detail);
+      if (waitingForQueueDeliveryId === e.payload.clientMessageId) {
+        finish('error', detail);
+      }
+      return;
+    }
+    if (e.type === 'transport.queue.reset') {
+      const reason = String(e.payload.resetReason ?? 'reset');
+      seenQueueResetReason = reason;
+      if (waitingForQueueDeliveryId) {
+        finish('error', `Cron queued command reset (${reason}) before delivery to ${sessionId}`);
+      }
+      return;
+    }
+    if (e.type === 'session.state' && e.payload.state === 'stopped') {
+      seenQueueStopped = true;
+      if (waitingForQueueDeliveryId) {
+        finish('error', `Cron queued command stopped before delivery to ${sessionId}`);
+      }
+      return;
+    }
+    if (e.type === 'session.state' && typeof e.payload.state === 'string' && e.payload.state !== 'stopped') {
+      seenQueueStopped = false;
+    }
+    if (waitingForQueueDeliveryId) {
+      const waitId = waitingForQueueDeliveryId;
+      const matchedPayloadFailed = Array.isArray(e.payload.failedMessageEntries)
+        ? e.payload.failedMessageEntries.find(
+          (entry: unknown): entry is { clientMessageId?: unknown; failureReason?: unknown } => Boolean(
+            entry && typeof entry === 'object' && (entry as { clientMessageId?: unknown }).clientMessageId === waitId,
+          ),
+        )
+        : undefined;
+      if (matchedPayloadFailed) {
+        finish('error', formatQueueFailedDetail(matchedPayloadFailed.failureReason));
+        return;
+      }
+      if ((e.type === 'session.state' || e.type === 'transport.queue.snapshot')
+        && Array.isArray(e.payload.pendingMessageEntries)
+        && (typeof e.payload.dropReason === 'string' || typeof e.payload.resetReason === 'string')) {
+        const stillPending = e.payload.pendingMessageEntries.some(
+          (entry: unknown) => entry && typeof entry === 'object'
+            && (entry as { clientMessageId?: unknown }).clientMessageId === waitId,
+        );
+        if (!stillPending) {
+          const reason = String(e.payload.dropReason ?? e.payload.resetReason);
+          finish('error', `Cron queued command cancelled (${reason}) before delivery to ${sessionId}`);
+          return;
+        }
+      }
+      if (e.type === 'session.state') {
+        const state = typeof e.payload.state === 'string' ? e.payload.state : '';
+        const storeSnapshot = getTransportQueueStore().readSnapshotSafely(sessionId, 'cron_queue_wait_probe');
+        const matchedStoreFailed = storeSnapshot.failedMessageEntries.find((entry) => entry.clientMessageId === waitId);
+        if (matchedStoreFailed) {
+          finish('error', formatQueueFailedDetail(matchedStoreFailed.failureReason));
+          return;
+        }
+        if (state === 'idle' || state === 'error') {
+          const hasTombstone = getTransportQueueStore().hasDeliveryTombstone(sessionId, waitId);
+          const inStore = storeSnapshot.pendingMessageEntries.some((entry) => entry.clientMessageId === waitId);
+          const inRuntime = Array.isArray(options.runtime?.pendingEntries)
+            && options.runtime.pendingEntries.some((entry) => entry.clientMessageId === waitId);
+          const inActiveDispatch = Array.isArray(options.runtime?.activeDispatchEntries)
+            && options.runtime.activeDispatchEntries.some((entry) => entry.clientMessageId === waitId);
+          const inResend = getResendEntries(sessionId).some((entry) => entry.clientMessageId === waitId);
+          if (!hasTombstone && !inStore && !inRuntime && !inActiveDispatch && !inResend) {
+            finish('error', `Cron queued command ${state === 'error' ? 'failed' : 'dropped'} before delivery to ${sessionId}`);
+            return;
+          }
+        }
+      }
+      return;
+    }
     if (typeof e.ts === 'number' && e.ts < attemptStartTs) return;
     if (e.type === 'tool.call' || e.type === 'tool.result') toolObserved = true;
 
@@ -1049,6 +1238,38 @@ function collectCommandResult(
       if (finished) return;
       finished = true;
       cleanup();
+    },
+    waitForQueueDelivery(clientMessageId: string) {
+      if (finished || seenQueueDeliveryIds.has(clientMessageId)) return;
+      const recordedFailure = seenQueueFailures.get(clientMessageId);
+      if (recordedFailure) {
+        finish('error', recordedFailure);
+        return;
+      }
+      if (seenQueueResetReason) {
+        finish('error', `Cron queued command reset (${seenQueueResetReason}) before delivery to ${sessionId}`);
+        return;
+      }
+      if (seenQueueStopped) {
+        finish('error', `Cron queued command stopped before delivery to ${sessionId}`);
+        return;
+      }
+      const storeSnapshot = getTransportQueueStore().readSnapshotSafely(sessionId, 'cron_queue_wait_enter');
+      const matchedStoreFailed = storeSnapshot.failedMessageEntries.find((entry) => entry.clientMessageId === clientMessageId);
+      if (matchedStoreFailed) {
+        finish('error', formatQueueFailedDetail(matchedStoreFailed.failureReason));
+        return;
+      }
+      waitingForQueueDeliveryId = clientMessageId;
+      retryScheduled = false;
+      if (attemptTimer) {
+        clearTimeout(attemptTimer);
+        attemptTimer = null;
+      }
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
     },
   };
 }

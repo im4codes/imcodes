@@ -1,72 +1,30 @@
-/**
- * Auth key storage for Capacitor apps.
- * Uses @capacitor/preferences on native (already in Package.swift).
- * Falls back to localStorage on web.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const isNative = (): boolean => typeof (globalThis as any).Capacitor?.isNativePlatform === 'function' && (globalThis as any).Capacitor.isNativePlatform();
+import {
+  AUTH_KEY,
+  AUTH_KEY_ID,
+  AUTH_KEY_ID_V2_PREFIX,
+  AUTH_KEY_V2_PREFIX,
+  normalizeCredentialServerUrl,
+  readStoredValue,
+  removeStoredValue,
+  scopedCredentialKey,
+  writeStoredValue,
+} from './biometric-auth-storage.js';
+import { getActiveV3AuthKey, getActiveV3AuthKeyId } from './biometric-auth-v3.js';
 
-const AUTH_KEY = 'deck_auth_key';
-const AUTH_KEY_ID = 'deck_api_key_id';
-const AUTH_KEY_V2_PREFIX = 'deck_auth_key_v2:';
-const AUTH_KEY_ID_V2_PREFIX = 'deck_api_key_id_v2:';
+export {
+  clearActiveAccountSession,
+  clearAllSavedAccounts,
+  getActiveAccountId,
+  listSavedAccounts,
+  removeSavedAccount,
+  runWithServerAuthStorageLock,
+  storeAccountCredentials,
+  switchActiveAccount,
+  syncSavedAccountProfile,
+} from './biometric-auth-v3.js';
+
 const AUTH_SCOPE_MIGRATION_OWNER = 'deck_auth_scope_migration_owner_v1';
 const AUTH_SCOPE_MIGRATION_COMPLETE = 'deck_auth_scope_migration_complete_v1';
-
-function normalizeCredentialServerUrl(serverUrl: string | null | undefined): string | null {
-  const trimmed = String(serverUrl ?? '').trim().replace(/\/+$/, '');
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
-      return null;
-    }
-    return parsed.toString().replace(/\/+$/, '');
-  } catch {
-    return null;
-  }
-}
-
-function scopedCredentialKey(prefix: string, serverUrl: string | null | undefined): string | null {
-  const normalized = normalizeCredentialServerUrl(serverUrl);
-  return normalized ? `${prefix}${encodeURIComponent(normalized)}` : null;
-}
-
-async function readStoredValue(key: string): Promise<string | null> {
-  if (!isNative()) return localStorage.getItem(key);
-  try {
-    const { Preferences } = await import('@capacitor/preferences');
-    const { value } = await Preferences.get({ key });
-    return value ?? localStorage.getItem(key);
-  } catch {
-    return localStorage.getItem(key);
-  }
-}
-
-async function writeStoredValue(key: string, value: string): Promise<void> {
-  if (!isNative()) {
-    localStorage.setItem(key, value);
-    return;
-  }
-  try {
-    const { Preferences } = await import('@capacitor/preferences');
-    await Preferences.set({ key, value });
-    localStorage.removeItem(key);
-  } catch {
-    localStorage.setItem(key, value);
-  }
-}
-
-async function removeStoredValue(key: string): Promise<void> {
-  localStorage.removeItem(key);
-  if (!isNative()) return;
-  try {
-    const { Preferences } = await import('@capacitor/preferences');
-    await Preferences.remove({ key });
-  } catch {
-    // ignore
-  }
-}
 
 /**
  * Upgrade the legacy single-server slots exactly once.
@@ -116,13 +74,15 @@ export async function storeAuthKey(apiKey: string, serverUrl?: string | null): P
   await writeStoredValue(scopedKey ?? AUTH_KEY, apiKey);
 }
 
-/** Retrieve API key */
+/** Retrieve active API key (v3 active account slot first, with v2 fallback) */
 export async function getAuthKey(serverUrl?: string | null): Promise<string | null> {
+  const v3Value = await getActiveV3AuthKey(serverUrl);
+  if (v3Value) return v3Value;
   const scopedKey = scopedCredentialKey(AUTH_KEY_V2_PREFIX, serverUrl);
   return readStoredValue(scopedKey ?? AUTH_KEY);
 }
 
-/** Clear stored auth key */
+/** Clear stored legacy/v2 auth key */
 export async function clearAuthKey(serverUrl?: string | null): Promise<void> {
   const scopedKey = scopedCredentialKey(AUTH_KEY_V2_PREFIX, serverUrl);
   await removeStoredValue(scopedKey ?? AUTH_KEY);
@@ -134,6 +94,8 @@ export async function storeAuthKeyId(keyId: string, serverUrl?: string | null): 
 }
 
 export async function getAuthKeyId(serverUrl?: string | null): Promise<string | null> {
+  const v3Value = await getActiveV3AuthKeyId(serverUrl);
+  if (v3Value) return v3Value;
   const scopedKey = scopedCredentialKey(AUTH_KEY_ID_V2_PREFIX, serverUrl);
   return readStoredValue(scopedKey ?? AUTH_KEY_ID);
 }

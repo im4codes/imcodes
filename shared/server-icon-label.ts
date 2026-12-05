@@ -113,7 +113,7 @@ const isDigits = (graphemes: readonly string[]): boolean => graphemes.every((gra
 
 /**
  * The abbreviations of one name, most readable first (the list is as long as MAX_LEVEL + 1):
- * 0. first and last word ("vm-124" -> VM / 124, "workstation.example.com" -> PRO / WIN);
+ * 0. first and last word ("vm-124" -> VM / 124, "pro.example.com" -> PRO / COM);
  * 1. first and second word, for names of three or more words ("mac-studio-pro" -> MAC / STUDI);
  * 2. the start of the whole name, wrapped over the lines;
  * 3. the start and the end of the whole name.

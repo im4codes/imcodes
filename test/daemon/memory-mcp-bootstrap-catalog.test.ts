@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import catalog from '../../src/daemon/memory-mcp-bootstrap-catalog.json';
 import { createMemoryMcpServerFromEnv } from '../../src/daemon/memory-mcp-server.js';
 import { mcpToolSurfaceBytes, MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES } from '../../shared/mcp-tool-surface-budget.js';
-import { MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
+import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { TASK_PAIR_ECONOMY_POOL_SHORT_RULE, TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE } from '../../shared/task-pair.js';
 
@@ -28,6 +28,8 @@ describe('memory MCP bootstrap catalog', () => {
     const staticFull = await liveCatalog('static_full');
     expect(catalog.dynamic).toEqual(dynamic);
     expect(catalog.static_full).toEqual(staticFull);
+    expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE);
+    expect(catalog.dynamic.map((tool) => tool.name)).toContain(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE);
     expect(mcpToolSurfaceBytes(catalog.dynamic)).toBeLessThanOrEqual(MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES);
   });
 

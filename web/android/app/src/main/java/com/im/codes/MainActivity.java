@@ -30,6 +30,10 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ShareReceiverPlugin.class);
         registerPlugin(NativeClipboardPlugin.class);
         registerPlugin(FileTransferKeepAlivePlugin.class);
+        registerPlugin(BackgroundPushPlugin.class);
+        registerPlugin(PushReplyAuthPlugin.class);
+        registerPlugin(AndroidApkUpdaterPlugin.class);
+        registerPlugin(LocalTcpTunnelPlugin.class);
         if (!isPluginListedInCapacitorPlugins("com.imcodes.speech.StreamingSpeechPlugin")) {
             registerPlugin(StreamingSpeechPlugin.class);
         }
@@ -37,6 +41,7 @@ public class MainActivity extends BridgeActivity {
         SpeechModelExtractor.warmUpAsync(this);
         // Lock OS-level accessibility font scaling so fixed-width mobile controls/cards stay proportional.
         if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().setWebChromeClient(new AndroidMediaWebChromeClient(getBridge()));
             WebSettings settings = getBridge().getWebView().getSettings();
             if (settings != null) {
                 settings.setTextZoom(100);
@@ -65,6 +70,7 @@ public class MainActivity extends BridgeActivity {
             }
         }
         ShareReceiverPlugin.handleShareIntent(this, getIntent());
+        BackgroundPushPlugin.handleNotificationIntent(getIntent());
     }
 
     @Override
@@ -83,6 +89,7 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         setIntent(intent);
         super.onNewIntent(intent);
+        BackgroundPushPlugin.handleNotificationIntent(intent);
         // Forward external file/text shares to ShareReceiverPlugin
         if (ShareReceiverPlugin.handleShareIntent(this, intent)) {
             return;

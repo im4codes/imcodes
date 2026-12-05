@@ -12,8 +12,101 @@ import {
   upsertVerificationMachine,
   type VerificationMachineCursor,
 } from '../db/verification-machine-queries.js';
-import { listControlledMachines } from './machines.js';
-import { getAliasById } from '../db/alias-queries.js';
+import {
+  resolveControlledMachineOperatorAccess,
+  resolveHostCliControlledMachineOperatorAccess,
+  resolveMachineTargetServerId,
+} from '../share/machine-access.js';
+import {
+  isControlledTargetWithinHostCliControlPolicy,
+  resolveHostCliControlPolicy,
+  type HostCliControlPolicy,
+} from '../share/host-cli-control.js';
+
+async function resolveRouteHostCliPolicy(
+  db: Env['DB'],
+  authServerId: string | undefined,
+  sourceOwnerUserId: string,
+  authorityKind: 'absent' | 'owner' | 'participant' | undefined,
+  now: number,
+): Promise<HostCliControlPolicy> {
+  if (!authServerId) return { enabled: false };
+  return resolveHostCliControlPolicy(db, {
+    sourceServerId: authServerId,
+    sourceOwnerUserId,
+    authorityKind,
+    now,
+  });
+}
+
+async function authorizeControlledProfileTarget(
+  db: Env['DB'],
+  target: string,
+  opts: {
+    userId: string;
+    authServerId?: string;
+    cliPolicy: HostCliControlPolicy;
+    now: number;
+    enforceOperateAccess: boolean;
+  },
+): Promise<{ ok: true } | { ok: false; status: 403; error: string; reason?: string }> {
+  const targetServerId = await resolveMachineTargetServerId(db, target);
+  if (opts.cliPolicy.enabled) {
+    if (!targetServerId) {
+      return { ok: false, status: 403, error: 'verification_machine_target_unauthorized' };
+    }
+    if (opts.enforceOperateAccess) {
+      const access = await resolveHostCliControlledMachineOperatorAccess(db, opts.cliPolicy, targetServerId);
+      if (!access || access.node_id !== target) {
+        return { ok: false, status: 403, error: 'verification_machine_target_unauthorized' };
+      }
+      return { ok: true };
+    }
+    const withinScope = await isControlledTargetWithinHostCliControlPolicy(db, opts.cliPolicy, targetServerId);
+    return withinScope
+      ? { ok: true }
+      : { ok: false, status: 403, error: 'verification_machine_target_unauthorized' };
+  }
+  if (opts.enforceOperateAccess) {
+    const access = targetServerId
+      ? await resolveControlledMachineOperatorAccess(db, opts.userId, targetServerId, opts.now)
+      : null;
+    if (!targetServerId || !access || access.node_id !== target) {
+      return { ok: false, status: 403, error: 'verification_machine_target_unauthorized' };
+    }
+    if (
+      opts.authServerId
+      && await isPrivateDeviceBlockedForActorOnSource(db, {
+        sourceServerId: opts.authServerId,
+        actingUserId: opts.userId,
+        targetServerId,
+        targetOwnerUserId: access.user_id,
+        now: opts.now,
+      })
+    ) {
+      return { ok: false, status: 403, error: 'private_device_blocked_for_host', reason: 'private_device_blocked_for_host' };
+    }
+    return { ok: true };
+  }
+  if (
+    opts.authServerId
+    && targetServerId
+    && await isPrivateDeviceBlockedForActorOnSource(db, {
+      sourceServerId: opts.authServerId,
+      actingUserId: opts.userId,
+      targetServerId,
+      now: opts.now,
+    })
+  ) {
+    return { ok: false, status: 403, error: 'private_device_blocked_for_host', reason: 'private_device_blocked_for_host' };
+  }
+  return { ok: true };
+}
+import {
+  getServerPrivateDeviceBlock,
+  isPrivateDeviceBlockedForActorOnSource,
+} from '../security/server-share-boundary.js';
+import { aliasExistsById } from '../db/alias-queries.js';
 import {
   VERIFICATION_MACHINE_KINDS,
   VERIFICATION_MACHINE_LIMITS,
@@ -30,16 +123,28 @@ import {
   type VerificationMachineScope,
 } from '../../../shared/verification-machine.js';
 import { SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
 
 export const verificationMachineRoutes = new Hono<{
   Bindings: Env;
-  Variables: { userId: string; authServerId?: string };
+  Variables: {
+    userId: string;
+    authServerId?: string;
+    nodeRole?: string;
+    effectiveActorUserId?: string;
+    authorityKind?: 'absent' | 'owner' | 'participant';
+  };
 }>();
 
 verificationMachineRoutes.use('/*', requireAuth());
 verificationMachineRoutes.use('/*', async (c, next) => {
-  const authority = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
+  if (c.get('nodeRole') === NODE_ROLE.CONTROLLED) {
+    return c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403);
+  }
+  const authority = await resolveDaemonCallerAuthority(c);
   if (!authority.ok) return daemonScopeFailure(c, authority);
+  c.set('effectiveActorUserId', authority.actorUserId);
+  c.set('authorityKind', authority.kind === 'participant_daemon' ? 'participant' : authority.kind === 'owner_daemon' ? (authority.hasTurnAuthority ? 'owner' : 'absent') : undefined);
   await next();
   return;
 });
@@ -93,7 +198,20 @@ verificationMachineRoutes.get('/', async (c) => {
   const projectKey = c.req.query('projectKey')?.trim() || undefined;
   const includeAllProjects = c.req.query('includeAllProjects') === '1'
     || c.req.query('includeAllProjects') === 'true';
-  const userId = c.get('userId' as never) as string;
+  const userId = c.get('effectiveActorUserId') ?? (c.get('userId' as never) as string);
+  const authServerId = c.get('authServerId' as never) as string | undefined;
+  const cliPolicy = await resolveRouteHostCliPolicy(
+    c.env.DB,
+    authServerId,
+    c.get('userId' as never) as string,
+    c.get('authorityKind'),
+    Date.now(),
+  );
+  const excludePrivateControlledOnSourceServerId = (
+    !cliPolicy.enabled
+    && authServerId
+    && await getServerPrivateDeviceBlock(c.env.DB, authServerId, userId)
+  ) ? authServerId : undefined;
   if (includeAllProjects) {
     const rawCursor = c.req.query('cursor');
     const cursor = rawCursor === undefined ? null : decodeCursor(rawCursor);
@@ -116,13 +234,18 @@ verificationMachineRoutes.get('/', async (c) => {
       projectKey,
       limit,
       cursor,
+      excludePrivateControlledOnSourceServerId,
+      hostCliPolicy: cliPolicy,
     });
     return c.json({
       profiles: page.profiles,
       ...(page.nextCursor ? { nextCursor: encodeCursor(page.nextCursor) } : {}),
     });
   }
-  const profiles = await listVerificationMachines(c.env.DB, userId, projectKey);
+  const profiles = await listVerificationMachines(c.env.DB, userId, projectKey, {
+    excludePrivateControlledOnSourceServerId,
+    hostCliPolicy: cliPolicy,
+  });
   if (profiles.length > VERIFICATION_MACHINE_LIMITS.MAX_ITEMS) {
     return c.json({ error: 'verification_machine_list_over_limit' }, 413);
   }
@@ -142,22 +265,55 @@ verificationMachineRoutes.put('/', async (c) => {
   if (aliasReason) return c.json({ error: aliasReason }, 400);
   const targetReason = verificationMachineTargetError(kind, body.target);
   if (targetReason) return c.json({ error: targetReason }, 400);
-  const userId = c.get('userId' as never) as string;
+  const userId = c.get('effectiveActorUserId') ?? (c.get('userId' as never) as string);
+  const authServerId = c.get('authServerId' as never) as string | undefined;
+  const now = Date.now();
+  const cliPolicy = await resolveRouteHostCliPolicy(
+    c.env.DB,
+    authServerId,
+    c.get('userId' as never) as string,
+    c.get('authorityKind'),
+    now,
+  );
   const id = body.id === undefined ? randomHex(16) : body.id;
   if (!isVerificationMachineId(id)) return c.json({ error: 'verification_machine_id_invalid' }, 400);
   const existing = await getVerificationMachine(c.env.DB, userId, id);
   if (existing === null && body.id !== undefined) {
     return c.json({ error: 'verification_machine_not_found' }, 404);
   }
+  if (existing && authServerId && existing.kind === VERIFICATION_MACHINE_KINDS.CONTROLLED_NODE) {
+    const existingCheck = await authorizeControlledProfileTarget(c.env.DB, existing.target, {
+      userId,
+      authServerId,
+      cliPolicy,
+      now,
+      enforceOperateAccess: false,
+    });
+    if (!existingCheck.ok) {
+      return c.json(
+        { error: existingCheck.error, ...(existingCheck.reason ? { reason: existingCheck.reason } : {}) },
+        existingCheck.status,
+      );
+    }
+  }
   if (kind === VERIFICATION_MACHINE_KINDS.CONTROLLED_NODE) {
     const target = normalizeVerificationMachineTarget(String(body.target));
-    const { machines } = await listControlledMachines(c.env.DB, userId, Date.now());
-    if (!machines.some((machine) => machine.nodeId === target)) {
-      return c.json({ error: 'verification_machine_target_unauthorized' }, 403);
+    const targetCheck = await authorizeControlledProfileTarget(c.env.DB, target, {
+      userId,
+      authServerId,
+      cliPolicy,
+      now,
+      enforceOperateAccess: true,
+    });
+    if (!targetCheck.ok) {
+      return c.json(
+        { error: targetCheck.error, ...(targetCheck.reason ? { reason: targetCheck.reason } : {}) },
+        targetCheck.status,
+      );
     }
   } else {
     const target = normalizeVerificationMachineTarget(String(body.target));
-    if (!(await getAliasById(c.env.DB, userId, target))) {
+    if (!(await aliasExistsById(c.env.DB, userId, target))) {
       return c.json({ error: 'verification_machine_target_unauthorized' }, 403);
     }
   }
@@ -189,11 +345,39 @@ verificationMachineRoutes.put('/', async (c) => {
 verificationMachineRoutes.delete('/:id', async (c) => {
   const id = c.req.param('id');
   if (!isVerificationMachineId(id)) return c.json({ error: 'verification_machine_id_invalid' }, 400);
+  const userId = c.get('effectiveActorUserId') ?? (c.get('userId' as never) as string);
+  const authServerId = c.get('authServerId' as never) as string | undefined;
+  if (authServerId) {
+    const existing = await getVerificationMachine(c.env.DB, userId, id);
+    if (existing && existing.kind === VERIFICATION_MACHINE_KINDS.CONTROLLED_NODE) {
+      const now = Date.now();
+      const cliPolicy = await resolveRouteHostCliPolicy(
+        c.env.DB,
+        authServerId,
+        c.get('userId' as never) as string,
+        c.get('authorityKind'),
+        now,
+      );
+      const existingCheck = await authorizeControlledProfileTarget(c.env.DB, existing.target, {
+        userId,
+        authServerId,
+        cliPolicy,
+        now,
+        enforceOperateAccess: false,
+      });
+      if (!existingCheck.ok) {
+        return c.json(
+          { error: existingCheck.error, ...(existingCheck.reason ? { reason: existingCheck.reason } : {}) },
+          existingCheck.status,
+        );
+      }
+    }
+  }
   const revisionText = c.req.query('expectedRevision');
   const expectedRevision = revisionText && /^\d+$/u.test(revisionText) ? Number(revisionText) : undefined;
   const result = await deleteVerificationMachine(
     c.env.DB,
-    c.get('userId' as never) as string,
+    userId,
     id,
     expectedRevision,
   );
@@ -204,7 +388,8 @@ verificationMachineRoutes.delete('/:id', async (c) => {
 verificationMachineRoutes.post('/:id/verification', async (c) => {
   // Only a full daemon can attest a real-machine probe. A browser may manage
   // registrations, but it must never be able to forge a "verified" result.
-  if (!c.get('authServerId')) return c.json({ error: 'verification_machine_daemon_required' }, 403);
+  const authServerId = c.get('authServerId' as never) as string | undefined;
+  if (!authServerId) return c.json({ error: 'verification_machine_daemon_required' }, 403);
   const id = c.req.param('id');
   if (!isVerificationMachineId(id)) return c.json({ error: 'verification_machine_id_invalid' }, 400);
   const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
@@ -213,9 +398,36 @@ verificationMachineRoutes.post('/:id/verification', async (c) => {
     ? body.status as (typeof VERIFICATION_MACHINE_STATUS_LIST)[number]
     : null;
   if (!status) return c.json({ error: 'verification_machine_status_invalid' }, 400);
+  const userId = c.get('userId' as never) as string;
+  const existing = await getVerificationMachine(c.env.DB, userId, id);
+  if (!existing) return c.json({ error: 'verification_machine_not_found' }, 404);
+  if (existing.kind === VERIFICATION_MACHINE_KINDS.CONTROLLED_NODE) {
+    const targetServerId = await resolveMachineTargetServerId(c.env.DB, existing.target);
+    const cliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
+      sourceServerId: authServerId,
+      sourceOwnerUserId: userId,
+      authorityKind: c.get('authorityKind'),
+      now: Date.now(),
+    });
+    if (cliPolicy.enabled) {
+      if (!targetServerId || !(await isControlledTargetWithinHostCliControlPolicy(c.env.DB, cliPolicy, targetServerId))) {
+        return c.json({ error: 'verification_machine_target_unauthorized' }, 403);
+      }
+    } else if (
+      targetServerId
+      && await isPrivateDeviceBlockedForActorOnSource(c.env.DB, {
+        sourceServerId: authServerId,
+        actingUserId: userId,
+        targetServerId,
+        now: Date.now(),
+      })
+    ) {
+      return c.json({ error: 'private_device_blocked_for_host', reason: 'private_device_blocked_for_host' }, 403);
+    }
+  }
   const profile = await recordVerificationMachineStatus(
     c.env.DB,
-    c.get('userId' as never) as string,
+    userId,
     id,
     status,
   );

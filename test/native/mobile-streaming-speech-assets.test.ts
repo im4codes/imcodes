@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
 import { runNativeOrThrow } from '../spec/support/native-exec.js';
 import {
   STREAMING_SPEECH_PLUGIN_NAME,
@@ -31,8 +34,20 @@ import {
   selectSpeechAssets,
 } from '../../web/scripts/prepare-streaming-speech.mjs';
 let root: string;
-afterEach(async () => { if (root) await rm(root, { recursive: true, force: true }); });
-async function setup() { root = await mkdtemp(join(tmpdir(), 'imcodes-test-speech-')); return pathToFileURL(root + '/'); }
+const createdRoots = new Set<string>();
+afterEach(async () => {
+  const dirs = [...createdRoots];
+  createdRoots.clear();
+  root = '';
+  for (const dir of dirs) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+async function setup() {
+  root = await mkdtemp(join(tmpdir(), 'imcodes-test-speech-'));
+  createdRoots.add(root);
+  return pathToFileURL(root + '/');
+}
 const bytes = Buffer.from('offline-model');
 const digest = createHash('sha256').update(bytes).digest('hex');
 const asset = ['models/test.onnx', 'https://example.invalid/pinned/model', digest, bytes.length];
@@ -91,10 +106,32 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(workflow).toContain('--ios');
     expect(workflow).toContain('MetalToolchain');
     expect(workflow).toContain('ios-models');
+    expect(workflow).toContain('ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle');
+    expect(workflow).toContain('model.safetensors');
+    expect(workflow).toContain('-lt 1024');
+    expect(workflow).toContain('LARGE_WEIGHT_CANDIDATES');
+    expect(workflow).not.toMatch(/find "\$APP_PATH" -type f -size \+52428800c -print\b/);
     const pluginPkg = await readFile(new URL('../../web/plugins/streaming-speech/Package.swift', import.meta.url), 'utf8');
     expect(pluginPkg).toContain('.iOS(.v17)');
     expect(pluginPkg).toContain('mlx-swift.git');
     expect(pluginPkg).toContain('"Cordova"');
+    const pluginExcludeMatch = pluginPkg.match(/name:\s*"StreamingSpeechPlugin"[\s\S]*?exclude:\s*\[([\s\S]*?)\][\s\S]*?resources:\s*\[([\s\S]*?)\]/);
+    expect(pluginExcludeMatch).not.toBeNull();
+    expect(pluginExcludeMatch![1]).toContain('"ios-models"');
+    expect(pluginExcludeMatch![2]).toContain('.copy("ios/Resources")');
+    expect(pluginExcludeMatch![2]).not.toContain('ios-models');
+    const iosResourcesDir = fileURLToPath(new URL('../../web/plugins/streaming-speech/ios/Resources', import.meta.url));
+    const iosResourceFiles = (await readdir(iosResourcesDir)).sort();
+    expect(iosResourceFiles).toEqual(['LICENSE.mlx-swift.txt', 'LICENSE.speech-swift.txt', 'NOTICE.txt']);
+    let iosResourcesBytes = 0;
+    for (const name of iosResourceFiles) {
+      iosResourcesBytes += (await stat(join(iosResourcesDir, name))).size;
+    }
+    expect(iosResourcesBytes).toBeGreaterThan(0);
+    expect(iosResourcesBytes).toBeLessThan(50_000);
+    const pluginReadme = await readFile(new URL('../../web/plugins/streaming-speech/README.md', import.meta.url), 'utf8');
+    expect(pluginReadme).toContain('ios/Resources');
+    expect(pluginReadme).toContain('Background Assets');
     const capAppPkg = await readFile(new URL('../../web/ios/App/CapApp-SPM/Package.swift', import.meta.url), 'utf8');
     expect(capAppPkg).toContain('.iOS(.v17)');
     const pbxproj = await readFile(new URL('../../web/ios/App/App.xcodeproj/project.pbxproj', import.meta.url), 'utf8');
@@ -316,6 +353,29 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(ios).toContain('guard warmupRemaining == 0');
     expect(ios).toContain('self.settleStartingCall()');
     expect(ios).toContain('startingCall = nil');
+    // ARC safety & start/stop race guards for raw PCM capture: never capture CAPPluginCall weakly
+    expect(ios).not.toMatch(/\[\s*weak\s+call\b|,\s*weak\s+call\b/);
+    expect(ios).toContain('final class RawPcmStartController<Call: AnyObject>');
+    expect(ios).toContain('enum RawPcmCaptureLifecyclePolicy');
+    expect(ios).toContain('private var activeRawPcmTapOwner: UInt64?');
+    expect(ios).toContain('startController.isExpected(token: startToken)');
+    expect(ios).toContain('startController.takePendingIfCurrent(token: startToken)');
+    expect(ios).toContain('rawPcmStartController.invalidateAndTakePending()');
+    expect(ios).toContain('self.finishRawPcmStartErrorOnMain(');
+    const startRawPcmBody = ios.slice(
+      ios.indexOf('func startRawPcmCapture('),
+      ios.indexOf('func stopRawPcmCapture('),
+    );
+    const mainResolveStartIdx = startRawPcmBody.indexOf('if let settled = startController.takePendingIfCurrent(token: startToken)');
+    expect(mainResolveStartIdx).toBeGreaterThan(-1);
+    const mainResolveBlock = startRawPcmBody.slice(mainResolveStartIdx, mainResolveStartIdx + 240);
+    expect(mainResolveBlock).not.toContain('self.audioQueue.async');
+    expect(mainResolveBlock).not.toContain('self.stopCaptureAudioOnAudioQueue');
+    const cancelWatchdogBody = ios.slice(
+      ios.indexOf('private func cancelWarmupWatchdog()'),
+      ios.indexOf('private func settleStartingCall('),
+    );
+    expect(cancelWatchdogBody).not.toContain('rawPcm');
     expect(ios).not.toContain('if self.engine?.isRunning == true { call.resolve(); return }');
     expect(ios).toContain('self.endCapture(nil, deactivateSession: false)');
     expect(ios).toContain('.AVAudioEngineConfigurationChange');
@@ -404,7 +464,8 @@ describe('Qwen3-ASR mobile assets', () => {
     // Apple-Hosted Background Assets integration (iOS 26+) + App Store Extension configuration
     expect(iosDownloader).toContain('@available(iOS 26');
     expect(iosDownloader).toContain('AssetPackManager');
-    expect(iosDownloader).toContain('com.im.codes.speech.qwen3-asr-0.6b-mlx-4bit');
+    expect(iosDownloader).toContain('appleAssetPackID = "imcodes-speech-qwen3-asr-0-6b-mlx-4bit"');
+    expect(iosDownloader).toMatch(/public static let appleAssetPackID = "[A-Za-z0-9-]+"/);
     expect(iosDownloader).toContain('collectVerifiedFingerprints');
     expect(sharedStoreSrc).toContain('downloader.verifiedModelRoot');
     expect(sharedStoreSrc).toContain('downloader.verifyAssetsOnDisk(at: root)');
@@ -416,9 +477,114 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(appPlist).toContain('<string>group.com.im.codes</string>');
 
     const baExtSwift = await readFile(new URL('../../web/ios/App/BackgroundAssetsExtension/BackgroundAssetsDownloader.swift', import.meta.url), 'utf8');
+    expect(baExtSwift).toContain('import Network');
     expect(baExtSwift).toContain('StoreDownloaderExtension');
     expect(baExtSwift).toContain('shouldDownload(_ assetPack: AssetPack)');
+    expect(baExtSwift).toContain('speechAssetPackID = "imcodes-speech-qwen3-asr-0-6b-mlx-4bit"');
+    expect(baExtSwift).toMatch(/static let speechAssetPackID = "[A-Za-z0-9-]+"/);
+    expect(IOS_SPEECH_ASSET_PACK_ID).toBe('imcodes-speech-qwen3-asr-0-6b-mlx-4bit');
+    expect(IOS_SPEECH_ASSET_PACK_ID).toMatch(/^[A-Za-z0-9-]+$/);
+    expect(baExtSwift).toContain('NWPathMonitor');
+    expect(baExtSwift).toContain('.usesInterfaceType(.wifi)');
+    expect(baExtSwift).toContain('!path.isExpensive');
+    expect(baExtSwift).toContain('!path.isConstrained');
+    expect(baExtSwift).toContain('volumeAvailableCapacityForImportantUsageKey');
+    expect(baExtSwift).toContain('1_500_000_000');
+    expect(baExtSwift).toContain('defer { cancel() }');
+    expect(baExtSwift).toContain("wait(timeout: .now() + timeout) == .success");
+    expect(baExtSwift).toContain('monitor.cancel()');
+    expect(baExtSwift).toContain('return true');
     expect(baExtSwift).toContain('return false');
+
+    if (swiftCompiler) {
+      await setup();
+      const probeSlice = baExtSwift.slice(
+        baExtSwift.indexOf('    fileprivate final class ProbeState'),
+        baExtSwift.indexOf('    static func isTargetAssetPack'),
+      );
+      expect(probeSlice).toContain('static func awaitNetworkProbe(');
+      const probeSwift = join(root, 'BackgroundAssetsProbeTests.swift');
+      const probeBin = join(root, 'ba-probe-tests');
+      await writeFile(
+        probeSwift,
+        `import Foundation
+
+enum BackgroundAssetsDownloader {
+    static let networkProbeTimeout: DispatchTimeInterval = .milliseconds(1500)
+${probeSlice}
+}
+
+func check(_ cond: Bool, _ msg: String) {
+    if !cond {
+        fputs("FAIL: \\(msg)\\n", stderr)
+        exit(1)
+    }
+}
+
+// 1. Timeout must fail closed EVEN if an eligible callback fires after wait returns .timedOut.
+var cancelledTimeout = 0
+var lateComplete: ((Bool) -> Void)?
+let lateResult = BackgroundAssetsDownloader.awaitNetworkProbe(
+    timeout: .milliseconds(20),
+    start: { complete in
+        lateComplete = complete
+    },
+    cancel: { cancelledTimeout += 1 }
+)
+check(lateResult == false, "timed-out probe must return false before late eligible callback")
+check(cancelledTimeout == 1, "cancel must run exactly once in defer on timeout")
+
+let callbackFiredSem = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    lateComplete?(true)
+    callbackFiredSem.signal()
+}
+check(callbackFiredSem.wait(timeout: .now() + 2) == .success, "late eligible callback should complete cleanly without crashing")
+
+// 2. Race invariant: even if completeIfFirst(eligible: true) wins the lock right as wait hits .timedOut,
+// wait != .success forces markTimedOut() -> result == false and return false.
+fileprivate let racedState = BackgroundAssetsDownloader.ProbeState()
+check(racedState.completeIfFirst(eligible: true) == true, "first completion succeeds")
+check(racedState.completeIfFirst(eligible: false) == false, "duplicate completion ignored")
+racedState.markTimedOut()
+check(racedState.result == false, "markTimedOut must override eligible state unconditionally")
+
+// 3. Eligible callback before timeout returns true and cancels once.
+var eligibleCancelled = 0
+let okResult = BackgroundAssetsDownloader.awaitNetworkProbe(
+    timeout: .seconds(2),
+    start: { complete in
+        DispatchQueue.global().async {
+            complete(true)
+            complete(false)
+        }
+    },
+    cancel: { eligibleCancelled += 1 }
+)
+check(okResult == true, "eligible wifi callback before timeout must return true")
+check(eligibleCancelled == 1, "cancel must run once on eligible result")
+
+// 4. Ineligible callback before timeout returns false and ignores duplicate completion.
+var deniedCancelled = 0
+let deniedResult = BackgroundAssetsDownloader.awaitNetworkProbe(
+    timeout: .seconds(2),
+    start: { complete in
+        DispatchQueue.global().async {
+            complete(false)
+            complete(true)
+        }
+    },
+    cancel: { deniedCancelled += 1 }
+)
+check(deniedResult == false, "ineligible callback before timeout must return false")
+check(deniedCancelled == 1, "cancel must run once on ineligible result")
+
+print("BA_PROBE_TESTS:PASS")
+`,
+      );
+      await runNativeOrThrow(swiftCompiler, ['-swift-version', '5', probeSwift, '-o', probeBin], { timeout: 60000 });
+      expect((await runNativeOrThrow(probeBin, [], { timeout: 30000 })).trim()).toBe('BA_PROBE_TESTS:PASS');
+    }
 
     const baExtPlist = await readFile(new URL('../../web/ios/App/BackgroundAssetsExtension/Info.plist', import.meta.url), 'utf8');
     expect(baExtPlist).toContain('com.apple.background-asset-downloader-extension');
@@ -432,15 +598,30 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(pbxproj).toContain('IPHONEOS_DEPLOYMENT_TARGET = 26.0;');
   });
 
-  it('builds valid on-demand Apple-Hosted asset pack manifests, validates inputs, and invokes ba-package with expected args', async () => {
+  it('builds valid Wi-Fi prefetch Apple-Hosted asset pack manifests, validates inputs, and invokes ba-package with expected args', async () => {
+    expect(IOS_SPEECH_ASSET_PACK_ID).toBe('imcodes-speech-qwen3-asr-0-6b-mlx-4bit');
+    expect(IOS_SPEECH_ASSET_PACK_ID).toMatch(/^[A-Za-z0-9-]+$/);
     const manifest = buildIosSpeechAssetPackManifest();
     expect(manifest).toEqual({
       assetPackID: IOS_SPEECH_ASSET_PACK_ID,
-      downloadPolicy: { onDemand: {} },
+      downloadPolicy: {
+        prefetch: {
+          installationEventTypes: ['firstInstallation', 'subsequentUpdate'],
+        },
+      },
       fileSelectors: [{ directory: 'ios-models' }],
       platforms: ['iOS'],
     });
     expect('userInfo' in manifest).toBe(false);
+
+    for (const invalidId of ['', '   ', 'com.im.codes.bad', 'bad_id', 'bad id', 'bad/id', 'bad-id-中文']) {
+      expect(() => buildIosSpeechAssetPackManifest({ assetPackID: invalidId })).toThrow(
+        /Invalid Apple-Hosted assetPackID/,
+      );
+      expect(() => packageIosSpeechAssetPack({ assetPackID: invalidId })).toThrow(
+        /Invalid Apple-Hosted assetPackID/,
+      );
+    }
 
     const linuxExecRunner = vi.fn();
     expect(isBaPackageAvailable({ platform: 'linux', execRunner: linuxExecRunner })).toBe(false);
@@ -549,7 +730,7 @@ describe('Qwen3-ASR mobile assets', () => {
     });
     const files: Record<string, string> = {
       'android/Manifest.java': `package android; public class Manifest { public static class permission { public static final String RECORD_AUDIO="mic"; } }`,
-      'android/view/HapticFeedbackConstants.java': `package android.view; public class HapticFeedbackConstants { public static final int LONG_PRESS=0, FLAG_IGNORE_VIEW_SETTING=1; }`,
+      'android/view/HapticFeedbackConstants.java': `package android.view; public class HapticFeedbackConstants { public static final int LONG_PRESS=0, VIRTUAL_KEY=1, FLAG_IGNORE_VIEW_SETTING=1, CLOCK_TICK=4, CONFIRM=16; }`,
       'android/view/View.java': `package android.view;
 public class View {
   public static volatile int hapticCalls=0, lastFeedback=-1, lastFlags=-1;
@@ -714,7 +895,7 @@ public class Bridge {
 public class AssetManager {
   public java.io.InputStream open(String path) throws java.io.IOException { throw new java.io.IOException("unimplemented"); }
 }`,
-      'android/os/Build.java': `package android.os; public class Build { public static class VERSION { public static int SDK_INT = 28; } public static class VERSION_CODES { public static final int LOLLIPOP = 21; public static final int M = 23; public static final int O = 26; } }`,
+      'android/os/Build.java': `package android.os; public class Build { public static class VERSION { public static int SDK_INT = 28; } public static class VERSION_CODES { public static final int LOLLIPOP = 21; public static final int M = 23; public static final int O = 26; public static final int R = 30; } }`,
       'android/os/Bundle.java': `package android.os; public class Bundle {}`,
       'android/os/Looper.java': `package android.os; public class Looper { private static final Looper MAIN = new Looper(); public static Looper getMainLooper(){ return MAIN; } }`,
       'android/os/Handler.java': `package android.os; public class Handler { public Handler(Looper l){} public boolean postDelayed(Runnable r, long delay){ return true; } public void removeCallbacks(Runnable r){} public void removeCallbacksAndMessages(Object token){} }`,
@@ -1408,6 +1589,40 @@ public class Harness {
   PluginCall hapticNullBridge=new PluginCall();p.performHaptic(hapticNullBridge);await(hapticNullBridge.done);
   p.setBridge(origBridge);
   check(android.view.View.hapticCalls==1, "null bridge/webView still invoked haptic");
+  String[] semanticStyles = new String[]{"selection", "light", "warning", "medium", ""};
+  int[] semanticExpected = new int[]{
+    android.view.HapticFeedbackConstants.CLOCK_TICK,
+    android.view.HapticFeedbackConstants.CLOCK_TICK,
+    android.view.HapticFeedbackConstants.VIRTUAL_KEY,
+    android.view.HapticFeedbackConstants.LONG_PRESS,
+    android.view.HapticFeedbackConstants.LONG_PRESS,
+  };
+  for (int si = 0; si < semanticStyles.length; si++) {
+    PluginCall styleCall = new PluginCall().setArg("style", semanticStyles[si]);
+    p.performHaptic(styleCall);
+    await(styleCall.done);
+    check(android.view.View.lastFeedback == semanticExpected[si]
+      && android.view.View.lastFlags == android.view.HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING,
+      "performHaptic mismatch for style=" + semanticStyles[si]);
+  }
+  int prevSdkInt = android.os.Build.VERSION.SDK_INT;
+  try {
+    android.os.Build.VERSION.SDK_INT = android.os.Build.VERSION_CODES.R - 1;
+    PluginCall successPreR = new PluginCall().setArg("style", "success");
+    p.performHaptic(successPreR);
+    await(successPreR.done);
+    check(android.view.View.lastFeedback == android.view.HapticFeedbackConstants.VIRTUAL_KEY,
+      "expected VIRTUAL_KEY for success below Android R, got " + android.view.View.lastFeedback);
+    android.os.Build.VERSION.SDK_INT = android.os.Build.VERSION_CODES.R;
+    PluginCall successOnR = new PluginCall().setArg("style", "success");
+    p.performHaptic(successOnR);
+    await(successOnR.done);
+    check(android.view.View.lastFeedback == android.view.HapticFeedbackConstants.CONFIRM,
+      "expected CONFIRM for success on Android R+, got " + android.view.View.lastFeedback);
+  } finally {
+    android.os.Build.VERSION.SDK_INT = prevSdkInt;
+  }
+  check(android.view.View.hapticCalls == 1 + semanticStyles.length + 2, "unexpected total hapticCalls=" + android.view.View.hapticCalls);
   System.out.println("HAPTIC_OK");
   // System TTS tests: missing engine, chunking, audio focus, events, stop, and shutdown
   android.speech.tts.TextToSpeech.reset();
@@ -2382,7 +2597,7 @@ do {
         require(!mixInbox.lastVoiced && mixWin.samples.isEmpty && mixWin.committed == "mixspeech",
                 "L: mixed hum+fan noise blocked VAD commit: left=\\(mixWin.samples.count) committed=\\(mixWin.committed)")
     }
-    // Real KOCA's iPhone 16 34s silence profile (measured p50=0.0022..0.0030 RMS, 117/148/531Hz ambient hum+fan
+    // Real test iPhone 16 34s silence profile (measured p50=0.0022..0.0030 RMS, 117/148/531Hz ambient hum+fan
     // producing hpRatio ~0.76 and 25ms autocorrelation 0.45..0.67) must adapt noiseFloorRMS and decode 0 times
     // well past 2x segmentCapacity (13.5s), while soft speech above the room floor still opens and decodes.
     do {
@@ -2568,7 +2783,9 @@ it.skipIf(!swiftCompiler)('executes AppDelegate.reconcileCachedOtaBundles to pur
   await setup();
   const appDelegateSource = await readFile(new URL('../../web/ios/App/App/AppDelegate.swift', import.meta.url), 'utf8');
   const startIdx = appDelegateSource.indexOf('private static let nativeBundledBuildIdKey');
-  const endIdx = appDelegateSource.lastIndexOf('}');
+  const endIdx = appDelegateSource.indexOf('// ── Interactive Notification Actions', startIdx);
+  expect(startIdx).toBeGreaterThan(-1);
+  expect(endIdx).toBeGreaterThan(startIdx);
   const extracted = appDelegateSource.slice(startIdx, endIdx);
   const harness = `
 import Foundation
@@ -2636,6 +2853,55 @@ let didResetNewer = AppDelegate.reconcileCachedOtaBundles(
 require(!didResetNewer, "valid newer OTA snapshot should not be reset")
 require(defaults.string(forKey: "serverBasePath") == newerDir.path, "valid newer serverBasePath altered")
 require(fm.fileExists(atPath: newerDir.path), "valid newer snapshot deleted")
+
+// 3. Valid cross-edition enterprise OTA snapshot with OLDER buildTime than public builtin must also be retained
+let entDir = snapshotsDir.appendingPathComponent("validEntOlder77", isDirectory: true)
+try fm.createDirectory(at: entDir, withIntermediateDirectories: true)
+try Data("<html>ent</html>".utf8).write(to: entDir.appendingPathComponent("index.html"))
+try Data(#"{"buildId":"7777bbbb","buildTime":"2026-04-18T00:00:00.000Z","edition":"enterprise"}"#.utf8).write(to: entDir.appendingPathComponent("app-build.json"))
+defaults.set(entDir.path, forKey: "serverBasePath")
+defaults.set("validEntOlder77", forKey: "pastVersion")
+defaults.set(try JSONSerialization.data(withJSONObject: ["id": "validEntOlder77", "version": "77", "status": "success"]), forKey: "validEntOlder77_info")
+
+let didResetEnt = AppDelegate.reconcileCachedOtaBundles(
+    defaults: defaults,
+    fileManager: fm,
+    builtinPublicURL: builtinPublic,
+    libraryURL: libraryDir,
+    nativeBuildVersion: "1.2"
+)
+require(!didResetEnt, "valid cross-edition enterprise snapshot should not be reset")
+require(defaults.string(forKey: "serverBasePath") == entDir.path, "valid cross-edition enterprise serverBasePath altered")
+require(fm.fileExists(atPath: entDir.path), "valid cross-edition enterprise snapshot deleted")
+
+// 4. Explicit bad edition values (null, non-string number, empty string, unknown string) or non-object JSON root must fail closed
+let badCases: [(String, String)] = [
+    ("badEditionNull", #"{"buildId":"b1","buildTime":"2026-04-20T00:00:00.000Z","edition":null}"#),
+    ("badEditionNum", #"{"buildId":"b2","buildTime":"2026-04-20T00:00:00.000Z","edition":42}"#),
+    ("badEditionEmpty", #"{"buildId":"b3","buildTime":"2026-04-20T00:00:00.000Z","edition":""}"#),
+    ("badEditionUnknown", #"{"buildId":"b4","buildTime":"2026-04-20T00:00:00.000Z","edition":"staging"}"#),
+    ("badRootNull", "null"),
+]
+for (dirName, jsonText) in badCases {
+    let dir = snapshotsDir.appendingPathComponent(dirName, isDirectory: true)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    try Data("<html>bad</html>".utf8).write(to: dir.appendingPathComponent("index.html"))
+    try Data(jsonText.utf8).write(to: dir.appendingPathComponent("app-build.json"))
+    require(AppDelegate.readBuildManifest(in: dir, fileManager: fm) == nil, "\\(dirName) must return nil from readBuildManifest")
+}
+let didResetBad = AppDelegate.reconcileCachedOtaBundles(
+    defaults: defaults,
+    fileManager: fm,
+    builtinPublicURL: builtinPublic,
+    libraryURL: libraryDir,
+    nativeBuildVersion: "1.2"
+)
+require(didResetBad, "invalid explicit edition snapshots must be purged")
+for (dirName, _) in badCases {
+    let dir = snapshotsDir.appendingPathComponent(dirName, isDirectory: true)
+    require(!fm.fileExists(atPath: dir.path), "\\(dirName) snapshot should be deleted")
+}
+require(fm.fileExists(atPath: entDir.path), "valid enterprise snapshot must remain intact")
 print("OTA_RECONCILE:PASS")
 `;
   const swiftFile = join(root, 'OtaReconcileTest.swift');
@@ -3401,6 +3667,11 @@ it.skipIf(!swiftCompiler)('parses macOS ImcodesSpeechMlx main.swift and executes
   // 1. Full-file Swift parse check across main.swift.
   await runNativeOrThrow(swiftCompiler!, ['-parse', '-swift-version', '5', mainSwiftPath], { timeout: 60000 });
 
+  // 1b. Contract pins on macOS segmented-streaming finalize (no full-utterance re-decode) & token budget.
+  expect(mainSwift).not.toContain('maxFinalReDecodeSamples');
+  expect(mainSwift).not.toContain('utteranceSamples');
+  expect(mainSwift).toContain('maxTokens: 192');
+
   // 2. Slice production joinTranscriptSegments, sanitizeAsrRepetitionLoop, and QwenSegmentedDecodeEngine.
   const joinSlice = mainSwift.slice(
     mainSwift.indexOf('func joinTranscriptSegments('),
@@ -3433,17 +3704,18 @@ func markerText(_ samples: [Float]) -> String {
     return first < 0.35 ? "seg-one" : "seg-two"
 }
 
-// 1. >216,000 samples (250,000) prefilled + immediate normal stop -> decodes [216000, 34000] and emits ONE isFinal=true "seg-one seg-two".
+// 1. Multi-segment (250,000) prefilled + immediate normal stop -> streaming decodes 216,000,
+//    then final pass decodes ONLY trailing 34,000 activeSegment preserving committedText ("seg-one seg-two").
 do {
     let emitLock = NSLock()
     var emitted: [[String: Any]] = []
-    var decodeSizes: [Int] = []
+    var decodeCalls: [(size: Int, prefixCount: Int)] = []
     let done = DispatchSemaphore(value: 0)
     let engine = QwenSegmentedDecodeEngine(
         expectLanguageHeader: false,
         decodeFn: { samples, prefix, checkCancel in
             try checkCancel()
-            decodeSizes.append(samples.count)
+            decodeCalls.append((samples.count, prefix.count))
             return QwenSegmentedDecodeResult(text: markerText(samples), tokens: prefix + [1])
         },
         rollbackPrefixFn: { tokens, _, _ in tokens },
@@ -3457,23 +3729,32 @@ do {
         }
     )
     engine.preload(makeMarkedPcm(250_000, 0.2, 0.8))
-    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
+    // Request immediate stop BEFORE starting worker so assertions are independent of thread scheduling.
     engine.requestStop(abort: false, producerAlsoFinished: true)
+    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
     check(done.wait(timeout: .now() + 5) == .success, "case 1 timed out")
-    check(decodeSizes == [216_000, 34_000], "case 1 decodeSizes mismatch: \\(decodeSizes)")
+    check(decodeCalls.map { $0.size } == [216_000, 34_000], "case 1 decodeSizes mismatch: \\(decodeCalls)")
+    check(decodeCalls.last?.prefixCount == 0, "case 1 post-rollover tail starts with empty prefixTokens: \\(decodeCalls)")
     let finals = emitted.filter { ($0["type"] as? String) == "result" && ($0["isFinal"] as? Bool) == true }
     check(finals.count == 1 && (finals[0]["text"] as? String) == "seg-one seg-two", "case 1 final mismatch: \\(finals)")
 }
 
-// 2. Trailing samples enqueued AFTER requestStop(abort: false, producerAlsoFinished: false) and BEFORE markProducerFinished() must be decoded.
+// 2. Trailing samples enqueued AFTER requestStop(abort: false, producerAlsoFinished: false) and BEFORE markProducerFinished()
+//    (total 220,000) must finalize ONLY trailing 4,000 activeSegment preserving committedText ("seg-one seg-two").
 do {
     let emitLock = NSLock()
     var emitted: [[String: Any]] = []
+    var decodeCalls: [(size: Int, prefixCount: Int)] = []
+    let firstDecodeEntered = DispatchSemaphore(value: 0)
     let done = DispatchSemaphore(value: 0)
     let engine = QwenSegmentedDecodeEngine(
         expectLanguageHeader: false,
         decodeFn: { samples, prefix, checkCancel in
             try checkCancel()
+            decodeCalls.append((samples.count, prefix.count))
+            if samples.count == 216_000 {
+                firstDecodeEntered.signal()
+            }
             return QwenSegmentedDecodeResult(text: markerText(samples), tokens: prefix + [1])
         },
         rollbackPrefixFn: { tokens, _, _ in tokens },
@@ -3485,17 +3766,496 @@ do {
         onLoopFinishedFn: { done.signal() }
     )
     engine.preload([Float](repeating: 0.2, count: 216_000))
-    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
     engine.requestStop(abort: false, producerAlsoFinished: false)
-    Thread.sleep(forTimeInterval: 0.02)
+    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
+    check(firstDecodeEntered.wait(timeout: .now() + 5) == .success, "case 2 first decode timed out")
     check(engine.enqueue([Float](repeating: 0.8, count: 4_000)), "trailing enqueue before markProducerFinished rejected")
     engine.markProducerFinished()
     check(done.wait(timeout: .now() + 5) == .success, "case 2 timed out")
+    check(decodeCalls.map { $0.size } == [216_000, 4_000] && decodeCalls.last?.prefixCount == 0, "case 2 decodeCalls: \\(decodeCalls)")
     let finals = emitted.filter { ($0["type"] as? String) == "result" && ($0["isFinal"] as? Bool) == true }
     check(finals.count == 1 && (finals[0]["text"] as? String) == "seg-one seg-two", "case 2 final mismatch: \\(finals)")
 }
 
-// 3. Abort rejects new samples and never emits isFinal=true.
+// 3. Single segment keeps streaming confirmedTokens during partials, then on stop with newCount == 0
+//    emits finalized text immediately with ZERO extra decode calls (and newCount > 0 preserves confirmedTokens).
+do {
+    let emitLock = NSLock()
+    var emitted: [[String: Any]] = []
+    var decodePrefixes: [[Int32]] = []
+    let decodeLock = NSLock()
+    var pass = 0
+    let done = DispatchSemaphore(value: 0)
+    let engine = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 4_000,
+        strideSamples: 4_000,
+        expectLanguageHeader: false,
+        decodeFn: { _, prefix, checkCancel in
+            try checkCancel()
+            decodeLock.lock()
+            decodePrefixes.append(prefix)
+            pass += 1
+            let p = pass
+            decodeLock.unlock()
+            return QwenSegmentedDecodeResult(
+                text: p == 1 ? "流式第一句" : "流式第一句，第二句",
+                tokens: [10, 11, 12]
+            )
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in
+            emitLock.lock()
+            emitted.append(payload)
+            emitLock.unlock()
+        },
+        onLoopFinishedFn: { done.signal() }
+    )
+    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
+    check(engine.enqueue([Float](repeating: 0.2, count: 4_000)), "case 3a enqueue failed")
+    for _ in 0..<200 {
+        decodeLock.lock(); let p = pass; decodeLock.unlock()
+        if p >= 1 { break }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    check(engine.enqueue([Float](repeating: 0.2, count: 4_000)), "case 3b enqueue failed")
+    for _ in 0..<200 {
+        decodeLock.lock(); let p = pass; decodeLock.unlock()
+        if p >= 2 { break }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    // Stop with zero new samples (newCount == 0) while confirmedTokens == [10, 11, 12] -> ZERO extra decode calls!
+    engine.requestStop(abort: false, producerAlsoFinished: true)
+    check(done.wait(timeout: .now() + 5) == .success, "case 3 timed out")
+    check(
+        decodePrefixes.count == 2 && decodePrefixes[0].isEmpty && decodePrefixes[1] == [10, 11, 12],
+        "case 3 prefixes: \\(decodePrefixes)"
+    )
+    let finals = emitted.filter { ($0["type"] as? String) == "result" && ($0["isFinal"] as? Bool) == true }
+    check(finals.count == 1 && (finals[0]["text"] as? String) == "流式第一句，第二句", "case 3 final: \\(finals)")
+
+    // 3b: Stop with newCount > 0 (< strideSamples) of real speech decodes activeSegment while PRESERVING confirmedTokens!
+    var emittedB: [[String: Any]] = []
+    var prefixesB: [[Int32]] = []
+    let lockB = NSLock()
+    var passB = 0
+    let doneB = DispatchSemaphore(value: 0)
+    let engineB = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 4_000,
+        strideSamples: 4_000,
+        expectLanguageHeader: false,
+        decodeFn: { _, prefix, checkCancel in
+            try checkCancel()
+            lockB.lock()
+            prefixesB.append(prefix)
+            passB += 1
+            let p = passB
+            lockB.unlock()
+            return QwenSegmentedDecodeResult(
+                text: p == 1 ? "前缀部分" : "前缀部分和尾音",
+                tokens: [10, 11, 12]
+            )
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in emitLock.lock(); emittedB.append(payload); emitLock.unlock() },
+        onLoopFinishedFn: { doneB.signal() }
+    )
+    DispatchQueue.global(qos: .userInitiated).async { engineB.runLoop() }
+    check(engineB.enqueue([Float](repeating: 0.2, count: 4_000)), "case 3b.1 enqueue failed")
+    for _ in 0..<200 {
+        lockB.lock(); let p = passB; lockB.unlock()
+        if p >= 1 { break }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    check(engineB.enqueue([Float](repeating: 0.2, count: 1_500)), "case 3b.2 trailing enqueue failed")
+    engineB.requestStop(abort: false, producerAlsoFinished: true)
+    check(doneB.wait(timeout: .now() + 5) == .success, "case 3b done")
+    check(prefixesB.count == 2 && prefixesB[0].isEmpty && prefixesB[1] == [10, 11, 12], "case 3b prefixes: \\(prefixesB)")
+    let finalsB = emittedB.filter { ($0["type"] as? String) == "result" && ($0["isFinal"] as? Bool) == true }
+    check(finalsB.count == 1 && (finalsB[0]["text"] as? String) == "前缀部分和尾音", "case 3b final: \\(finalsB)")
+
+    // 3c (P0 counterexample): trusted activeText + trailing pure-zero silence (< stride) on stop MUST NOT re-decode or truncate;
+    //     and non-empty committedText + trusted activeText + empty final decode on real speech preserves BOTH segments.
+    var emittedC: [[String: Any]] = []
+    var callsC = 0
+    let lockC = NSLock()
+    let doneC = DispatchSemaphore(value: 0)
+    let engineC = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 12_800,
+        strideSamples: 12_800,
+        expectLanguageHeader: false,
+        decodeFn: { _, _, checkCancel in
+            try checkCancel()
+            lockC.lock(); callsC += 1; let p = callsC; lockC.unlock()
+            return QwenSegmentedDecodeResult(text: p == 1 ? "keep every word" : "keep", tokens: [1, 2, 3])
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in emitLock.lock(); emittedC.append(payload); emitLock.unlock() },
+        onLoopFinishedFn: { doneC.signal() }
+    )
+    DispatchQueue.global(qos: .userInitiated).async { engineC.runLoop() }
+    check(engineC.enqueue([Float](repeating: 0.2, count: 12_800)), "case 3c.1 enqueue failed")
+    for _ in 0..<200 {
+        lockC.lock(); let c = callsC; lockC.unlock()
+        if c >= 1 { break }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    check(engineC.enqueue([Float](repeating: 0.0, count: 3_200)), "case 3c.2 trailing zero silence failed")
+    engineC.requestStop(abort: false, producerAlsoFinished: true)
+    check(doneC.wait(timeout: .now() + 5) == .success, "case 3c done")
+    check(callsC == 1, "case 3c decoded pure silence tail: calls=\\(callsC)")
+    let finalsC = emittedC.filter { ($0["type"] as? String) == "result" && ($0["isFinal"] as? Bool) == true }
+    check(finalsC.count == 1 && (finalsC[0]["text"] as? String) == "keep every word", "case 3c final: \\(finalsC)")
+
+    var emittedD: [[String: Any]] = []
+    var callsD = 0
+    let lockD = NSLock()
+    let doneD = DispatchSemaphore(value: 0)
+    let engineD = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 2_000,
+        strideSamples: 2_000,
+        maxSegmentSamples: 4_000,
+        expectLanguageHeader: false,
+        decodeFn: { _, _, checkCancel in
+            try checkCancel()
+            lockD.lock(); callsD += 1; let p = callsD; lockD.unlock()
+            if p == 1 { return QwenSegmentedDecodeResult(text: "first part", tokens: [1]) }
+            if p == 2 { return QwenSegmentedDecodeResult(text: "keep every word", tokens: [2]) }
+            return QwenSegmentedDecodeResult(text: "", tokens: [])
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in emitLock.lock(); emittedD.append(payload); emitLock.unlock() },
+        onLoopFinishedFn: { doneD.signal() }
+    )
+    DispatchQueue.global(qos: .userInitiated).async { engineD.runLoop() }
+    check(engineD.enqueue([Float](repeating: 0.2, count: 6_000)), "case 3d.1 enqueue failed")
+    for _ in 0..<200 {
+        lockD.lock(); let c = callsD; lockD.unlock()
+        if c >= 2 { break }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    check(engineD.enqueue([Float](repeating: 0.2, count: 500)), "case 3d.2 real trail enqueue failed")
+    engineD.requestStop(abort: false, producerAlsoFinished: true)
+    check(doneD.wait(timeout: .now() + 5) == .success, "case 3d done")
+    check(callsD == 3, "case 3d expected final tail decode call: calls=\\(callsD)")
+    let finalsD = emittedD.filter { ($0["type"] as? String) == "result" && ($0["isFinal"] as? Bool) == true }
+    check(finalsD.count == 1 && (finalsD[0]["text"] as? String) == "first part keep every word", "case 3d final: \\(finalsD)")
+}
+
+// 4. Multi-segment (>432,000 = 3 segments): keeps committedText and decodes only trailing activeSegment.
+do {
+    let emitLock = NSLock()
+    var emitted: [[String: Any]] = []
+    var decodeCalls: [(size: Int, prefix: [Int32])] = []
+    let decodeLock = NSLock()
+    let done = DispatchSemaphore(value: 0)
+    let engine = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 4_000,
+        strideSamples: 4_000,
+        maxSegmentSamples: 216_000,
+        expectLanguageHeader: false,
+        decodeFn: { samples, prefix, checkCancel in
+            try checkCancel()
+            decodeLock.lock()
+            decodeCalls.append((samples.count, prefix))
+            decodeLock.unlock()
+            if samples.count == 216_000 {
+                return QwenSegmentedDecodeResult(text: samples.first! < 0.35 ? "seg-a" : "seg-b", tokens: [1, 2])
+            }
+            return QwenSegmentedDecodeResult(text: "tail-clean", tokens: [3, 4])
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in
+            emitLock.lock()
+            emitted.append(payload)
+            emitLock.unlock()
+        },
+        onLoopFinishedFn: { done.signal() }
+    )
+    var longPcm = [Float](repeating: 0.2, count: 500_000)
+    for i in 216_000..<432_000 { longPcm[i] = 0.5 }
+    for i in 432_000..<500_000 { longPcm[i] = 0.8 }
+    engine.preload(longPcm)
+    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
+    engine.requestStop(abort: false, producerAlsoFinished: true)
+    check(done.wait(timeout: .now() + 5) == .success, "case 4 timed out")
+    check(decodeCalls.allSatisfy { $0.size <= 216_000 }, "case 4 exceeded maxSegmentSamples: \\(decodeCalls)")
+    check(decodeCalls.last?.size == 68_000 && decodeCalls.last?.prefix.isEmpty == true, "case 4 trailing final mismatch: \\(decodeCalls)")
+    let finals = emitted.filter { ($0["type"] as? String) == "result" && ($0["isFinal"] as? Bool) == true }
+    check(finals.count == 1 && (finals[0]["text"] as? String) == "seg-a seg-b tail-clean", "case 4 final mismatch: \\(finals)")
+}
+
+// 5. After segment rollover: newCount == 0 trailing stop makes zero extra calls without duplicating committedText;
+//    and newCount > 0 preserves confirmedTokens of the active tail segment.
+do {
+    let emitLock = NSLock()
+    var emitted: [[String: Any]] = []
+    var calls: [(size: Int, prefix: [Int32])] = []
+    let callLock = NSLock()
+    let done = DispatchSemaphore(value: 0)
+    let engine = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 4,
+        strideSamples: 4,
+        maxSegmentSamples: 8,
+        expectLanguageHeader: false,
+        decodeFn: { samples, prefix, checkCancel in
+            try checkCancel()
+            callLock.lock()
+            calls.append((samples.count, prefix))
+            callLock.unlock()
+            if samples.count == 8 { return QwenSegmentedDecodeResult(text: "head", tokens: [7]) }
+            return QwenSegmentedDecodeResult(text: prefix == [9] ? "tail-preserves-prefix" : "tail-interim", tokens: [9])
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in emitLock.lock(); emitted.append(payload); emitLock.unlock() },
+        onLoopFinishedFn: { done.signal() }
+    )
+    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
+    check(engine.enqueue([Float](repeating: 0.2, count: 12)), "case 5 enqueue failed")
+    for _ in 0..<200 {
+        callLock.lock(); let c = calls.count; callLock.unlock()
+        if c >= 2 { break }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    engine.requestStop(abort: false, producerAlsoFinished: true)
+    check(done.wait(timeout: .now() + 5) == .success, "case 5 timed out")
+    check(calls.count == 2 && calls.last?.size == 4, "case 5 expected zero extra decode on newCount == 0: \\(calls)")
+    let finals = emitted.filter { ($0["type"] as? String) == "result" && ($0["isFinal"] as? Bool) == true }
+    check(finals.count == 1 && (finals[0]["text"] as? String) == "head tail-interim", "case 5 finals: \\(finals)")
+}
+
+// 6. Silence gate and hotword hallucination retraction stay intact on segmented streaming final passes.
+do {
+    // 6a: pure silence never invokes decodeFn
+    var decodedCount = 0
+    var silenceEmitted: [[String: Any]] = []
+    let doneA = DispatchSemaphore(value: 0)
+    let engineA = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 4,
+        strideSamples: 4,
+        maxSegmentSamples: 8,
+        expectLanguageHeader: false,
+        hotwordTerms: ["IM.codes"],
+        decodeFn: { _, _, _ in decodedCount += 1; return QwenSegmentedDecodeResult(text: "IM.codes", tokens: [1]) },
+        rollbackPrefixFn: { t, _, _ in t },
+        emitJsonFn: { silenceEmitted.append($0) },
+        onLoopFinishedFn: { doneA.signal() }
+    )
+    engineA.preload([Float](repeating: 0.001, count: 12))
+    DispatchQueue.global(qos: .userInitiated).async { engineA.runLoop() }
+    engineA.requestStop(abort: false, producerAlsoFinished: true)
+    check(doneA.wait(timeout: .now() + 5) == .success, "case 6a timed out")
+    check(decodedCount == 0 && silenceEmitted.isEmpty, "case 6a decoded silent audio: count=\\(decodedCount), emitted=\\(silenceEmitted)")
+
+    // 6b: provisional single hotword interim ("IM.codes") -> trailing stop pass returns echo -> retracts cleanly to ""
+    var hwEmitted: [[String: Any]] = []
+    var hwPass = 0
+    let hwLock = NSLock()
+    let doneB = DispatchSemaphore(value: 0)
+    let engineB = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 4,
+        strideSamples: 4,
+        maxSegmentSamples: 100,
+        expectLanguageHeader: false,
+        hotwordTerms: ["IM.codes"],
+        decodeFn: { _, _, _ in
+            hwLock.lock(); hwPass += 1; let p = hwPass; hwLock.unlock()
+            return QwenSegmentedDecodeResult(text: p == 1 ? "IM.codes" : "IM.codes，IM.codes。", tokens: [1])
+        },
+        rollbackPrefixFn: { t, _, _ in t },
+        emitJsonFn: { hwEmitted.append($0) },
+        onLoopFinishedFn: { doneB.signal() }
+    )
+    DispatchQueue.global(qos: .userInitiated).async { engineB.runLoop() }
+    check(engineB.enqueue([Float](repeating: 0.1, count: 4)), "case 6b chunk 1 failed")
+    for _ in 0..<200 {
+        hwLock.lock(); let p = hwPass; hwLock.unlock()
+        if p >= 1 { break }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    check(engineB.enqueue([Float](repeating: 0.1, count: 2)), "case 6b chunk 2 failed")
+    engineB.requestStop(abort: false, producerAlsoFinished: true)
+    check(doneB.wait(timeout: .now() + 5) == .success, "case 6b timed out")
+    check((hwEmitted.last?["text"] as? String) == "" && (hwEmitted.last?["isFinal"] as? Bool) == true, "case 6b did not retract: \\(hwEmitted)")
+
+    // 6c & 6d (P0 #1 counterexamples): interim "IM.codes" -> echo "IM.codes，IM.codes。" retracted to ""
+    // -> final pass returning single "IM.codes" MUST stay retracted ("") under direct stop, tail, and rollover!
+    for (label, step3Count) in [("direct-stop", 0), ("tail", 4), ("rollover", 8)] {
+        var stepEmitted: [[String: Any]] = []
+        var stepPass = 0
+        let sem1 = DispatchSemaphore(value: 0)
+        let sem2 = DispatchSemaphore(value: 0)
+        let lockStep = NSLock()
+        let doneStep = DispatchSemaphore(value: 0)
+        let stepEngine = QwenSegmentedDecodeEngine(
+            initialStrideSamples: 4,
+            strideSamples: 4,
+            maxSegmentSamples: 8,
+            expectLanguageHeader: false,
+            hotwordTerms: ["IM.codes"],
+            decodeFn: { _, _, _ in
+                lockStep.lock(); stepPass += 1; let p = stepPass; lockStep.unlock()
+                if p == 1 { return QwenSegmentedDecodeResult(text: "IM.codes", tokens: [1]) }
+                if p == 2 { return QwenSegmentedDecodeResult(text: "IM.codes，IM.codes。", tokens: [1]) }
+                return QwenSegmentedDecodeResult(text: "IM.codes", tokens: [1])
+            },
+            rollbackPrefixFn: { t, _, _ in t },
+            emitJsonFn: { payload in
+                stepEmitted.append(payload)
+                let txt = payload["text"] as? String
+                let isF = (payload["isFinal"] as? Bool) ?? false
+                if !isF && txt == "IM.codes" { sem1.signal() }
+                if !isF && txt == "" { sem2.signal() }
+            },
+            onLoopFinishedFn: { doneStep.signal() }
+        )
+        DispatchQueue.global(qos: .userInitiated).async { stepEngine.runLoop() }
+        check(stepEngine.enqueue([Float](repeating: 0.1, count: 4)), "case 6\\(label) chunk 1")
+        check(sem1.wait(timeout: .now() + 5) == .success, "case 6\\(label) interim IM.codes wait")
+        check(stepEngine.enqueue([Float](repeating: 0.1, count: 4)), "case 6\\(label) chunk 2")
+        check(sem2.wait(timeout: .now() + 5) == .success, "case 6\\(label) retract wait")
+        if step3Count > 0 {
+            check(stepEngine.enqueue([Float](repeating: 0.1, count: step3Count)), "case 6\\(label) chunk 3")
+            if label == "rollover" {
+                for _ in 0..<200 {
+                    lockStep.lock(); let p = stepPass; lockStep.unlock()
+                    if p >= 3 { break }
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+            }
+        }
+        stepEngine.requestStop(abort: false, producerAlsoFinished: true)
+        check(doneStep.wait(timeout: .now() + 5) == .success, "case 6\\(label) done wait")
+        let finals = stepEmitted.filter { ($0["isFinal"] as? Bool) == true }
+        check(finals.count == 1 && (finals[0]["text"] as? String) == "", "case 6\\(label) resurrected IM.codes: \\(stepEmitted)")
+    }
+
+    // 6e: interim "IM.codes" -> echo retracted -> trailing chunk returns real sentence "打开 IM.codes" -> accepted!
+    var realEmitted: [[String: Any]] = []
+    var realPass = 0
+    let realSem1 = DispatchSemaphore(value: 0)
+    let realSem2 = DispatchSemaphore(value: 0)
+    let doneReal = DispatchSemaphore(value: 0)
+    let realEngine = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 4,
+        strideSamples: 4,
+        maxSegmentSamples: 100,
+        expectLanguageHeader: false,
+        hotwordTerms: ["IM.codes"],
+        decodeFn: { _, _, _ in
+            realPass += 1
+            if realPass == 1 { return QwenSegmentedDecodeResult(text: "IM.codes", tokens: [1]) }
+            if realPass == 2 { return QwenSegmentedDecodeResult(text: "IM.codes，IM.codes。", tokens: [1]) }
+            return QwenSegmentedDecodeResult(text: "打开 IM.codes", tokens: [1])
+        },
+        rollbackPrefixFn: { t, _, _ in t },
+        emitJsonFn: { payload in
+            realEmitted.append(payload)
+            let txt = payload["text"] as? String
+            let isF = (payload["isFinal"] as? Bool) ?? false
+            if !isF && txt == "IM.codes" { realSem1.signal() }
+            if !isF && txt == "" { realSem2.signal() }
+        },
+        onLoopFinishedFn: { doneReal.signal() }
+    )
+    DispatchQueue.global(qos: .userInitiated).async { realEngine.runLoop() }
+    check(realEngine.enqueue([Float](repeating: 0.1, count: 4)), "case 6e chunk 1")
+    check(realSem1.wait(timeout: .now() + 5) == .success, "case 6e sem1")
+    check(realEngine.enqueue([Float](repeating: 0.1, count: 4)), "case 6e chunk 2")
+    check(realSem2.wait(timeout: .now() + 5) == .success, "case 6e sem2")
+    check(realEngine.enqueue([Float](repeating: 0.1, count: 2)), "case 6e chunk 3")
+    realEngine.requestStop(abort: false, producerAlsoFinished: true)
+    check(doneReal.wait(timeout: .now() + 5) == .success, "case 6e done")
+    check((realEmitted.last?["text"] as? String) == "打开 IM.codes" && (realEmitted.last?["isFinal"] as? Bool) == true, "case 6e failed: \\(realEmitted)")
+
+    // 6f (Round 2 P0 #1 counterexample): streaming gets trusted text "今天完成文档",
+    // trailing final pass returns isolated single hotword "IM.codes" -> MUST keep "今天完成文档"!
+    do {
+        var guardEmitted: [[String: Any]] = []
+        var guardPass = 0
+        let guardSem = DispatchSemaphore(value: 0)
+        let doneGuard = DispatchSemaphore(value: 0)
+        let guardEngine = QwenSegmentedDecodeEngine(
+            initialStrideSamples: 16_000,
+            strideSamples: 16_000,
+            maxSegmentSamples: 40_000,
+            expectLanguageHeader: false,
+            hotwordTerms: ["IM.codes"],
+            decodeFn: { _, _, _ in
+                guardPass += 1
+                if guardPass == 1 { return QwenSegmentedDecodeResult(text: "今天完成文档", tokens: [1, 2, 3]) }
+                return QwenSegmentedDecodeResult(text: "IM.codes", tokens: [4])
+            },
+            rollbackPrefixFn: { t, _, _ in t },
+            emitJsonFn: { payload in
+                guardEmitted.append(payload)
+                if (payload["isFinal"] as? Bool) == false && (payload["text"] as? String) == "今天完成文档" {
+                    guardSem.signal()
+                }
+            },
+            onLoopFinishedFn: { doneGuard.signal() }
+        )
+        DispatchQueue.global(qos: .userInitiated).async { guardEngine.runLoop() }
+        check(guardEngine.enqueue([Float](repeating: 0.15, count: 32_000)), "case 6f enqueue")
+        check(guardSem.wait(timeout: .now() + 5) == .success, "case 6f stream wait")
+        check(guardEngine.enqueue([Float](repeating: 0.15, count: 4_000)), "case 6f trail")
+        guardEngine.requestStop(abort: false, producerAlsoFinished: true)
+        check(doneGuard.wait(timeout: .now() + 5) == .success, "case 6f done")
+        let finals = guardEmitted.filter { ($0["isFinal"] as? Bool) == true }
+        check(finals.count == 1 && (finals[0]["text"] as? String) == "今天完成文档", "case 6f overwrote trusted text: \\(guardEmitted)")
+    }
+
+    // 6g (Round 2 P0 #1 committed-segment variants): committed "今天完成" (+ optional trailing "文档")
+    // stops cleanly or guards against isolated trailing single hotword "IM.codes", while real "文档 IM.codes" updates!
+    for (label, trailLen, extraTail, finalReturn, expectedFinal) in [
+        ("committed-only-kept", 0, 0, "IM.codes", "今天完成"),
+        ("committed+tail-kept", 8_000, 2_000, "IM.codes", "今天完成文档"),
+        ("real-sentence-updates", 8_000, 2_000, "IM.codes 文档", "今天完成IM.codes 文档"),
+    ] {
+        var varEmitted: [[String: Any]] = []
+        var varPass = 0
+        let commitSem = DispatchSemaphore(value: 0)
+        let tailSem = DispatchSemaphore(value: 0)
+        let doneVar = DispatchSemaphore(value: 0)
+        let varEngine = QwenSegmentedDecodeEngine(
+            initialStrideSamples: 8_000,
+            strideSamples: 8_000,
+            maxSegmentSamples: 16_000,
+            expectLanguageHeader: false,
+            hotwordTerms: ["IM.codes"],
+            decodeFn: { samples, _, _ in
+                varPass += 1
+                if samples.count == 16_000 { return QwenSegmentedDecodeResult(text: "今天完成", tokens: [1, 2]) }
+                if trailLen > 0 && samples.count == trailLen { return QwenSegmentedDecodeResult(text: "文档", tokens: [3]) }
+                return QwenSegmentedDecodeResult(text: finalReturn, tokens: [4, 5])
+            },
+            rollbackPrefixFn: { t, _, _ in t },
+            emitJsonFn: { payload in
+                varEmitted.append(payload)
+                let txt = payload["text"] as? String
+                let isF = (payload["isFinal"] as? Bool) ?? false
+                if !isF && txt == "今天完成" { commitSem.signal() }
+                if !isF && txt == "今天完成文档" { tailSem.signal() }
+            },
+            onLoopFinishedFn: { doneVar.signal() }
+        )
+        DispatchQueue.global(qos: .userInitiated).async { varEngine.runLoop() }
+        check(varEngine.enqueue([Float](repeating: 0.15, count: 16_000)), "case 6g \\(label) seg1")
+        check(commitSem.wait(timeout: .now() + 5) == .success, "case 6g \\(label) commitSem")
+        if trailLen > 0 {
+            check(varEngine.enqueue([Float](repeating: 0.15, count: trailLen)), "case 6g \\(label) seg2")
+            check(tailSem.wait(timeout: .now() + 5) == .success, "case 6g \\(label) tailSem")
+        }
+        if extraTail > 0 {
+            check(varEngine.enqueue([Float](repeating: 0.15, count: extraTail)), "case 6g \\(label) extra")
+        }
+        varEngine.requestStop(abort: false, producerAlsoFinished: true)
+        check(doneVar.wait(timeout: .now() + 5) == .success, "case 6g \\(label) done")
+        let finals = varEmitted.filter { ($0["isFinal"] as? Bool) == true }
+        check(finals.count == 1 && (finals[0]["text"] as? String) == expectedFinal, "case 6g \\(label) mismatch: \\(varEmitted)")
+    }
+}
+
+// 7. Abort rejects new samples and never emits isFinal=true (both before loop start AND during blocked final decode).
 do {
     var emitted: [[String: Any]] = []
     let engine = QwenSegmentedDecodeEngine(
@@ -3512,9 +4272,501 @@ do {
     engine.requestStop(abort: true, producerAlsoFinished: true)
     engine.runLoop()
     check(!emitted.contains { ($0["isFinal"] as? Bool) == true }, "abort emitted isFinal")
+
+    // 7b: abort arrives while decodeFn is blocked inside in-flight final pass (even if decodeFn returns non-empty without throwing)
+    var inflightEmitted: [[String: Any]] = []
+    let enteredFinalDecode = DispatchSemaphore(value: 0)
+    let releaseFinalDecode = DispatchSemaphore(value: 0)
+    let doneInflight = DispatchSemaphore(value: 0)
+    let inflightEngine = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 8,
+        strideSamples: 8,
+        maxSegmentSamples: 100,
+        expectLanguageHeader: false,
+        decodeFn: { samples, _, _ in
+            enteredFinalDecode.signal()
+            _ = releaseFinalDecode.wait(timeout: .now() + 5)
+            return QwenSegmentedDecodeResult(text: "should-be-dropped-\\(samples.count)", tokens: [1])
+        },
+        rollbackPrefixFn: { t, _, _ in t },
+        emitJsonFn: { inflightEmitted.append($0) },
+        onLoopFinishedFn: { doneInflight.signal() }
+    )
+    inflightEngine.preload([Float](repeating: 0.2, count: 6))
+    DispatchQueue.global(qos: .userInitiated).async { inflightEngine.runLoop() }
+    inflightEngine.requestStop(abort: false, producerAlsoFinished: true)
+    check(enteredFinalDecode.wait(timeout: .now() + 5) == .success, "case 7b enter final decode")
+    inflightEngine.requestStop(abort: true, producerAlsoFinished: true)
+    releaseFinalDecode.signal()
+    check(doneInflight.wait(timeout: .now() + 5) == .success, "case 7b done wait")
+    check(!inflightEmitted.contains { ($0["isFinal"] as? Bool) == true }, "case 7b abort during final decode emitted isFinal: \\(inflightEmitted)")
+}
+
+// 8. Silence edge trimming keeps ~250ms padding (4000 samples @ 16kHz), clamps short margins,
+//    preserves quiet speech (RMS >= 0.005), returns empty on pure silence, and anchors fixedStart during streaming.
+do {
+    check(trimSilenceEdges([]).isEmpty, "case 8 empty audio")
+    check(trimSilenceEdges([Float](repeating: 0, count: 32_000)).isEmpty, "case 8 all silence")
+    check(trimSilenceEdges([Float](repeating: 0.002, count: 16_000)).isEmpty, "case 8 sub-threshold noise")
+
+    var padded = [Float](repeating: 0, count: 48_000)
+    padded.append(contentsOf: [Float](repeating: 0.05, count: 16_000))
+    padded.append(contentsOf: [Float](repeating: 0, count: 48_000))
+    let trimmed = trimSilenceEdgesWithRange(padded)
+    check(trimmed != nil && trimmed!.range == 44_000..<68_000 && trimmed!.samples.count == 24_000, "case 8 250ms pad mismatch: \\(String(describing: trimmed?.range))")
+    check(trimTrailingSilence(padded, fixedStart: 44_000).count == 24_000, "case 8 trailing trim fixedStart")
+
+    var extended = padded
+    extended.append(contentsOf: [Float](repeating: 0, count: 32_000))
+    check(trimTrailingSilence(extended, fixedStart: 44_000).count == 24_000, "case 8 trailing silence after speech stays 24k")
+
+    var shortMargin = [Float](repeating: 0, count: 1_000)
+    shortMargin.append(contentsOf: [Float](repeating: 0.02, count: 2_000))
+    shortMargin.append(contentsOf: [Float](repeating: 0, count: 1_000))
+    check(trimSilenceEdges(shortMargin).count == 4_000, "case 8 short margin clamp")
+
+    var quiet = [Float](repeating: 0, count: 20_000)
+    quiet.append(contentsOf: [Float](repeating: 0.006, count: 3_200))
+    quiet.append(contentsOf: [Float](repeating: 0, count: 20_000))
+    let quietTrimmed = trimSilenceEdges(quiet)
+    check(!quietTrimmed.isEmpty && quietTrimmed.count < quiet.count, "case 8 quiet RMS speech dropped")
+}
+
+// 9. QwenSegmentedDecodeEngine trims silence edges while keeping fixed left start during active confirmedTokens,
+//    emits finalized text with zero extra decode on newCount == 0, and preserves prefix on newCount > 0.
+do {
+    var decodeCalls: [(count: Int, prefix: [Int32])] = []
+    var emitted: [[String: Any]] = []
+    let passLock = NSLock()
+    var passCount = 0
+    let sem1 = DispatchSemaphore(value: 0)
+    let sem2 = DispatchSemaphore(value: 0)
+    let sem3 = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+
+    let engine = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 16_000,
+        strideSamples: 16_000,
+        maxSegmentSamples: 216_000,
+        rollbackTokenCount: 0,
+        expectLanguageHeader: false,
+        hotwordTerms: ["IM.codes", "Claude", "Codex"],
+        decodeFn: { samples, prefix, checkCancel in
+            try checkCancel()
+            passLock.lock()
+            decodeCalls.append((samples.count, prefix))
+            passCount += 1
+            let p = passCount
+            passLock.unlock()
+            if p == 1 {
+                return QwenSegmentedDecodeResult(text: "IM.codes，IM.codes。你答的对", tokens: [101, 102])
+            }
+            if p == 2 {
+                return QwenSegmentedDecodeResult(text: "你答的对，就这么", tokens: [101, 102, 103])
+            }
+            return QwenSegmentedDecodeResult(text: "你答的对，就这么来。", tokens: [101, 102, 103, 104])
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in
+            emitted.append(payload)
+            let isF = (payload["isFinal"] as? Bool) ?? false
+            let txt = payload["text"] as? String
+            if !isF && txt == "你答的对" { sem1.signal() }
+            if !isF && txt == "你答的对，就这么" { sem2.signal() }
+            if !isF && txt == "你答的对，就这么来。" { sem3.signal() }
+        },
+        onLoopFinishedFn: { done.signal() }
+    )
+
+    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
+    var chunk1 = [Float](repeating: 0, count: 24_000) // 1.5s leading silence
+    chunk1.append(contentsOf: [Float](repeating: 0.2, count: 16_000)) // 1.0s speech
+    check(engine.enqueue(chunk1), "case 9 chunk 1")
+    check(sem1.wait(timeout: .now() + 5) == .success, "case 9 sem1")
+
+    var chunk2 = [Float](repeating: 0.2, count: 8_000) // 0.5s more speech
+    chunk2.append(contentsOf: [Float](repeating: 0, count: 8_000))
+    check(engine.enqueue(chunk2), "case 9 chunk 2")
+    check(sem2.wait(timeout: .now() + 5) == .success, "case 9 sem2")
+
+    var chunk3 = [Float](repeating: 0.2, count: 4_000) // 0.25s more speech (trailing before silence)
+    chunk3.append(contentsOf: [Float](repeating: 0, count: 16_000)) // 1.0s trailing silence
+    check(engine.enqueue(chunk3), "case 9 chunk 3")
+    check(sem3.wait(timeout: .now() + 5) == .success, "case 9 sem3")
+
+    engine.requestStop(abort: false, producerAlsoFinished: true)
+    check(done.wait(timeout: .now() + 5) == .success, "case 9 done")
+
+    // Pass 1: trimmed 24k lead to 4k -> 20k (edge hallucination cleared confirmedTokens)
+    // Pass 2: re-trimmed to 4k lead + 24k speech + 4k trail = 32k, confirmedTokens = [101,102,103] anchored at 20k
+    // Pass 3: anchored left at 20k while trimming trailing silence to 4k -> 44k with prefix=[101,102,103]!
+    // On stop with newCount == 0: zero extra decode calls; emits finalized text cleanly.
+    check(decodeCalls.count == 3, "case 9 decodeCalls count: \\(decodeCalls)")
+    check(decodeCalls[0].count == 20_000 && decodeCalls[0].prefix.isEmpty, "case 9 pass 1: \\(decodeCalls[0])")
+    check(decodeCalls[1].count == 32_000 && decodeCalls[1].prefix.isEmpty, "case 9 pass 2: \\(decodeCalls[1])")
+    check(decodeCalls[2].count == 44_000 && decodeCalls[2].prefix == [101, 102, 103], "case 9 pass 3: \\(decodeCalls[2])")
+    let finals = emitted.filter { ($0["isFinal"] as? Bool) == true }
+    check(finals.count == 1 && (finals[0]["text"] as? String) == "你答的对，就这么来。", "case 9 final: \\(finals)")
+}
+
+// 10. Swift stripVoiceHotwordHallucination edge parity checks
+do {
+    let terms = ["IM.codes", "Claude", "Codex", "你好"]
+    check(stripVoiceHotwordHallucination("我们是桌面端，在乎那几十兆，不在乎的，我要的是速度。IM.codes，IM.codes。", hotwordTerms: terms) == "我们是桌面端，在乎那几十兆，不在乎的，我要的是速度。", "case 10 trailing period")
+    check(stripVoiceHotwordHallucination("我要的是速度 IM.codes IM.codes", hotwordTerms: terms) == "我要的是速度", "case 10 trailing space")
+    check(stripVoiceHotwordHallucination("我要的是速度，IM.codes，IM.codes。", hotwordTerms: terms) == "我要的是速度", "case 10 trailing comma")
+    check(stripVoiceHotwordHallucination("ＩＭ．ｃｏｄｅｓ，IM.codes。Café👍🏽，IM.codes，im.codes。", hotwordTerms: terms) == "Café👍🏽", "case 10 both + emoji")
+    check(stripVoiceHotwordHallucination("IM.codes, Claude, Codex。开始工作", hotwordTerms: terms) == "开始工作", "case 10 3 distinct leading")
+    check(stripVoiceHotwordHallucination("开始工作。IM.codes, Claude, Codex。", hotwordTerms: terms) == "开始工作。", "case 10 3 distinct trailing")
+    check(stripVoiceHotwordHallucination("IM.codes is great", hotwordTerms: terms) == "IM.codes is great", "case 10 single lead intact")
+    check(stripVoiceHotwordHallucination("Use IM.codes", hotwordTerms: terms) == "Use IM.codes", "case 10 single trail intact")
+    check(stripVoiceHotwordHallucination("testcode, code", hotwordTerms: ["code"]) == "testcode, code", "case 10 ascii left intact")
+    check(stripVoiceHotwordHallucination("code, codeReview", hotwordTerms: ["code"]) == "code, codeReview", "case 10 ascii right intact")
+    check(stripVoiceHotwordHallucination("你好，你好吗", hotwordTerms: ["你好"]) == "你好，你好吗", "case 10 cjk boundary intact")
+    check(stripVoiceHotwordHallucination("请你对比 IM.codes, Claude, Codex。", hotwordTerms: terms) == "请你对比 IM.codes, Claude, Codex。", "case 10 list intact")
+    // Cross-platform shared matrix (Round 2 P0 #1 & P0 #2):
+    let matrixTerms = ["IM.codes", "Claude", "Codex", "Qwen"]
+    check(stripVoiceHotwordHallucination("IM.codes, Codex, IM.codes 都是我在用的工具", hotwordTerms: matrixTerms) == "IM.codes, Codex, IM.codes 都是我在用的工具", "case 10 A/B/A intact")
+    check(stripVoiceHotwordHallucination("Codex。IM.codes，IM.codes。你好", hotwordTerms: matrixTerms) == "Codex。IM.codes，IM.codes。你好", "case 10 preceding B intact")
+    check(stripVoiceHotwordHallucination("IM.codes，IM.codes。Codex。你好", hotwordTerms: matrixTerms) == "Codex。你好", "case 10 only strip leading A/A")
+    check(stripVoiceHotwordHallucination("打开 Codex，IM.codes，IM.codes。", hotwordTerms: matrixTerms) == "打开 Codex", "case 10 only strip trailing A/A")
+    check(stripVoiceHotwordHallucination("先看。Codex。IM.codes, Claude, Codex。", hotwordTerms: ["IM.codes", "Codex", "Claude"]) == "先看。Codex。", "case 10 B-lock stops before preceding sentence")
+    check(stripVoiceHotwordHallucination("\u{1100}\u{1161}, \u{AC00}", hotwordTerms: ["\u{AC00}"]) == "", "case 10 hangul jamo whole")
+    check(stripVoiceHotwordHallucination("\u{1100}\u{1161}, \u{AC00}。你好", hotwordTerms: ["\u{AC00}"]) == "你好", "case 10 hangul jamo leading")
+    check(stripVoiceHotwordHallucination("Café, Cafe\u{0301}。你好", hotwordTerms: ["Café"]) == "你好", "case 10 latin nfd/nfc")
+    check(stripVoiceHotwordHallucination("code\u{0301}, code。你好", hotwordTerms: ["code"]) == "code\u{0301}, code。你好", "case 10 distinct accent intact")
+    // Round 2 & Round 4 cross-sentence Rule A boundary & exact Unicode separator category parity:
+    check(stripVoiceHotwordHallucination("我常用 IM.codes。IM.codes", hotwordTerms: matrixTerms) == "我常用 IM.codes。IM.codes", "case 10 cross-sentence ambiguous trailing intact")
+    check(stripVoiceHotwordHallucination("我常用 IM.codes。IM.codes。", hotwordTerms: matrixTerms) == "我常用 IM.codes。IM.codes。", "case 10 cross-sentence ambiguous trailing period intact")
+    check(stripVoiceHotwordHallucination("IM.codes。IM.codes 很好用。", hotwordTerms: matrixTerms) == "IM.codes。IM.codes 很好用。", "case 10 cross-sentence ambiguous leading intact")
+    check(stripVoiceHotwordHallucination("IM.codes，IM.codes。IM.codes 很好用。", hotwordTerms: matrixTerms) == "IM.codes 很好用。", "case 10 cross-sentence fwd intact")
+    check(stripVoiceHotwordHallucination("我常用 IM.codes。IM.codes，IM.codes。", hotwordTerms: matrixTerms) == "我常用 IM.codes。", "case 10 cross-sentence bwd intact")
+    check(stripVoiceHotwordHallucination("IM.codes。IM.codes。你好", hotwordTerms: matrixTerms) == "你好", "case 10 independent period chain fwd")
+    check(stripVoiceHotwordHallucination("你好。IM.codes。IM.codes。", hotwordTerms: matrixTerms) == "你好。", "case 10 independent period chain bwd")
+    check(stripVoiceHotwordHallucination("IM.codes，IM.codes。IM.codes，IM.codes。你好", hotwordTerms: matrixTerms) == "你好", "case 10 two independent repeat blocks fwd")
+    check(stripVoiceHotwordHallucination("你好。IM.codes，IM.codes。IM.codes，IM.codes。", hotwordTerms: matrixTerms) == "你好。", "case 10 two independent repeat blocks bwd")
+    check(stripVoiceHotwordHallucination("IM.codes，IM.codes。👍🏽可以。", hotwordTerms: matrixTerms) == "👍🏽可以。", "case 10 emoji preserved")
+    check(stripVoiceHotwordHallucination("IM.codes，IM.codes。〇也是一个数字。", hotwordTerms: matrixTerms) == "〇也是一个数字。", "case 10 CJK zero 〇 preserved")
+    check(stripVoiceHotwordHallucination("〇。IM.codes，IM.codes。", hotwordTerms: matrixTerms) == "〇。", "case 10 trailing stripped after 〇")
+}
+
+// 11. Swift QwenSegmentedDecodeEngine cross-segment pure hotword repeats must strip to "" instead of emitting "IM.codes IM.codes"
+do {
+    var emitted: [[String: Any]] = []
+    let done = DispatchSemaphore(value: 0)
+    let engine = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 8_000,
+        strideSamples: 8_000,
+        maxSegmentSamples: 16_000,
+        rollbackTokenCount: 0,
+        expectLanguageHeader: false,
+        hotwordTerms: ["IM.codes"],
+        decodeFn: { _, _, checkCancel in
+            try checkCancel()
+            return QwenSegmentedDecodeResult(text: "IM.codes", tokens: [101])
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in emitted.append(payload) },
+        onLoopFinishedFn: { done.signal() }
+    )
+    engine.preload([Float](repeating: 0.2, count: 24_000))
+    DispatchQueue.global(qos: .userInitiated).async { engine.runLoop() }
+    engine.requestStop(abort: false, producerAlsoFinished: true)
+    check(done.wait(timeout: .now() + 5) == .success, "case 11 done")
+    let finals = emitted.filter { ($0["isFinal"] as? Bool) == true }
+    check(finals.count == 1 && (finals[0]["text"] as? String) == "", "case 11 final must be empty: \\(finals)")
+
+    // 11b: Round 3 counterexample — real prior sentence ending with single hotword + trailing single hotword
+    //      must NOT re-run edge slicing across committed body segments ("我常用 IM.codes。IM.codes").
+    var emittedKeep: [[String: Any]] = []
+    let doneKeep = DispatchSemaphore(value: 0)
+    let passLockKeep = NSLock()
+    var callKeep = 0
+    let keepEngine = QwenSegmentedDecodeEngine(
+        initialStrideSamples: 8_000,
+        strideSamples: 8_000,
+        maxSegmentSamples: 16_000,
+        rollbackTokenCount: 0,
+        expectLanguageHeader: false,
+        hotwordTerms: ["IM.codes"],
+        decodeFn: { _, _, checkCancel in
+            try checkCancel()
+            passLockKeep.lock()
+            callKeep += 1
+            let idx = callKeep
+            passLockKeep.unlock()
+            if idx == 1 { return QwenSegmentedDecodeResult(text: "我常用 IM.codes。", tokens: [101]) }
+            return QwenSegmentedDecodeResult(text: "IM.codes", tokens: [102])
+        },
+        rollbackPrefixFn: { tokens, _, _ in tokens },
+        emitJsonFn: { payload in emittedKeep.append(payload) },
+        onLoopFinishedFn: { doneKeep.signal() }
+    )
+    keepEngine.preload([Float](repeating: 0.2, count: 24_000))
+    DispatchQueue.global(qos: .userInitiated).async { keepEngine.runLoop() }
+    keepEngine.requestStop(abort: false, producerAlsoFinished: true)
+    check(doneKeep.wait(timeout: .now() + 5) == .success, "case 11b done")
+    let keepFinals = emittedKeep.filter { ($0["isFinal"] as? Bool) == true }
+    check(keepFinals.count == 1 && (keepFinals[0]["text"] as? String) == "我常用 IM.codes。IM.codes", "case 11b preserved tail hotword mismatch: \\(keepFinals)")
 }
 print("MAC_SEGMENTED_DECODE:PASS")
 `);
   await runNativeOrThrow(swiftCompiler!, ['-swift-version', '5', swiftFile, '-o', binFile], { timeout: 120000 });
   expect((await runNativeOrThrow(binFile, [], { timeout: 60000 })).trim()).toBe('MAC_SEGMENTED_DECODE:PASS');
-}, 180_000);
+
+  // 3. Compile & execute the C++20 ONNX streaming pipeline tests (apps/pc-app/native/onnx-qwen3-asr + win/segmented-pipeline.test.cpp)
+  const onnxCoreDir = fileURLToPath(new URL('../../apps/pc-app/native/onnx-qwen3-asr', import.meta.url));
+  const commonIncDir = fileURLToPath(new URL('../../apps/pc-app/native/common', import.meta.url));
+  const pipelineHpp = await readFile(join(onnxCoreDir, 'streaming_pipeline.hpp'), 'utf8');
+  const winTestPath = fileURLToPath(new URL('../../apps/pc-app/native/win/segmented-pipeline.test.cpp', import.meta.url));
+  expect(pipelineHpp).not.toContain('max_final_redecode_samples');
+  expect(pipelineHpp).not.toContain('full_utterance_samples_');
+  expect(pipelineHpp).toContain('final_max_new_tokens{384}');
+  const clangPp = process.env.CXX || (existsSync('/usr/bin/clang++') ? '/usr/bin/clang++' : undefined);
+  if (clangPp) {
+    const coreBasenames = [
+      'mel_features',
+      'qwen3_tokenizer',
+      'text_guards',
+      'qwen3_onnx_engine',
+      'ort_ep_dml',
+      'streaming_pipeline',
+    ];
+    const coreCpps = coreBasenames.map((f) => join(onnxCoreDir, `${f}.cpp`));
+    const coreObjs = coreBasenames.map((f) => join(root, `${f}.o`));
+
+    const darwinCompileFlags = process.platform === 'darwin' ? ['-DIMCODES_USE_COREFOUNDATION=1'] : [];
+    const darwinFlags = process.platform === 'darwin' ? ['-DIMCODES_USE_COREFOUNDATION=1', '-framework', 'CoreFoundation'] : [];
+
+    await runNativeOrThrow(clangPp, [
+      '-std=c++20',
+      '-Wall',
+      '-Wextra',
+      ...darwinCompileFlags,
+      `-I${commonIncDir}`,
+      `-I${onnxCoreDir}`,
+      '-c',
+      ...coreCpps,
+    ], { cwd: root, timeout: 180000 });
+
+    const onnxTestBin = join(root, 'qwen3-onnx-tests');
+    await runNativeOrThrow(clangPp, [
+      '-std=c++20',
+      '-Wall',
+      '-Wextra',
+      ...darwinFlags,
+      `-I${onnxCoreDir}`,
+      join(onnxCoreDir, 'tests', 'qwen3_onnx_tests.cpp'),
+      ...coreObjs,
+      '-o',
+      onnxTestBin,
+    ], { timeout: 180000 });
+    expect((await runNativeOrThrow(onnxTestBin, [], { timeout: 60000 })).trim()).toContain('passed');
+
+    const cppBin = join(root, 'win-segmented-pipeline-full');
+    await runNativeOrThrow(clangPp, [
+      '-std=c++20',
+      '-Wall',
+      '-Wextra',
+      ...darwinFlags,
+      `-I${commonIncDir}`,
+      `-I${onnxCoreDir}`,
+      winTestPath,
+      ...coreObjs,
+      '-o',
+      cppBin,
+    ], { timeout: 180000 });
+    expect((await runNativeOrThrow(cppBin, [], { timeout: 60000 })).trim()).toBe('win speech pipeline tests passed');
+  }
+}, 300_000);
+
+it.runIf(process.platform === 'darwin' && existsSync('/usr/bin/swift'))(
+  'excludes ios-models from SwiftPM Bundle.module even when model.safetensors is present on disk',
+  async () => {
+    const pluginDir = fileURLToPath(new URL('../../web/plugins/streaming-speech', import.meta.url));
+    const dumpRaw = await runNativeOrThrow('/usr/bin/swift', ['package', '--package-path', pluginDir, 'dump-package'], {
+      timeout: 30000,
+    });
+    const dump = JSON.parse(dumpRaw) as {
+      targets: Array<{ name: string; exclude: string[]; resources: Array<{ path: string; rule: Record<string, unknown> }> }>;
+    };
+    const pluginTarget = dump.targets.find((t) => t.name === 'StreamingSpeechPlugin');
+    expect(pluginTarget).toBeDefined();
+    expect(pluginTarget!.exclude).toContain('ios-models');
+    expect(pluginTarget!.resources).toEqual([{ path: 'ios/Resources', rule: { copy: {} } }]);
+
+    await setup();
+    const pkgDir = join(root, 'ImcodesStreamingSpeech');
+    await mkdir(join(pkgDir, 'ios/Sources/StreamingSpeechPlugin'), { recursive: true });
+    await mkdir(join(pkgDir, 'ios/Sources/ProbeMain'), { recursive: true });
+    await mkdir(join(pkgDir, 'ios-models'), { recursive: true });
+    await cp(join(pluginDir, 'ios/Resources'), join(pkgDir, 'ios/Resources'), { recursive: true });
+
+    // Place mock 708 MB weight placeholder & config on disk inside ios-models/
+    await writeFile(join(pkgDir, 'ios-models/model.safetensors'), Buffer.from('FAKE_SAFETENSORS_WEIGHTS'));
+    await writeFile(join(pkgDir, 'ios-models/config.json'), '{}');
+
+    const excludedList = pluginTarget!.exclude
+      .filter((entry) => ['android', 'models', 'ios-models', 'package.json', 'README.md'].includes(entry))
+      .map((entry) => `"${entry}"`)
+      .join(', ');
+    await writeFile(
+      join(pkgDir, 'Package.swift'),
+      `// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "ImcodesStreamingSpeech",
+    platforms: [.macOS(.v14)],
+    products: [.library(name: "StreamingSpeechPlugin", targets: ["StreamingSpeechPlugin"])],
+    targets: [
+        .target(
+            name: "StreamingSpeechPlugin",
+            path: ".",
+            exclude: [${excludedList}, "ios/Sources/ProbeMain"],
+            sources: ["ios/Sources/StreamingSpeechPlugin"],
+            resources: [.copy("ios/Resources")]
+        ),
+        .executableTarget(
+            name: "ProbeMain",
+            dependencies: ["StreamingSpeechPlugin"],
+            path: "ios/Sources/ProbeMain"
+        )
+    ]
+)
+`,
+    );
+    await writeFile(
+      join(pkgDir, 'ios/Sources/StreamingSpeechPlugin/BundleProbe.swift'),
+      `import Foundation
+
+public enum StreamingSpeechBundleProbe {
+    public static func inspect() -> [String] {
+        guard let url = Bundle.module.resourceURL else { return [] }
+        let items = (try? FileManager.default.subpathsOfDirectory(atPath: url.path)) ?? []
+        return items.sorted()
+    }
+}
+`,
+    );
+    await writeFile(
+      join(pkgDir, 'ios/Sources/ProbeMain/main.swift'),
+      `import Foundation
+import StreamingSpeechPlugin
+
+let entries = StreamingSpeechBundleProbe.inspect()
+guard !entries.isEmpty else {
+    fputs("Bundle.module.resourceURL missing or empty\\n", stderr)
+    exit(1)
+}
+for entry in entries {
+    print(entry)
+}
+`,
+    );
+
+    const probeOut = await runNativeOrThrow('/usr/bin/swift', ['run', '--package-path', pkgDir, 'ProbeMain'], {
+      timeout: 60000,
+    });
+    const entries = probeOut
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const leafNames = entries.map((e) => e.replace(/^Resources\//, '')).sort();
+    expect(leafNames).toEqual(['LICENSE.mlx-swift.txt', 'LICENSE.speech-swift.txt', 'NOTICE.txt']);
+    expect(entries.some((e) => e.includes('ios-models') || e.includes('model.safetensors'))).toBe(false);
+
+    const bundleMatches = (await readdir(join(pkgDir, '.build'), { recursive: true })).filter((p) =>
+      p.endsWith('ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle'),
+    );
+    expect(bundleMatches.length).toBeGreaterThanOrEqual(1);
+    for (const relBundle of bundleMatches) {
+      const bundleDir = join(pkgDir, '.build', relBundle);
+      const bundleContents = await readdir(bundleDir, { recursive: true });
+      expect(bundleContents.some((e) => e.includes('model.safetensors') || e.includes('ios-models'))).toBe(false);
+      let bundleBytes = 0;
+      for (const rel of bundleContents) {
+        const st = await stat(join(bundleDir, rel));
+        if (st.isFile()) bundleBytes += st.size;
+      }
+      expect(bundleBytes).toBeGreaterThan(0);
+      expect(bundleBytes).toBeLessThan(50_000);
+    }
+  },
+  90_000,
+);
+
+it('verifies mobile-speech workflow App.app gate allows large non-model artifacts while rejecting leaked weights', async () => {
+  const workflowRaw = await readFile(new URL('../../.github/workflows/mobile-speech.yml', import.meta.url), 'utf8');
+  const stepMatch = workflowRaw.match(/- name: Verify iOS app bundle excludes speech weights\s+run:\s*\|\r?\n([\s\S]*)$/);
+  expect(stepMatch).not.toBeNull();
+  const gateScript = stepMatch![1]
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^ {10}/, ''))
+    .join('\n');
+
+  await setup();
+  const pluginResourcesDir = fileURLToPath(new URL('../../web/plugins/streaming-speech/ios/Resources', import.meta.url));
+
+  const createFixtureApp = async (name: string) => {
+    const appDir = join(root, name, 'App.app');
+    const bundleDir = join(appDir, 'ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle');
+    await mkdir(bundleDir, { recursive: true });
+    await cp(pluginResourcesDir, bundleDir, { recursive: true });
+    await writeFile(join(appDir, 'App'), 'macho-stub');
+    return { appDir, bundleDir };
+  };
+
+  const runGate = async (appDir: string) => {
+    try {
+      const res = await execFileAsync('bash', ['-c', gateScript], {
+        env: { ...process.env, APP_PATH: appDir },
+        timeout: 15_000,
+      });
+      return { code: 0, stdout: res.stdout, stderr: res.stderr };
+    } catch (err: any) {
+      return { code: typeof err?.code === 'number' ? err.code : 1, stdout: String(err?.stdout ?? ''), stderr: String(err?.stderr ?? '') };
+    }
+  };
+
+  // 1. Clean App.app passes
+  const cleanApp = await createFixtureApp('clean');
+  const cleanRes = await runGate(cleanApp.appDir);
+  expect(cleanRes.code).toBe(0);
+
+  // 2. Clean App.app + >50 MiB non-model artifact (52,428,801-byte App.debug.dylib) passes
+  const largeDylibApp = await createFixtureApp('large-dylib');
+  const dylibHandle = await open(join(largeDylibApp.appDir, 'App.debug.dylib'), 'w');
+  try {
+    await dylibHandle.truncate(52_428_801);
+  } finally {
+    await dylibHandle.close();
+  }
+  const dylibRes = await runGate(largeDylibApp.appDir);
+  expect(dylibRes.code).toBe(0);
+
+  // 3. App.app containing leaked model.safetensors fails
+  const leakedApp = await createFixtureApp('leaked-weight');
+  await writeFile(join(leakedApp.bundleDir, 'model.safetensors'), 'leaked-weights');
+  const leakedRes = await runGate(leakedApp.appDir);
+  expect(leakedRes.code).not.toBe(0);
+  expect(leakedRes.stdout + leakedRes.stderr).toContain('model.safetensors');
+
+  // 4. App.app containing oversized (>= 1 MB) unnamed file inside plugin bundle fails
+  const oversizedBundleApp = await createFixtureApp('oversized-bundle');
+  await writeFile(join(oversizedBundleApp.bundleDir, 'weights.bin'), Buffer.alloc(2 * 1024 * 1024));
+  const oversizedRes = await runGate(oversizedBundleApp.appDir);
+  expect(oversizedRes.code).not.toBe(0);
+
+  // 5. App.app containing >50 MiB speech-named weight candidate outside plugin bundle fails
+  const largeSpeechCandidateApp = await createFixtureApp('large-speech-candidate');
+  const speechBlobHandle = await open(join(largeSpeechCandidateApp.appDir, 'qwen3-custom.bin'), 'w');
+  try {
+    await speechBlobHandle.truncate(52_428_801);
+  } finally {
+    await speechBlobHandle.close();
+  }
+  const speechCandidateRes = await runGate(largeSpeechCandidateApp.appDir);
+  expect(speechCandidateRes.code).not.toBe(0);
+  expect(speechCandidateRes.stdout + speechCandidateRes.stderr).toContain('qwen3-custom.bin');
+});

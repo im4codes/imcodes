@@ -18,6 +18,7 @@
     "dist/",
     "config/",
     "bin/",
+    "LICENSE",
     "COMMERCIAL-LICENSE.md",
     "THIRD_PARTY_NOTICES.md"
   ],
@@ -62,15 +63,16 @@
     "check:node-exe-deps": "node scripts/check-node-exe-deps.mjs"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^2.9.1",
+    "@agentclientprotocol/sdk": "^2.12.0",
     "@anthropic-ai/claude-agent-sdk": "^0.3.330",
     "@anthropic-ai/sdk": "^0.104.2",
     "@anthropic-ai/tokenizer": "^0.0.4",
-    "@github/copilot-sdk": "^1.0.34",
     "@huggingface/transformers": "^4.3.2",
+    "@microsoft/copilot-sdk": "^2.0.4",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@muse-code/sdk": "^1.4.25",
     "@opencode-ai/sdk": "^1.19.6",
+    "@opencode/sdk": "^2.4.2",
     "add-mcp": "2.4.1",
     "commander": "^12.1.0",
     "croner": "^10.0.1",
@@ -83,7 +85,7 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "@qoder-ai/qoder-agent-sdk": "1.0.60",
+    "@qoder-ai/qoder-agent-sdk": "1.0.61",
     "@types/node": "^24.19.1",
     "@types/ws": "^8.18.2",
     "@typescript-eslint/eslint-plugin": "^8.71.1",
@@ -109,13 +111,16 @@
     "node-pty": "^1.1.0"
   },
   "overrides": {
-    "onnxruntime-node": "1.20.1"
+    "onnxruntime-node": "1.20.1",
+    "@opencode/core": {
+      "@anthropic-ai/claude-agent-sdk": "$@anthropic-ai/claude-agent-sdk"
+    }
   },
   "bundleDependencies": [
     "@huggingface/transformers"
   ],
   "peerDependencies": {
-    "@qoder-ai/qoder-agent-sdk": "1.0.60"
+    "@qoder-ai/qoder-agent-sdk": "1.0.61"
   },
   "peerDependenciesMeta": {
     "@qoder-ai/qoder-agent-sdk": {

@@ -22,8 +22,9 @@ import { DesktopWindowMaximizeButton } from './DesktopWindowMaximizeButton.js';
 import { DaemonRemoteDesktopControl } from './DaemonRemoteDesktopControl.js';
 import type { MachineListItem } from '../api/machines.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
+import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitch.js';
 import { useTerminalRawHold } from '../hooks/useTerminalRawHold.js';
-import { findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
+import { findPendingAsyncQuestions, findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
 import { getLatestTransportActivityDetail } from '../transport-activity-status.js';
 import { useSwipeBack } from '../hooks/useSwipeBack.js';
@@ -33,6 +34,8 @@ import { useSharedGitChangesCount } from '../git-status-store.js';
 import type { WsClient } from '../ws-client.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import type { TerminalDiff, SessionInfo } from '../types.js';
+import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
+import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
 import { isShareScopedState, type SharedStateSummary } from '../tab-sharing-ui.js';
 import type { SubSession } from '../hooks/useSubSessions.js';
 import { extractLatestUsage } from '../usage-data.js';
@@ -64,6 +67,7 @@ import { DEFAULT_SUBSESSION_ACCENT_COLOR } from '../subsession-accent-colors.js'
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
 import type { SessionSettingsOpenIntent } from '../session-settings-open-intent.js';
 import { usePendingTaskQuote, type PendingTaskQuotePayload } from '../hooks/usePendingTaskQuote.js';
+import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
 import { useStableCallback } from '../hooks/useStableCallback.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { RESIZE_DIRS, resizeHandleClass, resizeHandleHoverEvents, type ResizeDir } from './window-resize.js';
@@ -93,7 +97,7 @@ interface Props {
   /** Report the trailing pending ask.question (or null) for dialog re-surface. */
   onPendingQuestion?: (sessionName: string, q: TrailingAskQuestion | null) => void;
   /** Submit an inline timeline answer for a trailing ask.question event. */
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   /** Notify parent when this sub-session window switches between chat and terminal mode. */
   onViewModeChange?: (sessionName: string, viewMode: 'chat' | 'terminal') => void;
   idleFlashToken?: number;
@@ -114,6 +118,15 @@ interface Props {
   onShareSession?: (session: SessionInfo, subSessionId?: string | null) => void;
   onViewRepo?: () => void;
   onTransportConfigSaved?: (transportConfig: Record<string, unknown> | null) => void;
+  onSessionSaved?: (fields: { type?: string; requestedModel?: string | null; activeModel?: string | null; modelDisplay?: string | null; ccPreset?: string | null }) => void;
+  getLatestSession?: () => SessionSwitchComparable | null | undefined;
+  onSessionSwitchCommit?: (
+    sessionName: string,
+    baseline: SessionSwitchBaseline | null,
+    applied: AppliedSessionRestartState | null,
+  ) => void;
+  /** Open the standalone CC Preset manager dialog (undefined for restricted shared actors). */
+  onOpenCcPresetManager?: () => void;
   onLiveSessionStateChange?: (state: SubSession['state']) => void;
   /** Open a file preview in the shared floating preview host. */
   onPreviewFile?: (request: FileBrowserPreviewRequest) => void;
@@ -142,7 +155,7 @@ interface Props {
   /** Optional: register this sub-session's composer `.controls-input` element with app.tsx. */
   onInputRef?: (el: HTMLDivElement | null) => void;
   /** Optional: register this sub-session's chat scroll-to-bottom callback with app.tsx. */
-  onChatScrollFn?: (fn: () => void) => void;
+  onChatScrollFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void;
   /** Optional: called to pin this sub-session to the sidebar. Passes current viewMode. */
   onPin?: (viewMode: 'terminal' | 'chat') => void;
   sessions?: SessionInfo[];
@@ -182,6 +195,12 @@ interface Props {
   remoteDesktopCanSetUp?: boolean;
   /** Allow opening DocShare controls from embedded FileBrowser instances (false for shared-in callers). */
   canManageFileShares?: boolean;
+  /** Explicit account scope for capability cache isolation (omitted = unauthenticated/unscoped). */
+  accountScope?: string;
+  /** Pass down task navigation overlay collapse intent to target session panel. */
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
+  /** Notified when target session panel consumes pending collapse intent. */
+  onPendingCollapseConsumed?: (nonce?: number) => void;
 }
 
 type ViewMode = 'terminal' | 'chat';
@@ -198,8 +217,8 @@ const IDLE_HISTORY_STATUS = {
 } as const;
 
 const LOCAL_KEY = (id: string) => `rcc_subsession_${id}`;
-const DEFAULT_W = 620;
-const DEFAULT_H = 620;
+const DEFAULT_W = 1120;
+const DEFAULT_H = 860;
 const MIN_W = 600;
 const MIN_H = 400;
 // Mobile sub-session windows should only clear the bottom sub-session
@@ -285,11 +304,14 @@ function clampMaximizedGeom(bounds: WorkspaceBounds): WindowGeometry {
 }
 
 function loadLocal(id: string): { geom: WindowGeometry; viewMode: ViewMode } {
+  const bounds = currentDesktopBounds();
+  const defaultW = Math.min(DEFAULT_W, Math.max(MIN_W, bounds.w));
+  const defaultH = Math.min(DEFAULT_H, Math.max(MIN_H, bounds.h));
   const fallback = {
-    x: Math.max(0, (window.innerWidth - DEFAULT_W) / 2),
-    y: Math.max(0, (window.innerHeight - DEFAULT_H) / 2 - 80),
-    w: DEFAULT_W,
-    h: DEFAULT_H,
+    x: bounds.x + Math.max(0, Math.round((bounds.w - defaultW) / 2)),
+    y: bounds.y + Math.max(0, Math.round((bounds.h - defaultH) / 2)),
+    w: defaultW,
+    h: defaultH,
   };
   try {
     const raw = localStorage.getItem(LOCAL_KEY(id));
@@ -314,7 +336,7 @@ function saveLocal(id: string, geom: WindowGeometry, viewMode: ViewMode) {
 }
 
 export function SubSessionWindow({
-  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onViewRepo, onTransportConfigSaved, onLiveSessionStateChange, onPreviewFile, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true,
+  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
 }: Props) {
   recordPerfRender(visible ? 'SubSessionWindow:visible' : 'SubSessionWindow:hidden');
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(sharedState);
@@ -368,6 +390,7 @@ export function SubSessionWindow({
   useEffect(() => {
     if (!active || !onPendingQuestion) return;
     onPendingQuestion(sub.sessionName, findTrailingAskQuestion(events));
+    for (const question of findPendingAsyncQuestions(events)) onPendingQuestion(sub.sessionName, question);
   }, [active, onPendingQuestion, sub.sessionName, events]);
   const historyStatus = timelineHistoryStatus ?? IDLE_HISTORY_STATUS;
   const quickData = useQuickData();
@@ -568,11 +591,11 @@ export function SubSessionWindow({
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
   const termScrollRef = useRef<(() => void) | null>(null);
-  const chatScrollRef = useRef<(() => void) | null>(null);
+  const chatScrollRef = useRef<((opts?: { passive?: boolean }) => boolean | void) | null>(null);
   const onChatScrollFnRef = useRef(onChatScrollFn);
   onChatScrollFnRef.current = onChatScrollFn;
   const onTermScrollBottomFn = useCallback((fn: () => void) => { termScrollRef.current = fn; }, []);
-  const onChatScrollBottomFn = useCallback((fn: () => void) => {
+  const onChatScrollBottomFn = useCallback((fn: (opts?: { passive?: boolean }) => boolean | void) => {
     chatScrollRef.current = fn;
     onChatScrollFnRef.current?.(fn);
   }, []);
@@ -590,59 +613,61 @@ export function SubSessionWindow({
     }
     if (typeof requestAnimationFrame === 'function') {
       const id = requestAnimationFrame(() => {
-        chatScrollRef.current?.();
+        chatScrollRef.current?.({ passive: true });
       });
       return () => cancelAnimationFrame(id);
     }
     return undefined;
   }, [visible, active, viewMode]);
 
+  const effectiveSub = usePendingDaemonModelSwitch(sub, events);
+
   // SessionInfo shape for SessionControls — read metadata from sub-session object directly
   const sessionInfo: SessionInfo = {
-    name: sub.sessionName,
-    project: sub.label ?? sub.type,
+    name: effectiveSub.sessionName,
+    project: effectiveSub.label ?? effectiveSub.type,
     role: 'w1',
-    agentType: sub.type,
+    agentType: effectiveSub.type,
     state:
-      sub.state === 'queued'
+      effectiveSub.state === 'queued'
         ? 'queued'
-        : sub.state === 'running'
+        : effectiveSub.state === 'running'
           ? 'running'
-        : sub.state === 'stopped'
+        : effectiveSub.state === 'stopped'
           ? 'stopped'
-          : sub.state === 'stopping'
+          : effectiveSub.state === 'stopping'
             ? 'stopping'
-            : sub.state === 'error'
+            : effectiveSub.state === 'error'
               ? 'error'
               : 'idle',
-    projectDir: sub.cwd ?? undefined,
-    ccPreset: sub.ccPresetId ?? undefined,
-    qwenModel: sub.qwenModel ?? undefined,
-    qwenAuthType: sub.qwenAuthType ?? undefined,
-    qwenAvailableModels: sub.qwenAvailableModels ?? undefined,
-    codexAvailableModels: sub.codexAvailableModels ?? undefined,
-    requestedModel: sub.requestedModel ?? undefined,
-    activeModel: sub.activeModel ?? undefined,
-    modelDisplay: sub.modelDisplay ?? undefined,
-    planLabel: sub.planLabel ?? undefined,
-    quotaLabel: sub.quotaLabel ?? undefined,
-    quotaUsageLabel: sub.quotaUsageLabel ?? undefined,
-    quotaMeta: sub.quotaMeta ?? undefined,
-    codexCreditsBalance: sub.codexCreditsBalance ?? undefined,
-    codexCreditsUnlimited: sub.codexCreditsUnlimited ?? undefined,
-    effort: sub.effort ?? undefined,
+    projectDir: effectiveSub.cwd ?? undefined,
+    ccPreset: effectiveSub.ccPresetId ?? undefined,
+    qwenModel: effectiveSub.qwenModel ?? undefined,
+    qwenAuthType: effectiveSub.qwenAuthType ?? undefined,
+    qwenAvailableModels: effectiveSub.qwenAvailableModels ?? undefined,
+    codexAvailableModels: effectiveSub.codexAvailableModels ?? undefined,
+    requestedModel: effectiveSub.requestedModel ?? undefined,
+    activeModel: effectiveSub.activeModel ?? undefined,
+    modelDisplay: effectiveSub.modelDisplay ?? undefined,
+    planLabel: effectiveSub.planLabel ?? undefined,
+    quotaLabel: effectiveSub.quotaLabel ?? undefined,
+    quotaUsageLabel: effectiveSub.quotaUsageLabel ?? undefined,
+    quotaMeta: effectiveSub.quotaMeta ?? undefined,
+    codexCreditsBalance: effectiveSub.codexCreditsBalance ?? undefined,
+    codexCreditsUnlimited: effectiveSub.codexCreditsUnlimited ?? undefined,
+    effort: effectiveSub.effort ?? undefined,
     runtimeType: effectiveRuntimeType,
-    sessionInstanceId: sub.sessionInstanceId ?? undefined,
-    runtimeEpoch: sub.runtimeEpoch ?? undefined,
-    providerId: sub.providerId ?? undefined,
-    transportConfig: sub.transportConfig ?? undefined,
-    supervisionMode: sub.supervisionMode ?? undefined,
-    supervisionHeartbeat: sub.supervisionHeartbeat ?? undefined,
-    transportPendingMessages: sub.transportPendingMessages ?? undefined,
-    transportPendingMessageEntries: sub.transportPendingMessageEntries ?? undefined,
-    transportPendingMessageVersion: sub.transportPendingMessageVersion ?? undefined,
+    sessionInstanceId: effectiveSub.sessionInstanceId ?? undefined,
+    runtimeEpoch: effectiveSub.runtimeEpoch ?? undefined,
+    providerId: effectiveSub.providerId ?? undefined,
+    transportConfig: effectiveSub.transportConfig ?? undefined,
+    supervisionMode: effectiveSub.supervisionMode ?? undefined,
+    supervisionHeartbeat: effectiveSub.supervisionHeartbeat ?? undefined,
+    transportPendingMessages: effectiveSub.transportPendingMessages ?? undefined,
+    transportPendingMessageEntries: effectiveSub.transportPendingMessageEntries ?? undefined,
+    transportPendingMessageVersion: effectiveSub.transportPendingMessageVersion ?? undefined,
     sharedState,
-    incognito: sub.incognito,
+    incognito: effectiveSub.incognito,
   };
   // Keep the controls' working sweep on the same reconciled live state as the
   // footer. Transport sub-session metadata can lag the authoritative timeline
@@ -923,18 +948,22 @@ export function SubSessionWindow({
   }, [focusInactiveDesktopWindow, onClose, restoreBeforeClosing]);
 
   // Usage tracking
-  const lastUsage = useMemo(() => extractLatestUsage(events), [events]);
+  const matchingUsageEvents = useMemo(
+    () => events.filter((e) => e.type === 'usage.update' && doesTimelineEventMatchSessionInstance(e, effectiveSub)),
+    [effectiveSub, events],
+  );
+  const lastUsage = useMemo(() => extractLatestUsage(matchingUsageEvents), [matchingUsageEvents]);
 
   // Model may appear in any usage.update event — not only ones with inputTokens
   const detectedModel = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (events[i].type === 'usage.update' && events[i].payload.model) {
-        return String(events[i].payload.model);
+    for (let i = matchingUsageEvents.length - 1; i >= 0; i--) {
+      if (matchingUsageEvents[i].payload.model) {
+        return String(matchingUsageEvents[i].payload.model);
       }
     }
     return undefined;
-  }, [events]);
-  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(sub, detectedModel, detectedModelHint, lastUsage?.model);
+  }, [matchingUsageEvents]);
+  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSub, detectedModel, detectedModelHint, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? detectedModelHint ?? legacyCodexModel ?? undefined;
 
   const lastCostEvent = useMemo(() => {
@@ -1187,6 +1216,7 @@ export function SubSessionWindow({
             ws={ws}
             serverId={serverId ?? null}
             daemonOnline={daemonOnline ?? false}
+            accountScope={accountScope}
             onOpen={(machine) => onOpenRemoteDesktop?.(machine)}
             canSetUp={remoteDesktopCanSetUp}
           />
@@ -1247,19 +1277,26 @@ export function SubSessionWindow({
       {/* Content */}
       <div class="subsession-content">
         <div style={{ display: viewMode === 'terminal' ? 'flex' : 'none', flex: 1, overflow: 'hidden' }}>
-          {visible && <TerminalView
-              sessionName={sub.sessionName}
-              ws={ws}
-              connected={connected}
-              active={(isShell || active) && viewMode === 'terminal'}
-              autoFocus={active && viewMode === 'terminal'}
-              onDiff={(apply) => onDiff(sub.sessionName, apply)}
-              onHistory={(apply) => onHistory(sub.sessionName, apply)}
-              onFitFn={(fn) => { termFitFnRef.current = fn; }}
-              onScrollBottomFn={onTermScrollBottomFn}
-              mobileInput={isShell}
-              onRestart={onRestart}
-            />}
+          {visible && (() => {
+            const isShareScoped = !!sharedState && sharedState.outgoing !== true;
+            const terminalReadOnly = isShareScoped && sharedState?.effectiveRole !== 'participant';
+            return (
+              <TerminalView
+                sessionName={sub.sessionName}
+                ws={ws}
+                connected={connected}
+                active={(isShell || active) && viewMode === 'terminal'}
+                autoFocus={active && viewMode === 'terminal'}
+                onDiff={(apply) => onDiff(sub.sessionName, apply)}
+                onHistory={(apply) => onHistory(sub.sessionName, apply)}
+                onFitFn={(fn) => { termFitFnRef.current = fn; }}
+                onScrollBottomFn={onTermScrollBottomFn}
+                mobileInput={isShell && !terminalReadOnly}
+                readOnly={terminalReadOnly}
+                onRestart={onRestart}
+              />
+            );
+          })()}
         </div>
         {visible && viewMode === 'chat' && (
           <ChatView
@@ -1285,6 +1322,7 @@ export function SubSessionWindow({
             onRemoteDesktopClick={onRemoteDesktopClick ? stableOnRemoteDesktopClick : undefined}
             serverId={serverId}
             scopeTaskPairs={showTaskPairPanel}
+            hideTaskPairPanel={!showTaskPairPanel}
             taskPairPanelVisitKey={taskPairPanelVisitKey}
             canManageFileShares={effectiveCanManageFileShares}
             onQuote={addQuote}
@@ -1292,6 +1330,8 @@ export function SubSessionWindow({
             onResendFailed={handleResendFailed}
             onAskAnswer={onAskAnswer}
             messagePinsEnabled
+            pendingCollapseOverlay={pendingCollapseOverlay}
+            onPendingCollapseConsumed={onPendingCollapseConsumed}
           />
         )}
       </div>
@@ -1392,6 +1432,10 @@ export function SubSessionWindow({
         hideWorkflowControls
         canManageFileShares={effectiveCanManageFileShares}
         onTransportConfigSaved={onTransportConfigSaved}
+        onSessionSaved={onSessionSaved}
+        getLatestSession={getLatestSession}
+        onSessionSwitchCommit={onSessionSwitchCommit}
+        onOpenCcPresetManager={onOpenCcPresetManager}
         sessionDisplayName={sub.label ? formatLabel(sub.label) : agentTag}
         activeThinking={!!activeThinkingTs}
         activeTransportTurn={activeTimelineTurn}

@@ -16,6 +16,7 @@ let lastSuspendStartedAt = 0;
 let lastForegroundResumeAt = 0;
 let listenersInstalled = false;
 const resumeWaiters = new Set<() => void>();
+const nativeResumeListeners = new Set<() => void>();
 
 function createAbortError(): Error {
   const err = new Error('Upload canceled');
@@ -92,9 +93,20 @@ export function notifyUploadAppStateChange(isActive: boolean): void {
   ensureLifecycleListeners();
   if (isActive) {
     onPotentialResume();
+    if (!isUploadEnvironmentSuspended()) {
+      for (const notify of [...nativeResumeListeners]) notify();
+    }
   } else {
     markSuspended();
   }
+}
+
+/** Wakes upload queues that have no transport-level resume waiter yet. */
+export function subscribeToNativeUploadResume(notify: () => void): () => void {
+  nativeResumeListeners.add(notify);
+  return () => {
+    nativeResumeListeners.delete(notify);
+  };
 }
 
 export function getUploadBackgroundEpoch(): number {
@@ -108,6 +120,7 @@ export function resetUploadLifecycleForTests(): void {
   lastSuspendStartedAt = 0;
   lastForegroundResumeAt = 0;
   resumeWaiters.clear();
+  nativeResumeListeners.clear();
   listenersInstalled = false;
   ensureLifecycleListeners();
 }

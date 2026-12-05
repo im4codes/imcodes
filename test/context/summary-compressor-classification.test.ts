@@ -6,7 +6,7 @@ const { classifyCompressionError } = __testing__;
 /**
  * Regression: missing-agent-CLI errors must classify as PERMANENT (not retryable).
  *
- * Real-world hit: 213 (`user@10.20.30.213`) ran imcodes daemon configured with
+ * Real-world hit: node-213 ran imcodes daemon configured with
  * `claude-code-sdk` as the primary compression backend, but had no `claude` CLI
  * installed. The Anthropic Claude Agent SDK threw
  *   "Claude Code native binary not found at claude. Please ensure Claude Code

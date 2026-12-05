@@ -10,6 +10,7 @@ declare const __WEB_BUILD_ID__: string;
 declare const __PUSH_REGION__: 'china' | 'global';
 declare const __PUSH_FCM__: boolean;
 declare const __LOCALE_DEFAULT_SERVERS__: ReadonlyArray<{ url: string; locales: string[]; label?: string }> | undefined;
+declare const __IMCODES_EDITION__: 'public' | 'enterprise';
 
 // Vite ?url suffix — returns the asset URL as a string
 declare module '*?url' {

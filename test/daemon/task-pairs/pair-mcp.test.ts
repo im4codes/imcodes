@@ -1307,4 +1307,546 @@ describe('pair MCP projections', () => {
     }
   });
 
+  it('prevents cross-round default idempotency collisions for pair_verdict, pair_next_round, and pair_reassign while preserving same-round and explicit retries', async () => {
+    const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    const altExec = 'deck_sub_pair_mcp_exec_alt';
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    setTaskPairDeliveryDepsForTests({ send: async () => {} });
+    upsertSession(session(BRAIN, 'brain'));
+    upsertSession(session(EXEC, 'w1'));
+    upsertSession(session(AUD, 'w2'));
+    upsertSession(session(altExec, 'w3'));
+    const sessions = () => [session(BRAIN, 'brain'), session(EXEC, 'w1'), session(AUD, 'w2'), session(altExec, 'w3')];
+    const brainHandlers = createMemoryMcpToolHandlers(caller, { sendDeps: { listSessions: sessions } });
+    const auditorHandlers = createMemoryMcpToolHandlers({ ...caller, sessionName: AUD }, { sendDeps: { listSessions: sessions } });
+
+    try {
+      // 1. Worktree pair: same-round REWORK retry is idempotent, then next-round REWORK with identical counts/omitted idempotencyKey advances cleanly.
+      const taskId = 'tsk_verdict_cross_round';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(taskId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-verdict', head: 'aaaa111', base: '0000111', at: 10 },
+      });
+
+      const r1Rework = await auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId, verdict: 'REWORK', blocking: 'P0', p0: 1, summary: 'round 1 rework',
+      });
+      expect(r1Rework).toMatchObject({ status: 'ok', state: 'rework', effect: 'verdict', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, taskId)?.state.lastVerdict?.round).toBe(1);
+
+      // Immediate retry in same round (status is now 'rework', not 'in_audit') must hit replay cleanly.
+      const r1Retry = await auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId, verdict: 'REWORK', blocking: 'P0', p0: 1, summary: 'round 1 rework',
+      });
+      expect(r1Retry).toMatchObject({ status: 'ok', state: 'rework', idempotentReplay: true });
+      expect(getTaskPairStore().listEvents(PROJECT, taskId).filter((event) => event.verb === 'REWORK')).toHaveLength(1);
+
+      // Executor opens round 2 with new head; identical REWORK p0=1 without idempotencyKey MUST advance round 2 -> round 3 test as well.
+      const ready2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId, attrs: { worktree: '/tmp/wt-verdict', head: 'bbbb222', base: '0000111' } },
+        source: 'marker',
+        eventId: 'evt-ready-2',
+      });
+      if (ready2.settled) await ready2.settled;
+      expect(getTaskPairStore().getPair(PROJECT, taskId)?.state).toMatchObject({ status: 'in_audit', round: 2 });
+
+      const r2Rework = await auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId, verdict: 'REWORK', blocking: 'P0', p0: 1, summary: 'round 2 rework',
+      });
+      expect(r2Rework).toMatchObject({ status: 'ok', state: 'rework', effect: 'verdict', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, taskId)?.state.lastVerdict?.round).toBe(2);
+
+      // Round 3 READY_FOR_AUDIT + identical REWORK p0=1 without idempotencyKey advances to round 3, then PASS + retry + NEXT_ROUND + retry + Delivery Round 2 PASS.
+      const ready3 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId, attrs: { worktree: '/tmp/wt-verdict', head: 'cccc333', base: '0000111' } },
+        source: 'marker',
+        eventId: 'evt-ready-3',
+      });
+      if (ready3.settled) await ready3.settled;
+
+      const r3Rework = await auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId, verdict: 'REWORK', blocking: 'P0', p0: 1, summary: 'round 3 rework',
+      });
+      expect(r3Rework).toMatchObject({ status: 'ok', state: 'rework', effect: 'verdict', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, taskId)?.state.lastVerdict?.round).toBe(3);
+
+      const ready4 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId, attrs: { worktree: '/tmp/wt-verdict', head: 'dddd444', base: '0000111' } },
+        source: 'marker',
+        eventId: 'evt-ready-4',
+      });
+      if (ready4.settled) await ready4.settled;
+
+      const d1Pass = await auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({ taskId, verdict: 'PASS' });
+      expect(d1Pass).toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict', idempotentReplay: false });
+      const d1PassRetry = await auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({ taskId, verdict: 'PASS' });
+      expect(d1PassRetry).toMatchObject({ status: 'ok', state: 'passed', idempotentReplay: true });
+
+      // pair_next_round without idempotencyKey transitions cleanly AND immediate retry replays idempotently.
+      const next1 = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({ taskId });
+      expect(next1).toMatchObject({ status: 'ok', state: 'working', effect: 'next_round', idempotentReplay: false });
+      const next1Retry = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({ taskId });
+      expect(next1Retry).toMatchObject({ status: 'ok', state: 'working', idempotentReplay: true });
+
+      // Delivery Round 2: READY_FOR_AUDIT -> PASS without idempotencyKey -> pair_next_round without idempotencyKey.
+      const d2Ready = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId, attrs: { worktree: '/tmp/wt-verdict', head: 'eeee555' } },
+        source: 'marker',
+        eventId: 'evt-ready-d2',
+      });
+      if (d2Ready.settled) await d2Ready.settled;
+
+      const d2Pass = await auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({ taskId, verdict: 'PASS' });
+      expect(d2Pass).toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, taskId)?.state).toMatchObject({ passRound: 5, deliveryRound: 2 });
+
+      const next2 = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({ taskId });
+      expect(next2).toMatchObject({ status: 'ok', state: 'working', effect: 'next_round', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, taskId)?.state.deliveryRound).toBe(3);
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId, action: 'done', force: true, idempotencyKey: 'close-cross-1' });
+
+      // 2. workspace=none pair (material has report: true, no head/path): cross-round REWORK, PASS, and NEXT_ROUND retries work cleanly.
+      const noneId = 'tsk_verdict_workspace_none';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(noneId, 'in_audit'),
+        workspaceKind: 'none',
+        round: 1,
+        material: { report: true, at: 10 },
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: noneId, verdict: 'REWORK', blocking: 'P0', p0: 1,
+      })).resolves.toMatchObject({ status: 'ok', state: 'rework', idempotentReplay: false });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: noneId, verdict: 'REWORK', blocking: 'P0', p0: 1,
+      })).resolves.toMatchObject({ status: 'ok', state: 'rework', idempotentReplay: true });
+      const noneReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: noneId, attrs: {} },
+        source: 'marker',
+        eventId: 'evt-none-ready-2',
+      });
+      if (noneReady2.settled) await noneReady2.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: noneId, verdict: 'REWORK', blocking: 'P0', p0: 1,
+      })).resolves.toMatchObject({ status: 'ok', state: 'rework', effect: 'verdict', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, noneId)?.state.lastVerdict?.round).toBe(2);
+
+      const noneReady3 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: noneId, attrs: {} },
+        source: 'marker',
+        eventId: 'evt-none-ready-3',
+      });
+      if (noneReady3.settled) await noneReady3.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({ taskId: noneId, verdict: 'PASS' })).resolves.toMatchObject({
+        status: 'ok', state: 'passed', effect: 'verdict', idempotentReplay: false,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({ taskId: noneId })).resolves.toMatchObject({
+        status: 'ok', state: 'working', effect: 'next_round', idempotentReplay: false,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({ taskId: noneId })).resolves.toMatchObject({
+        status: 'ok', state: 'working', idempotentReplay: true,
+      });
+      const noneReady4 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: noneId, attrs: {} },
+        source: 'marker',
+        eventId: 'evt-none-ready-4',
+      });
+      if (noneReady4.settled) await noneReady4.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({ taskId: noneId, verdict: 'PASS' })).resolves.toMatchObject({
+        status: 'ok', state: 'passed', effect: 'verdict', idempotentReplay: false,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({ taskId: noneId })).resolves.toMatchObject({
+        status: 'ok', state: 'working', effect: 'next_round', idempotentReplay: false,
+      });
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: noneId, action: 'done', force: true, idempotencyKey: 'close-cross-none' });
+
+      // 3. pair_reassign without idempotencyKey replays in the same round, and toggling back across rounds does not collide.
+      const reassignId = 'tsk_reassign_cross_round';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, { ...pair(reassignId, 'working'), round: 1 });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({ taskId: reassignId, executor: altExec })).resolves.toMatchObject({
+        status: 'ok', effect: 'reassigned', idempotentReplay: false,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({ taskId: reassignId, executor: altExec })).resolves.toMatchObject({
+        status: 'ok', idempotentReplay: true,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({ taskId: reassignId, executor: EXEC })).resolves.toMatchObject({
+        status: 'ok', effect: 'reassigned', idempotentReplay: false,
+      });
+      const rReady = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: reassignId, attrs: {} },
+        source: 'marker',
+        eventId: 'evt-reassign-ready',
+      });
+      if (rReady.settled) await rReady.settled;
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({ taskId: reassignId, executor: altExec })).resolves.toMatchObject({
+        status: 'ok', effect: 'reassigned', idempotentReplay: false,
+      });
+      expect(getTaskPairStore().getPair(PROJECT, reassignId)?.state.executor).toBe(altExec);
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: reassignId, action: 'done', force: true, idempotencyKey: 'close-cross-reassign' });
+
+      // 4. Explicit idempotencyKey retains cross-round explicit replay behavior.
+      const explicitId = 'tsk_explicit_key_verdict';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(explicitId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-explicit', head: '1111111', at: 10 },
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: explicitId, verdict: 'REWORK', blocking: 'P0', p0: 1, idempotencyKey: 'fixed-explicit-key',
+      })).resolves.toMatchObject({ status: 'ok', state: 'rework', effect: 'verdict', idempotentReplay: false });
+      const expReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: explicitId, attrs: { worktree: '/tmp/wt-explicit', head: '2222222' } },
+        source: 'marker',
+        eventId: 'evt-explicit-ready-2',
+      });
+      if (expReady2.settled) await expReady2.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: explicitId, verdict: 'REWORK', blocking: 'P0', p0: 1, idempotencyKey: 'fixed-explicit-key',
+      })).resolves.toMatchObject({ status: 'ok', idempotentReplay: true });
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: explicitId, action: 'done', force: true, idempotencyKey: 'close-explicit' });
+
+      // 5. Counterexample (P0 #1): rejected NEXT_ROUND after READY_FOR_AUDIT and rejected PAIR_CLOSE before PASS never consume canonical default keys.
+      const rejectedPoisonId = 'tsk_rejected_poison_guard';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(rejectedPoisonId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-poison', head: '111aaaa', at: 10 },
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: rejectedPoisonId, action: 'done',
+      })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: rejectedPoisonId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: rejectedPoisonId,
+      })).resolves.toMatchObject({ status: 'ok', state: 'working', effect: 'next_round' });
+
+      // Executor opens Delivery Round 2 READY_FOR_AUDIT; a late pair_next_round retry while in_audit is rejected WITHOUT poisoning Delivery Round 2->3.
+      const poisonReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: rejectedPoisonId, attrs: { worktree: '/tmp/wt-poison', head: '222bbbb' } },
+        source: 'marker',
+        eventId: 'evt-poison-ready-2',
+      });
+      if (poisonReady2.settled) await poisonReady2.settled;
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: rejectedPoisonId,
+      })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: rejectedPoisonId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: rejectedPoisonId,
+      })).resolves.toMatchObject({ status: 'ok', state: 'working', effect: 'next_round', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, rejectedPoisonId)?.state.deliveryRound).toBe(3);
+
+      // Same-attrs PAIR_CLOSE after Delivery Round 3 PASS closes cleanly instead of replaying the earlier pre-PASS rejection.
+      const poisonReady3 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: rejectedPoisonId, attrs: { worktree: '/tmp/wt-poison', head: '333cccc' } },
+        source: 'marker',
+        eventId: 'evt-poison-ready-3',
+      });
+      if (poisonReady3.settled) await poisonReady3.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: rejectedPoisonId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: rejectedPoisonId, action: 'done',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', effect: 'status', idempotentReplay: false });
+
+      // 6. Counterexample (P0 #2): pre-upgrade legacy default keys replay within the same round, while never swallowing new rounds or cross-round toggles.
+      const legacyPassId = 'tsk_legacy_pass_upgrade';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyPassId, 'passed'),
+        round: 1,
+        passRound: 1,
+        material: { worktree: '/tmp/wt-legacy-pass', head: 'aaa1111', at: 10 },
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-pass:${PROJECT}:${legacyPassId}:[]`,
+        project: PROJECT,
+        taskId: legacyPassId,
+        writer: AUD,
+        role: 'auditor',
+        verb: 'PASS',
+        attrs: { __round: '1', __head: 'aaa1111' },
+        effect: 'verdict',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'passed',
+        at: 10,
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyPassId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', idempotentReplay: true });
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: legacyPassId, action: 'done', force: true, idempotencyKey: 'close-legacy-pass' });
+
+      const legacyReworkId = 'tsk_legacy_rework_upgrade';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyReworkId, 'rework'),
+        round: 1,
+        material: { worktree: '/tmp/wt-legacy-rw', head: 'aaa1111', at: 10 },
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-rework:${PROJECT}:${legacyReworkId}:[["blocking","P0"],["p0","1"]]`,
+        project: PROJECT,
+        taskId: legacyReworkId,
+        writer: AUD,
+        role: 'auditor',
+        verb: 'REWORK',
+        attrs: { blocking: 'P0', p0: '1', __round: '1', __head: 'aaa1111' },
+        effect: 'verdict',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'rework',
+        at: 10,
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyReworkId, verdict: 'REWORK', blocking: 'P0', p0: 1,
+      })).resolves.toMatchObject({ status: 'ok', state: 'rework', idempotentReplay: true });
+      const legacyRwReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: legacyReworkId, attrs: { worktree: '/tmp/wt-legacy-rw', head: 'bbb2222' } },
+        source: 'marker',
+        eventId: 'evt-legacy-rw-ready-2',
+      });
+      if (legacyRwReady2.settled) await legacyRwReady2.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyReworkId, verdict: 'REWORK', blocking: 'P0', p0: 1,
+      })).resolves.toMatchObject({ status: 'ok', state: 'rework', effect: 'verdict', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, legacyReworkId)?.state.lastVerdict?.round).toBe(2);
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: legacyReworkId, action: 'done', force: true, idempotencyKey: 'close-legacy-rw' });
+
+      const legacyNextId = 'tsk_legacy_next_round_upgrade';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyNextId, 'working'),
+        round: 1,
+        deliveryRound: 2,
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-next_round:${PROJECT}:${legacyNextId}:[]`,
+        project: PROJECT,
+        taskId: legacyNextId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'NEXT_ROUND',
+        attrs: {},
+        effect: 'next_round',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'passed',
+        toStatus: 'working',
+        at: 10,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: legacyNextId,
+      })).resolves.toMatchObject({ status: 'ok', state: 'working', idempotentReplay: true });
+      const legacyNextReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: legacyNextId, attrs: { worktree: '/tmp/wt-legacy-next', head: 'ccc3333' } },
+        source: 'marker',
+        eventId: 'evt-legacy-next-ready-2',
+      });
+      if (legacyNextReady2.settled) await legacyNextReady2.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyNextId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: legacyNextId,
+      })).resolves.toMatchObject({ status: 'ok', state: 'working', effect: 'next_round', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, legacyNextId)?.state.deliveryRound).toBe(3);
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: legacyNextId, action: 'done', force: true, idempotencyKey: 'close-legacy-next' });
+
+      const legacyReassignId = 'tsk_legacy_reassign_upgrade';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyReassignId, 'working'),
+        executor: altExec,
+        round: 1,
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-reassign:${PROJECT}:${legacyReassignId}:[["executor","${altExec}"]]`,
+        project: PROJECT,
+        taskId: legacyReassignId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'REASSIGN',
+        attrs: { executor: altExec },
+        effect: 'reassigned',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'working',
+        toStatus: 'working',
+        at: 10,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({
+        taskId: legacyReassignId, executor: altExec,
+      })).resolves.toMatchObject({ status: 'ok', idempotentReplay: true });
+      expect(getTaskPairStore().listEvents(PROJECT, legacyReassignId).filter((event) => event.verb === 'REASSIGN')).toHaveLength(1);
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({
+        taskId: legacyReassignId, executor: EXEC,
+      })).resolves.toMatchObject({ status: 'ok', effect: 'reassigned', idempotentReplay: false });
+      const legacyReassignReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: legacyReassignId, attrs: {} },
+        source: 'marker',
+        eventId: 'evt-legacy-reassign-ready-2',
+        now: 20,
+      });
+      if (legacyReassignReady2.settled) await legacyReassignReady2.settled;
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({
+        taskId: legacyReassignId, executor: altExec,
+      })).resolves.toMatchObject({ status: 'ok', effect: 'reassigned', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, legacyReassignId)?.state.executor).toBe(altExec);
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: legacyReassignId, action: 'done', force: true, idempotencyKey: 'close-legacy-reassign' });
+
+      // 7. Counterexample (Round 2 P0): pre-upgrade rejected PAIR_CLOSE(done) in SQLite never blocks valid PAIR_CLOSE(done) after PASS, and later retry still replays cleanly.
+      const legacyRejectedCloseId = 'tsk_legacy_rejected_close';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyRejectedCloseId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-legacy-close', head: 'ddd4444', at: 10 },
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-done:${PROJECT}:${legacyRejectedCloseId}:[]`,
+        project: PROJECT,
+        taskId: legacyRejectedCloseId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'DONE',
+        attrs: {},
+        effect: 'recorded',
+        unusual: true,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'in_audit',
+        at: 10,
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyRejectedCloseId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyRejectedCloseId, action: 'done',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', effect: 'status', idempotentReplay: false });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyRejectedCloseId, action: 'done',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', idempotentReplay: true });
+
+      // Also verify output-scoped pre-upgrade rejected PAIR_CLOSE(done, output) replays via successor ID after valid close.
+      const legacyRejectedOutputCloseId = 'tsk_legacy_rejected_output_close';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyRejectedOutputCloseId, 'passed'),
+        auditor: 'none',
+        round: 1,
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-done:${PROJECT}:${legacyRejectedOutputCloseId}:[["output","report.md"]]`,
+        project: PROJECT,
+        taskId: legacyRejectedOutputCloseId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'DONE',
+        attrs: { output: 'report.md' },
+        effect: 'recorded',
+        unusual: true,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'in_audit',
+        at: 15,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyRejectedOutputCloseId, action: 'done', output: 'report.md',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', effect: 'status', idempotentReplay: false });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyRejectedOutputCloseId, action: 'done', output: 'report.md',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', idempotentReplay: true });
+
+      // 8. Counterexample (Round 3 P0): explicit idempotencyKey rejected rows (both pre-upgrade persisted and post-fix) replay under their exact key without advancing state.
+      const legacyExplicitRejectedId = 'tsk_legacy_explicit_rejected_close';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyExplicitRejectedId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-legacy-explicit', head: 'eee5555', at: 10 },
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-done:${PROJECT}:${legacyExplicitRejectedId}:stable-close-retry`,
+        project: PROJECT,
+        taskId: legacyExplicitRejectedId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'DONE',
+        attrs: {},
+        effect: 'recorded',
+        unusual: true,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'in_audit',
+        at: 30,
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyExplicitRejectedId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: legacyExplicitRejectedId, action: 'done', idempotencyKey: 'stable-close-retry',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', idempotentReplay: true });
+      expect(getTaskPairStore().getPair(PROJECT, legacyExplicitRejectedId)?.state.status).toBe('passed');
+      expect(getTaskPairStore().listEvents(PROJECT, legacyExplicitRejectedId).filter((event) => event.verb === 'DONE')).toHaveLength(1);
+
+      // Post-fix explicit rejected key also persists under caller key and replays without closing, while a fresh explicit key closes cleanly.
+      const postFixExplicitRejectedId = 'tsk_postfix_explicit_rejected_close';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(postFixExplicitRejectedId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-postfix-explicit', head: 'fff6666', at: 10 },
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: postFixExplicitRejectedId, action: 'done', idempotencyKey: 'explicit-rejected-once',
+      })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+      expect(getTaskPairStore().getEventById(`mcp:pair-done:${PROJECT}:${postFixExplicitRejectedId}:explicit-rejected-once`)).not.toBeNull();
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: postFixExplicitRejectedId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: postFixExplicitRejectedId, action: 'done', idempotencyKey: 'explicit-rejected-once',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', idempotentReplay: true });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: postFixExplicitRejectedId, action: 'done', idempotencyKey: 'fresh-close-key',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', effect: 'status', idempotentReplay: false });
+    } finally {
+      await taskPairService.waitForIdle();
+      setTaskPairDeliveryDepsForTests(undefined);
+      setTaskPairStoreForTests(undefined);
+      removeSession(BRAIN); removeSession(EXEC); removeSession(AUD); removeSession(altExec);
+      if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+      else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
+    }
+  });
+
 });

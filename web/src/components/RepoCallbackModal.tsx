@@ -23,6 +23,7 @@ import {
 import type { WsClient } from '../ws-client.js';
 import { isNative } from '../native.js';
 import {
+  findRepoCallbackConfigKey,
   loadRepoCallbackPrefs,
   saveRepoCallbackGlobalTemplates,
   saveRepoCallbackRepoConfig,
@@ -43,6 +44,7 @@ interface Props {
   ws: WsClient;
   serverId?: string | null;
   projectDir: string;
+  currentSessionName?: string | null;
   readOnly?: boolean;
   callbackTargets?: RepoCallbackTargetOption[];
   callbacks: CallbackTaskRecord[];
@@ -128,6 +130,7 @@ export function RepoCallbackModal({
   ws,
   serverId,
   projectDir,
+  currentSessionName,
   readOnly = false,
   callbackTargets = [],
   callbacks,
@@ -140,7 +143,14 @@ export function RepoCallbackModal({
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
+  const currentSessionNameRef = useRef(currentSessionName);
+  currentSessionNameRef.current = currentSessionName;
+  const callbackTargetsRef = useRef(callbackTargets);
+  callbackTargetsRef.current = callbackTargets;
+  const userEditedTargetRef = useRef(false);
+  const loadedConfigStateRef = useRef<{ key: string; hasSavedConfig: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const editedSourceTemplateRef = useRef<Partial<Record<RepoCallbackEventType, { scope: RepoCallbackTemplateScope; id: string; name: string }>>>({});
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
@@ -158,16 +168,35 @@ export function RepoCallbackModal({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    const configKey = `${serverId ?? ''}\0${projectDir}`;
+    userEditedTargetRef.current = false;
+    loadedConfigStateRef.current = null;
     setLoading(true);
+    setLoadError(false);
     setFeedback(null);
     loadRepoCallbackPrefs(serverId, projectDir)
       .then((loaded) => {
         if (cancelled) return;
+        setLoadError(false);
+        loadedConfigStateRef.current = { key: configKey, hasSavedConfig: loaded.hasSavedConfig };
         setGlobalTemplates(loaded.globalPrefs.templates);
-        setDraft(loaded.repoConfig);
+        setDraft((prev) => {
+          if (userEditedTargetRef.current) {
+            return { ...loaded.repoConfig, target: prev.target };
+          }
+          const curSession = currentSessionNameRef.current;
+          const canBindCurrent = !loaded.hasSavedConfig
+            && Boolean(curSession)
+            && callbackTargetsRef.current.some((opt) => opt.sessionName === curSession);
+          return canBindCurrent && curSession
+            ? { ...loaded.repoConfig, target: curSession }
+            : loaded.repoConfig;
+        });
       })
       .catch((err) => {
         if (cancelled) return;
+        setLoadError(true);
+        loadedConfigStateRef.current = null;
         setFeedback({ kind: 'error', text: err instanceof Error ? err.message : tRef.current('repo.callback_load_error') });
       })
       .finally(() => {
@@ -182,6 +211,21 @@ export function RepoCallbackModal({
       cancelled = true;
     };
   }, [open, serverId, projectDir, ws]);
+
+  useEffect(() => {
+    if (!open || userEditedTargetRef.current) return;
+    const loadedState = loadedConfigStateRef.current;
+    const configKey = `${serverId ?? ''}\0${projectDir}`;
+    if (!loadedState || loadedState.key !== configKey || loadedState.hasSavedConfig) return;
+    const nextTarget = currentSessionName && callbackTargets.some((opt) => opt.sessionName === currentSessionName)
+      ? currentSessionName
+      : REPO_CALLBACK_TARGET_BRAIN;
+    setDraft((prev) => (
+      prev.target === nextTarget || userEditedTargetRef.current
+        ? prev
+        : { ...prev, target: nextTarget }
+    ));
+  }, [open, serverId, projectDir, currentSessionName, callbackTargets]);
 
   const filteredCallbacks = useMemo(() => {
     return callbacks.filter((cb) => {
@@ -332,6 +376,7 @@ export function RepoCallbackModal({
   };
 
   const handleSaveTemplate = async (eventType: RepoCallbackEventType, scope: RepoCallbackTemplateScope) => {
+    if (readOnly || loading || loadError) return;
     const name = templateNameDraft.trim().slice(0, REPO_CALLBACK_MAX_TEMPLATE_NAME_CHARS);
     const prompt = getCurrentPromptText(eventType).trim().slice(0, REPO_CALLBACK_MAX_PROMPT_CHARS);
     if (!name || !prompt) {
@@ -386,9 +431,7 @@ export function RepoCallbackModal({
         };
         setDraft(nextDraft);
         if (serverId) {
-          const savedServer = await saveRepoCallbackRepoConfig(serverId, nextDraft);
-          const savedRepo = savedServer.repos[projectDir] ?? nextDraft;
-          setDraft(savedRepo);
+          const savedRepo = await persistRepoConfig(serverId, nextDraft);
           ws.repoCallbackSync?.(projectDir);
           onConfigSaved?.(savedRepo, savedGlobal.templates);
         } else {
@@ -414,9 +457,7 @@ export function RepoCallbackModal({
             },
           },
         };
-        const savedServer = await saveRepoCallbackRepoConfig(serverId!, nextDraft);
-        const savedRepo = savedServer.repos[projectDir] ?? nextDraft;
-        setDraft(savedRepo);
+        const savedRepo = await persistRepoConfig(serverId!, nextDraft);
         ws.repoCallbackSync?.(projectDir);
         onConfigSaved?.(savedRepo, globalTemplates);
         setFeedback({ kind: 'success', text: t('repo.callback_tpl_saved_repo', { name }) });
@@ -429,7 +470,22 @@ export function RepoCallbackModal({
     }
   };
 
+  const persistRepoConfig = async (
+    targetServerId: string,
+    configToSave: RepoCallbackRepoConfig,
+  ): Promise<RepoCallbackRepoConfig> => {
+    const savedServer = await saveRepoCallbackRepoConfig(targetServerId, configToSave);
+    const matchedKey = findRepoCallbackConfigKey(savedServer.repos, configToSave.projectDir || projectDir);
+    const savedRepo = (matchedKey ? savedServer.repos[matchedKey] : undefined) ?? configToSave;
+    if (loadedConfigStateRef.current?.key === `${targetServerId}\0${projectDir}`) {
+      loadedConfigStateRef.current.hasSavedConfig = true;
+    }
+    setDraft(savedRepo);
+    return savedRepo;
+  };
+
   const handleDeleteSelectedTemplate = async (eventType: RepoCallbackEventType) => {
+    if (readOnly || loading || loadError) return;
     const setting = draft.events[eventType];
     if (!setting.templateId || setting.templateScope === 'default') return;
     if (setting.templateScope === 'repo' && !serverId) {
@@ -461,9 +517,7 @@ export function RepoCallbackModal({
       };
       setDraft(nextDraft);
       if (serverId) {
-        const savedServer = await saveRepoCallbackRepoConfig(serverId, nextDraft);
-        const savedRepo = savedServer.repos[projectDir] ?? nextDraft;
-        setDraft(savedRepo);
+        await persistRepoConfig(serverId, nextDraft);
       }
       ws.repoCallbackSync?.(projectDir);
       setFeedback({ kind: 'success', text: t('repo.callback_tpl_deleted') });
@@ -475,6 +529,7 @@ export function RepoCallbackModal({
   };
 
   const handleSaveSettings = async () => {
+    if (readOnly || loading || loadError) return;
     if (!serverId) {
       setFeedback({ kind: 'error', text: t('repo.callback_missing_server') });
       return;
@@ -484,12 +539,10 @@ export function RepoCallbackModal({
       setFeedback(null);
       const nextConfig: RepoCallbackRepoConfig = {
         ...draft,
-        projectDir,
+        projectDir: draft.projectDir || projectDir,
         updatedAt: Date.now(),
       };
-      const savedServer = await saveRepoCallbackRepoConfig(serverId, nextConfig);
-      const savedRepo = savedServer.repos[projectDir] ?? nextConfig;
-      setDraft(savedRepo);
+      const savedRepo = await persistRepoConfig(serverId, nextConfig);
       ws.repoCallbackSync?.(projectDir);
       onConfigSaved?.(savedRepo, globalTemplates);
       setFeedback({ kind: 'success', text: t('repo.callback_saved') });
@@ -648,7 +701,7 @@ export function RepoCallbackModal({
                 <input
                   type="checkbox"
                   checked={draft.enabled}
-                  disabled={readOnly}
+                  disabled={readOnly || loading || loadError}
                   onChange={(e) => setDraft((prev) => ({ ...prev, enabled: (e.target as HTMLInputElement).checked }))}
                 />
                 <span>{t('repo.callback_enabled')}</span>
@@ -666,7 +719,7 @@ export function RepoCallbackModal({
                 <span>{t('repo.callback_interval_label')}</span>
                 <select
                   value={String(draft.intervalMs)}
-                  disabled={readOnly}
+                  disabled={readOnly || loading || loadError}
                   onChange={(e) => setDraft((prev) => ({ ...prev, intervalMs: Number((e.target as HTMLSelectElement).value) }))}
                   style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
                 >
@@ -683,7 +736,7 @@ export function RepoCallbackModal({
                 <select
                   aria-label={t('repo.callback_lookback_label')}
                   value={normalizeRepoCallbackLookbackWindow(draft.lookbackWindow ?? REPO_CALLBACK_DEFAULT_LOOKBACK_WINDOW)}
-                  disabled={readOnly}
+                  disabled={readOnly || loading || loadError}
                   onChange={(e) => {
                     const lookbackWindow: RepoCallbackLookbackWindow = normalizeRepoCallbackLookbackWindow(
                       (e.target as HTMLSelectElement).value,
@@ -705,8 +758,11 @@ export function RepoCallbackModal({
                 <select
                   aria-label={t('repo.callback_target_label')}
                   value={draft.target}
-                  disabled={readOnly}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, target: (e.target as HTMLSelectElement).value }))}
+                  disabled={readOnly || loading || loadError}
+                  onChange={(e) => {
+                    userEditedTargetRef.current = true;
+                    setDraft((prev) => ({ ...prev, target: (e.target as HTMLSelectElement).value }));
+                  }}
                   style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
                 >
                   <option value={REPO_CALLBACK_TARGET_BRAIN}>{t('repo.callback_target_brain')}</option>
@@ -757,7 +813,7 @@ export function RepoCallbackModal({
                       <input
                         type="checkbox"
                         checked={setting.enabled}
-                        disabled={readOnly}
+                        disabled={readOnly || loading || loadError}
                         onChange={(e) => {
                           const checked = (e.target as HTMLInputElement).checked;
                           setDraft((prev) => ({
@@ -803,7 +859,7 @@ export function RepoCallbackModal({
                         <select
                           aria-label={`${eventLabel(eventType)} ${t('repo.callback_template_label')}`}
                           value={tplKey}
-                          disabled={readOnly}
+                          disabled={readOnly || loading || loadError}
                           onChange={(e) => handleSelectTemplate(eventType, (e.target as HTMLSelectElement).value)}
                           style={{ flex: 1, minWidth: 'min(160px, 100%)', maxWidth: '100%', boxSizing: 'border-box', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6, padding: '5px 8px', fontSize: 12 }}
                         >
@@ -823,7 +879,7 @@ export function RepoCallbackModal({
                           <button
                             type="button"
                             class="btn btn-sm"
-                            disabled={saving}
+                            disabled={saving || loading || loadError}
                             onClick={() => void handleDeleteSelectedTemplate(eventType)}
                             style={{ fontSize: 11, color: '#fca5a5' }}
                           >
@@ -836,7 +892,7 @@ export function RepoCallbackModal({
                         aria-label={`${eventLabel(eventType)} ${t('repo.callback_prompt_label')}`}
                         rows={4}
                         value={getCurrentPromptText(eventType)}
-                        disabled={readOnly}
+                        disabled={readOnly || loading || loadError}
                         placeholder={REPO_CALLBACK_DEFAULT_PROMPTS[eventType]}
                         onInput={(e) => handlePromptChange(eventType, (e.target as HTMLTextAreaElement).value)}
                         style={{
@@ -865,6 +921,7 @@ export function RepoCallbackModal({
                             type="text"
                             aria-label={t('repo.callback_tpl_name_placeholder')}
                             value={templateNameDraft}
+                            disabled={loading || loadError}
                             onInput={(e) => setTemplateNameDraft((e.target as HTMLInputElement).value)}
                             placeholder={t('repo.callback_tpl_name_placeholder')}
                             style={{
@@ -883,7 +940,7 @@ export function RepoCallbackModal({
                           <button
                             type="button"
                             class="btn btn-sm"
-                            disabled={saving}
+                            disabled={saving || loading || loadError}
                             onClick={() => void handleSaveTemplate(eventType, 'global')}
                             style={{ fontSize: 11 }}
                           >
@@ -892,7 +949,7 @@ export function RepoCallbackModal({
                           <button
                             type="button"
                             class="btn btn-sm"
-                            disabled={saving}
+                            disabled={saving || loading || loadError}
                             onClick={() => void handleSaveTemplate(eventType, 'repo')}
                             style={{ fontSize: 11 }}
                           >
@@ -912,7 +969,7 @@ export function RepoCallbackModal({
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                disabled={saving || loading}
+                disabled={saving || loading || loadError}
                 onClick={() => void handleSaveSettings()}
                 style={{ fontSize: 12, padding: '6px 14px' }}
               >

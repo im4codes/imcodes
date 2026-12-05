@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'preact/hooks';
+import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   fetchAdminUsers,
@@ -7,9 +7,20 @@ import {
   deleteAdminUser,
   fetchAdminSettings,
   updateAdminSettings,
+  fetchControlledNodeTargetGroupRollout,
+  updateControlledNodeTargetGroupRollout,
+  getAuthIdentityEpoch,
+  subscribeAuthIdentityChange,
   type AdminUser,
   type AdminSettings,
+  type ControlledNodeTargetGroupRolloutStatus,
 } from '../api.js';
+import {
+  notifyControlledNodeTargetGroupRolloutChanged,
+  runSerializedRolloutMutation,
+  subscribeControlledNodeTargetGroupRolloutChanged,
+  type ControlledNodeTargetGroupRolloutUpdate,
+} from '../controlled-node-rollout-sync.js';
 
 interface Props {
   onBack: () => void;
@@ -23,28 +34,60 @@ export function AdminPage({ onBack }: Props) {
 
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [settings, setSettings] = useState<AdminSettings>({});
+  const [targetGroupRollout, setTargetGroupRollout] = useState<ControlledNodeTargetGroupRolloutStatus | null>(null);
+  const [rolloutBusy, setRolloutBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [confirmAction, setConfirmAction] = useState<{ type: 'disable' | 'delete'; user: AdminUser } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<UserStatusFilter>('all');
   const [usernameQuery, setUsernameQuery] = useState('');
   const [requestedPage, setRequestedPage] = useState(1);
+  const rolloutEpochRef = useRef(0);
 
   const loadData = useCallback(async () => {
+    const authEpoch = getAuthIdentityEpoch();
+    const loadEpoch = ++rolloutEpochRef.current;
     setLoading(true);
     setError(null);
     try {
-      const [u, s] = await Promise.all([fetchAdminUsers(), fetchAdminSettings()]);
+      const rolloutPromise = typeof fetchControlledNodeTargetGroupRollout === 'function'
+        ? fetchControlledNodeTargetGroupRollout()
+            .then((r) => {
+              if (loadEpoch === rolloutEpochRef.current && getAuthIdentityEpoch() === authEpoch) {
+                setTargetGroupRollout(r);
+              }
+              return r;
+            })
+            .catch(() => null)
+        : Promise.resolve(null);
+      const [u, s] = await Promise.all([
+        fetchAdminUsers(),
+        fetchAdminSettings(),
+        rolloutPromise,
+      ]);
+      if (getAuthIdentityEpoch() !== authEpoch) return;
       setUsers(u);
       setSettings(s);
     } catch {
-      setError(t('admin.load_error'));
+      if (getAuthIdentityEpoch() === authEpoch) {
+        setError(t('admin.load_error'));
+      }
     } finally {
       setLoading(false);
     }
   }, [t]);
 
   useEffect(() => { void loadData(); }, [loadData]);
+
+  useEffect(() => subscribeControlledNodeTargetGroupRolloutChanged((status) => {
+    rolloutEpochRef.current += 1;
+    setTargetGroupRollout(status);
+  }), []);
+
+  useEffect(() => subscribeAuthIdentityChange(() => {
+    rolloutEpochRef.current += 1;
+    setTargetGroupRollout(null);
+  }), []);
 
   const handleApprove = async (user: AdminUser) => {
     try {
@@ -81,6 +124,51 @@ export function AdminPage({ onBack }: Props) {
       setError(`${t('admin.action_error')}: ${msg}`);
     }
   };
+
+  const handleToggleTargetGroupRollout = async () => {
+    if (!targetGroupRollout || rolloutBusy || typeof updateControlledNodeTargetGroupRollout !== 'function') return;
+    const prev = targetGroupRollout;
+    const nextReady = !(prev.effectiveReady || prev.targetGroupRedeemReady);
+    const authEpoch = getAuthIdentityEpoch();
+    const opEpoch = ++rolloutEpochRef.current;
+    setRolloutBusy(true);
+    setError(null);
+    setTargetGroupRollout({
+      ...prev,
+      targetGroupRedeemReady: nextReady,
+      effectiveReady: nextReady ? prev.effectiveReady : false,
+    });
+    try {
+      const outcome = await runSerializedRolloutMutation(
+        () => updateControlledNodeTargetGroupRollout({ ready: nextReady }),
+        authEpoch,
+      );
+      if (outcome.status !== 'completed') return;
+      const updated = outcome.value;
+      const nextStatus: ControlledNodeTargetGroupRolloutUpdate = {
+        targetGroupRedeemReady: updated.targetGroupRedeemReady,
+        effectiveReady: updated.effectiveReady,
+        updatedAt: updated.updatedAt,
+        activeGroupedTickets: updated.activeGroupedTickets,
+      };
+      rolloutEpochRef.current += 1;
+      setTargetGroupRollout(nextStatus);
+      notifyControlledNodeTargetGroupRolloutChanged(nextStatus, authEpoch);
+    } catch (err) {
+      if (getAuthIdentityEpoch() !== authEpoch) return;
+      if (rolloutEpochRef.current === opEpoch) {
+        setTargetGroupRollout(prev);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(`${t('admin.action_error')}: ${msg}`);
+    } finally {
+      setRolloutBusy(false);
+    }
+  };
+
+  const targetGroupRolloutActive = Boolean(
+    targetGroupRollout && (targetGroupRollout.effectiveReady || targetGroupRollout.targetGroupRedeemReady),
+  );
 
   const registrationEnabled = settings['registration_enabled'] === 'true';
   const requireApproval = settings['require_approval'] === 'true';
@@ -195,6 +283,32 @@ export function AdminPage({ onBack }: Props) {
                   onChange={() => handleToggleSetting('require_approval', settings['require_approval'] ?? 'false')}
                 />
               </div>
+
+              {targetGroupRollout && (
+                <div
+                  data-testid="admin-target-group-rollout-row"
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '12px', paddingTop: '12px', borderTop: '1px solid #334155', gap: '12px' }}
+                >
+                  <div>
+                    <div style={{ fontSize: '14px', fontWeight: '500' }}>{t('admin.controlled_node_target_group')}</div>
+                    <div style={{ fontSize: '12px', color: '#64748b' }}>
+                      {t('admin.controlled_node_target_group_desc')}
+                    </div>
+                    {targetGroupRollout.targetGroupRedeemReady && !targetGroupRollout.effectiveReady && (
+                      <div style={{ fontSize: '12px', color: '#fbbf24', marginTop: '4px' }}>
+                        {t('admin.controlled_node_target_group_env_blocked')}
+                      </div>
+                    )}
+                  </div>
+                  <ToggleSwitch
+                    checked={targetGroupRolloutActive}
+                    disabled={rolloutBusy}
+                    ariaLabel={t('admin.controlled_node_target_group')}
+                    dataTestId="admin-target-group-rollout-toggle"
+                    onChange={() => { void handleToggleTargetGroupRollout(); }}
+                  />
+                </div>
+              )}
             </div>
 
             {/* User List */}
@@ -277,7 +391,7 @@ export function AdminPage({ onBack }: Props) {
                         </td>
                         <td style={{ padding: '10px 8px' }}>
                           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                            {user.status === 'pending' && (
+                            {(user.status === 'pending' || user.status === 'disabled') && (
                               <button style={btnSmall('#22c55e')} onClick={() => handleApprove(user)}>
                                 {t('admin.approve')}
                               </button>
@@ -368,9 +482,25 @@ export function AdminPage({ onBack }: Props) {
 }
 
 // Toggle switch component
-function ToggleSwitch({ checked, disabled, onChange }: { checked: boolean; disabled?: boolean; onChange: () => void }) {
+function ToggleSwitch({
+  checked,
+  disabled,
+  ariaLabel,
+  dataTestId,
+  onChange,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  ariaLabel?: string;
+  dataTestId?: string;
+  onChange: () => void;
+}) {
   return (
     <button
+      type="button"
+      aria-label={ariaLabel}
+      aria-pressed={checked}
+      data-testid={dataTestId}
       onClick={disabled ? undefined : onChange}
       style={{
         width: '44px',

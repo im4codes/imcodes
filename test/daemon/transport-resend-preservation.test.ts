@@ -235,4 +235,56 @@ describe('preserveTransportRuntimeQueuesToResend', () => {
     // lets an in-process relaunch preserve them, while restart rehydration's
     // existing scrubPeerAuditOrphans gate removes them if the controller died.
   });
+
+  it('preserves askQuestionBlocked, askAnswer, and appendFallbackReason across existing SQLite replay without idempotency_conflict', () => {
+    const sessionName = 'deck_preserve_ask_policy';
+    const store = getTransportQueueStore();
+    store.enqueue({
+      sessionName,
+      clientMessageId: 'ask-blocked-existing',
+      commandId: 'ask-blocked-existing',
+      text: 'deferred notice',
+      privateMaterialJson: JSON.stringify({
+        clientMessageId: 'ask-blocked-existing',
+        text: 'deferred notice',
+        askQuestionBlocked: true,
+      }),
+    });
+    store.enqueue({
+      sessionName,
+      clientMessageId: 'ask-answer-existing',
+      commandId: 'ask-answer-existing',
+      text: 'selected option',
+      privateMaterialJson: JSON.stringify({
+        clientMessageId: 'ask-answer-existing',
+        text: 'selected option',
+        askAnswer: true,
+      }),
+    });
+    store.enqueue({
+      sessionName,
+      clientMessageId: 'append-fallback-existing',
+      commandId: 'append-fallback-existing',
+      text: 'fallback append notice',
+      privateMaterialJson: JSON.stringify({
+        clientMessageId: 'append-fallback-existing',
+        text: 'fallback append notice',
+        appendFallbackReason: 'unsupported',
+      }),
+    });
+
+    const runtime = runtimeSnapshot([], [
+      { clientMessageId: 'ask-blocked-existing', text: 'deferred notice', askQuestionBlocked: true },
+      { clientMessageId: 'ask-answer-existing', text: 'selected option', askAnswer: true },
+      { clientMessageId: 'append-fallback-existing', text: 'fallback append notice', appendFallbackReason: 'unsupported' },
+    ]);
+
+    expect(preserveTransportRuntimeQueuesToResend(sessionName, runtime))
+      .toMatchObject({ preservedCount: 3, rejectedCount: 0 });
+    expect(getResendEntries(sessionName)).toEqual([
+      expect.objectContaining({ clientMessageId: 'ask-blocked-existing', askQuestionBlocked: true }),
+      expect.objectContaining({ clientMessageId: 'ask-answer-existing', askAnswer: true }),
+      expect.objectContaining({ clientMessageId: 'append-fallback-existing', appendFallbackReason: 'unsupported' }),
+    ]);
+  });
 });

@@ -2,9 +2,11 @@
  * The macOS launch agent of the daemon: render it, and bring an existing one to the launch target that Full Disk Access can reach.
  * The decision itself is shared/macos-daemon-launch.ts; this file does the reading and writing.
  */
-import { spawn } from 'node:child_process';
-import { closeSync, copyFileSync, existsSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
-import { basename, delimiter, join } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
+import { closeSync, copyFileSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { basename, delimiter, join, resolve } from 'node:path';
+import { userInfo } from 'node:os';
+import { resolvePosixDaemonServicePaths } from './posix-daemon-service.js';
 import {
   MACOS_DAEMON_LAUNCH,
   MACOS_LAUNCH_MIGRATION_MODE,
@@ -24,6 +26,67 @@ import { findDaemonPackageRoot } from './launch-target.js';
 
 function realOrSelf(path: string): string {
   try { return realpathSync(path); } catch { return path; }
+}
+
+/** Inspect binary as well as XML plists without converting the original file. */
+function readLaunchAgentXml(path: string): string {
+  const text = readFileSync(path, 'utf8');
+  if (!text.startsWith('bplist')) return text;
+  return execFileSync('/usr/bin/plutil', ['-convert', 'xml1', '-o', '-', path], { encoding: 'utf8', timeout: 3000 });
+}
+
+/** Identify an existing enrolled launch agent before editing or restarting it.
+ * A matching label alone (including a registered job with a missing plist) is
+ * not ownership evidence. Never reconstruct a deleted plist from that label.
+ */
+export function selectManagedMacosLaunchAgent(input: {
+  home: string;
+  stateDir: string;
+  registered?: (label: string, path: string) => boolean;
+}): string | undefined {
+  const { home, stateDir } = input;
+  const service = resolvePosixDaemonServicePaths({
+    HOME: home, IMCODES_DEFAULT_HOME: home, IMCODES_HOME: stateDir,
+  });
+  const dir = join(home, 'Library', 'LaunchAgents');
+  const labels = [service.launchAgentLabel, ...(!service.scoped ? ['cc.imcodes.daemon'] : [])];
+  const registered = input.registered ?? ((label: string, path: string) => {
+    // Only ask the real account's manager; isolated fixture homes never use it.
+    if (process.platform !== 'darwin' || resolve(home) !== resolve(userInfo().homedir)) return false;
+    try {
+      const domain = 'gui/' + process.getuid?.();
+      const disabled = execFileSync('/bin/launchctl', ['print-disabled', domain], { encoding: 'utf8', timeout: 3000 });
+      if (disabled.split('\n').some(line => [ '"' + label + '" => true', '"' + label + '" => disabled' ].some(value => line.trim().startsWith(value)))) return false;
+      const job = execFileSync('/bin/launchctl', ['print', domain + '/' + label], { encoding: 'utf8', timeout: 3000 });
+      return job.split('\n').some(line => line.trim() === 'path = ' + path);
+    } catch { return false; }
+  });
+  const owned: string[] = [];
+  const stringValue = (xml: string, key: string) =>
+    new RegExp('<key>\\s*' + key + '\\s*</key>\\s*<string>([^<]*)</string>').exec(xml)?.[1]
+      ?.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  for (const label of labels) {
+    const path = join(dir, label + '.plist');
+    let xml: string;
+    try { if (!lstatSync(path).isFile()) continue; xml = readLaunchAgentXml(path); } catch { continue; }
+    if (stringValue(xml, 'Label') !== label || /<key>Disabled<\/key>\s*<true\s*\/>/.test(xml)) continue;
+    const configuredHome = stringValue(xml, 'HOME');
+    if (configuredHome && realOrSelf(resolve(configuredHome)) !== realOrSelf(resolve(home))) continue;
+    const configuredState = stringValue(xml, 'IMCODES_HOME');
+    if (configuredState ? realOrSelf(resolve(configuredState)) !== realOrSelf(resolve(stateDir)) : service.scoped) continue;
+    const args = parsePlistProgramArguments(xml);
+    if (!args || args.length < 3) continue;
+    const configuredProgram = stringValue(xml, 'Program');
+    if (configuredProgram && configuredProgram !== args[0]) continue;
+    const script = basename(args[0]!) === basename(MACOS_DAEMON_LAUNCH.PREFLIGHT_RELATIVE);
+    const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
+    const target = realOrSelf(script ? args[0]! : args[1]!);
+    if ((!script && !node) || !/\/(?:imcodes|daemon-runtime\/(?:current|releases\/[^/]+)\/package)\/(?:dist\/src\/index\.js|bin\/imcodes-launch\.(?:mjs|sh))$/.test(target)) continue;
+    if (args[script ? 1 : 2] !== 'start' || !args.includes('--foreground')) continue;
+    if (registered(label, path)) owned.push(path);
+  }
+  // Ambiguous concurrent registrations are not safe to take over.
+  return owned.length === 1 ? owned[0] : undefined;
 }
 
 /**
@@ -172,10 +235,11 @@ export function ensureMacosLaunchAgentTarget(options: {
   entry?: string;
   node?: string;
   pathEnv?: string;
+  preserveHealthy?: boolean;
 }): MacosLaunchEnsureResult {
   const { plistPath } = options;
   if (!existsSync(plistPath)) return { changed: false, reason: MACOS_LAUNCH_ENSURE_REASON.NO_PLIST };
-  const xml = readFileSync(plistPath, 'utf8');
+  const xml = readLaunchAgentXml(plistPath);
   const args = parsePlistProgramArguments(xml);
   if (!args || args.length === 0) return { changed: false, reason: MACOS_LAUNCH_ENSURE_REASON.NO_PROGRAM_ARGUMENTS };
   const existing = describeExistingMacosLaunch(args);
@@ -184,7 +248,15 @@ export function ensureMacosLaunchAgentTarget(options: {
   if ((existing.kind === MACOS_LAUNCH_PROGRAM_KIND.SCRIPT || existing.kind === MACOS_LAUNCH_PROGRAM_KIND.MISSING) && !ours) {
     return { changed: false, reason: MACOS_LAUNCH_ENSURE_REASON.CUSTOM_PROGRAM, from: args };
   }
-  const planned = planMacosDaemonLaunch(resolveMacosDaemonLaunchFacts(options), existing);
+  const facts = resolveMacosDaemonLaunchFacts(options);
+  // A healthy direct-node target in this very package is not a reason to
+  // change registration at upgrade time (in particular, preserve FDA).
+  if (options.preserveHealthy && existing.kind === MACOS_LAUNCH_PROGRAM_KIND.NODE
+      && (realOrSelf(args[1] ?? '') === facts.entry || (facts.bootstrap && realOrSelf(args[1] ?? '') === facts.bootstrap))
+      && existsSync(args[1]!)) {
+    return { changed: false, reason: MACOS_LAUNCH_ENSURE_REASON.UNCHANGED, from: args };
+  }
+  const planned = planMacosDaemonLaunch(facts, existing);
   if (!macosLaunchNeedsMigration(existing, planned, options.mode)) {
     return { changed: false, reason: MACOS_LAUNCH_ENSURE_REASON.UNCHANGED, from: args };
   }

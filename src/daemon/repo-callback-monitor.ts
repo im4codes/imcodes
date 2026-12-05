@@ -1,3 +1,4 @@
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -340,6 +341,42 @@ function formatActionFailureDetails(run: RepoWorkflowRun, detail: RepoActionDeta
   return lines.join('\n') || 'CI run failed.';
 }
 
+function getBrainHealthTier(state: SessionRecord['state']): number {
+  if (state !== 'stopped' && state !== 'error') return 0;
+  if (state === 'error') return 1;
+  return 2;
+}
+
+function toSafeTimestamp(ts: unknown): number {
+  return typeof ts === 'number' && Number.isFinite(ts) ? ts : 0;
+}
+
+export function selectProjectBrainSession(projectSessions: SessionRecord[]): SessionRecord | undefined {
+  const brainSessions = projectSessions.filter((s) => s.role === 'brain');
+  if (brainSessions.length === 0) return undefined;
+  if (brainSessions.length === 1) return brainSessions[0];
+
+  return [...brainSessions].sort((a, b) => {
+    const healthA = getBrainHealthTier(a.state);
+    const healthB = getBrainHealthTier(b.state);
+    if (healthA !== healthB) return healthA - healthB;
+
+    const incognitoA = a.incognito ? 1 : 0;
+    const incognitoB = b.incognito ? 1 : 0;
+    if (incognitoA !== incognitoB) return incognitoA - incognitoB;
+
+    const updatedA = toSafeTimestamp(a.updatedAt);
+    const updatedB = toSafeTimestamp(b.updatedAt);
+    if (updatedA !== updatedB) return updatedB - updatedA;
+
+    const createdA = toSafeTimestamp(a.createdAt);
+    const createdB = toSafeTimestamp(b.createdAt);
+    if (createdA !== createdB) return createdB - createdA;
+
+    return a.name.localeCompare(b.name);
+  })[0];
+}
+
 export class RepoCallbackMonitor {
   private readonly store: CallbackTaskStore;
   private readonly getServerLink: () => ServerLink | null;
@@ -505,10 +542,7 @@ export class RepoCallbackMonitor {
         res = await this.fetchImpl(
           `${creds.workerUrl}/api/server/${creds.serverId}/repo-callbacks/daemon`,
           {
-            headers: {
-              Authorization: `Bearer ${creds.token}`,
-              'X-Server-Id': creds.serverId,
-            },
+            headers: daemonServerAuthHeaders(creds),
             signal: controller.signal,
           },
         );
@@ -1142,27 +1176,64 @@ export class RepoCallbackMonitor {
     };
   }
 
-  private resolveTargetSession(config: RepoCallbackRepoConfig): { sessionName: string; record?: SessionRecord; error?: string } {
+  private resolveTargetSession(config: RepoCallbackRepoConfig): {
+    sessionName: string;
+    record?: SessionRecord;
+    error?: string;
+    temporary?: boolean;
+  } {
     const sessions = this.listSessionsFn();
     const projectSessions = sessions.filter((s) => sameProjectDir(s.projectDir, config.projectDir));
-    const brainRecord = projectSessions.find((s) => s.role === 'brain');
-    const inferredProjectName = brainRecord?.projectName
+    const baseBrainRecord = projectSessions.find((s) => s.role === 'brain');
+    const inferredProjectName = baseBrainRecord?.projectName
       ?? projectSessions.map((s) => resolveEffectiveProjectName(s, sessions)).find(Boolean);
 
     const requested = config.target.trim();
     if (!requested || requested === REPO_CALLBACK_TARGET_BRAIN) {
+      const brainRecord = selectProjectBrainSession(projectSessions);
       if (brainRecord) {
         if (brainRecord.state === 'stopped') {
-          return { sessionName: brainRecord.name, record: brainRecord, error: `Brain session ${brainRecord.name} is stopped` };
+          return {
+            sessionName: brainRecord.name,
+            record: brainRecord,
+            error: `Brain session ${brainRecord.name} is stopped`,
+            temporary: true,
+          };
+        }
+        if (brainRecord.state === 'error') {
+          return {
+            sessionName: brainRecord.name,
+            record: brainRecord,
+            error: brainRecord.error
+              ? `Brain session ${brainRecord.name} is in error state: ${brainRecord.error}`
+              : `Brain session ${brainRecord.name} is in error state`,
+            temporary: true,
+          };
         }
         return { sessionName: brainRecord.name, record: brainRecord };
       }
+
       if (inferredProjectName) {
         const fallbackName = projectBrainSession(inferredProjectName);
         const fallbackRecord = sessions.find((s) => s.name === fallbackName);
         if (fallbackRecord) {
           if (fallbackRecord.state === 'stopped') {
-            return { sessionName: fallbackRecord.name, record: fallbackRecord, error: `Brain session ${fallbackRecord.name} is stopped` };
+            return {
+              sessionName: fallbackRecord.name,
+              record: fallbackRecord,
+              error: `Brain session ${fallbackRecord.name} is stopped`,
+              temporary: true,
+            };
+          }
+          if (fallbackRecord.state === 'error') {
+            return {
+              sessionName: fallbackRecord.name,
+              record: fallbackRecord,
+              error: fallbackRecord.error
+                ? `Brain session ${fallbackRecord.name} is in error state: ${fallbackRecord.error}`
+                : `Brain session ${fallbackRecord.name} is in error state`,
+              temporary: true,
+            };
           }
           return { sessionName: fallbackRecord.name, record: fallbackRecord };
         }
@@ -1182,7 +1253,22 @@ export class RepoCallbackMonitor {
       return { sessionName: requested, error: `Target session ${requested} is unavailable in ${config.projectDir}` };
     }
     if (exact.state === 'stopped') {
-      return { sessionName: exact.name, record: exact, error: `Target session ${exact.name} is stopped` };
+      return {
+        sessionName: exact.name,
+        record: exact,
+        error: `Target session ${exact.name} is stopped`,
+        temporary: true,
+      };
+    }
+    if (exact.state === 'error') {
+      return {
+        sessionName: exact.name,
+        record: exact,
+        error: exact.error
+          ? `Target session ${exact.name} is in error state: ${exact.error}`
+          : `Target session ${exact.name} is in error state`,
+        temporary: true,
+      };
     }
     return { sessionName: exact.name, record: exact };
   }
@@ -1209,10 +1295,12 @@ export class RepoCallbackMonitor {
 
     if (existing) {
       if (resolvedTarget.error) {
-        this.failedDispatchAttempts.set(
-          candidate.dedupKey,
-          (this.failedDispatchAttempts.get(candidate.dedupKey) ?? 0) + 1,
-        );
+        if (!resolvedTarget.temporary) {
+          this.failedDispatchAttempts.set(
+            candidate.dedupKey,
+            (this.failedDispatchAttempts.get(candidate.dedupKey) ?? 0) + 1,
+          );
+        }
         this.store.updateCallback({
           callbackId: existing.callbackId,
           status: 'failed',
@@ -1256,7 +1344,9 @@ export class RepoCallbackMonitor {
       });
 
       if (resolvedTarget.error) {
-        this.failedDispatchAttempts.set(candidate.dedupKey, 1);
+        if (!resolvedTarget.temporary) {
+          this.failedDispatchAttempts.set(candidate.dedupKey, 1);
+        }
         return 'failed';
       }
     }

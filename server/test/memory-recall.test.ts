@@ -103,7 +103,7 @@ function makeMockDb(opts: {
         if (normalized.includes("p.scope = 'personal' and p.user_id =")) {
           return (opts.lexicalPersonalRows ?? opts.personalRows ?? []) as T[];
         }
-        if (normalized.includes('join team_members tm on')) {
+        if (normalized.includes('join team_members tm on') || normalized.includes('from team_members tm')) {
           return (opts.lexicalEnterpriseRows ?? opts.enterpriseRows ?? []) as T[];
         }
       }
@@ -111,8 +111,8 @@ function makeMockDb(opts: {
       if (normalized.includes("where scope = 'personal' and user_id =") || normalized.includes("where p.scope = 'personal' and p.user_id =")) {
         return (opts.personalRows ?? []) as T[];
       }
-      // Enterprise memory query (joined with team_members)
-      if (normalized.includes('join team_members tm on')) {
+      // Enterprise memory query (joined or EXISTS with team_members)
+      if (normalized.includes('join team_members tm on') || normalized.includes('from team_members tm')) {
         return (opts.enterpriseRows ?? []) as T[];
       }
       return [] as T[];

@@ -30,12 +30,14 @@ import {
 import { buildWindowsReleasePublisherTrustScriptForVariable } from '../../../shared/windows-release-publisher-trust.js';
 import {
   CONTROLLED_NODE_ENROLL_STDIN_FLAG,
+  CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE,
   CONTROLLED_NODE_INSTALL_PAYLOAD_PATH,
   CONTROLLED_NODE_INSTALL_SUBCOMMAND,
   CONTROLLED_NODE_INSTALL_TICKET_FIELD,
 } from '../../../shared/controlled-node-install.js';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const SCRIPT_CURL_TIMEOUT_FLAGS = '--connect-timeout 15 --max-time 60';
 
 export { CONTROLLED_NODE_INSTALL_COMMAND_PATH };
 
@@ -98,8 +100,8 @@ function renderShellScript(
   abiProfile?: ControlledNodeAbiProfile,
 ): string {
   const expectOs = os === 'mac' ? 'mac' : 'linux';
-  const curlProtocolFlags = `${curlTransportFlags(serverUrl)} `;
-  const httpsCurlProtocolFlags = `${curlTransportFlags('https://')} `;
+  const curlProtocolFlags = curlTransportFlags(serverUrl);
+  const httpsCurlProtocolFlags = curlTransportFlags('https://');
   // wget is the fallback when curl is absent, and follows redirects just as
   // readily.
   //
@@ -114,7 +116,6 @@ function renderShellScript(
   // bounded hop-by-hop loop with `--max-redirect=0` and validates every
   // `Location` target (HTTPS-only, no embedded credentials) before following it.
   // This mirrors the PowerShell `-MaximumRedirection 0` policy.
-  const wgetProtocolFlags = '--max-redirect=0 ';
   return String.raw`#!/bin/sh
 # IM.codes controlled-node installer.
 imcodes_check_https_url() {
@@ -133,20 +134,47 @@ imcodes_check_https_url() {
   return 0
 }
 
+imcodes_wget() {
+  if LC_ALL=C wget -S --max-redirect=0 --timeout=45 --tries=1 "$@" 2>"$imcodes_wget_log"; then
+    return 0
+  else
+    imcodes_status=$?
+  fi
+  # wget uses exit 4 for several network failures. Translate only its
+  # connection/read timeout diagnostics to the curl timeout status.
+  if [ "$imcodes_status" -eq 4 ] && grep -Eq 'failed: (Connection|Operation) timed out[.]?$|Read error.*[(](Connection|Operation) timed out[)]' "$imcodes_wget_log"; then
+    return 28
+  fi
+  return "$imcodes_status"
+}
+
+imcodes_download_failed() {
+  case "$1:$2" in
+    payload:28) echo '__PAYLOAD_DOWNLOAD_TIMEOUT__' >&2 ;;
+    binary:28) echo '__BINARY_DOWNLOAD_TIMEOUT__' >&2 ;;
+    payload:*) echo "IM.codes: download failed. The install command may have been revoked or used up." >&2 ;;
+    binary:*) echo "IM.codes: binary download failed." >&2 ;;
+  esac
+  exit 1
+}
+
 imcodes_download_https_wget() {
   imcodes_url=$1
   imcodes_out=$2
-  imcodes_hdr="$imcodes_dir/wget-headers"
   imcodes_hop=0
   while :; do
     imcodes_check_https_url "$imcodes_url" || {
       echo "IM.codes: refused non-HTTPS or credential-bearing artifact URL." >&2
       return 1
     }
-    rm -f "$imcodes_out" "$imcodes_hdr"
-    if wget -S --max-redirect=0 "$imcodes_url" -O "$imcodes_out" 2>"$imcodes_hdr"; then
-      rm -f "$imcodes_hdr"
+    rm -f "$imcodes_out"
+    if imcodes_wget "$imcodes_url" -O "$imcodes_out"; then
       return 0
+    else
+      imcodes_status=$?
+      if [ "$imcodes_status" -eq 28 ]; then
+        return 28
+      fi
     fi
     imcodes_loc=$(awk '
       {
@@ -167,11 +195,9 @@ imcodes_download_https_wget() {
         if (code ~ /^(301|302|303|307|308)$/ && loc != "") print loc
         else exit 1
       }
-    ' "$imcodes_hdr") || {
-      rm -f "$imcodes_hdr"
+    ' "$imcodes_wget_log") || {
       return 1
     }
-    rm -f "$imcodes_hdr"
     if [ "$imcodes_hop" -ge 5 ]; then
       echo "IM.codes: too many artifact redirects." >&2
       return 1
@@ -251,7 +277,7 @@ imcodes_install() {
 
   if [ "$(id -u)" -ne 0 ]; then
     echo "IM.codes: this installer needs root." >&2
-    echo "  curl -fsSL __CURL_PROTOCOL_FLAGS__$imcodes_server/i/$imcodes_code | sudo sh" >&2
+    echo "  curl -fsSL __CURL_PROTOCOL_FLAGS__ __SCRIPT_CURL_TIMEOUT_FLAGS__ $imcodes_server/i/$imcodes_code | sudo sh" >&2
     exit 1
   fi
 
@@ -275,6 +301,7 @@ imcodes_install() {
   imcodes_payload="$imcodes_dir/payload.json"
   imcodes_meta="$imcodes_dir/meta"
   imcodes_enroll="$imcodes_dir/enroll.json"
+  imcodes_wget_log="$imcodes_dir/wget-headers"
 
   echo "IM.codes: downloading..."
   if command -v curl >/dev/null 2>&1; then
@@ -282,12 +309,9 @@ imcodes_install() {
     if [ "$imcodes_abi" = '__COMPAT_ABI__' ]; then
       set -- "$@" --data-urlencode "__ABI_FIELD__=$imcodes_abi"
     fi
-    curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__\
+    curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__ __SCRIPT_CURL_TIMEOUT_FLAGS__ \
       "$@" \
-      "$imcodes_server__PAYLOAD_PATH__" -o "$imcodes_payload" || {
-      echo "IM.codes: download failed. The install command may have been revoked or used up." >&2
-      exit 1
-    }
+      "$imcodes_server__PAYLOAD_PATH__" -o "$imcodes_payload" || imcodes_download_failed payload "$?"
   elif command -v wget >/dev/null 2>&1; then
     # Any wget that does not advertise --max-redirect cannot pin redirects;
     # BusyBox's applet is the common case but the branch is not specific to it,
@@ -303,11 +327,8 @@ imcodes_install() {
     if [ "$imcodes_abi" = '__COMPAT_ABI__' ]; then
       imcodes_post_data="$imcodes_post_data&__ABI_FIELD__=$imcodes_abi"
     fi
-    wget -q __WGET_PROTOCOL_FLAGS__--post-data="$imcodes_post_data" \
-      "$imcodes_server__PAYLOAD_PATH__" -O "$imcodes_payload" || {
-      echo "IM.codes: download failed. The install command may have been revoked or used up." >&2
-      exit 1
-    }
+    imcodes_wget --post-data="$imcodes_post_data" \
+      "$imcodes_server__PAYLOAD_PATH__" -O "$imcodes_payload" || imcodes_download_failed payload "$?"
   else
     echo "IM.codes: neither curl nor wget is available." >&2
     exit 1
@@ -406,31 +427,21 @@ imcodes_install() {
   if command -v curl >/dev/null 2>&1; then
     case "$imcodes_artifact_url" in
       https://*)
-        curl -fsSL --max-redirs 5 __HTTPS_ARTIFACT_CURL_FLAGS__"$imcodes_artifact_url" -o "$imcodes_binary" || {
-          echo "IM.codes: binary download failed." >&2
-          exit 1
-        }
+        curl -fsSL --max-redirs 5 __HTTPS_ARTIFACT_CURL_FLAGS__ __ARTIFACT_CURL_TIMEOUT_FLAGS__ \
+          "$imcodes_artifact_url" -o "$imcodes_binary" || imcodes_download_failed binary "$?"
         ;;
       http://*)
-        curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__"$imcodes_artifact_url" -o "$imcodes_binary" || {
-          echo "IM.codes: binary download failed." >&2
-          exit 1
-        }
+        curl -fsSL --max-redirs 0 __CURL_PROTOCOL_FLAGS__ __ARTIFACT_CURL_TIMEOUT_FLAGS__ \
+          "$imcodes_artifact_url" -o "$imcodes_binary" || imcodes_download_failed binary "$?"
         ;;
     esac
   elif command -v wget >/dev/null 2>&1; then
     case "$imcodes_artifact_url" in
       https://*)
-        imcodes_download_https_wget "$imcodes_artifact_url" "$imcodes_binary" || {
-          echo "IM.codes: binary download failed." >&2
-          exit 1
-        }
+        imcodes_download_https_wget "$imcodes_artifact_url" "$imcodes_binary" || imcodes_download_failed binary "$?"
         ;;
       http://*)
-        wget -q __WGET_PROTOCOL_FLAGS__"$imcodes_artifact_url" -O "$imcodes_binary" || {
-          echo "IM.codes: binary download failed." >&2
-          exit 1
-        }
+        imcodes_wget "$imcodes_artifact_url" -O "$imcodes_binary" || imcodes_download_failed binary "$?"
         ;;
     esac
   fi
@@ -471,7 +482,10 @@ imcodes_install
     .replace(/__EXPECT_OS__/g, expectOs)
     .replace(/__CURL_PROTOCOL_FLAGS__/g, curlProtocolFlags)
     .replace(/__HTTPS_ARTIFACT_CURL_FLAGS__/g, httpsCurlProtocolFlags)
-    .replace(/__WGET_PROTOCOL_FLAGS__/g, wgetProtocolFlags)
+    .replace(/__SCRIPT_CURL_TIMEOUT_FLAGS__/g, SCRIPT_CURL_TIMEOUT_FLAGS)
+    .replace(/__ARTIFACT_CURL_TIMEOUT_FLAGS__/g, '--connect-timeout 15 --speed-time 45 --speed-limit 1024 --max-time 600')
+    .replace('__PAYLOAD_DOWNLOAD_TIMEOUT__', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD)
+    .replace('__BINARY_DOWNLOAD_TIMEOUT__', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY)
     .replace(/__PAYLOAD_PATH__/g, CONTROLLED_NODE_INSTALL_PAYLOAD_PATH)
     .replace(/__TICKET_FIELD__/g, CONTROLLED_NODE_INSTALL_TICKET_FIELD)
     .replace(/__INSTALL_SUBCMD__/g, CONTROLLED_NODE_INSTALL_SUBCOMMAND)
@@ -699,5 +713,5 @@ export function controlledNodeInstallCommand(
   // reaching the operator is illegitimate by construction.
   return os === 'win'
     ? `irm -MaximumRedirection 0 ${url} | iex`
-    : `curl -fsSL ${curlTransportFlags(serverUrl)} ${url} | sudo sh`;
+    : `curl -fsSL ${curlTransportFlags(serverUrl)} ${SCRIPT_CURL_TIMEOUT_FLAGS} ${url} | sudo sh`;
 }

@@ -28,6 +28,7 @@ const pkgDir = path.resolve(__dirname, '..', '..');
 const version = require(path.join(pkgDir, 'package.json')).version;
 if (process.argv[2] === '--version') { console.log(version); process.exit(0); }
 if (process.argv[2] === 'repair-watchdog') {
+  if (!process.argv.includes('--preserve-registration')) process.exit(2);
   if (fs.existsSync(path.join(pkgDir, 'UNHEALTHY'))) process.exit(0);
   const child = cp.spawn(process.execPath, [path.join(__dirname, 'daemon.js')], { detached: true, stdio: 'ignore', windowsHide: true });
   child.unref();

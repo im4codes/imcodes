@@ -24,7 +24,7 @@ import { isLegacySupervisionPeriodicEnabled } from '../../../shared/legacy-super
 import logger from '../../util/logger.js';
 import { resolve as resolvePath } from 'node:path';
 import { getSession, listSessions, type SessionRecord } from '../../store/session-store.js';
-import { restartSession } from '../../agent/session-manager.js';
+import { isStoredTransportSession, restartSession } from '../../agent/session-manager.js';
 import {
   TASK_PAIR_AGGREGATE_NOTICE_ID,
   TASK_PAIR_BOTH_IDLE_NUDGE_MS,
@@ -48,6 +48,7 @@ import {
   type TaskPairState,
 } from '../../../shared/task-pair.js';
 import { getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
+import { emitSchedulingTimelineEvent } from './suspension.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
 import { runIntegrationDriftPass } from './integration-drift.js';
@@ -248,6 +249,21 @@ async function defaultImportLegacy(now: number): Promise<void> {
   importLegacyTasks(getSupervisionTaskRegistry(), now);
 }
 
+function latestUnresolvedDecisionRequest(project: string, pair: TaskPairState) {
+  const store = getTaskPairStore();
+  const req = store.latestDecisionRequest(project, pair.taskId, Math.max(1, pair.round), pair.deliveryRound ?? 1);
+  return req && !store.isDecisionResolved(req) ? req : undefined;
+}
+
+function buildRecoveryEpisodeKey(
+  sessionName: string,
+  record: Pick<SessionRecord, 'sessionInstanceId' | 'runtimeEpoch' | 'state' | 'error' | 'restarts'>,
+  activityWatermark: number,
+  recoveryGeneration = 0,
+): string {
+  return `${sessionName}:${record.sessionInstanceId ?? ''}:${record.runtimeEpoch ?? ''}:${record.state}:${record.error ?? ''}:${record.restarts}:${activityWatermark}:g${recoveryGeneration}`;
+}
+
 export class TaskPairAutomation implements TaskPairScheduler {
   #timer?: NodeJS.Timeout;
   #bothIdleTimer?: NodeJS.Timeout;
@@ -351,6 +367,12 @@ export class TaskPairAutomation implements TaskPairScheduler {
           const saved = store.patchScheduling(stored.project, stored.state.taskId, s, next, this.#now());
           if (!saved) continue;
           stored = saved; s = next;
+          emitSchedulingTimelineEvent(saved, {
+            writer: 'daemon',
+            role: 'daemon',
+            verb: 'RESUME',
+            eventId: `deps-cleared:${saved.state.taskId}:${next.epoch}`,
+          });
         }
       }
       if (s.manual || s.dependsOn.length || !s.resumePending || (s.resumeRetryAt ?? 0) > this.#now()) continue;
@@ -381,6 +403,12 @@ export class TaskPairAutomation implements TaskPairScheduler {
       }
       const saved = store.patchScheduling(stored.project, stored.state.taskId, s, { ...s, resumePending: false, admitted: false, note: undefined, resumeRetryAt: undefined, resumedAt: this.#now() }, this.#now());
       if (!saved) continue;
+      emitSchedulingTimelineEvent(saved, {
+        writer: 'daemon',
+        role: 'daemon',
+        verb: 'RESUME',
+        eventId: `resume-settled:${saved.state.taskId}:${s.epoch}`,
+      });
       const now = this.#now();
       store.saveLiveness(saved.project, saved.state.taskId, { ...saved.liveness,
         activityExecutorAt: now, activityAuditorAt: now, lastTickAt: now,
@@ -631,6 +659,49 @@ export class TaskPairAutomation implements TaskPairScheduler {
     return this.#withQueueTimeout(this.#provision(input), 'provision', input.taskId);
   }
 
+  #clearRecoveredErrorNotices(stored: StoredTaskPair): void {
+    const pair = stored.state;
+    const store = getTaskPairStore();
+    const current = store.getPair(stored.project, pair.taskId);
+    if (!current) return;
+    const recoveredNames: string[] = [];
+    for (const name of [pair.executor, pair.auditor]) {
+      if (!name || name === TASK_PAIR_NO_AUDITOR) continue;
+      const record = getSession(name);
+      if (!record || record.state === 'error') continue;
+      const hadActiveError = current.liveness.participantRecoveryErrorActive?.[name] === true;
+      const hasStaleNotice = current.liveness.notified.some((item) => (
+        (item.startsWith(`participant-recovery:${name}:`) || item.startsWith(`participant-recovery-cap:${name}:`))
+        && item.includes(':error:')
+      ));
+      if (hadActiveError || hasStaleNotice) {
+        recoveredNames.push(name);
+      }
+    }
+    if (recoveredNames.length === 0) return;
+    const isStaleErrorNotice = (item: string) => (
+      recoveredNames.some((name) => (
+        (item.startsWith(`participant-recovery:${name}:`) || item.startsWith(`participant-recovery-cap:${name}:`))
+        && item.includes(':error:')
+      ))
+    );
+    for (const key of [...this.#participantRecoveryNoticeKeys]) {
+      if (isStaleErrorNotice(key)) this.#participantRecoveryNoticeKeys.delete(key);
+    }
+    const nextGenerations = { ...current.liveness.participantRecoveryGenerations };
+    const nextErrorActive = { ...current.liveness.participantRecoveryErrorActive };
+    for (const name of recoveredNames) {
+      nextGenerations[name] = (nextGenerations[name] ?? 0) + 1;
+      delete nextErrorActive[name];
+    }
+    store.saveLiveness(stored.project, pair.taskId, {
+      ...current.liveness,
+      participantRecoveryGenerations: nextGenerations,
+      participantRecoveryErrorActive: Object.keys(nextErrorActive).length > 0 ? nextErrorActive : undefined,
+      notified: current.liveness.notified.filter((item) => !isStaleErrorNotice(item)),
+    });
+  }
+
   /**
    * Recover a participant whose provider is in an error state (or whose
    * acting turn has gone idle without any material activity for the bounded
@@ -647,6 +718,8 @@ export class TaskPairAutomation implements TaskPairScheduler {
       || pair.status === 'passed') return false;
     const actingSide = taskPairSideToAct(pair);
     if (!actingSide) return false;
+    const waitingOnBrainFlags = (pair.flags.includes('needs_input') || pair.flags.includes('blocked')) && !pair.lastWaitResolution;
+    const waitingOnBrain = waitingOnBrainFlags || !!latestUnresolvedDecisionRequest(stored.project, pair);
     const candidates: Array<{ side: 'executor' | 'auditor'; name: string | undefined; activityAt: number | undefined }> = [
       { side: 'executor', name: pair.executor, activityAt: stored.liveness.activityExecutorAt ?? stored.liveness.progressExecutorAt },
       { side: 'auditor', name: pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR ? pair.auditor : undefined, activityAt: stored.liveness.activityAuditorAt ?? stored.liveness.progressAuditorAt },
@@ -658,32 +731,61 @@ export class TaskPairAutomation implements TaskPairScheduler {
       const record = getSession(candidate.name);
       if (!record || this.#busy(candidate.name)) continue;
       const crashed = record.state === 'error';
-      const silent = record.state === 'idle'
+      const transportNoCustomRestart = isStoredTransportSession(record) && !this.#deps.restartParticipant;
+      // Transport sessions are provider-managed: tmux restartSession() is a no-op returning false.
+      // Never treat healthy idle transport sessions or participants waiting on Brain as needing tmux recovery.
+      const silent = !waitingOnBrain
+        && !transportNoCustomRestart
+        && record.state === 'idle'
         && candidate.side === actingSide
         && now - (candidate.activityAt ?? pair.updatedAt) >= this.#participantHealthMs();
       if (!crashed && !silent) continue;
-      let latest = getTaskPairStore().getPair(stored.project, pair.taskId);
+      const latest = getTaskPairStore().getPair(stored.project, pair.taskId);
       const priorAttempts = latest?.liveness.participantRecoveryAttempts ?? 0;
       const priorAt = latest?.liveness.participantRecoveryLastAt ?? 0;
-      const recoveryKey = `participant-recovery:${candidate.name}`;
-      const capKey = `participant-recovery-cap:${candidate.name}`;
-      if (latest && priorAt > 0 && now - priorAt >= TASK_PAIR_PARTICIPANT_RECOVERY_WINDOW_MS) {
-        this.#participantRecoveryNoticeKeys.delete(recoveryKey);
-        this.#participantRecoveryNoticeKeys.delete(capKey);
-        latest = {
-          ...latest,
-          liveness: {
-            ...latest.liveness,
-            notified: latest.liveness.notified.filter((item) => item !== recoveryKey && item !== capKey),
-          },
-        };
-        getTaskPairStore().saveLiveness(stored.project, pair.taskId, latest.liveness);
-      }
-      if (priorAttempts >= TASK_PAIR_PARTICIPANT_RECOVERY_MAX_ATTEMPTS
-        && now - priorAt < TASK_PAIR_PARTICIPANT_RECOVERY_WINDOW_MS) {
-        if (latest && !latest.liveness.notified.includes(capKey)) {
+      const activityWatermark = candidate.activityAt ?? 0;
+      const recoveryGeneration = latest?.liveness.participantRecoveryGenerations?.[candidate.name] ?? 0;
+      const episodeKey = buildRecoveryEpisodeKey(candidate.name, record, activityWatermark, recoveryGeneration);
+      const nextErrorActive = crashed
+        ? { ...latest?.liveness.participantRecoveryErrorActive, [candidate.name]: true as const }
+        : latest?.liveness.participantRecoveryErrorActive;
+      const priorBudgetEpisodeKey = latest?.liveness.participantRecoveryEpisodeKey;
+      const episodeChangedSinceLastAttempt = priorBudgetEpisodeKey !== episodeKey;
+      const recoveryKey = `participant-recovery:${episodeKey}`;
+      const capKey = `participant-recovery-cap:${episodeKey}`;
+      const windowElapsed = priorAt > 0 && now - priorAt >= TASK_PAIR_PARTICIPANT_RECOVERY_WINDOW_MS;
+      const resetWindowBudget = episodeChangedSinceLastAttempt && windowElapsed;
+
+      if (transportNoCustomRestart && crashed) {
+        this.#recoverySeenThisTick.add(candidate.name);
+        const alreadyNotified = !!latest && (
+          latest.liveness.notified.includes(recoveryKey)
+          || this.#participantRecoveryNoticeKeys.has(recoveryKey)
+        );
+        if (!alreadyNotified && latest) {
+          this.#participantRecoveryNoticeKeys.add(recoveryKey);
           getTaskPairStore().saveLiveness(stored.project, pair.taskId, {
             ...latest.liveness,
+            participantRecoveryLastAt: now,
+            participantRecoveryEpisodeKey: episodeKey,
+            participantRecoveryErrorActive: nextErrorActive,
+            notified: [...latest.liveness.notified, recoveryKey],
+          });
+          this.#queueLineNotice(latest.state, 'participant-recovery-failed', `Participant ${candidate.name} is in an error state for ${pair.taskId}; transport sessions require provider recovery or Brain intervention.`);
+        }
+        return true;
+      }
+
+      const effectivePriorAttempts = resetWindowBudget ? 0 : priorAttempts;
+      if (effectivePriorAttempts >= TASK_PAIR_PARTICIPANT_RECOVERY_MAX_ATTEMPTS) {
+        // Never overwrite participantRecoveryEpisodeKey on a cap skip: a new episode first
+        // observed inside the cooldown window must remain distinct so it gets a recovery
+        // attempt once the 5-minute window elapses.
+        if (latest && !latest.liveness.notified.includes(capKey) && !this.#participantRecoveryNoticeKeys.has(capKey)) {
+          this.#participantRecoveryNoticeKeys.add(capKey);
+          getTaskPairStore().saveLiveness(stored.project, pair.taskId, {
+            ...latest.liveness,
+            ...(crashed ? { participantRecoveryErrorActive: nextErrorActive } : {}),
             participantRecoveryEscalatedAt: now,
             notified: [...latest.liveness.notified, capKey],
           });
@@ -694,11 +796,15 @@ export class TaskPairAutomation implements TaskPairScheduler {
       this.#recoverySeenThisTick.add(candidate.name);
       this.#recoveryCountThisTick += 1;
       const attemptAt = now;
+      if (resetWindowBudget) this.#participantRecoveryNoticeKeys.delete(capKey);
       if (latest) {
         getTaskPairStore().saveLiveness(stored.project, pair.taskId, {
           ...latest.liveness,
-          participantRecoveryAttempts: priorAt && now - priorAt >= TASK_PAIR_PARTICIPANT_RECOVERY_WINDOW_MS ? 1 : priorAttempts + 1,
+          participantRecoveryAttempts: effectivePriorAttempts + 1,
           participantRecoveryLastAt: attemptAt,
+          participantRecoveryEpisodeKey: episodeKey,
+          ...(resetWindowBudget ? { notified: latest.liveness.notified.filter((item) => item !== capKey) } : {}),
+          ...(crashed ? { participantRecoveryErrorActive: nextErrorActive } : {}),
           participantRecoveryEscalatedAt: undefined,
         });
       }
@@ -718,20 +824,29 @@ export class TaskPairAutomation implements TaskPairScheduler {
       // One notice per participant/pair recovery episode, not one per tick or
       // one per retry in the bounded restart window.  The durable key also
       // survives a daemon restart without re-spamming Brain.
-      const key = recoveryKey;
-      const wasNotified = fresh.liveness.notified.includes(key) || this.#participantRecoveryNoticeKeys.has(key);
       const restarted = getSession(candidate.name);
+      const postEpisodeKey = restarted
+        ? buildRecoveryEpisodeKey(candidate.name, restarted, activityWatermark, recoveryGeneration)
+        : episodeKey;
+      const key = recoveryKey;
+      const postKey = `participant-recovery:${postEpisodeKey}`;
+      const wasNotified = fresh.liveness.notified.includes(key) || this.#participantRecoveryNoticeKeys.has(key);
       const restartId = restarted?.runtimeEpoch
         ?? `${candidate.name}:${restarted?.restarts ?? priorAttempts}:${attemptAt}`;
       const recoveryAlreadyDelivered = fresh.liveness.participantRecoveryRestartId === restartId;
+      const addedKeys = [
+        ...(!wasNotified ? [key] : []),
+        ...(!ok && postKey !== key && !fresh.liveness.notified.includes(postKey) ? [postKey] : []),
+      ];
       const next = {
         ...fresh.liveness,
+        ...(!ok ? { participantRecoveryEpisodeKey: postEpisodeKey } : {}),
         ...(ok ? {
           participantRecoveryAt: now,
           participantRecoverySession: candidate.name,
           participantRecoveryCount: (fresh.liveness.participantRecoveryCount ?? 0) + 1,
         } : {}),
-        ...(!wasNotified ? { notified: [...fresh.liveness.notified, key] } : {}),
+        ...(addedKeys.length > 0 ? { notified: [...fresh.liveness.notified, ...addedKeys] } : {}),
         ...(ok ? {
           participantRecoveryRestartId: restartId,
           ...(candidate.side === 'executor'
@@ -761,6 +876,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
       }
       if (!wasNotified) {
         this.#participantRecoveryNoticeKeys.add(key);
+        if (postKey !== key) this.#participantRecoveryNoticeKeys.add(postKey);
         this.#queueLineNotice(fresh.state, 'participant-recovery-failed', `Participant ${candidate.name} could not be automatically recovered for ${pair.taskId}; the restart budget or provider state requires Brain intervention.`);
       }
       // The attempt (including a bounded failure) handled this pair for the
@@ -810,19 +926,17 @@ export class TaskPairAutomation implements TaskPairScheduler {
     const pair = stored.state;
     if (!TASK_PAIR_DECISION_REMINDER_STATUSES.includes(pair.status) || isTaskPairSuspended(pair)) return;
     const store = getTaskPairStore();
-    const records = store.listDecisions(stored.project, [pair.taskId], 100).filter((record) => record.round === pair.round);
-    const latestRequest = records.find((record) => record.kind === 'request');
+    const latestRequest = latestUnresolvedDecisionRequest(stored.project, pair);
     if (!latestRequest) return;
-    const latestDecision = records.find((record) => record.kind === 'decision');
     if (!taskPairDecisionReminderDue({
       status: pair.status, now, pairUpdatedAt: pair.updatedAt,
-      latestRequestAt: latestRequest.at, latestDecisionAt: latestDecision?.at, reminderAt: stored.liveness.decisionReminderAt,
+      latestRequestAt: latestRequest.at, latestDecisionAt: undefined, reminderAt: stored.liveness.decisionReminderAt,
     })) return;
     store.saveLiveness(stored.project, pair.taskId, { ...stored.liveness, decisionReminderAt: now });
     this.#queueLineNotice(
       pair,
       'decision-pending',
-      `Pair ${pair.taskId} has an unanswered ${latestRequest.kind} for round ${pair.round} since ${new Date(latestRequest.at).toISOString()}; Brain must record the final decision with pair_decision_record.`,
+      `Pair ${pair.taskId} has an unanswered ${latestRequest.kind} for round ${Math.max(1, pair.round)} since ${new Date(latestRequest.at).toISOString()}; Brain must record the final decision with pair_decision_record.`,
     );
   }
 
@@ -864,7 +978,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
    */
   async #detectExternalParticipantRestart(stored: StoredTaskPair): Promise<boolean> {
     const pair = stored.state;
-    let live = stored.liveness;
+    let live = getTaskPairStore().getPair(stored.project, pair.taskId)?.liveness ?? stored.liveness;
     let changed = false;
     let delivered = false;
     for (const candidate of [
@@ -875,7 +989,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
       if (!this.#scheduleStillCurrent(stored.project, pair)) return delivered;
       const record = getSession(candidate.name);
       const epoch = record?.runtimeEpoch;
-      if (!epoch) continue;
+      if (!epoch || record.state === 'error') continue;
       if (live[candidate.observedSession] !== undefined && live[candidate.observedSession] !== candidate.name) {
         live = { ...live, [candidate.observedSession]: candidate.name, [candidate.observed]: epoch };
         changed = true;
@@ -1027,11 +1141,13 @@ export class TaskPairAutomation implements TaskPairScheduler {
           await refreshTaskPairWorkspaceHead(stored.project, stored.state.taskId);
           if (isTaskPairSuspended(store.getPair(stored.project, stored.state.taskId)?.state ?? stored.state)) continue;
           // A participant that is not a session at all cannot be nudged, restarted or recovered: Brain is told its name instead.
-          const missingParticipant = this.#reportMissingParticipants(stored);
-          const externallyRecovered = !missingParticipant && await this.#detectExternalParticipantRestart(stored);
-          const recovered = missingParticipant || externallyRecovered || await this.#recoverParticipant(stored, now);
+          this.#clearRecoveredErrorNotices(stored);
+          const freshStored = store.getPair(stored.project, stored.state.taskId) ?? stored;
+          const missingParticipant = this.#reportMissingParticipants(freshStored);
+          const externallyRecovered = !missingParticipant && await this.#detectExternalParticipantRestart(freshStored);
+          const recovered = missingParticipant || externallyRecovered || await this.#recoverParticipant(freshStored, now);
           if (!recovered) {
-            this.#checkEscalatedExecutor(stored, now);
+            this.#checkEscalatedExecutor(freshStored, now);
             // The follow-up reminder updates liveness immediately; refresh the
             // stored pair before the ordinary heartbeat so its stale snapshot
             // cannot overwrite the reminder count/timestamp in the same tick.

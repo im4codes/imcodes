@@ -8,6 +8,10 @@ import {
   resolveMachineGroup,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
+import {
+  isControlledNodeUpgradingRestart,
+  useControlledNodeUpgradingExpiryTick,
+} from '../controlled-node-remote-desktop.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 
@@ -27,6 +31,7 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
   const groups = machineGroupsOf(machines);
   const group = resolveMachineGroup(rememberedGroup, machines);
   const visible = machinesInGroup(machines, group);
+  useControlledNodeUpgradingExpiryTick(visible);
 
   useEffect(() => {
     void refetch().catch(() => {});
@@ -73,11 +78,14 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
           {visible.map((machine) => {
             const selectable = canOpenRemoteDesktopMachine(machine);
             const statusSymbol = machine.online ? '●' : '○';
-            const disabledReason = !machine.online
-              ? t('controlled_nodes.offline', { defaultValue: 'Offline' })
-              : !machine.execEnabled
-                ? t('controlled_nodes.exec_off', { defaultValue: 'Exec disabled' })
-                : t('mobile_menu.remote_unavailable', { defaultValue: 'Remote desktop unavailable' });
+            const isUpgradingRestart = isControlledNodeUpgradingRestart(machine);
+            const disabledReason = isUpgradingRestart
+              ? t('controlled_nodes.status_upgrading', { defaultValue: 'Updating / Restarting…' })
+              : !machine.online
+                ? t('controlled_nodes.offline', { defaultValue: 'Offline' })
+                : !machine.execEnabled
+                  ? t('controlled_nodes.exec_off', { defaultValue: 'Exec disabled' })
+                  : t('mobile_menu.remote_unavailable', { defaultValue: 'Remote desktop unavailable' });
             const buttonTitle = selectable
               ? t('mobile_menu.remote_connect_label', {
                   name: machine.displayName,

@@ -5,11 +5,16 @@ import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { randomHex, signJwt } from '../security/crypto.js';
 import { requireAuth, resolveServerMembershipRole } from '../security/authorization.js';
-import { pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
+import {
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
+import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
+import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
-import { WsBridge } from '../ws/bridge.js';
 import {
+  authorizeTabShareGrantInTx,
   createOrUpdateShare,
   deriveShareTransitionKey,
   listActiveSharesForUser,
@@ -22,6 +27,7 @@ import {
   InvalidShareExecGrantError,
   shareTargetRef,
   shareTargetSessionName,
+  TabSharePolicyDeniedError,
   updateShare,
   writeShareAuditEvent,
   type ShareRole,
@@ -106,11 +112,19 @@ function fallbackTargetLabel(share: Awaited<ReturnType<typeof listActiveSharesFo
   return shareTargetSessionName(share.target) ?? share.target.subSessionId;
 }
 
-async function recipientShareEntry(db: Env['DB'], share: Awaited<ReturnType<typeof listActiveSharesForUser>>[number]) {
+async function recipientShareEntry(
+  db: Env['DB'],
+  share: Awaited<ReturnType<typeof listActiveSharesForUser>>[number],
+  blockMyPrivateDevices = false,
+) {
   let serverName: string | null = null;
   let targetLabel: string | null = null;
   let serverStatus: string | null = null;
   let lastHeartbeatAt: number | null = null;
+  let sessionState: string | null = null;
+  let agentType: string | null = null;
+  let parentSessionName: string | null = null;
+  let targetAvailable = false;
   if (share.target.kind === 'server') {
     const row = await db.queryOne<{ name: string; node_role: string | null; status: string | null; last_heartbeat_at: number | null }>(
       'SELECT name, node_role, status, last_heartbeat_at FROM servers WHERE id = $1',
@@ -119,32 +133,55 @@ async function recipientShareEntry(db: Env['DB'], share: Awaited<ReturnType<type
     // A controlled server uses the same FK-backed grant store, but is consumed
     // only by /api/machines. Never turn it into a shared daemon/session entry.
     if (row?.node_role === NODE_ROLE.CONTROLLED) return null;
+    targetAvailable = Boolean(row);
     serverName = row?.name ?? null;
     targetLabel = row?.name ?? null;
     serverStatus = row?.status ?? null;
     lastHeartbeatAt = row?.last_heartbeat_at ?? null;
   } else if (share.target.kind === 'main') {
-    const row = await db.queryOne<{ server_name: string; label: string | null; project_name: string | null; status: string | null; last_heartbeat_at: number | null }>(
-      `SELECT sv.name AS server_name, s.label, s.project_name, sv.status, sv.last_heartbeat_at
+    const row = await db.queryOne<{
+      server_name: string;
+      label: string | null;
+      project_name: string | null;
+      session_state: string | null;
+      agent_type: string | null;
+      status: string | null;
+      last_heartbeat_at: number | null;
+    }>(
+      `SELECT sv.name AS server_name, s.label, s.project_name, s.state AS session_state, s.agent_type AS agent_type, sv.status, sv.last_heartbeat_at
          FROM sessions s
          JOIN servers sv ON sv.id = s.server_id
         WHERE s.server_id = $1 AND s.name = $2`,
       [share.serverId, share.target.sessionName],
     );
+    targetAvailable = Boolean(row);
     serverName = row?.server_name ?? null;
     targetLabel = row?.label?.trim() || row?.project_name?.trim() || null;
+    sessionState = row?.session_state ?? null;
+    agentType = row?.agent_type ?? null;
     serverStatus = row?.status ?? null;
     lastHeartbeatAt = row?.last_heartbeat_at ?? null;
   } else {
-    const row = await db.queryOne<{ server_name: string; label: string | null; type: string | null; status: string | null; last_heartbeat_at: number | null }>(
-      `SELECT sv.name AS server_name, ss.label, ss.type, sv.status, sv.last_heartbeat_at
+    const row = await db.queryOne<{
+      server_name: string;
+      label: string | null;
+      type: string | null;
+      parent_session: string | null;
+      closed_at: number | null;
+      status: string | null;
+      last_heartbeat_at: number | null;
+    }>(
+      `SELECT sv.name AS server_name, ss.label, ss.type, ss.parent_session AS parent_session, ss.closed_at AS closed_at, sv.status, sv.last_heartbeat_at
          FROM sub_sessions ss
          JOIN servers sv ON sv.id = ss.server_id
         WHERE ss.server_id = $1 AND ss.id = $2`,
       [share.serverId, share.target.subSessionId],
     );
+    targetAvailable = Boolean(row && row.closed_at == null);
     serverName = row?.server_name ?? null;
     targetLabel = row?.label?.trim() || row?.type?.trim() || null;
+    agentType = row?.type ?? null;
+    parentSessionName = row?.parent_session ?? null;
     serverStatus = row?.status ?? null;
     lastHeartbeatAt = row?.last_heartbeat_at ?? null;
   }
@@ -156,13 +193,17 @@ async function recipientShareEntry(db: Env['DB'], share: Awaited<ReturnType<type
     targetRef: shareTargetRef(share.target),
     targetSessionName: shareTargetSessionName(share.target),
     role: share.role,
-    availability: 'available',
-    status: 'active',
+    availability: targetAvailable ? 'available' : 'unavailable',
+    status: targetAvailable ? 'active' : 'target-unavailable',
     targetLabel: targetLabel ?? fallbackTargetLabel(share),
     historyCutoffAt: 0,
     expiresAt: share.expiresAt,
     serverStatus: serverStatus ?? null,
     lastHeartbeatAt: lastHeartbeatAt ?? null,
+    blockMyPrivateDevices,
+    ...(sessionState ? { sessionState } : {}),
+    ...(agentType ? { agentType } : {}),
+    ...(parentSessionName ? { parentSessionName } : {}),
   };
 }
 
@@ -240,7 +281,14 @@ async function auditShareLifecycle(c: Context<{ Bindings: Env; Variables: { user
 tabSharingRoutes.get('/shares', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
   const shares = await listActiveSharesForUser(c.env.DB, userId, Date.now());
-  const entries = await Promise.all(shares.map((share) => recipientShareEntry(c.env.DB, share)));
+  const blockedServerIds = await listServerPrivateDeviceBlocksForUser(
+    c.env.DB,
+    userId,
+    shares.map((share) => share.serverId),
+  );
+  const entries = await Promise.all(
+    shares.map((share) => recipientShareEntry(c.env.DB, share, blockedServerIds.has(share.serverId))),
+  );
   return c.json({ shares: entries.filter((entry) => entry !== null) });
 });
 
@@ -256,6 +304,9 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
   }
   const coverage = await resolveEffectiveShareCoverage(c.env.DB, { userId, target, now: Date.now() });
   if (!coverage) return c.json({ error: 'forbidden', reason: 'share-revoked' }, 403);
+  const effectiveTarget: ShareTarget = (target.kind === 'main' && coverage.serverParticipantAuthority === true)
+    ? { kind: 'server', serverId: target.serverId }
+    : target;
 
   const server = await c.env.DB.queryOne<{ id: string; name: string; status: string | null; last_heartbeat_at: number | null }>(
     'SELECT id, name, status, last_heartbeat_at FROM servers WHERE id = $1',
@@ -268,13 +319,13 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
   // share's sub-session list, so they are excluded (default).
   const subRows = await getSubSessionsByServer(c.env.DB, target.serverId, { includeExecutionClones: false });
   const subSessions = (() => {
-    if (target.kind === 'server') return subRows;
+    if (effectiveTarget.kind === 'server') return subRows;
     const covered = new Set<string>([
-      target.kind === 'main' ? target.sessionName : `deck_sub_${target.subSessionId}`,
+      effectiveTarget.kind === 'main' ? effectiveTarget.sessionName : `deck_sub_${effectiveTarget.subSessionId}`,
     ]);
     const includedIds = new Set<string>();
-    if (target.kind === 'subsession') {
-      includedIds.add(target.subSessionId);
+    if (effectiveTarget.kind === 'subsession') {
+      includedIds.add(effectiveTarget.subSessionId);
     }
     let added = true;
     while (added) {
@@ -292,13 +343,58 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
     }
     return subRows.filter((subSession) => includedIds.has(subSession.id));
   })();
-  const sessions = target.kind === 'server'
-    ? mainRows
-    : target.kind === 'main'
-      ? mainRows.filter((session) => session.name === target.sessionName)
-      : mainRows.filter((session) => subSessions.some((subSession) => subSession.parent_session === session.name));
+  const { WsBridge } = await import('../ws/bridge.js');
   const bridge = WsBridge.get(target.serverId);
+  const publicMainRows = mainRows.filter((session) => !bridge.isIncognitoSessionName(session.name));
+  const sessions = effectiveTarget.kind === 'server'
+    ? publicMainRows
+    : effectiveTarget.kind === 'main'
+      ? publicMainRows.filter((session) => session.name === effectiveTarget.sessionName)
+      : publicMainRows.filter((session) => subSessions.some((subSession) => subSession.parent_session === session.name));
   const includeActiveDispatch = coverage.effectiveRole === 'participant';
+
+  const projectedSessions = (() => {
+    if (effectiveTarget.kind !== 'server' || !bridge.hasReceivedActiveMainSessionSnapshot()) {
+      return sessions.map((session) => ({
+        sessionName: session.name,
+        title: session.label?.trim() || session.project_name,
+        state: session.state,
+        agentType: session.agent_type,
+        [SUPERVISION_MODE_PROJECTION_KEY]: projectSharedSessionSupervisionMode(session.transport_config),
+        ...(includeActiveDispatch
+          ? { activeDispatchId: bridge.getActiveDispatchIdForSession(session.name) }
+          : {}),
+      }));
+    }
+    const dbByName = new Map(sessions.map((row) => [row.name, row]));
+    const liveByName = new Map(
+      bridge.getPublicActiveMainSessions()
+        .filter((row) => !row.name.startsWith('deck_sub_'))
+        .map((row) => [row.name, row]),
+    );
+    const orderedNames = [
+      ...sessions.map((row) => row.name),
+      ...Array.from(liveByName.keys()).filter((name) => !dbByName.has(name)),
+    ];
+    return orderedNames.map((name) => {
+      const dbRow = dbByName.get(name);
+      const liveRow = liveByName.get(name);
+      return {
+        sessionName: name,
+        title: liveRow?.label?.trim()
+          || dbRow?.label?.trim()
+          || liveRow?.project
+          || dbRow?.project_name
+          || name,
+        state: liveRow?.state ?? dbRow?.state ?? 'stopped',
+        agentType: liveRow?.agentType || dbRow?.agent_type || '',
+        [SUPERVISION_MODE_PROJECTION_KEY]: projectSharedSessionSupervisionMode(dbRow?.transport_config),
+        ...(includeActiveDispatch
+          ? { activeDispatchId: bridge.getActiveDispatchIdForSession(name) }
+          : {}),
+      };
+    });
+  })();
 
   return c.json({
     server: {
@@ -307,18 +403,9 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
       status: server.status,
       lastHeartbeatAt: server.last_heartbeat_at,
     },
-    target,
+    target: effectiveTarget,
     coverage,
-    sessions: sessions.map((session) => ({
-      sessionName: session.name,
-      title: session.label?.trim() || session.project_name,
-      state: session.state,
-      agentType: session.agent_type,
-      [SUPERVISION_MODE_PROJECTION_KEY]: projectSharedSessionSupervisionMode(session.transport_config),
-      ...(includeActiveDispatch
-        ? { activeDispatchId: bridge.getActiveDispatchIdForSession(session.name) }
-        : {}),
-    })),
+    sessions: projectedSessions,
     subSessions: subSessions.map((subSession) => {
       const subState = bridge.getActiveSubSessionState(`deck_sub_${subSession.id}`);
       return {
@@ -347,6 +434,10 @@ tabSharingRoutes.post('/shares/ws-ticket', requireAuth(), async (c) => {
   if (await isControlledNodeShareTarget(c.env.DB, target)) {
     return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
   }
+  const userAccess = await loadUserAccess(c.env.DB, userId);
+  const callerIssuedAt = c.get('authIssuedAt' as never) as number | undefined;
+  const userDecision = evaluateUserAccess(userAccess, callerIssuedAt);
+  if (!userDecision.ok) return c.json({ error: userDecision.code }, 403);
   const issuedAt = Date.now();
   const snapshot = await resolveEffectiveShareCoverage(c.env.DB, { userId, target, now: issuedAt });
   if (!snapshot) return c.json({ error: 'forbidden', reason: 'share-revoked' }, 403);
@@ -365,6 +456,7 @@ tabSharingRoutes.post('/shares/ws-ticket', requireAuth(), async (c) => {
     snapshot,
     issuedAt,
     expiresAt,
+    sva: userAccess?.sessionsValidAfter ?? 0,
   };
   const ttlSeconds = Math.max(1, Math.ceil((expiresAt - issuedAt) / 1000));
   const ticket = signJwt(claims as unknown as Record<string, unknown>, c.env.JWT_SIGNING_KEY, ttlSeconds);
@@ -396,6 +488,16 @@ tabSharingRoutes.get('/server/:serverId/shares', requireAuth(), async (c) => {
   const execGrants = await listServerShareExecGrants(c.env.DB, serverId);
   return c.json({ shares: shares.map((share) => managedShareView(share, userById.get(share.targetUserId), execGrants.get(share.id) === true)) });
 });
+
+function respondTabSharePolicyDenied(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  denied: { status: 400 | 403 | 404 | 409; error: string; reason?: string; hideTarget?: boolean },
+): Response {
+  if (denied.hideTarget || denied.status === 400 || denied.status === 404) {
+    return c.json({ error: 'invalid_body', reason: 'target_user_unavailable' }, 400);
+  }
+  return c.json(denied.reason ? { error: denied.error, reason: denied.reason } : { error: denied.error }, denied.status);
+}
 
 tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
@@ -439,18 +541,40 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
   const target = await normalizeExistingShareTarget(c.env.DB, parsed.data.target as ShareTargetInput);
   if (!target) return c.json({ error: 'invalid_body', reason: 'share-target-unavailable' }, 400);
 
-  let share: Awaited<ReturnType<typeof createOrUpdateShare>>;
+  let txResult:
+    | { kind: 'ok'; share: Awaited<ReturnType<typeof createOrUpdateShare>> }
+    | { kind: 'target_unavailable' };
   try {
-    // One upsert changes role/expiry/grant together; POST omission revokes a prior grant.
-    share = await createOrUpdateShare(c.env.DB, {
-      id: randomHex(16), target, targetUserId, role: parsed.data.role as ShareRole,
-      createdBy: userId, expiresAt: parsed.data.expiresAt ?? null,
-      execGranted: parsed.data.execGranted, now,
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const authz = await authorizeTabShareGrantInTx(tx, {
+        actorUserId: userId,
+        serverId,
+        targetUserId,
+      });
+      if (authz === 'target_unavailable') {
+        return { kind: 'target_unavailable' as const };
+      }
+      // One upsert changes role/expiry/grant together; POST omission revokes a prior grant.
+      const created = await createOrUpdateShare(tx, {
+        id: randomHex(16), target, targetUserId, role: parsed.data.role as ShareRole,
+        createdBy: userId, expiresAt: parsed.data.expiresAt ?? null,
+        execGranted: parsed.data.execGranted, now,
+      });
+      return { kind: 'ok' as const, share: created };
     });
   } catch (error) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(error);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+    if (error instanceof TabSharePolicyDeniedError) {
+      return respondTabSharePolicyDenied(c, { status: error.status, error: error.code, reason: error.reason, hideTarget: error.hideTarget });
+    }
     if (error instanceof InvalidShareExecGrantError) return c.json({ error: 'invalid_body', reason: error.message }, 400);
     throw error;
   }
+  if (txResult.kind === 'target_unavailable') {
+    return c.json({ error: 'invalid_body', reason: 'share-target-unavailable' }, 400);
+  }
+  const share = txResult.share;
   const wantsExecGrant = share.execGranted;
   await auditShareLifecycle(c, {
     actionType: share.createdAt === now ? 'share.create' : 'share.update',
@@ -462,7 +586,8 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
     snapshot: { role: share.role, expiresAt: share.expiresAt, ...(target.kind === 'server' ? { execGranted: wantsExecGrant } : {}) },
     createdAt: now,
   });
-  void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
+  void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
+  await import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {});
   return c.json({ share: managedShareView(share, targetUser, wantsExecGrant) }, share.createdAt === now ? 201 : 200);
 });
 
@@ -477,10 +602,20 @@ tabSharingRoutes.patch('/server/:serverId/shares/:shareId', requireAuth(), async
   let share: Awaited<ReturnType<typeof updateShare>>;
   try {
     share = await updateShare(c.env.DB, {
-      shareId: c.req.param('shareId') ?? '', serverId, role: parsed.data.role,
-      expiresAt: parsed.data.expiresAt, execGranted: parsed.data.execGranted, now,
+      shareId: c.req.param('shareId') ?? '',
+      serverId,
+      role: parsed.data.role,
+      expiresAt: parsed.data.expiresAt,
+      execGranted: parsed.data.execGranted,
+      actorUserId: userId,
+      now,
     });
   } catch (error) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(error);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+    if (error instanceof TabSharePolicyDeniedError) {
+      return respondTabSharePolicyDenied(c, { status: error.status, error: error.code, reason: error.reason, hideTarget: error.hideTarget });
+    }
     if (error instanceof InvalidShareExecGrantError) return c.json({ error: 'invalid_body', reason: error.message }, 400);
     throw error;
   }
@@ -496,7 +631,8 @@ tabSharingRoutes.patch('/server/:serverId/shares/:shareId', requireAuth(), async
     snapshot: { role: share.role, expiresAt: share.expiresAt, ...(share.target.kind === 'server' ? { execGranted } : {}) },
     createdAt: now,
   });
-  void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
+  void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
+  await import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {});
   return c.json({ share: managedShareView(share, await resolveUserByIdentifier(c.env.DB as Database, share.targetUserId), execGranted) });
 });
 
@@ -517,7 +653,8 @@ tabSharingRoutes.delete('/server/:serverId/shares/:shareId', requireAuth(), asyn
     snapshot: { revokedAt: share.revokedAt },
     createdAt: now,
   });
-  void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
+  void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
+  await import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {});
   await pauseRevokedSharedCronJobs(c.env.DB, { serverId, userId: share.targetUserId, now });
   return c.json({ share: managedShareView(share, await resolveUserByIdentifier(c.env.DB as Database, share.targetUserId)) });
 });

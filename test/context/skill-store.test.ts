@@ -35,7 +35,7 @@ Use quoted shell args.
     expect(parsed.content.trim()).toBe('Use quoted shell args.');
     expect(getProjectSkillEscapeHatchPath({ projectRoot: '/repo', category: 'Ops', skillName: 'Safe Shell' }))
       .toBe('/repo/.imc/skills/ops/safe-shell.md');
-    expect(getUserSkillPath({ homeDir: '/home/k', category: 'Ops', skillName: 'Safe Shell' }))
+    expect(getUserSkillPath({ homeDir: '/home/dev', category: 'Ops', skillName: 'Safe Shell' }))
       .toBe('/home/dev/.imcodes/skills/ops/safe-shell.md');
   });
 

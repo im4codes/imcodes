@@ -1169,6 +1169,20 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     );
     expect(container.textContent).toContain('upload.transport.direct');
     expect(fileApiMocks.downloadAttachment).not.toHaveBeenCalled();
+
+    const callOpts = directTransferMocks.downloadPreviewWithDirectFallback.mock.calls.at(-1)?.[0] as {
+      httpFallback?: () => Promise<void>;
+    };
+    expect(typeof callOpts.httpFallback).toBe('function');
+    fileApiMocks.downloadAttachment.mockResolvedValueOnce(undefined);
+    await callOpts.httpFallback!();
+    expect(fileApiMocks.downloadAttachment).toHaveBeenCalledWith(
+      'server-1',
+      'direct-handle-1',
+      undefined,
+      expect.any(AbortSignal),
+      { skipR2Fallback: true },
+    );
   });
 
   it('offers Show in folder, and no web-address Open file, on a finished fetch saved through the picker', async () => {
@@ -2461,16 +2475,20 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     vi.useFakeTimers();
     const { getByRole } = await renderPanel();
     const displayTab = getByRole('tab', { name: 'remote_desktop.display_name_main' });
+    voiceMocks.triggerHapticFeedback.mockClear();
     act(() => {
       pointer(displayTab, 'pointerdown', { pointerId: 44, clientX: 80, clientY: 60 });
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(550); });
     expect(getByRole('menu')).not.toBeNull();
+    expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledWith(20, 'medium');
+    expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledTimes(1);
     act(() => {
       pointer(displayTab, 'pointerup', { pointerId: 44, clientX: 80, clientY: 60 });
       (displayTab as HTMLButtonElement).click();
     });
     expect(setDisplayMode).not.toHaveBeenCalled();
+    expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledTimes(1);
   });
 
   it('does not leave a stale click suppression behind when a long press emits no click', async () => {
@@ -2715,6 +2733,7 @@ describe('RemoteDesktopPanel mobile gestures', () => {
   });
 
   it('moves the ring and its bound cursor marker to wherever the screen is tapped, and taps the ring there to left-click', async () => {
+    vi.useFakeTimers();
     const { container, stage, getByLabelText } = await renderPanel();
     act(() => {
       // clientY stays on the vertical center so the video's 16:9-into-4:3
@@ -2739,6 +2758,7 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     expect(ring.style.getPropertyValue('--touch-ring-y')).toBe(`${150 + 72}px`);
 
     pointerClick.mockClear();
+    voiceMocks.triggerHapticFeedback.mockClear();
     act(() => {
       pointer(ring, 'pointerdown', { pointerId: 12, clientX: 300, clientY: 150 });
       pointer(ring, 'pointerup', { pointerId: 12, clientX: 300, clientY: 150 });
@@ -2746,6 +2766,8 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     // Even though the ring itself is drawn lower, the click it fires lands at
     // the cursor marker's (true, unoffset) position.
     expect(pointerClick).toHaveBeenCalledWith('left', 0.75, 0.5);
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
   });
 
   it('drags the touch-mode ring to move the remote cursor relatively, without clicking', async () => {
@@ -2772,6 +2794,7 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     // The drag itself moved the cursor; release must not additionally click.
     expect(pointerClick).not.toHaveBeenCalled();
     expect(pointerButton).not.toHaveBeenCalled();
+    expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
   });
 
   it('holds the ring without moving and right-clicks on release', async () => {
@@ -2783,14 +2806,18 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     });
     const ring = getByLabelText('remote_desktop.touch_ring');
     pointerClick.mockClear();
+    voiceMocks.triggerHapticFeedback.mockClear();
     act(() => { pointer(ring, 'pointerdown', { pointerId: 11, clientX: 200, clientY: 150 }); });
     await act(async () => { await vi.advanceTimersByTimeAsync(550); });
     // Held: armed, and still free to become a drag, so nothing clicked yet.
     expect(ring.className).toContain('is-right');
     expect(pointerClick).not.toHaveBeenCalled();
+    expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledWith(20, 'medium');
+    expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledTimes(1);
     act(() => { pointer(ring, 'pointerup', { pointerId: 11, clientX: 200, clientY: 150 }); });
     expect(pointerClick).toHaveBeenCalledTimes(1);
     expect(pointerClick).toHaveBeenCalledWith('right', 0.5, 0.5);
+    expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledTimes(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
     expect(ring.className).not.toContain('is-right');
   });
@@ -2864,11 +2891,13 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     });
     const ring = getByLabelText('remote_desktop.touch_ring');
     pointerClick.mockClear();
+    voiceMocks.triggerHapticFeedback.mockClear();
     act(() => { pointer(ring, 'pointerdown', { pointerId: 13, clientX: 200, clientY: 150 }); });
     act(() => { pointer(ring, 'pointermove', { pointerId: 13, clientX: 230, clientY: 150 }); });
     await act(async () => { await vi.advanceTimersByTimeAsync(550); });
     expect(pointerClick).not.toHaveBeenCalledWith('right', expect.anything(), expect.anything());
     expect(ring.className).not.toContain('is-right');
+    expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
   });
 
   it('releases a captured mouse button even when pointer-up is outside video content', async () => {
@@ -3190,13 +3219,32 @@ describe('RemoteDesktopPanel mobile gestures', () => {
       });
     });
 
-    it('takes a PC operator\'s Linux selection on Control+Shift+C and forwards the terminal chord', async () => {
+    it('routes a PC operator\'s Control+Shift+C on Linux exclusively through the copy bridge without sending a duplicate KeyC', async () => {
       Object.defineProperty(navigator, 'clipboard', {
         configurable: true,
         value: { readText: vi.fn(async () => ''), writeText: vi.fn(async () => {}) },
       });
       await withControllerPlatform('Win32', async () => {
         const { stage } = await renderPanel(undefined, [...LINUX_TARGET_CAPABILITIES]);
+        let keydownEvent!: KeyboardEvent;
+        await act(async () => {
+          keydownEvent = new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'KeyC', key: 'c',
+            ctrlKey: true, shiftKey: true,
+          });
+          stage.dispatchEvent(keydownEvent);
+          await Promise.resolve();
+        });
+        expect(keydownEvent.defaultPrevented).toBe(true);
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(1);
+        expect(key).not.toHaveBeenCalled();
+        const keyupWhileHeld = press(stage, 'keyup', {
+          code: 'KeyC', key: 'c', ctrlKey: true, shiftKey: true,
+        });
+        expect(keyupWhileHeld.defaultPrevented).toBe(true);
+        expect(key).not.toHaveBeenCalled();
+
+        // Also consume KeyC auto-repeat and keyup cleanly even if Shift/Ctrl were lifted first.
         await act(async () => {
           stage.dispatchEvent(new KeyboardEvent('keydown', {
             bubbles: true, cancelable: true, code: 'KeyC', key: 'c',
@@ -3204,18 +3252,50 @@ describe('RemoteDesktopPanel mobile gestures', () => {
           }));
           await Promise.resolve();
         });
-        expect(requestRemoteClipboard).toHaveBeenCalledTimes(1);
-        expect(key).toHaveBeenCalledWith(
-          'KeyC', 'c', true, false, { control: true, alt: false },
-        );
-        const keyup = press(stage, 'keyup', {
+        let repeatAfterShiftRelease!: KeyboardEvent;
+        await act(async () => {
+          repeatAfterShiftRelease = new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, repeat: true, code: 'KeyC', key: 'c',
+            ctrlKey: true, shiftKey: false,
+          });
+          stage.dispatchEvent(repeatAfterShiftRelease);
+          await Promise.resolve();
+        });
+        expect(repeatAfterShiftRelease.defaultPrevented).toBe(true);
+        const keyupAfterModifiersLifted = press(stage, 'keyup', { code: 'KeyC', key: 'c' });
+        expect(keyupAfterModifiersLifted.defaultPrevented).toBe(true);
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(2);
+        expect(key).not.toHaveBeenCalled();
+
+        // Reverse boundary: bare Ctrl+C forwarded down -> Shift pressed during KeyC auto-repeat -> KeyC keyup
+        // must stay on the remote key path and emit a paired keyup rather than switching into consumed.
+        key.mockClear();
+        await act(async () => {
+          stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'KeyC', key: 'c',
+            ctrlKey: true, shiftKey: false,
+          }));
+          await Promise.resolve();
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(3);
+        expect(key).toHaveBeenNthCalledWith(1, 'KeyC', 'c', true, false, { control: true, alt: false });
+
+        await act(async () => {
+          stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, repeat: true, code: 'KeyC', key: 'c',
+            ctrlKey: true, shiftKey: true,
+          }));
+          await Promise.resolve();
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(3);
+        expect(key).toHaveBeenNthCalledWith(2, 'KeyC', 'c', true, true, { control: true, alt: false });
+
+        const keyupAfterShiftAdded = press(stage, 'keyup', {
           code: 'KeyC', key: 'c', ctrlKey: true, shiftKey: true,
         });
-        expect(keyup.defaultPrevented).toBe(true);
-        expect(key).toHaveBeenCalledWith(
-          'KeyC', 'c', false, false, { control: true, alt: false },
-        );
-        expect(requestRemoteClipboard).toHaveBeenCalledTimes(1);
+        expect(keyupAfterShiftAdded.defaultPrevented).toBe(true);
+        expect(key).toHaveBeenNthCalledWith(3, 'KeyC', 'c', false, false, { control: true, alt: false });
+        expect(key).toHaveBeenCalledTimes(3);
       });
     });
 
@@ -3636,12 +3716,15 @@ describe('RemoteDesktopPanel mobile gestures', () => {
   it('turns a long press into right-click and snaps a nearby double tap to one Windows target', async () => {
     const { stage } = await renderPanel();
     pointerButton.mockClear();
+    voiceMocks.triggerHapticFeedback.mockClear();
     vi.useFakeTimers();
 
     pointer(stage, 'pointerdown', { pointerId: 40, clientX: 200, clientY: 150 });
     act(() => { vi.advanceTimersByTime(550); });
     pointer(stage, 'pointerup', { pointerId: 40, clientX: 200, clientY: 150 });
     expect(pointerClick.mock.calls).toEqual([['right', 0.5, 0.5]]);
+    expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledWith(20, 'medium');
+    expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledTimes(1);
 
     pointerButton.mockClear();
     pointerClick.mockClear();
@@ -3655,6 +3738,264 @@ describe('RemoteDesktopPanel mobile gestures', () => {
       ['left', 0.5, 0.5],
     ]);
     expect(pointerButton).not.toHaveBeenCalled();
+  });
+
+  describe('mobile haptic feedback', () => {
+    it('does not trigger haptic feedback on short tap or when gesture moves before 550ms on stage', async () => {
+      vi.useFakeTimers();
+      const { stage } = await renderPanel();
+      voiceMocks.triggerHapticFeedback.mockClear();
+
+      // 1. Short tap (under 550ms)
+      pointer(stage, 'pointerdown', { pointerId: 101, clientX: 200, clientY: 150 });
+      act(() => { vi.advanceTimersByTime(200); });
+      pointer(stage, 'pointerup', { pointerId: 101, clientX: 200, clientY: 150 });
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+
+      // 2. Touch move exceeding threshold cancels long press
+      voiceMocks.triggerHapticFeedback.mockClear();
+      pointer(stage, 'pointerdown', { pointerId: 102, clientX: 200, clientY: 150 });
+      act(() => { vi.advanceTimersByTime(100); });
+      pointer(stage, 'pointermove', { pointerId: 102, clientX: 220, clientY: 150 });
+      act(() => { vi.advanceTimersByTime(550); });
+      pointer(stage, 'pointerup', { pointerId: 102, clientX: 220, clientY: 150 });
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+
+      // 3. Second finger arriving cancels single-finger long-press
+      voiceMocks.triggerHapticFeedback.mockClear();
+      pointer(stage, 'pointerdown', { pointerId: 103, clientX: 200, clientY: 150 });
+      act(() => { vi.advanceTimersByTime(100); });
+      pointer(stage, 'pointerdown', { pointerId: 104, clientX: 240, clientY: 180 });
+      act(() => { vi.advanceTimersByTime(550); });
+      pointer(stage, 'pointerup', { pointerId: 103, clientX: 200, clientY: 150 });
+      pointer(stage, 'pointerup', { pointerId: 104, clientX: 240, clientY: 180 });
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+
+      // 4. View-only mode (!snapshot.inputEnabled) does not trigger haptics
+      voiceMocks.triggerHapticFeedback.mockClear();
+      act(() => clientHooks[0]!.onSnapshot({
+        state: REMOTE_DESKTOP_STATE.CONNECTED,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 1,
+        inputEnabled: false,
+        displays: [{ id: 'display-1', name: 'Main', width: 800, height: 600, primary: true }],
+        layoutRevision: 1,
+        stream: null,
+      }));
+      pointer(stage, 'pointerdown', { pointerId: 105, clientX: 200, clientY: 150 });
+      act(() => { vi.advanceTimersByTime(550); });
+      pointer(stage, 'pointerup', { pointerId: 105, clientX: 200, clientY: 150 });
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+    });
+
+    it('does not trigger haptic feedback on display tab when moved or released before 550ms', async () => {
+      vi.useFakeTimers();
+      const { getByRole } = await renderPanel();
+      const displayTab = getByRole('tab', { name: 'remote_desktop.display_name_main' });
+
+      // 1. Released before 550ms
+      voiceMocks.triggerHapticFeedback.mockClear();
+      act(() => {
+        pointer(displayTab, 'pointerdown', { pointerId: 110, clientX: 80, clientY: 60 });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      act(() => {
+        pointer(displayTab, 'pointerup', { pointerId: 110, clientX: 80, clientY: 60 });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+
+      // 2. Moved > 10px before 550ms
+      voiceMocks.triggerHapticFeedback.mockClear();
+      act(() => {
+        pointer(displayTab, 'pointerdown', { pointerId: 111, clientX: 80, clientY: 60 });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      act(() => {
+        pointer(displayTab, 'pointermove', { pointerId: 111, clientX: 100, clientY: 60 });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(550); });
+      act(() => {
+        pointer(displayTab, 'pointerup', { pointerId: 111, clientX: 100, clientY: 60 });
+      });
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+    });
+
+    it('opens resolution menu on display tab long press in viewing mode without triggering haptic feedback, and suppresses haptics if mode switches to viewing during countdown', async () => {
+      vi.useFakeTimers();
+      const { getByRole } = await renderPanel();
+      const displayTab = getByRole('tab', { name: 'remote_desktop.display_name_main' });
+
+      const standardDisplays = [
+        {
+          id: 'display-primary', label: 'Display 1', primary: true, available: true,
+          width: 1920, height: 1080, dpiScale: 2.25, rotation: 0,
+        },
+        {
+          id: 'display-second', label: 'Display 2', primary: false, available: true,
+          width: 2560, height: 1440, dpiScale: 1.5, rotation: 0,
+        },
+      ];
+
+      // 1. In view-only mode from the start: menu opens, but 0 haptic feedback
+      act(() => clientHooks[0]!.onSnapshot({
+        state: REMOTE_DESKTOP_STATE.CONNECTED,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 1,
+        inputEnabled: false,
+        displays: standardDisplays,
+        selectedDisplayId: 'display-primary',
+        layoutRevision: 1,
+        stream: null,
+      }));
+      voiceMocks.triggerHapticFeedback.mockClear();
+
+      act(() => {
+        pointer(displayTab, 'pointerdown', { pointerId: 120, clientX: 80, clientY: 60 });
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(550); });
+      expect(getByRole('menu')).not.toBeNull();
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+
+      act(() => {
+        pointer(displayTab, 'pointerup', { pointerId: 120, clientX: 80, clientY: 60 });
+      });
+
+      // 2. Starts in control mode (inputEnabled: true), but switches to viewing mode during the 550ms timer
+      act(() => clientHooks[0]!.onSnapshot({
+        state: REMOTE_DESKTOP_STATE.CONNECTED,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 2,
+        inputEnabled: true,
+        displays: standardDisplays,
+        selectedDisplayId: 'display-primary',
+        layoutRevision: 2,
+        stream: null,
+      }));
+      voiceMocks.triggerHapticFeedback.mockClear();
+
+      act(() => {
+        pointer(displayTab, 'pointerdown', { pointerId: 121, clientX: 80, clientY: 60 });
+      });
+      // Switch to viewing mode halfway through the timer (at 200ms)
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      act(() => clientHooks[0]!.onSnapshot({
+        state: REMOTE_DESKTOP_STATE.CONNECTED,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 3,
+        inputEnabled: false,
+        displays: standardDisplays,
+        selectedDisplayId: 'display-primary',
+        layoutRevision: 3,
+        stream: null,
+      }));
+      // Complete the 550ms timer
+      await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+      expect(getByRole('menu')).not.toBeNull();
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+
+      act(() => {
+        pointer(displayTab, 'pointerup', { pointerId: 121, clientX: 80, clientY: 60 });
+      });
+    });
+
+    it('suppresses touch ring armed haptic feedback if inputEnabled switches to false during countdown', async () => {
+      vi.useFakeTimers();
+      const { stage, getByLabelText } = await renderPanel();
+      act(() => {
+        pointer(stage, 'pointerdown', { pointerId: 8, clientX: 200, clientY: 150 });
+        pointer(stage, 'pointerup', { pointerId: 8, clientX: 200, clientY: 150 });
+      });
+      const ring = getByLabelText('remote_desktop.touch_ring');
+      voiceMocks.triggerHapticFeedback.mockClear();
+
+      act(() => { pointer(ring, 'pointerdown', { pointerId: 130, clientX: 200, clientY: 150 }); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      // Switch to viewing mode
+      act(() => clientHooks[0]!.onSnapshot({
+        state: REMOTE_DESKTOP_STATE.CONNECTED,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 2,
+        inputEnabled: false,
+        displays: [
+          {
+            id: 'display-primary', label: 'Display 1', primary: true, available: true,
+            width: 1920, height: 1080, dpiScale: 2.25, rotation: 0,
+          },
+        ],
+        selectedDisplayId: 'display-primary',
+        layoutRevision: 2,
+        stream: null,
+      }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+      act(() => { pointer(ring, 'pointerup', { pointerId: 130, clientX: 200, clientY: 150 }); });
+    });
+
+    it('does not send right-click or vibrate when canvas touch began in VIEW mode even if inputEnabled becomes true during countdown', async () => {
+      vi.useFakeTimers();
+      const { stage } = await renderPanel();
+      const standardDisplays = [
+        {
+          id: 'display-primary', label: 'Display 1', primary: true, available: true,
+          width: 1920, height: 1080, dpiScale: 2.25, rotation: 0,
+        },
+      ];
+
+      // Switch to VIEW mode
+      act(() => clientHooks[0]!.onSnapshot({
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 1,
+        inputEnabled: false,
+        atomicButtonClick: true,
+        displays: standardDisplays,
+        selectedDisplayId: 'display-primary',
+        layoutRevision: 1,
+        stream: null,
+      }));
+
+      pointerClick.mockClear();
+      pointerButton.mockClear();
+      voiceMocks.triggerHapticFeedback.mockClear();
+
+      // Touch down in VIEW mode
+      pointer(stage, 'pointerdown', { pointerId: 140, clientX: 200, clientY: 150 });
+      // Advance 200ms
+      act(() => { vi.advanceTimersByTime(200); });
+
+      // Permission recovered to CONTROL / inputEnabled: true
+      act(() => clientHooks[0]!.onSnapshot({
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 2,
+        inputEnabled: true,
+        atomicButtonClick: true,
+        displays: standardDisplays,
+        selectedDisplayId: 'display-primary',
+        layoutRevision: 1,
+        stream: null,
+      }));
+
+      // Push timer past 550ms
+      act(() => { vi.advanceTimersByTime(350); });
+      expect(pointerClick).not.toHaveBeenCalled();
+      expect(pointerButton).not.toHaveBeenCalled();
+      expect(voiceMocks.triggerHapticFeedback).not.toHaveBeenCalled();
+
+      pointer(stage, 'pointerup', { pointerId: 140, clientX: 200, clientY: 150 });
+
+      // Now a fresh long press initiated in CONTROL mode succeeds
+      pointerClick.mockClear();
+      voiceMocks.triggerHapticFeedback.mockClear();
+      pointer(stage, 'pointerdown', { pointerId: 141, clientX: 200, clientY: 150 });
+      act(() => { vi.advanceTimersByTime(550); });
+      pointer(stage, 'pointerup', { pointerId: 141, clientX: 200, clientY: 150 });
+      expect(pointerClick).toHaveBeenCalledWith('right', 0.5, 0.5);
+      expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledWith(20, 'medium');
+      expect(voiceMocks.triggerHapticFeedback).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('does not show a redundant right-click button when the touch ring owns right-click', async () => {
@@ -4122,7 +4463,7 @@ next --flag='x:y'`;
     const dialog = rendered.getByRole('dialog', { name: 'quick_input.title' });
     expect(dialog.style.zIndex).toBe('10050');
     expect(rendered.queryByRole('button', { name: 'alias.tab' })).toBeNull();
-    const command = document.querySelector('.qp-pill-custom .qp-pill-text') as HTMLElement;
+    const command = document.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLElement;
     expect(command.textContent).toContain('printf');
     act(() => command.click());
 
@@ -4170,7 +4511,7 @@ next --flag='x:y'`;
     expect(panel.contains(dialog)).toBe(true);
     expect(dialog.hidden).toBe(false);
 
-    fireEvent.click(dialog.querySelector('.qp-pill-custom .qp-pill-text') as HTMLButtonElement);
+    fireEvent.click(dialog.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLButtonElement);
     expect(textByServer).toHaveBeenCalledWith('server-1', exactText);
     expect(document.activeElement).toBe(rendered.stage);
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
@@ -4211,7 +4552,7 @@ next --flag='x:y'`;
     expect(workspace.contains(dialog)).toBe(true);
     expect(dialog.hidden).toBe(false);
 
-    fireEvent.click(dialog.querySelector('.qp-pill-custom .qp-pill-text') as HTMLButtonElement);
+    fireEvent.click(dialog.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLButtonElement);
     expect(textByServer).toHaveBeenCalledWith('workspace-host', exactText);
     expect(document.activeElement).toBe(stage);
     animationFrame.mockRestore();
@@ -4227,7 +4568,7 @@ next --flag='x:y'`;
     fireEvent.click(trigger);
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
 
-    const entry = document.querySelector('.qp-pill-custom .qp-pill-text') as HTMLButtonElement;
+    const entry = document.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLButtonElement;
     for (let presses = 0; presses < 20 && document.activeElement !== entry; presses += 1) {
       fireEvent.keyDown(document, { key: 'Tab' });
     }
@@ -4293,7 +4634,7 @@ next --flag='x:y'`;
       expect(trigger.getAttribute('aria-expanded')).toBe('true');
       expect(styles).toMatch(/@media \(max-width: 640px\)[\s\S]*?\.qp\s*\{[^}]*position:\s*fixed/);
       expect(styles).toMatch(/@media \(pointer: coarse\)[\s\S]*?\.remote-desktop-mobile-input-switch\s*\{[^}]*display:\s*flex/);
-      fireEvent.click(dialog.querySelector('.qp-pill-custom .qp-pill-text') as HTMLButtonElement);
+      fireEvent.click(dialog.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLButtonElement);
       expect(textByServer).toHaveBeenCalledWith('server-1', exactText);
     } finally {
       if (innerWidth) Object.defineProperty(window, 'innerWidth', innerWidth);
@@ -4312,7 +4653,7 @@ next --flag='x:y'`;
     act(() => (rendered.getByRole('button', {
       name: 'remote_desktop.quick_input',
     }) as HTMLButtonElement).click());
-    const staleCommand = document.querySelector('.qp-pill-custom .qp-pill-text') as HTMLElement;
+    const staleCommand = document.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLElement;
 
     act(() => clientHooks[0]!.onSnapshot({
       state: REMOTE_DESKTOP_STATE.RECONNECTING,
@@ -4341,7 +4682,8 @@ next --flag='x:y'`;
     fireEvent.click(document.querySelector('.qp-add-confirm') as HTMLButtonElement);
     expect(quickData.addPhrase).toHaveBeenCalledWith(`say: 'yes' & wait`);
 
-    fireEvent.click(document.querySelector('.qp-pill-custom .qp-pill-edit') as HTMLButtonElement);
+    fireEvent.click(document.querySelector('[data-qp-section="command"] .qp-manage-btn') as HTMLButtonElement);
+    fireEvent.click(document.querySelector('.qp-custom-card .qp-card-edit-btn') as HTMLButtonElement);
     const editInput = document.querySelector('.qp-edit-input') as HTMLInputElement;
     fireEvent.input(editInput, { target: { value: '/saved --flag="x:y"; next' } });
     fireEvent.keyDown(editInput, { key: 'Enter' });
@@ -4349,7 +4691,7 @@ next --flag='x:y'`;
     expect(quickData.addCommand).toHaveBeenCalledWith('/saved --flag="x:y"; next');
 
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
-    fireEvent.click(document.querySelector('.qp-pill-custom .qp-pill-del') as HTMLButtonElement);
+    fireEvent.click(document.querySelector('.qp-custom-card .qp-card-del-btn') as HTMLButtonElement);
     expect(confirm).toHaveBeenCalled();
     expect(quickData.removeCommand).toHaveBeenLastCalledWith('/saved --flag="a&b"');
     confirm.mockRestore();
@@ -4383,7 +4725,7 @@ next --flag='x:y'`;
       act(() => (rendered.getByRole('button', {
         name: 'remote_desktop.quick_input',
       }) as HTMLButtonElement).click());
-      return document.querySelector('.qp-pill-custom .qp-pill-text') as HTMLElement;
+      return document.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLElement;
     };
 
     let stale = openAndCapture();
@@ -4477,7 +4819,7 @@ next --flag='x:y'`;
 
     const activePanel = rendered.container.querySelector('[aria-label="remote_desktop.title"]:not([hidden])') as HTMLElement;
     act(() => (activePanel.querySelector('.remote-desktop-quick-input button') as HTMLButtonElement).click());
-    const hostASelection = document.querySelector('.qp-pill-custom .qp-pill-text') as HTMLElement;
+    const hostASelection = document.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLElement;
 
     rendered.rerender(panels('host-b'));
     await act(async () => { await Promise.resolve(); });
@@ -4486,7 +4828,7 @@ next --flag='x:y'`;
 
     const hostBPanel = rendered.container.querySelector('[aria-label="remote_desktop.title"]:not([hidden])') as HTMLElement;
     act(() => (hostBPanel.querySelector('.remote-desktop-quick-input button') as HTMLButtonElement).click());
-    act(() => (document.querySelector('.qp-pill-custom .qp-pill-text') as HTMLElement).click());
+    act(() => (document.querySelector('.qp-custom-card .qp-custom-card-text') as HTMLElement).click());
 
     expect(textByServer).toHaveBeenCalledTimes(1);
     expect(textByServer).toHaveBeenCalledWith('host-b', exactText);
@@ -4599,7 +4941,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         await Promise.resolve();
       });
 
-      expect(voiceMocks.primeVoiceGesture).toHaveBeenCalledWith({ deferAudioPause: false });
+      expect(voiceMocks.primeVoiceGesture).toHaveBeenCalledWith({ deferAudioPause: false, projectKey: null });
       expect(document.body.querySelector('.voice-overlay')).not.toBeNull();
       expect(voiceMocks.startListening).toHaveBeenCalledTimes(1);
       expect(container.querySelector('.remote-desktop-voice-pill')).toBeNull();
@@ -4863,6 +5205,88 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
     });
   });
 
+  describe('RemoteDesktopPanel mobile fullscreen button visibility', () => {
+    it('omits toolbar fullscreen button on mobile devices even when fullscreen is supported, but keeps it on desktop', async () => {
+      const originalRequestFullscreen = Object.getOwnPropertyDescriptor(Element.prototype, 'requestFullscreen');
+      const originalFullscreenEnabled = Object.getOwnPropertyDescriptor(document, 'fullscreenEnabled');
+      const originalUserAgent = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+      const originalInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+
+      Object.defineProperty(Element.prototype, 'requestFullscreen', {
+        configurable: true,
+        value: vi.fn(async () => {}),
+      });
+      Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, value: true });
+
+      try {
+        // 1. Desktop: fullscreen button is rendered
+        const desktopRendered = await renderPanel();
+        const desktopButtons = Array.from(desktopRendered.container.querySelectorAll('.remote-desktop-view-switch button'))
+          .map((b) => b.textContent?.trim());
+        expect(desktopButtons).toContain('remote_desktop.fullscreen');
+        cleanup();
+
+        // 2. Mobile device (iPhone user agent): fullscreen button is omitted
+        Object.defineProperty(navigator, 'userAgent', {
+          configurable: true,
+          value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+        });
+        const mobileRendered = await renderPanel();
+        const mobileButtons = Array.from(mobileRendered.container.querySelectorAll('.remote-desktop-view-switch button'))
+          .map((b) => b.textContent?.trim());
+        expect(mobileButtons).not.toContain('remote_desktop.fullscreen');
+        cleanup();
+
+        // 3. Desktop browser resized narrow (width <= 720, non-touch desktop): fullscreen button is kept
+        Object.defineProperty(navigator, 'userAgent', {
+          configurable: true,
+          value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+        });
+        Object.defineProperty(window, 'innerWidth', { configurable: true, value: 500 });
+        const narrowDesktop = await renderPanel();
+        const narrowButtons = Array.from(narrowDesktop.container.querySelectorAll('.remote-desktop-view-switch button'))
+          .map((b) => b.textContent?.trim());
+        expect(narrowButtons).toContain('remote_desktop.fullscreen');
+        cleanup();
+
+        // 4. Native host bridge injection updates reactively
+        const reactiveRendered = await renderPanel();
+        expect(Array.from(reactiveRendered.container.querySelectorAll('.remote-desktop-view-switch button'))
+          .map((b) => b.textContent?.trim())).toContain('remote_desktop.fullscreen');
+
+        // Switch to Capacitor mobile
+        (globalThis as typeof globalThis & { Capacitor?: unknown }).Capacitor = {
+          isNativePlatform: () => true,
+          getPlatform: () => 'android',
+        };
+        await act(async () => {
+          window.dispatchEvent(new Event('imcodes:native-host'));
+        });
+        expect(Array.from(reactiveRendered.container.querySelectorAll('.remote-desktop-view-switch button'))
+          .map((b) => b.textContent?.trim())).not.toContain('remote_desktop.fullscreen');
+
+        // Revert Capacitor
+        delete (globalThis as typeof globalThis & { Capacitor?: unknown }).Capacitor;
+        await act(async () => {
+          window.dispatchEvent(new Event('imcodes:native-host'));
+        });
+        expect(Array.from(reactiveRendered.container.querySelectorAll('.remote-desktop-view-switch button'))
+          .map((b) => b.textContent?.trim())).toContain('remote_desktop.fullscreen');
+        cleanup();
+      } finally {
+        if (originalRequestFullscreen) Object.defineProperty(Element.prototype, 'requestFullscreen', originalRequestFullscreen);
+        else delete (Element.prototype as { requestFullscreen?: unknown }).requestFullscreen;
+        if (originalFullscreenEnabled) Object.defineProperty(document, 'fullscreenEnabled', originalFullscreenEnabled);
+        else delete (document as { fullscreenEnabled?: boolean }).fullscreenEnabled;
+        if (originalUserAgent) Object.defineProperty(navigator, 'userAgent', originalUserAgent);
+        else delete (navigator as { userAgent?: string }).userAgent;
+        if (originalInnerWidth) Object.defineProperty(window, 'innerWidth', originalInnerWidth);
+        else delete (window as { innerWidth?: number }).innerWidth;
+        delete (globalThis as typeof globalThis & { Capacitor?: unknown }).Capacitor;
+      }
+    });
+  });
+
   describe('global tri-state modifier bar', () => {
     it('renders CTRL ALT SHIFT CMD/WIN without combo_mode toggle across all keyboard pages and handles oneshot/locked canvas clicks', async () => {
       const macRendered = await renderPanel(undefined, [...MAC_TARGET_CAPABILITIES]);
@@ -4872,7 +5296,9 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       const macBar = macRendered.container.querySelector('.remote-desktop-combo-bar') as HTMLElement;
       expect(macBar).toBeTruthy();
       expect(macBar.querySelector('.remote-desktop-combo-toggle')).toBeNull();
-      expect(macBar.querySelector('.remote-desktop-combo-spacer')).toBeTruthy();
+      expect(macBar.querySelector('.remote-desktop-combo-quick-keys')).toBeTruthy();
+      const macQuickButtons = Array.from(macBar.querySelectorAll<HTMLButtonElement>('.remote-desktop-combo-quick-keys button'));
+      expect(macQuickButtons.map((b) => b.textContent)).toEqual(['ESC', 'Tab', 'Home', 'End']);
       const macButtons = Array.from(macBar.querySelectorAll<HTMLButtonElement>('.remote-desktop-combo-modifiers button'));
       expect(macButtons.map((b) => b.textContent)).toEqual(['CTRL', 'ALT', 'SHIFT', 'CMD']);
 
@@ -5126,13 +5552,51 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
 
       const comboBar = container.querySelector('.remote-desktop-combo-bar')!;
       const children = Array.from(comboBar.children);
-      expect(children.map((el) => el.classList.contains('remote-desktop-combo-spacer')
-        ? 'spacer'
+      expect(children.map((el) => el.classList.contains('remote-desktop-combo-quick-keys')
+        ? 'quick-keys'
         : el.classList.contains('remote-desktop-combo-dpad')
           ? 'dpad'
           : el.classList.contains('remote-desktop-combo-modifiers')
             ? 'modifiers'
-            : 'other')).toEqual(['spacer', 'dpad', 'modifiers']);
+            : 'other')).toEqual(['quick-keys', 'dpad', 'modifiers']);
+
+      const quickKeys = comboBar.querySelector('.remote-desktop-combo-quick-keys')!;
+      const quickButtons = Array.from(quickKeys.querySelectorAll<HTMLButtonElement>('button'));
+      expect(quickButtons.map((b) => b.textContent)).toEqual(['ESC', 'Tab', 'Home', 'End']);
+
+      // Plain clicks on ESC, Tab, Home, End dispatch down and up events
+      key.mockClear();
+      act(() => { quickButtons[0]!.click(); });
+      expect(key.mock.calls).toEqual([
+        ['Escape', 'Escape', true, false, { control: false, alt: false }],
+        ['Escape', 'Escape', false, false, { control: false, alt: false }],
+      ]);
+
+      key.mockClear();
+      act(() => { quickButtons[1]!.click(); });
+      expect(key.mock.calls).toEqual([
+        ['Tab', 'Tab', true, false, { control: false, alt: false }],
+        ['Tab', 'Tab', false, false, { control: false, alt: false }],
+      ]);
+
+      key.mockClear();
+      act(() => { quickButtons[2]!.click(); });
+      expect(key.mock.calls).toEqual([
+        ['Home', 'Home', true, false, { control: false, alt: false }],
+        ['Home', 'Home', false, false, { control: false, alt: false }],
+      ]);
+
+      key.mockClear();
+      act(() => { quickButtons[3]!.click(); });
+      expect(key.mock.calls).toEqual([
+        ['End', 'End', true, false, { control: false, alt: false }],
+        ['End', 'End', false, false, { control: false, alt: false }],
+      ]);
+
+      // onPointerDown prevents default to prevent focus steal
+      const pointerDownEvt = new MouseEvent(!('onpointerdown' in quickButtons[0]!) ? 'PointerDown' : 'pointerdown', { cancelable: true, bubbles: true });
+      quickButtons[0]!.dispatchEvent(pointerDownEvt);
+      expect(pointerDownEvt.defaultPrevented).toBe(true);
 
       const dpad = comboBar.querySelector<HTMLElement>('.remote-desktop-combo-dpad')!;
       expect(dpad.classList.contains('shortcut-dpad')).toBe(true);
@@ -5173,6 +5637,9 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       for (const dot of pageDots) {
         act(() => { dot.click(); });
         expect(container.querySelector('.remote-desktop-combo-bar .remote-desktop-combo-dpad')).toBeTruthy();
+        expect(container.querySelector('.remote-desktop-combo-bar .remote-desktop-combo-quick-keys')).toBeTruthy();
+        const pageQuickBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('.remote-desktop-combo-quick-keys button'));
+        expect(pageQuickBtns.map((b) => b.textContent)).toEqual(['ESC', 'Tab', 'Home', 'End']);
       }
 
       const modBtn = (label: string) => Array.from(
@@ -5181,6 +5648,30 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
 
       vi.useFakeTimers();
       try {
+        // Oneshot ALT + Tab -> sends Alt+Tab and releases ALT
+        act(() => { modBtn('ALT').click(); });
+        expect(modBtn('ALT').getAttribute('data-modifier-state')).toBe('oneshot');
+        key.mockClear();
+        act(() => { quickButtons[1]!.click(); });
+        expect(key.mock.calls).toEqual([
+          ['Tab', 'Tab', true, false, { control: false, alt: true }],
+          ['Tab', 'Tab', false, false, { control: false, alt: true }],
+          ['AltLeft', 'Alt', false, false, { control: false, alt: false }],
+        ]);
+        expect(modBtn('ALT').classList.contains('is-held')).toBe(false);
+
+        // Oneshot CTRL + Home -> sends Ctrl+Home and releases CTRL
+        act(() => { modBtn('CTRL').click(); });
+        expect(modBtn('CTRL').getAttribute('data-modifier-state')).toBe('oneshot');
+        key.mockClear();
+        act(() => { quickButtons[2]!.click(); });
+        expect(key.mock.calls).toEqual([
+          ['Home', 'Home', true, false, { control: true, alt: false }],
+          ['Home', 'Home', false, false, { control: true, alt: false }],
+          ['ControlLeft', 'Control', false, false, { control: false, alt: false }],
+        ]);
+        expect(modBtn('CTRL').classList.contains('is-held')).toBe(false);
+
         // Oneshot CTRL + drag left -> sends Ctrl+ArrowLeft and releases CTRL; auto-repeat sends plain ArrowLeft
         act(() => { modBtn('CTRL').click(); });
         expect(modBtn('CTRL').getAttribute('data-modifier-state')).toBe('oneshot');
@@ -5209,11 +5700,19 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           pointer(dpad, 'pointerup', { pointerId: 12, clientX: 70, clientY: 100 });
         });
 
-        // Locked SHIFT + drag right + auto-repeat -> keeps SHIFT locked on BOTH initial arrow and repeat
+        // Locked SHIFT + Tab -> keeps SHIFT locked
         act(() => { modBtn('SHIFT').click(); });
         act(() => { modBtn('SHIFT').click(); });
         expect(modBtn('SHIFT').getAttribute('data-modifier-state')).toBe('locked');
+        key.mockClear();
+        act(() => { quickButtons[1]!.click(); });
+        expect(key.mock.calls).toEqual([
+          ['Tab', 'Tab', true, false, { control: false, alt: false }],
+          ['Tab', 'Tab', false, false, { control: false, alt: false }],
+        ]);
+        expect(modBtn('SHIFT').getAttribute('data-modifier-state')).toBe('locked');
 
+        // Locked SHIFT + drag right + auto-repeat -> keeps SHIFT locked on BOTH initial arrow and repeat
         key.mockClear();
         act(() => {
           pointer(dpad, 'pointerdown', { pointerId: 13, clientX: 100, clientY: 100 });
@@ -5252,6 +5751,10 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         expect(key).toHaveBeenCalledWith('ShiftLeft', 'Shift', false, false, { control: false, alt: false });
         expect(modBtn('SHIFT').classList.contains('is-locked')).toBe(false);
         expect(dpad.getAttribute('data-disabled')).toBe('true');
+        expect(quickButtons.every((b) => b.disabled)).toBe(true);
+        key.mockClear();
+        act(() => { quickButtons[0]!.click(); });
+        expect(key).not.toHaveBeenCalled();
         key.mockClear();
         act(() => {
           vi.advanceTimersByTime(500);
@@ -5285,6 +5788,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       expect(cssSource).toMatch(/\.remote-desktop-mobile-keyboard-tabs button\s*\{[^}]*flex:\s*1 1 0;/);
       expect(cssSource).toMatch(/\.remote-desktop-voice-trigger\s*\{[^}]*flex:\s*0 0 var\(--rd-kb-center-w/);
       expect(cssSource).toMatch(/\.remote-desktop-combo-bar \.remote-desktop-combo-dpad\s*\{[^}]*flex:\s*0 0 var\(--rd-kb-center-w/);
+      expect(cssSource).toMatch(/\.remote-desktop-combo-quick-keys\s*\{[^}]*justify-content:\s*flex-start;/);
       expect(cssSource).toMatch(/container-type:\s*inline-size;/);
       expect(cssSource).toMatch(/@container\s*\(max-width:\s*180px\)/);
       expect(cssSource).toMatch(/@container\s*\(max-width:\s*145px\)/);
@@ -5320,8 +5824,24 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
               const res = await page.evaluate(() => {
                 const voice = document.querySelector('.remote-desktop-voice-trigger')?.getBoundingClientRect();
                 const dpad = document.querySelector('.remote-desktop-combo-dpad')?.getBoundingClientRect();
+                const quick = document.querySelector('.remote-desktop-combo-quick-keys')?.getBoundingClientRect();
+                const quickButtons = Array.from(document.querySelectorAll('.remote-desktop-combo-quick-keys button')).map((b) => b.getBoundingClientRect());
                 const mod = document.querySelector('.remote-desktop-combo-modifiers')!.getBoundingClientRect();
                 const buttons = Array.from(document.querySelectorAll('.remote-desktop-combo-modifiers button')).map((b) => b.getBoundingClientRect());
+
+                let quickOverlap = false;
+                for (let i = 0; i < quickButtons.length - 1; i++) {
+                  if (quickButtons[i].right > quickButtons[i + 1].left + 0.5) {
+                    quickOverlap = true;
+                  }
+                }
+                const firstQuick = quickButtons[0];
+                const lastQuick = quickButtons[quickButtons.length - 1];
+                const quickInsideContainer = (firstQuick && lastQuick && quick)
+                  ? firstQuick.left >= quick.left - 0.5 && lastQuick.right <= quick.right + 0.5
+                  : true;
+                const quickClearOfDpad = (lastQuick && dpad) ? lastQuick.right <= dpad.left + 0.5 : true;
+                const quickAlignLeft = (firstQuick && quick) ? Math.abs(firstQuick.left - quick.left) <= 0.5 : true;
 
                 let overlap = false;
                 for (let i = 0; i < buttons.length - 1; i++) {
@@ -5339,6 +5859,10 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
                 const voiceDpadWidthAligned = (voice && dpad) ? Math.abs(voice.width - dpad.width) <= 0.5 : true;
 
                 return {
+                  quickOverlap,
+                  quickInsideContainer,
+                  quickClearOfDpad,
+                  quickAlignLeft,
                   overlap,
                   insideContainer,
                   clearOfDpad,
@@ -5351,6 +5875,10 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
                 };
               });
 
+              expect(res.quickOverlap).toBe(false);
+              expect(res.quickInsideContainer).toBe(true);
+              expect(res.quickClearOfDpad).toBe(true);
+              expect(res.quickAlignLeft).toBe(true);
               expect(res.overlap).toBe(false);
               expect(res.insideContainer).toBe(true);
               expect(res.clearOfDpad).toBe(true);
@@ -5387,7 +5915,12 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
             </div>
             <div class="remote-desktop-computer-keyboard">
               <div class="remote-desktop-combo-bar">
-                <div class="remote-desktop-combo-spacer"></div>
+                <div class="remote-desktop-combo-quick-keys">
+                  <button type="button">ESC</button>
+                  <button type="button">Tab</button>
+                  <button type="button">Home</button>
+                  <button type="button">End</button>
+                </div>
                 <div class="remote-desktop-combo-dpad shortcut-dpad">
                   <span class="dpad-arrow dpad-arrow-up">▲</span>
                   <span class="dpad-arrow dpad-arrow-down">▼</span>
@@ -5428,7 +5961,12 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
             </div>
             <div class="remote-desktop-computer-keyboard">
               <div class="remote-desktop-combo-bar">
-                <div class="remote-desktop-combo-spacer"></div>
+                <div class="remote-desktop-combo-quick-keys">
+                  <button type="button">ESC</button>
+                  <button type="button">Tab</button>
+                  <button type="button">Home</button>
+                  <button type="button">End</button>
+                </div>
                 <div class="remote-desktop-combo-dpad shortcut-dpad"></div>
                 <div class="remote-desktop-combo-modifiers">
                   <button type="button">⌃</button>
@@ -5463,7 +6001,12 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
             </div>
             <div class="remote-desktop-computer-keyboard">
               <div class="remote-desktop-combo-bar">
-                <div class="remote-desktop-combo-spacer"></div>
+                <div class="remote-desktop-combo-quick-keys">
+                  <button type="button">ESC</button>
+                  <button type="button">Tab</button>
+                  <button type="button">Home</button>
+                  <button type="button">End</button>
+                </div>
                 <div class="remote-desktop-combo-dpad shortcut-dpad"></div>
                 <div class="remote-desktop-combo-modifiers">
                   <button type="button">CTRL</button>
@@ -5499,7 +6042,12 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
             </div>
             <div class="remote-desktop-computer-keyboard">
               <div class="remote-desktop-combo-bar">
-                <div class="remote-desktop-combo-spacer"></div>
+                <div class="remote-desktop-combo-quick-keys">
+                  <button type="button">ESC</button>
+                  <button type="button">Tab</button>
+                  <button type="button">Home</button>
+                  <button type="button">End</button>
+                </div>
                 <div class="remote-desktop-combo-dpad shortcut-dpad"></div>
                 <div class="remote-desktop-combo-modifiers">
                   <button type="button">CTRL</button>
@@ -5938,6 +6486,219 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           second.unmount();
         }
       } finally {
+        localStorage.removeItem(STORAGE_KEY);
+      }
+    });
+
+    it('supports stage onCopy/onCut in PC App with keydown dedupe and syncs async clipboard_update via native bridge', async () => {
+      const STORAGE_KEY = 'imcodes.web.remote-desktop.clipboard_sync.v1';
+      localStorage.removeItem(STORAGE_KEY);
+      requestRemoteClipboard.mockClear();
+      tapChords.mockClear();
+
+      const pcWrite = vi.fn(async () => true);
+      (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+        platform: 'darwin',
+        isElectron: true,
+        clipboard: { writeText: pcWrite },
+      };
+
+      const browserWrite = vi.fn(async () => {
+        throw new Error('Document is not focused.');
+      });
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { readText: vi.fn(async () => ''), writeText: browserWrite },
+      });
+
+      const rendered = await renderPanel({ capabilities: [...LINUX_TARGET_CAPABILITIES] });
+      try {
+        const currentHooks = clientHooks.at(-1)!;
+        const baseSnapshot = {
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 1,
+          inputEnabled: true,
+          atomicButtonClick: true,
+          route: 'direct',
+          displays: [{
+            id: 'display-primary',
+            label: 'Display 1',
+            primary: true,
+            available: true,
+            width: 1920,
+            height: 1080,
+            dpiScale: 1,
+            rotation: 0,
+          }],
+          selectedDisplayId: 'display-primary',
+          layoutRevision: 1,
+          stream: null,
+        };
+
+        // 1. Async remote clipboard_update (without user gesture) writes directly via PC App bridge
+        //    and transitions toast to synced immediately without touching navigator.clipboard.writeText.
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            remoteClipboardUpdate: { id: 10, text: 'linux async ctrl+shift+c' },
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(pcWrite).toHaveBeenCalledWith('linux async ctrl+shift+c');
+        expect(browserWrite).not.toHaveBeenCalled();
+        expect(await rendered.findByText('remote_desktop.clipboard_synced')).toBeTruthy();
+
+        // 2. Electron Edit menu copy dispatches DOM copy without keydown -> triggers copyRemoteSelection once.
+        requestRemoteClipboard.mockResolvedValueOnce('electron menu copied');
+        await act(async () => {
+          const copyEvent = new Event('copy', { bubbles: true, cancelable: true });
+          rendered.stage.dispatchEvent(copyEvent);
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('electron menu copied'));
+
+        // 3. Electron Edit menu cut dispatches DOM cut -> copies first then taps remote cut chord once.
+        requestRemoteClipboard.mockResolvedValueOnce('electron menu cut');
+        await act(async () => {
+          const cutEvent = new Event('cut', { bubbles: true, cancelable: true });
+          rendered.stage.dispatchEvent(cutEvent);
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(2);
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('electron menu cut'));
+        await vi.waitFor(() => expect(tapChords).toHaveBeenCalledWith([[
+          { code: 'ControlLeft', key: 'Control' },
+          { code: 'KeyX', key: 'x' },
+        ]]));
+
+        // 4. keydown handled copy/cut suppresses immediate duplicate DOM copy/cut event within 750ms.
+        requestRemoteClipboard.mockResolvedValueOnce('deduped keyboard copy');
+        await act(async () => {
+          fireEvent.keyDown(rendered.stage, {
+            code: 'KeyC',
+            key: 'c',
+            ctrlKey: true,
+            shiftKey: true,
+            modifierStates: { Control: true, Shift: true },
+          });
+          rendered.stage.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }));
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(3);
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('deduped keyboard copy'));
+
+        tapChords.mockClear();
+        key.mockClear();
+        requestRemoteClipboard.mockResolvedValueOnce('deduped keyboard cut');
+        await act(async () => {
+          fireEvent.keyDown(rendered.stage, {
+            code: 'KeyX',
+            key: 'x',
+            ctrlKey: true,
+            modifierStates: { Control: true },
+          });
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(4);
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('deduped keyboard cut'));
+        await vi.waitFor(() => expect(tapChords).toHaveBeenCalledTimes(1));
+        expect(key).not.toHaveBeenCalled();
+
+        // 5. Cut safety counterexamples: never cut remote when local clipboard write fails or selection is empty.
+        tapChords.mockClear();
+        pcWrite.mockResolvedValueOnce(false);
+        browserWrite.mockRejectedValueOnce(new Error('Document is not focused.'));
+        requestRemoteClipboard.mockResolvedValueOnce('bridge and browser fail');
+        await act(async () => {
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        expect(await rendered.findByText('remote_desktop.clipboard_failed')).toBeTruthy();
+        expect(tapChords).not.toHaveBeenCalled();
+
+        requestRemoteClipboard.mockResolvedValueOnce('');
+        await act(async () => {
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        expect(await rendered.findByText('remote_desktop.clipboard_empty')).toBeTruthy();
+        expect(tapChords).not.toHaveBeenCalled();
+
+        // Cut safety: if input epoch changes while waiting for requestRemoteClipboard, do not cut remote.
+        let finishPendingCutCopy!: (value: string) => void;
+        requestRemoteClipboard.mockImplementationOnce(() => new Promise<string>((resolve) => {
+          finishPendingCutCopy = resolve;
+        }));
+        await act(async () => {
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            inputEpoch: 2,
+          });
+        });
+        await act(async () => {
+          finishPendingCutCopy('copied across epoch boundary');
+        });
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('copied across epoch boundary'));
+        expect(tapChords).not.toHaveBeenCalled();
+
+        // 6. Stale native clipboard write failure must NOT trigger browser fallback after newer update B or sync OFF.
+        browserWrite.mockClear();
+        let finishSlowNativeA!: (ok: boolean) => void;
+        pcWrite.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+          finishSlowNativeA = resolve;
+        }));
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            inputEpoch: 2,
+            remoteClipboardUpdate: { id: 11, text: 'stale native A' },
+          });
+        });
+        pcWrite.mockResolvedValueOnce(true);
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            inputEpoch: 2,
+            remoteClipboardUpdate: { id: 12, text: 'newer native B' },
+          });
+        });
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('newer native B'));
+        await act(async () => {
+          finishSlowNativeA(false);
+        });
+        expect(browserWrite).not.toHaveBeenCalled();
+
+        // Also when clipboard sync is toggled OFF while native A is in flight, A's rejection must not call browserWrite.
+        let finishSlowNativeC!: (ok: boolean) => void;
+        pcWrite.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+          finishSlowNativeC = resolve;
+        }));
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            inputEpoch: 2,
+            remoteClipboardUpdate: { id: 13, text: 'in-flight native C' },
+          });
+        });
+        await act(async () => {
+          (rendered.getByRole('button', { name: 'remote_desktop.clipboard_sync' }) as HTMLButtonElement).click();
+        });
+        await act(async () => {
+          finishSlowNativeC(false);
+        });
+        expect(browserWrite).not.toHaveBeenCalled();
+
+        // 7. While clipboard sync is toggled OFF, stage copy/cut events do not trigger copyRemoteSelection.
+        const copyCallsBeforeOff = requestRemoteClipboard.mock.calls.length;
+        await act(async () => {
+          rendered.stage.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }));
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(copyCallsBeforeOff);
+      } finally {
+        rendered.unmount();
+        Reflect.deleteProperty(globalThis as object, '__IMCODES_PC_APP__');
         localStorage.removeItem(STORAGE_KEY);
       }
     });

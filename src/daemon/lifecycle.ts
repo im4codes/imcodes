@@ -1,9 +1,12 @@
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { isIncognitoSession } from '../../shared/session-incognito-types.js';
+import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
 import { taskPairService } from './task-pairs/service.js';
 import { buildGlobalTaskFleetSnapshotPayload } from './task-pairs/fleet-snapshot.js';
 import { evaluatePairMainCheckoutGitWrite, mainCheckoutWriteRefusal } from './task-pairs/main-checkout-write-guard.js';
+import { evaluateParticipantToolAccess } from './participant-privacy-guard.js';
 import { setTransportToolExecutionEvaluator } from './transport-relay.js';
 import { taskPairAutomation } from './task-pairs/scheduler.js';
 import { getTaskPairStore } from './task-pairs/store.js';
@@ -14,7 +17,7 @@ import { createSupervisionSessionPresentationResolver } from './supervision-sess
 import { createSupervisionPairRefreshScheduler } from './supervision-pair-refresh.js';
 import { loadStore, flushStore, listSessions, getSession, upsertSession, removeSession, markSessionStoreAuthoritative, configureSessionStoreWriteAuthority, type SessionRecord } from '../store/session-store.js';
 import { markDaemonProcess } from './process-role.js';
-import { stopProject, restoreFromStore, setSessionEventCallback, setSessionPersistCallback, setSessionInfoModelSyncCallback, setTransportSessionRestoredCallback, restartSession, respawnSession, initOnStartup, rebuildProviderRoutes, getTransportRuntime, unregisterProviderRoute, resyncTransportSessionStatesAfterLinkRestore, ensureTransportRuntimeForPendingResend } from '../agent/session-manager.js';
+import { stopProject, restoreFromStore, setSessionEventCallback, setSessionPersistCallback, setSessionInfoModelSyncCallback, setTransportSessionRestoredCallback, restartSession, respawnSession, initOnStartup, rebuildProviderRoutes, getTransportRuntime, scrubTransportRuntimeTurnAuthorities, unregisterProviderRoute, resyncTransportSessionStatesAfterLinkRestore, ensureTransportRuntimeForPendingResend, type SessionPersistOptions } from '../agent/session-manager.js';
 import { beginUpgradeReadinessTracking, markGracefulShutdownStarted, markStartupPhaseDone } from './upgrade-readiness.js';
 import {
   captureRestartContinuationsBeforeShutdownDetailed,
@@ -28,7 +31,7 @@ import { repoCache, RepoCache } from '../repo/cache.js';
 import { ServerLink, setServerLinkDisconnectSecurityHandler, setServerLinkReconnectResyncHandler } from './server-link.js';
 import { DaemonRemoteDesktop } from './remote-desktop-daemon.js';
 import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDesktop } from './remote-desktop-registry.js';
-import { handleWebCommand, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions } from './command-handler.js';
+import { handleWebCommand, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions } from './command-handler.js';
 import { dispatchSessionMessageByName } from './session-dispatch.js';
 import { dispatchReadyAuditSweep } from './send-tool.js';
 import { initFileTransfer, startCleanupTimer } from './file-transfer-handler.js';
@@ -36,10 +39,18 @@ import { initializeDirectFileTransfer, shutdownDirectFileTransfers } from './dir
 import { loadMemoryShortRefsFromStore } from '../context/memory-short-ref.js';
 import { notifySessionIdle, listP2pRuns, serializeP2pRun } from './p2p-orchestrator.js';
 import { isP2pParticipantMemoryNoise } from './p2p-memory-filter.js';
-import { handlePreviewBinaryFrame } from './preview-relay.js';
-import { buildSessionList, resolveAuthoritativeSessionListState } from './session-list.js';
+import { handleTcpTunnelBinaryFrame } from './tcp-tunnel-relay.js';
+import { buildSessionList, isTaskPairEngineDisabledByDeploymentEnv, resolveAuthoritativeSessionListState } from './session-list.js';
 import { timelineEmitter } from './timeline-emitter.js';
-import { releaseProcessSharedMachineAuthority } from './shared-machine-authority-context.js';
+import {
+  cleanupSessionSharedMachineAuthorityOnRemoval,
+  clearAllDaemonTurnAuthoritiesOnDisconnect,
+  readProcessSharedMachineActivityEpoch,
+  readTimelineEventActivityEpoch,
+  registerTreeSessionActivityProbe,
+  releaseProcessSharedMachineAuthority,
+} from './shared-machine-authority-context.js';
+import { hasInFlightTaskPairMessageForSession } from './task-pairs/delivery.js';
 import { isDuplicateTimelineForward } from './timeline-forward-dedup.js';
 import type { TimelineEvent } from './timeline-event.js';
 import { attachDaemonUserNotice, DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
@@ -88,7 +99,7 @@ import { backfillProjectionEmbeddings } from '../context/projection-embedding-ma
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { setArchiveBackfillSchedulingEnabled } from '../store/archive-backfill-scheduling.js';
 import { isMemoryDaemonEnabled, isMemoryDisabledError } from '../store/memory-daemon-switch.js';
-import { getResendCount } from './transport-resend-queue.js';
+import { getResendCount, scrubResendQueueTurnAuthorities } from './transport-resend-queue.js';
 import {
   getTransportQueueStore,
   classifyQueueSweepCandidate,
@@ -101,6 +112,11 @@ import { isTransportAgent } from '../agent/detect.js';
 import { TRANSPORT_SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { DAEMON_VERSION } from '../util/version.js';
 import { createWorkerSessionSyncRetrier, type WorkerSessionSyncRetrier, type WorkerSessionSyncRetryOutcome } from './worker-session-sync-retrier.js';
+import {
+  SessionPersistQueue,
+  WorkerPersistHttpError,
+  type SessionPersistQueueOptions,
+} from './session-persist-queue.js';
 import { createUsageSyncWorker, type UsageSyncWorker } from './usage-sync-worker.js';
 import {
   WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT,
@@ -108,6 +124,7 @@ import {
   type WorkerSessionSyncStatus,
 } from '../../shared/worker-session-snapshot.js';
 import { buildWorkerSessionSyncPlan, type WorkerSessionSyncPlanInput } from './worker-session-sync-plan.js';
+import { maybeBootstrapWelcomeSession, type WelcomeBootstrapResult, type WelcomeWorkerSyncOutcomeLike } from './welcome-session-bootstrap.js';
 import { buildTransportQueueSnapshotPayload } from './transport-queue-projection.js';
 import { getStaleSessionCompressionRun, resolveSessionCompressionWatchRuns } from '../context/summary-compressor.js';
 import {
@@ -184,7 +201,12 @@ export function createSupervisionHeartbeatProjectionSyncHandler(deps: {
       void (async () => {
         if (names.some((name) => !name.startsWith('deck_sub_'))) {
           const sessions = await buildList();
-          link.send({ type: 'session_list', daemonVersion: link.daemonVersion, sessions });
+          link.send({
+            type: 'session_list',
+            daemonVersion: link.daemonVersion,
+            sessions,
+            taskPairEngineEnvDisabled: isTaskPairEngineDisabledByDeploymentEnv(),
+          });
         }
         for (const name of names) {
           if (!name.startsWith('deck_sub_')) continue;
@@ -486,38 +508,134 @@ async function persistSessionToWorker(
   })) {
     return;
   }
-  try {
-    const payload = buildWorkerSessionPersistBody(record);
-    const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) throw new Error(`persistSessionToWorker non-ok response: ${res.status}`);
-  } catch (e) {
-    logger.warn({ err: e, name }, 'persistSessionToWorker: fetch failed');
-    throw e;
-  }
+  const payload = buildWorkerSessionPersistBody(record);
+  const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    headers: daemonServerAuthHeaders({ serverId, token }, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new WorkerPersistHttpError(`persistSessionToWorker non-ok response: ${res.status}`, res.status);
 }
 
 async function deleteSessionFromWorker(workerUrl: string, serverId: string, token: string, name: string): Promise<void> {
-  try {
-    const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
-    });
-    if (!res.ok) throw new Error(`deleteSessionFromWorker non-ok response: ${res.status}`);
-  } catch (e) {
-    logger.warn({ err: e, name }, 'deleteSessionFromWorker: fetch failed');
-    throw e;
+  const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+    headers: daemonServerAuthHeaders({ serverId, token }),
+  });
+  if (!res.ok) throw new WorkerPersistHttpError(`deleteSessionFromWorker non-ok response: ${res.status}`, res.status);
+}
+
+export function createLifecycleSessionPersistQueue(
+  workerUrl: string,
+  serverId: string,
+  token: string,
+  overrides: Partial<Omit<SessionPersistQueueOptions, 'persist' | 'remove'>> = {},
+): SessionPersistQueue {
+  return new SessionPersistQueue({
+    persist: (record, name) => persistSessionToWorker(workerUrl, serverId, token, name, record),
+    remove: (name) => deleteSessionFromWorker(workerUrl, serverId, token, name),
+    logger,
+    ...overrides,
+  });
+}
+
+export function createLifecycleSessionPersistCallback(
+  queue: SessionPersistQueue,
+): (record: SessionRecord | null, name: string, opts?: SessionPersistOptions) => Promise<void> {
+  return async (record, name, opts) => {
+    if (opts?.awaited) {
+      await queue.persistNowAwaited(record, name);
+      return;
+    }
+    queue.enqueue(record, name);
+  };
+}
+
+export async function runTrustedStartupSessionPush(params: {
+  workerUrl: string;
+  serverId: string;
+  token: string;
+  syncOutcome: Pick<WorkerSessionSyncOutcome, 'status' | 'reason' | 'startupPushAllowedNames'> | null;
+  queue: SessionPersistQueue | null;
+  listLocalSessions?: () => SessionRecord[];
+  getLocalSession?: (name: string) => SessionRecord | undefined;
+  yieldEventLoop?: () => Promise<void>;
+}): Promise<{ count: number; skipped: number; suppressed: number; failures: number; skippedStale: number }> {
+  const listLocalSessions = params.listLocalSessions ?? listSessions;
+  const getLocalSession = params.getLocalSession ?? getSession;
+  const yieldEventLoop = params.yieldEventLoop ?? yieldToDaemonEventLoop;
+
+  const localSessions = listLocalSessions();
+  const persistableSessions = localSessions.filter(shouldPersistMainSessionToWorkerOnStartup);
+  const syncOutcome = params.syncOutcome;
+  if (!syncOutcome || syncOutcome.status !== WORKER_SESSION_SYNC_STATUS.APPLIED) {
+    if (persistableSessions.length > 0) {
+      logger.warn({
+        count: persistableSessions.length,
+        syncStatus: syncOutcome?.status,
+        reason: syncOutcome?.reason,
+      }, 'startup: suppressing local main session DB push until worker snapshot is trusted');
+    }
+    return { count: 0, skipped: localSessions.length - persistableSessions.length, suppressed: persistableSessions.length, failures: 0, skippedStale: 0 };
   }
+
+  const allowedNames = new Set(syncOutcome.startupPushAllowedNames ?? []);
+  const pushableSessions = persistableSessions.filter((session) => allowedNames.has(session.name));
+  const suppressedCount = persistableSessions.length - pushableSessions.length;
+  let pushFailures = 0;
+  let skippedStale = 0;
+
+  for (const [index, s] of pushableSessions.entries()) {
+    if (index > 0) await yieldEventLoop();
+    const current = getLocalSession(s.name);
+    if (!current || !shouldPersistMainSessionToWorkerOnStartup(current)) {
+      skippedStale += 1;
+      continue;
+    }
+    try {
+      if (params.queue) {
+        await params.queue.persistStartupEntry(current, current.name);
+      } else {
+        await persistSessionToWorker(params.workerUrl, params.serverId, params.token, current.name, current);
+      }
+    } catch (err) {
+      pushFailures += 1;
+      if (!params.queue) {
+        logger.warn(
+          { err, session: current.name },
+          'startup: persistSessionToWorker failed (continuing daemon bootstrap)',
+        );
+      }
+    }
+  }
+
+  if (persistableSessions.length > 0) {
+    logger.info(
+      {
+        count: pushableSessions.length,
+        skipped: localSessions.length - persistableSessions.length,
+        suppressed: suppressedCount,
+        skippedStale,
+        failures: pushFailures,
+      },
+      'Pushed trusted local main sessions to server DB on startup (background)',
+    );
+  }
+
+  return {
+    count: pushableSessions.length,
+    skipped: localSessions.length - persistableSessions.length,
+    suppressed: suppressedCount,
+    failures: pushFailures,
+    skippedStale,
+  };
 }
 
 async function deleteSubSessionFromWorker(workerUrl: string, serverId: string, token: string, id: string): Promise<void> {
   try {
     const res = await fetch(`${workerUrl}/api/server/${serverId}/sub-sessions/${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
+      headers: daemonServerAuthHeaders({ serverId, token }),
     });
     if (!res.ok) throw new Error(`deleteSubSessionFromWorker non-ok response: ${res.status}`);
   } catch (e) {
@@ -550,6 +668,7 @@ async function dropLocalSession(session: SessionRecord): Promise<void> {
   // and become deliverable to a later same-named instance.
   clearResend(session.name, 'session_removed');
   removeSession(session.name);
+  cleanupSessionSharedMachineAuthorityOnRemoval(session.name);
 }
 
 interface WorkerSessionSyncOutcome extends WorkerSessionSyncRetryOutcome {
@@ -628,7 +747,7 @@ export async function syncSessionsFromWorker(
 ): Promise<WorkerSessionSyncOutcome> {
   try {
     const timeoutMs = options.timeoutMs ?? WORKER_SESSION_SYNC_TIMEOUT_MS;
-    const headers = { Authorization: `Bearer ${token}`, 'X-Server-Id': serverId };
+    const headers = daemonServerAuthHeaders({ serverId, token });
     const snapshotRes = await fetch(`${workerUrl}/api/server/${serverId}/${WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT}`, {
         headers,
         signal: AbortSignal.timeout(timeoutMs),
@@ -732,6 +851,7 @@ export async function syncSessionsFromWorker(
 }
 
 let workerSessionSyncRetrier: WorkerSessionSyncRetrier | null = null;
+let sessionPersistQueue: SessionPersistQueue | null = null;
 
 function scheduleDaemonStartupBackgroundTask(label: string, task: () => Promise<void>, delayMs = 0): void {
   const timer = setTimeout(() => {
@@ -1011,6 +1131,7 @@ export async function startup(): Promise<DaemonContext> {
         serverId: serverId || undefined,
         transportConfig: latest.transportConfig ?? {},
         startupMemoryAlreadyInjected: true,
+        cloudSkillDocsAlreadyDelivered: true,
       });
     },
     onError: (err, event) => {
@@ -1021,6 +1142,8 @@ export async function startup(): Promise<DaemonContext> {
   let serverLink: ServerLink | null = null;
   let scheduleServerLinkRestoreBroadcast: (() => void) | null = null;
   if (creds) {
+    sessionPersistQueue?.stop();
+    sessionPersistQueue = createLifecycleSessionPersistQueue(workerUrl!, serverId, token);
     serverLink = new ServerLink({ workerUrl: workerUrl!, serverId, token, authorizedSessions: listSessions().map((session) => session.name), authorizedSessionsProvider: () => listSessions().map((session) => session.name) });
     const capabilityBlobClient = createCapabilityBlobHttpClient({
       serverId,
@@ -1029,11 +1152,26 @@ export async function startup(): Promise<DaemonContext> {
     const capabilitySourceConvergenceStore = new CapabilitySourceConvergenceStore();
     const capabilityServicesByOwner = new Map<string, DaemonCapabilityServiceAdapter>();
     const capabilitySyncServicesByOwner = new Map<string, CapabilitySyncService>();
-    setServerLinkDisconnectSecurityHandler(createServerLinkDisconnectSecurityHandler({
+    const disconnectSecurityCleanup = createServerLinkDisconnectSecurityHandler({
       serverId,
       capabilityServicesByOwner,
       capabilitySyncServicesByOwner,
-    }));
+    });
+    setServerLinkDisconnectSecurityHandler(() => {
+      disconnectSecurityCleanup();
+      clearAllDaemonTurnAuthoritiesOnDisconnect({
+        scrubTransportRuntimes: scrubTransportRuntimeTurnAuthorities,
+        scrubResendQueues: scrubResendQueueTurnAuthorities,
+        clearTaskPairAuthorities: () => {
+          try {
+            getTaskPairStore().clearInMemoryPrivateAuthorities();
+          } catch {
+            // Task-pair store may not be open in minimal lifecycle harnesses.
+          }
+        },
+      });
+      closeDaemonPortForwards('server_link_disconnected');
+    });
     const capabilitySyncServiceForOwner = (ownerId: string): CapabilitySyncService => {
       let service = capabilitySyncServicesByOwner.get(ownerId);
       if (!service) {
@@ -1119,6 +1257,7 @@ export async function startup(): Promise<DaemonContext> {
     // each RE-connect, re-broadcast every transport session's current state.
     setServerLinkReconnectResyncHandler(() => {
       resyncTransportSessionStatesAfterLinkRestore();
+      sessionPersistQueue?.flushOnReconnect();
       void reconcileDurableTransportQueues();
       // Sub-sessions need the same treatment.
       //
@@ -1175,7 +1314,7 @@ export async function startup(): Promise<DaemonContext> {
       handleWebCommand(msg, serverLink!);
     });
     serverLink.onBinaryMessage((data) => {
-      handlePreviewBinaryFrame(data, serverLink!);
+      handleTcpTunnelBinaryFrame(data, serverLink!);
     });
 
     // Expose to the global error handlers in src/index.ts so uncaught
@@ -1228,6 +1367,9 @@ export async function startup(): Promise<DaemonContext> {
           }
           const id = session.name.slice('deck_sub_'.length);
           const incognito = isIncognitoSession(session);
+          if (incognito && typeof serverLink.supportsIncognitoSessions === 'function' && !serverLink.supportsIncognitoSessions()) {
+            continue;
+          }
           const transportRuntime = getTransportRuntime(session.name);
           try {
             serverLink.send({
@@ -1291,6 +1433,7 @@ export async function startup(): Promise<DaemonContext> {
           type: 'session_list',
           daemonVersion: serverLink.daemonVersion,
           sessions,
+          taskPairEngineEnvDisabled: isTaskPairEngineDisabledByDeploymentEnv(),
         });
       } catch { /* not connected */ }
     });
@@ -1317,6 +1460,15 @@ export async function startup(): Promise<DaemonContext> {
     }
   });
 
+  registerTreeSessionActivityProbe((sessionName) => {
+    const rt = getTransportRuntime(sessionName);
+    const rtStatus = rt?.getStatus();
+    if (rt && ((rtStatus !== undefined && rtStatus !== 'idle' && rtStatus !== 'error') || rt.sending || rt.pendingCount > 0)) return true;
+    if (getResendCount(sessionName) > 0) return true;
+    if (hasInFlightTaskPairMessageForSession(sessionName)) return true;
+    return false;
+  });
+
   // Wire timeline idle events → P2P orchestrator + queued message drain (covers all agent types: CC, codex, gemini, etc.)
   timelineEmitter.on((e) => {
     // A link-restore resync re-states what the daemon already knew so the server
@@ -1327,11 +1479,33 @@ export async function startup(): Promise<DaemonContext> {
     // the event; local listeners must ignore it.
     if (e.type === 'session.state' && isServerLinkResyncStatePayload(e.payload)) return;
     liveContextIngestion.handleTimelineEvent(e);
-    if (e.type === 'session.state' && (e.payload as Record<string, unknown>).state === 'idle') {
-      notifySessionIdle(e.sessionId);
-      // The turn is over: a participant's machine-authority window on a process session ends here.
-      releaseProcessSharedMachineAuthority(e.sessionId);
-      void drainQueue(e.sessionId);
+    if (e.type === 'session.state') {
+      const state = (e.payload as Record<string, unknown>).state;
+      if (state === 'idle') {
+        const trackedEpoch = readTimelineEventActivityEpoch(e);
+        const payloadObj = e.payload as { activityEpoch?: unknown } | undefined;
+        const hasPayloadEpoch = payloadObj !== undefined
+          && Object.prototype.hasOwnProperty.call(payloadObj, 'activityEpoch')
+          && (typeof payloadObj.activityEpoch === 'number' || payloadObj.activityEpoch === null);
+        const hasExplicitEpoch = trackedEpoch !== undefined || hasPayloadEpoch;
+        if (hasExplicitEpoch) {
+          const expectedEpoch = trackedEpoch !== undefined
+            ? trackedEpoch
+            : (payloadObj?.activityEpoch as number | null);
+          if (readProcessSharedMachineActivityEpoch(e.sessionId) !== expectedEpoch) {
+            return;
+          }
+          notifySessionIdle(e.sessionId);
+          releaseProcessSharedMachineAuthority(e.sessionId, { expectedActivityEpoch: expectedEpoch });
+        } else {
+          notifySessionIdle(e.sessionId);
+          // The turn is over: a participant's machine-authority window on a process session ends here.
+          releaseProcessSharedMachineAuthority(e.sessionId);
+        }
+        void drainQueue(e.sessionId);
+      } else if (state === 'error' || state === 'stopped') {
+        releaseProcessSharedMachineAuthority(e.sessionId, { forceSettle: true });
+      }
     }
   });
   peerAuditService.init();
@@ -1383,7 +1557,12 @@ export async function startup(): Promise<DaemonContext> {
 
   // Wire session persist → D1 via Worker API
   if (creds) {
-    setSessionPersistCallback(async (record, name) => {
+    setSessionPersistCallback(async (record, name, opts) => {
+      const queue = sessionPersistQueue;
+      if (queue) {
+        await createLifecycleSessionPersistCallback(queue)(record, name, opts);
+        return;
+      }
       if (record) {
         await persistSessionToWorker(workerUrl!, serverId, token, name, record);
       } else {
@@ -1409,46 +1588,13 @@ export async function startup(): Promise<DaemonContext> {
     // Worker DB sync is a remote-visibility concern, not a local-runtime
     // dependency. It must NEVER block transport runtime recovery.
     pushLocalSessionsToWorkerOnStartup = async (): Promise<void> => {
-      const localSessions = listSessions();
-      const persistableSessions = localSessions.filter(shouldPersistMainSessionToWorkerOnStartup);
-      const syncOutcome = startupWorkerSessionSyncOutcome;
-      if (!syncOutcome || syncOutcome.status !== WORKER_SESSION_SYNC_STATUS.APPLIED) {
-        if (persistableSessions.length > 0) {
-          logger.warn({
-            count: persistableSessions.length,
-            syncStatus: syncOutcome?.status,
-            reason: syncOutcome?.reason,
-          }, 'startup: suppressing local main session DB push until worker snapshot is trusted');
-        }
-        return;
-      }
-      const allowedNames = new Set(syncOutcome.startupPushAllowedNames ?? []);
-      const pushableSessions = persistableSessions.filter((session) => allowedNames.has(session.name));
-      const suppressedCount = persistableSessions.length - pushableSessions.length;
-      let pushFailures = 0;
-      for (const [index, s] of pushableSessions.entries()) {
-        if (index > 0) await yieldToDaemonEventLoop();
-        try {
-          await persistSessionToWorker(workerUrl!, serverId, token, s.name, s);
-        } catch (err) {
-          pushFailures += 1;
-          logger.warn(
-            { err, session: s.name },
-            'startup: persistSessionToWorker failed (continuing daemon bootstrap)',
-          );
-        }
-      }
-      if (persistableSessions.length > 0) {
-        logger.info(
-          {
-            count: pushableSessions.length,
-            skipped: localSessions.length - persistableSessions.length,
-            suppressed: suppressedCount,
-            failures: pushFailures,
-          },
-          'Pushed trusted local main sessions to server DB on startup (background)',
-        );
-      }
+      await runTrustedStartupSessionPush({
+        workerUrl: workerUrl!,
+        serverId,
+        token,
+        syncOutcome: startupWorkerSessionSyncOutcome,
+        queue: sessionPersistQueue,
+      });
     };
     scheduleDaemonStartupBackgroundTask(
       'initial processed-context replication',
@@ -1464,7 +1610,7 @@ export async function startup(): Promise<DaemonContext> {
     try {
       const res = await fetch(`${workerUrl}/api/server/${serverId}/bindings`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        headers: daemonServerAuthHeaders({ serverId, token }, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ platform, channelId, botId, bindingType, target }),
       });
       if (!res.ok) {
@@ -1483,7 +1629,7 @@ export async function startup(): Promise<DaemonContext> {
     try {
       const res = await fetch(`${workerUrl}/api/server/${serverId}/bindings`, {
         method: 'DELETE',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        headers: daemonServerAuthHeaders({ serverId, token }, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({ platform, channelId, botId }),
       });
       if (!res.ok) {
@@ -1530,7 +1676,7 @@ export async function startup(): Promise<DaemonContext> {
         try {
           const res = await fetch(`${workerUrl}/api/outbound`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+            headers: daemonServerAuthHeaders({ serverId, token }, { 'Content-Type': 'application/json' }),
             body: JSON.stringify({ platform, botId, channelId, content }),
           });
           if (!res.ok) {
@@ -1633,9 +1779,33 @@ export async function startup(): Promise<DaemonContext> {
   supervisionAutomation.init();
   taskPairService.init();
   // A pair participant's git write in the main checkout is refused before it runs where the provider has a pre-tool hook.
-  setTransportToolExecutionEvaluator((sessionName, request) => {
+  // During any shared-participant turn, sensitive host/credential path access is likewise refused deterministically before execution.
+  setTransportToolExecutionEvaluator(async (sessionName, request) => {
     const hit = evaluatePairMainCheckoutGitWrite(sessionName, request.toolName, request.input, { cwd: request.cwd });
-    return hit ? { allow: false, reason: mainCheckoutWriteRefusal(hit) } : { allow: true };
+    if (hit) return { allow: false, reason: mainCheckoutWriteRefusal(hit) };
+    const runtime = getTransportRuntime(sessionName);
+    if (runtime?.requiresSharedMachineAuthority()) {
+      try {
+        const decision = await evaluateParticipantToolAccess(request, {
+          cwd: request.cwd ?? getSession(sessionName)?.projectDir,
+          sessionName,
+          providerSessionId: request.providerSessionId,
+          dispatchId: request.dispatchId,
+        });
+        if (!decision.allow) {
+          logger.warn({ sessionName, tool: request.toolName }, 'Blocked sensitive tool access during shared-participant turn');
+          timelineEmitter.emit(sessionName, 'agent.status', {
+            status: 'running',
+            label: 'Blocked sensitive path tool access',
+          }, { source: 'daemon', confidence: 'high' });
+          return decision;
+        }
+      } catch (err) {
+        logger.warn({ sessionName, tool: request.toolName, err }, 'Participant privacy check failed; failing closed');
+        return { allow: false, reason: 'Sensitive path policy: verification failed' };
+      }
+    }
+    return { allow: true };
   });
   taskPairService.setScheduler(taskPairAutomation);
   taskPairAutomation.start();
@@ -1826,7 +1996,7 @@ export async function startup(): Promise<DaemonContext> {
       sync: () => syncSessionsFromWorker(workerUrl!, serverId, token),
       onRecovered: (outcome) => {
         startupWorkerSessionSyncOutcome = outcome;
-        return reconcileRuntimesAfterWorkerSessionSync(serverLink, outcome);
+        return reconcileRuntimesAfterWorkerSessionSync(serverLink, outcome, serverId);
       },
       logger,
     });
@@ -1859,13 +2029,130 @@ export async function startup(): Promise<DaemonContext> {
     runStartupEmbeddingBackfill,
     startupBackgroundBaseDelayMs + STARTUP_EMBEDDING_BACKFILL_DELAY_MS,
   );
+  scheduleDaemonStartupBackgroundTask(
+    'welcome default session bootstrap',
+    async () => {
+      await runWelcomeBootstrapNonBlocking(serverLink, Boolean(creds), startupWorkerSessionSyncOutcome, creds?.serverId);
+    },
+    startupBackgroundBaseDelayMs,
+  );
 
   return ctx;
 }
 
-async function reconcileRuntimesAfterWorkerSessionSync(
+export const WELCOME_RETRY_DELAY_MS = 30_000;
+let welcomeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let welcomeRetryAttempted = false;
+
+export function __resetWelcomeBootstrapRetryForTests(): void {
+  if (welcomeRetryTimer) {
+    clearTimeout(welcomeRetryTimer);
+    welcomeRetryTimer = null;
+  }
+  welcomeRetryAttempted = false;
+}
+
+export interface RunWelcomeBootstrapOptions {
+  allowInTest?: boolean;
+  allowRetry?: boolean;
+  retryDelayMs?: number;
+  bootstrapFn?: typeof maybeBootstrapWelcomeSession;
+  listSessionsFn?: () => Pick<SessionRecord, 'name'>[];
+}
+
+export async function runWelcomeBootstrapNonBlocking(
+  serverLink: ServerLink | null,
+  hasWorkerCreds: boolean,
+  workerSyncOutcome: WelcomeWorkerSyncOutcomeLike | null,
+  serverId?: string,
+  options?: RunWelcomeBootstrapOptions,
+): Promise<WelcomeBootstrapResult | undefined> {
+  if (!options?.allowInTest && (process.env.VITEST || process.env.NODE_ENV === 'test')) return undefined;
+  const bootstrap = options?.bootstrapFn ?? maybeBootstrapWelcomeSession;
+  const readSessions = options?.listSessionsFn ?? listSessions;
+  const scheduleDelayedRetry = () => {
+    if (
+      options?.allowRetry === false
+      || welcomeRetryAttempted
+      || welcomeRetryTimer
+      || readSessions().length > 0
+    ) {
+      return;
+    }
+    welcomeRetryAttempted = true;
+    const delayMs = options?.retryDelayMs ?? WELCOME_RETRY_DELAY_MS;
+    logger.info({ delayMs, serverId: serverId ?? null }, 'welcome bootstrap: scheduling one delayed retry after no_available_sdk');
+    welcomeRetryTimer = setTimeout(() => {
+      welcomeRetryTimer = null;
+      if (readSessions().length > 0) return;
+      void runWelcomeBootstrapNonBlocking(serverLink, hasWorkerCreds, workerSyncOutcome, serverId, {
+        ...options,
+        allowRetry: false,
+      });
+    }, delayMs);
+    welcomeRetryTimer.unref?.();
+  };
+  try {
+    const result = await bootstrap({
+      ...(options?.allowInTest ? { allowInTest: true } : {}),
+      ...(serverId ? { serverId } : {}),
+      hasWorkerCreds,
+      workerSyncOutcome,
+      onAgentsRefreshed: async (agents, checkedAt) => {
+        if (!serverLink) return;
+        try {
+          serverLink.send({
+            type: AGENT_AVAILABILITY_MSG.RESULT,
+            agents,
+            checkedAt,
+          });
+        } catch (err) {
+          logger.debug({ err }, 'welcome bootstrap agent_availability broadcast skipped');
+        }
+      },
+      onBackgroundBootstrapResult: (bgResult) => {
+        if (bgResult.status === 'no_available_sdk' && !bgResult.backgroundInstallActive) {
+          scheduleDelayedRetry();
+        } else if (bgResult.status !== 'no_available_sdk' && bgResult.status !== 'deferred_worker_sync') {
+          if (welcomeRetryTimer) {
+            clearTimeout(welcomeRetryTimer);
+            welcomeRetryTimer = null;
+          }
+        }
+      },
+      onSessionCreated: async () => {
+        if (!serverLink) return;
+        try {
+          const sessions = await buildSessionList();
+          serverLink.send({
+            type: 'session_list',
+            daemonVersion: serverLink.daemonVersion,
+            sessions,
+          });
+        } catch (err) {
+          logger.debug({ err }, 'welcome bootstrap session_list broadcast skipped');
+        }
+      },
+    });
+    if (result.status === 'no_available_sdk' && !result.backgroundInstallActive) {
+      scheduleDelayedRetry();
+    } else if (result.status !== 'no_available_sdk' && result.status !== 'deferred_worker_sync') {
+      if (welcomeRetryTimer) {
+        clearTimeout(welcomeRetryTimer);
+        welcomeRetryTimer = null;
+      }
+    }
+    return result;
+  } catch (err) {
+    logger.warn({ err }, 'welcome bootstrap failed (non-blocking)');
+    return undefined;
+  }
+}
+
+export async function reconcileRuntimesAfterWorkerSessionSync(
   serverLink: ServerLink | null,
   outcome: WorkerSessionSyncOutcome,
+  serverId?: string,
 ): Promise<void> {
   logger.info({
     status: outcome.status,
@@ -1897,6 +2184,7 @@ async function reconcileRuntimesAfterWorkerSessionSync(
       logger.warn({ err }, 'Worker session sync recovery session_list broadcast failed');
     }
   }
+  void runWelcomeBootstrapNonBlocking(serverLink, true, outcome, serverId);
 }
 
 function hasRestorableLocalTransportSessions(
@@ -2096,6 +2384,8 @@ async function performShutdown(exitCode: number): Promise<void> {
       const { terminalStreamer } = await import('./terminal-streamer.js');
       await terminalStreamer.destroyAsync();
       closeDaemonRemoteDesktop();
+      sessionPersistQueue?.stop();
+      sessionPersistQueue = null;
       ctx?.serverLink?.disconnect();
       try {
         const { closeComputerUseRuntimeForProcessExit } = await import('../node/computer-use-runner.js');
@@ -2109,6 +2399,7 @@ async function performShutdown(exitCode: number): Promise<void> {
     },
     container: async () => {
       logger.info({ shutdownPhase: 'container' }, 'Daemon shutdown phase container started');
+      closeDaemonPortForwards('daemon_shutdown');
       await shutdownDirectFileTransfers();
       await cgroupValidationProbes?.stopPhase('container');
       logger.info({ shutdownPhase: 'container' }, 'Daemon shutdown phase container completed');
@@ -2122,6 +2413,8 @@ async function performShutdown(exitCode: number): Promise<void> {
       logger.error({ phase, failure }, 'Daemon shutdown phase failed; forcing bounded process-group cleanup');
       if (phase === 'browser') {
         closeDaemonRemoteDesktop();
+        sessionPersistQueue?.stop();
+        sessionPersistQueue = null;
         ctx?.serverLink?.disconnect();
       }
     },
@@ -2258,6 +2551,7 @@ async function performShutdown(exitCode: number): Promise<void> {
     }
     workerSessionSyncRetrier?.stop();
     workerSessionSyncRetrier = null;
+    __resetWelcomeBootstrapRetryForTests();
     configureSharedContextRuntime(null);
     const { stopSupervisorDefaultsCacheRefresh } = await import('./supervisor-defaults-cache.js');
     stopSupervisorDefaultsCacheRefresh();
@@ -2300,9 +2594,8 @@ const HEALTH_POLL_MS = 30_000;
 const TRANSPORT_STALE_ACTIVE_TURN_RECOVERY_MS = 12 * 60_000;
 const MEMORY_COMPRESSION_AUTO_CONTINUE_AFTER_MS = 12 * 60_000;
 const CODEX_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS = 12 * 60_000;
-const DEFAULT_AGY_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS = 6 * 60_000;
-const AGY_STALE_ACTIVE_APPEND_RECOVER_AFTER_MS = DEFAULT_AGY_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS;
-const AGY_STALE_ACTIVE_WORK_CEILING_MS = 15 * 60_000;
+const DEFAULT_AGY_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS = 12 * 60_000;
+const AGY_STALE_ACTIVE_WORK_CEILING_MS = 20 * 60_000;
 const AGY_STALE_RETRY_COOLDOWN_MS = 60_000;
 const AGY_STALE_MAX_RETRY_ATTEMPTS = 3;
 const CODEX_QUOTA_REFRESH_MS = 60_000;
@@ -2451,6 +2744,71 @@ export async function runExecutionCloneSweep(now: number): Promise<void> {
   });
 }
 
+/** Run per-session watchdog and stale-turn recovery checks on each health tick. */
+export async function runSessionWatchdogRecoverySweep(
+  s: Pick<SessionRecord, 'name' | 'agentType' | 'providerId' | 'state'>,
+  nowMs = Date.now(),
+): Promise<{
+  memoryCompressionRecovered: boolean;
+  codexSettledFromRollout: boolean;
+  codexRecovered: boolean;
+  agyRecovered: boolean;
+  genericRecovered: boolean;
+}> {
+  let memoryCompressionRecovered = false;
+  try {
+    memoryCompressionRecovered = await recoverMemoryCompressionStalledSession(s.name, nowMs);
+  } catch (err) {
+    logger.warn({ err, sessionName: s.name }, 'memory compression auto-continue watchdog failed');
+  }
+  // Store-driven settle backstop runs FIRST: if the rollout proves the
+  // turn already completed, settle it to idle (no `continue` nudge) rather
+  // than letting the stale-turn watchdog treat a finished turn as stalled.
+  let codexSettledFromRollout = false;
+  if (!memoryCompressionRecovered) {
+    codexSettledFromRollout = await reconcileCodexCompletedTurnFromRollout(s, nowMs).catch((err) => {
+      logger.warn({ err, sessionName: s.name }, 'codex rollout settle backstop failed');
+      return false;
+    });
+  }
+  let codexRecovered = false;
+  if (!memoryCompressionRecovered && !codexSettledFromRollout) {
+    codexRecovered = await recoverCodexStalledSession(s, nowMs).catch((err) => {
+      logger.warn({ err, sessionName: s.name }, 'codex stale-turn auto-continue watchdog failed');
+      return false;
+    });
+  }
+  let agyRecovered = false;
+  if (!memoryCompressionRecovered && !codexSettledFromRollout && !codexRecovered) {
+    agyRecovered = await recoverAgyStalledSession(s, nowMs).catch((err) => {
+      logger.warn({ err, sessionName: s.name }, 'agy stale-turn auto-recovery watchdog failed');
+      return false;
+    });
+  }
+  // Safety net: settle a phantom (silent-but-"active") transport turn to
+  // idle — and drain any queued work — so the session can't stay "working"
+  // forever. Fires whether or not anything is queued.
+  let genericRecovered = false;
+  try {
+    if (shouldRunGenericSilentActiveTurnRecovery(s, memoryCompressionRecovered || codexRecovered || agyRecovered)) {
+      genericRecovered = getTransportRuntime(s.name)?.recoverSilentActiveTurn({
+        reason: 'health-poll-stale-active-turn',
+        staleMs: TRANSPORT_STALE_ACTIVE_TURN_RECOVERY_MS,
+        nowMs,
+      }) ?? false;
+    }
+  } catch (err) {
+    logger.warn({ err, sessionName: s.name }, 'transport stale-active-turn recovery sweep error');
+  }
+  return {
+    memoryCompressionRecovered,
+    codexSettledFromRollout,
+    codexRecovered,
+    agyRecovered,
+    genericRecovered,
+  };
+}
+
 /** Periodically check all running sessions; restart any that have disappeared or died. */
 function startHealthPoller(): void {
   healthTimer = setInterval(async () => {
@@ -2458,49 +2816,7 @@ function startHealthPoller(): void {
     const tmuxProbe = createTmuxHealthProbe();
     for (const s of sessions) {
       await checkSessionHealth(s, tmuxProbe);
-      let memoryCompressionRecovered = false;
-      try {
-        memoryCompressionRecovered = await recoverMemoryCompressionStalledSession(s.name);
-      } catch (err) {
-        logger.warn({ err, sessionName: s.name }, 'memory compression auto-continue watchdog failed');
-      }
-      // Store-driven settle backstop runs FIRST: if the rollout proves the
-      // turn already completed, settle it to idle (no `continue` nudge) rather
-      // than letting the stale-turn watchdog treat a finished turn as stalled.
-      let codexSettledFromRollout = false;
-      if (!memoryCompressionRecovered) {
-        codexSettledFromRollout = await reconcileCodexCompletedTurnFromRollout(s).catch((err) => {
-          logger.warn({ err, sessionName: s.name }, 'codex rollout settle backstop failed');
-          return false;
-        });
-      }
-      let codexRecovered = false;
-      if (!memoryCompressionRecovered && !codexSettledFromRollout) {
-        codexRecovered = await recoverCodexStalledSession(s).catch((err) => {
-          logger.warn({ err, sessionName: s.name }, 'codex stale-turn auto-continue watchdog failed');
-          return false;
-        });
-      }
-      let agyRecovered = false;
-      if (!memoryCompressionRecovered && !codexSettledFromRollout && !codexRecovered) {
-        agyRecovered = await recoverAgyStalledSession(s).catch((err) => {
-          logger.warn({ err, sessionName: s.name }, 'agy stale-turn auto-recovery watchdog failed');
-          return false;
-        });
-      }
-      // Safety net: settle a phantom (silent-but-"active") transport turn to
-      // idle — and drain any queued work — so the session can't stay "working"
-      // forever. Fires whether or not anything is queued.
-      try {
-        if (shouldRunGenericSilentActiveTurnRecovery(s, memoryCompressionRecovered || codexRecovered || agyRecovered)) {
-          getTransportRuntime(s.name)?.recoverSilentActiveTurn({
-            reason: 'health-poll-stale-active-turn',
-            staleMs: TRANSPORT_STALE_ACTIVE_TURN_RECOVERY_MS,
-          });
-        }
-      } catch (err) {
-        logger.warn({ err, sessionName: s.name }, 'transport stale-active-turn recovery sweep error');
-      }
+      await runSessionWatchdogRecoverySweep(s);
       // Safety net: rehydrate transport-queue rows that survive only in SQLite
       // (a message queued behind an in-flight turn before a restart, then the
       // runtime was rebuilt with an empty in-memory queue) and drain them. The
@@ -2664,11 +2980,11 @@ export function shouldRunGenericSilentActiveTurnRecovery(
   recoveredByContinueWatchdog = false,
 ): boolean {
   if (recoveredByContinueWatchdog) return false;
-  // Codex silent-turn recovery is owned by recoverCodexStalledSession(), which
-  // stops the stale turn and sends a front-of-queue `continue`. The generic
-  // settle-only recovery runs earlier and would otherwise swallow the stale turn
-  // before the Codex continuation branch can fire.
-  return !isCodexTransportSession(s);
+  // Codex and AGY silent-turn recovery are owned by recoverCodexStalledSession()
+  // and recoverAgyStalledSession(), which enforce provider-specific env thresholds
+  // and live background-work progress protections before cancelling. Letting the
+  // generic settle-only recovery run would bypass those protections and kill active work.
+  return !isCodexTransportSession(s) && !isAgyTransportSession(s);
 }
 
 function rememberBoundedGeneration(generations: Set<string>, generationKey: string): void {
@@ -2722,7 +3038,7 @@ export async function recoverCodexStalledSession(
   // Do not kill a legitimate long-running provider tool. This watchdog is for
   // Codex turns that have made no visible progress, not for shell/test/build
   // tools that can be quiet while doing real work.
-  if (diagnostic.activeToolCount > 0) return false;
+  if (diagnostic.activeToolCount > 0 || runtime.hasPendingAskQuestion?.()) return false;
   if (diagnostic.lastActivityAgeMs < CODEX_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS) return false;
 
   const generationKey = normalizeActivityGeneration(diagnostic.activityGeneration)
@@ -2785,7 +3101,8 @@ export async function recoverAgyStalledSession(
   if (!isAgyTransportSession(s)) return false;
   const runtime = getTransportRuntime(s.name);
   if (!runtime) return false;
-  const diagnostic = runtime.getDiagnosticSnapshot(nowMs);
+  if (runtime.hasPendingAskQuestion?.()) return false;
+  const diagnostic = runtime.getDiagnosticSnapshot(nowMs, { sampleBackgroundProgress: true });
   if (!isTransportDiagnosticActive(diagnostic)) return false;
 
   const staleMs = getAgyStaleActiveTurnAutoContinueAfterMs();
@@ -2797,18 +3114,35 @@ export async function recoverAgyStalledSession(
   const unackedAgeMs = unackedCount > 0 && oldestUnackedAt !== null
     ? Math.max(0, nowMs - oldestUnackedAt)
     : 0;
-  const appendTimedOut = unackedCount > 0 && unackedAgeMs >= AGY_STALE_ACTIVE_APPEND_RECOVER_AFTER_MS;
+  const appendTimedOut = unackedCount > 0 && unackedAgeMs >= staleMs;
   const silenceTimedOut = providerSilenceMs >= staleMs;
   if (!appendTimedOut && !silenceTimedOut) return false;
 
-  // Running tools and active background work protect against both the normal 6m
-  // silence threshold and unacknowledged active appends up to the bounded 15m
+  // Running tools and active background work protect against both the normal 12m
+  // silence threshold and unacknowledged active appends up to the bounded 20m
   // ceiling (preventing phantom tool / leaked background stalls from hanging forever).
+  // When an active background task reports live progress (`lastBackgroundProgressAt`),
+  // measure silence from that latest progress so long-running live commands (e.g.
+  // 25m+ test suites) keep running uninterrupted while still recovering if they hang.
   const activeWorkCeilingMs = Math.max(staleMs, AGY_STALE_ACTIVE_WORK_CEILING_MS);
+  const backgroundProgressAt = diagnostic.lastBackgroundProgressAt ?? null;
+  const hasLiveBackgroundProgress = (diagnostic.backgroundWorkCount ?? 0) > 0
+    && typeof backgroundProgressAt === 'number'
+    && Number.isFinite(backgroundProgressAt);
+  const backgroundSilenceMs = hasLiveBackgroundProgress
+    ? Math.max(0, nowMs - backgroundProgressAt)
+    : null;
+  const effectiveSilenceMs = backgroundSilenceMs !== null
+    ? Math.min(providerSilenceMs, backgroundSilenceMs)
+    : providerSilenceMs;
   if (
     (diagnostic.activeToolCount > 0 || (diagnostic.backgroundWorkCount ?? 0) > 0)
-    && providerSilenceMs < activeWorkCeilingMs
-    && (!appendTimedOut || unackedAgeMs < activeWorkCeilingMs)
+    && effectiveSilenceMs < activeWorkCeilingMs
+    && (
+      !appendTimedOut
+      || unackedAgeMs < activeWorkCeilingMs
+      || (backgroundSilenceMs !== null && backgroundSilenceMs < activeWorkCeilingMs)
+    )
   ) {
     return false;
   }
@@ -2830,7 +3164,7 @@ export async function recoverAgyStalledSession(
   recordAgyGenerationAttempt(generationKey, attemptState);
 
   const replayedEntries = runtime.requeueUnacknowledgedActiveAppendsFront?.() ?? [];
-  const effectiveWaitMs = appendTimedOut ? unackedAgeMs : providerSilenceMs;
+  const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null ? unackedAgeMs : effectiveSilenceMs;
   const minutes = Math.max(1, Math.round(effectiveWaitMs / 60_000));
 
   logger.warn(
@@ -2839,7 +3173,10 @@ export async function recoverAgyStalledSession(
       generationKey,
       attempt: attemptState.attempts,
       providerSilenceMs,
+      backgroundSilenceMs,
+      effectiveSilenceMs,
       staleMs,
+      activeWorkCeilingMs,
       unackedCount,
       unackedAgeMs,
       replayedCount: replayedEntries.length,
@@ -2931,7 +3268,8 @@ export async function recoverMemoryCompressionStalledSession(
   const runtime = getTransportRuntime(sessionName);
   if (!runtime) return false;
   const diagnostic = runtime.getDiagnosticSnapshot(nowMs);
-  if (diagnostic.activeToolCount > 0) return false;
+  if (diagnostic.activeToolCount > 0 || runtime.hasPendingAskQuestion?.()) return false;
+  if (diagnostic.lastActivityAgeMs < CODEX_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS) return false;
   if (!isTransportDiagnosticActive(diagnostic)) {
     resolveSessionCompressionWatchRuns(sessionName);
     return false;

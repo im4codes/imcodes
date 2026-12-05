@@ -14,8 +14,8 @@ const width = serverIconLabelUnits;
 
 describe('server icon labels', () => {
   it('gives the brief\'s colliding names distinct, readable labels', () => {
-    const names = ['vm-124', 'vm-125', 'vm-126', 'mini-2', 'workstation.example.com', '山东老孙', '投屏电视'];
-    expect(texts(names)).toEqual(['VM/124', 'VM/125', 'VM/126', 'MINI/2', 'PRO/WIN', '山东/老孙', '投屏/电视']);
+    const names = ['vm-124', 'vm-125', 'vm-126', 'mini-2', 'pro.example.com', '山东老孙', '投屏电视'];
+    expect(texts(names)).toEqual(['VM/124', 'VM/125', 'VM/126', 'MINI/2', 'PRO/COM', '山东/老孙', '投屏/电视']);
   });
 
   it('shows more than one character even for a lone server', () => {

@@ -46,6 +46,8 @@ import type { ContextNamespace } from '../../shared/context-types.js';
 export interface CapabilityMcpToolDeps {
   capabilityService?: CapabilityService;
   nodeRole?: NodeRole;
+  /** Structural compatibility with MemoryMcpToolDeps; capability tools do not deny participant turns. */
+  participantTurnRequired?: () => Promise<boolean>;
   /** Resolve caller context for binding-scoped Skill activation only. */
   resolveCapabilityIdentity?: (caller: McpRuntimeCaller) => Promise<CapabilityRuntimeIdentity | null>;
   /** Installs a Skill into this machine's `~/.agents/skills`; tests replace it. */

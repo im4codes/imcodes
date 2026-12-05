@@ -25,8 +25,7 @@ import {
   type CapabilitySummary,
 } from '../../shared/capability-management.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
-import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from '../daemon/shared-machine-authority.js';
 
 export interface ServerCapabilityCredentials {
   serverId: string;
@@ -308,7 +307,10 @@ export class ServerCapabilityService implements CapabilityService {
     return matches[0];
   }
 
-  private async request(path: string, init: RequestInit = {}): Promise<Record<string, unknown> | CapabilityErrorResult> {
+  private async request(
+    path: string,
+    init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> } = {},
+  ): Promise<Record<string, unknown> | CapabilityErrorResult> {
     let credentials: ServerCapabilityCredentials | null;
     try {
       credentials = await this.loadCredentials();
@@ -318,13 +320,15 @@ export class ServerCapabilityService implements CapabilityService {
     if (!credentials || credentials.serverId !== this.options.serverId) {
       return errorResult(CAPABILITY_ERROR.FORBIDDEN, 'Caller server identity does not match daemon credentials');
     }
-    let sharedMachineAuthority: string | null = null;
-    if (this.options.loadSharedMachineAuthority) {
-      try {
-        sharedMachineAuthority = await this.options.loadSharedMachineAuthority();
-      } catch {
-        return errorResult(CAPABILITY_ERROR.FORBIDDEN, 'shared machine authority unavailable');
-      }
+    let headers: Record<string, string>;
+    try {
+      headers = await resolveDaemonServerAuthHeaders(credentials, {
+        loadSharedMachineAuthority: this.options.loadSharedMachineAuthority,
+        extraHeaders: { ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
+      });
+    } catch (err) {
+      if (!(err instanceof DaemonSharedMachineAuthorityError)) throw err;
+      return errorResult(CAPABILITY_ERROR.FORBIDDEN, err.message);
     }
     const controller = new AbortController();
     const timeoutMs = Math.max(1, Math.min(this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, 60_000));
@@ -333,12 +337,7 @@ export class ServerCapabilityService implements CapabilityService {
       const response = await this.fetchImpl(daemonApiUrl(credentials.workerUrl, (init.method ?? 'GET') as DaemonHttpMethod, path), {
         ...init,
         signal: controller.signal,
-        headers: {
-          ...daemonServerAuthHeaders(credentials),
-          ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-          ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-          ...init.headers,
-        },
+        headers,
       });
       const body = await response.json().catch(() => null) as unknown;
       if (!response.ok) return errorForResponse(response.status, body);

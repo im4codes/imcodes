@@ -1,4 +1,5 @@
 import type { Database } from './client.js';
+import { assertEnterpriseSchemaGuardInTx, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { isActorAndServerOwnerActive } from '../security/user-status.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
@@ -199,9 +200,73 @@ export async function createOrUpdateShare(
   return mapShareMutation(row);
 }
 
+export class TabSharePolicyDeniedError extends Error {
+  constructor(
+    public readonly status: 400 | 403 | 404 | 409,
+    public readonly code: string,
+    public readonly reason?: string,
+    public readonly hideTarget?: boolean,
+  ) {
+    super(code);
+    this.name = 'TabSharePolicyDeniedError';
+  }
+}
+
+export async function authorizeTabShareGrantInTx(
+  tx: Database,
+  params: { actorUserId: string; serverId: string; targetUserId: string },
+): Promise<'ok' | 'target_unavailable'> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.authorizeServerShareInTx) return 'ok';
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  const serverRow = await tx.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [params.serverId]);
+  if (!serverRow) {
+    return 'target_unavailable';
+  }
+  const decision = await plugin.authorizeServerShareInTx(tx, {
+    kind: 'tab_share',
+    stage: 'grant',
+    actorUserId: params.actorUserId,
+    serverId: params.serverId,
+    serverOwnerUserId: serverRow.user_id,
+    targetUserId: params.targetUserId,
+    shareMode: 'user',
+  });
+  if (!decision.allowed) {
+    throw new TabSharePolicyDeniedError(decision.status, decision.error, decision.reason, decision.hideTarget);
+  }
+  return 'ok';
+}
+
+function isTabShareEscalationOrRenewal(params: {
+  currentRole: ShareRole;
+  nextRole: ShareRole;
+  currentExecGranted: boolean;
+  nextExecGranted: boolean;
+  currentExpiresAt: number | null;
+  nextExpiresAt: number | null;
+  now: number;
+}): boolean {
+  if (params.currentRole !== 'participant' && params.nextRole === 'participant') return true;
+  if (!params.currentExecGranted && params.nextExecGranted) return true;
+  if (params.currentExpiresAt !== null) {
+    if (params.nextExpiresAt === null || params.nextExpiresAt > params.currentExpiresAt) return true;
+    if (params.currentExpiresAt <= params.now && params.nextExpiresAt > params.now) return true;
+  }
+  return false;
+}
+
 export async function updateShare(
   db: Database,
-  params: { shareId: string; serverId: string; role?: ShareRole; expiresAt?: number | null; execGranted?: boolean; now: number },
+  params: {
+    shareId: string;
+    serverId: string;
+    role?: ShareRole;
+    expiresAt?: number | null;
+    execGranted?: boolean;
+    actorUserId?: string;
+    now: number;
+  },
 ): Promise<ShareMutationRow | null> {
   // Target identity cannot be patched. Lock its concrete table row before deriving
   // omitted values or validating role+grant, so concurrent patches cannot use stale roles.
@@ -218,8 +283,29 @@ export async function updateShare(
     await validateShareExecGrant(tx, identity.target, role, params.execGranted);
     // undefined (including a route's explicit undefined property) means omitted;
     // null alone clears expiration. A role downgrade always revokes execute atomically.
-    const expiresAt = params.expiresAt === undefined ? current.expires_at : params.expiresAt;
-    const execGranted = role === 'participant' && (params.execGranted ?? current.exec_granted);
+    const currentExpiresAt = current.expires_at === null || current.expires_at === undefined ? null : Number(current.expires_at);
+    const expiresAt = params.expiresAt === undefined ? currentExpiresAt : params.expiresAt;
+    const currentExecGranted = current.exec_granted === true;
+    const execGranted = role === 'participant' && (params.execGranted ?? currentExecGranted);
+    if (
+      params.actorUserId &&
+      isTabShareEscalationOrRenewal({
+        currentRole: current.role,
+        nextRole: role,
+        currentExecGranted,
+        nextExecGranted: execGranted,
+        currentExpiresAt,
+        nextExpiresAt: expiresAt,
+        now: params.now,
+      })
+    ) {
+      const authz = await authorizeTabShareGrantInTx(tx, {
+        actorUserId: params.actorUserId,
+        serverId: params.serverId,
+        targetUserId: current.target_user_id,
+      });
+      if (authz === 'target_unavailable') return null;
+    }
     const row = await tx.queryOne<DbShareMutationRow>(
       `UPDATE ${table} SET role = $1, expires_at = $2, updated_at = $3
          ${identity.target.kind === 'server' ? ', exec_granted = $6' : ''}
@@ -272,10 +358,34 @@ export async function listManagedShares(db: Database, serverId: string): Promise
 }
 
 export async function listActiveSharesForUser(db: Database, userId: string, now: number): Promise<ShareRow[]> {
-  return mapShareRows(await db.query<DbShareRow>(
+  const rows = mapShareRows(await db.query<DbShareRow>(
     allSharesSql(`WHERE target_user_id = $2 AND ${ACTIVE_SQL} ORDER BY created_at ASC`),
     [now, userId],
   ));
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.authorizeServerShareInTx || rows.length === 0) {
+    return rows;
+  }
+  const authorizeShare = plugin.authorizeServerShareInTx.bind(plugin);
+  const serverIds = [...new Set(rows.map((r) => r.serverId))];
+  const allowedServers = new Set<string>();
+  await Promise.all(serverIds.map(async (serverId) => {
+    const serverRow = await db.queryOne<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1', [serverId]);
+    if (!serverRow) return;
+    const decision = await authorizeShare(db, {
+      kind: 'tab_share',
+      stage: 'redeem',
+      actorUserId: userId,
+      serverId,
+      serverOwnerUserId: serverRow.user_id,
+      targetUserId: userId,
+      shareMode: 'user',
+    });
+    if (decision.allowed) {
+      allowedServers.add(serverId);
+    }
+  }));
+  return rows.filter((r) => allowedServers.has(r.serverId));
 }
 
 export async function getShareById(db: Database, serverId: string, shareId: string): Promise<ShareRow | null> {
@@ -293,6 +403,24 @@ export async function resolveEffectiveShareCoverage(
   if (!await targetExists(db, params.target)) return null;
   // A disabled grantee operates nothing, and a server whose owner is disabled is out of service for everyone it was shared with.
   if (!await isActorAndServerOwnerActive(db, params.userId, params.target.serverId)) return null;
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.authorizeServerShareInTx) {
+    const serverRow = await db.queryOne<{ user_id: string }>(
+      'SELECT user_id FROM servers WHERE id = $1',
+      [params.target.serverId],
+    );
+    if (!serverRow) return null;
+    const decision = await plugin.authorizeServerShareInTx(db, {
+      kind: 'tab_share',
+      stage: 'redeem',
+      actorUserId: params.userId,
+      serverId: params.target.serverId,
+      serverOwnerUserId: serverRow.user_id,
+      targetUserId: params.userId,
+      shareMode: 'user',
+    });
+    if (!decision.allowed) return null;
+  }
   const rows = await coveringShareRows(db, params.userId, params.target, params.now);
   if (rows.length === 0) return null;
   const grants: ShareGrantLike[] = rows.map((row) => ({

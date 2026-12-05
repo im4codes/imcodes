@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -37,7 +38,12 @@ import {
   writeDaemonRuntimeJson,
 } from '../../scripts/daemon-runtime-artifacts.mjs';
 // @ts-expect-error Plain ESM helper under scripts/
-import { sh as buildDaemonRuntimeSh } from '../../scripts/build-daemon-runtime.mjs';
+import {
+  buildCrossDarwinNpmCiInvocation,
+  buildCrossDarwinPrebuildInvocation,
+  sh as buildDaemonRuntimeSh,
+  verifyStagedDarwinNativeBinaries,
+} from '../../scripts/build-daemon-runtime.mjs';
 // @ts-expect-error Plain ESM helper under scripts/
 import { runSmokeCommand } from '../../scripts/run-preview-dist-smoke.mjs';
 
@@ -203,6 +209,12 @@ describe('package-lock filtering and node_modules pruning', () => {
     expect(shouldKeepPackageLockEntry('node_modules/@github/copilot-linuxmusl-x64', {
       optional: true, os: ['linux'], cpu: ['x64'],
     }, linuxX64)).toBe(false);
+    expect(shouldKeepPackageLockEntry('node_modules/@microsoft/copilot-sdk-linuxmusl-x64', {
+      optional: true, os: ['linux'], cpu: ['x64'],
+    }, linuxX64)).toBe(false);
+    expect(shouldKeepPackageLockEntry('node_modules/@microsoft/copilot-sdk-linux-x64', {
+      optional: true, os: ['linux'], cpu: ['x64'],
+    }, linuxX64)).toBe(true);
     expect(shouldKeepPackageLockEntry('node_modules/@img/colour', {}, linuxX64)).toBe(true);
     expect(shouldKeepPackageLockEntry('node_modules/@img/sharp-linux-x64', {
       optional: true, os: ['linux'], cpu: ['x64'],
@@ -285,6 +297,58 @@ describe('package-lock filtering and node_modules pruning', () => {
     expect(existsSync(join(nmWin, 'onnxruntime-node/bin/napi-v3/win32/x64/DirectML.dll'))).toBe(true);
     expect(existsSync(join(nmWin, 'onnxruntime-node/bin/napi-v3/win32/x64/dxcompiler.dll'))).toBe(false);
     expect(existsSync(join(nmWin, 'onnxruntime-node/bin/napi-v3/win32/x64/dxil.dll'))).toBe(false);
+  });
+
+  it('prunes foreign bun-pty native binaries per target while preserving target libraries and non-binary files', () => {
+    const allBunPtyFiles = [
+      'librust_pty.dylib',
+      'librust_pty_arm64.dylib',
+      'librust_pty.so',
+      'librust_pty_musl.so',
+      'librust_pty_arm64.so',
+      'librust_pty_arm64_musl.so',
+      'rust_pty.dll',
+      'rust_pty_arm64.dll',
+      'README.txt',
+    ];
+    const expectedByTarget: Array<{
+      targetInfo: { os: string; arch: string; target: string };
+      hostOs: string;
+      hostArch: string;
+      kept: string[];
+    }> = [
+      { targetInfo: parseDaemonRuntimeTarget('darwin-arm64'), hostOs: 'darwin', hostArch: 'arm64', kept: ['librust_pty_arm64.dylib', 'README.txt'] },
+      { targetInfo: parseDaemonRuntimeTarget('darwin-x64'), hostOs: 'darwin', hostArch: 'x64', kept: ['librust_pty.dylib', 'README.txt'] },
+      { targetInfo: parseDaemonRuntimeTarget('linux-x64'), hostOs: 'linux', hostArch: 'x64', kept: ['librust_pty.so', 'librust_pty_musl.so', 'README.txt'] },
+      { targetInfo: parseDaemonRuntimeTarget('linux-arm64'), hostOs: 'linux', hostArch: 'arm64', kept: ['librust_pty_arm64.so', 'librust_pty_arm64_musl.so', 'README.txt'] },
+      { targetInfo: parseDaemonRuntimeTarget('win32-x64'), hostOs: 'win32', hostArch: 'x64', kept: ['rust_pty.dll', 'README.txt'] },
+      { targetInfo: { os: 'win32', arch: 'arm64', target: 'win32-arm64' }, hostOs: 'win32', hostArch: 'arm64', kept: ['rust_pty_arm64.dll', 'README.txt'] },
+    ];
+
+    for (const tc of expectedByTarget) {
+      const nm = join(tempDir(), `nm-${tc.targetInfo.target}`);
+      for (const fileName of allBunPtyFiles) {
+        const abs = join(nm, 'bun-pty', 'rust-pty', 'target', 'release', fileName);
+        mkdirSync(join(abs, '..'), { recursive: true });
+        writeFileSync(abs, 'bin');
+      }
+      const res = pruneStagedNodeModulesForTarget(nm, tc.targetInfo, {
+        hostOs: tc.hostOs,
+        hostArch: tc.hostArch,
+      });
+      expect(res.bytesRemoved).toBeGreaterThan(0);
+      for (const fileName of allBunPtyFiles) {
+        const exists = existsSync(join(nm, 'bun-pty', 'rust-pty', 'target', 'release', fileName));
+        expect(exists).toBe(tc.kept.includes(fileName));
+      }
+    }
+
+    // Safe when bun-pty directory is absent
+    const emptyNm = join(tempDir(), 'nm-no-bun-pty');
+    mkdirSync(emptyNm, { recursive: true });
+    expect(pruneStagedNodeModulesForTarget(emptyNm, parseDaemonRuntimeTarget('darwin-arm64'))).toEqual({
+      bytesRemoved: 0,
+    });
   });
 });
 
@@ -906,5 +970,106 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     expect(spawnCalls[0].args).toEqual(['/d', '/s', '/c', '"npx.cmd vitest run"']);
     expect(spawnCalls[0].opts.windowsVerbatimArguments).toBe(true);
     expect(spawnCalls[0].opts.shell).toBe(false);
+  });
+
+  it('cross-stages darwin-arm64 npm ci via host Node with --cpu=arm64 and verifies Mach-O slices statically', () => {
+    const work = tempDir('imcodes-dr-cross-darwin-');
+    const hostBinDir = join(work, 'host-node', 'bin');
+    const foreignBinDir = join(work, 'foreign-node', 'bin');
+    const hostNpmCli = join(work, 'host-node', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const foreignNode = join(foreignBinDir, 'node');
+    const hostNode = join(hostBinDir, 'node');
+    mkdirSync(hostBinDir, { recursive: true });
+    mkdirSync(foreignBinDir, { recursive: true });
+    mkdirSync(join(work, 'host-node', 'lib', 'node_modules', 'npm', 'bin'), { recursive: true });
+    writeFileSync(hostNode, '#!/bin/sh\n', { mode: 0o755 });
+    writeFileSync(foreignNode, '#!/bin/sh\n', { mode: 0o755 });
+    writeFileSync(hostNpmCli, '// fake npm-cli\n');
+
+    const inv = buildCrossDarwinNpmCiInvocation({
+      hostExecPath: hostNode,
+      nodeInfoNodeBin: foreignNode,
+      targetArch: 'arm64',
+      repoRoot: work,
+      baseEnv: { PATH: '/usr/bin:/bin' },
+    });
+
+    const realHostBinDir = realpathSync(hostBinDir);
+    const expectedPathPrefix = realHostBinDir === hostBinDir
+      ? `${hostBinDir}:`
+      : `${hostBinDir}:${realHostBinDir}:`;
+
+    expect(inv.command).toBe(hostNode);
+    expect(inv.command).not.toBe(foreignNode);
+    expect(inv.args).toEqual([realpathSync(hostNpmCli), 'ci', '--omit=dev', '--ignore-scripts', '--cpu=arm64', '--os=darwin', '--no-audit', '--no-fund']);
+    expect(inv.env.npm_config_arch).toBe('arm64');
+    expect(inv.env.npm_config_cpu).toBe('arm64');
+    expect(inv.env.npm_config_os).toBe('darwin');
+    expect(inv.env.PATH.startsWith(expectedPathPrefix)).toBe(true);
+
+    const crossModulesDir = join(work, 'cross', 'node_modules');
+    const prebuildScript = join(crossModulesDir, 'prebuild-install', 'bin.js');
+    mkdirSync(join(crossModulesDir, 'prebuild-install'), { recursive: true });
+    mkdirSync(join(crossModulesDir, 'node-datachannel'), { recursive: true });
+    writeFileSync(prebuildScript, '// fake prebuild-install\n');
+    const prebuildInv = buildCrossDarwinPrebuildInvocation({
+      hostExecPath: hostNode,
+      targetArch: 'arm64',
+      crossNodeModulesDir: crossModulesDir,
+      baseEnv: inv.env,
+    });
+    expect(prebuildInv.command).toBe(hostNode);
+    expect(prebuildInv.cwd).toBe(join(crossModulesDir, 'node-datachannel'));
+    expect(prebuildInv.args).toEqual([prebuildScript, '-r', 'napi', '--arch', 'arm64', '--platform', 'darwin']);
+    expect(prebuildInv.env.npm_config_arch).toBe('arm64');
+    expect(prebuildInv.env.npm_config_platform).toBe('darwin');
+
+    const makeMachO = (cpuType: number): Buffer => {
+      const buf = Buffer.alloc(32);
+      buf.writeUInt32LE(0xfeedfacf, 0);
+      buf.writeUInt32LE(cpuType, 4);
+      return buf;
+    };
+    const ARM64_CPU = 0x0100000c;
+    const X64_CPU = 0x01000007;
+
+    const stageDir = join(work, 'stage');
+    const pkgDir = join(stageDir, 'package');
+    const stagedNode = join(stageDir, 'bin', 'node');
+    mkdirSync(join(stageDir, 'bin'), { recursive: true });
+    mkdirSync(join(pkgDir, 'node_modules', '@img', 'sharp-darwin-arm64'), { recursive: true });
+    mkdirSync(join(pkgDir, 'node_modules', 'sharp'), { recursive: true });
+    mkdirSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64'), { recursive: true });
+    mkdirSync(join(pkgDir, 'node_modules', 'node-datachannel', 'build', 'Release'), { recursive: true });
+    writeFileSync(stagedNode, makeMachO(ARM64_CPU));
+    writeFileSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'pty.node'), makeMachO(ARM64_CPU));
+    writeFileSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper'), makeMachO(ARM64_CPU));
+    writeFileSync(join(pkgDir, 'node_modules', 'node-datachannel', 'build', 'Release', 'node_datachannel.node'), makeMachO(ARM64_CPU));
+
+    const targetInfo = parseDaemonRuntimeTarget('darwin-arm64');
+    expect(() => verifyStagedDarwinNativeBinaries(pkgDir, targetInfo, { nodeBinPath: stagedNode })).not.toThrow();
+
+    // Wrong-arch node-datachannel must be rejected.
+    writeFileSync(join(pkgDir, 'node_modules', 'node-datachannel', 'build', 'Release', 'node_datachannel.node'), makeMachO(X64_CPU));
+    expect(() => verifyStagedDarwinNativeBinaries(pkgDir, targetInfo, { nodeBinPath: stagedNode })).toThrow(/node_datachannel\.node/u);
+    writeFileSync(join(pkgDir, 'node_modules', 'node-datachannel', 'build', 'Release', 'node_datachannel.node'), makeMachO(ARM64_CPU));
+
+    // Wrong-arch spawn-helper must be rejected.
+    writeFileSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper'), makeMachO(X64_CPU));
+    expect(() => verifyStagedDarwinNativeBinaries(pkgDir, targetInfo, { nodeBinPath: stagedNode })).toThrow(/spawn-helper/u);
+
+    // Fix spawn-helper, break node binary arch -> must be rejected.
+    writeFileSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper'), makeMachO(ARM64_CPU));
+    writeFileSync(stagedNode, makeMachO(X64_CPU));
+    expect(() => verifyStagedDarwinNativeBinaries(pkgDir, targetInfo, { nodeBinPath: stagedNode })).toThrow(/staged node binary/u);
+
+    // Workflow smoke keeps host execution + foreign-slice static checks in both ci.yml and build-node-exe.yml.
+    for (const wfPath of ['.github/workflows/ci.yml', '.github/workflows/build-node-exe.yml']) {
+      const wfText = readFileSync(wfPath, 'utf8');
+      expect(wfText).toContain('if [ "$TARGET" = "${HOST_OS}-${HOST_ARCH}" ]; then');
+      expect(wfText).toContain('lipo "$SMOKE_ROOT/bin/node" -verify_arch "$EXPECTED_MACHO"');
+      expect(wfText).toContain('lipo "$bin" -verify_arch "$EXPECTED_MACHO"');
+      expect(wfText).toContain('codesign --verify --strict --verbose=2 "$SMOKE_ROOT/bin/node"');
+    }
   });
 });

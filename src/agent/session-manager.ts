@@ -1,7 +1,7 @@
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED, type SessionIncognitoConfig } from '../../shared/session-incognito-types.js';
 import { notifySessionTeardown, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import { reclaimOrphanedAgyIncognitoHomes } from './agy-incognito-isolation.js';
-import { AGY_DEFAULT_MODEL_ID, AGY_NATIVE_SESSION_STATE, AGY_SDK_PROVIDER_ID, normalizeAgyModelId } from '../../shared/agy-agent.js';
+import { AGY_DEFAULT_MODEL_ID, AGY_NATIVE_SESSION_STATE, AGY_SDK_PROVIDER_ID, sanitizeAgyStartupModel } from '../../shared/agy-agent.js';
 import { agyNativeStartNotAttemptedError, persistAgyNativeSessionStart } from './agy-session-persistence.js';
 import { queuedUserMessageAttribution } from './transport-queued-user-message.js';
 import { paceByEventLoopHealth } from '../util/event-loop-backpressure.js';
@@ -16,6 +16,13 @@ import { ShellDriver } from './drivers/shell.js';
 import type { AgentDriver } from './drivers/base.js';
 import type { AgentType } from './detect.js';
 import type { DshLlmConfig } from '../../shared/deepseek-harness.js';
+import {
+  buildHermesRuntimeFactsPrompt,
+  HERMES_AGENT_PROVIDER_ID,
+  normalizeHermesPresetBaseUrl,
+  type HermesPresetConfig,
+  type HermesPresetRouteSnapshot,
+} from '../../shared/hermes-agent.js';
 import type { PiLlmConfig } from '../../shared/pi-agent.js';
 import { isTransportAgent } from './detect.js';
 import {
@@ -28,6 +35,11 @@ import { RUNTIME_TYPES } from './session-runtime.js';
 import { TransportSessionRuntime } from './transport-session-runtime.js';
 import { canonicalizeTransportCwd, normalizeTransportCwd } from './transport-paths.js';
 import { ensureProviderConnected, getProvider } from './provider-registry.js';
+import { isProviderRetiring } from './provider-registry-state.js';
+
+function isRegistryProviderCurrent(id: string, provider: TransportProvider): boolean {
+  return getProvider(id) === provider && !isProviderRetiring(provider);
+}
 import {
   claimTransportRestoreNotice,
   clearTransportRestoreBackoff,
@@ -40,6 +52,7 @@ import {
   PROVIDER_ERROR_CODES,
   type RemoteSessionInfo,
   type SessionInfoUpdate,
+  type TransportProvider,
 } from './transport-provider.js';
 import { setupCCStopHook } from './signal.js';
 import { setupCodexNotify, setupOpenCodePlugin } from './notify-setup.js';
@@ -56,6 +69,7 @@ import {
   type SessionRecord,
   type SessionState,
 } from '../store/session-store.js';
+import { authorizeClosedSessionRemoval } from '../store/session-removal-auth.js';
 import { markSessionLaunchIdentity } from '../../shared/session-resource-lifecycle.js';
 import { hookCredentialEnv, mintHookCredential } from '../daemon/hook-session-credential.js';
 import logger from '../util/logger.js';
@@ -96,7 +110,7 @@ import {
   isSubSessionRecord,
   unsupportedAgentTypeError,
 } from '../../shared/agent-types.js';
-import { CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '../../shared/cc-presets.js';
+import { CUSTOM_PROVIDER_SDK_AGENT_TYPES, normalizeCcPresetName, type KimiLlmConfig } from '../../shared/cc-presets.js';
 import { detectLocalAuthContext, hasLocalAuthCandidate, isExplicitlyUnsupportedLocalAuthProvider, localAuthContextEnv, type LocalAuthContext } from './local-auth-context.js';
 import { providerQuotaMetaEquals } from '../../shared/provider-quota.js';
 import { DEFAULT_CODEX_SESSION_MODEL } from '../shared/models/options.js';
@@ -107,6 +121,7 @@ import {
 import { resolveLaunchContextBootstrap } from './launch-context-bootstrap.js';
 import { readBoundedTimeoutMs } from './transport-context-budget.js';
 import { withTimeoutOutcome } from '../util/timeout-outcome.js';
+import { resolveContextWindow } from '../util/model-context.js';
 import { QWEN_AUTH_TYPES } from '../../shared/qwen-auth.js';
 import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
@@ -144,12 +159,22 @@ import { getAuthenticatedCapabilityOwner } from '../capability/capability-author
 import { registerMasterCompaction } from '../daemon/master-compaction-registry.js';
 import type { DaemonTransportQueuesSnapshot } from '../util/daemon-status.js';
 import { imcodesStateDirEnv } from '../util/imcodes-state-dir.js';
+import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from './shell-history.js';
 import { extractSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
 import { beginCrossVendorHandoffState, isCrossVendorHandoffLaunchCurrent, normalizeCrossVendorHandoffConfig, type CrossVendorHandoffCutoff } from '../../shared/cross-vendor-handoff.js';
 import { buildCrossVendorHandoffPack, resolveCrossVendorHandoffPack, shouldCreateCrossVendorHandoff } from '../daemon/cross-vendor-handoff.js';
 import { SESSION_ERROR_WORKING_DIRECTORY_NOT_FOUND } from '../../shared/session-errors.js';
 import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
-import { resolveEffectiveIdentityPrompt } from '../daemon/session-identity-resolver.js';
+import * as identityResolver from '../daemon/session-identity-resolver.js';
+import type { IdentityAuthorizationSnapshot, IdentitySessionRef } from '../daemon/session-identity-resolver.js';
+import { deliverProcessInitialContext } from '../daemon/process-initial-context.js';
+import {
+  bindSdkTurnOriginsAuthority,
+  cleanupSessionSharedMachineAuthorityOnRemoval,
+  markTreeSessionActive,
+  markTreeSessionIdle,
+} from '../daemon/shared-machine-authority-context.js';
+import { SHARED_MACHINE_ACTIVITY_KIND } from '../../shared/shared-machine-authority.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import {
   claimProcessRestartContinuationRecovery,
@@ -178,7 +203,7 @@ function maybeDispatchProcessRestartContinuation(
   });
 }
 
-function isStoredTransportSession(record: Pick<SessionRecord, 'runtimeType' | 'agentType'>): boolean {
+export function isStoredTransportSession(record: Pick<SessionRecord, 'runtimeType' | 'agentType'>): boolean {
   return record.runtimeType === RUNTIME_TYPES.TRANSPORT
     || isTransportAgent(record.agentType as AgentType);
 }
@@ -375,7 +400,10 @@ function emitSessionEvent(event: 'started' | 'stopped' | 'error', session: strin
 }
 
 /** Called after upsert (record provided) or remove (record=null, name provided). */
-type SessionPersistCallback = (record: SessionRecord | null, name: string) => Promise<void>;
+export interface SessionPersistOptions {
+  awaited?: boolean;
+}
+type SessionPersistCallback = (record: SessionRecord | null, name: string, opts?: SessionPersistOptions) => Promise<void>;
 let _onSessionPersist: SessionPersistCallback | null = null;
 
 export function setSessionPersistCallback(cb: SessionPersistCallback): void {
@@ -391,7 +419,7 @@ export function persistSessionRecord(record: SessionRecord | null, name: string)
 }
 
 export async function persistSessionRecordAwaited(record: SessionRecord | null, name: string): Promise<void> {
-  await _onSessionPersist?.(record, name);
+  await _onSessionPersist?.(record, name, { awaited: true });
 }
 
 type TransportSessionRestoredCallback = (sessionName: string) => void;
@@ -435,6 +463,10 @@ export interface ProjectConfig {
   effort?: TransportEffortLevel;
   /** Session-scoped Agent identity available before the first provider turn. */
   identityPrompt?: string;
+  /** Optional initial requested model passed from main-session startup. */
+  requestedModel?: string;
+  /** Optional validated initial transportConfig (e.g. supervised_audit snapshot). */
+  transportConfig?: Record<string, unknown>;
 }
 
 export function getDriver(type: AgentType): AgentDriver {
@@ -455,9 +487,9 @@ export function sessionName(project: string, role: 'brain' | `w${number}`): stri
 
 /** Start all sessions for a project (brain + workers). */
 export async function startProject(config: ProjectConfig): Promise<void> {
-  const { name, dir, brainType, workerTypes, fresh, extraEnv, ccPreset, label, effort, identityPrompt } = config;
+  const { name, dir, brainType, workerTypes, fresh, extraEnv, ccPreset, label, effort, identityPrompt, requestedModel, transportConfig } = config;
 
-  await launchSession({ name: sessionName(name, 'brain'), projectName: name, role: 'brain', agentType: brainType, projectDir: dir, fresh, extraEnv, ccPreset, label, effort, identityPrompt });
+  await launchSession({ name: sessionName(name, 'brain'), projectName: name, role: 'brain', agentType: brainType, projectDir: dir, fresh, extraEnv, ccPreset, requestedModel, label, effort, identityPrompt, ...(transportConfig ? { transportConfig } : {}) });
 
   for (let i = 0; i < workerTypes.length; i++) {
     const role = `w${i + 1}` as `w${number}`;
@@ -532,7 +564,12 @@ export async function stopProject(
             serverLink.send({ type: 'subsession.closed', id, sessionName: record.name });
           }
         }
+        authorizeClosedSessionRemoval(record.name);
         removeSession(record.name);
+        cleanupSessionSharedMachineAuthorityOnRemoval(record.name);
+        if (record.agentType === 'shell') {
+          cleanupShellHistoryFile(record.name);
+        }
         clearTransportRestoreBackoff(record.name);
         // Session is gone — free its in-memory timeline ring buffer + dedup maps
         // (otherwise they leak for every session that ever ran), and drop any
@@ -640,6 +677,10 @@ export async function initOnStartup(): Promise<void> {
       // a leaked process cannot survive merely because enumeration failed.
       await killSession(record.name).catch(() => {});
       removeSession(record.name);
+      cleanupSessionSharedMachineAuthorityOnRemoval(record.name);
+      if (record.agentType === 'shell') {
+        cleanupShellHistoryFile(record.name);
+      }
       emitSessionPersist(null, record.name);
     }
     if (leaked.length > 0) {
@@ -1059,6 +1100,7 @@ export async function restartSession(record: SessionRecord): Promise<boolean> {
       agentType: effectiveRecord.agentType as AgentType,
       projectDir: effectiveRecord.projectDir,
       skipStore: true,
+      ...(effectiveRecord.shellBin ? { shellBin: effectiveRecord.shellBin } : {}),
       ccSessionId: effectiveRecord.ccSessionId,
       codexSessionId: effectiveRecord.codexSessionId,
       opencodeSessionId: effectiveRecord.opencodeSessionId,
@@ -1125,33 +1167,36 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     role: record.role,
     parentSession: record.parentSession,
   });
-  const cmd = driver.buildResumeCommand(record.name, {
-    cwd: projectDir,
+  const launchPresetState = await resolveProcessPresetLaunchState({
+    agentType: effectiveRecord.agentType,
+    ccPreset: effectiveRecord.ccPreset,
+    requestedModel: effectiveRecord.requestedModel,
     ccSessionId,
-    codexSessionId: effectiveRecord.codexSessionId,
-    opencodeSessionId: effectiveRecord.opencodeSessionId,
-    nativeAgentsFenced,
-  }) ?? driver.buildLaunchCommand(record.name, {
-    cwd: projectDir,
-    ccSessionId,
-    codexSessionId: effectiveRecord.codexSessionId,
-    opencodeSessionId: effectiveRecord.opencodeSessionId,
-    nativeAgentsFenced,
   });
+  const launchOpts = {
+    cwd: projectDir,
+    ...(effectiveRecord.shellBin ? { shellBin: effectiveRecord.shellBin } : {}),
+    ccSessionId,
+    codexSessionId: effectiveRecord.codexSessionId,
+    opencodeSessionId: effectiveRecord.opencodeSessionId,
+    ...(effectiveRecord.agentType === 'codex' && launchPresetState.resolvedModel
+      ? { codexModel: launchPresetState.resolvedModel }
+      : {}),
+    ...(effectiveRecord.agentType === 'claude-code' && launchPresetState.resolvedModel
+      ? { requestedModel: launchPresetState.resolvedModel }
+      : {}),
+    nativeAgentsFenced,
+  };
+  const cmd = driver.buildResumeCommand(record.name, launchOpts) ?? driver.buildLaunchCommand(record.name, launchOpts);
+  const winLaunch = driver.buildWinResumeSpec?.(record.name, launchOpts)
+    ?? driver.buildWinLaunchSpec?.(record.name, launchOpts);
 
+  const hookCredential = mintHookCredential();
+  const isShellLike = isShellLikeAgentType(effectiveRecord.agentType);
   const resourceSessionInstanceId = record.sessionInstanceId?.trim() || randomUUID();
   const resourceRuntimeEpoch = randomUUID();
-  // A process pane respawn: the old CLI process (and anything it hosted) is gone.
-  const oldResources = await releaseSessionChildResources(record, { providerThreadContinues: false });
-  if (oldResources.failed > 0) {
-    throw new Error(`session resource cleanup failed for ${oldResources.failed} resource(s)`);
-  }
-
-  // Env injection: on ConPTY (Windows), pass env directly to the PTY spawn so cmd.exe
-  // doesn't need to parse POSIX `export` syntax.  On tmux/wezterm, prepend `export` to cmd.
-  // A respawn always starts a new process, so it gets a new hook credential (the old process's copy stops working).
-  const hookCredential = mintHookCredential();
   const mergedEnv: Record<string, string> = {
+    ...launchPresetState.env,
     ...imcodesStateDirEnv(),
     IMCODES_SESSION: record.name,
     ...resourceOwnerEnv({
@@ -1160,19 +1205,32 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
       runtimeEpoch: resourceRuntimeEpoch,
     }),
     ...hookCredentialEnv(hookCredential),
+    ...shellHistoryEnv(record.name, effectiveRecord.agentType, effectiveRecord.shellBin),
   };
-  if (record.ccPreset && record.agentType === 'claude-code') {
-    const { resolvePresetEnv } = await import('../daemon/cc-presets.js');
-    Object.assign(mergedEnv, await resolvePresetEnv(record.ccPreset, ccSessionId));
+
+  let preparedWinTargets: import('./win-launch.js').ResolvedWinTargetPlan | undefined;
+  if (BACKEND === 'conpty' && winLaunch) {
+    const { preflightConptyWinLaunch } = await import('./conpty.js');
+    preparedWinTargets = preflightConptyWinLaunch(winLaunch, mergedEnv);
   }
-  const releaseRecovery = (record.agentType !== 'shell' && record.agentType !== 'script')
+
+  // A process pane respawn: the old CLI process (and anything it hosted) is gone.
+  const oldResources = await releaseSessionChildResources(record, { providerThreadContinues: false });
+  if (oldResources.failed > 0) {
+    throw new Error(`session resource cleanup failed for ${oldResources.failed} resource(s)`);
+  }
+  const releaseRecovery = !isShellLike
     ? claimProcessRestartContinuationRecovery(record.name, resourceRuntimeEpoch)
     : undefined;
   let recoveryHandedOff = false;
   try {
     try {
       if (BACKEND === 'conpty') {
-        await respawnPane(record.name, cmd, { env: mergedEnv });
+        await respawnPane(record.name, cmd, {
+          env: mergedEnv,
+          ...(winLaunch ? { winLaunch } : {}),
+          ...(preparedWinTargets ? { preparedWinTargets } : {}),
+        });
       } else {
         const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
         const envPrefix = Object.entries(mergedEnv).map(([k, v]) => `export ${k}=${sq(v)}`).join('; ');
@@ -1222,19 +1280,32 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
             (key: string) => sendKey(record.name, key),
           ).catch(() => {});
         }
-        const initParts: string[] = [];
-        if (record.description) initParts.push(record.description);
-        const identityPrompt = await resolveEffectiveIdentityPrompt(record);
-        if (identityPrompt) initParts.push(identityPrompt);
+        if (isShellLike) return;
+        let presetInitMsg: string | undefined;
         if (record.ccPreset && record.agentType === 'claude-code') {
           const { getPreset, getPresetInitMessage } = await import('../daemon/cc-presets.js');
           const preset = await getPreset(record.ccPreset);
-          if (preset) initParts.push(getPresetInitMessage(preset));
+          presetInitMsg = preset ? getPresetInitMessage(preset) : undefined;
         }
-        if (initParts.length > 0) {
-          const initMsg = `[Context — absorb silently, do not respond to this message]\n${initParts.join('\n\n')}`;
-          try { await sendKeys(record.name, initMsg); } catch { /* ignore */ }
-        }
+        const respawnRef: IdentitySessionRef = {
+          name: record.name,
+          projectName: record.projectName,
+          contextNamespace: record.contextNamespace,
+          sessionInstanceId: resourceSessionInstanceId,
+          runtimeEpoch: resourceRuntimeEpoch,
+          state: 'idle',
+        };
+        const respawnResolved = await resolveIdentityWithGuard(respawnRef);
+        try {
+          await deliverProcessInitialContext({
+            sessionName: record.name,
+            expectedInstanceId: resourceSessionInstanceId,
+            expectedRuntimeEpoch: resourceRuntimeEpoch,
+            description: record.description,
+            resolvedIdentity: respawnResolved,
+            extraPartsAfterIdentity: [presetInitMsg],
+          });
+        } catch { /* ignore */ }
         try {
           await maybeDispatchProcessRestartContinuation(record.name, record);
         } catch (err) {
@@ -1265,6 +1336,8 @@ export interface LaunchOpts extends SessionIncognitoConfig {
   extraEnv?: Record<string, string>;
   /** When true, start fresh without resuming last conversation. */
   fresh?: boolean;
+  /** Custom shell/script binary path for `shell` and `script` drivers. */
+  shellBin?: string;
   /** CC session UUID for --session-id / --resume. Generated if absent for CC sessions. */
   ccSessionId?: string;
   /** Codex session UUID for `codex resume <UUID>`. */
@@ -1276,23 +1349,27 @@ export interface LaunchOpts extends SessionIncognitoConfig {
   /** Qwen model ID for `qwen --model <ID>`. */
   qwenModel?: string;
   /** Unified requested transport model for launch/restore. */
-  requestedModel?: string;
+  requestedModel?: string | null;
   /** Human-readable label for UI display. */
   label?: string;
   /** Reasoning/thinking effort for supported transport providers. */
   effort?: TransportEffortLevel;
   /** Provider-specific runtime config persisted outside top-level schema. */
   transportConfig?: Record<string, unknown>;
+  /** Monotonic transportConfig commit version carried from server writes. */
+  transportConfigVersion?: number;
   /** Session description for transport sessions (persona/system prompt injection). */
   description?: string;
   /** Effective synchronized user/project/session identity contract. */
   identityPrompt?: string;
-  /** CC env preset name — resolved to env vars at launch, persisted for respawn. */
-  ccPreset?: string;
+  /** CC env preset name (or explicit null to clear) — resolved to env vars at launch, persisted for respawn. */
+  ccPreset?: string | null;
   /** Bind to an existing remote session key instead of creating a new one. */
   bindExistingKey?: string;
   /** Skip the sessions.create RPC — session already exists on provider (auto-sync bind). */
   skipCreate?: boolean;
+  /** When true, fail explicitly instead of silently creating a fresh conversation if resume fails. */
+  strictResume?: boolean;
   /** Parent session name for sub-sessions (used to group in UI). */
   parentSession?: string;
   /** Mark as user-created (not auto-synced from provider). Protected from sync/health cleanup. */
@@ -1301,6 +1378,193 @@ export interface LaunchOpts extends SessionIncognitoConfig {
   handoffLaunchGeneration?: number;
   /** Internal: invoked after `postLaunch` and initial context injection finish. */
   onPostLaunchReady?: () => Promise<unknown> | unknown;
+  /** Internal: queue-protected pre-connected provider passed by connect-time sync in provider-registry. */
+  connectTimeProvider?: TransportProvider;
+  /** Internal: source provider whose remote listing authorized this launch; aborts if replaced/disconnected. */
+  expectedProvider?: TransportProvider;
+  /** Internal: preflight-validated preset snapshot & resolved ConPTY target reused by relaunch without re-reading mutable config post-teardown. */
+  preparedProcessLaunch?: PreparedProcessPresetLaunch;
+  /** Internal: preflight-validated Codex SDK preset snapshot resolved before teardown and reused on launch. */
+  preparedCodexPresetLaunch?: PreparedCodexPresetLaunch;
+}
+
+export class RestartBeforeStartTimeoutError extends Error {
+  constructor(message = 'restart_timeout_before_start') {
+    super(message);
+    this.name = 'RestartBeforeStartTimeoutError';
+  }
+}
+
+function assertBeforeRestartDeadline(deadlineAt?: number): void {
+  if (typeof deadlineAt === 'number' && Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+    throw new RestartBeforeStartTimeoutError();
+  }
+}
+
+export interface PreparedProcessPresetLaunch {
+  ccPreset: string | null;
+  requestedModel: string | null;
+  env: Record<string, string>;
+  resolvedModel?: string;
+  contextWindow?: number;
+  availableCodexModels?: string[];
+  preparedWinTargets?: import('./win-launch.js').ResolvedWinTargetPlan;
+}
+
+export interface PreparedCodexPresetLaunch {
+  ccPreset: string;
+  requestedModel: string | null;
+  env: Record<string, string>;
+  model?: string;
+  contextWindow?: number;
+  systemPrompt?: string;
+  availableModels?: string[];
+  settings?: string | Record<string, unknown>;
+}
+
+async function resolveProcessPresetLaunchState(opts: {
+  agentType: string;
+  ccPreset?: string | null;
+  requestedModel?: string | null;
+  ccSessionId?: string;
+  previousCcSessionId?: string;
+  syncContextWindow?: boolean;
+}): Promise<{
+  env: Record<string, string>;
+  resolvedModel?: string;
+  contextWindow?: number;
+  availableCodexModels?: string[];
+}> {
+  const ccPresets = await import('../daemon/cc-presets.js');
+  const shouldSyncContextWindow = opts.syncContextWindow !== false;
+  if (shouldSyncContextWindow && opts.previousCcSessionId && opts.previousCcSessionId !== opts.ccSessionId) {
+    ccPresets.syncSessionContextWindow?.(opts.previousCcSessionId, undefined);
+  }
+  const explicitModel = opts.requestedModel?.trim() || undefined;
+  if (opts.ccPreset && (opts.agentType === 'claude-code' || opts.agentType === 'codex')) {
+    const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
+    const preset = await ccPresets.getPreset(opts.ccPreset);
+    if (opts.agentType === 'codex' && preset && !isCodexCompatibleCcPreset(preset)) {
+      throw new ccPresets.CodexUnsupportedPresetProtocolError(preset.name);
+    }
+    const resolvedModel = preset
+      ? (typeof ccPresets.selectPresetModel === 'function'
+          ? ccPresets.selectPresetModel(preset, explicitModel)
+          : (explicitModel ?? ccPresets.getPresetEffectiveModel?.(preset)))
+      : explicitModel;
+    const env = resolvedModel
+      ? await ccPresets.resolvePresetEnv(opts.ccPreset, opts.ccSessionId, resolvedModel, { syncContextWindow: shouldSyncContextWindow })
+      : await ccPresets.resolvePresetEnv(opts.ccPreset, opts.ccSessionId, undefined, { syncContextWindow: shouldSyncContextWindow });
+    const availableCodexModels = (opts.agentType === 'codex' && preset && typeof ccPresets.getPresetAvailableModelIds === 'function')
+      ? ccPresets.getPresetAvailableModelIds(preset)
+      : undefined;
+    if (shouldSyncContextWindow) {
+      ccPresets.syncSessionContextWindow?.(opts.ccSessionId, preset?.contextWindow);
+    }
+    return {
+      env,
+      resolvedModel,
+      contextWindow: preset?.contextWindow,
+      ...(availableCodexModels?.length ? { availableCodexModels } : {}),
+    };
+  }
+  if (shouldSyncContextWindow) {
+    ccPresets.syncSessionContextWindow?.(opts.ccSessionId, undefined);
+  }
+  return {
+    env: {},
+    resolvedModel: (opts.agentType === 'claude-code' || opts.agentType === 'codex') ? explicitModel : undefined,
+  };
+}
+
+async function prepareProcessLaunchBeforeTeardown(params: {
+  name: string;
+  role: string;
+  parentSession?: string;
+  agentType: AgentType;
+  projectDir: string;
+  shellBin?: string;
+  ccPreset?: string | null;
+  requestedModel?: string | null;
+  fresh?: boolean;
+  ccSessionId?: string;
+  codexSessionId?: string;
+  opencodeSessionId?: string;
+}): Promise<PreparedProcessPresetLaunch | undefined> {
+  if (isTransportAgent(params.agentType)) return undefined;
+  const launchPresetState = await resolveProcessPresetLaunchState({
+    agentType: params.agentType,
+    ccPreset: params.ccPreset,
+    requestedModel: params.requestedModel,
+    syncContextWindow: false,
+  });
+  let preparedWinTargets: import('./win-launch.js').ResolvedWinTargetPlan | undefined;
+  if (BACKEND === 'conpty') {
+    const driver = getDriver(params.agentType);
+    if (driver.buildWinLaunchSpec) {
+      const nativeAgentsFenced = isNativeAgentFenceRequiredForLaunch({
+        sessionName: params.name,
+        role: params.role,
+        parentSession: params.parentSession,
+      });
+      const launchOpts = {
+        cwd: params.projectDir,
+        fresh: params.fresh,
+        ...(params.shellBin ? { shellBin: params.shellBin } : {}),
+        ccSessionId: params.ccSessionId ?? 'preflight-cc-id',
+        codexSessionId: params.codexSessionId,
+        opencodeSessionId: params.opencodeSessionId,
+        ...(params.agentType === 'codex' && launchPresetState.resolvedModel ? { codexModel: launchPresetState.resolvedModel } : {}),
+        ...(params.agentType === 'claude-code' && launchPresetState.resolvedModel ? { requestedModel: launchPresetState.resolvedModel } : {}),
+        nativeAgentsFenced,
+      };
+      const winLaunch = driver.buildWinLaunchSpec(params.name, launchOpts);
+      if (winLaunch) {
+        const { preflightConptyWinLaunch } = await import('./conpty.js');
+        preparedWinTargets = preflightConptyWinLaunch(winLaunch, {
+          ...launchPresetState.env,
+          ...imcodesStateDirEnv(),
+          IMCODES_SESSION: params.name,
+        });
+      }
+    }
+  }
+  return {
+    ccPreset: params.ccPreset ?? null,
+    requestedModel: params.requestedModel ?? null,
+    env: launchPresetState.env,
+    resolvedModel: launchPresetState.resolvedModel,
+    contextWindow: launchPresetState.contextWindow,
+    ...(launchPresetState.availableCodexModels?.length ? { availableCodexModels: launchPresetState.availableCodexModels } : {}),
+    ...(preparedWinTargets ? { preparedWinTargets } : {}),
+  };
+}
+
+async function prepareTransportPresetLaunchBeforeTeardown(params: {
+  agentType: AgentType;
+  ccPreset?: string | null;
+  requestedModel?: string | null;
+}): Promise<PreparedCodexPresetLaunch | undefined> {
+  if (!isTransportAgent(params.agentType)) return undefined;
+  const ccPreset = params.ccPreset?.trim();
+  if (params.agentType === 'codex-sdk' && ccPreset) {
+    const sanitizedRequestedModel = sanitizeCodexSdkStartupModel(params.requestedModel?.trim() || undefined);
+    const applied = await applyCodexPresetConfig({
+      ccPreset,
+      requestedModel: sanitizedRequestedModel,
+    });
+    return {
+      ccPreset,
+      requestedModel: sanitizedRequestedModel ?? null,
+      env: applied.env ?? {},
+      model: applied.model,
+      contextWindow: applied.contextWindow,
+      systemPrompt: applied.systemPrompt,
+      availableModels: applied.availableModels,
+      settings: applied.settings,
+    };
+  }
+  return undefined;
 }
 
 export interface SessionRelaunchOverrides {
@@ -1314,6 +1578,7 @@ export interface SessionRelaunchOverrides {
   requestedModel?: string | null;
   effort?: TransportEffortLevel | null;
   transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number;
   ccPreset?: string | null;
 }
 
@@ -1410,7 +1675,9 @@ function isPresetCompatibleAgentSwitch(sourceAgentType: string, targetAgentType:
 export async function relaunchSessionWithSettings(
   record: SessionRecord,
   overrides: SessionRelaunchOverrides = {},
+  options?: { deadlineAt?: number },
 ): Promise<void> {
+  assertBeforeRestartDeadline(options?.deadlineAt);
   const launchGeneration = advanceCrossVendorHandoffLaunchGeneration(record.name);
   const existedAtStart = Boolean(getSession(record.name));
   const isGenerationCurrent = (): boolean => crossVendorHandoffLaunchGenerations.get(record.name) === launchGeneration;
@@ -1435,28 +1702,74 @@ export async function relaunchSessionWithSettings(
   const targetProjectDir = overrides.projectDir ?? record.projectDir;
   const targetLabel = overrides.label !== undefined ? overrides.label : (record.label ?? null);
   const targetDescription = overrides.description !== undefined ? overrides.description : (record.description ?? null);
+  const targetCcPreset = overrides.ccPreset !== undefined
+    ? (CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(targetAgentType) ? (overrides.ccPreset?.trim() || null) : null)
+    : (isPresetCompatibleAgentSwitch(record.agentType, targetAgentType) ? (record.ccPreset ?? null) : null);
+  const presetChanged = targetCcPreset !== (record.ccPreset ?? null);
   // A model id is provider-scoped. An AG switch without an explicit choice
   // must use AG's default, not the previous provider's (possibly invalid) id.
+  // Switching CC Preset without an explicit model likewise drops the old
+  // preset's model so the new preset's default applies.
   const enteringAgy = targetAgentType === AGY_SDK_PROVIDER_ID && record.agentType !== AGY_SDK_PROVIDER_ID;
-  const targetRequestedModel = overrides.requestedModel !== undefined ? overrides.requestedModel
-    : enteringAgy ? null : (record.requestedModel ?? null);
+  const rawRequestedModel = overrides.requestedModel !== undefined ? overrides.requestedModel
+    : (enteringAgy || presetChanged) ? null : (record.requestedModel ?? null);
+  const targetRequestedModel = targetAgentType === AGY_SDK_PROVIDER_ID
+    ? (sanitizeAgyStartupModel(rawRequestedModel) ?? null)
+    : rawRequestedModel;
   const targetEffort = overrides.effort !== undefined ? overrides.effort : (record.effort ?? null);
-  const targetTransportConfig = overrides.transportConfig !== undefined ? overrides.transportConfig : (record.transportConfig ?? null);
-  const targetCcPreset = overrides.ccPreset !== undefined
-    ? (CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(targetAgentType) ? (overrides.ccPreset ?? null) : null)
-    : (isPresetCompatibleAgentSwitch(record.agentType, targetAgentType) ? (record.ccPreset ?? null) : null);
+  const targetTransportConfig = overrides.transportConfig !== undefined ? overrides.transportConfig : undefined;
+  const targetTransportConfigVersion = overrides.transportConfigVersion;
   const compatibleIds = targetFresh ? {} : getCompatibleSessionIds(record, targetAgentType);
   const targetRuntimeType = getSessionRuntimeType(targetAgentType);
+  const preparedProcessLaunch = await prepareProcessLaunchBeforeTeardown({
+    name: record.name,
+    role: record.role,
+    ...(record.parentSession ? { parentSession: record.parentSession } : {}),
+    agentType: targetAgentType,
+    projectDir: targetProjectDir,
+    ...(record.shellBin ? { shellBin: record.shellBin } : {}),
+    ccPreset: targetCcPreset,
+    requestedModel: targetRequestedModel,
+    fresh: targetFresh,
+    ...compatibleIds,
+  });
+  const preparedCodexPresetLaunch = await prepareTransportPresetLaunchBeforeTeardown({
+    agentType: targetAgentType,
+    ccPreset: targetCcPreset,
+    requestedModel: targetRequestedModel,
+  });
+  assertSessionOwnership();
+  assertBeforeRestartDeadline(options?.deadlineAt);
   const forceHandoff = overrides.handoff === true;
   const handoffConfig = normalizeCrossVendorHandoffConfig(record.crossVendorHandoff?.config);
   const effectiveHandoffConfig = forceHandoff ? { ...handoffConfig, enabled: true } : handoffConfig;
-  const wantsHandoff = !isPrivate && shouldCreateCrossVendorHandoff(record, targetAgentType, targetRuntimeType, targetFresh, forceHandoff) && effectiveHandoffConfig.enabled;
-  const [resolvedIdentityPrompt, cutoffEvents] = await Promise.all([
-    overrides.identityPrompt !== undefined ? Promise.resolve(overrides.identityPrompt) : resolveEffectiveIdentityPrompt(record),
+  const isShellLikeSource = isShellLikeAgentType(record.agentType);
+  const isShellLikeTarget = isShellLikeAgentType(targetAgentType);
+  const wantsHandoff = !isPrivate
+    && !isShellLikeSource
+    && !isShellLikeTarget
+    && shouldCreateCrossVendorHandoff(record, targetAgentType, targetRuntimeType, targetFresh, forceHandoff)
+    && effectiveHandoffConfig.enabled;
+  if (isShellLikeTarget && record.crossVendorHandoff?.pending) {
+    upsertSession({
+      ...record,
+      crossVendorHandoff: stripPendingCrossVendorHandoff(record.crossVendorHandoff, true),
+      updatedAt: Date.now(),
+    });
+  }
+  const [resolvedIdentity, cutoffEvents] = await Promise.all([
+    overrides.identityPrompt === null
+      ? Promise.resolve({ prompt: undefined, plainPrompt: undefined, snapshot: null })
+      : (isShellLikeTarget
+          ? Promise.resolve({ prompt: undefined, plainPrompt: undefined, snapshot: null })
+          : resolveIdentityWithGuard(
+              { ...record, runtime: transportRuntimes.get(record.name) ?? null },
+              overrides.identityPrompt,
+            )),
     wantsHandoff ? timelineStore.readPreferred(record.name, { limit: 1 }).catch(() => []) : Promise.resolve([]),
   ]);
   assertSessionOwnership();
-  const targetIdentityPrompt = resolvedIdentityPrompt ?? null;
+  const targetIdentityPrompt = enforceIdentityAuthorizationBeforeApply(resolvedIdentity, resolvedIdentity.snapshot);
   let handoffPromise: Promise<import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack | undefined> | undefined;
   let handoffCutoff: CrossVendorHandoffCutoff | undefined;
   if (wantsHandoff) {
@@ -1484,6 +1797,7 @@ export async function relaunchSessionWithSettings(
   }
   const preserveTransportBinding = record.runtimeType === RUNTIME_TYPES.TRANSPORT
     && record.agentType === targetAgentType
+    && !presetChanged
     && (!targetFresh || targetAgentType === 'openclaw')
     // Qwen uses providerSessionId as its real resume key, so explicit restart must
     // preserve it (unless fresh conversation requested). Claude/Codex SDKs keep their provider continuity in ccSessionId /
@@ -1496,6 +1810,7 @@ export async function relaunchSessionWithSettings(
     && typeof record.providerSessionId === 'string'
     && record.providerSessionId.length > 0;
 
+  assertBeforeRestartDeadline(options?.deadlineAt);
   await teardownSessionRuntime(record);
   assertSessionOwnership();
 
@@ -1509,18 +1824,22 @@ export async function relaunchSessionWithSettings(
       label: targetLabel ?? undefined,
       description: targetDescription ?? undefined,
       identityPrompt: targetIdentityPrompt ?? undefined,
-      requestedModel: targetRequestedModel ?? undefined,
+      requestedModel: targetRequestedModel,
       effort: targetEffort ?? undefined,
-      transportConfig: targetTransportConfig ?? undefined,
-      ccPreset: targetCcPreset ?? undefined,
+      ...(targetTransportConfig !== undefined ? { transportConfig: targetTransportConfig ?? undefined } : {}),
+      ...(targetTransportConfigVersion !== undefined ? { transportConfigVersion: targetTransportConfigVersion } : {}),
+      ccPreset: targetCcPreset,
+      ...(preparedProcessLaunch ? { preparedProcessLaunch } : {}),
+      ...(preparedCodexPresetLaunch ? { preparedCodexPresetLaunch } : {}),
       ...(preserveTransportBinding ? {
         bindExistingKey: record.providerSessionId,
         ...(!targetFresh ? { skipCreate: true } : {}),
       } : {}),
       ...(!targetFresh && record.agentType === targetAgentType && usesProviderResumeId(targetAgentType) && record.providerResumeId
-        ? { providerResumeId: record.providerResumeId }
+        ? { providerResumeId: record.providerResumeId, strictResume: true }
         : {}),
       ...compatibleIds,
+      ...(record.shellBin && isShellLikeTarget ? { shellBin: record.shellBin } : {}),
       ...(record.parentSession ? { parentSession: record.parentSession } : {}),
       ...(record.userCreated ? { userCreated: true } : {}),
       ...(targetFresh ? { fresh: true } : {}),
@@ -1599,7 +1918,8 @@ export async function relaunchSessionWithSettings(
         const { prepareProcessSessionPrivateWriter, runWithProcessSessionSendLock } = await import('../daemon/command-handler.js');
         let injected = false;
         await runWithProcessSessionSendLock(record.name, async () => {
-          if (!isCurrentLaunch()) return;
+          const current = getSession(record.name);
+          if (!isCurrentLaunch() || isShellLikeTarget || isShellLikeAgentType(current?.agentType)) return;
           const writePrivate = await prepareProcessSessionPrivateWriter(record.name);
           writePrivate(pack.text);
           injected = true;
@@ -1615,6 +1935,12 @@ export async function relaunchSessionWithSettings(
 
 /** In-memory map of active transport session runtimes */
 const transportRuntimes = new Map<string, TransportSessionRuntime>();
+if (hasResolverExport('registerLiveTransportRuntimeLookup') && typeof identityResolver.registerLiveTransportRuntimeLookup === 'function') {
+  identityResolver.registerLiveTransportRuntimeLookup(
+    (name) => transportRuntimes.get(name),
+    (name) => transportRuntimes.get(name)?.getIdentityAuthState(),
+  );
+}
 const TRANSPORT_RESEND_AUTHORITY_RETRY_BASE_MS = 100;
 const TRANSPORT_RESEND_AUTHORITY_RETRY_MAX_MS = 2_000;
 const TRANSPORT_RESEND_AUTHORITY_RETRY_LIMIT = 6;
@@ -1891,7 +2217,7 @@ async function recoverTransportRuntimeAfterError(
       requestedModel: record.requestedModel,
       effort: record.effort,
       transportConfig: record.transportConfig,
-      ccPreset: (isClaudeCodeSdkAgentType(record.agentType) || record.agentType === 'qwen' || record.agentType === 'deepseek-harness' || record.agentType === 'pi' || record.agentType === 'codex-sdk') ? record.ccPreset : undefined,
+      ccPreset: (isClaudeCodeSdkAgentType(record.agentType) || record.agentType === 'qwen' || record.agentType === 'deepseek-harness' || record.agentType === 'pi' || record.agentType === 'kimi-sdk' || record.agentType === 'hermes-acp' || record.agentType === 'codex-sdk') ? record.ccPreset : undefined,
       // Qwen-compatible API providers can reject a resumed conversation when
       // their persisted tool-call chain is invalid (e.g. "tool call result
       // does not follow tool call"). Auto-recovery must rotate the provider
@@ -2357,6 +2683,7 @@ function wireTransportCallbacks(
     upsertSession(next);
     emitSessionPersist(next, sessionName);
   };
+  runtime.onTurnAdmitted = (origins) => bindSdkTurnOriginsAuthority(sessionName, origins);
   runtime.onStatusChange = (status) => {
     // Emit assistant.thinking for chat typing indicator (matches tmux watcher behavior)
     if (status === 'thinking') {
@@ -2367,6 +2694,11 @@ function wireTransportCallbacks(
       clearSource: 'transport-runtime',
       queueReason: 'transport_status_idle',
     });
+    if (built.effectiveState === 'running') {
+      markTreeSessionActive(sessionName);
+    } else if (built.effectiveState === 'idle' || built.effectiveState === 'error') {
+      markTreeSessionIdle(sessionName);
+    }
     persistTransportState(built.effectiveState, built.mapped === 'error' ? built.providerErrorMessage : undefined);
     timelineEmitter.emit(sessionName, 'session.state', built.payload, { source: 'daemon', confidence: 'high' });
     if (status === 'error') {
@@ -2476,6 +2808,110 @@ function wireTransportCallbacks(
     upsertSession({ ...existing, startupMemoryInjected: true, updatedAt: Date.now() });
     logger.info({ sessionName }, 'Persisted startupMemoryInjected flag');
   };
+  runtime.onCloudSkillDocsStartupDelivered = (meta) => {
+    const existing = getSession(sessionName);
+    if (!existing) return;
+    const nextEpoch = meta?.epoch ?? undefined;
+    const nextFingerprint = meta?.fingerprint ?? undefined;
+    const nextLastVerifiedAt = meta?.lastVerifiedAt ?? undefined;
+    const nextActorKey = meta?.actorKey ?? undefined;
+    const nextHadNonEmpty = meta?.hadNonEmpty;
+    const nextActorStates = meta?.actorStates;
+    const nextSharedHistory = meta?.sharedHistory === true ? true : existing.cloudSkillDocsSharedHistory;
+    const nextPrivateInThread = meta?.privateInThread === true ? true : existing.cloudSkillDocsPrivateInThread;
+    const nextThreadScope = meta?.threadScope !== undefined ? meta.threadScope : existing.cloudSkillDocsThreadScope;
+    if (
+      existing.cloudSkillDocsStartupDelivered === true
+      && existing.cloudSkillDocsDeliveredEpoch === nextEpoch
+      && existing.cloudSkillDocsDeliveredFingerprint === nextFingerprint
+      && existing.cloudSkillDocsLastVerifiedAt === nextLastVerifiedAt
+      && existing.cloudSkillDocsDeliveredActorKey === nextActorKey
+      && existing.cloudSkillDocsDeliveredHadNonEmpty === nextHadNonEmpty
+      && existing.cloudSkillDocsSharedHistory === nextSharedHistory
+      && existing.cloudSkillDocsPrivateInThread === nextPrivateInThread
+      && JSON.stringify(existing.cloudSkillDocsThreadScope ?? null) === JSON.stringify(nextThreadScope ?? null)
+      && JSON.stringify(existing.cloudSkillDocsActorStates ?? null) === JSON.stringify(nextActorStates ?? null)
+    ) {
+      return;
+    }
+    upsertSession({
+      ...existing,
+      cloudSkillDocsStartupDelivered: true,
+      cloudSkillDocsDeliveredEpoch: nextEpoch,
+      cloudSkillDocsDeliveredFingerprint: nextFingerprint,
+      cloudSkillDocsLastVerifiedAt: nextLastVerifiedAt,
+      cloudSkillDocsDeliveredActorKey: nextActorKey,
+      cloudSkillDocsDeliveredHadNonEmpty: nextHadNonEmpty,
+      cloudSkillDocsActorStates: nextActorStates,
+      ...(nextSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+      ...(nextPrivateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+      ...(nextThreadScope ? { cloudSkillDocsThreadScope: nextThreadScope } : {}),
+      updatedAt: Date.now(),
+    });
+    logger.info({ sessionName }, 'Persisted cloudSkillDocsStartupDelivered state');
+  };
+  runtime.onCloudSkillDocsStartupCleared = (clearOpts) => {
+    const existing = getSession(sessionName);
+    if (!existing) return;
+    const preserveSharedHistory = clearOpts?.preserveSharedHistory === true;
+    const clearPrivateInThread = clearOpts?.clearPrivateInThread === true;
+    const clearThreadScope = clearOpts?.clearThreadScope === true;
+    const clearResumeIds = clearOpts?.clearResumeIds === true;
+    const nextSharedHistory = preserveSharedHistory
+      ? existing.cloudSkillDocsSharedHistory
+      : clearOpts?.sharedHistory === true
+        ? true
+        : undefined;
+    const nextPrivateInThread = clearPrivateInThread
+      ? undefined
+      : existing.cloudSkillDocsPrivateInThread;
+    const nextThreadScope = clearThreadScope
+      ? undefined
+      : existing.cloudSkillDocsThreadScope;
+    if (
+      existing.cloudSkillDocsStartupDelivered === undefined
+      && existing.cloudSkillDocsDeliveredEpoch === undefined
+      && existing.cloudSkillDocsDeliveredFingerprint === undefined
+      && existing.cloudSkillDocsLastVerifiedAt === undefined
+      && existing.cloudSkillDocsDeliveredActorKey === undefined
+      && existing.cloudSkillDocsDeliveredHadNonEmpty === undefined
+      && existing.cloudSkillDocsActorStates === undefined
+      && existing.cloudSkillDocsSharedHistory === nextSharedHistory
+      && existing.cloudSkillDocsPrivateInThread === nextPrivateInThread
+      && existing.cloudSkillDocsThreadScope === nextThreadScope
+      && (!clearResumeIds || (
+        existing.ccSessionId === undefined
+        && existing.codexSessionId === undefined
+        && existing.geminiSessionId === undefined
+        && existing.opencodeSessionId === undefined
+        && existing.providerResumeId === undefined
+      ))
+    ) {
+      return;
+    }
+    upsertSession({
+      ...existing,
+      cloudSkillDocsStartupDelivered: undefined,
+      cloudSkillDocsDeliveredEpoch: undefined,
+      cloudSkillDocsDeliveredFingerprint: undefined,
+      cloudSkillDocsLastVerifiedAt: undefined,
+      cloudSkillDocsDeliveredActorKey: undefined,
+      cloudSkillDocsDeliveredHadNonEmpty: undefined,
+      cloudSkillDocsActorStates: undefined,
+      cloudSkillDocsSharedHistory: nextSharedHistory,
+      cloudSkillDocsPrivateInThread: nextPrivateInThread,
+      cloudSkillDocsThreadScope: nextThreadScope,
+      ...(clearResumeIds ? {
+        ccSessionId: undefined,
+        codexSessionId: undefined,
+        geminiSessionId: undefined,
+        opencodeSessionId: undefined,
+        providerResumeId: undefined,
+      } : {}),
+      updatedAt: Date.now(),
+    });
+    logger.info({ sessionName }, 'Cleared cloudSkillDocsStartupDelivered state after compaction');
+  };
 }
 
 function mergeSessionContextBootstrap(next: SessionRecord, info: SessionInfoUpdate): boolean {
@@ -2540,6 +2976,128 @@ function agyNativeStartBarrier(runtime: TransportSessionRuntime, sessionName: st
   };
 }
 
+function withoutHermesPendingModelSwitch(
+  transportConfig: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!transportConfig || !('hermesPendingModelSwitch' in transportConfig)) return transportConfig;
+  const next = { ...transportConfig };
+  delete next.hermesPendingModelSwitch;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function resolveHermesProfileOwnerKey(opts: {
+  existing?: SessionRecord;
+  fresh?: boolean;
+  agentType: string;
+}): string {
+  if (!opts.fresh && opts.existing && (opts.existing.providerId ?? opts.existing.agentType) === HERMES_AGENT_PROVIDER_ID) {
+    const stored = typeof opts.existing.transportConfig?.hermesProfileOwnerKey === 'string'
+      ? opts.existing.transportConfig.hermesProfileOwnerKey.trim()
+      : '';
+    if (stored) return stored;
+    const legacySid = opts.existing.providerSessionId?.trim();
+    if (legacySid) return legacySid;
+  }
+  return randomUUID();
+}
+
+async function finalizeConfirmedHermesModelSwitch(
+  sessionName: string,
+  runtime: TransportSessionRuntime,
+  confirmedModel: string,
+  expectedRecord: SessionRecord,
+  expectedIntentRevision: number,
+  passedRouteSnapshot?: HermesPresetRouteSnapshot,
+  persistence?: {
+    canPersist(record: SessionRecord): boolean;
+    onPersisted?(record: SessionRecord): void;
+  },
+): Promise<void> {
+  const presetName = expectedRecord.ccPreset;
+  if (!presetName) return;
+  try {
+    const hermesProvider = getProvider(HERMES_AGENT_PROVIDER_ID) as {
+      getRoutePresetSnapshot?: (routeId: string) => HermesPresetRouteSnapshot | undefined;
+    } | undefined;
+    const routeSnapshot = passedRouteSnapshot
+      ?? (expectedRecord.providerSessionId
+        ? hermesProvider?.getRoutePresetSnapshot?.(expectedRecord.providerSessionId)
+        : undefined);
+    let resolvedSystemPrompt: string | undefined;
+    let resolvedContextWindow: number | undefined;
+    if (routeSnapshot) {
+      // Yield a microtask so any concurrent superseding intent update settles before atomic commit.
+      await Promise.resolve();
+      resolvedSystemPrompt = buildHermesRuntimeFactsPrompt({
+        presetName: routeSnapshot.presetName,
+        baseUrl: routeSnapshot.baseUrl,
+        model: confirmedModel,
+      });
+      resolvedContextWindow = routeSnapshot.contextWindow;
+    } else {
+      const { getHermesPresetTransportConfig } = await import('../daemon/cc-presets.js');
+      const presetConfig = await getHermesPresetTransportConfig(presetName, confirmedModel);
+      resolvedSystemPrompt = presetConfig.systemPrompt;
+      resolvedContextWindow = presetConfig.contextWindow;
+    }
+    const current = getSession(sessionName);
+    if (
+      !current
+      || (persistence && !persistence.canPersist(current))
+      || current.agentType !== HERMES_AGENT_PROVIDER_ID
+      || current.ccPreset !== presetName
+      || current.sessionInstanceId !== expectedRecord.sessionInstanceId
+      || current.runtimeEpoch !== expectedRecord.runtimeEpoch
+      || current.providerSessionId !== expectedRecord.providerSessionId
+      || getTransportRuntime(sessionName) !== runtime
+      || runtime.modelIntentRevision !== expectedIntentRevision
+      || current.requestedModel !== confirmedModel
+    ) {
+      return;
+    }
+    const nextTransportConfig = withoutHermesPendingModelSwitch(current.transportConfig);
+    const presetContextWindow = resolvedContextWindow ?? current.presetContextWindow;
+    const updated: SessionRecord = {
+      ...current,
+      activeModel: confirmedModel,
+      modelDisplay: confirmedModel,
+      ...(nextTransportConfig ? { transportConfig: nextTransportConfig } : {}),
+      ...(presetContextWindow ? { presetContextWindow } : {}),
+      updatedAt: Date.now(),
+    };
+    if (!nextTransportConfig && 'transportConfig' in updated) {
+      delete updated.transportConfig;
+    }
+    if (resolvedSystemPrompt) {
+      runtime.setSystemPrompt(resolvedSystemPrompt);
+    }
+    upsertSession(updated);
+    const persisted = getSession(sessionName) ?? updated;
+    persistence?.onPersisted?.(persisted);
+    emitSessionPersist(persisted, sessionName);
+    _onSessionInfoModelSync?.(sessionName);
+    const contextWindow = resolveContextWindow(presetContextWindow, confirmedModel);
+    timelineEmitter.emit(
+      sessionName,
+      'usage.update',
+      { model: confirmedModel, contextWindow },
+      { source: 'daemon', confidence: 'high' },
+    );
+    timelineEmitter.emit(sessionName, 'assistant.text', {
+      ...attachDaemonUserNotice(
+        DAEMON_USER_NOTICE_CODE.MODEL_SWITCHED,
+        `Switched model to ${confirmedModel}`,
+        { model: confirmedModel },
+      ),
+      streaming: false,
+      automation: true,
+      memoryExcluded: true,
+    }, { source: 'daemon', confidence: 'high' });
+  } catch (err) {
+    logger.warn({ err, sessionName, confirmedModel }, 'Failed to finalize confirmed Hermes preset model switch');
+  }
+}
+
 function wireTransportSessionInfo(
   runtime: TransportSessionRuntime,
   sessionName: string,
@@ -2585,21 +3143,45 @@ function wireTransportSessionInfo(
         changed = true;
       }
     }
+    if (
+      !isIncognitoSession(next)
+      && typeof info.openCodeStorageOwner === 'string'
+      && info.openCodeStorageOwner
+      && next.transportConfig?.openCodeStorageOwner !== info.openCodeStorageOwner
+    ) {
+      next.transportConfig = { ...(next.transportConfig ?? {}), openCodeStorageOwner: info.openCodeStorageOwner };
+      changed = true;
+    }
 
     const presetSelectedModelIsAuthoritative = isClaudeCodeSdkAgentType(agentType)
       && !!next.ccPreset
       && !!next.requestedModel;
     let modelChanged = false;
+    let confirmedPendingHermesModel: string | undefined;
     if (typeof info.model === 'string' && info.model && !presetSelectedModelIsAuthoritative) {
-      if (next.activeModel !== info.model) {
-        next.activeModel = info.model;
-        changed = true;
-        modelChanged = true;
-      }
-      if (next.modelDisplay !== info.model) {
-        next.modelDisplay = info.model;
-        changed = true;
-        modelChanged = true;
+      const pendingHermesSwitch = agentType === HERMES_AGENT_PROVIDER_ID && next.ccPreset
+        && typeof next.transportConfig?.hermesPendingModelSwitch === 'string'
+        ? next.transportConfig.hermesPendingModelSwitch
+        : undefined;
+      if (pendingHermesSwitch && pendingHermesSwitch === info.model) {
+        // Bind pending confirmation strictly to current intent & model; finalize atomically in async commit.
+        confirmedPendingHermesModel = info.model;
+      } else {
+        if (pendingHermesSwitch) {
+          next.transportConfig = withoutHermesPendingModelSwitch(next.transportConfig);
+          if (!next.transportConfig) delete next.transportConfig;
+          changed = true;
+        }
+        if (next.activeModel !== info.model) {
+          next.activeModel = info.model;
+          changed = true;
+          modelChanged = true;
+        }
+        if (next.modelDisplay !== info.model) {
+          next.modelDisplay = info.model;
+          changed = true;
+          modelChanged = true;
+        }
       }
     }
 
@@ -2690,13 +3272,31 @@ function wireTransportSessionInfo(
 
     changed = mergeSessionContextBootstrap(next, info) || changed;
 
-    if (!changed) return;
-    upsertSession(next);
-    const persisted = getSession(sessionName) ?? next;
-    persistence?.onPersisted?.(persisted);
-    emitSessionPersist(persisted, sessionName);
-    if (modelChanged) {
-      _onSessionInfoModelSync?.(sessionName);
+    if (!changed && !confirmedPendingHermesModel) return;
+    if (changed) {
+      upsertSession(next);
+      const persisted = getSession(sessionName) ?? next;
+      persistence?.onPersisted?.(persisted);
+      emitSessionPersist(persisted, sessionName);
+      if (modelChanged) {
+        _onSessionInfoModelSync?.(sessionName);
+      }
+    }
+    if (confirmedPendingHermesModel) {
+      const expectedRecord = getSession(sessionName) ?? next;
+      const expectedRevision = runtime.modelIntentRevision;
+      if (expectedRecord.requestedModel === confirmedPendingHermesModel) {
+        const confirmPromise = finalizeConfirmedHermesModelSwitch(
+          sessionName,
+          runtime,
+          confirmedPendingHermesModel,
+          expectedRecord,
+          expectedRevision,
+          info.hermesRouteSnapshot,
+          persistence,
+        );
+        runtime.setPendingModelConfirmPromise(confirmPromise);
+      }
     }
   };
   return () => latestInfo ? { ...latestInfo } : undefined;
@@ -2774,22 +3374,147 @@ export function getTransportRuntime(name: string): TransportSessionRuntime | und
   return transportRuntimes.get(name);
 }
 
+/** Scrub ephemeral in-memory turn grants from all active/queued transport runtimes on link drop. */
+export function scrubTransportRuntimeTurnAuthorities(): void {
+  for (const runtime of transportRuntimes.values()) {
+    runtime.scrubTurnAuthorities();
+  }
+}
+
+function hasResolverExport(name: string): boolean {
+  return Object.keys(identityResolver).includes(name);
+}
+
+function stripSessionRuntimeFieldsForMockedFallback(session: IdentitySessionRef): IdentitySessionRef {
+  return {
+    name: session.name,
+    ...(session.projectName !== undefined ? { projectName: session.projectName } : {}),
+    ...(session.contextNamespace !== undefined ? { contextNamespace: session.contextNamespace } : {}),
+    ...(session.pairTaskId !== undefined ? { pairTaskId: session.pairTaskId } : {}),
+  };
+}
+
+async function resolveIdentityWithGuard(
+  session: IdentitySessionRef,
+  explicitPrompt?: string,
+): Promise<{
+  prompt: string | undefined;
+  plainPrompt: string | undefined;
+  snapshot: IdentityAuthorizationSnapshot | null;
+}> {
+  if (explicitPrompt !== undefined) {
+    if (hasResolverExport('filterIdentityPromptForSessionWithSnapshotAsync')
+      && typeof identityResolver.filterIdentityPromptForSessionWithSnapshotAsync === 'function') {
+      const res = await identityResolver.filterIdentityPromptForSessionWithSnapshotAsync(explicitPrompt, session);
+      return { prompt: res.prompt, plainPrompt: res.plainPrompt, snapshot: res.snapshot };
+    }
+    if (hasResolverExport('filterIdentityPromptForSessionAsync')
+      && typeof identityResolver.filterIdentityPromptForSessionAsync === 'function') {
+      const prompt = await identityResolver.filterIdentityPromptForSessionAsync(explicitPrompt, stripSessionRuntimeFieldsForMockedFallback(session));
+      return {
+        prompt,
+        plainPrompt: baselineExplicitIdentity(explicitPrompt, session),
+        snapshot: null,
+      };
+    }
+    return { prompt: explicitPrompt, plainPrompt: explicitPrompt, snapshot: null };
+  }
+  if (hasResolverExport('resolveEffectiveIdentityPromptWithSnapshot')
+    && typeof identityResolver.resolveEffectiveIdentityPromptWithSnapshot === 'function') {
+    const res = await identityResolver.resolveEffectiveIdentityPromptWithSnapshot(session);
+    return { prompt: res.prompt, plainPrompt: res.plainPrompt, snapshot: res.snapshot };
+  }
+  const prompt = await identityResolver.resolveEffectiveIdentityPrompt(stripSessionRuntimeFieldsForMockedFallback(session));
+  return {
+    prompt,
+    plainPrompt: prompt,
+    snapshot: null,
+  };
+}
+
+function enforceIdentityAuthorizationBeforeApply(
+  promptOrResolved: string | { prompt?: string; plainPrompt?: string } | undefined,
+  snapshot: IdentityAuthorizationSnapshot | null,
+  liveTarget?: identityResolver.LiveSessionBindingTarget,
+): string | undefined {
+  const prompt = typeof promptOrResolved === 'string' ? promptOrResolved : promptOrResolved?.prompt;
+  if (!prompt) return undefined;
+  if (hasResolverExport('materializeSessionIdentityPrompt')
+    && typeof identityResolver.materializeSessionIdentityPrompt === 'function') {
+    return identityResolver.materializeSessionIdentityPrompt(promptOrResolved, snapshot, liveTarget);
+  }
+  if (snapshot
+    && hasResolverExport('enforceCurrentAuthorizationOnPrompt')
+    && typeof identityResolver.enforceCurrentAuthorizationOnPrompt === 'function') {
+    return identityResolver.enforceCurrentAuthorizationOnPrompt(promptOrResolved, snapshot);
+  }
+  if (typeof promptOrResolved !== 'string' && promptOrResolved?.plainPrompt !== undefined) {
+    return promptOrResolved.plainPrompt.trim() || undefined;
+  }
+  return prompt;
+}
+
+function baselineExplicitIdentity(
+  explicitPrompt: string | undefined,
+  session: IdentitySessionRef,
+): string | undefined {
+  if (!explicitPrompt) return undefined;
+  if (hasResolverExport('filterIdentityPromptForSession')
+    && typeof identityResolver.filterIdentityPromptForSession === 'function') {
+    return identityResolver.filterIdentityPromptForSession(explicitPrompt, session);
+  }
+  return explicitPrompt;
+}
+
 /** Persist and apply one fully-resolved identity contract without replacing history. */
 export function applyEffectiveSessionIdentity(
   sessionName: string,
   identityPrompt: string | undefined,
-  options: { refresh?: boolean } = {},
+  options: { refresh?: boolean; plainPrompt?: string; authorizationSnapshot?: IdentityAuthorizationSnapshot | null } = {},
 ): { applied: boolean; runtimeType?: 'process' | 'transport'; refreshPending?: boolean } {
   const record = getSession(sessionName);
   if (!record) return { applied: false };
-  const normalized = identityPrompt?.trim() || undefined;
+  const runtime = transportRuntimes.get(sessionName);
+  const liveTarget: identityResolver.LiveSessionBindingTarget = {
+    sessionName,
+    sessionInstanceId: record.sessionInstanceId,
+    runtimeEpoch: record.runtimeEpoch,
+    state: record.state,
+    ...(runtime ? { runtime } : {}),
+  };
+  const fallbackPlainPrompt = 'plainPrompt' in options
+    ? options.plainPrompt
+    : baselineExplicitIdentity(identityPrompt, record);
+  const guarded = enforceIdentityAuthorizationBeforeApply(
+    { prompt: identityPrompt, plainPrompt: fallbackPlainPrompt },
+    options.authorizationSnapshot ?? null,
+    liveTarget,
+  );
+  const normalized = guarded?.trim() || undefined;
+  const usedProtected = Boolean(
+    options.authorizationSnapshot?.targetBinding
+    && normalized
+    && normalized === identityPrompt?.trim()
+    && fallbackPlainPrompt !== normalized,
+  );
   // The text is not stored: the record keeps only the digest that says which identity this session runs with.
   upsertSession({ ...record, appliedIdentityHash: identityPromptHash(normalized), updatedAt: Date.now() });
-  const runtime = transportRuntimes.get(sessionName);
+  if (hasResolverExport('recordAppliedSessionIdentityProof')
+    && typeof identityResolver.recordAppliedSessionIdentityProof === 'function') {
+    identityResolver.recordAppliedSessionIdentityProof(sessionName, usedProtected ? (options.authorizationSnapshot ?? null) : null);
+  }
   if (!runtime) {
     return { applied: true, runtimeType: 'process', refreshPending: true };
   }
-  runtime.setIdentityPrompt(normalized);
+  runtime.setIdentityPrompt(
+    options.authorizationSnapshot !== undefined || options.plainPrompt !== undefined
+      ? {
+          prompt: normalized,
+          plainPrompt: options.plainPrompt,
+          snapshot: usedProtected ? (options.authorizationSnapshot ?? null) : null,
+        }
+      : normalized,
+  );
   if (options.refresh !== false) runtime.refreshIdentityPrompt();
   return { applied: true, runtimeType: 'transport', refreshPending: false };
 }
@@ -2983,7 +3708,7 @@ function healPersistedAgySessionModel(record: SessionRecord): SessionRecord {
     || transportRuntimes.has(record.name)) {
     return record;
   }
-  const explicitModel = normalizeAgyModelId(record.requestedModel);
+  const explicitModel = sanitizeAgyStartupModel(record.requestedModel);
   const targetActiveModel = explicitModel ?? AGY_DEFAULT_MODEL_ID;
   if (record.requestedModel === explicitModel
     && record.activeModel === targetActiveModel
@@ -3205,7 +3930,7 @@ export async function restoreTransportSessions(
       const unusedAgy = s.providerId === AGY_SDK_PROVIDER_ID
         && s.agyNativeSessionState === AGY_NATIVE_SESSION_STATE.UNSTARTED;
       if (usesProviderResumeId(s.providerId) && !s.providerResumeId && !unusedAgy) {
-        if (!provider.listSessions) {
+        if (!provider.listSessions || provider.canListSessions?.() === false) {
           noteUnboundRestore(s, 'provider_cannot_list_sessions', 'Transport restore requires a durable provider id but the provider cannot list sessions');
           return;
         }
@@ -3343,7 +4068,7 @@ export async function restoreTransportSessions(
         // the SDK rejected it ("model (fable) may not exist"). Idempotent for ids.
         requestedTransportModel = normalizeClaudeSdkModelForProvider(requestedTransportModel);
       } else if (s.providerId === AGY_SDK_PROVIDER_ID) {
-        requestedTransportModel = normalizeAgyModelId(requestedTransportModel);
+        requestedTransportModel = sanitizeAgyStartupModel(requestedTransportModel);
       }
       const runtime = new TransportSessionRuntime(
         provider,
@@ -3390,6 +4115,16 @@ export async function restoreTransportSessions(
             ? s.providerResumeId
             : undefined;
       const preserveStartupMemoryOnRestore = s.startupMemoryInjected === true;
+      const preserveCloudDocsOnRestore = !freshOnRestore && s.cloudSkillDocsStartupDelivered === true;
+      const preserveCloudDocsEpochOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredEpoch : undefined;
+      const preserveCloudDocsFingerprintOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredFingerprint : undefined;
+      const preserveCloudDocsVerifiedAtOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsLastVerifiedAt : undefined;
+      const preserveCloudDocsActorKeyOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredActorKey : undefined;
+      const preserveCloudDocsHadNonEmptyOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredHadNonEmpty : undefined;
+      const preserveCloudDocsActorStatesOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsActorStates : undefined;
+      const preserveCloudDocsSharedHistoryOnRestore = !freshOnRestore && s.cloudSkillDocsSharedHistory === true;
+      const preserveCloudDocsPrivateInThreadOnRestore = !freshOnRestore && s.cloudSkillDocsPrivateInThread === true;
+      const preserveCloudDocsThreadScopeOnRestore = !freshOnRestore ? s.cloudSkillDocsThreadScope : undefined;
       if (freshQoderRestore) {
         logger.info({
           session: s.name,
@@ -3406,20 +4141,31 @@ export async function restoreTransportSessions(
       let availableCodexModels: string[] | undefined;
       let dshLlmConfig: DshLlmConfig | undefined;
       let piLlmConfig: PiLlmConfig | undefined;
+      let kimiLlmConfig: KimiLlmConfig | undefined;
+      let hermesPresetConfig: HermesPresetConfig | undefined;
       const boundServerId = await loadBoundServerIdForManagedMcp();
       const capabilityOwnerId = boundServerId ? getAuthenticatedCapabilityOwner(boundServerId) : undefined;
-      const resolveRuntimeContextBootstrap = (onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void) => resolveTransportContextBootstrap({
-        projectDir: s.projectDir,
-        sessionId: s.name,
-        providerId: provider.id,
-        serverId: boundServerId,
-        trustedOwnerId: capabilityOwnerId,
-        transportConfig: getSession(s.name)?.transportConfig ?? s.transportConfig ?? {},
-        startupMemoryAlreadyInjected: preserveStartupMemoryOnRestore,
-        ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
-      });
+      const resolveRuntimeContextBootstrap = (
+        onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void,
+        refreshOpts?: { cloudSkillDocsAlreadyDelivered?: boolean; startupMemoryAlreadyInjected?: boolean },
+      ) => {
+        const liveSession = getSession(s.name);
+        return resolveTransportContextBootstrap({
+          projectDir: s.projectDir,
+          sessionId: s.name,
+          providerId: provider.id,
+          serverId: boundServerId,
+          trustedOwnerId: capabilityOwnerId,
+          transportConfig: liveSession?.transportConfig ?? s.transportConfig ?? {},
+          startupMemoryAlreadyInjected: refreshOpts?.startupMemoryAlreadyInjected === true || preserveStartupMemoryOnRestore,
+          cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
+            || (!freshOnRestore && (liveSession?.cloudSkillDocsStartupDelivered === true || preserveCloudDocsOnRestore)),
+          actorHistoryIsolated: provider.capabilities?.actorHistoryIsolation === true,
+          ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
+        });
+      };
       const { bootstrap: contextBootstrap, deferred: deferredContextBootstrap } = await resolveLaunchContextBootstrap(s.name, resolveRuntimeContextBootstrap);
-      runtime.setContextBootstrapResolver(() => resolveRuntimeContextBootstrap());
+      runtime.setContextBootstrapResolver((refreshOpts) => resolveRuntimeContextBootstrap(undefined, refreshOpts));
       if (deferredContextBootstrap) runtime.deferContextBootstrap(deferredContextBootstrap);
       if (isClaudeCodeSdkAgentType(s.providerId) && s.ccPreset) {
         const { resolvePresetEnv, getPresetTransportOverrides } = await import('../daemon/cc-presets.js');
@@ -3484,6 +4230,42 @@ export async function restoreTransportSessions(
         if (presetConfig.model) effectiveRequestedModel = presetConfig.model;
         restoredPresetContextWindow = presetConfig.contextWindow ?? restoredPresetContextWindow;
         if (presetConfig.systemPrompt) systemPrompt = presetConfig.systemPrompt;
+      } else if (s.providerId === 'kimi-sdk' && s.ccPreset) {
+        const { getKimiPresetTransportConfig } = await import('../daemon/cc-presets.js');
+        const presetConfig = await getKimiPresetTransportConfig(s.ccPreset, effectiveRequestedModel);
+        extraEnv = { ...(extraEnv ?? {}), ...presetConfig.env };
+        kimiLlmConfig = presetConfig.kimiLlm;
+        if (presetConfig.model) effectiveRequestedModel = presetConfig.model;
+        restoredPresetContextWindow = presetConfig.contextWindow ?? restoredPresetContextWindow;
+        if (presetConfig.systemPrompt) systemPrompt = presetConfig.systemPrompt;
+      } else if (s.providerId === HERMES_AGENT_PROVIDER_ID && s.ccPreset) {
+        const { getHermesPresetTransportConfig } = await import('../daemon/cc-presets.js');
+        const presetConfig = await getHermesPresetTransportConfig(s.ccPreset, effectiveRequestedModel);
+        extraEnv = { ...(extraEnv ?? {}), ...presetConfig.env };
+        const ownerKey = (typeof s.transportConfig?.hermesProfileOwnerKey === 'string' && s.transportConfig.hermesProfileOwnerKey.trim())
+          || s.providerSessionId;
+        if (presetConfig.hermesPreset) {
+          hermesPresetConfig = {
+            ...presetConfig.hermesPreset,
+            profileOwnerKey: ownerKey,
+          };
+        }
+        if (presetConfig.model) effectiveRequestedModel = presetConfig.model;
+        const pendingHermesModel = typeof s.transportConfig?.hermesPendingModelSwitch === 'string'
+          ? s.transportConfig.hermesPendingModelSwitch
+          : undefined;
+        const awaitingSwitchConfirm = Boolean(
+          pendingHermesModel
+          || (s.activeModel !== undefined && effectiveRequestedModel !== undefined && s.activeModel !== effectiveRequestedModel),
+        );
+        if (!awaitingSwitchConfirm) {
+          restoredPresetContextWindow = presetConfig.contextWindow ?? restoredPresetContextWindow;
+          if (presetConfig.systemPrompt) systemPrompt = presetConfig.systemPrompt;
+        } else if (s.activeModel) {
+          const activeConfig = await getHermesPresetTransportConfig(s.ccPreset, s.activeModel);
+          restoredPresetContextWindow = activeConfig.contextWindow ?? restoredPresetContextWindow;
+          if (activeConfig.systemPrompt) systemPrompt = activeConfig.systemPrompt;
+        }
       }
       if (s.providerId === 'qwen'
         && !s.ccPreset
@@ -3507,8 +4289,50 @@ export async function restoreTransportSessions(
       // process we are about to start.
       const restoreIdentity = getSession(s.name) ?? s;
       const restoredSessionInstanceId = restoreIdentity.sessionInstanceId?.trim();
+      const restoredHookCredential = restoreIdentity.hookCredential?.trim() || mintHookCredential();
       const restoredRuntimeEpoch = s.providerId === AGY_SDK_PROVIDER_ID
         ? randomUUID() : restoreIdentity.runtimeEpoch?.trim();
+      const restoreBindKey = freshOnRestore ? undefined : (needsEphemeralRouteKey ? s.providerSessionId : s.providerSessionId);
+      const restoreRouteId = restoreBindKey ?? effectiveSessionKey;
+      if (s.providerId === HERMES_AGENT_PROVIDER_ID && hermesPresetConfig) {
+        (provider as { setRouteModelConfirmAwaiter?: (routeId: string, fn: (() => Promise<string | undefined>) | undefined) => void })
+          .setRouteModelConfirmAwaiter?.(restoreRouteId, () => runtime.awaitPendingModelConfirmation());
+      }
+      const restoreLaunchToken = (
+        hasResolverExport('registerIdentityLaunchBinding')
+        && typeof identityResolver.registerIdentityLaunchBinding === 'function'
+        && restoredSessionInstanceId
+        && restoredRuntimeEpoch
+      )
+        ? identityResolver.registerIdentityLaunchBinding({
+            sessionName: s.name,
+            sessionInstanceId: restoredSessionInstanceId,
+            runtimeEpoch: restoredRuntimeEpoch,
+            ...(restoreIdentity.runtimeEpoch ? { priorRuntimeEpoch: restoreIdentity.runtimeEpoch } : {}),
+            runtimeType: 'transport',
+            runtime,
+          })
+        : undefined;
+      let persistedRestoredRecord: SessionRecord;
+      try {
+      const resolvedRestore = await resolveIdentityWithGuard({
+        ...s,
+        ...(restoredSessionInstanceId ? { sessionInstanceId: restoredSessionInstanceId } : {}),
+        ...(restoredRuntimeEpoch ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
+        ...(restoreLaunchToken ? { launchToken: restoreLaunchToken } : {}),
+        runtime,
+      });
+      const preInitRestoreIdentity = enforceIdentityAuthorizationBeforeApply(
+        resolvedRestore,
+        resolvedRestore.snapshot,
+        {
+          sessionName: s.name,
+          ...(restoredSessionInstanceId ? { sessionInstanceId: restoredSessionInstanceId } : {}),
+          ...(restoredRuntimeEpoch ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
+          ...(restoreLaunchToken ? { launchToken: restoreLaunchToken } : {}),
+          runtime,
+        },
+      );
       await runtime.initialize({
         sessionKey: effectiveSessionKey,
         sessionName: s.name,
@@ -3520,7 +4344,11 @@ export async function restoreTransportSessions(
         fresh: freshOnRestore,
         bindExistingKey: freshOnRestore ? undefined : (needsEphemeralRouteKey ? s.providerSessionId : s.providerSessionId),
         skipCreate: !freshOnRestore && !!s.providerSessionId,
-        env: buildTransportSessionEnv(s.name, s.label, { ...(extraEnv ?? {}), ...(restoreAuthContext?.env ?? {}) }, provider.id),
+        env: buildTransportSessionEnv(s.name, s.label, {
+          ...(extraEnv ?? {}),
+          ...(restoreAuthContext?.env ?? {}),
+          ...hookCredentialEnv(restoredHookCredential),
+        }, provider.id),
         authContext: restoreAuthContext,
         // Directory-scoped providers may persist a symlinked path spelling.
         // Reuse the provider's authoritative spelling for the resume RPC while
@@ -3528,7 +4356,10 @@ export async function restoreTransportSessions(
         cwd: providerRestoreDirectory ?? s.projectDir,
         label: s.label ?? s.name,
         description: s.description,
-        identityPrompt: await resolveEffectiveIdentityPrompt(s),
+        identityPrompt: preInitRestoreIdentity,
+        identityPlainPrompt: resolvedRestore.plainPrompt,
+        identityAuthSnapshot: preInitRestoreIdentity === resolvedRestore.prompt ? resolvedRestore.snapshot : null,
+        ...(restoreLaunchToken ? { identityLaunchToken: restoreLaunchToken } : {}),
         // User-authored systemPrompt only; the IM.codes identity block and
         // Generated Image Reporting protocol are injected at the assembly
         // layer (peer-level with `MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE`) via
@@ -3546,13 +4377,28 @@ export async function restoreTransportSessions(
         agentId: effectiveRequestedModel,
         ...(dshLlmConfig ? { llm: dshLlmConfig } : {}),
         ...(piLlmConfig ? { piLlm: piLlmConfig } : {}),
+        ...(kimiLlmConfig ? { kimiLlm: kimiLlmConfig } : {}),
+        ...(hermesPresetConfig ? { hermesPreset: hermesPresetConfig } : {}),
         resumeId,
+        ...(!freshOnRestore && typeof s.transportConfig?.openCodeStorageOwner === 'string'
+          ? { openCodeStorageOwner: s.transportConfig.openCodeStorageOwner as 'v1-cli' | 'v2-cli' | 'embedded' }
+          : {}),
         ...(s.providerId === AGY_SDK_PROVIDER_ID ? { beforeNativeSessionStart: agyNativeStartBarrier(runtime, s.name) } : {}),
         effort: s.effort,
         // Restore path: only re-inject startup memory if the prior run hadn't
         // yet delivered it (e.g. daemon crashed mid-first-turn). Otherwise the
         // conversation already has its history preamble and we must not repeat it.
         startupMemoryAlreadyInjected: preserveStartupMemoryOnRestore,
+        cloudSkillDocsAlreadyDelivered: preserveCloudDocsOnRestore,
+        ...(preserveCloudDocsEpochOnRestore ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpochOnRestore } : {}),
+        ...(preserveCloudDocsFingerprintOnRestore ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprintOnRestore } : {}),
+        ...(preserveCloudDocsVerifiedAtOnRestore !== undefined ? { cloudSkillDocsLastVerifiedAt: preserveCloudDocsVerifiedAtOnRestore } : {}),
+        ...(preserveCloudDocsActorKeyOnRestore ? { cloudSkillDocsDeliveredActorKey: preserveCloudDocsActorKeyOnRestore } : {}),
+        ...(preserveCloudDocsHadNonEmptyOnRestore !== undefined ? { cloudSkillDocsDeliveredHadNonEmpty: preserveCloudDocsHadNonEmptyOnRestore } : {}),
+        ...(preserveCloudDocsActorStatesOnRestore ? { cloudSkillDocsActorStates: preserveCloudDocsActorStatesOnRestore } : {}),
+        ...(preserveCloudDocsSharedHistoryOnRestore ? { cloudSkillDocsSharedHistory: true } : {}),
+        ...(preserveCloudDocsPrivateInThreadOnRestore ? { cloudSkillDocsPrivateInThread: true } : {}),
+        ...(preserveCloudDocsThreadScopeOnRestore ? { cloudSkillDocsThreadScope: preserveCloudDocsThreadScopeOnRestore } : {}),
       });
       if (rejectStaleRestoreInstance('after_runtime_initialize')) {
         await runtime.kill({ detachProviderSession: true }).catch((err) => {
@@ -3579,20 +4425,75 @@ export async function restoreTransportSessions(
         await runtime.kill({ detachProviderSession: true, preserveTransportQueue: true });
         return;
       }
+      const finalRestoreIdentity = enforceIdentityAuthorizationBeforeApply(
+        resolvedRestore,
+        resolvedRestore.snapshot,
+        {
+          sessionName: s.name,
+          ...(restoredSessionInstanceId ? { sessionInstanceId: restoredSessionInstanceId } : {}),
+          ...(restoredRuntimeEpoch ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
+          ...(restoreLaunchToken ? { launchToken: restoreLaunchToken } : {}),
+          runtime,
+        },
+      );
+      const restoreUsedProtected = Boolean(
+        resolvedRestore.snapshot?.targetBinding
+        && finalRestoreIdentity
+        && finalRestoreIdentity === resolvedRestore.prompt
+        && resolvedRestore.plainPrompt !== finalRestoreIdentity,
+      );
+      runtime.setIdentityPrompt({
+        prompt: finalRestoreIdentity,
+        plainPrompt: resolvedRestore.plainPrompt,
+        snapshot: restoreUsedProtected ? resolvedRestore.snapshot : null,
+      });
+      if (hasResolverExport('recordAppliedSessionIdentityProof')
+        && typeof identityResolver.recordAppliedSessionIdentityProof === 'function') {
+        identityResolver.recordAppliedSessionIdentityProof(s.name, restoreUsedProtected ? resolvedRestore.snapshot : null);
+      }
       transportRuntimes.set(s.name, runtime);
       const actualProviderSid = runtime.providerSessionId ?? effectiveSessionKey;
       registerProviderRoute(actualProviderSid, s.name);
       const restoredRecord: SessionRecord = {
         ...currentForFinalize,
+        appliedIdentityHash: identityPromptHash(finalRestoreIdentity),
+        hookCredential: restoredHookCredential,
         ...(s.providerId === AGY_SDK_PROVIDER_ID ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
         state: 'idle',
         updatedAt: Date.now(),
-        ...(freshOnRestore ? { summarySyncFingerprints: undefined } : {}),
+        ...(freshOnRestore ? {
+          summarySyncFingerprints: undefined,
+          cloudSkillDocsStartupDelivered: undefined,
+          cloudSkillDocsDeliveredEpoch: undefined,
+          cloudSkillDocsDeliveredFingerprint: undefined,
+          cloudSkillDocsLastVerifiedAt: undefined,
+          cloudSkillDocsDeliveredActorKey: undefined,
+          cloudSkillDocsDeliveredHadNonEmpty: undefined,
+          cloudSkillDocsActorStates: undefined,
+          cloudSkillDocsSharedHistory: undefined,
+          cloudSkillDocsPrivateInThread: undefined,
+          cloudSkillDocsThreadScope: undefined,
+        } : {}),
         ...(freshQoderRestore
           ? { providerResumeId: undefined }
           : {}),
         ...(!freshQoderRestore && usesProviderResumeId(s.providerId) && latestSessionInfo?.resumeId
           ? { providerResumeId: latestSessionInfo.resumeId }
+          : {}),
+        ...((!freshOnRestore && typeof latestSessionInfo?.openCodeStorageOwner === 'string')
+          || (s.providerId === HERMES_AGENT_PROVIDER_ID && hermesPresetConfig?.profileOwnerKey
+            && currentForFinalize.transportConfig?.hermesProfileOwnerKey !== hermesPresetConfig.profileOwnerKey)
+          ? {
+            transportConfig: {
+              ...(currentForFinalize.transportConfig ?? {}),
+              ...(!freshOnRestore && typeof latestSessionInfo?.openCodeStorageOwner === 'string'
+                ? { openCodeStorageOwner: latestSessionInfo.openCodeStorageOwner }
+                : {}),
+              ...(s.providerId === HERMES_AGENT_PROVIDER_ID && hermesPresetConfig?.profileOwnerKey
+                ? { hermesProfileOwnerKey: hermesPresetConfig.profileOwnerKey }
+                : {}),
+            },
+          }
           : {}),
         ...((freshOnRestore || currentForFinalize.providerSessionId !== actualProviderSid)
           ? { providerSessionId: actualProviderSid, ...(freshAfterCancel ? { qwenFreshOnResume: undefined } : {}) }
@@ -3604,8 +4505,12 @@ export async function restoreTransportSessions(
         contextRetryExhausted: contextBootstrap.retryExhausted,
         contextSharedPolicyOverride: contextBootstrap.sharedPolicyOverride,
         requestedModel: effectiveRequestedModel ?? currentForFinalize.requestedModel,
-        activeModel: effectiveRequestedModel ?? currentForFinalize.activeModel ?? currentForFinalize.modelDisplay,
-        modelDisplay: effectiveRequestedModel ?? currentForFinalize.modelDisplay,
+        activeModel: s.providerId === HERMES_AGENT_PROVIDER_ID && currentForFinalize.ccPreset
+          ? (latestSessionInfo?.model ?? currentForFinalize.activeModel)
+          : (effectiveRequestedModel ?? currentForFinalize.activeModel ?? currentForFinalize.modelDisplay),
+        modelDisplay: s.providerId === HERMES_AGENT_PROVIDER_ID && currentForFinalize.ccPreset
+          ? (latestSessionInfo?.model ?? currentForFinalize.modelDisplay ?? currentForFinalize.activeModel)
+          : (effectiveRequestedModel ?? currentForFinalize.modelDisplay),
         // Preserve transportConfig exactly via ...currentForFinalize spread —
         // never force `{}` which
         // would wipe user-set supervision settings on every daemon restart.
@@ -3637,7 +4542,7 @@ export async function restoreTransportSessions(
         }),
       };
       upsertSession(restoredRecord);
-      const persistedRestoredRecord = getSession(s.name) ?? restoredRecord;
+      persistedRestoredRecord = getSession(s.name) ?? restoredRecord;
       const oldRecipient = runtime.recipientIdentity;
       const newRecipient = recipientFromSessionRecord(persistedRestoredRecord);
       if (s.providerId === AGY_SDK_PROVIDER_ID && oldRecipient && newRecipient
@@ -3647,6 +4552,13 @@ export async function restoreTransportSessions(
         return;
       }
       refreshRestoreAuthority(persistedRestoredRecord);
+      } finally {
+        if (restoreLaunchToken
+          && hasResolverExport('clearIdentityLaunchBinding')
+          && typeof identityResolver.clearIdentityLaunchBinding === 'function') {
+          identityResolver.clearIdentityLaunchBinding(s.name, restoreLaunchToken);
+        }
+      }
       restoreCommitted = true;
       emitTransportSessionRestored(s.name);
       emitSessionPersist(persistedRestoredRecord, s.name);
@@ -3763,6 +4675,14 @@ export async function restoreTransportSessions(
  * callers cannot both observe "no in-flight".
  */
 const transportLaunchInFlight = new Map<string, Promise<void>>();
+interface TransportLaunchState {
+  agentType: AgentType;
+  /** Pre-connected provider handed directly by connect-time sync. */
+  preConnectedProvider?: TransportProvider;
+  /** Wakes an in-flight launch currently awaiting ensureProviderConnected. */
+  resolveProviderHandoff?: (provider: TransportProvider) => void;
+}
+const transportLaunchStates = new WeakMap<Promise<void>, TransportLaunchState>();
 
 /** How long a launch waits on an earlier in-flight launch of the same session before giving up. */
 export const DEFAULT_TRANSPORT_LAUNCH_INFLIGHT_WAIT_MS = 45_000;
@@ -3787,6 +4707,15 @@ export async function launchTransportSession(opts: LaunchOpts): Promise<void> {
   clearTransportRestoreBackoff(name);
   const inFlight = transportLaunchInFlight.get(name);
   if (inFlight) {
+    const inFlightState = transportLaunchStates.get(inFlight);
+    // If connect-time sync encounters an in-flight launch for the same provider type,
+    // hand it the queue-protected connected provider directly so neither identity/cleanup
+    // preparation nor ensureProviderConnected deadlocks against the registry op holding sync,
+    // while still awaiting `inFlight` to preserve single-runtime ownership and real errors.
+    if (!opts.fresh && opts.connectTimeProvider && inFlightState && inFlightState.agentType === opts.connectTimeProvider.id) {
+      inFlightState.preConnectedProvider = opts.connectTimeProvider;
+      inFlightState.resolveProviderHandoff?.(opts.connectTimeProvider);
+    }
     // A wedged earlier launch must not hold every later launch of this session forever: wait a
     // bounded time, then fail loudly so the caller (and the user) sees why nothing started.
     const waitMs = getTransportLaunchInFlightWaitMs();
@@ -3799,24 +4728,33 @@ export async function launchTransportSession(opts: LaunchOpts): Promise<void> {
     // A non-fresh caller only needs the session up: if the prior launch
     // registered a runtime, we're done. A fresh caller must proceed (it
     // intentionally tears down + recreates).
-    if (!opts.fresh && transportRuntimes.has(name)) return;
+    if (!opts.fresh && transportRuntimes.has(name)) {
+      if (opts.bindExistingKey) {
+        registerProviderRoute(opts.bindExistingKey, name);
+      }
+      return;
+    }
   }
   const incognito = opts.incognito === true || (!opts.fresh && isIncognitoSession(getSession(name)));
   if (incognito && !supportsSessionIncognito(opts.agentType)) throw new Error(SESSION_INCOGNITO_UNSUPPORTED);
   if (incognito && !opts.fresh && getSession(name)) throw new Error('Incognito session cannot be restored; start a fresh session.');
   opts = { ...opts, ...(incognito ? { incognito: true } : {}) };
   setSessionIncognito(name, incognito);
-  const launch = withSessionPrivacy(name, incognito, () => launchTransportSessionInner(opts));
-  const tracked = launch.then(() => {}, () => {});
+  const launchState: TransportLaunchState = { agentType: opts.agentType };
+  let settleTracked!: () => void;
+  const tracked = new Promise<void>((resolve) => { settleTracked = resolve; });
+  transportLaunchStates.set(tracked, launchState);
   transportLaunchInFlight.set(name, tracked);
+  const launch = withSessionPrivacy(name, incognito, () => launchTransportSessionInner(opts, launchState));
   try {
     await launch;
   } finally {
     if (transportLaunchInFlight.get(name) === tracked) transportLaunchInFlight.delete(name);
+    settleTracked();
   }
 }
 
-async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
+async function launchTransportSessionInner(opts: LaunchOpts, launchState?: TransportLaunchState): Promise<void> {
   const { name, projectName, role, agentType, projectDir, skipStore, label, description, bindExistingKey, skipCreate } = opts;
   const existing = getSession(name);
   // A fresh launch is an explicit replacement. Remove the old runtime before
@@ -3835,9 +4773,8 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
       }
     }
   }
-  // An identity handed in by the caller (a session being created) wins; every other launch -- restart, resume, a sub-session
-  // that carries none -- derives it from the identity store, the same as a restore.
-  const identityPrompt = opts.identityPrompt ?? await resolveEffectiveIdentityPrompt({ name, projectName, contextNamespace: existing?.contextNamespace });
+  // An identity handed in by the caller (a session being created) is filtered through the single resolver right before initialize.
+  const sessionIdentityRef = { name, projectName, contextNamespace: existing?.contextNamespace };
   const resourceSessionInstanceId = existing?.sessionInstanceId ?? randomUUID();
   const resourceRuntimeEpoch = randomUUID();
   if (opts.fresh || !existing) clearSummarySyncHistory(name);
@@ -3861,36 +4798,101 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     }
   }
 
-  const provider = await ensureProviderConnected(agentType, {});
+  type AcquiredLaunchProvider = {
+    provider: TransportProvider;
+    trackedInRegistry: boolean;
+  };
+  const acquireLaunchProvider = async (): Promise<AcquiredLaunchProvider> => {
+    const cachedPreConnected = launchState?.preConnectedProvider;
+    if (opts.connectTimeProvider) {
+      return { provider: opts.connectTimeProvider, trackedInRegistry: false };
+    }
+    if (cachedPreConnected && isRegistryProviderCurrent(agentType, cachedPreConnected)) {
+      return { provider: cachedPreConnected, trackedInRegistry: true };
+    }
+    if (launchState && cachedPreConnected && !isRegistryProviderCurrent(agentType, cachedPreConnected)) {
+      // Handoff only unblocks waiting; if reconnect/disconnect already replaced or retired it, never trust stale handle.
+      launchState.preConnectedProvider = undefined;
+    }
+    if (opts.expectedProvider && !isRegistryProviderCurrent(agentType, opts.expectedProvider)) {
+      throw new Error(`Provider ${agentType} superseded before session launch`);
+    }
+    const controller = new AbortController();
+    const handoffPromise = new Promise<AcquiredLaunchProvider>((resolve) => {
+      if (launchState) {
+        launchState.resolveProviderHandoff = (handedProvider) => {
+          resolve({ provider: handedProvider, trackedInRegistry: true });
+        };
+      }
+    });
+    const ensurePromise = ensureProviderConnected(agentType, {}, { signal: controller.signal }).then((ensuredProvider) => ({
+      provider: ensuredProvider,
+      trackedInRegistry: true,
+    }));
+    ensurePromise.catch(() => {});
+    try {
+      return await Promise.race([ensurePromise, handoffPromise]);
+    } finally {
+      if (launchState) launchState.resolveProviderHandoff = undefined;
+      controller.abort();
+    }
+  };
+  let { provider, trackedInRegistry: providerTrackedInRegistry } = await acquireLaunchProvider();
+  const isLaunchProviderStale = (): boolean => {
+    const staleSource = Boolean(
+      opts.expectedProvider
+        && (!isRegistryProviderCurrent(agentType, opts.expectedProvider) || provider !== opts.expectedProvider),
+    );
+    const staleRegistry = Boolean(providerTrackedInRegistry && !isRegistryProviderCurrent(agentType, provider));
+    return staleSource || staleRegistry;
+  };
+  let retriedPreInitProvider = false;
+  const ensureCurrentProviderOrRetryOnce = async (stageMessage: string): Promise<boolean> => {
+    if (!isLaunchProviderStale()) return false;
+    if (opts.expectedProvider || opts.connectTimeProvider || retriedPreInitProvider) {
+      throw new Error(stageMessage);
+    }
+    retriedPreInitProvider = true;
+    ({ provider, trackedInRegistry: providerTrackedInRegistry } = await acquireLaunchProvider());
+    if (isLaunchProviderStale()) {
+      throw new Error(stageMessage);
+    }
+    return true;
+  };
+  await ensureCurrentProviderOrRetryOnce(`Provider ${agentType} changed before session prepare`);
 
   const launchRecord = getSession(name);
   const launchRecipient = recipientFromSessionRecord(launchRecord) ?? {
     sessionInstanceId: resourceSessionInstanceId,
     runtimeEpoch: resourceRuntimeEpoch,
   };
-  const runtime = new TransportSessionRuntime(
-    provider,
-    name,
-    launchRecipient,
-    launchRecord ? { sessionCreatedAt: launchRecord.createdAt } : undefined,
-  );
-  wireTransportCallbacks(runtime, name, { deferProviderReadyDrain: agentType === AGY_SDK_PROVIDER_ID });
   let agyLaunchCommitted = false;
-  const ownsAgyLaunch = (record: SessionRecord | null | undefined): boolean => {
-    const pending = transportLaunchInFlight.get(name);
-    if (pending && cancelledTransportStarts.has(pending)) return false;
-    if (agyLaunchCommitted) {
-      const owner = runtime.recipientIdentity;
-      return !!record && transportRuntimes.get(name) === runtime && record.providerSessionId === runtime.providerSessionId
-        && (!owner || (record.sessionInstanceId === owner.sessionInstanceId && record.runtimeEpoch === owner.runtimeEpoch));
-    }
-    return existing ? !!record && record.sessionInstanceId === existing.sessionInstanceId
-      && record.runtimeEpoch === existing.runtimeEpoch && record.providerSessionId === existing.providerSessionId
-      && record.providerResumeId === existing.providerResumeId && record.createdAt === existing.createdAt
-      && record.agentType === existing.agentType : !record;
+  const createWiredRuntime = (targetProvider: TransportProvider) => {
+    const rt = new TransportSessionRuntime(
+      targetProvider,
+      name,
+      launchRecipient,
+      launchRecord ? { sessionCreatedAt: launchRecord.createdAt } : undefined,
+    );
+    wireTransportCallbacks(rt, name, { deferProviderReadyDrain: agentType === AGY_SDK_PROVIDER_ID });
+    const ownsRtAgyLaunch = (record: SessionRecord | null | undefined): boolean => {
+      const pending = transportLaunchInFlight.get(name);
+      if (pending && cancelledTransportStarts.has(pending)) return false;
+      if (agyLaunchCommitted) {
+        const owner = rt.recipientIdentity;
+        return !!record && transportRuntimes.get(name) === rt && record.providerSessionId === rt.providerSessionId
+          && (!owner || (record.sessionInstanceId === owner.sessionInstanceId && record.runtimeEpoch === owner.runtimeEpoch));
+      }
+      return existing ? !!record && record.sessionInstanceId === existing.sessionInstanceId
+        && record.runtimeEpoch === existing.runtimeEpoch && record.providerSessionId === existing.providerSessionId
+        && record.providerResumeId === existing.providerResumeId && record.createdAt === existing.createdAt
+        && record.agentType === existing.agentType : !record;
+    };
+    const latestInfoGetter = wireTransportSessionInfo(rt, name, agentType,
+      agentType === AGY_SDK_PROVIDER_ID ? { canPersist: record => agyLaunchCommitted && ownsRtAgyLaunch(record) } : undefined);
+    return { runtime: rt, getLatestSessionInfo: latestInfoGetter, ownsAgyLaunch: ownsRtAgyLaunch };
   };
-  const getLatestSessionInfo = wireTransportSessionInfo(runtime, name, agentType,
-    agentType === AGY_SDK_PROVIDER_ID ? { canPersist: record => agyLaunchCommitted && ownsAgyLaunch(record) } : undefined);
+  let { runtime, getLatestSessionInfo, ownsAgyLaunch } = createWiredRuntime(provider);
   let effectiveSessionKey = name;
   let effectiveBindExistingKey = bindExistingKey;
   let effectiveSkipCreate = skipCreate;
@@ -3902,6 +4904,9 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
   let transportSettings: string | Record<string, unknown> | undefined;
   let dshLlmConfig: DshLlmConfig | undefined;
   let piLlmConfig: PiLlmConfig | undefined;
+  let kimiLlmConfig: KimiLlmConfig | undefined;
+  let hermesPresetConfig: HermesPresetConfig | undefined;
+  let hermesProfileOwnerKey: string | undefined;
   if (agentType === AGY_SDK_PROVIDER_ID && existing?.agentType === AGY_SDK_PROVIDER_ID
     && !opts.fresh && !opts.providerResumeId && !existing.providerResumeId
     && existing.agyNativeSessionState !== AGY_NATIVE_SESSION_STATE.UNSTARTED) {
@@ -3911,13 +4916,16 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
   // preserve existing.requestedModel across fresh/reset ("Start over" / 重启新建)
   // whenever the provider stays the same, while never inheriting a foreign
   // provider's model ID on cross-provider switches.
-  const storedRequestedModel = (existing?.providerId ?? existing?.agentType) === agentType
+  const clearingCcPreset = opts.ccPreset === null && Boolean(existing?.ccPreset);
+  const storedRequestedModel = !clearingCcPreset && (existing?.providerId ?? existing?.agentType) === agentType
     ? existing?.requestedModel
     : undefined;
   const storedProviderResumeId = (!opts.fresh && (existing?.providerId ?? existing?.agentType) === agentType)
     ? existing?.providerResumeId
     : undefined;
-  let requestedTransportModel = opts.requestedModel ?? storedRequestedModel ?? (agentType === 'qwen' ? (opts.qwenModel ?? existing?.qwenModel) : undefined);
+  let requestedTransportModel = opts.requestedModel !== undefined
+    ? (opts.requestedModel ?? undefined)
+    : (storedRequestedModel ?? (agentType === 'qwen' ? (opts.qwenModel ?? existing?.qwenModel) : undefined));
   if (agentType === 'codex-sdk') {
     requestedTransportModel = sanitizeCodexSdkStartupModel(requestedTransportModel);
   } else if (isClaudeCodeSdkAgentType(agentType) && requestedTransportModel) {
@@ -3925,7 +4933,7 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     // symmetric with the restore path and command-handler's model-change path.
     requestedTransportModel = normalizeClaudeSdkModelForProvider(requestedTransportModel);
   } else if (agentType === AGY_SDK_PROVIDER_ID) {
-    requestedTransportModel = normalizeAgyModelId(requestedTransportModel);
+    requestedTransportModel = sanitizeAgyStartupModel(requestedTransportModel);
   }
   // Preserve existing transportConfig (including supervision) when opts doesn't override.
   // Only fall through to `undefined` if nothing is set — never force `{}`, which would
@@ -3938,8 +4946,9 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
   // and causes Qwen to revert from the preset model (MiniMax-M2 / GLM / Kimi …)
   // back to the OAuth `coder-model` placeholder. `opts.fresh` (from /clear or
   // explicit reset) still wins — same rule applied to transportConfig above.
-  const effectiveCcPreset: string | undefined =
-    opts.ccPreset ?? (!opts.fresh && existing?.ccPreset && isPresetCompatibleAgentSwitch(existing.agentType, agentType) ? existing.ccPreset : undefined);
+  const effectiveCcPreset: string | undefined = opts.ccPreset !== undefined
+    ? (opts.ccPreset?.trim() || undefined)
+    : (!opts.fresh && existing?.ccPreset && isPresetCompatibleAgentSwitch(existing.agentType, agentType) ? existing.ccPreset : undefined);
   const effectiveUserCreated: boolean | undefined =
     opts.userCreated ?? (!opts.fresh ? existing?.userCreated : undefined);
   const effectiveParentSession: string | undefined =
@@ -3961,30 +4970,47 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     !opts.fresh ? existing?.summarySyncFingerprints : undefined;
   let transportResumeId: string | undefined;
   let transportEnv: Record<string, string> | undefined = opts.extraEnv;
-  let presetContextWindow: number | undefined = !opts.fresh ? existing?.presetContextWindow : undefined;
+  let presetContextWindow: number | undefined = !opts.fresh && effectiveCcPreset ? existing?.presetContextWindow : undefined;
   // Declared HERE (before the bootstrap resolver closes over it) because
   // `resolveTransportContextBootstrap` reads it to decide whether to skip
   // startup-memory DB queries entirely for restarts. Previously declared
   // below, causing a TDZ `Cannot access before initialization` at launch —
   // see commit f13c511 which moved the read site without moving the decl.
   const preserveStartupMemoryInject = !opts.fresh && existing?.startupMemoryInjected === true;
+  const preserveCloudDocsDelivered = !opts.fresh && existing?.cloudSkillDocsStartupDelivered === true;
+  const preserveCloudDocsEpoch = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredEpoch : undefined;
+  const preserveCloudDocsFingerprint = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredFingerprint : undefined;
+  const preserveCloudDocsVerifiedAt = preserveCloudDocsDelivered ? existing?.cloudSkillDocsLastVerifiedAt : undefined;
+  const preserveCloudDocsActorKey = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredActorKey : undefined;
+  const preserveCloudDocsHadNonEmpty = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredHadNonEmpty : undefined;
+  const preserveCloudDocsActorStates = preserveCloudDocsDelivered ? existing?.cloudSkillDocsActorStates : undefined;
+  const preserveCloudDocsSharedHistory = !opts.fresh && existing?.cloudSkillDocsSharedHistory === true;
+  const preserveCloudDocsPrivateInThread = !opts.fresh && existing?.cloudSkillDocsPrivateInThread === true;
+  const preserveCloudDocsThreadScope = !opts.fresh ? existing?.cloudSkillDocsThreadScope : undefined;
   const boundServerId = await loadBoundServerIdForManagedMcp();
   const capabilityOwnerId = boundServerId ? getAuthenticatedCapabilityOwner(boundServerId) : undefined;
-  const resolveRuntimeContextBootstrap = (onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void) => resolveTransportContextBootstrap({
-    projectDir,
-    sessionId: name,
-    providerId: provider.id,
-    serverId: boundServerId,
-    trustedOwnerId: capabilityOwnerId,
-    transportConfig: getSession(name)?.transportConfig ?? effectiveTransportConfig ?? {},
-    startupMemoryAlreadyInjected: preserveStartupMemoryInject,
-    ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
-  });
+  const resolveRuntimeContextBootstrap = (
+    onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void,
+    refreshOpts?: { cloudSkillDocsAlreadyDelivered?: boolean; startupMemoryAlreadyInjected?: boolean },
+  ) => {
+    const liveSession = getSession(name);
+    return resolveTransportContextBootstrap({
+      projectDir,
+      sessionId: name,
+      providerId: provider.id,
+      serverId: boundServerId,
+      trustedOwnerId: capabilityOwnerId,
+      transportConfig: liveSession?.transportConfig ?? effectiveTransportConfig ?? {},
+      startupMemoryAlreadyInjected: refreshOpts?.startupMemoryAlreadyInjected === true || preserveStartupMemoryInject,
+      cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
+        || (!opts.fresh && (liveSession?.cloudSkillDocsStartupDelivered === true || preserveCloudDocsDelivered)),
+      actorHistoryIsolated: provider.capabilities?.actorHistoryIsolation === true,
+      ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
+    });
+  };
   const { bootstrap: contextBootstrap, deferred: deferredContextBootstrap } = opts.incognito
     ? { bootstrap: {}, deferred: undefined }
     : await resolveLaunchContextBootstrap(name, resolveRuntimeContextBootstrap);
-  if (!opts.incognito) runtime.setContextBootstrapResolver(() => resolveRuntimeContextBootstrap());
-  if (deferredContextBootstrap) runtime.deferContextBootstrap(deferredContextBootstrap);
     if (agentType === 'qwen') {
       const qwenRuntime = await getQwenRuntimeConfig().catch(() => null);
       qwenAuthType = qwenRuntime?.authType;
@@ -4065,20 +5091,42 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     }
     let availableCodexModels: string[] | undefined;
     if (effectiveCcPreset) {
-      const applied = await applyCodexPresetConfig({
-        ccPreset: effectiveCcPreset,
-        requestedModel: requestedTransportModel,
-        env: transportEnv,
-        contextWindow: presetContextWindow,
-        systemPrompt: transportSystemPrompt,
-        settings: transportSettings,
-      });
+      const prepared = opts.preparedCodexPresetLaunch;
+      const applied = prepared && normalizeCcPresetName(prepared.ccPreset) === normalizeCcPresetName(effectiveCcPreset)
+        ? {
+            env: { ...(transportEnv ?? {}), ...prepared.env },
+            model: prepared.model ?? requestedTransportModel,
+            contextWindow: prepared.contextWindow ?? presetContextWindow,
+            systemPrompt: prepared.systemPrompt ?? transportSystemPrompt,
+            availableModels: prepared.availableModels,
+            settings: prepared.settings
+              ? {
+                  ...(typeof transportSettings === 'object' && transportSettings ? transportSettings : {}),
+                  ...(typeof prepared.settings === 'object' ? prepared.settings : {}),
+                }
+              : transportSettings,
+          }
+        : await applyCodexPresetConfig({
+            ccPreset: effectiveCcPreset,
+            requestedModel: requestedTransportModel,
+            env: transportEnv,
+            contextWindow: presetContextWindow,
+            systemPrompt: transportSystemPrompt,
+            settings: transportSettings,
+          });
       transportEnv = applied.env;
       requestedTransportModel = applied.model;
       presetContextWindow = applied.contextWindow;
       transportSystemPrompt = applied.systemPrompt;
       availableCodexModels = applied.availableModels;
       transportSettings = applied.settings;
+      if (transportSettings && typeof transportSettings === 'object' && 'codexModelProvider' in transportSettings) {
+        const providerCfg = (transportSettings as { codexModelProvider?: { wireApi?: string; providerId?: string } }).codexModelProvider;
+        if (providerCfg?.wireApi === 'chat') {
+          const { CodexUnsupportedPresetProtocolError } = await import('../daemon/cc-presets.js');
+          throw new CodexUnsupportedPresetProtocolError(effectiveCcPreset);
+        }
+      }
     }
     const rawSdkDisplay = mergeCodexDisplayMetadata(
       await getCodexRuntimeConfig({ probe: false }).catch(() => ({})),
@@ -4121,6 +5169,57 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     effectiveBindExistingKey = undefined;
     transportResumeId = opts.incognito ? undefined : (opts.providerResumeId ?? storedProviderResumeId);
     effectiveSkipCreate = !!transportResumeId;
+  } else if (agentType === 'kimi-sdk') {
+    if (effectiveCcPreset) {
+      const { getKimiPresetTransportConfig } = await import('../daemon/cc-presets.js');
+      const presetConfig = await getKimiPresetTransportConfig(effectiveCcPreset, requestedTransportModel);
+      transportEnv = { ...(transportEnv ?? {}), ...presetConfig.env };
+      kimiLlmConfig = presetConfig.kimiLlm;
+      if (presetConfig.model) requestedTransportModel = presetConfig.model;
+      presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
+      if (presetConfig.systemPrompt) transportSystemPrompt = presetConfig.systemPrompt;
+    }
+    effectiveSessionKey = randomUUID();
+    effectiveBindExistingKey = undefined;
+    transportResumeId = opts.incognito ? undefined : (opts.providerResumeId ?? storedProviderResumeId);
+    effectiveSkipCreate = !!transportResumeId;
+  } else if (agentType === 'hermes-acp') {
+    if (effectiveCcPreset) {
+      const { getHermesPresetTransportConfig } = await import('../daemon/cc-presets.js');
+      const presetConfig = await getHermesPresetTransportConfig(effectiveCcPreset, requestedTransportModel);
+      transportEnv = { ...(transportEnv ?? {}), ...presetConfig.env };
+      hermesProfileOwnerKey = resolveHermesProfileOwnerKey({
+        existing,
+        fresh: !!opts.fresh,
+        agentType,
+      });
+      if (presetConfig.hermesPreset) {
+        hermesPresetConfig = {
+          ...presetConfig.hermesPreset,
+          profileOwnerKey: hermesProfileOwnerKey,
+        };
+      }
+      if (presetConfig.model) requestedTransportModel = presetConfig.model;
+      const pendingHermesModel = !opts.fresh && typeof existing?.transportConfig?.hermesPendingModelSwitch === 'string'
+        ? existing.transportConfig.hermesPendingModelSwitch
+        : undefined;
+      const awaitingSwitchConfirm = !opts.fresh && Boolean(
+        pendingHermesModel
+        || (existing?.activeModel !== undefined && requestedTransportModel !== undefined && existing.activeModel !== requestedTransportModel),
+      );
+      if (!awaitingSwitchConfirm) {
+        presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
+        if (presetConfig.systemPrompt) transportSystemPrompt = presetConfig.systemPrompt;
+      } else if (existing?.activeModel) {
+        const activeConfig = await getHermesPresetTransportConfig(effectiveCcPreset, existing.activeModel);
+        presetContextWindow = activeConfig.contextWindow ?? presetContextWindow;
+        if (activeConfig.systemPrompt) transportSystemPrompt = activeConfig.systemPrompt;
+      }
+    }
+    effectiveSessionKey = randomUUID();
+    effectiveBindExistingKey = undefined;
+    transportResumeId = opts.incognito ? undefined : (opts.providerResumeId ?? storedProviderResumeId);
+    effectiveSkipCreate = !!transportResumeId;
   } else if (usesProviderResumeId(agentType)) {
     effectiveSessionKey = randomUUID();
     effectiveBindExistingKey = undefined;
@@ -4151,21 +5250,100 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
   // authoritative "force fresh" signal from /clear or explicit user action.
 
   const restoredHandoff = existing?.crossVendorHandoff?.pending;
-  if (restoredHandoff && !opts.fresh) {
-    // Install before initialize: initialize notifies readiness and may drain a
-    // queued send immediately, so acceptance must already have a durable clear.
-    runtime.setPendingHandoffConsumedHandler(() => {
-      const current = getSession(name);
-      const pending = current?.crossVendorHandoff?.pending;
-      if (!pending || pending.cutoff.epoch !== restoredHandoff.cutoff.epoch || pending.cutoff.seq !== restoredHandoff.cutoff.seq) return;
-      const state = current.crossVendorHandoff ?? {};
-      upsertSession({ ...current, crossVendorHandoff: { ...state, pending: undefined, cutoffs: { ...(state.cutoffs ?? {}), [agentType]: restoredHandoff.cutoff } }, updatedAt: Date.now() });
-      incrementCounter('handoff.injected', { runtime: RUNTIME_TYPES.TRANSPORT, source: 'restart' });
-    });
-  }
 
+  // Inject both the display identity and the exact logical/runtime owner tuple.
+  const hookCredential = (!opts.fresh && existing?.agentType === agentType && existing?.hookCredential)
+    ? existing.hookCredential
+    : mintHookCredential();
   // Create session on provider
-  const launchAuthContext = await resolveLaunchAuthContext(provider.id, transportEnv);
+  let launchAuthContext = await resolveLaunchAuthContext(provider.id, transportEnv);
+  if (await ensureCurrentProviderOrRetryOnce(`Provider ${agentType} changed before session initialize`)) {
+    ({ runtime, getLatestSessionInfo, ownsAgyLaunch } = createWiredRuntime(provider));
+    launchAuthContext = await resolveLaunchAuthContext(provider.id, transportEnv);
+    if (isLaunchProviderStale()) {
+      throw new Error(`Provider ${agentType} changed before session initialize`);
+    }
+  }
+  let launchBindingToken: string | undefined;
+  let providerSid: string | null = null;
+  const clearCurrentLaunchBinding = (): void => {
+    if (launchBindingToken
+      && hasResolverExport('clearIdentityLaunchBinding')
+      && typeof identityResolver.clearIdentityLaunchBinding === 'function') {
+      identityResolver.clearIdentityLaunchBinding(name, launchBindingToken);
+      launchBindingToken = undefined;
+    }
+  };
+  const buildLiveIdentityTarget = (targetRuntime: TransportSessionRuntime, token?: string) => ({
+    sessionName: name,
+    sessionInstanceId: resourceSessionInstanceId,
+    runtimeEpoch: resourceRuntimeEpoch,
+    state: 'idle' as const,
+    runtime: targetRuntime,
+    ...(token ? { launchToken: token } : {}),
+  });
+  const bindAndResolveLaunchIdentity = async (targetRuntime: TransportSessionRuntime) => {
+    clearCurrentLaunchBinding();
+    launchBindingToken = (
+      hasResolverExport('registerIdentityLaunchBinding')
+      && typeof identityResolver.registerIdentityLaunchBinding === 'function'
+    )
+      ? identityResolver.registerIdentityLaunchBinding({
+          sessionName: name,
+          sessionInstanceId: resourceSessionInstanceId,
+          runtimeEpoch: resourceRuntimeEpoch,
+          ...(existing?.runtimeEpoch ? { priorRuntimeEpoch: existing.runtimeEpoch } : {}),
+          runtimeType: 'transport',
+          runtime: targetRuntime,
+        })
+      : undefined;
+    const liveTarget = buildLiveIdentityTarget(targetRuntime, launchBindingToken);
+    const resolved = await resolveIdentityWithGuard(
+      { ...sessionIdentityRef, ...liveTarget },
+      opts.identityPrompt,
+    );
+    const preInitPrompt = enforceIdentityAuthorizationBeforeApply(
+      resolved,
+      resolved.snapshot,
+      liveTarget,
+    );
+    return { resolved, preInitPrompt };
+  };
+  const configurePostSetupHooks = (targetRuntime: TransportSessionRuntime, targetProvider: TransportProvider): void => {
+    if (!opts.incognito) {
+      targetRuntime.setContextBootstrapResolver((refreshOpts) => resolveRuntimeContextBootstrap(undefined, refreshOpts));
+    }
+    if (deferredContextBootstrap) targetRuntime.deferContextBootstrap(deferredContextBootstrap);
+    if (hermesPresetConfig) {
+      (targetProvider as { setRouteModelConfirmAwaiter?: (routeId: string, fn: (() => Promise<string | undefined>) | undefined) => void })
+        .setRouteModelConfirmAwaiter?.(effectiveBindExistingKey ?? effectiveSessionKey, () => targetRuntime.awaitPendingModelConfirmation());
+    }
+    if (restoredHandoff && !opts.fresh) {
+      // Install before initialize: initialize notifies readiness and may drain a
+      // queued send immediately, so acceptance must already have a durable clear.
+      targetRuntime.setPendingHandoffConsumedHandler(() => {
+        const current = getSession(name);
+        const pending = current?.crossVendorHandoff?.pending;
+        if (!pending || pending.cutoff.epoch !== restoredHandoff.cutoff.epoch || pending.cutoff.seq !== restoredHandoff.cutoff.seq) return;
+        const state = current.crossVendorHandoff ?? {};
+        upsertSession({ ...current, crossVendorHandoff: { ...state, pending: undefined, cutoffs: { ...(state.cutoffs ?? {}), [agentType]: restoredHandoff.cutoff } }, updatedAt: Date.now() });
+        incrementCounter('handoff.injected', { runtime: RUNTIME_TYPES.TRANSPORT, source: 'restart' });
+      });
+    }
+  };
+  configurePostSetupHooks(runtime, provider);
+  try {
+  let { resolved: resolvedLaunchIdentity, preInitPrompt: preInitIdentityPrompt } = await bindAndResolveLaunchIdentity(runtime);
+  if (isLaunchProviderStale()) {
+    clearCurrentLaunchBinding();
+    await ensureCurrentProviderOrRetryOnce(`Provider ${agentType} changed before session initialize`);
+    ({ runtime, getLatestSessionInfo, ownsAgyLaunch } = createWiredRuntime(provider));
+    configurePostSetupHooks(runtime, provider);
+    ({ resolved: resolvedLaunchIdentity, preInitPrompt: preInitIdentityPrompt } = await bindAndResolveLaunchIdentity(runtime));
+    if (isLaunchProviderStale()) {
+      throw new Error(`Provider ${agentType} changed before session initialize`);
+    }
+  }
   await runtime.initialize({
     ...(opts.incognito ? { incognito: true } : {}),
     sessionKey: effectiveSessionKey,
@@ -4174,14 +5352,22 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     runtimeEpoch: resourceRuntimeEpoch,
     projectName,
     serverId: boundServerId,
+    trustedOwnerId: capabilityOwnerId,
     providerId: provider.id,
     fresh: !!opts.fresh,
-    env: buildTransportSessionEnv(name, label, { ...(transportEnv ?? {}), ...(launchAuthContext?.env ?? {}) }, agentType),
+    env: buildTransportSessionEnv(name, label, {
+      ...(transportEnv ?? {}),
+      ...(launchAuthContext?.env ?? {}),
+      ...hookCredentialEnv(hookCredential),
+    }, agentType),
     authContext: launchAuthContext,
     cwd: projectDir,
     label: label || name,
     description,
-    identityPrompt,
+    identityPrompt: preInitIdentityPrompt,
+    identityPlainPrompt: resolvedLaunchIdentity.plainPrompt,
+    identityAuthSnapshot: preInitIdentityPrompt === resolvedLaunchIdentity.prompt ? resolvedLaunchIdentity.snapshot : null,
+    ...(launchBindingToken ? { identityLaunchToken: launchBindingToken } : {}),
     // User-authored only. Identity + image-reporting are injected at
     // the assembly layer via `SessionConfig.sessionName` / `label` ->
     // `runtime.setSessionIdentity`, peer-level with
@@ -4191,6 +5377,8 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     ...(transportSettings ? { settings: transportSettings } : {}),
     ...(dshLlmConfig ? { llm: dshLlmConfig } : {}),
     ...(piLlmConfig ? { piLlm: piLlmConfig } : {}),
+    ...(kimiLlmConfig ? { kimiLlm: kimiLlmConfig } : {}),
+    ...(hermesPresetConfig ? { hermesPreset: hermesPresetConfig } : {}),
     contextNamespace: contextBootstrap.namespace,
     contextNamespaceDiagnostics: contextBootstrap.diagnostics,
     contextRemoteProcessedFreshness: contextBootstrap.remoteProcessedFreshness,
@@ -4200,24 +5388,67 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     agentId: requestedTransportModel,
     bindExistingKey: effectiveBindExistingKey,
     skipCreate: effectiveSkipCreate,
+    ...(opts.strictResume ? { strictResume: true } : {}),
     resumeId: transportResumeId,
+    ...(effectiveSkipCreate && typeof effectiveTransportConfig?.openCodeStorageOwner === 'string'
+      ? { openCodeStorageOwner: effectiveTransportConfig.openCodeStorageOwner as 'v1-cli' | 'v2-cli' | 'embedded' }
+      : {}),
     ...(agentType === AGY_SDK_PROVIDER_ID && !opts.incognito && (!skipStore || existing) ? { beforeNativeSessionStart: agyNativeStartBarrier(runtime, name) } : {}),
     effort: effectiveEffort,
     ...(existing?.crossVendorHandoff?.pending && !opts.fresh
       ? { pendingHandoff: existing.crossVendorHandoff.pending }
       : {}),
     startupMemoryAlreadyInjected: preserveStartupMemoryInject,
+    cloudSkillDocsAlreadyDelivered: preserveCloudDocsDelivered,
+    ...(preserveCloudDocsEpoch ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpoch } : {}),
+    ...(preserveCloudDocsFingerprint ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprint } : {}),
+    ...(preserveCloudDocsVerifiedAt !== undefined ? { cloudSkillDocsLastVerifiedAt: preserveCloudDocsVerifiedAt } : {}),
+    ...(preserveCloudDocsActorKey ? { cloudSkillDocsDeliveredActorKey: preserveCloudDocsActorKey } : {}),
+    ...(preserveCloudDocsHadNonEmpty !== undefined ? { cloudSkillDocsDeliveredHadNonEmpty: preserveCloudDocsHadNonEmpty } : {}),
+    ...(preserveCloudDocsActorStates ? { cloudSkillDocsActorStates: preserveCloudDocsActorStates } : {}),
+    ...(preserveCloudDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+    ...(preserveCloudDocsPrivateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+    ...(preserveCloudDocsThreadScope ? { cloudSkillDocsThreadScope: preserveCloudDocsThreadScope } : {}),
   });
   if (agentType === AGY_SDK_PROVIDER_ID && !ownsAgyLaunch(getSession(name))) {
     await runtime.kill({ detachProviderSession: true });
     throw Object.assign(new Error('AG launch owner changed'), { code: PROVIDER_ERROR_CODES.CANCELLED, recoverable: false });
   }
+  if (isLaunchProviderStale()) {
+    await runtime.kill({ detachProviderSession: true }).catch(() => {});
+    throw new Error(`Provider ${agentType} changed during session launch`);
+  }
   const latestSessionInfo = getLatestSessionInfo();
+  const finalIdentityPrompt = enforceIdentityAuthorizationBeforeApply(
+    resolvedLaunchIdentity,
+    resolvedLaunchIdentity.snapshot,
+    buildLiveIdentityTarget(runtime, launchBindingToken),
+  );
+  const launchUsedProtected = Boolean(
+    resolvedLaunchIdentity.snapshot?.targetBinding
+    && finalIdentityPrompt
+    && finalIdentityPrompt === resolvedLaunchIdentity.prompt
+    && resolvedLaunchIdentity.plainPrompt !== finalIdentityPrompt,
+  );
+  runtime.setIdentityPrompt({
+    prompt: finalIdentityPrompt,
+    plainPrompt: resolvedLaunchIdentity.plainPrompt,
+    snapshot: launchUsedProtected ? resolvedLaunchIdentity.snapshot : null,
+  });
+  if (hasResolverExport('recordAppliedSessionIdentityProof')
+    && typeof identityResolver.recordAppliedSessionIdentityProof === 'function') {
+    identityResolver.recordAppliedSessionIdentityProof(name, launchUsedProtected ? resolvedLaunchIdentity.snapshot : null);
+  }
   // Atomic: store runtime + register provider route + persist — rollback all on failure
-  const providerSid = runtime.providerSessionId;
+  providerSid = runtime.providerSessionId;
   transportRuntimes.set(name, runtime);
   if (providerSid) registerProviderRoute(providerSid, name);
 
+  const liveExistingBeforeRecord = getSession(name) ?? existing;
+  const effectiveRecordTransportConfig = opts.transportConfig !== undefined
+    ? opts.transportConfig
+    : liveExistingBeforeRecord?.transportConfig;
+  const effectiveRecordTransportConfigVersion = opts.transportConfigVersion ?? liveExistingBeforeRecord?.transportConfigVersion;
   try {
     if (!skipStore) {
       const record = markSessionLaunchIdentity<SessionRecord>({
@@ -4225,6 +5456,7 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
         name,
         sessionInstanceId: resourceSessionInstanceId,
         runtimeEpoch: resourceRuntimeEpoch,
+        ...(hookCredential ? { hookCredential } : {}),
         projectName,
         role,
         agentType,
@@ -4253,12 +5485,29 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
         contextRetryExhausted: contextBootstrap.retryExhausted,
         contextSharedPolicyOverride: contextBootstrap.sharedPolicyOverride,
         requestedModel: requestedTransportModel,
-        activeModel: requestedTransportModel,
-        modelDisplay: requestedTransportModel,
+        activeModel: agentType === HERMES_AGENT_PROVIDER_ID && effectiveCcPreset
+          ? (latestSessionInfo?.model ?? (!opts.fresh ? existing?.activeModel : undefined))
+          : requestedTransportModel,
+        modelDisplay: agentType === HERMES_AGENT_PROVIDER_ID && effectiveCcPreset
+          ? (latestSessionInfo?.model ?? (!opts.fresh ? (existing?.modelDisplay ?? existing?.activeModel) : undefined))
+          : requestedTransportModel,
         // Only write transportConfig when we actually have one — avoid writing `{}`
         // which would clobber a concurrently-set supervision config on the next
         // load cycle. The existing config is already carried via effectiveTransportConfig.
-        ...(effectiveTransportConfig ? { transportConfig: effectiveTransportConfig } : {}),
+        ...(effectiveRecordTransportConfig || (!opts.incognito && latestSessionInfo?.openCodeStorageOwner) || hermesProfileOwnerKey
+          ? {
+            transportConfig: {
+              ...((opts.fresh ? withoutHermesPendingModelSwitch(effectiveRecordTransportConfig) : effectiveRecordTransportConfig) ?? {}),
+              ...(!opts.incognito && latestSessionInfo?.openCodeStorageOwner
+                ? { openCodeStorageOwner: latestSessionInfo.openCodeStorageOwner }
+                : {}),
+              ...(hermesProfileOwnerKey ? { hermesProfileOwnerKey } : {}),
+            },
+          }
+          : {}),
+        ...(effectiveRecordTransportConfigVersion !== undefined
+          ? { transportConfigVersion: effectiveRecordTransportConfigVersion }
+          : {}),
         ...(requestedTransportModel && agentType === 'qwen' ? { qwenModel: requestedTransportModel } : {}),
         ...(qwenAuthType ? { qwenAuthType } : {}),
         ...(qwenAuthLimit ? { qwenAuthLimit } : {}),
@@ -4272,7 +5521,7 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
         ...(sdkDisplay ?? {}),
         ...(effectiveEffort ? { effort: effectiveEffort } : {}),
         description,
-        appliedIdentityHash: identityPromptHash(identityPrompt),
+        appliedIdentityHash: identityPromptHash(finalIdentityPrompt),
         ...(effectiveCcPreset ? { ccPreset: effectiveCcPreset } : {}),
         ...(presetContextWindow ? { presetContextWindow } : {}),
         label,
@@ -4282,6 +5531,18 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
         // don't re-inject startup memory into a conversation that already
         // received it. /clear wipes it because `opts.fresh === true`.
         ...(preserveStartupMemoryInject ? { startupMemoryInjected: true } : {}),
+        ...(preserveCloudDocsDelivered ? {
+          cloudSkillDocsStartupDelivered: true,
+          ...(preserveCloudDocsEpoch ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpoch } : {}),
+          ...(preserveCloudDocsFingerprint ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprint } : {}),
+          ...(preserveCloudDocsVerifiedAt !== undefined ? { cloudSkillDocsLastVerifiedAt: preserveCloudDocsVerifiedAt } : {}),
+          ...(preserveCloudDocsActorKey ? { cloudSkillDocsDeliveredActorKey: preserveCloudDocsActorKey } : {}),
+          ...(preserveCloudDocsHadNonEmpty !== undefined ? { cloudSkillDocsDeliveredHadNonEmpty: preserveCloudDocsHadNonEmpty } : {}),
+          ...(preserveCloudDocsActorStates ? { cloudSkillDocsActorStates: preserveCloudDocsActorStates } : {}),
+        } : {}),
+        ...(preserveCloudDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+    ...(preserveCloudDocsPrivateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+    ...(preserveCloudDocsThreadScope ? { cloudSkillDocsThreadScope: preserveCloudDocsThreadScope } : {}),
         // Carry the dedup ring buffer over so previously-injected memories
         // are not re-injected into the same conversation after a rebuild.
         // recent-injection-history.ts owns writes; we just avoid clobbering.
@@ -4357,6 +5618,9 @@ async function launchTransportSessionInner(opts: LaunchOpts): Promise<void> {
     transportRuntimes.delete(name);
     if (providerSid) unregisterProviderRoute(providerSid);
     throw err;
+  }
+  } finally {
+    clearCurrentLaunchBinding();
   }
 
   // Drain any messages queued while the runtime was being (re)built — e.g. if a
@@ -4529,19 +5793,12 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
 
   const exists = await sessionExists(name);
   const storedBeforeLaunch = getSession(name);
-  const pendingHandoffOnRestart = !fresh ? storedBeforeLaunch?.crossVendorHandoff?.pending : undefined;
+  const pendingHandoffOnRestart = !fresh && !isShellLikeAgentType(agentType) ? storedBeforeLaunch?.crossVendorHandoff?.pending : undefined;
   const resourceSessionInstanceId = storedBeforeLaunch?.sessionInstanceId ?? randomUUID();
   const resourceRuntimeEpoch = !exists ? randomUUID() : storedBeforeLaunch?.runtimeEpoch ?? randomUUID();
   // Inject both the display identity and the exact logical/runtime owner tuple.
   // Only a pane this call creates receives the new environment; an adopted live pane keeps the process (and credential, if any) it has.
   const hookCredential = exists ? storedBeforeLaunch?.hookCredential : mintHookCredential();
-  const mergedEnv: Record<string, string> = {
-    ...extraEnv,
-    ...imcodesStateDirEnv(),
-    IMCODES_SESSION: name,
-    ...resourceOwnerEnv({ sessionName: name, sessionInstanceId: resourceSessionInstanceId, runtimeEpoch: resourceRuntimeEpoch }),
-    ...hookCredentialEnv(hookCredential),
-  };
   // A missing tmux pane can be a non-fresh crash restart of the same logical
   // conversation. Only explicit fresh launches or genuinely new records reset
   // the conversation-lifetime summary ledger.
@@ -4553,12 +5810,6 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     if (stored) {
       ccSessionId = stored;
     }
-  }
-
-  // Cache context window for preset so watcher can use it in usage.update
-  if (opts.ccPreset && (agentType === 'claude-code' || agentType === 'codex')) {
-    const { resolvePresetEnv } = await import('../daemon/cc-presets.js');
-    await resolvePresetEnv(opts.ccPreset, ccSessionId);
   }
 
   // No seed file creation for CC — CC ≥2.1.88 crashes on --resume with our seed format.
@@ -4576,6 +5827,38 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     ccSessionId,
     codexSessionId,
   }));
+
+  let launchPresetState: {
+    env: Record<string, string>;
+    resolvedModel?: string;
+    contextWindow?: number;
+    availableCodexModels?: string[];
+  };
+  if (opts.preparedProcessLaunch) {
+    const ccPresets = await import('../daemon/cc-presets.js');
+    if (storedBeforeLaunch?.ccSessionId && storedBeforeLaunch.ccSessionId !== ccSessionId) {
+      ccPresets.syncSessionContextWindow?.(storedBeforeLaunch.ccSessionId, undefined);
+    }
+    ccPresets.syncSessionContextWindow?.(ccSessionId, opts.preparedProcessLaunch.contextWindow);
+    launchPresetState = opts.preparedProcessLaunch;
+  } else {
+    launchPresetState = await resolveProcessPresetLaunchState({
+      agentType,
+      ccPreset: opts.ccPreset,
+      requestedModel: opts.requestedModel,
+      ccSessionId,
+      previousCcSessionId: storedBeforeLaunch?.ccSessionId,
+    });
+  }
+  const mergedEnv: Record<string, string> = {
+    ...extraEnv,
+    ...launchPresetState.env,
+    ...imcodesStateDirEnv(),
+    IMCODES_SESSION: name,
+    ...resourceOwnerEnv({ sessionName: name, sessionInstanceId: resourceSessionInstanceId, runtimeEpoch: resourceRuntimeEpoch }),
+    ...hookCredentialEnv(hookCredential),
+    ...shellHistoryEnv(name, agentType, opts.shellBin),
+  };
 
   const releaseRecovery = (!fresh && !exists && opts.onPostLaunchReady && agentType !== 'shell' && agentType !== 'script')
     ? claimProcessRestartContinuationRecovery(name, resourceRuntimeEpoch)
@@ -4601,9 +5884,26 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     }
     const launchStart = Date.now();
     nativeAgentsFenced = isNativeAgentFenceRequiredForLaunch({ sessionName: name, role, parentSession: opts.parentSession });
-    const launchCmd = driver.buildLaunchCommand(name, { cwd: projectDir, fresh, ccSessionId, codexSessionId, opencodeSessionId, nativeAgentsFenced });
+    const launchOpts = {
+      cwd: projectDir,
+      fresh,
+      ...(opts.shellBin ? { shellBin: opts.shellBin } : {}),
+      ccSessionId,
+      codexSessionId,
+      ...(agentType === 'codex' && launchPresetState.resolvedModel ? { codexModel: launchPresetState.resolvedModel } : {}),
+      ...(agentType === 'claude-code' && launchPresetState.resolvedModel ? { requestedModel: launchPresetState.resolvedModel } : {}),
+      opencodeSessionId,
+      nativeAgentsFenced,
+    };
+    const launchCmd = driver.buildLaunchCommand(name, launchOpts);
+    const winLaunch = driver.buildWinLaunchSpec?.(name, launchOpts);
     try {
-      await newSession(name, launchCmd, { cwd: projectDir, env: mergedEnv });
+      await newSession(name, launchCmd, {
+        cwd: projectDir,
+        env: mergedEnv,
+        ...(winLaunch ? { winLaunch } : {}),
+        ...(opts.preparedProcessLaunch?.preparedWinTargets ? { preparedWinTargets: opts.preparedProcessLaunch.preparedWinTargets } : {}),
+      });
     } catch (error) {
       const existing = getSession(name);
       if (existing) throw markLaunchFailure(existing, error);
@@ -4641,8 +5941,8 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
 
   let familyDisplay: Partial<SessionRecord> | undefined;
   if (agentType === 'codex') {
-    let availableCodexModels: string[] | undefined;
-    if (opts.ccPreset) {
+    let availableCodexModels: string[] | undefined = launchPresetState.availableCodexModels;
+    if (!opts.preparedProcessLaunch && !availableCodexModels && opts.ccPreset) {
       const { getPreset, getPresetAvailableModelIds } = await import('../daemon/cc-presets.js');
       const preset = await getPreset(opts.ccPreset);
       if (preset) {
@@ -4650,9 +5950,17 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
         if (models.length > 0) availableCodexModels = models;
       }
     }
+    const existingCodexSession = getSession(name);
+    const existingForMerge = existingCodexSession
+      ? {
+          ...existingCodexSession,
+          ccPreset: opts.ccPreset ?? null,
+          ...(!opts.ccPreset && existingCodexSession.ccPreset ? { codexAvailableModels: undefined } : {}),
+        }
+      : undefined;
     const rawDisplay = mergeCodexDisplayMetadata(
       await getCodexRuntimeConfig({ probe: false }).catch(() => ({})),
-      getSession(name),
+      existingForMerge,
     );
     familyDisplay = {
       ...rawDisplay,
@@ -4665,6 +5973,9 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
   if (!skipStore) {
     const existing = getSession(name);
     const summarySyncFingerprints = getSummarySyncFingerprints(name);
+    const storedProcessModel = (agentType === 'claude-code' || agentType === 'codex')
+      ? ((opts.ccPreset || opts.requestedModel) ? (launchPresetState.resolvedModel ?? opts.requestedModel ?? null) : null)
+      : (opts.requestedModel ?? null);
     const record: SessionRecord = {
       name,
       sessionInstanceId: resourceSessionInstanceId,
@@ -4685,23 +5996,33 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       ...(codexSessionId ? { codexSessionId } : {}),
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
       ...(opts.ccPreset ? { ccPreset: opts.ccPreset } : {}),
-      ...(opts.requestedModel ? {
-        requestedModel: opts.requestedModel,
-        activeModel: opts.requestedModel,
-        modelDisplay: opts.requestedModel,
+      ...(storedProcessModel ? {
+        requestedModel: storedProcessModel,
+        activeModel: storedProcessModel,
+        modelDisplay: storedProcessModel,
       } : {}),
       ...(label ? { label } : {}),
       ...(opts.description ? { description: opts.description } : {}),
-      ...(opts.identityPrompt ? { appliedIdentityHash: identityPromptHash(opts.identityPrompt) } : {}),
+      ...(!isShellLikeAgentType(agentType) ? (() => {
+        const baseline = baselineExplicitIdentity(opts.identityPrompt, { name, projectName, contextNamespace: storedBeforeLaunch?.contextNamespace });
+        return baseline ? { appliedIdentityHash: identityPromptHash(baseline) } : {};
+      })() : {}),
+      ...(opts.shellBin && isShellLikeAgentType(agentType) ? { shellBin: opts.shellBin } : {}),
       ...(opts.parentSession ? { parentSession: opts.parentSession } : {}),
       ...(opts.userCreated ? { userCreated: true } : {}),
       ...(existing?.crossVendorHandoff ? {
         crossVendorHandoff: stripPendingCrossVendorHandoff(
           (getSession(name) ?? existing)?.crossVendorHandoff,
-          fresh,
+          fresh || isShellLikeAgentType(agentType),
         ),
       } : {}),
       ...(summarySyncFingerprints.length > 0 ? { summarySyncFingerprints } : {}),
+      ...(opts.transportConfig ?? existing?.transportConfig
+        ? { transportConfig: opts.transportConfig ?? existing?.transportConfig }
+        : {}),
+      ...(opts.transportConfigVersion ?? existing?.transportConfigVersion !== undefined
+        ? { transportConfigVersion: opts.transportConfigVersion ?? existing?.transportConfigVersion }
+        : {}),
       ...(familyDisplay ?? {}),
       ...(launchedNativeAgentFence ? { nativeAgentLaunchFence: launchedNativeAgentFence } : {}),
     };
@@ -4727,12 +6048,16 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
         ...(opencodeSessionId ? { opencodeSessionId } : {}),
         ...(opts.qwenModel ? { qwenModel: opts.qwenModel } : {}),
         ...(opts.description ? { description: opts.description } : {}),
-        ...(opts.identityPrompt ? { appliedIdentityHash: identityPromptHash(opts.identityPrompt) } : {}),
+        ...(!isShellLikeAgentType(agentType) ? (() => {
+          const baseline = baselineExplicitIdentity(opts.identityPrompt, { name, projectName, contextNamespace: existing.contextNamespace });
+          return baseline ? { appliedIdentityHash: identityPromptHash(baseline) } : {};
+        })() : {}),
+        ...(opts.shellBin && isShellLikeAgentType(agentType) ? { shellBin: opts.shellBin } : {}),
         ...(opts.parentSession ? { parentSession: opts.parentSession } : {}),
         ...(opts.userCreated ? { userCreated: true } : {}),
         ...(opts.ccPreset ? { ccPreset: opts.ccPreset } : {}),
         ...(existing.crossVendorHandoff ? {
-          crossVendorHandoff: stripPendingCrossVendorHandoff(existing.crossVendorHandoff, fresh),
+          crossVendorHandoff: stripPendingCrossVendorHandoff(existing.crossVendorHandoff, fresh || isShellLikeAgentType(agentType)),
         } : {}),
         ...(launchedNativeAgentFence ? { nativeAgentLaunchFence: launchedNativeAgentFence } : {}),
         updatedAt: Date.now(),
@@ -4765,6 +6090,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
             (key) => sendKey(name, key),
           ).catch((e) => logger.warn({ err: e, session: name }, 'postLaunch failed'));
         }
+        if (isShellLikeAgentType(agentType)) return;
         if (pendingHandoffOnRestart) {
           try {
             const { prepareProcessSessionPrivateWriter, runWithProcessSessionSendLock } = await import('../daemon/command-handler.js');
@@ -4772,6 +6098,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
             await runWithProcessSessionSendLock(name, async () => {
               const current = getSession(name);
               if (!current?.crossVendorHandoff?.pending
+                || isShellLikeAgentType(current.agentType)
                 || current.crossVendorHandoff.pending.cutoff.epoch !== pendingHandoffOnRestart.cutoff.epoch
                 || current.crossVendorHandoff.pending.cutoff.seq !== pendingHandoffOnRestart.cutoff.seq) return;
               const writePrivate = await prepareProcessSessionPrivateWriter(name);
@@ -4792,20 +6119,30 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
             incrementCounter('handoff.injection_failed', { runtime: RUNTIME_TYPES.PROCESS, source: 'restart' });
           }
         }
-        if (agentType === 'shell' || agentType === 'script') return;
         if (fresh) {
           retireRestartContinuation(name);
         }
         // The same session reference as a restore uses: its PROJECT-scope identity is keyed by the context namespace's project id
         // when the session has one, so leaving it out would look up the project NAME and miss that profile.
-        const launchIdentity = opts.identityPrompt ?? await resolveEffectiveIdentityPrompt({ name, projectName, contextNamespace: storedBeforeLaunch?.contextNamespace });
-        const initialContext = [opts.description, launchIdentity].filter(Boolean).join('\n\n');
-        if (initialContext) {
-          try {
-            await sendKeys(name, `[Context — absorb silently, do not respond to this message]\n${initialContext}`);
-          } catch (error) {
-            logger.warn({ err: error, session: name }, 'Initial session identity injection failed');
-          }
+        const launchIdentityRef: IdentitySessionRef = {
+          name,
+          projectName,
+          contextNamespace: storedBeforeLaunch?.contextNamespace,
+          sessionInstanceId: resourceSessionInstanceId,
+          runtimeEpoch: resourceRuntimeEpoch,
+          state: 'idle',
+        };
+        const launchResolved = await resolveIdentityWithGuard(launchIdentityRef, opts.identityPrompt);
+        try {
+          await deliverProcessInitialContext({
+            sessionName: name,
+            expectedInstanceId: resourceSessionInstanceId,
+            expectedRuntimeEpoch: resourceRuntimeEpoch,
+            description: opts.description,
+            resolvedIdentity: launchResolved,
+          });
+        } catch (error) {
+          logger.warn({ err: error, session: name }, 'Initial session identity injection failed');
         }
         if (!fresh && opts.onPostLaunchReady) {
           try {

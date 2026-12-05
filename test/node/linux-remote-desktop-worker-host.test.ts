@@ -550,8 +550,8 @@ describe('resolveWorkerDisplayEnv', () => {
         'Description=IM.codes desktop session',
         '[Service]',
         'Type=simple',
-        'User=k',
-        'Group=k',
+        'User=dev',
+        'Group=dev',
         'RuntimeDirectory=imcodes-desktop',
         'RuntimeDirectoryMode=0700',
         'ExecStart=/usr/local/lib/imcodes/imcodes-desktop-session.sh',
@@ -561,7 +561,7 @@ describe('resolveWorkerDisplayEnv', () => {
       passwdPath,
       [
         'root:x:0:0:root:/root:/bin/bash',
-        'k:x:1000:1000:k:/home/k:/bin/bash',
+        'dev:x:1000:1000:dev:/home/dev:/bin/bash',
         'other:x:1002:1002:other:/home/other:/bin/bash',
       ].join('\n'),
     );
@@ -599,7 +599,7 @@ describe('resolveWorkerDisplayEnv', () => {
       IMCODES_RD_AUDIO_SOCKET: managedSocket,
       IMCODES_RD_AUDIO_UID: '1000',
       IMCODES_RD_AUDIO_GID: '1000',
-      IMCODES_RD_AUDIO_HOME: '/home/k',
+      IMCODES_RD_AUDIO_HOME: '/home/dev',
     });
 
     // Respects explicit operator config without overwriting

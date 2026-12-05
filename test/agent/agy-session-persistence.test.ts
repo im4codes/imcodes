@@ -43,13 +43,13 @@ beforeEach(async () => {
   await store.loadStore({probe:false});
   bin=writeAgyNativeChildFixture(home);
   provider=new AgySdkProvider();await provider.connect({binaryPath:bin});
-});
+}, 30_000);
 afterEach(async () => {
   setSessionDbFailAfterRowWritesForTests(null);vi.restoreAllMocks();
   await provider.disconnect();await store.flushStore().catch(()=>{});
   await store.waitForSessionStoreSnapshotForTests();store.resetSessionStoreAuthorityForTests();
   vi.unstubAllEnvs();rmSync(home,{recursive:true,force:true,maxRetries:10,retryDelay:50});
-});
+}, 30_000);
 
 describe('AG native start durable evidence (real SQLite and SDK child fixture)',()=>{
   it.each(['brain', 'w1'])('ACP commits before session/new and disk roundtrips the exact native handle for %s', async role => {

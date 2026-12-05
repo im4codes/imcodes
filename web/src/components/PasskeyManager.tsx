@@ -1,8 +1,14 @@
-import { useState, useEffect } from 'preact/hooks';
+import { useState, useEffect, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { startRegistration } from '@simplewebauthn/browser';
 import { listPasskeys, deletePasskey, passkeyRegisterBegin, passkeyRegisterComplete } from '../api.js';
 import type { PasskeyCredential } from '../api.js';
+import {
+  PASSKEY_SLOW_PROMPT_MS,
+  cancelWebAuthnCeremony,
+  checkBrowserWebAuthnSupport,
+  classifyPasskeyError,
+} from '../passkey-errors.js';
 
 export function PasskeyManager() {
   const { t } = useTranslation();
@@ -11,7 +17,38 @@ export function PasskeyManager() {
   const [adding, setAdding] = useState(false);
   const [deviceName, setDeviceName] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [slowNotice, setSlowNotice] = useState<string | null>(null);
+  const [promptPending, setPromptPending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const slowTimerOwnerIdRef = useRef<number | null>(null);
+  const activeCeremonyIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  const clearSlowWatchdog = (clearNotice = true, ownerId?: number) => {
+    if (ownerId !== undefined && slowTimerOwnerIdRef.current !== ownerId) {
+      return;
+    }
+    slowTimerOwnerIdRef.current = null;
+    if (slowTimerRef.current !== null) {
+      clearTimeout(slowTimerRef.current);
+      slowTimerRef.current = null;
+    }
+    if (clearNotice && mountedRef.current) setSlowNotice(null);
+  };
+
+  const cancelPendingAdd = (unmounting = false) => {
+    activeCeremonyIdRef.current += 1;
+    if (!unmounting && mountedRef.current) {
+      setPromptPending(false);
+      setAdding(false);
+      setError(null);
+      clearSlowWatchdog(true);
+    } else {
+      clearSlowWatchdog(false);
+    }
+    cancelWebAuthnCeremony();
+  };
 
   const load = async () => {
     try {
@@ -24,25 +61,53 @@ export function PasskeyManager() {
     }
   };
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+    return () => {
+      mountedRef.current = false;
+      cancelPendingAdd(true);
+    };
+  }, []);
 
   const handleAdd = async () => {
+    const supportError = checkBrowserWebAuthnSupport();
+    if (supportError) {
+      setError(t(supportError));
+      return;
+    }
+    const ceremonyId = ++activeCeremonyIdRef.current;
+    const isActive = () => mountedRef.current && activeCeremonyIdRef.current === ceremonyId;
     setAdding(true);
     setError(null);
+    clearSlowWatchdog(true);
     try {
       const beginRes = await passkeyRegisterBegin();
       const { challengeId, ...options } = beginRes;
+      if (!isActive()) return;
+      setPromptPending(true);
+      slowTimerOwnerIdRef.current = ceremonyId;
+      slowTimerRef.current = setTimeout(() => {
+        if (slowTimerOwnerIdRef.current !== ceremonyId) return;
+        slowTimerRef.current = null;
+        if (isActive()) setSlowNotice(t('login.passkey_slow_prompt'));
+      }, PASSKEY_SLOW_PROMPT_MS);
       const regResponse = await startRegistration(options as never);
+      if (!isActive()) return;
+      clearSlowWatchdog(true, ceremonyId);
+      setPromptPending(false);
       await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
+      if (!isActive()) return;
       setDeviceName('');
       await load();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes('cancelled') && !msg.includes('NotAllowedError')) {
-        setError(t('passkey.add_error'));
-      }
+      if (!isActive()) return;
+      setError(t(classifyPasskeyError(err, 'passkey.add_error')));
     } finally {
-      setAdding(false);
+      if (isActive()) {
+        clearSlowWatchdog(true, ceremonyId);
+        setPromptPending(false);
+        setAdding(false);
+      }
     }
   };
 
@@ -70,6 +135,22 @@ export function PasskeyManager() {
 
       {error && (
         <div class="dashboard-error">{error}</div>
+      )}
+      {slowNotice && (
+        <div role="status" class="dashboard-muted" style={{ color: '#fbbf24', marginBottom: 10 }}>
+          <span>{slowNotice}</span>
+          {promptPending && (
+            <button
+              type="button"
+              class="btn btn-ghost"
+              data-testid="passkey-manager-cancel-pending"
+              style={{ marginLeft: 8, padding: '2px 8px', fontSize: 12, textDecoration: 'underline' }}
+              onClick={() => cancelPendingAdd(false)}
+            >
+              {t('common.cancel')}
+            </button>
+          )}
+        </div>
       )}
 
       {loading ? (

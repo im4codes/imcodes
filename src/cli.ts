@@ -61,11 +61,11 @@ process.on('warning', (warning) => {
 });
 
 import { sendCommandText, validateSendCommandRequest } from '../shared/send-command-mode.js';
-import { Command } from 'commander';
+import { Argument, Command } from 'commander';
 // These modules are imported lazily to avoid eager tmux backend detection on Windows.
 // Commands like `bind` don't need tmux/conpty and shouldn't crash when node-pty is missing.
 // Use dynamic import() at point of use instead of top-level imports.
-import { bindFlow } from './bind/bind-flow.js';
+import { bindFlow, loadCredentials } from './bind/bind-flow.js';
 import logger from './util/logger.js';
 import { execFileSync, execSync } from 'child_process';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'os';
@@ -97,6 +97,7 @@ import {
 
 import { PROJECT_ROOT } from './util/project-root.js';
 import { asReleaseChannel, getReleaseChannel } from '../shared/imcodes-version.js';
+import { DAEMON_UPGRADE_TARGET_LATEST } from '../shared/daemon-upgrade.js';
 import { INSTALLER_CONFIG_BASENAME, normalizeRegistryBase } from '../shared/installer-contract.js';
 import { daemonProcessAppearsRunning, isRecordedProcessIdentityCurrent, readInstanceLockMetadata } from './daemon/instance-lock.js';
 import { markNonDaemonProcess } from './daemon/process-role.js';
@@ -758,20 +759,19 @@ program
     // Try hook server IPC first (preferred — daemon handles target resolution, queuing, etc.)
     const hookPort = await resolveLiveHookPort();
     if (hookPort) {
+      const detectedFrom = await detectSenderSession().catch(() => '');
+      const from = detectedFrom || IMCODES_EXTERNAL_CLI_SENDER;
+
+      if (opts.reply && !detectedFrom) {
+        console.error('Error: --reply requires a managed sender session. Set IMCODES_SESSION to the session that should receive the reply, or omit --reply.');
+        process.exit(1);
+      }
+
+      let res: Record<string, unknown> | null = null;
       try {
-        const detectedFrom = await detectSenderSession().catch(() => '');
-        const from = detectedFrom || IMCODES_EXTERNAL_CLI_SENDER;
-
-        if (opts.reply) {
-          if (!detectedFrom) {
-            console.error('Error: --reply requires a managed sender session. Set IMCODES_SESSION to the session that should receive the reply, or omit --reply.');
-            process.exit(1);
-          }
-        }
-
         if (opts.all) {
           // Broadcast mode
-          const res = await postToHookServer(hookPort, sendPath, {
+          res = await postToHookServer(hookPort, sendPath, {
             from,
             to: '*',
             message,
@@ -779,13 +779,9 @@ program
             ...(opts.reply ? { reply: true } : {}),
             depth: 0,
           });
-          printSendResult(res);
-          return;
-        }
-
-        if (opts.type) {
+        } else if (opts.type) {
           // Target by agent type
-          const res = await postToHookServer(hookPort, sendPath, {
+          res = await postToHookServer(hookPort, sendPath, {
             from,
             to: opts.type,
             message,
@@ -793,24 +789,24 @@ program
             ...(opts.reply ? { reply: true } : {}),
             depth: 0,
           });
-          printSendResult(res);
-          return;
+        } else {
+          // Standard target (label or session name)
+          res = await postToHookServer(hookPort, sendPath, {
+            from,
+            to: resolvedTarget!,
+            message,
+            ...(files ? { files } : {}),
+            ...(opts.reply ? { reply: true } : {}),
+            depth: 0,
+          });
         }
-
-        // Standard target (label or session name)
-        const res = await postToHookServer(hookPort, sendPath, {
-          from,
-          to: resolvedTarget!,
-          message,
-          ...(files ? { files } : {}),
-          ...(opts.reply ? { reply: true } : {}),
-          depth: 0,
-        });
-        printSendResult(res);
-        return;
       } catch (err) {
         // Hook server unavailable — fall back to direct tmux send
         logger.debug({ err }, 'Hook server unavailable, falling back to direct send');
+      }
+      if (res) {
+        printSendResult(res);
+        return;
       }
     }
 
@@ -868,6 +864,26 @@ program
   .option('--force', 'Re-bind even if already bound (replaces existing server entry)')
   .action(async (url: string, deviceName?: string, opts?: { force?: boolean }) => {
     await bindFlow(url, deviceName, { force: opts?.force });
+  });
+
+program
+  .command('port-forward')
+  .description('Manage relay-independent Ed25519 identity & trusted peers for MCP P2P port forwarding')
+  .argument('[args...]', 'Subcommand: identity | trust add <peerServerId> <publicKey> | trust remove <peerServerId> | trust list')
+  .option('--json', 'Output JSON')
+  .allowUnknownOption(false)
+  .action(async (args: string[] = [], opts?: { json?: boolean }) => {
+    const { runPortForwardCliCommand } = await import('./daemon/port-forward-trust-cli.js');
+    const cliArgs = opts?.json ? [...args, '--json'] : args;
+    const stateDir = imcodesStateDir();
+    const code = await runPortForwardCliCommand(cliArgs, {
+      role: 'full',
+      stateDir,
+      credentialPath: join(stateDir, 'server.json'),
+      stdout: (text) => { process.stdout.write(text); },
+      stderr: (text) => { process.stderr.write(text); },
+    });
+    if (code !== 0) process.exit(code);
   });
 
 program
@@ -981,43 +997,57 @@ program
 
 program
   .command('upgrade')
-  .description('Upgrade imcodes and restart daemon (auto-detects dev vs stable channel)')
+  .description('Upgrade imcodes and restart the daemon (defaults to the bound server version for packaged installs)')
   // Positional version, NOT a `--version` flag: commander reserves `--version`
   // for the program-level `.version()` (top of file), so a subcommand
   // `--version <ver>` is shadowed — `imcodes upgrade --version X` just prints
   // the running version and exits without upgrading. A positional argument
   // sidesteps that entirely. Accepts a full version or a dist-tag (latest|dev).
   .argument('[version]', 'Version or dist-tag to install (e.g. 2026.5.2477-dev.2586, latest, dev); overrides --channel')
-  .option('--channel <channel>', 'Release channel: latest (stable) | dev — defaults to the channel this build is on')
+  .option('--channel <channel>', 'Override the target with latest (stable) or dev. Unbound installs default to their current channel.')
   .action(async (versionArg: string | undefined, opts: { channel?: string }) => {
     const platform = process.platform;
+    const {
+      inspectDaemonRuntimeMode,
+      resolveLegacyNpmCliFallback,
+      upgradeBundledDaemonRuntime,
+    } = await import('./daemon/daemon-runtime-upgrade.js');
+    const { isPathInsideGitCheckout } = await import('./node/desktop-installer-probe.js');
+    const runtimeMode = inspectDaemonRuntimeMode({ entryScriptPath: process.argv[1] });
+    const selfPath = realpathSync(process.argv[1]);
+    const isGlobal = selfPath.includes('node_modules');
+    const isPackaged = runtimeMode.mode === 'bundled' || (runtimeMode.mode !== 'dev_exempt' && isGlobal);
 
-    // ── Resolve target package spec + channel ──────────────────────────────
-    // Stable builds are clean MAJOR.MINOR.PATCH (npm dist-tag `latest`); dev
-    // builds carry a `-dev.N` prerelease (dist-tag `dev`). Default to whichever
-    // channel THIS build is on, so `imcodes upgrade` keeps a dev box on dev and
-    // a stable box on stable unless explicitly told otherwise.
     let pkgTag: string;
     let channelLabel: string;
     if (versionArg) {
       pkgTag = versionArg;
       channelLabel = `pinned ${versionArg}`;
-    } else {
-      let channel = getReleaseChannel(version);
-      if (opts.channel) {
-        const requested = asReleaseChannel(opts.channel.toLowerCase());
-        if (!requested) {
-          console.error(`Invalid --channel '${opts.channel}' (use: latest | dev)`);
-          process.exit(1);
-        }
-        channel = requested;
-        channelLabel = `${channel} channel (requested)`;
-      } else {
-        channelLabel = `${channel} channel (auto-detected from v${version})`;
+    } else if (opts.channel) {
+      const channel = asReleaseChannel(opts.channel.toLowerCase());
+      if (!channel) {
+        console.error(`Invalid --channel '${opts.channel}' (use: latest | dev)`);
+        process.exit(1);
       }
       pkgTag = channel;
+      channelLabel = `${channel} channel (requested)`;
+    } else {
+      const credentials = isPackaged ? await loadCredentials() : null;
+      if (credentials) {
+        const { resolveBoundServerUpgradeVersion } = await import('./cli/upgrade-server-version.js');
+        pkgTag = await resolveBoundServerUpgradeVersion(credentials.workerUrl, version).catch((error: Error) => {
+          console.error(error.message);
+          process.exit(1);
+        });
+        channelLabel = 'bound server version';
+      } else {
+        pkgTag = getReleaseChannel(version);
+        channelLabel = `${pkgTag} channel (auto-detected from v${version})`;
+      }
     }
     const pkg = `imcodes@${pkgTag}`;
+    // Dist-tags follow their channel. A concrete version stays pinned through R2 and npm fallback.
+    const targetVersion = /^\d/.test(pkgTag) ? pkgTag : DAEMON_UPGRADE_TARGET_LATEST;
 
     // Resolve the npm registry the installer recorded for this machine
     // (~/.imcodes/install.json), so a manual upgrade in a restricted-network
@@ -1028,24 +1058,14 @@ program
       registry = normalizeRegistryBase((JSON.parse(raw) as { npmRegistry?: unknown }).npmRegistry);
     } catch { /* no install.json — use npm's ambient/default registry */ }
 
-    // Detect package manager / runtime mode: bundled daemon-runtime, npm global, or git clone
-    const {
-      inspectDaemonRuntimeMode,
-      resolveLegacyNpmCliFallback,
-      upgradeBundledDaemonRuntime,
-    } = await import('./daemon/daemon-runtime-upgrade.js');
-    const { isPathInsideGitCheckout } = await import('./node/desktop-installer-probe.js');
-    const runtimeMode = inspectDaemonRuntimeMode({ entryScriptPath: process.argv[1] });
-    const selfPath = realpathSync(process.argv[1]);
-    const isGlobal = selfPath.includes('node_modules');
     let fallbackNodeBin: string | undefined;
     let fallbackPrefixDir: string | undefined;
 
     if (runtimeMode.mode === 'bundled') {
-      console.log(`Checking bundled daemon-runtime upgrade (target: ${/^\d/.test(pkgTag) ? pkgTag : 'latest'})...`);
+      console.log(`Checking bundled daemon-runtime upgrade (target: ${targetVersion})...`);
       const res = await upgradeBundledDaemonRuntime({
         currentVersion: version,
-        targetVersion: /^\d/.test(pkgTag) ? pkgTag : 'latest',
+        targetVersion,
         entryScriptPath: process.argv[1],
         allowLegacyCliFallback: true,
         detachedHandoff: true,
@@ -1109,8 +1129,7 @@ program
       const { runDetachedPosixUpgrade } = await import('./cli/upgrade-detached.js');
       const code = await runDetachedPosixUpgrade({
         pkgSpec: pkg,
-        // A dist-tag (latest|dev) resolves to whatever it points at; only a concrete version is pinned.
-        targetVer: /^\d/.test(pkgTag) ? pkgTag : 'latest',
+        targetVer: targetVersion,
         registry,
         currentVer: version,
         platform,
@@ -1128,7 +1147,7 @@ program
       const { runDetachedWindowsUpgrade } = await import('./cli/upgrade-detached.js');
       process.exit(await runDetachedWindowsUpgrade({
         pkgSpec: pkg,
-        targetVer: /^\d/.test(pkgTag) ? pkgTag : 'latest',
+        targetVer: targetVersion,
         registry,
         currentVer: version,
         ...(r2ChannelHint ? { channel: r2ChannelHint } : {}),
@@ -1359,20 +1378,27 @@ program
   .command('repair-watchdog')
   .alias('r')
   .description('Regenerate Windows daemon watchdog files and (re)start the watchdog (alias: r)')
+  .option('--preserve-registration', 'Preserve an existing watchdog registration during upgrade')
   .action(async () => {
     if (process.platform !== 'win32') {
       console.log('This command is only needed on Windows.');
       return;
     }
     const { regenerateAllArtifacts } = await import('./util/windows-launch-artifacts.js');
-    await regenerateAllArtifacts();
+    const result = await regenerateAllArtifacts();
+    if (!result.launchMode) {
+      console.error(`Watchdog registration was not repaired (${result.registration}). Existing startup policy was preserved.`);
+      process.exitCode = 1;
+      return;
+    }
     // Use the single reusable ensureDaemonRunning() that handles every
     // edge case (orphan daemons, crash-loop watchdogs, stale PID files).
     const { ensureDaemonRunning } = await import('./util/windows-daemon.js');
-    if (ensureDaemonRunning(process.pid)) {
+    if (ensureDaemonRunning(process.pid, result.launchMode)) {
       console.log('Watchdog files regenerated and daemon restarted.');
     } else {
-      console.log('Watchdog files regenerated. Daemon will start on next login (Startup shortcut).');
+      console.error(`Watchdog registration status: ${result.registration}. Daemon restart could not be confirmed.`);
+      process.exitCode = 1;
     }
   });
 
@@ -1492,6 +1518,59 @@ memoryCmd
       console.log(`Recent summaries:   ${stats.recentSummaryCount}`);
       console.log(`Durable candidates: ${stats.durableCandidateCount}`);
       console.log(`Projects:           ${stats.projectCount}`);
+    }
+  });
+
+const configCmd = program
+  .command('config')
+  .description('Inspect or update local ~/.imcodes/config.yaml settings');
+
+configCmd
+  .command('auto-upgrade')
+  .addArgument(new Argument('[mode]', 'Auto-upgrade mode: on, off, or status').choices(['on', 'off', 'status']))
+  .allowExcessArguments(false)
+  .description('Turn daemon automatic upgrades on or off, or inspect current status (respects IMCODES_DISABLE_AUTO_UPGRADE)')
+  .option('--json', 'Output structured status as JSON')
+  .addHelpText('after', `
+Examples:
+  imcodes config auto-upgrade status   Show effective status and config.yaml value
+  imcodes config auto-upgrade off      Disable automatic daemon upgrades in config.yaml
+  imcodes config auto-upgrade on       Enable automatic daemon upgrades in config.yaml
+
+Note:
+  Changes take effect for automatic upgrades without restarting a running daemon.
+  Manual upgrades remain available even when automatic upgrades are off.
+  IMCODES_DISABLE_AUTO_UPGRADE=1 or true in the environment overrides config.yaml to off.`)
+  .action(async (mode: 'on' | 'off' | 'status' | undefined, opts: { json?: boolean }) => {
+    const { getDaemonAutoUpgradeStatus, setDaemonAutoUpgrade } = await import('./config.js');
+    const resolvedMode = mode ?? 'status';
+    const status = resolvedMode === 'on'
+      ? setDaemonAutoUpgrade(true)
+      : resolvedMode === 'off'
+        ? setDaemonAutoUpgrade(false)
+        : getDaemonAutoUpgradeStatus();
+
+    if (opts.json) {
+      console.log(JSON.stringify(status));
+      return;
+    }
+
+    const effectiveLabel = status.enabled ? 'on' : 'off';
+    const configLabel = status.configured ? 'true' : 'false';
+    if (resolvedMode === 'status') {
+      console.log(`Auto-upgrade: ${effectiveLabel}`);
+      console.log(`Config:       ${status.configPath} (daemon.autoUpgrade: ${configLabel})`);
+      if (status.disabledByEnv) {
+        console.log('Warning:      overridden to off by IMCODES_DISABLE_AUTO_UPGRADE environment variable.');
+      }
+      return;
+    }
+
+    console.log(`Updated ${status.configPath}: daemon.autoUpgrade = ${configLabel} (effective: ${effectiveLabel}).`);
+    if (status.disabledByEnv) {
+      console.log('Warning: automatic upgrades remain off because IMCODES_DISABLE_AUTO_UPGRADE is set.');
+    } else if (resolvedMode === 'on') {
+      console.log('Running daemons pick up this change automatically without restarting.');
     }
   });
 

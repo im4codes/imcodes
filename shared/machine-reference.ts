@@ -239,3 +239,63 @@ export function deriveDisplayName(hostname: string, os: string): string {
   const combined = o ? `${h} (${o})` : h;
   return combined.slice(0, MACHINE_DISPLAY_NAME_MAX);
 }
+
+/** Out-of-band selected target controlled node carried on `session.send`. */
+export interface SendTargetMachine {
+  nodeId: string;
+  displayName?: string;
+}
+
+/**
+ * Sanitize a target machine's display name for placement inside an XML
+ * attribute on a single line (strips control/bidi characters, newlines, quotes,
+ * and angle brackets).
+ */
+export function sanitizeTargetMachineDisplayName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = nfc(raw)
+    .replace(CONTROL_BIDI_GLOBAL_RE, '')
+    .replace(/[<>"\r\n]/g, '')
+    .trim();
+  if (!cleaned) return undefined;
+  return [...cleaned].slice(0, MACHINE_DISPLAY_NAME_MAX).join('');
+}
+
+const TARGET_MACHINE_PREAMBLE_RE = /<imcodes-target-machine\b[^>]*\bnodeId="([1-9][0-9]{9})"[^>]*>[\s\S]*?<\/imcodes-target-machine>/g;
+const TARGET_MACHINE_SINGLE_RE = /<imcodes-target-machine\b[^>]*\bnodeId="([1-9][0-9]{9})"[^>]*>[\s\S]*?<\/imcodes-target-machine>/;
+
+/** Extract the canonical 10-digit nodeId from a rendered target-machine preamble, if present. */
+export function extractTargetMachineNodeIdFromPreamble(preamble: string | undefined | null): string | undefined {
+  if (typeof preamble !== 'string' || !preamble) return undefined;
+  const match = TARGET_MACHINE_SINGLE_RE.exec(preamble);
+  return match?.[1] && isControlledNodeId(match[1]) ? match[1] : undefined;
+}
+
+/** Extract only the `<imcodes-target-machine ...>` XML element from a composite preamble, if present. */
+export function extractTargetMachinePreamble(preamble: string | undefined | null): string | undefined {
+  if (typeof preamble !== 'string' || !preamble) return undefined;
+  const match = TARGET_MACHINE_SINGLE_RE.exec(preamble);
+  if (!match?.[0] || !match[1] || !isControlledNodeId(match[1])) return undefined;
+  return match[0].trim();
+}
+
+/** Remove any `<imcodes-target-machine>` blocks from a preamble (used when keeping control commands raw). */
+export function stripTargetMachinePreambles(preamble: string | undefined | null): string {
+  if (typeof preamble !== 'string' || !preamble) return '';
+  return preamble.replace(TARGET_MACHINE_PREAMBLE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Build the concise per-turn `<imcodes-target-machine>` agent preamble for a
+ * user-selected controlled node. Returns `undefined` if `raw` does not carry a
+ * valid canonical 10-digit controlled nodeId.
+ */
+export function buildTargetMachinePreamble(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const nodeId = typeof obj.nodeId === 'string' ? obj.nodeId.trim() : '';
+  if (!isControlledNodeId(nodeId)) return undefined;
+  const name = sanitizeTargetMachineDisplayName(obj.displayName);
+  const attrs = name ? `nodeId="${nodeId}" name="${name}"` : `nodeId="${nodeId}"`;
+  return `<imcodes-target-machine ${attrs}>User's selected "this/local computer" (may differ from daemon host). For actions/files/GUI on the user's PC, route via exec_remote/computer_use_call/send_file_to_machine/fetch_file_from_machine with machine="${nodeId}".</imcodes-target-machine>`;
+}

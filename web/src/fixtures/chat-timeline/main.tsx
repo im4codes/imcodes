@@ -73,6 +73,7 @@ import { ChatLocalImagePreview } from '../../components/ChatLocalImagePreview.js
 import { SessionControls } from '../../components/SessionControls.js';
 import { ChatView, __buildViewItemsForTests } from '../../components/ChatView.js';
 import { WsClient, type TimelineEvent } from '../../ws-client.js';
+import { markTimelineHistoryReset, markTimelineTailUpdate } from '../../timeline/timeline-history-meta.js';
 import { bindTaskPairDecisions, receiveTaskPairDecision } from '../../task-pair-decisions.js';
 import type { TaskPairDecisionRecord } from '@shared/task-pair-decision.js';
 import { ingestSessionRepoContext } from '../../session-repo-context-store.js';
@@ -166,7 +167,8 @@ export interface ChatTimelineHarnessApi {
 }
 
 const query = readQuery();
-const { events: initialEvents, label: fixtureLabel } = resolveEvents(query);
+const { events: resolvedInitialEvents, label: fixtureLabel } = resolveEvents(query);
+const initialEvents = markTimelineHistoryReset(resolvedInitialEvents);
 const windowCount = query.get('windows') === '4' ? 4 : 1;
 const fixturePinsEnabled = query.get('pins') === '1';
 /**
@@ -211,7 +213,7 @@ function loadOlderPage(): void {
   publishOlder();
   setTimeout(() => {
     const page = olderPages.shift();
-    if (page) publish([...page, ...currentEvents]);
+    if (page) publish(markTimelineHistoryReset([...page, ...currentEvents]));
     olderLoading = false;
     publishOlder();
   }, olderDelayMs);
@@ -259,14 +261,14 @@ const harness: ChatTimelineHarnessApi = {
   ready: false,
   eventCount: () => currentEvents.length,
   setEvents(events) {
-    publish([...events]);
+    publish(markTimelineHistoryReset([...events]));
   },
   setDecisionRecords(records) { decisionRecords = records; },
   appendEvent(options = {}) {
     const type = options.type ?? 'assistant.text';
     const text = options.text ?? `Harness appended message ${harnessCounter + 1}.`;
     const event = nextEnvelope(type, { text });
-    publish([...currentEvents, event]);
+    publish(markTimelineTailUpdate(currentEvents, [...currentEvents, event], currentEvents.length));
     return event.eventId;
   },
   appendStreamingChunk(chunk = ' more streamed output') {
@@ -276,7 +278,7 @@ const harness: ChatTimelineHarnessApi = {
       // one. Every later chunk grows THIS event under its own id, which is the
       // identity-stable trailing stream the benchmark is defined against.
       const event = nextEnvelope('assistant.text', { text: chunk, streaming: true });
-      publish([...currentEvents, event]);
+      publish(markTimelineTailUpdate(currentEvents, [...currentEvents, event], currentEvents.length));
       return { eventId: event.eventId, length: chunk.length };
     }
     const existing = currentEvents[index]!;
@@ -286,7 +288,7 @@ const harness: ChatTimelineHarnessApi = {
     const grown: TimelineEvent = { ...existing, payload: { ...existing.payload, text, streaming: true } };
     const next = [...currentEvents];
     next[index] = grown;
-    publish(next);
+    publish(markTimelineTailUpdate(currentEvents, next, index));
     return { eventId: grown.eventId, length: text.length };
   },
   olderPagesRemaining: () => olderPages.length,
@@ -298,7 +300,7 @@ const harness: ChatTimelineHarnessApi = {
   },
   reset() {
     harnessCounter = 0;
-    publish([...initialEvents]);
+    publish(markTimelineHistoryReset([...initialEvents]));
   },
   measureDerivation(options = {}) {
     const runs = Math.max(1, options.runs ?? 5);

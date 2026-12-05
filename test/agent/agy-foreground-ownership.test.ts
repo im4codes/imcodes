@@ -513,6 +513,121 @@ describe('AG captured native foreground ownership', () => {
     expect(owner.settle(4)).toBeUndefined();
     expect(await owner.output(4)).toBeUndefined();
   });
+  const ask = (step: number, text: string): AgyTranscriptRow => ({
+    ...row(step, 'PLANNER_RESPONSE', text), tool_calls: [{ name: 'ask_question' }],
+  });
+  function settledQuestion(): AgyForegroundOwnership {
+    const owner = new AgyForegroundOwnership(25);
+    owner.beginTurn();
+    owner.register(1, 'first');
+    owner.observe(row(15680, 'USER_INPUT', 'first', 'USER_EXPLICIT'), 100);
+    owner.observe(ask(15681, 'Question one'), 200);
+    // The previous GENERIC remains RUNNING. A prior input row advances the
+    // bridge past it before the preceding RPC settles, as in the live incident.
+    owner.observe(row(15683, 'USER_INPUT', 'prior queued input', 'USER_EXPLICIT'), 300);
+    expect(owner.settle(1)?.content).toBe('Question one');
+    owner.releaseTurn();
+    return owner;
+  }
+  it('cross-turn ask_question absorption attributes multiple hops without a fresh USER_INPUT or GENERIC DONE', async () => {
+    const owner = settledQuestion();
+    owner.beginTurn();
+    owner.register(2, 'answer one', false, 300);
+    expect(owner.settle(2)).toBeUndefined();
+    expect(owner.observe(ask(15681, 'Question one'), 400)).toBe(false);
+    expect(owner.observe(ask(15684, 'pre-dispatch stale question'), 300)).toBe(false);
+    owner.observe({ ...row(15685, 'PLANNER_RESPONSE', ''), tool_calls: [{ name: 'read_file' }] }, 450);
+    owner.observe(ask(15688, 'Question two'), 500);
+    expect((await owner.output(2))?.content).toBe('Question two');
+    owner.releaseTurn();
+    owner.beginTurn();
+    owner.register(3, 'answer two', false, 500);
+    owner.observe(row(15690, 'PLANNER_RESPONSE', 'Final prose'), 600);
+    expect(owner.settle(3)?.content).toBe('Final prose');
+    expect((await owner.output(3))?.content).toBe('Final prose');
+    owner.releaseTurn();
+    owner.beginTurn();
+    owner.register(4, 'unrelated', false, 600);
+    expect(owner.observe(row(15691, 'PLANNER_RESPONSE', 'unowned'), 700)).toBe(false);
+    expect(await owner.output(4)).toBeUndefined();
+  });
+  it.each(['foreign input', 'peer wakeup'])('cross-turn question fails closed after %s, before or after an intermediate tool row', async (kind) => {
+    for (const afterIntermediate of [false, true]) {
+      const owner = settledQuestion();
+      owner.beginTurn();
+      owner.register(2, 'answer', false, 300);
+      if (afterIntermediate) owner.observe({ ...row(15684, 'PLANNER_RESPONSE', 'working'), tool_calls: [{ name: 'read_file' }] }, 350);
+      owner.observe(kind === 'foreign input'
+        ? row(15685, 'USER_INPUT', 'foreign prompt', 'USER_EXPLICIT')
+        : row(15685, 'SYSTEM_MESSAGE', '[Message] sender=peer content=foreign wakeup'), 400);
+      expect(owner.observe(row(15686, 'PLANNER_RESPONSE', 'foreign output'), 450)).toBe(false);
+      expect(owner.settle(2)).toBeUndefined();
+      expect(await owner.output(2)).toBeUndefined();
+      owner.releaseTurn();
+      owner.beginTurn();
+      owner.register(3, 'next', false, 450);
+      expect(owner.observe(row(15687, 'PLANNER_RESPONSE', 'still foreign'), 500)).toBe(false);
+    }
+  });
+  it.each(['foreign input', 'peer wakeup'])('cross-turn question revokes the anchor on %s before dispatch or at the cursor', async (kind) => {
+    for (const beforeRegister of [false, true]) {
+      const owner = settledQuestion();
+      const boundary = kind === 'foreign input'
+        ? row(15684, 'USER_INPUT', 'foreign prompt', 'USER_EXPLICIT')
+        : row(15684, 'SYSTEM_MESSAGE', '[Message] sender=peer content=foreign wakeup');
+      if (beforeRegister) owner.observe(boundary, 350);
+      owner.beginTurn();
+      owner.register(2, 'answer', false, 350);
+      if (!beforeRegister) owner.observe(boundary, 350);
+      expect(owner.observe(row(15685, 'PLANNER_RESPONSE', 'foreign output'), 400)).toBe(false);
+      expect(await owner.output(2)).toBeUndefined();
+    }
+  });
+  it('cross-turn question adopts after genuine input normally, but cannot reuse an anchor after timeout or clear', async () => {
+    const owner = settledQuestion();
+    owner.beginTurn();
+    owner.register(2, 'independent input', false, 300);
+    owner.observe(row(15684, 'USER_INPUT', 'independent input', 'USER_EXPLICIT'), 350);
+    owner.observe(row(15685, 'SYSTEM_MESSAGE', '[Message] sender=peer content=mid-turn note'), 360);
+    owner.observe(row(15686, 'PLANNER_RESPONSE', 'genuinely owned'), 400);
+    expect((await owner.output(2))?.content).toBe('genuinely owned');
+    for (const clear of [false, true]) {
+      const next = settledQuestion();
+      if (clear) next.clear();
+      next.beginTurn();
+      next.register(2, 'answer', false, 300);
+      expect(await next.output(2)).toBeUndefined();
+      expect(next.observe(row(15684, 'PLANNER_RESPONSE', 'late'), 400)).toBe(false);
+      next.releaseTurn();
+      next.beginTurn();
+      next.register(3, 'next', false, 400);
+      expect(next.observe(row(15685, 'PLANNER_RESPONSE', 'unowned'), 500)).toBe(false);
+    }
+  });
+  it.each(['inode-rotation', 'same-inode-truncation'])('cross-turn question keeps the step fence and cursor across %s', async (kind) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'agy-cross-turn-'));
+    const file = path.join(dir, 'transcript_full.jsonl');
+    const owner = settledQuestion();
+    const bridge = new AgyTranscriptBridge(file, (r, cursor) => owner.observe(r, cursor));
+    const lines = (...rows: AgyTranscriptRow[]) => rows.map(r => JSON.stringify(r)).join('\n') + '\n';
+    try {
+      writeFileSync(file, lines(ask(15681, 'old question'), row(15683, 'GENERIC', 'x'.repeat(10000))));
+      await bridge.start(false);
+      appendFileSync(file, lines(ask(15684, 'pre-dispatch stale question')));
+      owner.beginTurn();
+      owner.register(2, 'answer', false, bridge.currentCursor());
+      await bridge.flush();
+      expect(owner.settle(2)).toBeUndefined();
+      if (kind === 'inode-rotation') renameSync(file, file + '.old');
+      else truncateSync(file, 0);
+      writeFileSync(file, lines(ask(15681, 'old question replay'), row(15685, 'PLANNER_RESPONSE', 'new native answer')));
+      await bridge.flush();
+      expect((await owner.output(2))?.content).toBe('new native answer');
+    } finally {
+      bridge.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('still fails boundedly for absorbed G2 when no terminal native output ever arrives', async () => {
     const owner = new AgyForegroundOwnership(20);
     owner.beginTurn();

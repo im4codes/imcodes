@@ -1,3 +1,4 @@
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import type { ContextNamespace, ProcessedContextClass } from '../../shared/context-types.js';
 import type { MemorySearchResultItem } from './memory-search.js';
 import type { BackendAuthoredContextCredentials } from './backend-authored-context.js';
@@ -44,11 +45,7 @@ export async function fetchBackendStartupMemoryItems(
   const excludeSourceSessionName = options.excludeSourceSessionName?.trim();
   const response = await (options.fetchImpl ?? fetch)(`${cleanBaseUrl(credentials.workerUrl)}/api/shared-context/memory/search`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${credentials.token}`,
-      'X-Server-Id': credentials.serverId,
-    },
+    headers: daemonServerAuthHeaders(credentials, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       query: '',
       scope: namespace.scope,

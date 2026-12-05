@@ -30,6 +30,32 @@ export async function refreshDaemonRemoteDesktop(): Promise<void> {
   await active?.refresh();
 }
 
+/** True when the daemon remote-desktop host has any active or tracked session. */
+export function hasActiveDaemonRemoteDesktopConnections(): boolean {
+  try {
+    return active?.hasActiveConnections() ?? false;
+  } catch {
+    return true;
+  }
+}
+
+/** Synchronously deny new RD PREPARE admissions across final upgrade commit when idle. */
+export function tryAcquireDaemonRemoteDesktopUpgradeCommitFence(): (() => void) | null {
+  if (!active) return () => {};
+  try {
+    const candidate = active as unknown as {
+      hasActiveConnections?: () => boolean;
+      tryAcquireUpgradeCommitFence?: () => (() => void) | null;
+    };
+    if (typeof candidate.tryAcquireUpgradeCommitFence === 'function') {
+      return candidate.tryAcquireUpgradeCommitFence();
+    }
+    return candidate.hasActiveConnections?.() ? null : () => {};
+  } catch {
+    return null;
+  }
+}
+
 /** Returns false when the message is not a remote-desktop message, or no host exists. */
 export async function handleDaemonRemoteDesktopMessage(
   message: Record<string, unknown>,

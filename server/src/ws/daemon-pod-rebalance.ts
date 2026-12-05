@@ -1,0 +1,1393 @@
+import { randomUUID } from 'node:crypto';
+import type { Database } from '../db/client.js';
+import { getPodIdentity } from '../util/pod-identity.js';
+import logger from '../util/logger.js';
+import { WsBridge } from './bridge.js';
+import { abandonAllForTarget } from './machine-exec-registry.js';
+import { abandonAllComputerUseForTarget } from './computer-use-registry.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import { REMOTE_DESKTOP_TERMINAL_REASON, type RemoteDesktopTerminalReason } from '../../../shared/remote-desktop.js';
+
+/** PostgreSQL NOTIFY/LISTEN channel carrying daemon WS rebalance hints across pods. */
+export const DAEMON_REBALANCE_NOTIFY_CHANNEL = 'imcodes_daemon_rebalance';
+
+/** PostgreSQL channel for execution disable and node revocation across pods. */
+export const MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL = 'imcodes_machine_stop_execution';
+const PG_NOTIFY_PAYLOAD_LIMIT = 8_000;
+
+/** PostgreSQL NOTIFY/LISTEN channel carrying shared_context.acl_invalidated broadcasts across pods. */
+export const SHARED_CONTEXT_ACL_NOTIFY_CHANNEL = 'imcodes_shared_context_acl_invalidated';
+
+/** PostgreSQL NOTIFY/LISTEN channel triggering cross-pod shared_context.runtime_config.apply pushes. */
+export const SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL = 'imcodes_shared_context_runtime_config';
+
+/** PostgreSQL NOTIFY/LISTEN channel triggering cross-pod cli_control.policy pushes. */
+export const CLI_CONTROL_POLICY_NOTIFY_CHANNEL = 'imcodes_cli_control_policy';
+
+/** PostgreSQL NOTIFY/LISTEN channel dispatching cross-pod cloud_doc.summary_request without excerpt bloat. */
+export const CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL = 'imcodes_cloud_doc_auto_summary';
+
+/** PostgreSQL NOTIFY/LISTEN channel returning synchronous daemon accept/reject ACKs across pods. */
+export const CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL = 'imcodes_cloud_doc_auto_summary_ack';
+
+const DEFAULT_ACL_POLL_MS = 1_000;
+const DEFAULT_ACL_RECEIVER_LEASE_MS = 300_000;
+const DEFAULT_ACL_RETENTION_MS = 900_000;
+const DB_NOW_MS_SQL = '(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint';
+
+export interface SharedContextAclPodNotification {
+  eventId?: string;
+  originPodId: string;
+  ts: number;
+  payload: Record<string, unknown>;
+  extraUserIds?: string[];
+  extraTeamIds?: string[];
+}
+
+const activeAclConsumersByDb = new WeakMap<object, Set<DaemonPodRebalancer>>();
+
+export function getActiveSharedContextAclReceiverIds(
+  db: object | null | undefined,
+  originPodId?: string,
+): string[] {
+  if (!db) return [];
+  const consumers = activeAclConsumersByDb.get(db);
+  if (!consumers) return [];
+  const out: string[] = [];
+  for (const consumer of consumers) {
+    if (!originPodId || consumer.getPodIdentityValue() === originPodId) {
+      out.push(consumer.getAclReceiverId());
+    }
+  }
+  return out;
+}
+
+export async function wakeActiveSharedContextAclConsumers(
+  db: object | null | undefined,
+  originPodId?: string,
+): Promise<boolean> {
+  if (!db) return false;
+  const consumers = activeAclConsumersByDb.get(db);
+  if (!consumers) return false;
+  const matching: DaemonPodRebalancer[] = [];
+  for (const consumer of consumers) {
+    if (!originPodId || consumer.getPodIdentityValue() === originPodId) {
+      matching.push(consumer);
+    }
+  }
+  if (matching.length === 0) return false;
+  await Promise.all(matching.map((consumer) => consumer.wakeSharedContextAclRecovery()));
+  return true;
+}
+
+function isMissingAclOutboxRelationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === '42P01') return true;
+  const msg = (err as { message?: unknown }).message;
+  return typeof msg === 'string' && /relation ["']?shared_context_acl_(?:receivers|invalidations)["']? does not exist/i.test(msg);
+}
+
+/** RFC 6455 Service Restart — triggers prompt, clean daemon reconnect without credential revocation. */
+export const DAEMON_REBALANCE_WS_CLOSE_CODE = 1012;
+export const DAEMON_REBALANCE_WS_CLOSE_REASON = 'pod_rebalance';
+
+const DEFAULT_MIN_CONNECTION_AGE_MS = 5_000;
+const DEFAULT_PUBLISH_COOLDOWN_MS = 15_000;
+const DEFAULT_KICK_COOLDOWN_MS = 15_000;
+const DEFAULT_MAX_EVENT_AGE_MS = 30_000;
+const DEFAULT_MAX_TRACKED_ENTRIES = 4_096;
+const DEFAULT_PG_CONNECT_TIMEOUT_MS = 5_000;
+const DEFAULT_PG_LISTEN_TIMEOUT_MS = 5_000;
+const RECONNECT_INITIAL_MS = 1_000;
+const RECONNECT_MAX_MS = 30_000;
+
+export interface DaemonRebalanceNotification {
+  serverId: string;
+  requesterPodId: string;
+  ts: number;
+}
+
+interface MachineStopExecutionNotification {
+  originPodId: string;
+  serverIds: string[];
+  revoke: boolean;
+}
+
+export interface RebalanceBridgeTarget {
+  stopAllRemoteDesktop?: (reason: RemoteDesktopTerminalReason) => void;
+  kickDaemon?: () => void;
+  rebalanceDaemonConnection(minConnectionAgeMs?: number, requesterPodId?: string, now?: number): boolean;
+  isFullDaemonConnected?: () => boolean;
+  supportsCloudDocSummaryAck?: () => boolean;
+  sendCloudDocSummaryWithOutcome?: (
+    serializedFrame: string,
+    requestId: string,
+    timeoutMs?: number,
+  ) => Promise<'sent' | 'not_sent' | 'uncertain' | 'queue_full' | 'rejected'>;
+  sendToDaemonLiveWithOutcome?: (message: string, timeoutMs?: number) => Promise<'sent' | 'not_sent' | 'uncertain'>;
+  sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
+  sendToDaemon?: (message: string) => boolean;
+}
+
+export interface RuntimeConfigPushPodNotification {
+  originPodId: string;
+  ts: number;
+  userId: string;
+  serverIds: string[];
+}
+
+export interface CliControlPolicyPodNotification {
+  originPodId: string;
+  ts: number;
+  userId: string;
+  serverId: string;
+}
+
+export interface CloudDocAutoSummaryPodNotification {
+  originPodId: string;
+  ts: number;
+  docId: string;
+  userId: string;
+  contentSha256: string;
+  targetServerIds: string[];
+  attempt?: number;
+  allowManualOverride?: boolean;
+  requireSummaryAck?: boolean;
+  claimToken?: string;
+  requestId?: string;
+  queueTimeoutMs?: number;
+}
+
+export interface CloudDocAutoSummaryPodAck {
+  requestId: string;
+  originPodId: string;
+  ts: number;
+  status: 'accepted' | 'rejected' | 'uncertain';
+  reason?: 'queue_full' | 'unavailable' | 'stale' | 'rejected';
+  serverId?: string;
+}
+
+export type RuntimeConfigPushPodHandler = (
+  db: Database,
+  notification: RuntimeConfigPushPodNotification,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
+) => Promise<void> | void;
+
+export type CliControlPolicyPushPodHandler = (
+  db: Database,
+  notification: CliControlPolicyPodNotification,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
+) => Promise<void> | void;
+
+export type CloudDocAutoSummaryPodHandler = (
+  db: Database,
+  notification: CloudDocAutoSummaryPodNotification,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
+  context?: {
+    rebalancer: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
+    now: () => number;
+  },
+) => Promise<void> | void;
+
+let defaultRuntimeConfigPushHandler: RuntimeConfigPushPodHandler | null = null;
+let defaultCliControlPolicyPushHandler: CliControlPolicyPushPodHandler | null = null;
+let defaultCloudDocAutoSummaryHandler: CloudDocAutoSummaryPodHandler | null = null;
+
+export function setDefaultRuntimeConfigPushHandler(handler: RuntimeConfigPushPodHandler | null): void {
+  defaultRuntimeConfigPushHandler = handler;
+}
+
+export function setDefaultCliControlPolicyPushHandler(handler: CliControlPolicyPushPodHandler | null): void {
+  defaultCliControlPolicyPushHandler = handler;
+}
+
+export function setDefaultCloudDocAutoSummaryHandler(handler: CloudDocAutoSummaryPodHandler | null): void {
+  defaultCloudDocAutoSummaryHandler = handler;
+}
+
+export interface PgListenerClient {
+  connect(): Promise<unknown>;
+  query: (sql: string) => Promise<unknown>;
+  on: (event: string, listener: (...args: any[]) => void) => void;
+  end: () => Promise<unknown>;
+}
+
+export interface DaemonPodRebalancerOptions {
+  podId?: () => string;
+  now?: () => number;
+  minConnectionAgeMs?: number;
+  publishCooldownMs?: number;
+  kickCooldownMs?: number;
+  maxEventAgeMs?: number;
+  maxTrackedEntries?: number;
+  connectTimeoutMs?: number;
+  listenTimeoutMs?: number;
+  aclPollMs?: number;
+  findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
+  pgClientFactory?: (connectionString: string) => PgListenerClient;
+  deliverSharedContextAcl?: (
+    db: Database,
+    payload: Record<string, unknown>,
+    extraUserIds: string[],
+    extraTeamIds: string[],
+  ) => Promise<void> | void;
+  deliverRuntimeConfigPush?: RuntimeConfigPushPodHandler;
+  deliverCliControlPolicyPush?: CliControlPolicyPushPodHandler;
+  deliverCloudDocAutoSummary?: CloudDocAutoSummaryPodHandler;
+}
+
+type QueryableDb = Pick<Database, 'query'>;
+
+function isPostgresUrl(connectionString: string | undefined): connectionString is string {
+  if (!connectionString) return false;
+  const trimmed = connectionString.trim().toLowerCase();
+  return trimmed.startsWith('postgres://') || trimmed.startsWith('postgresql://');
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(label)), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function recordBoundedTimestamp(
+  map: Map<string, number>,
+  key: string,
+  now: number,
+  ttlMs: number,
+  maxEntries: number,
+): void {
+  if (maxEntries <= 0) return;
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    for (const [existingKey, ts] of map) {
+      if (now - ts >= ttlMs) {
+        map.delete(existingKey);
+      }
+      if (map.size < maxEntries) break;
+    }
+    while (map.size >= maxEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, now);
+}
+
+/**
+ * Coordinates cross-pod daemon WebSocket rebalancing via PostgreSQL LISTEN/NOTIFY
+ * when consistent-hash ring drift leaves a daemon pinned on Pod A while browser/HTTP
+ * traffic for that server lands on Pod B.
+ */
+export class DaemonPodRebalancer {
+  readonly aclReceiverId = randomUUID();
+  private readonly getPodId: () => string;
+  private readonly getNow: () => number;
+  private readonly minConnectionAgeMs: number;
+  private readonly publishCooldownMs: number;
+  private readonly kickCooldownMs: number;
+  private readonly maxEventAgeMs: number;
+  private readonly maxTrackedEntries: number;
+  private readonly connectTimeoutMs: number;
+  private readonly listenTimeoutMs: number;
+  private readonly aclPollMs: number;
+  private readonly findBridge: (serverId: string) => RebalanceBridgeTarget | undefined;
+  private readonly pgClientFactory?: (connectionString: string) => PgListenerClient;
+  private readonly deliverSharedContextAcl?: (
+    db: Database,
+    payload: Record<string, unknown>,
+    extraUserIds: string[],
+    extraTeamIds: string[],
+  ) => Promise<void> | void;
+  private deliverRuntimeConfigPush?: RuntimeConfigPushPodHandler;
+  private deliverCliControlPolicyPush?: CliControlPolicyPushPodHandler;
+  private deliverCloudDocAutoSummary?: CloudDocAutoSummaryPodHandler;
+
+  private readonly publishCooldowns = new Map<string, number>();
+  private readonly kickCooldowns = new Map<string, number>();
+  private readonly pendingCloudDocSummaryAcks = new Map<string, {
+    resolve: (ack: CloudDocAutoSummaryPodAck | null) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private readonly retiredClients = new WeakSet<PgListenerClient>();
+
+  private running = false;
+  private startGeneration = 0;
+  private pgListening = false;
+  private connectionString: string | undefined;
+  private db: QueryableDb | null = null;
+  private fullDb: Database | null = null;
+  private listenerClient: PgListenerClient | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
+  private aclPollTimer: ReturnType<typeof setInterval> | null = null;
+  private aclPollInFlight: Promise<void> | null = null;
+  private aclPollAgain = false;
+  private aclBootCatchupFloorMs = 0;
+  private aclNextCleanupAt = 0;
+
+  constructor(options?: DaemonPodRebalancerOptions) {
+    this.getPodId = options?.podId ?? getPodIdentity;
+    this.getNow = options?.now ?? (() => Date.now());
+    this.minConnectionAgeMs = options?.minConnectionAgeMs ?? DEFAULT_MIN_CONNECTION_AGE_MS;
+    this.publishCooldownMs = options?.publishCooldownMs ?? DEFAULT_PUBLISH_COOLDOWN_MS;
+    this.kickCooldownMs = options?.kickCooldownMs ?? DEFAULT_KICK_COOLDOWN_MS;
+    this.maxEventAgeMs = options?.maxEventAgeMs ?? DEFAULT_MAX_EVENT_AGE_MS;
+    this.maxTrackedEntries = options?.maxTrackedEntries ?? DEFAULT_MAX_TRACKED_ENTRIES;
+    this.connectTimeoutMs = options?.connectTimeoutMs ?? DEFAULT_PG_CONNECT_TIMEOUT_MS;
+    this.listenTimeoutMs = options?.listenTimeoutMs ?? DEFAULT_PG_LISTEN_TIMEOUT_MS;
+    this.aclPollMs = options?.aclPollMs ?? DEFAULT_ACL_POLL_MS;
+    this.findBridge = options?.findBridge ?? ((serverId) => WsBridge.find(serverId));
+    this.pgClientFactory = options?.pgClientFactory;
+    this.deliverSharedContextAcl = options?.deliverSharedContextAcl;
+    this.deliverRuntimeConfigPush = options?.deliverRuntimeConfigPush;
+    this.deliverCliControlPolicyPush = options?.deliverCliControlPolicyPush;
+    this.deliverCloudDocAutoSummary = options?.deliverCloudDocAutoSummary;
+  }
+
+  setRuntimeConfigPushHandler(handler: RuntimeConfigPushPodHandler | null): void {
+    this.deliverRuntimeConfigPush = handler ?? undefined;
+  }
+
+  setCloudDocAutoSummaryHandler(handler: CloudDocAutoSummaryPodHandler | null): void {
+    this.deliverCloudDocAutoSummary = handler ?? undefined;
+  }
+
+  isPgListening(): boolean {
+    return this.pgListening;
+  }
+
+  getPublishCooldownSize(): number {
+    return this.publishCooldowns.size;
+  }
+
+  getKickCooldownSize(): number {
+    return this.kickCooldowns.size;
+  }
+
+  getPodIdentityValue(): string {
+    return this.getPodId();
+  }
+
+  getAclReceiverId(): string {
+    return this.aclReceiverId;
+  }
+
+  async start(connectionString?: string, db?: Database): Promise<void> {
+    this.stopReconnectTimer();
+    this.stopAclPollTimer();
+    const prevClient = this.listenerClient;
+    const prevDb = this.fullDb;
+    this.listenerClient = null;
+    this.startGeneration += 1;
+    this.pgListening = false;
+    this.connectionString = connectionString;
+    this.db = db ?? null;
+    this.fullDb = db ?? null;
+    this.running = true;
+    this.reconnectAttempts = 0;
+    this.aclNextCleanupAt = 0;
+    const gen = this.startGeneration;
+    if (prevDb && prevDb !== db) {
+      this.unregisterLocalReceiver(prevDb);
+    }
+    if (prevClient) {
+      await this.retireClient(prevClient);
+    }
+    if (!this.running || gen !== this.startGeneration || !isPostgresUrl(connectionString)) {
+      return;
+    }
+    if (db && typeof db.execute === 'function' && typeof db.query === 'function') {
+      const preBootDaemon = WsBridge.getEarliestConnectedDaemonAt();
+      let recSet = activeAclConsumersByDb.get(db);
+      if (!recSet) {
+        recSet = new Set<DaemonPodRebalancer>();
+        activeAclConsumersByDb.set(db, recSet);
+      }
+      recSet.add(this);
+      try {
+        await db.execute(
+          `INSERT INTO shared_context_acl_receivers (id, expires_at)
+           VALUES ($1, ${DB_NOW_MS_SQL} + $2)
+           ON CONFLICT (id) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+          [this.aclReceiverId, DEFAULT_ACL_RECEIVER_LEASE_MS],
+        );
+      } catch (err) {
+        if (!isMissingAclOutboxRelationError(err)) {
+          logger.warn({ err }, 'Shared-context ACL receiver registration failed');
+        }
+      }
+      const postRegisterDaemon = preBootDaemon ?? WsBridge.getEarliestConnectedDaemonAt();
+      this.aclBootCatchupFloorMs = postRegisterDaemon !== null
+        ? Math.max(0, postRegisterDaemon - 2_000)
+        : Number.MAX_SAFE_INTEGER;
+      this.startAclPollTimer(gen);
+      this.wakeSharedContextAclRecovery();
+    }
+    await this.connectPgListener(gen);
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    this.startGeneration += 1;
+    this.pgListening = false;
+    const stoppedDb = this.fullDb;
+    this.connectionString = undefined;
+    this.db = null;
+    this.fullDb = null;
+    this.stopReconnectTimer();
+    this.stopAclPollTimer();
+    const client = this.listenerClient;
+    this.listenerClient = null;
+    await this.retireClient(client);
+    await this.aclPollInFlight?.catch(() => {});
+    if (stoppedDb && typeof stoppedDb.execute === 'function') {
+      this.unregisterLocalReceiver(stoppedDb);
+      await stoppedDb.execute('DELETE FROM shared_context_acl_receivers WHERE id = $1', [this.aclReceiverId])
+        .catch((err) => {
+          if (!isMissingAclOutboxRelationError(err)) {
+            logger.warn({ err }, 'Failed to unregister shared-context ACL receiver');
+          }
+        });
+    } else if (stoppedDb) {
+      this.unregisterLocalReceiver(stoppedDb);
+    }
+    this.publishCooldowns.clear();
+    this.kickCooldowns.clear();
+    for (const [, waiter] of this.pendingCloudDocSummaryAcks) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(null);
+    }
+    this.pendingCloudDocSummaryAcks.clear();
+  }
+
+  /**
+   * Request a cross-pod daemon rebalance when an authenticated `/api/server/:serverId/...`
+   * request on Pod B observes `!isDaemonConnected()` or `daemon_offline` for `serverId`.
+   * Rate-limited per `serverId`, gated on an active PostgreSQL runtime, and fire-and-forget.
+   */
+  requestDaemonRebalance(serverId: string, dbOverride?: Partial<QueryableDb> | null): void {
+    if (typeof serverId !== 'string' || serverId.length === 0) return;
+    if (!this.running || !isPostgresUrl(this.connectionString)) return;
+
+    const now = this.getNow();
+    const lastPublished = this.publishCooldowns.get(serverId);
+    if (lastPublished !== undefined && now - lastPublished < this.publishCooldownMs) {
+      return;
+    }
+
+    const queryable: QueryableDb | null = (this.db && typeof this.db.query === 'function')
+      ? this.db
+      : (dbOverride && typeof dbOverride.query === 'function')
+        ? (dbOverride as QueryableDb)
+        : null;
+    if (!queryable) return;
+
+    recordBoundedTimestamp(
+      this.publishCooldowns,
+      serverId,
+      now,
+      this.publishCooldownMs,
+      this.maxTrackedEntries,
+    );
+
+    const requesterPodId = this.getPodId();
+    const payload = JSON.stringify({
+      serverId,
+      requesterPodId,
+      ts: now,
+    } satisfies DaemonRebalanceNotification);
+
+    void queryable
+      .query('SELECT pg_notify($1, $2)', [DAEMON_REBALANCE_NOTIFY_CHANNEL, payload])
+      .catch((err) => {
+        logger.debug({ serverId, requesterPodId, err }, 'Failed to publish daemon rebalance pg_notify (non-fatal)');
+      });
+  }
+
+  private stopMachineExecutionLocally(serverId: string, revoke: boolean): void {
+    abandonAllForTarget(serverId);
+    abandonAllComputerUseForTarget(serverId);
+    const bridge = this.findBridge(serverId);
+    if (!bridge) return;
+    try {
+      bridge.stopAllRemoteDesktop?.(revoke
+        ? REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED
+        : REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+    } finally {
+      if (revoke) bridge.kickDaemon?.();
+    }
+  }
+
+  /** Apply only after the database update has succeeded. PG delivery is best-effort. */
+  async stopMachineExecution(db: QueryableDb, serverIds: string[], revoke = false): Promise<void> {
+    const ids = [...new Set(serverIds)];
+    for (const id of ids) {
+      this.applyMachineStop(id, revoke);
+    }
+    if (!this.isPgListening() || ids.length === 0) return;
+
+    const envelope: MachineStopExecutionNotification = {
+      originPodId: this.getPodId(), serverIds: [], revoke,
+    };
+    const overhead = Buffer.byteLength(JSON.stringify(envelope));
+    let bytes = overhead;
+    const publish = async () => {
+      try {
+        await db.query('SELECT pg_notify($1, $2)', [MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL, JSON.stringify(envelope)]);
+      } catch (err) {
+        logger.warn({ err }, 'Machine execution stop PG NOTIFY failed');
+      }
+    };
+    // A global switch can cover more devices than a single NOTIFY payload holds.
+    for (const id of ids) {
+      const size = Buffer.byteLength(JSON.stringify(id)) + 1;
+      if (bytes + size >= PG_NOTIFY_PAYLOAD_LIMIT && envelope.serverIds.length > 0) {
+        await publish();
+        envelope.serverIds = [];
+        bytes = overhead;
+      }
+      envelope.serverIds.push(id);
+      bytes += size;
+    }
+    if (envelope.serverIds.length > 0) await publish();
+  }
+
+  private applyMachineStop(serverId: string, revoke: boolean): void {
+    try {
+      this.stopMachineExecutionLocally(serverId, revoke);
+    } catch (err) {
+      logger.warn({ err, serverId }, 'Machine execution stop failed');
+    }
+  }
+
+  private async handleMachineStopExecutionPayload(raw: string): Promise<void> {
+    let event: Partial<MachineStopExecutionNotification> | null;
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!event || typeof event.originPodId !== 'string' || event.originPodId === this.getPodId()
+      || typeof event.revoke !== 'boolean' || !Array.isArray(event.serverIds)
+      || event.serverIds.length === 0 || !event.serverIds.every((id) => typeof id === 'string' && id.length > 0)
+      || !this.db) return;
+
+    // A delayed notification cannot take away permission that was restored in the meantime.
+    const stopped = await this.db.query<{ id: string }>(
+      `SELECT id FROM servers WHERE id = ANY($1::text[]) AND node_role = $2
+       AND (revoked_at IS NOT NULL OR (NOT $3::boolean AND exec_enabled = false))`,
+      [event.serverIds, NODE_ROLE.CONTROLLED, event.revoke],
+    );
+    for (const row of stopped) this.applyMachineStop(row.id, event.revoke);
+  }
+
+  /**
+   * Process one PG NOTIFY payload on Pod A.
+   * Returns true only if a sufficiently aged local daemon WS was closed.
+   */
+  handleNotificationPayload(raw: string): boolean {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+
+    if (!parsed || typeof parsed !== 'object') return false;
+    const candidate = parsed as Partial<DaemonRebalanceNotification>;
+    if (
+      typeof candidate.serverId !== 'string'
+      || candidate.serverId.length === 0
+      || typeof candidate.requesterPodId !== 'string'
+      || candidate.requesterPodId.length === 0
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+    ) {
+      return false;
+    }
+
+    const myPodId = this.getPodId();
+    if (candidate.requesterPodId === myPodId) {
+      return false;
+    }
+
+    const now = this.getNow();
+    const eventAgeMs = now - candidate.ts;
+    if (eventAgeMs > this.maxEventAgeMs) {
+      return false;
+    }
+
+    const bridge = this.findBridge(candidate.serverId);
+    if (!bridge) {
+      return false;
+    }
+
+    const lastKick = this.kickCooldowns.get(candidate.serverId);
+    if (lastKick !== undefined && now - lastKick < this.kickCooldownMs) {
+      return false;
+    }
+
+    const closed = bridge.rebalanceDaemonConnection(
+      this.minConnectionAgeMs,
+      candidate.requesterPodId,
+      now,
+    );
+    if (closed) {
+      recordBoundedTimestamp(
+        this.kickCooldowns,
+        candidate.serverId,
+        now,
+        this.kickCooldownMs,
+        this.maxTrackedEntries,
+      );
+    }
+    return closed;
+  }
+
+  /** Wake serialized recovery poll for missed `shared_context.acl_invalidated` outbox events. */
+  async wakeSharedContextAclRecovery(): Promise<void> {
+    if (!this.running || !this.fullDb || !isPostgresUrl(this.connectionString)) {
+      return;
+    }
+    if (this.aclPollInFlight) {
+      this.aclPollAgain = true;
+      while (this.running && this.aclPollInFlight) {
+        await this.aclPollInFlight;
+      }
+      return;
+    }
+    this.aclPollInFlight = this.pollSharedContextAclInvalidations()
+      .catch((err) => {
+        if (!isMissingAclOutboxRelationError(err)) {
+          logger.warn({ err }, 'Shared-context ACL outbox recovery poll failed');
+        }
+      })
+      .finally(() => {
+        this.aclPollInFlight = null;
+        if (this.aclPollAgain && this.running) {
+          this.aclPollAgain = false;
+          void this.wakeSharedContextAclRecovery();
+        }
+      });
+    while (this.running && this.aclPollInFlight) {
+      await this.aclPollInFlight;
+    }
+  }
+
+  private unregisterLocalReceiver(db: object): void {
+    const recSet = activeAclConsumersByDb.get(db);
+    if (!recSet) return;
+    recSet.delete(this);
+    if (recSet.size === 0) activeAclConsumersByDb.delete(db);
+  }
+
+  private startAclPollTimer(gen: number): void {
+    this.stopAclPollTimer();
+    const intervalMs = Math.max(20, this.aclPollMs);
+    this.aclPollTimer = setInterval(() => {
+      if (!this.running || gen !== this.startGeneration) return;
+      void this.wakeSharedContextAclRecovery();
+    }, intervalMs);
+    this.aclPollTimer.unref?.();
+  }
+
+  private stopAclPollTimer(): void {
+    if (this.aclPollTimer) {
+      clearInterval(this.aclPollTimer);
+      this.aclPollTimer = null;
+    }
+  }
+
+  private async deliverEnvelope(
+    db: Database,
+    payload: Record<string, unknown>,
+    extraUserIds: string[],
+    extraTeamIds: string[],
+  ): Promise<void> {
+    const deliver = this.deliverSharedContextAcl ?? (async (targetDb, pl, users, teams) => {
+      const mod = await import('../util/memory-delete.js');
+      await mod.deliverSharedContextAclInvalidatedLocally(
+        targetDb,
+        pl as unknown as import('../util/memory-delete.js').SharedContextAclInvalidationBroadcastPayload,
+        users,
+        teams,
+      );
+    });
+    await deliver(db, payload, extraUserIds, extraTeamIds);
+  }
+
+  private async pollSharedContextAclInvalidations(): Promise<void> {
+    const db = this.fullDb;
+    if (!db || !this.running || typeof db.execute !== 'function' || typeof db.query !== 'function') return;
+
+    await db.execute(
+      `INSERT INTO shared_context_acl_receivers (id, expires_at)
+       VALUES ($1, ${DB_NOW_MS_SQL} + $2)
+       ON CONFLICT (id) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+      [this.aclReceiverId, DEFAULT_ACL_RECEIVER_LEASE_MS],
+    );
+
+    const pending = await db.query<{
+      id: string;
+      created_at: number;
+      payload_json: unknown;
+    }>(
+      `SELECT id, created_at, payload_json
+       FROM shared_context_acl_invalidations
+       WHERE (recipients @> ARRAY[$1]::text[] OR created_at >= $2)
+         AND NOT acknowledgements @> ARRAY[$1]::text[]
+       ORDER BY created_at ASC, id ASC
+       LIMIT 100`,
+      [this.aclReceiverId, this.aclBootCatchupFloorMs],
+    );
+
+    for (const row of pending) {
+      if (!this.running) return;
+      let parsed: Partial<SharedContextAclPodNotification> | null = null;
+      if (typeof row.payload_json === 'string') {
+        try {
+          parsed = JSON.parse(row.payload_json) as Partial<SharedContextAclPodNotification>;
+        } catch {
+          parsed = null;
+        }
+      } else if (row.payload_json && typeof row.payload_json === 'object') {
+        parsed = row.payload_json as Partial<SharedContextAclPodNotification>;
+      }
+
+      if (parsed && parsed.payload && typeof parsed.payload === 'object' && !Array.isArray(parsed.payload)) {
+        const extraUserIds = Array.isArray(parsed.extraUserIds)
+          ? parsed.extraUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : [];
+        const extraTeamIds = Array.isArray(parsed.extraTeamIds)
+          ? parsed.extraTeamIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : [];
+        await this.deliverEnvelope(db, parsed.payload, extraUserIds, extraTeamIds);
+      }
+
+      if (!this.running) return;
+      await db.execute(
+        `UPDATE shared_context_acl_invalidations
+         SET acknowledgements = array_append(acknowledgements, $2)
+         WHERE id = $1 AND NOT acknowledgements @> ARRAY[$2]::text[]`,
+        [row.id, this.aclReceiverId],
+      );
+    }
+
+    if (pending.length === 100) {
+      this.aclPollAgain = true;
+    }
+
+    const now = this.getNow();
+    if (now >= this.aclNextCleanupAt) {
+      this.aclNextCleanupAt = now + 60_000;
+      await db.execute(`DELETE FROM shared_context_acl_invalidations WHERE created_at < ${DB_NOW_MS_SQL} - $1`, [DEFAULT_ACL_RETENTION_MS]);
+      await db.execute(`DELETE FROM shared_context_acl_receivers WHERE expires_at < ${DB_NOW_MS_SQL} - $1`, [DEFAULT_ACL_RETENTION_MS]);
+    }
+  }
+
+  /**
+   * Process one PG NOTIFY payload for cross-pod `shared_context.acl_invalidated` delivery.
+   */
+  async handleSharedContextAclPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object') return false;
+    const candidate = parsed as Partial<SharedContextAclPodNotification>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || !candidate.payload
+      || typeof candidate.payload !== 'object'
+      || Array.isArray(candidate.payload)
+    ) {
+      return false;
+    }
+    if (candidate.originPodId === this.getPodId()) {
+      return false;
+    }
+    if (typeof candidate.eventId === 'string' && candidate.eventId.length > 0 && this.fullDb) {
+      await this.wakeSharedContextAclRecovery();
+      return true;
+    }
+    const now = this.getNow();
+    if (now - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    if (!db) return false;
+    const extraUserIds = Array.isArray(candidate.extraUserIds)
+      ? candidate.extraUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+    const extraTeamIds = Array.isArray(candidate.extraTeamIds)
+      ? candidate.extraTeamIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+    await this.deliverEnvelope(db, candidate.payload, extraUserIds, extraTeamIds);
+    return true;
+  }
+
+  /** Publish a compact cross-pod hint for `shared_context.runtime_config.apply` (zero large payloads in NOTIFY). */
+  async publishSharedContextRuntimeConfigPush(
+    db: QueryableDb | null | undefined,
+    input: { userId: string; serverIds: string[] },
+  ): Promise<boolean> {
+    if (!db || typeof db.query !== 'function' || input.serverIds.length === 0) return false;
+    const envelope: RuntimeConfigPushPodNotification = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      userId: input.userId,
+      serverIds: [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
+    };
+    if (envelope.serverIds.length === 0) return false;
+    try {
+      await db.query('SELECT pg_notify($1, $2)', [
+        SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
+        JSON.stringify(envelope),
+      ]);
+      return true;
+    } catch (err) {
+      logger.debug({ userId: input.userId, err }, 'Failed to publish runtime config push pg_notify (non-fatal)');
+      return false;
+    }
+  }
+
+  /** Publish a compact cross-pod hint for `cli_control.policy` revocation/update pushes. */
+  async publishCliControlPolicyPush(
+    db: QueryableDb | null | undefined,
+    input: { userId: string; serverId: string },
+  ): Promise<boolean> {
+    if (!db || typeof db.query !== 'function' || !input.serverId.trim() || !input.userId.trim()) return false;
+    const envelope: CliControlPolicyPodNotification = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      userId: input.userId.trim(),
+      serverId: input.serverId.trim(),
+    };
+    try {
+      await db.query('SELECT pg_notify($1, $2)', [
+        CLI_CONTROL_POLICY_NOTIFY_CHANNEL,
+        JSON.stringify(envelope),
+      ]);
+      return true;
+    } catch (err) {
+      logger.debug({ userId: input.userId, serverId: input.serverId, err }, 'Failed to publish CLI control policy push pg_notify (non-fatal)');
+      return false;
+    }
+  }
+
+  /** Publish a compact cross-pod hint for `cloud_doc.summary_request` (excerpt stays out of NOTIFY). */
+  async publishCloudDocAutoSummaryDispatch(
+    db: QueryableDb | null | undefined,
+    input: {
+      docId: string;
+      userId: string;
+      contentSha256: string;
+      targetServerIds: string[];
+      attempt?: number;
+      allowManualOverride?: boolean;
+      requireSummaryAck?: boolean;
+      claimToken?: string;
+      requestId?: string;
+      queueTimeoutMs?: number;
+    },
+  ): Promise<boolean> {
+    if (!db || typeof db.query !== 'function' || input.targetServerIds.length === 0) return false;
+    const envelope: CloudDocAutoSummaryPodNotification = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      docId: input.docId,
+      userId: input.userId,
+      contentSha256: input.contentSha256,
+      targetServerIds: [...new Set(input.targetServerIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
+      ...(typeof input.attempt === 'number' && input.attempt > 0 ? { attempt: input.attempt } : {}),
+      ...(input.allowManualOverride ? { allowManualOverride: true } : {}),
+      ...(input.requireSummaryAck ? { requireSummaryAck: true } : {}),
+      ...(typeof input.claimToken === 'string' && input.claimToken.trim() ? { claimToken: input.claimToken.trim() } : {}),
+      ...(typeof input.requestId === 'string' && input.requestId.trim() ? { requestId: input.requestId.trim() } : {}),
+      ...(typeof input.queueTimeoutMs === 'number' && Number.isFinite(input.queueTimeoutMs) && input.queueTimeoutMs > 0
+        ? { queueTimeoutMs: Math.floor(input.queueTimeoutMs) }
+        : {}),
+    };
+    if (envelope.targetServerIds.length === 0) return false;
+    try {
+      await db.query('SELECT pg_notify($1, $2)', [
+        CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
+        JSON.stringify(envelope),
+      ]);
+      return true;
+    } catch (err) {
+      logger.debug({ docId: input.docId, err }, 'Failed to publish cloud doc auto-summary pg_notify (non-fatal)');
+      return false;
+    }
+  }
+
+  /** Publish an accept/reject ACK for a correlated cross-pod `cloud_doc.summary_request`. */
+  async publishCloudDocAutoSummaryAck(
+    db: QueryableDb | null | undefined,
+    input: Omit<CloudDocAutoSummaryPodAck, 'originPodId' | 'ts'>,
+  ): Promise<boolean> {
+    if (!db || typeof db.query !== 'function' || !input.requestId) return false;
+    const envelope: CloudDocAutoSummaryPodAck = {
+      requestId: input.requestId,
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      status: input.status,
+      ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.serverId ? { serverId: input.serverId } : {}),
+    };
+    try {
+      await db.query('SELECT pg_notify($1, $2)', [
+        CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
+        JSON.stringify(envelope),
+      ]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Dispatch cross-pod and wait up to `timeoutMs` for a correlated remote pod ACK (returns null if no ACK arrives). */
+  async publishAndAwaitCloudDocAutoSummaryDispatch(
+    db: QueryableDb | null | undefined,
+    input: {
+      docId: string;
+      userId: string;
+      contentSha256: string;
+      targetServerIds: string[];
+      attempt?: number;
+      allowManualOverride?: boolean;
+      requireSummaryAck?: boolean;
+      claimToken?: string;
+      queueTimeoutMs?: number;
+    },
+    timeoutMs = 1_500,
+  ): Promise<{ published: boolean; ack: CloudDocAutoSummaryPodAck | null }> {
+    const requestId = randomUUID();
+    const ackPromise = new Promise<CloudDocAutoSummaryPodAck | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingCloudDocSummaryAcks.delete(requestId);
+        resolve(null);
+      }, Math.max(50, timeoutMs));
+      timer.unref?.();
+      this.pendingCloudDocSummaryAcks.set(requestId, { resolve, timer });
+    });
+
+    const published = await this.publishCloudDocAutoSummaryDispatch(db, { ...input, requestId });
+    if (!published) {
+      const waiter = this.pendingCloudDocSummaryAcks.get(requestId);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.pendingCloudDocSummaryAcks.delete(requestId);
+        waiter.resolve(null);
+      }
+      return { published: false, ack: null };
+    }
+    const ack = await ackPromise;
+    return { published: true, ack };
+  }
+
+  handleCloudDocAutoSummaryAckPayload(raw: string): boolean {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<CloudDocAutoSummaryPodAck>;
+    if (
+      typeof candidate.requestId !== 'string'
+      || candidate.requestId.length === 0
+      || (candidate.status !== 'accepted' && candidate.status !== 'rejected' && candidate.status !== 'uncertain')
+    ) {
+      return false;
+    }
+    const waiter = this.pendingCloudDocSummaryAcks.get(candidate.requestId);
+    if (!waiter) return false;
+    clearTimeout(waiter.timer);
+    this.pendingCloudDocSummaryAcks.delete(candidate.requestId);
+    waiter.resolve({
+      requestId: candidate.requestId,
+      originPodId: typeof candidate.originPodId === 'string' ? candidate.originPodId : '',
+      ts: typeof candidate.ts === 'number' ? candidate.ts : this.getNow(),
+      status: candidate.status,
+      ...(candidate.reason ? { reason: candidate.reason } : {}),
+      ...(candidate.serverId ? { serverId: candidate.serverId } : {}),
+    });
+    return true;
+  }
+
+  async handleSharedContextRuntimeConfigPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<RuntimeConfigPushPodNotification>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.userId !== 'string'
+      || candidate.userId.length === 0
+      || !Array.isArray(candidate.serverIds)
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = this.deliverRuntimeConfigPush ?? defaultRuntimeConfigPushHandler;
+    if (!db || !handler) return false;
+    const serverIds = candidate.serverIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    if (serverIds.length === 0) return false;
+    await handler(
+      db,
+      { originPodId: candidate.originPodId, ts: candidate.ts, userId: candidate.userId, serverIds },
+      this.findBridge,
+    );
+    return true;
+  }
+
+  async handleCliControlPolicyPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<CliControlPolicyPodNotification>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.userId !== 'string'
+      || candidate.userId.length === 0
+      || typeof candidate.serverId !== 'string'
+      || candidate.serverId.length === 0
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = this.deliverCliControlPolicyPush ?? defaultCliControlPolicyPushHandler;
+    if (!db || !handler) return false;
+    await handler(
+      db,
+      { originPodId: candidate.originPodId, ts: candidate.ts, userId: candidate.userId, serverId: candidate.serverId },
+      this.findBridge,
+    );
+    return true;
+  }
+
+  async handleCloudDocAutoSummaryPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<CloudDocAutoSummaryPodNotification>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.docId !== 'string'
+      || candidate.docId.length === 0
+      || typeof candidate.userId !== 'string'
+      || candidate.userId.length === 0
+      || typeof candidate.contentSha256 !== 'string'
+      || candidate.contentSha256.length === 0
+      || !Array.isArray(candidate.targetServerIds)
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = this.deliverCloudDocAutoSummary ?? defaultCloudDocAutoSummaryHandler;
+    if (!db || !handler) return false;
+    const targetServerIds = candidate.targetServerIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    if (targetServerIds.length === 0) return false;
+    await handler(
+      db,
+      {
+        originPodId: candidate.originPodId,
+        ts: candidate.ts,
+        docId: candidate.docId,
+        userId: candidate.userId,
+        contentSha256: candidate.contentSha256,
+        targetServerIds,
+        ...(typeof candidate.attempt === 'number' && Number.isFinite(candidate.attempt) && candidate.attempt > 0
+          ? { attempt: Math.floor(candidate.attempt) }
+          : {}),
+        ...(candidate.allowManualOverride === true ? { allowManualOverride: true } : {}),
+        ...(candidate.requireSummaryAck === true ? { requireSummaryAck: true } : {}),
+        ...(typeof candidate.claimToken === 'string' && candidate.claimToken.trim().length > 0
+          ? { claimToken: candidate.claimToken.trim() }
+          : {}),
+        ...(typeof candidate.requestId === 'string' && candidate.requestId.trim().length > 0
+          ? { requestId: candidate.requestId.trim() }
+          : {}),
+        ...(typeof candidate.queueTimeoutMs === 'number' && Number.isFinite(candidate.queueTimeoutMs) && candidate.queueTimeoutMs > 0
+          ? { queueTimeoutMs: Math.floor(candidate.queueTimeoutMs) }
+          : {}),
+      },
+      this.findBridge,
+      {
+        rebalancer: this,
+        now: this.getNow,
+      },
+    );
+    return true;
+  }
+
+  private stopReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private async createClient(connectionString: string): Promise<PgListenerClient> {
+    if (this.pgClientFactory) {
+      return this.pgClientFactory(connectionString);
+    }
+    const pgModule = await import('pg');
+    const driver = (pgModule as unknown as {
+      default?: { Client: new (opts: { connectionString: string }) => PgListenerClient };
+      Client?: new (opts: { connectionString: string }) => PgListenerClient;
+    }).default ?? (pgModule as unknown as {
+      Client: new (opts: { connectionString: string }) => PgListenerClient;
+    });
+    return new driver.Client!({ connectionString });
+  }
+
+  private retireClient(client: PgListenerClient | null): Promise<void> {
+    if (!client) return Promise.resolve();
+    if (this.listenerClient === client) {
+      this.listenerClient = null;
+      this.pgListening = false;
+    }
+    if (this.retiredClients.has(client)) return Promise.resolve();
+    this.retiredClients.add(client);
+    try {
+      return Promise.resolve(client.end()).then(() => undefined, () => undefined);
+    } catch {
+      return Promise.resolve();
+    }
+  }
+
+  private isActiveClient(gen: number, client: PgListenerClient): boolean {
+    return this.running && gen === this.startGeneration && this.listenerClient === client;
+  }
+
+  private async connectPgListener(gen: number): Promise<void> {
+    if (!this.running || gen !== this.startGeneration || !isPostgresUrl(this.connectionString)) {
+      return;
+    }
+    let client: PgListenerClient | null = null;
+    try {
+      client = await this.createClient(this.connectionString);
+      if (!this.running || gen !== this.startGeneration) {
+        await this.retireClient(client);
+        return;
+      }
+      this.listenerClient = client;
+
+      client.on('notification', (msg: { channel?: string; payload?: string }) => {
+        if (!client || !this.isActiveClient(gen, client)) return;
+        if (!msg.payload) return;
+        if (msg.channel === DAEMON_REBALANCE_NOTIFY_CHANNEL) {
+          this.handleNotificationPayload(msg.payload);
+        } else if (msg.channel === MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL) {
+          void this.handleMachineStopExecutionPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'Machine execution stop PG NOTIFY dispatch failed');
+          });
+        } else if (msg.channel === SHARED_CONTEXT_ACL_NOTIFY_CHANNEL) {
+          void this.handleSharedContextAclPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'Shared-context ACL invalidation PG NOTIFY dispatch failed');
+          });
+        } else if (msg.channel === SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL) {
+          void this.handleSharedContextRuntimeConfigPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'Shared-context runtime config cross-pod PG NOTIFY dispatch failed');
+          });
+        } else if (msg.channel === CLI_CONTROL_POLICY_NOTIFY_CHANNEL) {
+          void this.handleCliControlPolicyPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'CLI control policy cross-pod PG NOTIFY dispatch failed');
+          });
+        } else if (msg.channel === CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL) {
+          void this.handleCloudDocAutoSummaryPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'Cloud doc auto-summary cross-pod PG NOTIFY dispatch failed');
+          });
+        } else if (msg.channel === CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL) {
+          this.handleCloudDocAutoSummaryAckPayload(msg.payload);
+        }
+      });
+
+      const onDisconnect = () => {
+        if (!client) return;
+        const wasCurrent = this.isActiveClient(gen, client);
+        void this.retireClient(client);
+        if (wasCurrent) {
+          this.schedulePgReconnect(gen);
+        }
+      };
+
+      client.on('error', (err: unknown) => {
+        logger.warn({ err }, 'Daemon rebalance PG LISTEN connection error');
+        onDisconnect();
+      });
+      client.on('end', () => {
+        onDisconnect();
+      });
+
+      await withTimeout(
+        client.connect(),
+        this.connectTimeoutMs,
+        'daemon_rebalance_pg_connect_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${DAEMON_REBALANCE_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'daemon_rebalance_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${SHARED_CONTEXT_ACL_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'shared_context_acl_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'shared_context_runtime_config_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${CLI_CONTROL_POLICY_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'cli_control_policy_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'cloud_doc_auto_summary_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL}`),
+        this.listenTimeoutMs,
+        'cloud_doc_auto_summary_ack_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'machine_stop_execution_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      this.pgListening = true;
+      this.reconnectAttempts = 0;
+      void this.wakeSharedContextAclRecovery();
+    } catch (err) {
+      await this.retireClient(client);
+      if (!this.running || gen !== this.startGeneration) {
+        return;
+      }
+      logger.warn({ err }, 'Daemon rebalance PG LISTEN setup failed — retrying');
+      this.schedulePgReconnect(gen);
+    }
+  }
+
+  private schedulePgReconnect(gen: number): void {
+    if (!this.running || gen !== this.startGeneration || !isPostgresUrl(this.connectionString)) {
+      return;
+    }
+    if (this.reconnectTimer) return;
+    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_INITIAL_MS * Math.pow(2, this.reconnectAttempts));
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, 10);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connectPgListener(gen);
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+}
+
+export const daemonPodRebalancer = new DaemonPodRebalancer();

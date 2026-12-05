@@ -5,7 +5,7 @@ import type { SupervisionTaskConsoleScope } from '../../../shared/supervision-ta
 import { getTaskPairStore } from './store.js';
 import { captureTaskPairCallerAuthority, taskPairService } from './service.js';
 import { buildPairConsoleRow } from '../supervision-console-pair-projection.js';
-import { buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
+import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
 import { taskPairDecisionRevision } from './decision-context.js';
 
 /** A rejected write must remain rejected; clients can refresh before confirming again. */
@@ -58,10 +58,12 @@ export function taskPairDecisionApi(scope: SupervisionTaskConsoleScope, input: R
   const activeQuestion = rawQuestion && !store.isDecisionResolved(rawQuestion) ? rawQuestion : undefined;
   // Reuse the live console projection rather than reconstructing a question
   // from a bounded history page (which may contain only historical requests).
+  const lookupDepState = (id: string) => store.getPair(scope.projectName, id)?.state;
   const snapshot = buildPairConsoleRow(current, {
     inlineBrief: false, decisionRequest: activeQuestion,
     latestDecision: store.latestDecision(scope.projectName, taskId),
-    dependencyTitles: buildDependencyTitleRecord(current.state.scheduling?.dependsOn, (id) => store.getPair(scope.projectName, id)?.state),
+    dependencyTitles: buildDependencyTitleRecord(current.state.scheduling?.dependsOn, lookupDepState),
+    completedDepIds: buildDependencyCompletedIds(current.state.scheduling?.dependsOn, lookupDepState),
   }).task.pair;
   return { decisions: store.listDecisions(scope.projectName, [taskId], TASK_PAIR_DECISION_LIMITS.HISTORY),
     revision: taskPairDecisionRevision(current.state), pair: snapshot };

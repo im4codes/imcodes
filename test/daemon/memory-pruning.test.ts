@@ -6,6 +6,9 @@ import {
   restoreArchivedMemory,
   writeProcessedProjection,
   listProcessedProjections,
+  ensureContextNamespace,
+  writeContextObservation,
+  getContextObservationById,
 } from '../../src/store/context-store.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 
@@ -82,7 +85,7 @@ describe('memory-pruning', () => {
     expect(all[0].status).toBe('active');
   });
 
-  it('never auto-archives durable_memory_candidate regardless of hit_count', () => {
+  it('never auto-archives durable_memory_candidate at 30/31 days regardless of hit_count', () => {
     const now = Date.now();
     const staleTime = now - 31 * DAY_MS;
 
@@ -102,6 +105,195 @@ describe('memory-pruning', () => {
     const all = listProcessedProjections(namespace);
     expect(all).toHaveLength(1);
     expect(all[0].status).toBe('active');
+  });
+
+  it('archives durable_memory_candidate older than 90 days with hit_count=0 and allows restoring', () => {
+    const now = Date.now();
+    const staleTime = now - 91 * DAY_MS;
+
+    const proj = writeProcessedProjection({
+      namespace,
+      class: 'durable_memory_candidate',
+      sourceEventIds: ['evt-3-old'],
+      summary: '91-day durable memory',
+      content: { text: 'ancient important fact' },
+      createdAt: staleTime,
+      updatedAt: staleTime,
+    });
+
+    const result = pruneLocalMemory(now);
+    expect(result.archived).toBe(1);
+
+    const all = listProcessedProjections(namespace);
+    expect(all).toHaveLength(1);
+    expect(all[0].status).toBe('archived');
+
+    // Restores cleanly
+    const restored = restoreArchivedMemory(proj.id);
+    expect(restored).toBe(true);
+    expect(listProcessedProjections(namespace)[0].status).toBe('active');
+  });
+
+  it('keeps durable_memory_candidate older than 90 days active when hit_count > 0', () => {
+    const now = Date.now();
+    const staleTime = now - 95 * DAY_MS;
+
+    const proj = writeProcessedProjection({
+      namespace,
+      class: 'durable_memory_candidate',
+      sourceEventIds: ['evt-3-used'],
+      summary: 'reinforced durable memory',
+      content: { text: 'actively used fact' },
+      createdAt: staleTime,
+      updatedAt: staleTime,
+    });
+
+    const db = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    db.prepare('UPDATE context_processed_local SET hit_count = 2 WHERE id = ?').run(proj.id);
+    db.close();
+
+    const result = pruneLocalMemory(now);
+    expect(result.archived).toBe(0);
+    expect(listProcessedProjections(namespace)[0].status).toBe('active');
+  });
+
+  it('archives orphan candidate context_observations older than 30 days while preserving active and promoted observations', () => {
+    const now = Date.now();
+    const nsRow = ensureContextNamespace(namespace, now);
+
+    // 1. Orphan candidate older than 30 days (should be archived)
+    const oldCandidate = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'fact',
+      origin: 'agent_learned',
+      fingerprint: 'fp-1',
+      content: { text: 'old candidate observation' },
+      state: 'candidate',
+      now: now - 35 * DAY_MS,
+    });
+    // Ensure updated_at is in the past
+    const db = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    db.prepare('UPDATE context_observations SET updated_at = ? WHERE id = ?').run(now - 35 * DAY_MS, oldCandidate.id);
+
+    // 2. Fresh candidate (<30 days, should stay candidate)
+    const freshCandidate = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'fact',
+      origin: 'agent_learned',
+      fingerprint: 'fp-2',
+      content: { text: 'fresh candidate observation' },
+      state: 'candidate',
+      now: now - 10 * DAY_MS,
+    });
+    db.prepare('UPDATE context_observations SET updated_at = ? WHERE id = ?').run(now - 10 * DAY_MS, freshCandidate.id);
+
+    // 3. Active observation older than 30 days (should stay active)
+    const oldActive = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'fact',
+      origin: 'agent_learned',
+      fingerprint: 'fp-3',
+      content: { text: 'old active observation' },
+      state: 'active',
+      now: now - 40 * DAY_MS,
+    });
+    db.prepare('UPDATE context_observations SET updated_at = ? WHERE id = ?').run(now - 40 * DAY_MS, oldActive.id);
+
+    // 4. Promoted observation older than 30 days (should stay promoted)
+    const oldPromoted = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'fact',
+      origin: 'agent_learned',
+      fingerprint: 'fp-4',
+      content: { text: 'old promoted observation' },
+      state: 'promoted',
+      now: now - 40 * DAY_MS,
+    });
+    db.prepare('UPDATE context_observations SET updated_at = ? WHERE id = ?').run(now - 40 * DAY_MS, oldPromoted.id);
+
+    // 5. Candidate observation older than 30 days with a projection_id (linked candidate, NOT orphan -> should stay candidate)
+    const linkedCandidate = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'fact',
+      origin: 'agent_learned',
+      fingerprint: 'fp-5',
+      content: { text: 'linked candidate observation' },
+      state: 'candidate',
+      now: now - 40 * DAY_MS,
+    });
+    db.prepare('UPDATE context_observations SET updated_at = ?, projection_id = ? WHERE id = ?').run(now - 40 * DAY_MS, 'proj-linked-1', linkedCandidate.id);
+    db.close();
+
+    const pruneResult = pruneLocalMemory(now);
+    expect(pruneResult.archived).toBe(1);
+
+    expect(getContextObservationById(oldCandidate.id)?.state).toBe('archived');
+    expect(getContextObservationById(freshCandidate.id)?.state).toBe('candidate');
+    expect(getContextObservationById(oldActive.id)?.state).toBe('active');
+    expect(getContextObservationById(oldPromoted.id)?.state).toBe('promoted');
+    expect(getContextObservationById(linkedCandidate.id)?.state).toBe('candidate');
+  });
+
+  it('restored durable_memory_candidate stays active on immediate subsequent prune', () => {
+    const now = Date.now();
+    const staleTime = now - 95 * DAY_MS;
+
+    const projection = writeProcessedProjection({
+      namespace,
+      class: 'durable_memory_candidate',
+      sourceEventIds: ['evt-durable-restore'],
+      summary: 'durable candidate to restore',
+      content: { text: 'important data' },
+      createdAt: staleTime,
+      updatedAt: staleTime,
+    });
+
+    // 1. Initial prune archives it (>90d, hit_count=0)
+    const prune1 = pruneLocalMemory(now);
+    expect(prune1.archived).toBe(1);
+    expect(listProcessedProjections(namespace)[0].status).toBe('archived');
+
+    // 2. Restore it at 'now'
+    const restored = restoreArchivedMemory(projection.id, now);
+    expect(restored).toBe(true);
+    expect(listProcessedProjections(namespace)[0].status).toBe('active');
+
+    // 3. Immediate subsequent prune must NOT archive it again
+    const prune2 = pruneLocalMemory(now);
+    expect(prune2.archived).toBe(0);
+    expect(listProcessedProjections(namespace)[0].status).toBe('active');
+  });
+
+  it('restored recent_summary preserves original updated_at contract', () => {
+    const now = Date.now();
+    const staleTime = now - 35 * DAY_MS;
+
+    const projection = writeProcessedProjection({
+      namespace,
+      class: 'recent_summary',
+      sourceEventIds: ['evt-summary-restore'],
+      summary: 'recent summary to restore',
+      content: { text: 'summary text' },
+      createdAt: staleTime,
+      updatedAt: staleTime,
+    });
+
+    // 1. Prune archives it
+    pruneLocalMemory(now);
+
+    // 2. Restore it
+    restoreArchivedMemory(projection.id, now);
+
+    // 3. recent_summary does NOT reset its 30-day clock; updated_at is preserved
+    const db = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    const row = db.prepare('SELECT updated_at FROM context_processed_local WHERE id = ?').get(projection.id) as { updated_at: number };
+    db.close();
+    expect(row.updated_at).toBe(staleTime);
   });
 
   it('keeps fresh recent_summary active', () => {

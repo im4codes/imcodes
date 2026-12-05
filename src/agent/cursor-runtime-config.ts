@@ -1,5 +1,9 @@
 import * as childProcess from 'node:child_process';
-import { resolveExecutableForSpawn } from './transport-paths.js';
+import {
+  hasPendingCursorStagedUpdate,
+  resolveCursorLaunchPlan,
+  resolveCursorPathForSdk,
+} from './transport-paths.js';
 import logger from '../util/logger.js';
 
 const CURSOR_BIN = 'cursor-agent';
@@ -15,6 +19,8 @@ export interface CursorRuntimeConfig {
   loggedInAs?: string;
   /** True when the CLI reported an authenticated state. */
   isAuthenticated: boolean;
+  /** True only when returning an unprobed cold empty default instead of a real CLI probe result. */
+  isColdFallback?: boolean;
 }
 
 let cached: { expiresAt: number; value: CursorRuntimeConfig } | null = null;
@@ -42,6 +48,7 @@ function emptyRuntimeConfig(): CursorRuntimeConfig {
   return {
     availableModels: [],
     isAuthenticated: false,
+    isColdFallback: true,
   };
 }
 
@@ -51,19 +58,25 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1B\[[0-9;?]*[ -/]*[@-~]/g, '');
 }
 
+const LIST_MODELS_IGNORED_LINE_RE = /^(?:available\s+models\b|no\s+models\b|loading\b|tip:|error:|usage:)/i;
+const LIST_MODELS_DESC_RE = /^\s*([a-z0-9][a-zA-Z0-9._:/[\]-]*)\s+-\s+.*$/i;
+const LIST_MODELS_BARE_RE = /^\s*([a-z0-9][a-zA-Z0-9._:/[\]-]*)(?:\s+(?:\((?:default|current)(?:\s*,\s*(?:default|current))*\)\s*)+|\s*)$/i;
+const LIST_MODELS_DEFAULT_FLAG_RE = /\((?:[^)]*,)?\s*default\s*(?:,[^)]*)?\)/i;
+
 function parseListModelsOutput(raw: string): { availableModels: string[]; defaultModel?: string } {
   const text = stripAnsi(raw);
   const lines = text.split(/\r?\n/);
   const models: string[] = [];
   let defaultModel: string | undefined;
-  const entryRe = /^\s*([a-z0-9][a-zA-Z0-9._-]*)\s+-\s+.*$/;
   for (const line of lines) {
-    const match = entryRe.exec(line);
+    const trimmed = line.trim();
+    if (!trimmed || LIST_MODELS_IGNORED_LINE_RE.test(trimmed)) continue;
+    const match = LIST_MODELS_DESC_RE.exec(line) ?? LIST_MODELS_BARE_RE.exec(line);
     if (!match) continue;
     const id = match[1];
     if (!id || models.includes(id)) continue;
     models.push(id);
-    if (/\(default\)/i.test(line) && !defaultModel) defaultModel = id;
+    if (LIST_MODELS_DEFAULT_FLAG_RE.test(line) && !defaultModel) defaultModel = id;
   }
   return { availableModels: models, ...(defaultModel ? { defaultModel } : {}) };
 }
@@ -82,7 +95,7 @@ function parseStatusOutput(raw: string): { isAuthenticated: boolean; loggedInAs?
 async function execFileStdout(file: string, args: string[]): Promise<string> {
   const execFile = childProcess.execFile;
   return await new Promise<string>((resolve, reject) => {
-    execFile(
+    const child = execFile(
       file,
       args,
       { timeout: PROBE_TIMEOUT_MS, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
@@ -99,6 +112,7 @@ async function execFileStdout(file: string, args: string[]): Promise<string> {
         resolve(`${out}\n${errOut}`);
       },
     );
+    child?.stdin?.end?.();
   });
 }
 
@@ -117,7 +131,23 @@ export async function getCursorRuntimeConfig(options: CursorRuntimeConfigOptions
   if (inFlightProbe) return inFlightProbe;
   inFlightProbe = (async () => {
     try {
-      const resolved = resolveExecutableForSpawn(CURSOR_BIN);
+      let plan = resolveCursorLaunchPlan(resolveCursorPathForSdk(CURSOR_BIN));
+      if (hasPendingCursorStagedUpdate(plan) && plan.promoteStep) {
+        try {
+          await execFileStdout(plan.promoteStep.executable, [...plan.promoteStep.prependArgs, '--version']);
+        } catch (err) {
+          logger.debug({ err }, 'cursor-agent staged promote step failed during runtime config probe');
+        }
+        plan = resolveCursorLaunchPlan(resolveCursorPathForSdk(CURSOR_BIN));
+      }
+      const resolved = plan.direct;
+      if (!resolved) {
+        logger.warn('cursor-agent has no active non-.new executable entrypoint; returning empty runtime config');
+        return {
+          availableModels: [],
+          isAuthenticated: false,
+        };
+      }
       let modelsOut = '';
       try {
         modelsOut = await execFileStdout(resolved.executable, [...resolved.prependArgs, '--list-models']);

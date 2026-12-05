@@ -1,4 +1,14 @@
 import { R2RelayToggle } from './components/R2RelayToggle.js';
+import { isPresetCompatibleCrossSdkSwitch } from './components/quick-sdk-model.js';
+import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '@shared/cc-presets.js';
+import {
+  encodeVoiceHotwordProjectKey,
+  registerOpenVoiceHotwordsSettingsHandler,
+  setActiveVoiceHotwordProject,
+  setVoiceHotwordsAuthScope,
+  syncVoiceHotwordsFromServer,
+  type VoiceHotwordProjectInput,
+} from './voice-hotwords.js';
 import { setFileRelayUser, setServerR2RelayEnabled } from './r2-relay-preference.js';
 import { suppressHoverPreviewsUntilPointerMove } from './hover-preview-gate.js';
 import { DesktopAuthBridge } from './pages/DesktopAuthBridge.js';
@@ -12,7 +22,7 @@ import {
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
-import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import {
   MutableDesktopWindowStack,
   DESKTOP_WINDOW_IDS,
@@ -52,6 +62,7 @@ import {
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { sessionIdentityProjectKey } from '@shared/session-identity.js';
 import { AUTH_IDENTITY_ERRORS } from '@shared/auth-identity.js';
+import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import { REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
 import { FS_SESSION_ROOT_PATH } from '../../src/shared/transport/fs.js';
 import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
@@ -72,10 +83,11 @@ import { useTranslation } from 'react-i18next';
 import { ErrorBoundary } from './components/ErrorBoundary.js';
 import { MobileServerMenu } from './components/MobileServerMenu.js';
 import { LanguageSwitcher } from './components/LanguageSwitcher.js';
+import { CcPresetManagerDialog } from './components/CcPresetManager.js';
 import { VoiceLanguageSwitcher } from './components/VoiceLanguageSwitcher.js';
 import { remoteVoiceProvider } from './remote-voice-provider.js';
 import { installRemoteVoiceAutoRefresh, resetRemoteVoiceClientForTesting } from './remote-voice-client.js';
-import { LoginPage } from './pages/LoginPage.js';
+import { LoginPage, type NativeLoginSubmission } from './pages/LoginPage.js';
 import { isActiveTurnFinishedError } from './session-live-status.js';
 import { SessionTabs } from './components/SessionTabs.js';
 // TransportChatView removed — transport sessions use unified ChatView via timelineEmitter
@@ -95,6 +107,7 @@ import {
   matchesPendingTaskQuoteTarget,
   readInitialTaskModeOpen,
   RELOAD_INTENT_STORAGE_KEY,
+  setGlobalTaskModeAuthScope,
   syncTaskModeOpenPersistence,
   type GlobalTaskJumpContext,
   type PendingTaskQuote,
@@ -119,21 +132,26 @@ import {
 import { ShareSessionDialog } from './components/ShareSessionDialog.js';
 import { ExternalDocShareSpace } from './components/DocShareDialog.js';
 import { resetOnlyOfficePrewarm, scheduleOnlyOfficePrewarm } from './onlyoffice-preload.js';
-import { SharedEntriesPanel } from './components/SharedEntriesPanel.js';
+import { SharedEntriesPanel, type GroupParticipantServerSummary } from './components/SharedEntriesPanel.js';
 import { MobileSharedEntriesMenu } from './components/MobileSharedEntriesMenu.js';
 import { MobileServerMenuToolbar, type MobileServerMenuTab } from './components/MobileServerMenuToolbar.js';
+import { MobileServerMenuItem } from './components/MobileServerMenuItem.js';
 import { MobileRemoteDesktopMenuList } from './components/MobileRemoteDesktopMenuList.js';
 import { SharedStateIndicator } from './components/SharedStateIndicator.js';
+import { ServerLatencyIndicator } from './components/ServerLatencyIndicator.js';
 import {
   KEYBOARD_SHORTCUTS_PREF_KEY,
   canHandleGlobalNavigationShortcut,
   canHandleOpenSettingsShortcut,
   canHandleReturnToMainWindowShortcut,
+  canHandleToggleRemoteDesktopShortcut,
   canHandleToggleTaskModeShortcut,
   cycleOrderedId,
   formatShortcutKeycaps,
+  formatShortcutModifierKeycaps,
   hasDomBlockingOverlay,
   isMacPlatform,
+  matchMainTabQuickShortcut,
   matchNavigationShortcutBinding,
   matchSubSessionQuickShortcut,
   matchTaskPairSplitQuickShortcut,
@@ -142,6 +160,7 @@ import {
   resolveFocusedKeyboardViewMode,
   resolveKeyboardShortcutSlots,
   resolveMacVoiceInlineModifier,
+  resolveMainTabQuickModifiers,
   resolveSubSessionQuickModifiers,
   resolveTaskPairSplitModifiers,
   sortSessionsByTabOrder,
@@ -153,6 +172,16 @@ import {
   resolveOrderedTaskPairRows,
   type TaskPairConsoleSnapshotDetail,
 } from './task-pair-panel-order.js';
+import {
+  TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT,
+  clearPendingTaskPanelCollapse,
+  isPendingTaskPanelCollapseConfirmed,
+  markPendingTaskPanelCollapseConfirmed,
+  matchesPendingTaskPanelCollapse,
+  nextTaskPanelCollapseNonce,
+  recordPendingTaskPanelCollapse,
+  type PendingTaskPanelCollapseTarget,
+} from './task-pair-panel-state.js';
 import { taskPairDisplayTitle } from '@shared/task-pair-display.js';
 import {
   installMacVoiceShortcutListener,
@@ -181,7 +210,12 @@ import {
   getActiveCssZoom,
   useUiScale,
 } from './ui-scale.js';
-import { useQuickData } from './components/QuickInputPanel.js';
+import { QUICK_DATA_UPDATED_MSG } from '@shared/quick-data.js';
+import {
+  notifyQuickDataReconnect,
+  notifyQuickDataUpdatedFromServer,
+  useQuickData,
+} from './components/QuickInputPanel.js';
 import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import {
@@ -204,7 +238,15 @@ import {
 import { StableSubSessionWindow as SubSessionWindow } from './components/StableSubSessionWindow.js';
 import { OpenSpecAutoDeliverDetailsPanel } from './components/OpenSpecAutoDeliver.js';
 import { useOpenSpecAutoDeliver } from './hooks/useOpenSpecAutoDeliver.js';
-import { isOpenSpecAutoDeliverActiveProjection } from './openspec-auto-deliver.js';
+import {
+  OPENSPEC_AUTO_DELIVER_MSG,
+  isOpenSpecAutoDeliverActiveProjection,
+  isOpenSpecAutoDeliverTerminalStatus,
+} from './openspec-auto-deliver.js';
+import {
+  normalizeOpenSpecAutoDeliverListRow,
+  normalizeOpenSpecAutoDeliverProjection,
+} from './openspec-auto-deliver-normalize.js';
 import { DesktopWindowMaximizeButton } from './components/DesktopWindowMaximizeButton.js';
 import { useSharedGitChangesCount, requestSharedChangesCount, clearSharedChangesCache } from './git-status-store.js';
 import { clearFileBrowserCache } from './file-browser-cache.js';
@@ -220,20 +262,28 @@ import { CloneSessionGroupDialog } from './components/CloneSessionGroupDialog.js
 import { SessionSettingsDialog, type PeerAuditSettingsSession } from './components/SessionSettingsDialog.js';
 import type { SessionSettingsOpenIntent } from './session-settings-open-intent.js';
 import { StartDiscussionDialog, type DiscussionPrefs, type SubSessionOption } from './components/StartDiscussionDialog.js';
-import { AskQuestionDialog, resolveAskQuestionSource, type PendingQuestion } from './components/AskQuestionDialog.js';
-import { shouldDismissPendingQuestion } from './ask-question-dismiss.js';
+import { AskQuestionDialog, resolveAskQuestionSource, type AskQuestionDeckItem, type PendingQuestion } from './components/AskQuestionDialog.js';
+import { AskQuestionDismissContext, getPendingQuestionKey, hasPendingQuestionIdentity, shouldDismissPendingQuestion, type AskQuestionDisposition } from './ask-question-dismiss.js';
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
 import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
-import type { TrailingAskQuestion } from './find-pending-question.js';
-import { ServerContextMenu, DeleteServerDialog } from './components/ServerContextMenu.js';
+import { isHumanUserMessage, isNonBlockingAskQuestion, type TrailingAskQuestion } from './find-pending-question.js';
+import { ServerContextMenu, DeleteServerDialog, RenameServerDialog } from './components/ServerContextMenu.js';
 import { RepoPage, type RepoPageTabKey } from './pages/RepoPage.js';
-import { buildRepoCallbackTargetOptions } from './repo-callback-prefs.js';
+import { buildRepoCallbackTargetOptions, resolveFloatingRepoPanelScope } from './repo-callback-prefs.js';
 import { ingestSessionRepoContext, clearSessionRepoContexts } from './session-repo-context-store.js';
 import { FloatingPanel } from './components/FloatingPanel.js';
 import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 import { AdminPage } from './pages/AdminPage.js';
+import { enterprisePlugin } from '@enterprise';
+import {
+  resolveEnterprisePanelLabel,
+  resolveEnterprisePanelTitle,
+  type ControlledNodesInitialTab,
+  type OpenControlledNodesOptions,
+} from './enterprise/contract.js';
+import type { ClientUserMeResponse } from '@shared/enterprise-contract.js';
 import { CronManager } from './pages/CronManager.js';
 import { SharedContextManagementPanel } from './components/SharedContextManagementPanel.js';
 import { ControlledNodesPanel } from './components/ControlledNodesPanel.js';
@@ -252,8 +302,9 @@ import {
   openRemoteDesktopWorkspaceHost,
   reorderRemoteDesktopWorkspaceHost,
 } from './remote-desktop-workspace-state.js';
-import { DaemonRemoteDesktopControl } from './components/DaemonRemoteDesktopControl.js';
+import { DaemonRemoteDesktopControl, resolveServerRemoteDesktopTarget } from './components/DaemonRemoteDesktopControl.js';
 import { listControllableMachines, type MachineListItem } from './api/machines.js';
+import { peekMachinesSnapshot, reloadMachines } from './hooks/useMachines.js';
 import { openRemoteDesktopReference } from './remote-desktop-open.js';
 import { ContextDiagnosticsPanel } from './components/ContextDiagnosticsPanel.js';
 import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.js';
@@ -261,9 +312,11 @@ import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
 import { DownloadTransferCenter } from './components/DownloadTransferCenter.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
+import { AndroidUpdateBanner } from './components/AndroidUpdateBanner.js';
 import { ServerSwitchWatermark } from './components/ServerSwitchWatermark.js';
 import { MobileSwipeHudOverlay, resolveMobileSwipeTargets, type MobileSwipeHudOverlayHandle } from './components/MobileSwipeHud.js';
 import { mergeUsageUpdate } from './usage-data.js';
+import { FoldedServerToggle } from './components/FoldedServerToggle.js';
 import { ServerIconBar } from './components/ServerIconBar.js';
 import { PushStatusBadge } from './components/PushStatusBadge.js';
 import { NewDevicePushPrompt, type NewDevicePushPromptServer } from './components/NewDevicePushPrompt.js';
@@ -272,19 +325,35 @@ import { SessionTree } from './components/SessionTree.js';
 import { P2pRingProgress } from './components/P2pRingProgress.js';
 import { useUnreadCounts } from './hooks/useUnreadCounts.js';
 import { useCronJobCount } from './hooks/useCronJobCount.js';
+import { useNonDeveloperMode } from './hooks/useNonDeveloperMode.js';
 import { SidebarPinnedPanel } from './components/SidebarPinnedPanel.js';
 import {
   DEFAULT_SUBSESSION_ACCENT_COLOR,
   getSubSessionAccentColorMap,
 } from './subsession-accent-colors.js';
 import { hasPinnedPanelServerProvenance, type PanelRenderContext } from './components/PinnedPanelRegistry.js';
-import { canSharedActorControlSession, isShareScopedState, shareTargetKey, type ShareDialogTarget, type ShareGrantSummary, type SharedStateSummary, type ShareTarget } from './tab-sharing-ui.js';
+import { canSharedActorControlSession, isShareGrantActive, isShareScopedState, shareTargetKey, type ShareDialogTarget, type ShareGrantSummary, type ShareRole, type SharedStateSummary, type ShareTarget } from './tab-sharing-ui.js';
 import {
   clearSharedTabRestoreMarker,
   findRememberedSharedEntry,
   readSharedTabRestoreMarker,
   rememberSharedTab,
 } from './shared-tab-restore.js';
+import {
+  buildSharedServerSubSessionStates,
+  findSharedEntryForServerTab,
+  getDirectSharedSubSessions,
+  isActiveRestrictedSharedServer,
+  mergeSharedServerSessions,
+  mergeSharedServerSubSessions,
+  resolveHashSharedEntryPlan,
+  resolvePreferredSharedEntryForServer,
+  resolvePreferredSharedEntryPlan,
+  resolveRestrictedSubSessionClick,
+  resolveRevokedSharedEntryRecoveryPlan,
+  shareRoleRank,
+  shareTargetsEqual,
+} from './shared-server-tabs.js';
 import './components/pinnedPanelTypes.js'; // register all panel types
 import {
   LOCAL_WEB_PREVIEW_PANEL_TYPE,
@@ -316,17 +385,28 @@ import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
 import {
   isNavigableMainSession,
   isSubSessionName,
+  mergeRestSessionList,
   mergeSessionListEntry,
   parseMainSessionName,
   resolveSharedSessionProject,
   type IncomingSessionListEntry,
 } from './session-list-merge.js';
+import {
+  clearCachedServerSessions,
+  readCachedServerSessions,
+  writeCachedServerSessions,
+} from './session-list-cache.js';
+import {
+  buildAccountScope,
+  clearCachedDaemonCapabilities,
+} from './daemon-capability-cache.js';
 import { isAskQuestionSessionVisible, type AskQuestionSessionVisibilityState } from './ask-question-visibility.js';
 import { resolveSessionInfoRuntimeType, resolveSubSessionRuntimeType } from './runtime-type.js';
 import { useSyncedPreference } from './hooks/useSyncedPreference.js';
-import { appendMissingServerOrder, normalizePinnedServers, sameOrderIds, toggleServerPin, sortServersByPreference } from './server-order.js';
+import { appendMissingServerOrder, normalizePinnedServers, partitionServersByFold, sameOrderIds, setServerListMembership, sortServersByPreference, toggleServerPin } from './server-order.js';
 import { parseString, parseBooleanish, usePref } from './hooks/usePref.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
+import { AGY_BANKED_RESETS_PREF_KEY } from '@shared/agy-banked-resets.js';
 import type { SharedActorEnvelope } from '@shared/tab-sharing.js';
 import { isP2pMemberEligibleSession } from '@shared/p2p-modes.js';
 import { PREF_KEY_DEFAULT_SHELL, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from './constants/prefs.js';
@@ -351,7 +431,11 @@ import {
 } from './onboarding.js';
 // useSwipeBack now handled inside FloatingPanel for discussion/repo pages
 import { WsClient, type P2pWorkflowRequestScope } from './ws-client.js';
-import { configure as configureApi, configureExpectedUserId, apiFetch, onAuthExpired, startProactiveRefresh, stopProactiveRefresh, refreshSessionIfStale, ApiError, configureApiKey, clearApiKey, fetchMe, getApiKey, normalizeLocalWebPreviewPath, listP2pRuns, discoverSharedEntries, openSharedEntry, SharedOpenTimeoutError, listManagedSharesForServer, type SharedEntrySummary } from './api.js';
+import { configure as configureApi, configureExpectedUserId, apiFetch, onAuthExpired, startProactiveRefresh, stopProactiveRefresh, refreshSessionIfStale, ApiError, configureApiKey, clearApiKey, fetchMe, getApiKey, normalizeLocalWebPreviewPath, listP2pRuns, discoverSharedEntries, openSharedEntry, SharedOpenTimeoutError, listManagedSharesForServer, updateMyServerPrivateDevicePolicy, type SharedEntrySummary, getApiBaseUrl } from './api.js';
+import { fetchAuthAccounts, switchAuthAccount, logoutAuthAccount, syncWebCookieUserMarker } from './api/multi-account.js';
+import { runTimelineAccountCleanup } from './timeline-account-cleanup.js';
+import { AccountSwitcher } from './components/AccountSwitcher.js';
+import { MAX_MULTI_ACCOUNTS, type SavedAccountInfo } from '@shared/multi-account.js';
 import { isNative, getServerUrl, clearServerUrl } from './native.js';
 import { recordPerfRender } from './perf-render-debug.js';
 import { isExpandedMobileViewport, isMobileDevice, subscribeDeviceLayoutChange } from './mobile-device.js';
@@ -363,8 +447,27 @@ import {
   initializeServerScopedAuth,
 } from './biometric-auth.js';
 import {
+  clearActiveAccountSession,
+  getActiveAccountId,
+  getSavedAccountCredentials,
+  listSavedAccounts,
+  removeSavedAccount,
+  clearAllSavedAccounts,
+  runWithServerAuthStorageLock,
+  storeAccountCredentials,
+  switchActiveAccount,
+  syncSavedAccountProfile,
+} from './biometric-auth-v3.js';
+import { preparePushNotificationsForAccountSwitch } from './push-account-switch.js';
+import {
+  getRegisteredPushTargets,
+  recordPendingPushUnregister,
+  type PendingPushUnregister,
+} from './push-token-registry.js';
+import {
   initPushNotifications,
   resetPushBadge,
+  stopAndroidBackgroundPushOnLogout,
   getLocalPushEnabledServers,
   fetchPushNotificationSettings,
   subscribePushEnabledServers,
@@ -425,7 +528,6 @@ import { applyNativePlatformClasses, isNativeMacDesktop, shouldUseIosMacTextScal
 import { useMacInputInset } from './mac-input-inset.js';
 import { boundedVisualViewportHeight, createSettledViewportUpdater } from './visual-viewport.js';
 import { pickReadableSessionDisplay } from '@shared/session-display.js';
-import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { loadLegacyCodexModelPreferenceForModelessSession } from './codex-model-preference.js';
 import { resolveQuickAgentDelegationModel } from './quick-agent-delegation-model.js';
 import { updateMainSessionLabel } from './session-label-api.js';
@@ -454,7 +556,22 @@ import {
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
 } from '@shared/remote-desktop-local-management.js';
-import { looselyEqual, markSessionRunningIfNeeded, updateSessionIfChanged } from './session-state-updates.js';
+import {
+  applyPendingDaemonModelSwitches,
+  collectSwitchedSubSessionModels,
+  doesTimelineEventMatchSessionInstance,
+  isDaemonModelSwitchUsagePayload,
+  isSessionSwitchSupersededBySync,
+  looselyEqual,
+  markSessionRunningIfNeeded,
+  reconcilePendingDaemonModelSwitches,
+  recordPendingDaemonModelSwitch,
+  resolveSubUsageUpdateDisplayModel,
+  updateSessionIfChanged,
+  type PendingDaemonModelSwitch,
+  type SessionSwitchBaseline,
+} from './session-state-updates.js';
+import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { createMapUpdateBatcher, type MapUpdateBatcher } from './map-update-batcher.js';
 import { useStructuralIdentity } from './hooks/useStructuralIdentity.js';
 import { CapabilityOperationNotice } from './components/CapabilityOperationNotice.js';
@@ -472,9 +589,102 @@ import {
   type AppUpdateRequiredDetail,
 } from './app-update.js';
 
-async function clearStoredAuthForServer(serverUrl?: string | null): Promise<void> {
+async function clearStoredAuthForServer(
+  serverUrl?: string | null,
+  userId?: string | null,
+  options?: { clearActiveSession?: boolean },
+): Promise<void> {
   try { await clearAuthKey(serverUrl); } catch { /* local revocation is best-effort */ }
   try { await clearAuthKeyId(serverUrl); } catch { /* local revocation is best-effort */ }
+  if (serverUrl) {
+    const resolvedUserId = userId || await getActiveAccountId(serverUrl).catch(() => null);
+    if (resolvedUserId) {
+      try { await removeSavedAccount(serverUrl, resolvedUserId); } catch { /* local revocation is best-effort */ }
+    }
+    if (options?.clearActiveSession) {
+      // Unconditionally clear active v3 pointer + v2 mirror so a late switch write never outlives logout.
+      try { await clearActiveAccountSession(serverUrl); } catch { /* local revocation is best-effort */ }
+    }
+  } else if (options?.clearActiveSession) {
+    try { await clearActiveAccountSession(serverUrl); } catch { /* local revocation is best-effort */ }
+  }
+}
+
+async function prepareNativeLogoutPushAndKeyRevocation(opts: {
+  serverUrl?: string | null;
+  activeUserId: string | null;
+  activeApiKey: string | null;
+}): Promise<{ failed: boolean; pendingItems: Array<Omit<PendingPushUnregister, 'updatedAt'>> }> {
+  const { serverUrl, activeUserId, activeApiKey } = opts;
+  let activeKeyId: string | null = null;
+  if (serverUrl && activeUserId) {
+    const saved = await getSavedAccountCredentials(serverUrl, activeUserId).catch(() => null);
+    activeKeyId = saved?.keyId ?? null;
+  }
+  if (!activeKeyId) {
+    activeKeyId = await getAuthKeyId(serverUrl).catch(() => null);
+  }
+
+  const pushTeardown = await preparePushNotificationsForAccountSwitch({
+    serverUrl,
+    fromUserId: activeUserId,
+    fromApiKey: activeApiKey,
+    requireConfirmed: true,
+  });
+
+  if (!pushTeardown.ok) {
+    const pendingItems: Array<Omit<PendingPushUnregister, 'updatedAt'>> = [];
+    if (serverUrl) {
+      const remaining = await getRegisteredPushTargets(serverUrl, activeUserId).catch(() => []);
+      for (const target of remaining) {
+        const retryKey = target.apiKey?.trim() || activeApiKey?.trim() || null;
+        const unregToken = target.unregisterToken?.trim() || null;
+        if (!unregToken && !retryKey) continue;
+        const effectiveKeyId = target.revokeKeyId ?? activeKeyId;
+        const sameKeyAlreadyConfirmedRevoked = Boolean(
+          effectiveKeyId
+          && target.revokeKeyId === effectiveKeyId
+          && target.keyRevoked === true,
+        );
+        pendingItems.push({
+          serverUrl: target.serverUrl,
+          userId: target.userId ?? activeUserId,
+          token: target.token,
+          platform: target.platform,
+          unregisterToken: unregToken,
+          apiKey: retryKey,
+          revokeKeyId: effectiveKeyId,
+          pushUnregistered: target.pushUnregistered === true || !target.token,
+          keyRevoked: !effectiveKeyId || sameKeyAlreadyConfirmedRevoked,
+        });
+      }
+    }
+    return { failed: true, pendingItems };
+  }
+
+  if (activeKeyId) {
+    try {
+      await apiFetch(`/api/auth/user/me/keys/${activeKeyId}`, {
+        method: 'DELETE',
+        ...(activeApiKey ? { bearerToken: activeApiKey, skipAuthExpired: true } : {}),
+      });
+    } catch {
+      return {
+        failed: true,
+        pendingItems: serverUrl && activeApiKey ? [{
+          serverUrl,
+          userId: activeUserId,
+          token: '',
+          platform: 'android',
+          apiKey: activeApiKey,
+          revokeKeyId: activeKeyId,
+          pushUnregistered: true,
+          keyRevoked: false,
+        }] : [],
+      };
+    }
+  }
+  return { failed: false, pendingItems: [] };
 }
 
 const DashboardPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/DashboardPage.js')).then((m) => ({ default: m.DashboardPage })));
@@ -733,6 +943,8 @@ interface ServerInfo {
   daemonVersion?: string | null;
   latestDaemonVersion?: string | null;
   createdAt: number;
+  isOwner?: boolean;
+  blockMyPrivateDevices?: boolean;
 }
 
 interface SharedReturnServer {
@@ -770,7 +982,7 @@ function formatSharedAccessError(
   t?: (key: string, options?: any) => string,
 ): string {
   if (error instanceof SharedOpenTimeoutError || (error instanceof Error && error.name === 'SharedOpenTimeoutError')) {
-    return t ? t('share.sharedWithMe.openTimeout') : 'Opening shared access timed out. Please try again.';
+    return t ? t('share.sharedWithMe.openTimeout') : 'Opening collaborative workspace timed out. Please try again.';
   }
   if (error instanceof ApiError) {
     try {
@@ -794,6 +1006,22 @@ function formatSharedAccessError(
   return String(error || (t ? t('share.sharedWithMe.openFailed') : 'share_failed'));
 }
 
+function isDefinitiveShareDenial(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.status === 403 || error.status === 404) return true;
+  try {
+    const parsed = JSON.parse(error.body) as { reason?: unknown; error?: unknown };
+    return parsed.reason === 'share-revoked'
+      || parsed.reason === 'share-expired'
+      || parsed.reason === 'share-target-unavailable'
+      || parsed.error === 'forbidden';
+  } catch {
+    return false;
+  }
+}
+
+const SHARED_DISCOVERY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000] as const;
+
 function sharedEntryFallbackFromHash(
   entryId: string | null,
   serverId: string | null,
@@ -815,7 +1043,7 @@ function sharedEntryFallbackFromHash(
 }
 
 function buildSharedOutStateFromShares(shares: ShareGrantSummary[]): SharedStateSummary | null {
-  const activeShares = shares.filter((share) => share.status === 'active');
+  const activeShares = shares.filter((share) => isShareGrantActive(share));
   if (activeShares.length === 0) return null;
   return {
     status: 'active',
@@ -833,7 +1061,7 @@ function buildSharedOutStateFromShares(shares: ShareGrantSummary[]): SharedState
 function indexManagedSharedStates(shares: ShareGrantSummary[]): Map<string, SharedStateSummary> {
   const grouped = new Map<string, ShareGrantSummary[]>();
   for (const share of shares) {
-    if (share.status !== 'active') continue;
+    if (!isShareGrantActive(share)) continue;
     const key = shareTargetKey(share.target);
     if (!key) continue;
     const existing = grouped.get(key);
@@ -859,27 +1087,6 @@ type RepoPanelTarget = {
 
 function getRepoDesktopWindowId(parentSubId?: string | null): string {
   return parentSubId ? DESKTOP_WINDOW_IDS.subsessionRepo(parentSubId) : DESKTOP_WINDOW_IDS.repo;
-}
-
-function findSharedEntryForHash(
-  entries: SharedEntrySummary[],
-  serverId: string,
-  sessionName: string | null,
-): SharedEntrySummary | null {
-  const candidates = entries.filter((entry) => entry.status === 'active' && entry.serverId === serverId);
-  if (sessionName) {
-    const main = candidates.find((entry) => (
-      entry.target.kind === 'main' && entry.target.sessionName === sessionName
-    ));
-    if (main) return main;
-    const subSession = candidates.find((entry) => (
-      entry.target.kind === 'subsession'
-      && (`deck_sub_${entry.target.subSessionId}` === sessionName
-        || entry.target.subSessionDisplayName === sessionName)
-    ));
-    if (subSession) return subSession;
-  }
-  return candidates.find((entry) => entry.target.kind === 'server') ?? null;
 }
 
 /**
@@ -913,6 +1120,8 @@ interface SharedOpenIntent {
   serverId: string;
   preferredSessionName: string | null;
   subSessionId?: string;
+  openSubSessionId?: string;
+  openSubSessionLayout?: 'normal' | 'maximized';
   source: 'ui' | 'external' | 'startup';
 }
 
@@ -933,6 +1142,7 @@ function detectExternalDocShareRouteToken(): string | null {
 }
 
 export function App() {
+  const [accountRemountKey, setAccountRemountKey] = useState(0);
   const [externalDocShareToken, setExternalDocShareToken] = useState<string | null>(() =>
     detectExternalDocShareRouteToken(),
   );
@@ -958,10 +1168,10 @@ export function App() {
     return <ExternalDocShareSpace token={externalDocShareToken} />;
   }
 
-  return <InternalMainApp />;
+  return <InternalMainApp key={accountRemountKey} onRemountAccountRoot={() => setAccountRemountKey((k) => k + 1)} />;
 }
 
-function InternalMainApp() {
+function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () => void }) {
   recordPerfRender('App');
   const { t: trans, i18n } = useTranslation();
   const transRef = useRef(trans);
@@ -991,6 +1201,8 @@ function InternalMainApp() {
   const sharedNavigationServerIdsRef = useRef<Set<string>>(new Set());
   const initialHashStateRef = useRef(resolveInitialRouteState());
   const initialSharedTabRestoreRef = useRef(readSharedTabRestoreMarker());
+  const ownedServerEpochRef = useRef(0);
+  const wsAuthoritativeServerEpochRef = useRef<{ serverId: string; epoch: number } | null>(null);
   const sharedOpenGenerationRef = useRef(0);
   const sharedOpenAbortRef = useRef<AbortController | null>(null);
   const sharedOpenIntentRef = useRef<SharedOpenIntent | null>(null);
@@ -1041,11 +1253,40 @@ function InternalMainApp() {
     };
   }, []);
   const sharedDiscoveryAbortRef = useRef<AbortController | null>(null);
+  const sharedDiscoveryInFlightRef = useRef<{
+    controller: AbortController;
+    promise: Promise<void>;
+    userId: string | null;
+    baseUrl: string | null;
+  } | null>(null);
+  const sharedDiscoveryRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sharedDiscoveryRetryCountRef = useRef(0);
+  const [sharedDiscoveryRetryPending, setSharedDiscoveryRetryPending] = useState(false);
+  const sharedEntriesSuccessSeqRef = useRef(0);
+  const [sharedEntriesSuccessSeq, setSharedEntriesSuccessSeq] = useState(0);
   const sharedDiscoveryGenerationRef = useRef(0);
+  const sharedFallbackRecoveryEpochRef = useRef(0);
+  const downgradedFallbackShareRef = useRef<{
+    entryId: string;
+    serverId: string;
+    requestedSessionName: string | null;
+    committed: boolean;
+    recoveryEpoch: number;
+    lastAttemptedDiscoverySeq: number;
+  } | null>(null);
+  const cancelDowngradedFallbackRecovery = useCallback(() => {
+    sharedFallbackRecoveryEpochRef.current += 1;
+    downgradedFallbackShareRef.current = null;
+  }, []);
   useEffect(() => {
     return () => {
       sharedDiscoveryAbortRef.current?.abort();
       sharedDiscoveryAbortRef.current = null;
+      sharedDiscoveryInFlightRef.current = null;
+      if (sharedDiscoveryRetryTimerRef.current) {
+        clearTimeout(sharedDiscoveryRetryTimerRef.current);
+        sharedDiscoveryRetryTimerRef.current = null;
+      }
     };
   }, []);
   const [daemonUpgradeRequests, setDaemonUpgradeRequests] = useState<Record<string, DaemonUpgradeRequestState>>({});
@@ -1112,13 +1353,20 @@ function InternalMainApp() {
       },
     };
   }, []);
-  const [managedShares, setManagedShares] = useState<ShareGrantSummary[]>([]);
+  const [managedSharesState, setManagedSharesState] = useState<{
+    serverId: string | null;
+    loaded: boolean;
+    shares: ShareGrantSummary[];
+  }>({ serverId: null, loaded: false, shares: [] });
+  const managedShares = managedSharesState.shares;
   // In-memory-only incognito preservation across server switches & reconnects.
   // Never written to localStorage / sessionStorage / IndexedDB.
   const incognitoOpenSubWindowsRef = useRef<Map<string, Set<string>>>(new Map());
   const incognitoMaximizedSubWindowsRef = useRef<Map<string, Set<string>>>(new Map());
   const incognitoActiveSessionByServerRef = useRef<Map<string, string>>(new Map());
   const incognitoMainSessionsByServerRef = useRef<Map<string, SessionInfo[]>>(new Map());
+  const sessionsRef = useRef<SessionInfo[]>([]);
+  const sessionsServerIdRef = useRef<string | null>(null);
   const manualStoppedMainSessionsRef = useRef<Set<string>>(new Set());
   const clearAuthState = useCallback(async (
     reason?: string,
@@ -1151,7 +1399,10 @@ function InternalMainApp() {
     // has completed. Native credential deletion is unconditional, so allowing a
     // fresh login while it is in flight could delete the newly stored key.
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
+    const stopPushPromise = isNative() ? stopAndroidBackgroundPushOnLogout().catch(() => {}) : Promise.resolve();
     authMutationGenerationRef.current += 1;
+    ownedServerEpochRef.current += 1;
+    wsAuthoritativeServerEpochRef.current = null;
     const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
     sharedOpenAbortRef.current?.abort();
     sharedOpenAbortRef.current = null;
@@ -1174,16 +1425,24 @@ function InternalMainApp() {
     clearSharedTabRestoreMarker();
     clearMessagePinsCache();
     clearMessagePinNavigation();
+    clearCachedDaemonCapabilities();
+    if (options?.preserveCredentials !== true) {
+      clearCachedServerSessions();
+    }
+    const activeAuthUserId = authRef.current?.userId ?? null;
     // A shared hash is only a navigation intent. Everything learned under the
     // expired identity is discarded before asynchronous credential cleanup.
     setAuth(null);
     authRef.current = null;
+    setRenameServerTarget(null);
     setSharedEntries([]);
     setServers([]);
     ownedServerIdsRef.current = new Set();
     sharedNavigationServerIdsRef.current = new Set();
     setServersLoaded(false);
     setServersSynced(false);
+    sessionsServerIdRef.current = null;
+    sessionsRef.current = [];
     setSessions([]);
     setSessionsLoaded(false);
     setSharedActiveDispatchIds(new Map());
@@ -1230,15 +1489,23 @@ function InternalMainApp() {
     setSharedHashRestorePending(preserveSharedRoute);
     setSharedEntries([]);
     setSharedEntriesError(null);
-    setManagedShares([]);
+    setManagedSharesState({ serverId: null, loaded: false, shares: [] });
     setManualDashboard(false);
+    dashboardReturnWorkspaceRef.current = null;
+    pendingDashboardTabCandidateRef.current = null;
     setAutoEnteringRecent(false);
     try {
       // If an invalidated login was already inside a native credential write,
       // let it settle first so this cleanup is guaranteed to be the last writer.
-      await Promise.allSettled(staleAuthAttempts);
+      await Promise.allSettled([...staleAuthAttempts, stopPushPromise]);
       if (!options?.preserveCredentials) {
-        await clearStoredAuthForServer(options?.credentialServerUrl);
+        if (isNative()) {
+          await runWithServerAuthStorageLock(options?.credentialServerUrl, async () => {
+            await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId, { clearActiveSession: true });
+          });
+        } else {
+          await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId, { clearActiveSession: true });
+        }
       }
     } finally {
       releaseCleanupGate();
@@ -1262,8 +1529,9 @@ function InternalMainApp() {
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
     clearApiKey();
+    clearCachedDaemonCapabilities();
     try {
-      const storedKey = await getAuthKey(url);
+      const storedKey = await runWithServerAuthStorageLock(url, () => getAuthKey(url));
       if (!storedKey || !attempt.isCurrent()) return;
       configureApiKey(storedKey);
       try {
@@ -1283,7 +1551,7 @@ function InternalMainApp() {
         // attempt may already be stale here; the URL-scoped deletion is still
         // required and cannot affect a different server selected afterward.
         if (err instanceof ApiError && err.status === 401) {
-          await clearStoredAuthForServer(url);
+          await runWithServerAuthStorageLock(url, () => clearStoredAuthForServer(url, null, { clearActiveSession: true }));
         }
         if (!attempt.isCurrent()) return;
         clearApiKey();
@@ -1367,9 +1635,25 @@ function InternalMainApp() {
   }, []);
   const [shareDialogTarget, setShareDialogTarget] = useState<ShareDialogTarget | null>(null);
   const [selectedShareTarget, setSelectedShareTarget] = useState<ShareTarget | null>(null);
+  const selectedShareTargetRef = useRef(selectedShareTarget);
+  selectedShareTargetRef.current = selectedShareTarget;
+  const [selectedShareCoverageRole, setSelectedShareCoverageRole] = useState<ShareRole | null>(null);
+  const selectedShareCoverageRoleRef = useRef(selectedShareCoverageRole);
+  selectedShareCoverageRoleRef.current = selectedShareCoverageRole;
   const [selectedSharedEntryId, setSelectedSharedEntryId] = useState<string | null>(
     () => initialHashStateRef.current.sharedEntryId,
   );
+  const selectedSharedEntryIdRef = useRef(selectedSharedEntryId);
+  selectedSharedEntryIdRef.current = selectedSharedEntryId;
+  const [deniedSharedEntryIds, setDeniedSharedEntryIds] = useState<ReadonlySet<string>>(() => new Set());
+  const deniedSharedEntryIdsRef = useRef<ReadonlySet<string>>(deniedSharedEntryIds);
+  deniedSharedEntryIdsRef.current = deniedSharedEntryIds;
+  const observedActiveSharedEntryIdsRef = useRef<Set<string>>(new Set());
+  const observedSharedEntriesByIdRef = useRef<Map<string, SharedEntrySummary>>(new Map());
+  const [authorizedScopedSubState, setAuthorizedScopedSubState] = useState<{
+    targetKey: string | null;
+    ids: ReadonlySet<string>;
+  }>(() => ({ targetKey: null, ids: new Set() }));
   const [sharedHashRestorePending, setSharedHashRestorePending] = useState(
     () => Boolean(initialHashStateRef.current.serverId),
   );
@@ -1377,12 +1661,93 @@ function InternalMainApp() {
   const [sharedReturnServer, setSharedReturnServer] = useState<SharedReturnServer | null>(null);
   const [showSharedReturnGuide, setShowSharedReturnGuide] = useState(false);
   const [sharedEntries, setSharedEntries] = useState<SharedEntrySummary[]>([]);
+  const sharedEntriesRef = useRef(sharedEntries);
+  sharedEntriesRef.current = sharedEntries;
+  const lastSharedEntryIdByServerRef = useRef<Map<string, string>>(new Map());
+  const visitedSharedSessionsByServerRef = useRef<Map<string, Map<string, SessionInfo>>>(new Map());
+  const visitedSharedSubSessionsByServerRef = useRef<Map<string, Map<string, SubSession>>>(new Map());
   const [sharedEntriesLoading, setSharedEntriesLoading] = useState(false);
   const [sharedEntriesLoaded, setSharedEntriesLoaded] = useState(false);
   const [sharedEntriesError, setSharedEntriesError] = useState<string | null>(null);
+  const activeSharedEntryConfirmedRevoked = useMemo(() => {
+    if (!selectedSharedEntryId || !sharedEntriesLoaded) return false;
+    if (deniedSharedEntryIds.has(selectedSharedEntryId)) return true;
+    const matching = sharedEntries.find((entry) => entry.id === selectedSharedEntryId);
+    if (matching) return matching.status !== 'active';
+    return observedActiveSharedEntryIdsRef.current.has(selectedSharedEntryId);
+  }, [deniedSharedEntryIds, selectedSharedEntryId, sharedEntries, sharedEntriesLoaded]);
+  const activeSharedEntryConfirmedRevokedRef = useRef(activeSharedEntryConfirmedRevoked);
+  activeSharedEntryConfirmedRevokedRef.current = activeSharedEntryConfirmedRevoked;
+  const revokedSharedTargetsForServer = useMemo(() => {
+    const revokedSessionNames = new Set<string>();
+    const revokedSubSessionIds = new Set<string>();
+    if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId) || !sharedEntriesLoaded) {
+      return { revokedSessionNames, revokedSubSessionIds };
+    }
+    const currentById = new Map<string, SharedEntrySummary>();
+    const activeEntries: SharedEntrySummary[] = [];
+    for (const entry of sharedEntries) {
+      if (entry.serverId !== selectedServerId) continue;
+      currentById.set(entry.id, entry);
+      if (entry.status === 'active' && !deniedSharedEntryIds.has(entry.id)) {
+        activeEntries.push(entry);
+      }
+    }
+    const activeMainNames = new Set<string>();
+    const activeSubIds = new Set<string>();
+    const hasActiveServerGrant = activeEntries.some((entry) => entry.target.kind === 'server');
+    for (const entry of activeEntries) {
+      if (entry.target.kind === 'main') activeMainNames.add(entry.target.sessionName);
+      if (entry.target.kind === 'subsession') {
+        activeSubIds.add(entry.target.subSessionId);
+        if (entry.parentSessionName) activeMainNames.add(entry.parentSessionName);
+      }
+    }
+    if (!hasActiveServerGrant) {
+      const checkRevoked = (entry: SharedEntrySummary) => {
+        if (entry.target.kind === 'main' && !activeMainNames.has(entry.target.sessionName)) {
+          revokedSessionNames.add(entry.target.sessionName);
+        }
+        if (entry.target.kind === 'subsession' && !activeSubIds.has(entry.target.subSessionId)) {
+          const stillCoveredByParent = Boolean(entry.parentSessionName && activeMainNames.has(entry.parentSessionName));
+          if (!stillCoveredByParent) revokedSubSessionIds.add(entry.target.subSessionId);
+        }
+      };
+      for (const entry of currentById.values()) {
+        if (entry.status !== 'active' || deniedSharedEntryIds.has(entry.id)) checkRevoked(entry);
+      }
+      for (const prev of observedSharedEntriesByIdRef.current.values()) {
+        if (prev.serverId !== selectedServerId) continue;
+        if (!currentById.has(prev.id)) checkRevoked(prev);
+      }
+      if (activeSharedEntryConfirmedRevoked && selectedShareTarget?.kind === 'main' && !activeMainNames.has(selectedShareTarget.sessionName)) {
+        revokedSessionNames.add(selectedShareTarget.sessionName);
+      }
+      if (activeSharedEntryConfirmedRevoked && selectedShareTarget?.kind === 'subsession' && !activeSubIds.has(selectedShareTarget.subSessionId)) {
+        revokedSubSessionIds.add(selectedShareTarget.subSessionId);
+      }
+    }
+    return { revokedSessionNames, revokedSubSessionIds };
+  }, [activeSharedEntryConfirmedRevoked, deniedSharedEntryIds, selectedServerId, selectedShareTarget, sharedEntries, sharedEntriesLoaded]);
+  const revokedSharedTargetsForServerRef = useRef(revokedSharedTargetsForServer);
+  revokedSharedTargetsForServerRef.current = revokedSharedTargetsForServer;
+  const scopedAuthorizedSubIds = useMemo<ReadonlySet<string>>(() => {
+    const activeTargetKey = selectedShareTarget ? shareTargetKey(selectedShareTarget) : null;
+    if (!activeTargetKey || authorizedScopedSubState.targetKey !== activeTargetKey) {
+      return new Set<string>();
+    }
+    const next = new Set<string>();
+    for (const id of authorizedScopedSubState.ids) {
+      if (!revokedSharedTargetsForServer.revokedSubSessionIds.has(id)) next.add(id);
+    }
+    return next;
+  }, [authorizedScopedSubState, revokedSharedTargetsForServer.revokedSubSessionIds, selectedShareTarget]);
+  const scopedAuthorizedSubIdsRef = useRef<ReadonlySet<string>>(scopedAuthorizedSubIds);
+  scopedAuthorizedSubIdsRef.current = scopedAuthorizedSubIds;
   const [presenceTick, setPresenceTick] = useState(0);
   const [openingSharedEntryId, setOpeningSharedEntryId] = useState<string | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobileFoldedOpen, setMobileFoldedOpen] = useState(false);
   const [mobileHideServerBar, setMobileHideServerBar] = useState(loadMobileHideServerBar);
   const [mobileHideTabBar, setMobileHideTabBar] = useState(() => localStorage.getItem('mobile_hide_tab_bar') === '1');
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => loadSidebarCollapsed());
@@ -1482,6 +1847,7 @@ function InternalMainApp() {
   // Sub-sessions now own their own FileBrowser inside SubSessionWindow
   // (rooted at sub.cwd, layered above the window) — no shared toggle needed.
   const [serverCtxMenu, setServerCtxMenu] = useState<{ server: ServerInfo; x: number; y: number } | null>(null);
+  const [renameServerTarget, setRenameServerTarget] = useState<ServerInfo | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ServerInfo | null>(null);
 
   useEffect(() => {
@@ -1574,7 +1940,7 @@ function InternalMainApp() {
 
   useEffect(() => {
     if (!serversSynced) return;
-    if (sharedHashRestorePending) return;
+    if (sharedHashRestorePending || sharedDiscoveryRetryPending) return;
     if (selectedShareTarget) return;
     if (!shouldResetSelectedServer(selectedServerId, servers, serversLoaded)) return;
     setSelectedServerId(null);
@@ -1585,7 +1951,7 @@ function InternalMainApp() {
     localStorage.removeItem('rcc_server_name');
     localStorage.removeItem('rcc_session');
     clearSharedTabRestoreMarker();
-  }, [selectedServerId, servers, serversLoaded, serversSynced, selectedShareTarget, sharedHashRestorePending]);
+  }, [selectedServerId, servers, serversLoaded, serversSynced, selectedShareTarget, sharedDiscoveryRetryPending, sharedHashRestorePending]);
 
   useEffect(() => {
     let cleanup = () => {};
@@ -1919,9 +2285,18 @@ function InternalMainApp() {
   // Native: init push notifications after login
   useEffect(() => {
     if (!auth || !isNative()) return;
+    let cancelled = false;
+    const expectedAuth = { userId: auth.userId, baseUrl: auth.baseUrl };
+    const expectedGeneration = authMutationGenerationRef.current;
     getAuthKey(auth.baseUrl).then((key) => {
-      if (key) initPushNotifications(key, auth.baseUrl).catch(console.warn);
-    });
+      if (cancelled || !key) return;
+      if (authMutationGenerationRef.current !== expectedGeneration) return;
+      if (authRef.current?.userId !== expectedAuth.userId || authRef.current?.baseUrl !== expectedAuth.baseUrl) return;
+      initPushNotifications(key, expectedAuth.baseUrl, expectedAuth.userId).catch(console.warn);
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [auth]);
 
   // Native: clear server-side push badge whenever the app becomes visible with
@@ -2063,10 +2438,15 @@ function InternalMainApp() {
         return;
       }
       const authState: AuthState = { userId: user.id, baseUrl };
-      authMutationGenerationRef.current += 1;
+      if (!authRef.current || authRef.current.userId !== authState.userId || authRef.current.baseUrl !== authState.baseUrl) {
+        authMutationGenerationRef.current += 1;
+      }
       configureExpectedUserId(user.id);
       setFileRelayUser(user.id);
       setServerR2RelayEnabled(user.r2RelayEnabled === true);
+      if (typeof syncWebCookieUserMarker === 'function') {
+        syncWebCookieUserMarker(user.id, { broadcastIfChanged: true });
+      }
       localStorage.setItem('rcc_auth', JSON.stringify(authState));
       setAuth((prev) => {
         if (prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl) return prev;
@@ -2183,18 +2563,39 @@ function InternalMainApp() {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [auth, clearAuthState]);
 
-  const handleRenameServer = useCallback(async (server: ServerInfo) => {
-    const newName = prompt('Rename server:', server.name);
-    if (!newName || newName.trim() === server.name) return;
-    try {
-      await apiFetch(`/api/server/${server.id}/name`, { method: 'PATCH', body: JSON.stringify({ name: newName.trim() }) });
-      setServers((prev) => prev.map((s) => s.id === server.id ? { ...s, name: newName.trim() } : s));
-      if (server.id === selectedServerId) {
-        setSelectedServerName(newName.trim());
-        localStorage.setItem('rcc_server_name', newName.trim());
-      }
-    } catch { /* ignore */ }
-  }, [selectedServerId]);
+  useEffect(() => {
+    if (!auth) return;
+    let lastSyncAt = 0;
+    const syncHotwords = () => {
+      const now = Date.now();
+      if (now - lastSyncAt < 1500) return;
+      lastSyncAt = now;
+      void syncVoiceHotwordsFromServer();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') syncHotwords();
+    };
+    window.addEventListener('focus', syncHotwords);
+    window.addEventListener('online', syncHotwords);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('focus', syncHotwords);
+      window.removeEventListener('online', syncHotwords);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [auth]);
+
+  const confirmRenameServer = useCallback(async (server: ServerInfo, name: string) => {
+    const authGeneration = authMutationGenerationRef.current;
+    await apiFetch(`/api/server/${server.id}/name`, { method: 'PATCH', body: JSON.stringify({ name }) });
+    if (!appMountedRef.current || authGeneration !== authMutationGenerationRef.current) return;
+    setServers((prev) => prev.map((s) => s.id === server.id ? { ...s, name } : s));
+    if (server.id === selectedServerIdRef.current) {
+      setSelectedServerName(name);
+      safeLocalStorageSetItem('rcc_server_name', name);
+    }
+    setRenameServerTarget((current) => current === server ? null : current);
+  }, []);
 
   const handleUpgradeDaemon = useCallback(async (server: ServerInfo) => {
     setDaemonUpgradeConfirmTarget(server);
@@ -2268,7 +2669,7 @@ function InternalMainApp() {
     }
   }, [selectedServerId, trans]);
 
-  const applyServerInventory = useCallback((incoming: ServerInfo[]) => {
+  const applyServerInventory = useCallback((incoming: ServerInfo[], options?: { requestStartedAt?: number }) => {
     // Authoritative ownership, kept apart from `servers` on purpose.
     // `handleOpenSharedEntry` merges the shared server into `servers` so the
     // rest of the UI can render it, which makes that array a MIXED inventory:
@@ -2313,17 +2714,38 @@ function InternalMainApp() {
       knownOwnedServerIdsRef.current = new Set(nextOwnedIds);
     }
 
-    setServers((previous) => mergeServerNavigation(incoming, previous, sharedNavigationServerIdsRef.current));
+    setServers((previous) => mergeServerNavigation(incoming, previous, sharedNavigationServerIdsRef.current, options));
   }, []);
+
+  const serverLoadSeqRef = useRef(0);
+  const serverLoadAppliedSeqRef = useRef(0);
+  const lastServerRefreshAtRef = useRef(0);
 
   // Load servers list whenever auth is available
   const loadServers = useCallback(async () => {
-    if (!auth) return;
+    if (!auth || !authRef.current || authRef.current.userId !== auth.userId) {
+      return;
+    }
+    const requestUserId = auth.userId;
+    const requestEndpoint = getApiBaseUrl();
+    const requestStartedAt = Date.now();
+    const requestSeq = ++serverLoadSeqRef.current;
+    lastServerRefreshAtRef.current = requestStartedAt;
     try {
       const [data, machinesData] = await Promise.all([
         apiFetch<{ servers: ServerInfo[] }>('/api/server'),
         apiFetch<{ machines?: Array<{ serverId?: unknown }> }>('/api/machines').catch(() => null),
       ]);
+      const currentAuth = authRef.current;
+      const isAuthValid = Boolean(
+        currentAuth &&
+        currentAuth.userId === requestUserId &&
+        getApiBaseUrl() === requestEndpoint
+      );
+      if (!isAuthValid || requestSeq < serverLoadAppliedSeqRef.current) {
+        return;
+      }
+      serverLoadAppliedSeqRef.current = requestSeq;
       if (Array.isArray(machinesData?.machines)) {
         const machineIds = sanitizePushEnabledServerIds(
           machinesData.machines.map((m) => (typeof m.serverId === 'string' ? m.serverId : '')),
@@ -2331,18 +2753,27 @@ function InternalMainApp() {
         controlledMachineServerIdsRef.current = machineIds;
         setControlledMachineServerIds(machineIds);
       }
-      applyServerInventory(data.servers);
+      applyServerInventory(data.servers, { requestStartedAt });
       setServersSynced(true);
     } catch {
       // Preserve the last known list on refresh failures. The request is still
       // considered resolved so the UI can escape the initial connecting gate.
     } finally {
-      setServersLoaded(true);
-      setPresenceTick((t) => (t + 1) % 1_000_000);
+      const currentAuth = authRef.current;
+      const isAuthValid = Boolean(
+        currentAuth &&
+        currentAuth.userId === requestUserId &&
+        getApiBaseUrl() === requestEndpoint
+      );
+      if (isAuthValid && requestSeq >= serverLoadAppliedSeqRef.current) {
+        setServersLoaded(true);
+        setPresenceTick((t) => (t + 1) % 1_000_000);
+      }
     }
   }, [auth, applyServerInventory]);
 
   useEffect(() => {
+    lastServerRefreshAtRef.current = 0;
     setServersLoaded(false);
     setServersSynced(false);
     knownOwnedServerIdsRef.current = null;
@@ -2365,7 +2796,47 @@ function InternalMainApp() {
   // Periodically refresh server list so lastHeartbeatAt stays current
   const lastSharedAuthUserIdRef = useRef<string | null>(null);
 
-  const refreshSharedEntries = useCallback(async (options?: { silent?: boolean }) => {
+  const refreshSharedEntriesRef = useRef<((options?: { silent?: boolean; isRetry?: boolean; coalesceInFlight?: boolean }) => Promise<void>) | null>(null);
+
+  const refreshSharedEntries = useCallback(async (options?: { silent?: boolean; isRetry?: boolean; coalesceInFlight?: boolean }) => {
+    const currentUserId = authRef.current?.userId ?? null;
+    const currentBaseUrl = authRef.current?.baseUrl ?? null;
+
+    // Preserve an active same-auth discovery when foreground/focus fires while
+    // cold-start or manual discovery is already running; explicit refreshes and
+    // 30s interval polls still supersede stalled requests.
+    const inFlight = sharedDiscoveryInFlightRef.current;
+    if (
+      options?.coalesceInFlight &&
+      !options?.isRetry &&
+      currentUserId &&
+      inFlight &&
+      !inFlight.controller.signal.aborted &&
+      inFlight.userId === currentUserId &&
+      inFlight.baseUrl === currentBaseUrl
+    ) {
+      return inFlight.promise;
+    }
+
+    if (
+      options?.coalesceInFlight &&
+      !options?.isRetry &&
+      currentUserId &&
+      lastSharedAuthUserIdRef.current === currentUserId &&
+      sharedDiscoveryRetryTimerRef.current !== null
+    ) {
+      return;
+    }
+
+    if (!options?.isRetry && sharedDiscoveryRetryTimerRef.current) {
+      clearTimeout(sharedDiscoveryRetryTimerRef.current);
+      sharedDiscoveryRetryTimerRef.current = null;
+      if (!options?.silent) {
+        sharedDiscoveryRetryCountRef.current = 0;
+        setSharedDiscoveryRetryPending(false);
+      }
+    }
+
     // Abort any prior in-flight discovery
     sharedDiscoveryAbortRef.current?.abort();
     const abortController = new AbortController();
@@ -2373,11 +2844,27 @@ function InternalMainApp() {
 
     const currentDiscoveryGen = ++sharedDiscoveryGenerationRef.current;
     const currentAuthGen = authMutationGenerationRef.current;
-    const currentUserId = authRef.current?.userId ?? null;
-    const currentBaseUrl = authRef.current?.baseUrl ?? null;
 
     if (!authRef.current || !currentUserId) {
+      sharedDiscoveryInFlightRef.current = null;
+      if (sharedDiscoveryRetryTimerRef.current) {
+        clearTimeout(sharedDiscoveryRetryTimerRef.current);
+        sharedDiscoveryRetryTimerRef.current = null;
+      }
+      sharedDiscoveryRetryCountRef.current = 0;
+      setSharedDiscoveryRetryPending(false);
+      sharedEntriesSuccessSeqRef.current = 0;
+      setSharedEntriesSuccessSeq(0);
+      cancelDowngradedFallbackRecovery();
       lastSharedAuthUserIdRef.current = null;
+      lastSharedEntryIdByServerRef.current.clear();
+      visitedSharedSessionsByServerRef.current.clear();
+      visitedSharedSubSessionsByServerRef.current.clear();
+      observedActiveSharedEntryIdsRef.current.clear();
+      observedSharedEntriesByIdRef.current.clear();
+      deniedSharedEntryIdsRef.current = new Set();
+      setDeniedSharedEntryIds(new Set());
+      setSelectedShareCoverageRole(null);
       setSharedEntries([]);
       setSharedEntriesError(null);
       setSharedEntriesLoaded(false);
@@ -2387,9 +2874,24 @@ function InternalMainApp() {
     // Account switch boundary: if switching users, immediately clear prior user's shared entries
     if (lastSharedAuthUserIdRef.current !== currentUserId) {
       lastSharedAuthUserIdRef.current = currentUserId;
+      sharedDiscoveryRetryCountRef.current = 0;
+      setSharedDiscoveryRetryPending(false);
+      sharedEntriesSuccessSeqRef.current = 0;
+      setSharedEntriesSuccessSeq(0);
+      cancelDowngradedFallbackRecovery();
+      lastSharedEntryIdByServerRef.current.clear();
+      visitedSharedSessionsByServerRef.current.clear();
+      visitedSharedSubSessionsByServerRef.current.clear();
+      observedActiveSharedEntryIdsRef.current.clear();
+      observedSharedEntriesByIdRef.current.clear();
+      deniedSharedEntryIdsRef.current = new Set();
+      setDeniedSharedEntryIds(new Set());
+      setSelectedShareCoverageRole(null);
       setSharedEntries([]);
     }
     if (!options?.silent) {
+      deniedSharedEntryIdsRef.current = new Set();
+      setDeniedSharedEntryIds(new Set());
       setSharedEntriesLoading(true);
       setSharedEntriesLoaded(false);
       setSharedEntriesError(null);
@@ -2414,65 +2916,139 @@ function InternalMainApp() {
       authRef.current?.baseUrl === currentBaseUrl
     );
 
-    try {
-      const entries = await discoverSharedEntries({ signal: abortController.signal });
+    const runDiscovery = (async () => {
+      try {
+        const entries = await discoverSharedEntries({ signal: abortController.signal });
 
-      if (!isCurrentValidRequest()) return;
+        if (!isCurrentValidRequest()) return;
 
-      const activeIds = new Set(entries.filter((entry) => entry.status === 'active').map((entry) => entry.serverId));
-      sharedNavigationServerIdsRef.current = activeIds;
-      setSharedEntries(entries);
+        sharedDiscoveryRetryCountRef.current = 0;
+        if (sharedDiscoveryRetryTimerRef.current) {
+          clearTimeout(sharedDiscoveryRetryTimerRef.current);
+          sharedDiscoveryRetryTimerRef.current = null;
+        }
+        setSharedDiscoveryRetryPending(false);
+        sharedEntriesSuccessSeqRef.current += 1;
+        setSharedEntriesSuccessSeq(sharedEntriesSuccessSeqRef.current);
 
-      // Build mapping of freshest known heartbeat per serverId from active grants
-      const grantMap = new Map<string, SharedEntrySummary>();
-      for (const entry of entries) {
-        if (entry.status === 'active' && typeof entry.lastHeartbeatAt === 'number') {
-          const cur = grantMap.get(entry.serverId);
-          if (!cur || (typeof cur.lastHeartbeatAt === 'number' && entry.lastHeartbeatAt > cur.lastHeartbeatAt)) {
-            grantMap.set(entry.serverId, entry);
+        const activeIds = new Set(entries.filter((entry) => entry.status === 'active').map((entry) => entry.serverId));
+        sharedNavigationServerIdsRef.current = activeIds;
+        for (const entry of entries) {
+          if (entry.status === 'active') {
+            observedActiveSharedEntryIdsRef.current.add(entry.id);
+            observedSharedEntriesByIdRef.current.set(entry.id, entry);
           }
         }
-      }
+        setSharedEntries(entries);
 
-      // Update visited shared server heartbeat snapshots so leaving them >60s does not falsely grey them out
-      setServers((previous) => previous.map((server) => {
-        if (ownedServerIdsRef.current.has(server.id)) return server;
-        const grant = grantMap.get(server.id);
-        if (!grant || typeof grant.lastHeartbeatAt !== 'number') return server;
-        const grantObservedAt = grant.statusObservedAt ?? grant.lastHeartbeatAt;
-        const serverObservedAt = (server as any).statusObservedAt ?? server.lastHeartbeatAt ?? 0;
-        // If the server was explicitly marked offline, an old or same-heartbeat grant must not overwrite it
-        if (server.status === 'offline' && grantObservedAt <= serverObservedAt && grant.lastHeartbeatAt <= (server.lastHeartbeatAt ?? 0)) {
+        // Build mapping of freshest known heartbeat per serverId from active grants
+        const grantMap = new Map<string, SharedEntrySummary>();
+        for (const entry of entries) {
+          if (entry.status === 'active' && typeof entry.lastHeartbeatAt === 'number') {
+            const cur = grantMap.get(entry.serverId);
+            if (!cur || (typeof cur.lastHeartbeatAt === 'number' && entry.lastHeartbeatAt > cur.lastHeartbeatAt)) {
+              grantMap.set(entry.serverId, entry);
+            }
+          }
+        }
+
+        // Update visited shared server heartbeat snapshots so leaving them >60s does not falsely grey them out
+        setServers((previous) => previous.map((server) => {
+          if (ownedServerIdsRef.current.has(server.id)) return server;
+          const grant = grantMap.get(server.id);
+          if (!grant || typeof grant.lastHeartbeatAt !== 'number') return server;
+          const grantObservedAt = grant.statusObservedAt ?? grant.lastHeartbeatAt;
+          const serverObservedAt = (server as any).statusObservedAt ?? server.lastHeartbeatAt ?? 0;
+          // If the server was explicitly marked offline, an old or same-heartbeat grant must not overwrite it
+          if (server.status === 'offline' && grantObservedAt <= serverObservedAt && grant.lastHeartbeatAt <= (server.lastHeartbeatAt ?? 0)) {
+            return server;
+          }
+          if (!server.lastHeartbeatAt || grant.lastHeartbeatAt > server.lastHeartbeatAt || (grant.lastHeartbeatAt === server.lastHeartbeatAt && server.status !== 'offline')) {
+            return {
+              ...server,
+              status: grant.serverStatus ?? server.status,
+              lastHeartbeatAt: grant.lastHeartbeatAt,
+              statusObservedAt: grantObservedAt,
+            };
+          }
           return server;
+        }).filter((server) => ownedServerIdsRef.current.has(server.id) || activeIds.has(server.id)));
+      } catch (err) {
+        if (!isCurrentGeneration()) return;
+        // On network failure during refresh: preserve existing entries; do not clear to []
+        if (!options?.silent) {
+          setSharedEntriesError(formatSharedAccessError(err, transRef.current));
         }
-        if (!server.lastHeartbeatAt || grant.lastHeartbeatAt > server.lastHeartbeatAt || (grant.lastHeartbeatAt === server.lastHeartbeatAt && server.status !== 'offline')) {
-          return {
-            ...server,
-            status: grant.serverStatus ?? server.status,
-            lastHeartbeatAt: grant.lastHeartbeatAt,
-            statusObservedAt: grantObservedAt,
-          };
+        const attempt = sharedDiscoveryRetryCountRef.current;
+        if (
+          appMountedRef.current &&
+          sharedEntriesRef.current.length === 0 &&
+          attempt < SHARED_DISCOVERY_RETRY_DELAYS_MS.length &&
+          !sharedDiscoveryRetryTimerRef.current
+        ) {
+          const delayMs = SHARED_DISCOVERY_RETRY_DELAYS_MS[attempt]!;
+          sharedDiscoveryRetryCountRef.current = attempt + 1;
+          setSharedDiscoveryRetryPending(true);
+          sharedDiscoveryRetryTimerRef.current = setTimeout(() => {
+            sharedDiscoveryRetryTimerRef.current = null;
+            void refreshSharedEntriesRef.current?.({ silent: true, isRetry: true });
+          }, delayMs);
+        } else if (!sharedDiscoveryRetryTimerRef.current) {
+          setSharedDiscoveryRetryPending(false);
         }
-        return server;
-      }).filter((server) => ownedServerIdsRef.current.has(server.id) || activeIds.has(server.id)));
-    } catch (err) {
-      if (!isCurrentGeneration()) return;
-      // On network failure during refresh: preserve existing entries; do not clear to []
-      if (!options?.silent) {
-        setSharedEntriesError(formatSharedAccessError(err, transRef.current));
+      } finally {
+        clearTimeout(timeoutTimer);
+        if (sharedDiscoveryAbortRef.current === abortController) {
+          sharedDiscoveryAbortRef.current = null;
+        }
+        if (sharedDiscoveryInFlightRef.current?.controller === abortController) {
+          sharedDiscoveryInFlightRef.current = null;
+        }
+        if (isCurrentGeneration()) {
+          setSharedEntriesLoading(false);
+          setSharedEntriesLoaded(true);
+          setPresenceTick((t) => (t + 1) % 1_000_000);
+        }
       }
-    } finally {
-      clearTimeout(timeoutTimer);
-      if (sharedDiscoveryAbortRef.current === abortController) {
-        sharedDiscoveryAbortRef.current = null;
-      }
-      if (isCurrentGeneration()) {
-        setSharedEntriesLoading(false);
-        setSharedEntriesLoaded(true);
-        setPresenceTick((t) => (t + 1) % 1_000_000);
-      }
-    }
+    })();
+
+    sharedDiscoveryInFlightRef.current = {
+      controller: abortController,
+      promise: runDiscovery,
+      userId: currentUserId,
+      baseUrl: currentBaseUrl,
+    };
+    return runDiscovery;
   }, [auth]);
+  refreshSharedEntriesRef.current = refreshSharedEntries;
+
+  const handleToggleSharedPrivateDeviceBlock = useCallback(async (serverId: string, blockPrivateDevices: boolean) => {
+    const requestAuthGen = authMutationGenerationRef.current;
+    const requestUserId = authRef.current?.userId ?? null;
+    const requestBaseUrl = authRef.current?.baseUrl ?? null;
+    const res = await updateMyServerPrivateDevicePolicy(serverId, blockPrivateDevices);
+    const currentAuth = authRef.current;
+    if (
+      !requestUserId
+      || requestBaseUrl === null
+      || authMutationGenerationRef.current !== requestAuthGen
+      || !currentAuth
+      || currentAuth.userId !== requestUserId
+      || currentAuth.baseUrl !== requestBaseUrl
+    ) {
+      return;
+    }
+    setSharedEntries((prev) => prev.map((entry) => (
+      entry.serverId === serverId
+        ? { ...entry, blockMyPrivateDevices: res.blockPrivateDevices }
+        : entry
+    )));
+    setServers((prev) => prev.map((srv) => (
+      srv.id === serverId
+        ? { ...srv, blockMyPrivateDevices: res.blockPrivateDevices }
+        : srv
+    )));
+  }, []);
 
   useEffect(() => {
     if (!auth) return;
@@ -2480,28 +3056,58 @@ function InternalMainApp() {
       void loadServers();
       void refreshSharedEntries({ silent: true });
     }, 30_000);
-    return () => clearInterval(id);
+
+    const handleForeground = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastServerRefreshAtRef.current < 10_000) return;
+      void loadServers();
+      void refreshSharedEntries({ silent: true, coalesceInFlight: true });
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleForeground);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleForeground);
+    }
+
+    return () => {
+      clearInterval(id);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleForeground);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleForeground);
+      }
+    };
   }, [auth, loadServers, refreshSharedEntries]);
 
   useEffect(() => {
+    if (initialAuthVerificationPending) return;
     void refreshSharedEntries();
-  }, [refreshSharedEntries]);
+  }, [initialAuthVerificationPending, refreshSharedEntries]);
 
   const managedSharesGenerationRef = useRef(0);
   const refreshManagedShares = useCallback(async () => {
     const generation = ++managedSharesGenerationRef.current;
     const targetServerId = selectedServerId;
     if (!auth || !targetServerId || selectedShareTarget) {
-      setManagedShares([]);
+      setManagedSharesState({ serverId: null, loaded: false, shares: [] });
       return;
     }
+    setManagedSharesState((prev) => (
+      prev.serverId === targetServerId
+        ? prev
+        : { serverId: targetServerId, loaded: false, shares: [] }
+    ));
     try {
       const shares = await listManagedSharesForServer(targetServerId);
       if (generation !== managedSharesGenerationRef.current || selectedServerIdRef.current !== targetServerId) return;
-      setManagedShares(shares);
+      setManagedSharesState({ serverId: targetServerId, loaded: true, shares });
     } catch {
       if (generation !== managedSharesGenerationRef.current || selectedServerIdRef.current !== targetServerId) return;
-      setManagedShares([]);
+      setManagedSharesState({ serverId: targetServerId, loaded: false, shares: [] });
     }
   }, [auth, selectedServerId, selectedShareTarget]);
 
@@ -2513,15 +3119,26 @@ function InternalMainApp() {
   useEffect(() => {
     if (!auth || !selectedServerId || selectedShareTarget || sharedHashRestorePending) return;
     const targetServerId = selectedServerId;
+    const requestEpoch = ownedServerEpochRef.current;
     let cancelled = false;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5_000); // 5s timeout — don't block UI on slow network
+    const isCurrentPreAuthoritativeRest = () => (
+      !cancelled
+      && !ctrl.signal.aborted
+      && selectedServerIdRef.current === targetServerId
+      && ownedServerEpochRef.current === requestEpoch
+      && !(
+        wsAuthoritativeServerEpochRef.current?.serverId === targetServerId
+        && wsAuthoritativeServerEpochRef.current?.epoch === requestEpoch
+      )
+    );
     apiFetch<{ sessions: Array<{ name: string; project_name: string; role: string; agent_type: string; agent_version?: string; state: string; error?: string | null; project_dir?: string; runtime_type?: 'process' | 'transport'; label?: string | null; description?: string | null }> }>(
       `/api/server/${targetServerId}/sessions`,
       { signal: ctrl.signal },
     ).then((data) => {
       clearTimeout(timer);
-      if (cancelled || ctrl.signal.aborted || selectedServerIdRef.current !== targetServerId) return;
+      if (!isCurrentPreAuthoritativeRest()) return;
       const mapped: SessionInfo[] = data.sessions.map((s) => ({
         name: s.name,
         project: s.project_name,
@@ -2547,46 +3164,103 @@ function InternalMainApp() {
         quotaMeta: undefined,
       }));
       const preservedIncognito = incognitoMainSessionsByServerRef.current.get(targetServerId) ?? [];
+      const currentServerSessions = sessionsServerIdRef.current === targetServerId ? sessionsRef.current : [];
+      const mergedForNav = mergeRestSessionList(mapped, currentServerSessions, preservedIncognito);
+      if (isCurrentPreAuthoritativeRest()) {
+        sessionsServerIdRef.current = targetServerId;
+        sessionsRef.current = mergedForNav;
+      }
       setSessions((prev) => {
-        const mergedLoaded = mapped.map((s) => {
-          const existing = prev.find((p) => p.name === s.name);
-          return mergeSessionListEntry(s as IncomingSessionListEntry, existing);
-        });
-        const loadedNames = new Set(mergedLoaded.map((s) => s.name));
-        const incogByName = new Map<string, SessionInfo>();
-        for (const s of preservedIncognito) {
-          if (s.incognito && !loadedNames.has(s.name)) incogByName.set(s.name, s);
-        }
-        for (const s of prev) {
-          if (s.incognito && !loadedNames.has(s.name)) incogByName.set(s.name, s);
-        }
-        return incogByName.size > 0 ? [...mergedLoaded, ...incogByName.values()] : mergedLoaded;
+        if (!isCurrentPreAuthoritativeRest()) return prev;
+        return mergeRestSessionList(mapped, prev, preservedIncognito);
       });
-      const loadedNamesSet = new Set(mapped.map((s) => s.name));
-      const allForNav = [
-        ...mapped,
-        ...preservedIncognito.filter((s) => !loadedNamesSet.has(s.name)),
-      ];
-      const navigableMapped = allForNav.filter(isNavigableMainSession);
+      const navigableMapped = mergedForNav.filter(isNavigableMainSession);
+      const restConfirmedNormalNames = mapped
+        .filter((session) => isNavigableMainSession(session) && session.incognito !== true)
+        .map((session) => session.name);
       // Only mark loaded if we got data — empty means daemon hasn't synced yet,
       // so wait for WS session_list to avoid flashing "No active sessions"
-      if (allForNav.length > 0) {
+      if (mapped.length > 0 || preservedIncognito.length > 0) {
         setSessionsLoaded(true);
       }
       // Restore the last tab for this server, never the global session value
       // left by another server. A stale/missing snapshot safely falls back
       // to the first navigable tab -- without being recorded as the user's
       // choice, so the memory of what they really had open is kept.
-      restoreLastTabRef.current(targetServerId, navigableMapped.map((session) => session.name));
+      if (isCurrentPreAuthoritativeRest() && navigableMapped.length > 0) {
+        const pendingCandidate = pendingDashboardTabCandidateRef.current;
+        if (pendingCandidate && pendingCandidate.serverId === targetServerId) {
+          if (!pendingCandidate.incognito && restConfirmedNormalNames.includes(pendingCandidate.sessionName)) {
+            pendingDashboardTabCandidateRef.current = null;
+            selectMainSessionTabNavRef.current(pendingCandidate.sessionName);
+          }
+          // Otherwise keep pendingCandidate until authoritative WS session_list settles:
+          // REST cannot confirm incognito rows or cached normal rows omitted from DB rows.
+        } else {
+          restoreLastTabRef.current(targetServerId, navigableMapped.map((session) => session.name));
+        }
+      }
     }).catch(() => { clearTimeout(timer); /* WS fallback */ });
     return () => { cancelled = true; clearTimeout(timer); ctrl.abort(); };
   }, [auth, selectedServerId, selectedShareTarget, sharedHashRestorePending]);
 
-  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [sessions, setSessions] = useState<SessionInfo[]>(() => {
+    const initialServerId = initialHashStateRef.current.serverId;
+    if (!initialServerId || initialHashStateRef.current.sharedEntryId || initialSharedTabRestoreRef.current) {
+      return [];
+    }
+    return readCachedServerSessions(initialServerId);
+  });
+  sessionsRef.current = sessions;
+  sessionsServerIdRef.current = selectedServerId;
+  const isIncognitoMainSessionName = useCallback((
+    serverId: string | null | undefined,
+    sessionName: string | null | undefined,
+    serverSessions?: readonly SessionInfo[],
+  ) => {
+    if (!serverId || !sessionName) return false;
+    const ownedSessions = serverSessions
+      ?? (sessionsServerIdRef.current === serverId ? sessionsRef.current : undefined);
+    return isIncognitoTimelineSession(serverId, sessionName)
+      || (ownedSessions?.some((s) => s.name === sessionName && s.incognito === true) ?? false)
+      || (incognitoMainSessionsByServerRef.current.get(serverId)?.some((s) => s.name === sessionName) ?? false);
+  }, []);
+  const writeSafeHashState = useCallback((
+    serverId: string | null,
+    sessionName: string | null,
+    sharedEntryId: string | null = null,
+  ) => {
+    const safeSession = serverId && sessionName && isIncognitoMainSessionName(serverId, sessionName)
+      ? null
+      : sessionName;
+    writeHashState(serverId, safeSession, sharedEntryId);
+  }, [isIncognitoMainSessionName]);
   const [sharedActiveDispatchIds, setSharedActiveDispatchIds] = useState<Map<string, string>>(() => new Map());
+  const [pendingDaemonModelSwitches, setPendingDaemonModelSwitches] = useState<Map<string, PendingDaemonModelSwitch>>(() => new Map());
+  const effectiveMainSessions = useMemo(
+    () => applyPendingDaemonModelSwitches(sessions, pendingDaemonModelSwitches),
+    [pendingDaemonModelSwitches, sessions],
+  );
+  const mergedMainSessions = useMemo(
+    () => mergeSharedServerSessions({
+      serverId: selectedServerId,
+      isOwnedServer: Boolean(selectedServerId && ownedServerIdsRef.current.has(selectedServerId)),
+      activeTarget: selectedShareTarget,
+      activeCoverageRole: selectedShareCoverageRole,
+      sharedEntries,
+      activeEntryRevoked: activeSharedEntryConfirmedRevoked,
+      excludedEntryIds: deniedSharedEntryIds,
+      revokedSessionNames: revokedSharedTargetsForServer.revokedSessionNames,
+      liveSessions: effectiveMainSessions,
+      cachedSessions: selectedServerId ? visitedSharedSessionsByServerRef.current.get(selectedServerId) : undefined,
+    }),
+    [activeSharedEntryConfirmedRevoked, deniedSharedEntryIds, effectiveMainSessions, revokedSharedTargetsForServer, selectedServerId, selectedShareCoverageRole, selectedShareTarget, sharedEntries],
+  );
+  const mergedMainSessionsRef = useRef(mergedMainSessions);
+  mergedMainSessionsRef.current = mergedMainSessions;
   const navigableMainSessions = useMemo(
-    () => sessions.filter(isNavigableMainSession),
-    [sessions],
+    () => mergedMainSessions.filter(isNavigableMainSession),
+    [mergedMainSessions],
   );
   const managedSharedStateByTarget = useMemo(() => indexManagedSharedStates(managedShares), [managedShares]);
   const selectedServerSharedOutState = useMemo(() => {
@@ -2634,14 +3308,27 @@ function InternalMainApp() {
     sessionsLoadedRef.current = next;
     setSessionsLoadedRaw(next);
   }, []);
-  const [activeSession, setActiveSessionState] = useState<string | null>(
-    () => initialHashStateRef.current.sessionName,
-  );
+  const [activeSession, setActiveSessionState] = useState<string | null>(() => {
+    if (initialHashStateRef.current.sessionName) return initialHashStateRef.current.sessionName;
+    const initialServerId = initialHashStateRef.current.serverId;
+    if (!initialServerId || initialHashStateRef.current.sharedEntryId || initialSharedTabRestoreRef.current) {
+      return null;
+    }
+    const navigableCached = sessions.filter(isNavigableMainSession);
+    if (navigableCached.length === 0) return null;
+    const remembered = readServerSession(initialServerId);
+    return resolveServerSessionSnapshot(
+      initialServerId,
+      remembered,
+      navigableCached.map((s) => ({ serverId: initialServerId, sessionName: s.name })),
+      remembered,
+    ) ?? navigableCached[0]!.name;
+  });
 
   // Sync URL hash with current server + session so each tab has its own URL
   useEffect(() => {
-    writeHashState(selectedServerId, activeSession, selectedSharedEntryId);
-  }, [selectedServerId, activeSession, selectedSharedEntryId]);
+    writeSafeHashState(selectedServerId, activeSession, selectedSharedEntryId);
+  }, [activeSession, selectedServerId, selectedSharedEntryId, writeSafeHashState]);
 
   const [showNewSession, setShowNewSession] = useState(false);
   const [renameRequest, setRenameRequest] = useState<string | null>(null);
@@ -2970,6 +3657,26 @@ function InternalMainApp() {
     () => sortSessionsByTabOrder(visibleMainSessions, tabOrder, pinnedTabs),
     [visibleMainSessions, tabOrder, pinnedTabs],
   );
+  const unifiedServersNavRef = useRef<UnifiedServerItem[]>([]);
+  const unfoldedServersNavRef = useRef<UnifiedServerItem[]>([]);
+  const orderedTabsNavRef = useRef(orderedVisibleMainSessions);
+  orderedTabsNavRef.current = orderedVisibleMainSessions;
+  const resolvedSelectedServerNameNavRef = useRef<string | null>(null);
+  const selectedShareTargetNavRef = useRef<typeof selectedShareTarget>(null);
+  const tabOrderRef = useRef(tabOrder);
+  tabOrderRef.current = tabOrder;
+  const pinnedTabsRef = useRef(pinnedTabs);
+  pinnedTabsRef.current = pinnedTabs;
+  const dashboardReturnWorkspaceRef = useRef<{
+    serverId: string;
+    serverName: string | null;
+    orderedTabs: Array<{ name: string; label: string; incognito: boolean }>;
+  } | null>(null);
+  const pendingDashboardTabCandidateRef = useRef<{
+    serverId: string;
+    sessionName: string;
+    incognito: boolean;
+  } | null>(null);
   const [shortcutOverrides, setShortcutOverrides] = useSyncedPreference<KeyboardShortcutOverrides>(
     KEYBOARD_SHORTCUTS_PREF_KEY,
     {},
@@ -2985,6 +3692,10 @@ function InternalMainApp() {
   );
   const resolvedTaskPairSplitModifiers = useMemo(
     () => resolveTaskPairSplitModifiers(shortcutOverrides),
+    [shortcutOverrides],
+  );
+  const resolvedMainTabQuickModifiers = useMemo(
+    () => resolveMainTabQuickModifiers(shortcutOverrides),
     [shortcutOverrides],
   );
   const resolvedMacVoiceModifier = useMemo(
@@ -3024,17 +3735,47 @@ function InternalMainApp() {
     0,
     serverPreferenceScope,
   );
+  const [serverFolded, setServerFolded] = useSyncedPreference<string[]>(
+    'server_folded',
+    [],
+    0,
+    serverPreferenceScope,
+  );
+  const [foldedOpenPreference, setFoldedOpen] = useSyncedPreference<boolean>(
+    'server_folded_open',
+    false,
+    0,
+    serverPreferenceScope,
+  );
+  const foldedOpen = foldedOpenPreference === true;
+  const foldedServerIds = useMemo(
+    () => new Set(Array.isArray(serverFolded) ? serverFolded : []),
+    [serverFolded],
+  );
+  // Fold takes precedence if preferences from different devices briefly disagree.
+  const effectivePinned = useMemo(
+    () => (Array.isArray(serverPinned) ? serverPinned : []).filter((id) => !foldedServerIds.has(id)),
+    [serverPinned, foldedServerIds],
+  );
   const orderedServers = useMemo(
-    () => sortServersByPreference(servers, serverOrder, serverPinned),
-    [servers, serverOrder, serverPinned],
+    () => sortServersByPreference(servers, serverOrder, effectivePinned),
+    [servers, serverOrder, effectivePinned],
+  );
+  const { unfolded: unfoldedSidebarServers, folded: foldedSidebarServers } = useMemo(
+    () => partitionServersByFold(orderedServers, foldedServerIds),
+    [orderedServers, foldedServerIds],
   );
   const unifiedServers = useMemo(
-    () => projectUnifiedServerList(servers, sharedEntries, ownedServerIdsRef.current, serverOrder, serverPinned),
-    [servers, sharedEntries, serverOrder, serverPinned, presenceTick],
+    () => projectUnifiedServerList(servers, sharedEntries, ownedServerIdsRef.current, serverOrder, effectivePinned),
+    [servers, sharedEntries, serverOrder, effectivePinned, presenceTick],
+  );
+  const { unfolded: unfoldedServers, folded: foldedServers } = useMemo(
+    () => partitionServersByFold(unifiedServers, foldedServerIds),
+    [unifiedServers, foldedServerIds],
   );
   const pinnedServerIds = useMemo(
-    () => new Set(normalizePinnedServers(unifiedServers, serverPinned)),
-    [unifiedServers, serverPinned],
+    () => new Set(normalizePinnedServers(unifiedServers, effectivePinned)),
+    [unifiedServers, effectivePinned],
   );
   useEffect(() => {
     if (!auth) return;
@@ -3049,6 +3790,49 @@ function InternalMainApp() {
     () => filterRestrictedSharedEntries(sharedEntries),
     [sharedEntries],
   );
+  const groupParticipantServers = useMemo<GroupParticipantServerSummary[]>(() => {
+    const byServer = new Map<string, GroupParticipantServerSummary>();
+
+    // 1. Group machines: from authoritative /api/server inventory where isOwner === false
+    for (const srv of servers) {
+      if (ownedServerIdsRef.current.has(srv.id) && srv.isOwner === false) {
+        byServer.set(srv.id, {
+          id: srv.id,
+          name: srv.name || srv.id,
+          isOwner: false,
+          blockMyPrivateDevices: srv.blockMyPrivateDevices === true,
+        });
+      }
+    }
+
+    // 2. Direct participant shares: from active participant sharedEntries
+    for (const entry of sharedEntries) {
+      if (entry.status !== 'active') continue;
+      if (entry.role !== 'participant') continue;
+      const serverInfo = servers.find((s) => s.id === entry.serverId);
+      const isTrulyOwned = ownedServerIdsRef.current.has(entry.serverId) &&
+        serverInfo?.isOwner !== false;
+      if (isTrulyOwned) {
+        continue;
+      }
+      if (!byServer.has(entry.serverId)) {
+        byServer.set(entry.serverId, {
+          id: entry.serverId,
+          name: entry.serverName || entry.serverId,
+          isOwner: false,
+          blockMyPrivateDevices: entry.blockMyPrivateDevices === true,
+        });
+      }
+    }
+
+    return [...byServer.values()];
+  }, [servers, sharedEntries]);
+  const hasActiveServerPrivatePolicy = useMemo(() => {
+    if (!selectedServerId) {
+      return false;
+    }
+    return groupParticipantServers.some((srv) => srv.id === selectedServerId);
+  }, [selectedServerId, groupParticipantServers]);
   useEffect(() => {
     if (!serversSynced || !serversLoaded || !serverOrderHydrated || !serverPinnedHydrated || servers.length === 0) return;
     const nextOrder = appendMissingServerOrder(servers, serverOrder);
@@ -3062,8 +3846,21 @@ function InternalMainApp() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [servers, serversLoaded, serversSynced, serverOrder, serverOrderHydrated, serverPinnedHydrated]);
   const toggleServerPinned = useCallback((serverId: string) => {
+    if (foldedServerIds.has(serverId)) {
+      setServerFolded((previous) => setServerListMembership(previous, serverId, false));
+      setServerPinned((previous) => setServerListMembership(previous, serverId, true));
+      return;
+    }
     setServerPinned((previous) => toggleServerPin(previous, serverId));
-  }, [setServerPinned]);
+  }, [foldedServerIds, setServerFolded, setServerPinned]);
+  const toggleServerFolded = useCallback((serverId: string) => {
+    const fold = !foldedServerIds.has(serverId);
+    setServerFolded((previous) => setServerListMembership(previous, serverId, fold));
+    if (fold) {
+      setServerPinned((previous) => setServerListMembership(previous, serverId, false));
+    }
+  }, [foldedServerIds, setServerFolded, setServerPinned]);
+  const toggleFoldedOpen = () => setFoldedOpen((previous) => previous !== true);
   const openUnifiedServerContextMenu = useCallback((item: UnifiedServerItem, x: number, y: number) => {
     const matched = item.server || servers.find((srv) => srv.id === item.id && ownedServerIdsRef.current.has(srv.id));
     if (matched) {
@@ -3366,11 +4163,30 @@ function InternalMainApp() {
   // ── Settings / Admin ────────────────────────────────────────────────────────
   const [showDownloadsModal, setShowDownloadsModal] = useState(false);
   const [showSettingsPage, setShowSettingsPage] = useState(false);
+  const [settingsFocusTarget, setSettingsFocusTarget] = useState<{
+    section: 'voice-hotwords';
+    projectKey?: VoiceHotwordProjectInput;
+    token: number;
+  } | null>(null);
   const [showUsageSummaryPage, setShowUsageSummaryPage] = useState(false);
   const [showCronManager, setShowCronManager] = useState(false);
+  const [showCcPresetManager, setShowCcPresetManager] = useState(false);
   const [showAdminPage, setShowAdminPage] = useState(false);
+  const [showEnterpriseConsole, setShowEnterpriseConsole] = useState(false);
+  const showEnterpriseConsoleRef = useRef(showEnterpriseConsole);
+  showEnterpriseConsoleRef.current = showEnterpriseConsole;
+  const openCcPresetManager = useCallback(() => setShowCcPresetManager(true), []);
   const [showSharedContextManagement, setShowSharedContextManagement] = useState(false);
+  const [controlledNodesDeepLink, setControlledNodesDeepLink] = useState<{
+    nodeId: string;
+    action: typeof aideskManagementAction;
+  } | null>(() => (aideskManagementNodeId ? { nodeId: aideskManagementNodeId, action: aideskManagementAction } : null));
   const [showControlledNodes, setShowControlledNodes] = useState(Boolean(aideskManagementNodeId));
+  const showControlledNodesRef = useRef(showControlledNodes);
+  showControlledNodesRef.current = showControlledNodes;
+  const [controlledNodesInitialTab, setControlledNodesInitialTab] = useState<ControlledNodesInitialTab | undefined>(undefined);
+  const [controlledNodesTabNonce, setControlledNodesTabNonce] = useState(0);
+  const controlledNodesOnCloseRef = useRef<(() => void) | undefined>(undefined);
   const [remoteDesktopWorkspace, setRemoteDesktopWorkspace] = useState(
     createRemoteDesktopWorkspaceState,
   );
@@ -3393,14 +4209,45 @@ function InternalMainApp() {
   const [username, setUsername] = useState<string | null>(null);
   const [userHasPassword, setUserHasPassword] = useState(false);
 
-  const openControlledNodes = useCallback(() => {
+  const openControlledNodesWithOptions = useCallback((options?: OpenControlledNodesOptions) => {
     setShowMobileFileBrowser(false);
+    setControlledNodesDeepLink(null);
+    controlledNodesOnCloseRef.current = options?.onClose;
+    setControlledNodesInitialTab(options?.initialTab ?? 'machines');
+    setControlledNodesTabNonce((prev) => prev + 1);
     ensureDesktopWindow(DESKTOP_WINDOW_IDS.controlledNodes, {
       kind: DESKTOP_WINDOW_KINDS.controlledNodes,
       serverId: selectedServerId ?? undefined,
     }, { bringToFront: true });
+    showControlledNodesRef.current = true;
     setShowControlledNodes(true);
   }, [ensureDesktopWindow, selectedServerId]);
+
+  const openControlledNodes = useCallback(() => {
+    openControlledNodesWithOptions();
+  }, [openControlledNodesWithOptions]);
+
+  const closeControlledNodes = useCallback(() => {
+    const shouldInvokeCallback = showControlledNodesRef.current && showEnterpriseConsoleRef.current;
+    showControlledNodesRef.current = false;
+    setShowControlledNodes(false);
+    setControlledNodesDeepLink(null);
+    const onClose = controlledNodesOnCloseRef.current;
+    controlledNodesOnCloseRef.current = undefined;
+    if (shouldInvokeCallback) {
+      onClose?.();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!showControlledNodes || !showEnterpriseConsole) {
+      controlledNodesOnCloseRef.current = undefined;
+    }
+  }, [showControlledNodes, showEnterpriseConsole]);
+
+  useEffect(() => () => {
+    controlledNodesOnCloseRef.current = undefined;
+  }, []);
 
   const openRemoteDesktop = useCallback((machine: MachineListItem) => {
     const hostKey = remoteDesktopHostKey(machine);
@@ -3493,23 +4340,113 @@ function InternalMainApp() {
 
   // Fetch current user info on auth
   const [isDocCollaborator, setIsDocCollaborator] = useState(false);
+  const [currentUserMe, setCurrentUserMe] = useState<ClientUserMeResponse | null>(null);
+  const [savedAccounts, setSavedAccounts] = useState<SavedAccountInfo[]>([]);
+  const [maxSavedAccounts, setMaxSavedAccounts] = useState<number>(MAX_MULTI_ACCOUNTS);
+  const [addAccountMode, setAddAccountMode] = useState(false);
+  const [switchingUserId, setSwitchingUserId] = useState<string | null>(null);
+  const [accountSwitchError, setAccountSwitchError] = useState<string | null>(null);
+
+  const refreshSavedAccounts = useCallback(async () => {
+    if (isNative()) {
+      const targetUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+      if (!targetUrl) {
+        setSavedAccounts([]);
+        return;
+      }
+      const list = await listSavedAccounts(targetUrl).catch(() => [] as SavedAccountInfo[]);
+      setSavedAccounts(list);
+      setMaxSavedAccounts(MAX_MULTI_ACCOUNTS);
+      return;
+    }
+    try {
+      const res = await fetchAuthAccounts();
+      if (Array.isArray(res?.accounts)) {
+        setSavedAccounts(res.accounts);
+        if (typeof res.maxAccounts === 'number' && res.maxAccounts > 0) {
+          setMaxSavedAccounts(res.maxAccounts);
+        }
+      }
+    } catch {
+      // Ignore network/mock failures on auxiliary account slot lookup
+    }
+  }, []);
+
+  useEffect(() => {
+    setAddAccountMode(false);
+    setAccountSwitchError(null);
+  }, [auth?.userId, auth?.baseUrl]);
+
   useEffect(() => {
     if (!auth) {
       setIsAdmin(false);
       setIsDocCollaborator(false);
+      setCurrentUserMe(null);
+      setShowEnterpriseConsole(false);
       setUserDisplayName(null);
       setUsername(null);
       setUserHasPassword(false);
+      if (nativeReady) {
+        void refreshSavedAccounts();
+      }
       return;
     }
+    let cancelled = false;
+    const expectedGen = authMutationGenerationRef.current;
+    const expectedUserId = auth.userId;
+    const expectedBaseUrl = auth.baseUrl;
     fetchMe().then((me) => {
+      if (
+        cancelled
+        || !appMountedRef.current
+        || authMutationGenerationRef.current !== expectedGen
+        || authRef.current?.userId !== expectedUserId
+        || authRef.current?.baseUrl !== expectedBaseUrl
+        || me.id !== expectedUserId
+      ) {
+        return;
+      }
       setIsAdmin(me.is_admin);
       setIsDocCollaborator(me.scope === 'doc_collaborator');
+      setCurrentUserMe(me as ClientUserMeResponse);
       setUserDisplayName(me.display_name);
       setUsername(me.username);
       setUserHasPassword(me.has_password);
+      if (isNative() && expectedBaseUrl) {
+        void syncSavedAccountProfile(expectedBaseUrl, {
+          userId: me.id,
+          username: me.username,
+          displayName: me.display_name,
+          enterprise: (me as ClientUserMeResponse).enterprise ?? null,
+        }).then(() => {
+          if (
+            cancelled
+            || !appMountedRef.current
+            || authMutationGenerationRef.current !== expectedGen
+            || authRef.current?.userId !== expectedUserId
+          ) {
+            return;
+          }
+          return refreshSavedAccounts();
+        });
+      } else {
+        void refreshSavedAccounts();
+      }
     }).catch(() => {});
-  }, [auth]);
+    return () => {
+      cancelled = true;
+    };
+  }, [auth, nativeReady, refreshSavedAccounts]);
+
+  const EnterpriseConsoleComponent = enterprisePlugin.enabled ? enterprisePlugin.EnterpriseConsole : undefined;
+  const canAccessEnterpriseConsole = Boolean(
+    enterprisePlugin.enabled
+    && EnterpriseConsoleComponent
+    && currentUserMe
+    && enterprisePlugin.canAccessPanel?.(currentUserMe),
+  );
+  const enterprisePanelLabel = resolveEnterprisePanelLabel(enterprisePlugin, trans);
+  const enterprisePanelTitle = resolveEnterprisePanelTitle(enterprisePlugin, trans);
 
   // ── Discussions ─────────────────────────────────────────────────────────────
   const [showDiscussionsPage, setShowDiscussionsPage] = useState(false);
@@ -3519,15 +4456,15 @@ function InternalMainApp() {
   const [showDiscussionDialog, setShowDiscussionDialog] = useState(false);
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const [discussionPrefs, _setDiscussionPrefs] = useState<DiscussionPrefs | null>(null);
-  const [pendingQuestion, setPendingQuestion] = useState<PendingQuestion | null>(null);
-  // Wall-clock when the current AskUserQuestion was shown. Used to auto-dismiss
-  // a stale card once the model self-continues (the SDK proceeds on its own if
-  // the question goes unanswered), while ignoring the question's own trailing
-  // message-completion flush that arrives in the same instant.
-  const pendingQuestionAtRef = useRef(0);
+  const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([]);
+  // Wall-clock timestamps per toolUseId when each AskUserQuestion card was shown.
+  // Used to auto-dismiss a stale card once that session's model self-continues
+  // and returns to idle, while ignoring an idle blip at the instant it pauses.
+  const pendingQuestionAtMapRef = useRef<Map<string, number>>(new Map());
+  const notifiedAsyncQuestionsRef = useRef(new Set<string>());
   // Questions the user already answered/dismissed this session — so re-hydrating
   // from history (below) never re-pops a question they've dealt with.
-  const dismissedQuestionsRef = useRef<Set<string>>(new Set());
+  const dismissedQuestionsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionDisposition>>());
   // Answers sent to the daemon but not yet confirmed, and the one (if any) that
   // turned out refused/lost — shown with the user's text so it is never silent.
   const [askAnswerFailure, setAskAnswerFailure] = useState<AskAnswerFailure | null>(null);
@@ -3540,11 +4477,11 @@ function InternalMainApp() {
   const handleSubSessionViewModeChange = useCallback((sessionName: string, mode: ViewMode) => {
     subSessionViewModesRef.current[sessionName] = mode;
     if (mode === 'chat') {
-      setPendingQuestion((prev) => (
-        prev && prev.sessionName === sessionName && isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)
-          ? null
-          : prev
-      ));
+      setPendingQuestions((prev) => {
+        if (!isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return prev;
+        const next = prev.filter((p) => p.sessionName !== sessionName);
+        return next.length === prev.length ? prev : next;
+      });
     }
   }, []);
   const askQuestionUiStateRef = useRef<AskQuestionSessionVisibilityState>({
@@ -3624,10 +4561,12 @@ function InternalMainApp() {
   const discussionsRef = useRef(discussions);
   discussionsRef.current = discussions;
 
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const emptyP2pLabelsRef = useRef<Set<string>>(new Set());
   /** Set of session names enabled in the P2P config for the active root session. */
   const [p2pSessionNames, setP2pSessionNames] = useState<Set<string>>(new Set());
   // Alias for components that receive this prop
-  const p2pSessionLabels = p2pSessionNames;
+  const p2pSessionLabels = nonDeveloperMode ? emptyP2pLabelsRef.current : p2pSessionNames;
 
   // Forward-declared ref populated below at the canonical assignment site
   // (line ~1290) once `useSubSessions(...)` runs. Reading
@@ -3750,7 +4689,108 @@ function InternalMainApp() {
     }
   }, [clearSubSessionMaximized, removeDesktopWindow, setOpenSubIds]);
 
+  const handleOpenSharedEntryLatestRef = useRef<((
+    entry: SharedEntrySummary,
+    options?: {
+      restoreFromHash?: boolean;
+      preferredSessionName?: string | null;
+      openSubSessionId?: string;
+      openSubSessionLayout?: 'normal' | 'maximized';
+      isFallbackRecovery?: boolean;
+      fallbackEntry?: SharedEntrySummary | null;
+      attemptedEntryIds?: ReadonlySet<string>;
+      source?: 'ui' | 'external' | 'startup';
+    },
+  ) => Promise<SharedOpenResultStatus>) | null>(null);
+  const switchToOwnedServerInAppRef = useRef<((serverId: string, serverName?: string | null) => void) | null>(null);
+  const mergedSubSessionsRef = useRef<readonly SubSession[]>([]);
+
+  const cancelInFlightSharedOpen = useCallback((opts: {
+    preserveSharedRoute: boolean;
+    sessionName?: string | null;
+  }) => {
+    sharedOpenAbortRef.current?.abort();
+    sharedOpenAbortRef.current = null;
+    sharedOpenGenerationRef.current += 1;
+    sharedOpenIntentRef.current = null;
+    externalRouteGenerationRef.current += 1;
+    externalRouteInFlightKeyRef.current = null;
+    setOpeningSharedEntryId(null);
+
+    let nextSharedEntryId = selectedSharedEntryIdRef.current;
+    if (!opts.preserveSharedRoute) {
+      nextSharedEntryId = null;
+      ownedServerEpochRef.current += 1;
+      wsAuthoritativeServerEpochRef.current = null;
+      setSelectedShareTarget(null);
+      setSelectedShareCoverageRole(null);
+      setSelectedSharedEntryId(null);
+      clearSharedTabRestoreMarker();
+      initialSharedTabRestoreRef.current = null;
+    }
+
+    if (opts.sessionName !== undefined) {
+      const currentServerId = selectedServerIdRef.current;
+      const safeSessionName = currentServerId && opts.sessionName && isIncognitoMainSessionName(currentServerId, opts.sessionName)
+        ? null
+        : opts.sessionName;
+      const nextRoute = {
+        serverId: currentServerId,
+        sessionName: safeSessionName,
+        sharedEntryId: nextSharedEntryId,
+      };
+      initialHashStateRef.current = nextRoute;
+      sharedHashRestoreStartedRef.current = true;
+      setSharedHashRestorePending(false);
+      writeSafeHashState(nextRoute.serverId, nextRoute.sessionName, nextRoute.sharedEntryId);
+    }
+  }, [isIncognitoMainSessionName, writeSafeHashState]);
+
+  const routeSubSessionOpenIfRestricted = useCallback((
+    id: string,
+    layout: 'normal' | 'maximized',
+  ): boolean => {
+    const serverId = selectedServerIdRef.current;
+    if (!serverId || !isActiveRestrictedSharedServer({
+      serverId,
+      isOwnedServer: ownedServerIdsRef.current.has(serverId),
+      activeTarget: selectedShareTargetRef.current,
+    })) {
+      return false;
+    }
+    const clickPlan = resolveRestrictedSubSessionClick({
+      entries: sharedEntriesRef.current,
+      serverId,
+      isOwnedServer: false,
+      activeTarget: selectedShareTargetRef.current,
+      activeEntryId: selectedSharedEntryIdRef.current,
+      activeCoverageRole: selectedShareCoverageRoleRef.current,
+      authorizedScopedSubIds: scopedAuthorizedSubIdsRef.current,
+      subSessionId: id,
+      subSessions: mergedSubSessionsRef.current,
+      excludedEntryIds: deniedSharedEntryIdsRef.current,
+    });
+    if (clickPlan.action === 'open') {
+      void handleOpenSharedEntryLatestRef.current?.(clickPlan.entry, {
+        ...(clickPlan.openSubSessionId ? { openSubSessionId: clickPlan.openSubSessionId } : {}),
+        openSubSessionLayout: layout,
+      });
+      return true;
+    }
+    if (clickPlan.action === 'none') {
+      // Uncovered/revoked restricted sub-session must not open locally or cancel
+      // an in-flight fallback switch.
+      return true;
+    }
+    cancelInFlightSharedOpen({
+      preserveSharedRoute: true,
+      sessionName: activeSessionRef.current,
+    });
+    return false;
+  }, [cancelInFlightSharedOpen]);
+
   const openSubSessionMaximized = useCallback((id: string) => {
+    if (routeSubSessionOpenIfRestricted(id, 'maximized')) return;
     if (isMobileRef.current) {
       setOpenSubIds((prev) => (prev.has(id) ? new Set() : new Set([id])));
       return;
@@ -3762,11 +4802,12 @@ function InternalMainApp() {
       return new Set([...prev, id]);
     });
     bringSubToFront(id);
-  }, [bringSubToFront, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
+  }, [bringSubToFront, routeSubSessionOpenIfRestricted, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
 
   // Per-session chat scroll functions — registered by SessionPane and SubSessionWindow.
-  const chatScrollFnsRef = useRef<Map<string, () => void>>(new Map());
-  const subChatScrollFnsRef = useRef<Map<string, () => void>>(new Map());
+  type ChatScrollCallback = (opts?: { passive?: boolean }) => boolean | void;
+  const chatScrollFnsRef = useRef<Map<string, ChatScrollCallback>>(new Map());
+  const subChatScrollFnsRef = useRef<Map<string, ChatScrollCallback>>(new Map());
   const pendingChatScrollSessionRef = useRef<string | null>(null);
   const pendingChatScrollRafRef = useRef<number | null>(null);
   const settleChatScrollRafRef = useRef<number | null>(null);
@@ -3828,8 +4869,8 @@ function InternalMainApp() {
     cancelSubChatScrollRafs();
   }, [cancelMainChatScrollRafs, cancelSubChatScrollRafs]);
 
-  const runRegisteredMainChatScroll = useCallback((name: string, fn: () => void, scheduleSettle: boolean): boolean => {
-    const handled = (fn as () => boolean | void)();
+  const runRegisteredMainChatScroll = useCallback((name: string, fn: ChatScrollCallback, scheduleSettle: boolean): boolean => {
+    const handled = fn();
     if (handled === false) {
       chatScrollFnsRef.current.delete(name);
       return false;
@@ -3848,15 +4889,15 @@ function InternalMainApp() {
       settleChatScrollRafRef.current = requestAnimationFrame(() => {
         settleChatScrollRafRef.current = null;
         if (pendingChatScrollSessionRef.current !== null && pendingChatScrollSessionRef.current !== name) return;
-        const latest = chatScrollFnsRef.current.get(name) as (() => boolean | void) | undefined;
-        latest?.();
+        const latest = chatScrollFnsRef.current.get(name);
+        latest?.({ passive: true });
       });
     }
     return true;
   }, []);
 
-  const runRegisteredSubChatScroll = useCallback((id: string, fn: () => void, scheduleSettle: boolean): boolean => {
-    const handled = (fn as () => boolean | void)();
+  const runRegisteredSubChatScroll = useCallback((id: string, fn: ChatScrollCallback, scheduleSettle: boolean): boolean => {
+    const handled = fn();
     if (handled === false) {
       subChatScrollFnsRef.current.delete(id);
       return false;
@@ -3872,8 +4913,8 @@ function InternalMainApp() {
       if (existingSettle !== undefined) cancelAnimationFrame(existingSettle);
       const settleRaf = requestAnimationFrame(() => {
         settleSubScrollRafsRef.current.delete(id);
-        const latest = subChatScrollFnsRef.current.get(id) as (() => boolean | void) | undefined;
-        latest?.();
+        const latest = subChatScrollFnsRef.current.get(id);
+        latest?.({ passive: true });
       });
       settleSubScrollRafsRef.current.set(id, settleRaf);
     }
@@ -3888,7 +4929,7 @@ function InternalMainApp() {
         pendingChatScrollRafRef.current = null;
         if (pendingChatScrollSessionRef.current !== name) return;
         const fn = chatScrollFnsRef.current.get(name);
-        if (fn && runRegisteredMainChatScroll(name, fn, false)) {
+        if (fn && runRegisteredMainChatScroll(name, fn, true)) {
           return;
         }
         if (remainingRetries > 0) {
@@ -3896,7 +4937,7 @@ function InternalMainApp() {
         }
       });
     };
-    tryScroll(3);
+    tryScroll(8);
   }, [cancelMainChatScrollRafs, runRegisteredMainChatScroll]);
 
   const scheduleSubChatScrollToBottom = useCallback((id: string) => {
@@ -3907,7 +4948,7 @@ function InternalMainApp() {
         pendingSubScrollRafsRef.current.delete(id);
         if (!pendingSubScrollIdsRef.current.has(id)) return;
         const fn = subChatScrollFnsRef.current.get(id);
-        if (fn && runRegisteredSubChatScroll(id, fn, false)) {
+        if (fn && runRegisteredSubChatScroll(id, fn, true)) {
           return;
         }
         if (remainingRetries > 0) {
@@ -3916,17 +4957,18 @@ function InternalMainApp() {
       });
       pendingSubScrollRafsRef.current.set(id, rafId);
     };
-    tryScroll(3);
+    tryScroll(8);
   }, [cancelSubChatScrollRafs, runRegisteredSubChatScroll]);
 
   const maximizeOpenSubSession = useCallback((id: string) => {
+    if (routeSubSessionOpenIfRestricted(id, 'maximized')) return;
     if (isMobileRef.current) return;
     unpinSubSessionPanel(id);
     setSubSessionMaximized(id, true);
     setOpenSubIds((prev) => (prev.has(id) ? prev : new Set([...prev, id])));
     bringSubToFront(id);
     scheduleSubChatScrollToBottom(id);
-  }, [bringSubToFront, scheduleSubChatScrollToBottom, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
+  }, [bringSubToFront, routeSubSessionOpenIfRestricted, scheduleSubChatScrollToBottom, setOpenSubIds, setSubSessionMaximized, unpinSubSessionPanel]);
 
   const restoreSubSession = useCallback((id: string) => {
     clearSubSessionMaximized(id);
@@ -3958,6 +5000,8 @@ function InternalMainApp() {
   }, [bringSubToFront, clearPendingSubChatScroll, clearSubSessionMaximized, scheduleSubChatScrollToBottom, setOpenSubIds, unpinSubSessionPanel]);
 
   const toggleSubSession = useCallback((id: string) => {
+    if (routeSubSessionOpenIfRestricted(id, 'normal')) return;
+
     const mobile = isMobileRef.current;
 
     if (mobile) {
@@ -4003,8 +5047,6 @@ function InternalMainApp() {
 
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
-  const sessionsRef = useRef(sessions);
-  sessionsRef.current = sessions;
   const navigableMainSessionsRef = useRef(navigableMainSessions);
   navigableMainSessionsRef.current = navigableMainSessions;
 
@@ -4213,6 +5255,8 @@ function InternalMainApp() {
   // never blocks restoring the tab of the server being entered.
   const explicitSelectionServerRef = useRef<string | null>(null);
 
+  const [pendingTaskPanelCollapse, setPendingTaskPanelCollapse] = useState<PendingTaskPanelCollapseTarget | null>(null);
+
   /**
    * `remember: false` marks an AUTOMATIC selection (restoring the saved tab,
    * replacing a tab that no longer exists, auto-entering a server). Those are
@@ -4221,37 +5265,44 @@ function InternalMainApp() {
    */
   const setActiveSession = useCallback((
     name: string | null,
-    opts?: { keepSubWindows?: boolean; scrollToBottom?: boolean; remember?: boolean },
+    opts?: {
+      keepSubWindows?: boolean;
+      scrollToBottom?: boolean;
+      remember?: boolean;
+      preserveCollapseTarget?: boolean;
+    },
   ) => {
+    if (!opts?.preserveCollapseTarget) {
+      clearPendingTaskPanelCollapse();
+      setPendingTaskPanelCollapse(null);
+    }
     const deliberate = Boolean(name) && opts?.remember !== false;
     const currentServerId = selectedServerIdRef.current ?? selectedServerId;
     rememberIntentRef.current = deliberate ? name : null;
     if (deliberate) explicitSelectionServerRef.current = currentServerId;
     const isIncogActive = Boolean(
       name
-      && selectedServerId
-      && (isIncognitoTimelineSession(selectedServerId, name)
-        || sessionsRef.current.some((s) => s.name === name && s.incognito === true)
-        || incognitoMainSessionsByServerRef.current.get(selectedServerId)?.some((s) => s.name === name)),
+      && currentServerId
+      && isIncognitoMainSessionName(currentServerId, name),
     );
-    if (deliberate && selectedServerId) {
+    if (deliberate && currentServerId) {
       if (isIncogActive && name) {
-        incognitoActiveSessionByServerRef.current.set(selectedServerId, name);
+        incognitoActiveSessionByServerRef.current.set(currentServerId, name);
       } else {
-        incognitoActiveSessionByServerRef.current.delete(selectedServerId);
+        incognitoActiveSessionByServerRef.current.delete(currentServerId);
       }
     }
     // Update this before setOpenSubIds: state setters below run in the same
     // turn, before the hash-sync effect can publish the new tab-local scope.
     openSubPersistenceSessionRef.current = name;
-    openSubPersistenceServerRef.current = selectedServerId;
+    openSubPersistenceServerRef.current = currentServerId;
     if (name && !isIncogActive) safeLocalStorageSetItem('rcc_session', name);
     else safeLocalStorageRemoveItem('rcc_session');
     setActiveSessionState(name);
     let restoredOpenSubIds: string[] = [];
     if (!opts?.keepSubWindows) {
-      const persistedMax = loadPersistedMaximizedSubSessionIds(selectedServerId, name);
-      const incogMax = name && selectedServerId ? incognitoMaximizedSubWindowsRef.current.get(`${selectedServerId}:${name}`) : undefined;
+      const persistedMax = loadPersistedMaximizedSubSessionIds(currentServerId, name);
+      const incogMax = name && currentServerId ? incognitoMaximizedSubWindowsRef.current.get(`${currentServerId}:${name}`) : undefined;
       if (incogMax && incogMax.size > 0) {
         for (const id of incogMax) persistedMax.add(id);
       }
@@ -4266,7 +5317,7 @@ function InternalMainApp() {
             for (const id of JSON.parse(raw) as string[]) nextOpen.add(id);
           }
         } catch { /* ignore */ }
-        const incogOpen = selectedServerId ? incognitoOpenSubWindowsRef.current.get(`${selectedServerId}:${name}`) : undefined;
+        const incogOpen = currentServerId ? incognitoOpenSubWindowsRef.current.get(`${currentServerId}:${name}`) : undefined;
         if (incogOpen) {
           for (const id of incogOpen) nextOpen.add(id);
         }
@@ -4299,13 +5350,15 @@ function InternalMainApp() {
         }
       }
     }
-  }, [clearPendingMainChatScroll, clearPendingSubChatScroll, scheduleMainChatScrollToBottom, scheduleSubChatScrollToBottom, selectedServerId, setOpenSubIds]);
+  }, [clearPendingMainChatScroll, clearPendingSubChatScroll, isIncognitoMainSessionName, scheduleMainChatScrollToBottom, scheduleSubChatScrollToBottom, selectedServerId, setOpenSubIds]);
 
   type PendingNavigationTarget = {
     serverId?: string;
     session: string;
     quote?: string;
     taskQuote?: PendingTaskQuotePayload;
+    collapseTarget?: PendingTaskPanelCollapseTarget;
+    collapseOverlay?: boolean;
   };
   const [pendingNav, setPendingNavState] = useState<PendingNavigationTarget | null>(() => {
     // Post-reload fallback: pick up pending push target from localStorage if present
@@ -4336,14 +5389,13 @@ function InternalMainApp() {
     }
     if (!selectedServerId || selectedShareTarget || sharedHashRestorePending) return;
     if (!activeSession || rememberIntentRef.current !== activeSession) return;
-    const isIncogActive = isIncognitoTimelineSession(selectedServerId, activeSession)
-      || sessionsRef.current.some((s) => s.name === activeSession && s.incognito === true);
+    const isIncogActive = isIncognitoMainSessionName(selectedServerId, activeSession);
     if (isIncogActive) {
       incognitoActiveSessionByServerRef.current.set(selectedServerId, activeSession);
       return;
     }
     writeServerSession(selectedServerId, activeSession);
-  }, [activeSession, selectedServerId, selectedShareTarget, sharedHashRestorePending]);
+  }, [activeSession, isIncognitoMainSessionName, selectedServerId, selectedShareTarget, sharedHashRestorePending]);
 
   /**
    * Restore the tab the user last had open on `serverId` once its session list
@@ -4376,50 +5428,96 @@ function InternalMainApp() {
     // global value (not from a fallback) is where the user really was, so it
     // becomes this server's memory when none exists yet. Otherwise a user who
     // upgrades and never clicks a tab would lose it on the next server switch.
-    const isIncogPreferred = isIncognitoTimelineSession(serverId, preferred)
-      || (incognitoMainSessionsByServerRef.current.get(serverId)?.some((s) => s.name === preferred) ?? false);
+    const isIncogPreferred = isIncognitoMainSessionName(serverId, preferred);
     if (!isIncogPreferred && !remembered && preferred === initialHashStateRef.current.sessionName) {
       writeServerSession(serverId, preferred);
     }
-    if (preferred !== initialHashStateRef.current.sessionName) {
+    if (isIncogPreferred) {
+      if (initialHashStateRef.current.serverId !== serverId || initialHashStateRef.current.sessionName !== null) {
+        initialHashStateRef.current = { ...initialHashStateRef.current, serverId, sessionName: null };
+        writeSafeHashState(serverId, null);
+      }
+    } else if (preferred !== initialHashStateRef.current.sessionName) {
       initialHashStateRef.current = { ...initialHashStateRef.current, serverId, sessionName: preferred };
-      writeHashState(serverId, preferred);
+      writeSafeHashState(serverId, preferred);
     }
     return preferred;
   };
 
   const claimExplicitSessionNavigation = useCallback((name: string) => {
-    sharedOpenAbortRef.current?.abort();
-    sharedOpenAbortRef.current = null;
-    sharedOpenGenerationRef.current += 1;
-    sharedOpenIntentRef.current = null;
-    externalRouteGenerationRef.current += 1;
-    externalRouteInFlightKeyRef.current = null;
-    setOpeningSharedEntryId(null);
-
     const keepsSharedRoute = !selectedShareTarget
       || selectedShareTarget.kind !== 'main'
       || selectedShareTarget.sessionName === name;
-    const nextSharedEntryId = keepsSharedRoute ? selectedSharedEntryId : null;
-    if (!keepsSharedRoute) {
-      setSelectedShareTarget(null);
-      setSelectedSharedEntryId(null);
-      clearSharedTabRestoreMarker();
-      initialSharedTabRestoreRef.current = null;
-    }
-
-    const nextRoute = {
-      serverId: selectedServerId,
-      sessionName: name,
-      sharedEntryId: nextSharedEntryId,
-    };
-    initialHashStateRef.current = nextRoute;
-    sharedHashRestoreStartedRef.current = true;
-    setSharedHashRestorePending(false);
-    writeHashState(nextRoute.serverId, nextRoute.sessionName, nextRoute.sharedEntryId);
-  }, [selectedServerId, selectedSharedEntryId, selectedShareTarget]);
+    cancelInFlightSharedOpen({ preserveSharedRoute: keepsSharedRoute, sessionName: name });
+  }, [cancelInFlightSharedOpen, selectedShareTarget]);
 
   const selectMainSessionTab = useCallback((name: string) => {
+    pendingDashboardTabCandidateRef.current = null;
+    const serverId = selectedServerIdRef.current;
+    if (serverId && isActiveRestrictedSharedServer({
+      serverId,
+      isOwnedServer: ownedServerIdsRef.current.has(serverId),
+      activeTarget: selectedShareTargetRef.current,
+    })) {
+      const targetEntry = findSharedEntryForServerTab(
+        sharedEntriesRef.current,
+        serverId,
+        name,
+        mergedSubSessionsRef.current,
+        deniedSharedEntryIdsRef.current,
+      );
+      const currentTarget = selectedShareTargetRef.current;
+      const alreadyOpenMain = Boolean(
+        targetEntry
+        && targetEntry.target.kind === 'main'
+        && currentTarget?.kind === 'main'
+        && currentTarget.sessionName === name
+        && selectedSharedEntryIdRef.current === targetEntry.id,
+      );
+      const alreadyOpenSubParent = Boolean(
+        targetEntry
+        && targetEntry.target.kind === 'subsession'
+        && currentTarget?.kind === 'subsession'
+        && currentTarget.subSessionId === targetEntry.target.subSessionId
+        && selectedSharedEntryIdRef.current === targetEntry.id,
+      );
+      if (targetEntry && !alreadyOpenMain && !alreadyOpenSubParent) {
+        void handleOpenSharedEntryLatestRef.current?.(targetEntry, { preferredSessionName: name });
+        setIdleAlerts((prev) => {
+          const next = new Set(prev);
+          next.delete(name);
+          return next;
+        });
+        return;
+      }
+      if (targetEntry && (alreadyOpenMain || alreadyOpenSubParent)) {
+        // Explicit click back onto the already-active shared tab MUST cancel any
+        // slower in-flight switch (e.g. A -> slow B -> A) while preserving route.
+        cancelInFlightSharedOpen({ preserveSharedRoute: true, sessionName: name });
+        if (name === activeSessionRef.current) {
+          closeAllSubSessionWindows();
+          scheduleMainChatScrollToBottom(name);
+        } else {
+          setActiveSession(name, { remember: false });
+        }
+        setIdleAlerts((prev) => {
+          const next = new Set(prev);
+          next.delete(name);
+          return next;
+        });
+        return;
+      }
+      // Allow retiring main-share route ONLY for genuine live non-revoked
+      // sessions present on the server; clicking a revoked/uncovered tab is a
+      // safe no-op that never cancels an in-flight fallback switch.
+      if (
+        revokedSharedTargetsForServerRef.current.revokedSessionNames.has(name)
+        || !sessionsRef.current.some((session) => session.name === name)
+      ) {
+        return;
+      }
+    }
+
     claimExplicitSessionNavigation(name);
     if (name === activeSessionRef.current) {
       closeAllSubSessionWindows();
@@ -4432,15 +5530,41 @@ function InternalMainApp() {
       next.delete(name);
       return next;
     });
-  }, [claimExplicitSessionNavigation, closeAllSubSessionWindows, scheduleMainChatScrollToBottom, setActiveSession]);
+  }, [cancelInFlightSharedOpen, claimExplicitSessionNavigation, closeAllSubSessionWindows, scheduleMainChatScrollToBottom, setActiveSession]);
 
   const selectSubSessionFromTree = useCallback((sub: SubSession) => {
-    claimExplicitSessionNavigation(sub.parentSession ?? activeSessionRef.current ?? sub.sessionName);
-    if (sub.parentSession && sub.parentSession !== activeSessionRef.current) {
+    const serverId = selectedServerIdRef.current;
+    if (serverId && isActiveRestrictedSharedServer({
+      serverId,
+      isOwnedServer: ownedServerIdsRef.current.has(serverId),
+      activeTarget: selectedShareTargetRef.current,
+    })) {
+      if (routeSubSessionOpenIfRestricted(sub.id, 'normal')) return;
+      if (
+        sub.parentSession
+        && sub.parentSession !== activeSessionRef.current
+        && navigableMainSessionsRef.current.some((s) => s.name === sub.parentSession)
+      ) {
+        setActiveSession(sub.parentSession, { keepSubWindows: true, remember: false });
+      }
+      openSubSessionWindow(sub.id);
+      return;
+    }
+
+    claimExplicitSessionNavigation(
+      sub.parentSession && navigableMainSessionsRef.current.some((s) => s.name === sub.parentSession)
+        ? sub.parentSession
+        : (activeSessionRef.current ?? sub.sessionName),
+    );
+    if (
+      sub.parentSession
+      && sub.parentSession !== activeSessionRef.current
+      && navigableMainSessionsRef.current.some((s) => s.name === sub.parentSession)
+    ) {
       setActiveSession(sub.parentSession, { keepSubWindows: true });
     }
     openSubSessionWindow(sub.id);
-  }, [claimExplicitSessionNavigation, openSubSessionWindow, setActiveSession]);
+  }, [claimExplicitSessionNavigation, openSubSessionWindow, routeSubSessionOpenIfRestricted, setActiveSession]);
 
   useEffect(() => {
     // Do not let a persisted/hash-selected tab survive once the current
@@ -4515,7 +5639,7 @@ function InternalMainApp() {
       // the user's own last tab (that memory is only written by a real choice).
       const entered = selection.sessionName ?? savedFallbackSession;
       setActiveSession(entered, { remember: false });
-      writeHashState(selection.serverId, entered);
+      writeSafeHashState(selection.serverId, entered);
     };
 
     void choose().finally(() => {
@@ -4524,7 +5648,7 @@ function InternalMainApp() {
     return () => {
       cancelled = true;
     };
-  }, [auth, manualDashboard, selectedServerId, servers, serversLoaded, setActiveSession]);
+  }, [auth, manualDashboard, selectedServerId, servers, serversLoaded, setActiveSession, writeSafeHashState]);
 
   const wsRef = useRef<WsClient | null>(null);
 
@@ -4651,16 +5775,22 @@ function InternalMainApp() {
     : undefined;
   const staleSubSessionsSnapshotRef = useRef<readonly SubSession[] | null>(null);
   const rawSubSessionsRef = useRef<readonly SubSession[]>([]);
+  const pendingQuickSwitchCommitsRef = useRef<Map<string, {
+    baseline: SessionSwitchBaseline | null;
+    applied: AppliedSessionRestartState | null;
+  }>>(new Map());
   const {
     subSessions: rawSubSessions,
     visibleSubSessions: rawVisibleSubSessions,
     loadedServerId,
+    authoritativeLoadedServerId,
     create: createSubSession,
     close: closeSubSession,
     restart: restartSubSession,
     rename: renameSubSession,
     updateLocal: updateSubLocal,
     hydrateShared: hydrateSharedSubSessions,
+    getSnapshotById: getSubSessionSnapshotById,
   } = useSubSessions(
     (nativeReady && auth) ? selectedServerId : null,
     wsRef.current,
@@ -4678,14 +5808,116 @@ function InternalMainApp() {
   const subSessionsScopedToServer = Boolean(selectedServerId)
     && loadedServerId === selectedServerId
     && rawSubSessions !== staleSubSessionsSnapshotRef.current;
-  const subSessions = useMemo(
+  const subSessionsAuthoritativelyLoaded = Boolean(selectedServerId)
+    && (authoritativeLoadedServerId === undefined
+      ? loadedServerId === selectedServerId
+      : authoritativeLoadedServerId === selectedServerId);
+  const rawScopedSubSessions = useMemo(
     () => (subSessionsScopedToServer ? rawSubSessions : []),
     [rawSubSessions, subSessionsScopedToServer],
   );
-  const visibleSubSessions = useMemo(
+  const subSessions = useMemo(
+    () => applyPendingDaemonModelSwitches(rawScopedSubSessions, pendingDaemonModelSwitches),
+    [pendingDaemonModelSwitches, rawScopedSubSessions],
+  );
+  useEffect(() => {
+    setPendingDaemonModelSwitches((prev) =>
+      reconcilePendingDaemonModelSwitches(prev, sessions, rawScopedSubSessions),
+    );
+  }, [rawScopedSubSessions, sessions]);
+  const prevSubAuthoritativeModelsRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    const { changed, nextTracked } = collectSwitchedSubSessionModels(
+      prevSubAuthoritativeModelsRef.current,
+      subSessions,
+    );
+    prevSubAuthoritativeModelsRef.current = nextTracked;
+    if (changed.size === 0) return;
+    for (const [subSessionName, nextModel] of changed) {
+      if (detectedModelsRef.current.has(subSessionName) && detectedModelsRef.current.get(subSessionName) !== nextModel) {
+        recordDetectedModel(subSessionName, nextModel);
+      }
+      subUsageBatcherRef.current?.push(subSessionName, (current) => (
+        current && current.model !== nextModel ? { ...current, model: nextModel } : null
+      ));
+    }
+    setSubUsages((prev) => {
+      let next: Map<string, SubUsageValue> | null = null;
+      for (const [subSessionName, nextModel] of changed) {
+        const existing = prev.get(subSessionName);
+        if (!existing || existing.model === nextModel) continue;
+        next ??= new Map(prev);
+        next.set(subSessionName, { ...existing, model: nextModel });
+      }
+      return next ?? prev;
+    });
+  }, [recordDetectedModel, subSessions]);
+  const scopedVisibleSubSessions = useMemo(
     () => (subSessionsScopedToServer && activeScopedSession ? rawVisibleSubSessions : []),
     [activeScopedSession, rawVisibleSubSessions, subSessionsScopedToServer],
   );
+  const visibleSubSessions = useMemo(
+    () => applyPendingDaemonModelSwitches(scopedVisibleSubSessions, pendingDaemonModelSwitches),
+    [pendingDaemonModelSwitches, scopedVisibleSubSessions],
+  );
+  useEffect(() => {
+    if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId)) return;
+    if (!selectedShareTarget || selectedShareTarget.kind === 'server') return;
+    if (subSessions.length === 0) return;
+    let map = visitedSharedSubSessionsByServerRef.current.get(selectedServerId);
+    if (!map) {
+      map = new Map<string, SubSession>();
+      visitedSharedSubSessionsByServerRef.current.set(selectedServerId, map);
+    }
+    for (const sub of subSessions) {
+      map.set(sub.id, sub);
+    }
+  }, [selectedServerId, selectedShareTarget, subSessions]);
+  const mergedSubSessions = useMemo(
+    () => mergeSharedServerSubSessions({
+      serverId: selectedServerId,
+      isOwnedServer: Boolean(selectedServerId && ownedServerIdsRef.current.has(selectedServerId)),
+      activeTarget: selectedShareTarget,
+      sharedEntries,
+      activeEntryRevoked: activeSharedEntryConfirmedRevoked,
+      excludedEntryIds: deniedSharedEntryIds,
+      revokedSubSessionIds: revokedSharedTargetsForServer.revokedSubSessionIds,
+      liveSubSessions: subSessions,
+      cachedSubSessions: selectedServerId ? visitedSharedSubSessionsByServerRef.current.get(selectedServerId) : undefined,
+    }),
+    [activeSharedEntryConfirmedRevoked, deniedSharedEntryIds, revokedSharedTargetsForServer, selectedServerId, selectedShareTarget, sharedEntries, subSessions],
+  );
+  mergedSubSessionsRef.current = mergedSubSessions;
+  const directSharedSubSessions = useMemo(
+    () => getDirectSharedSubSessions({
+      serverId: selectedServerId,
+      isOwnedServer: Boolean(selectedServerId && ownedServerIdsRef.current.has(selectedServerId)),
+      activeTarget: selectedShareTarget,
+      sessions: visibleMainSessions,
+      subSessions: mergedSubSessions,
+    }),
+    [mergedSubSessions, selectedServerId, selectedShareTarget, visibleMainSessions],
+  );
+  const mergedVisibleSubSessions = useMemo(() => {
+    if (!selectedServerId) return visibleSubSessions;
+    const isRestricted = isActiveRestrictedSharedServer({
+      serverId: selectedServerId,
+      isOwnedServer: ownedServerIdsRef.current.has(selectedServerId),
+      activeTarget: selectedShareTarget,
+    });
+    if (!isRestricted) {
+      return activeScopedSession ? visibleSubSessions : [];
+    }
+    const baseVisible = activeScopedSession ? visibleSubSessions : [];
+    const existingIds = new Set(baseVisible.map((sub) => sub.id));
+    const visibleMainNames = new Set(visibleMainSessions.map((session) => session.name));
+    const extras = mergedSubSessions.filter((sub) => {
+      if (existingIds.has(sub.id)) return false;
+      if (activeScopedSession && sub.parentSession === activeScopedSession) return true;
+      return !sub.parentSession || !visibleMainNames.has(sub.parentSession);
+    });
+    return extras.length > 0 ? [...baseVisible, ...extras] : baseVisible;
+  }, [activeScopedSession, mergedSubSessions, selectedServerId, selectedShareTarget, visibleMainSessions, visibleSubSessions]);
 
   // Session settings may stay open across a daemon rolling upgrade. Keep the
   // authority fields live instead of freezing the identity snapshot captured
@@ -4766,10 +5998,222 @@ function InternalMainApp() {
   const [appOpenSpecAutoRunbarHiddenRunId, setAppOpenSpecAutoRunbarHiddenRunId] = useState<string | null>(null);
   const appOpenSpecAutoProjection = appOpenSpecAutoDeliver.projection;
   const appOpenSpecAutoRunbarHidden = appOpenSpecAutoRunbarHiddenRunId === appOpenSpecAutoProjection?.runId;
-  const appOpenSpecAutoRunbarVisible = !!appOpenSpecAutoProjection
+  const appOpenSpecAutoHasActiveRun = !!appOpenSpecAutoProjection
     && appOpenSpecAutoProjection.visibility !== 'conflict'
-    && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection)
+    && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection);
+  const appOpenSpecAutoRunbarVisible = appOpenSpecAutoHasActiveRun
     && !appOpenSpecAutoRunbarHidden;
+
+  type MachineAutoDeliverEntry = {
+    runId: string;
+    sessionName: string | null;
+    owningMainSessionName?: string | null;
+    launchedFromSessionName?: string | null;
+    canStop: boolean;
+    stopPending: boolean;
+    failed: boolean;
+    stopRequestId: string | null;
+  };
+  const [machineAutoDeliverRuns, setMachineAutoDeliverRuns] = useState<Map<string, MachineAutoDeliverEntry>>(() => new Map());
+  const machineAutoDeliverStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const machineAutoDeliverListRequestsRef = useRef<Map<string, { sessionName: string | null; allowScopedFallback?: boolean }>>(new Map());
+  const [nonDevStoppingDiscussionIds, setNonDevStoppingDiscussionIds] = useState<Set<string>>(() => new Set());
+  const [nonDevFailedStopDiscussionIds, setNonDevFailedStopDiscussionIds] = useState<Set<string>>(() => new Set());
+  const discussionStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const nonDeveloperModeRef = useRef(nonDeveloperMode);
+  nonDeveloperModeRef.current = nonDeveloperMode;
+
+  useEffect(() => {
+    setMachineAutoDeliverRuns(new Map());
+    for (const timer of machineAutoDeliverStopTimersRef.current.values()) clearTimeout(timer);
+    machineAutoDeliverStopTimersRef.current.clear();
+    machineAutoDeliverListRequestsRef.current.clear();
+    setNonDevStoppingDiscussionIds(new Set());
+    setNonDevFailedStopDiscussionIds(new Set());
+    for (const timer of discussionStopTimersRef.current.values()) clearTimeout(timer);
+    discussionStopTimersRef.current.clear();
+  }, [selectedServerId]);
+
+  useEffect(() => () => {
+    for (const timer of machineAutoDeliverStopTimersRef.current.values()) clearTimeout(timer);
+    machineAutoDeliverStopTimersRef.current.clear();
+    for (const timer of discussionStopTimersRef.current.values()) clearTimeout(timer);
+    discussionStopTimersRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    if (!nonDeveloperMode) return;
+    setAppOpenSpecAutoDetailsOpen(false);
+    setShowDiscussionsPage(false);
+    closeSupervisionTaskConsole();
+    setShowRepoPage(false);
+  }, [nonDeveloperMode, closeSupervisionTaskConsole]);
+
+  const sendParticipantScopedAutoDeliverListRequests = useCallback((ws: WsClient) => {
+    const shareTarget = selectedShareTargetRef.current;
+    const shareRole = selectedShareCoverageRoleRef.current;
+    const candidateSessions = new Set<string>();
+    if (shareTarget?.kind === 'main' && shareRole === 'participant') {
+      candidateSessions.add(shareTarget.sessionName);
+    } else if (shareTarget?.kind === 'subsession' && shareRole === 'participant') {
+      candidateSessions.add(`deck_sub_${shareTarget.subSessionId}`);
+    }
+    for (const session of mergedMainSessionsRef.current) {
+      if (
+        session.sharedState?.effectiveRole === 'participant'
+        || (shareTarget?.kind === 'server' && shareRole === 'participant' && !session.sharedState?.effectiveRole)
+      ) {
+        candidateSessions.add(session.name);
+      }
+    }
+    for (const sub of mergedSubSessionsRef.current) {
+      if (shareTarget?.kind === 'server' && shareRole === 'participant') {
+        candidateSessions.add(sub.sessionName ?? `deck_sub_${sub.id}`);
+      }
+    }
+    for (const entry of sharedEntriesRef.current) {
+      if (entry.serverId !== selectedServerIdRef.current || entry.role !== 'participant') continue;
+      if (entry.target.kind === 'main') {
+        candidateSessions.add(entry.target.sessionName);
+      } else if (entry.target.kind === 'subsession') {
+        candidateSessions.add(`deck_sub_${entry.target.subSessionId}`);
+      }
+    }
+    for (const sessionName of candidateSessions) {
+      const requestId = `openspec-auto-list-nd-scoped-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      machineAutoDeliverListRequestsRef.current.set(requestId, { sessionName, allowScopedFallback: false });
+      ws.send({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+        requestId,
+        sessionName,
+      });
+    }
+  }, []);
+
+  const sendScopedAutoDeliverListRequests = useCallback((ws: WsClient) => {
+    const shareTarget = selectedShareTargetRef.current;
+    if (!shareTarget || shareTarget.kind === 'server') {
+      const requestId = `openspec-auto-list-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      machineAutoDeliverListRequestsRef.current.set(requestId, {
+        sessionName: null,
+        allowScopedFallback: shareTarget?.kind === 'server',
+      });
+      ws.send({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+        requestId,
+      });
+      return;
+    }
+    sendParticipantScopedAutoDeliverListRequests(ws);
+  }, [sendParticipantScopedAutoDeliverListRequests]);
+
+  useEffect(() => {
+    if (!nonDeveloperMode || !connected || !wsRef.current || !selectedServerId) return;
+    try {
+      sendScopedAutoDeliverListRequests(wsRef.current);
+    } catch {
+      // Ignore send errors; user retries or reconnect refreshes.
+    }
+  }, [connected, nonDeveloperMode, selectedServerId, selectedShareTarget, sendScopedAutoDeliverListRequests]);
+
+  const stopMachineAutoDeliverRun = useCallback((runId: string) => {
+    const ws = wsRef.current;
+    const entry = machineAutoDeliverRuns.get(runId);
+    const targetSession = entry?.sessionName
+      ?? appOpenSpecAutoProjection?.targetImplementationSessionName
+      ?? appOpenSpecAutoProjection?.launchedFromSessionName
+      ?? appOpenSpecAutoProjection?.owningMainSessionName
+      ?? appOpenSpecAutoSessionName;
+    if (!ws || !ws.connected || !targetSession) {
+      setMachineAutoDeliverRuns((prev) => {
+        const next = new Map(prev);
+        const cur = next.get(runId) ?? { runId, sessionName: targetSession ?? null, canStop: true, stopPending: false, failed: true, stopRequestId: null };
+        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
+        return next;
+      });
+      const id = Date.now() + Math.random();
+      setToasts((prev) => [...prev, {
+        id,
+        sessionName: targetSession ?? '',
+        project: '',
+        kind: 'notification',
+        title: transRef.current('openspec.auto.stop'),
+        message: transRef.current('openspec.auto.error.daemon_offline'),
+      }]);
+      setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 8000);
+      return;
+    }
+    const requestId = `openspec-auto-stop-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const existingTimer = machineAutoDeliverStopTimersRef.current.get(runId);
+    if (existingTimer) clearTimeout(existingTimer);
+    setMachineAutoDeliverRuns((prev) => {
+      const next = new Map(prev);
+      const cur = next.get(runId) ?? { runId, sessionName: targetSession, canStop: true, stopPending: false, failed: false, stopRequestId: null };
+      next.set(runId, { ...cur, stopPending: true, failed: false, stopRequestId: requestId });
+      return next;
+    });
+    const timer = setTimeout(() => {
+      machineAutoDeliverStopTimersRef.current.delete(runId);
+      setMachineAutoDeliverRuns((prev) => {
+        const cur = prev.get(runId);
+        if (!cur || cur.stopRequestId !== requestId) return prev;
+        const next = new Map(prev);
+        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
+        return next;
+      });
+    }, 15_000);
+    machineAutoDeliverStopTimersRef.current.set(runId, timer);
+    try {
+      const payload = {
+        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
+        requestId,
+        serverId: selectedServerId ?? undefined,
+        sessionName: targetSession,
+        runId,
+      };
+      const sendUrgent = (ws as { sendUrgent?: (msg: object) => void }).sendUrgent;
+      if (sendUrgent) sendUrgent.call(ws, payload);
+      else ws.send(payload);
+    } catch {
+      clearTimeout(timer);
+      machineAutoDeliverStopTimersRef.current.delete(runId);
+      setMachineAutoDeliverRuns((prev) => {
+        const cur = prev.get(runId);
+        if (!cur) return prev;
+        const next = new Map(prev);
+        next.set(runId, { ...cur, stopPending: false, failed: true, stopRequestId: null });
+        return next;
+      });
+    }
+  }, [appOpenSpecAutoProjection, appOpenSpecAutoSessionName, machineAutoDeliverRuns, selectedServerId]);
+
+  const nonDevActiveAutoDeliverList = useMemo(() => {
+    if (!nonDeveloperMode) return undefined;
+    if (selectedShareTarget && selectedShareCoverageRole !== 'participant') return [];
+    const merged = new Map(machineAutoDeliverRuns);
+    if (
+      appOpenSpecAutoProjection
+      && appOpenSpecAutoProjection.visibility !== 'conflict'
+      && isOpenSpecAutoDeliverActiveProjection(appOpenSpecAutoProjection)
+      && appOpenSpecAutoProjection.canStop !== false
+      && !merged.has(appOpenSpecAutoProjection.runId)
+    ) {
+      merged.set(appOpenSpecAutoProjection.runId, {
+        runId: appOpenSpecAutoProjection.runId,
+        sessionName: appOpenSpecAutoProjection.targetImplementationSessionName
+          ?? appOpenSpecAutoProjection.launchedFromSessionName
+          ?? appOpenSpecAutoProjection.owningMainSessionName
+          ?? null,
+        owningMainSessionName: appOpenSpecAutoProjection.owningMainSessionName ?? null,
+        launchedFromSessionName: appOpenSpecAutoProjection.launchedFromSessionName ?? null,
+        canStop: true,
+        stopPending: appOpenSpecAutoDeliver.stopPending,
+        failed: false,
+        stopRequestId: null,
+      });
+    }
+    return Array.from(merged.values()).filter((entry) => entry.canStop);
+  }, [appOpenSpecAutoDeliver.stopPending, appOpenSpecAutoProjection, machineAutoDeliverRuns, nonDeveloperMode, selectedShareCoverageRole, selectedShareTarget]);
   useEffect(() => {
     setAppOpenSpecAutoRunbarHiddenRunId(null);
   }, [appOpenSpecAutoProjection?.runId]);
@@ -4778,10 +6222,10 @@ function InternalMainApp() {
       localStorage.setItem(OPENSPEC_AUTO_RUNBAR_COMPACT_STORAGE_KEY, appOpenSpecAutoRunbarCompact ? '1' : '0');
     } catch { /* ignore */ }
   }, [appOpenSpecAutoRunbarCompact]);
-  const managedSharedSubSessionStateById = useMemo(() => {
+  const managedSharedSubSessionBaseStates = useMemo(() => {
     const states = new Map<string, SharedStateSummary>();
     if (!selectedServerId) return states;
-    for (const sub of subSessions) {
+    for (const sub of mergedSubSessions) {
       const directState = managedSharedStateByTarget.get(`subsession:${selectedServerId}:${sub.id}`)
         ?? managedSharedStateByTarget.get(`subsession:${selectedServerId}:${sub.sessionName}`);
       const parentState = sub.parentSession ? managedSharedSessionStateByName.get(sub.parentSession) : null;
@@ -4795,17 +6239,46 @@ function InternalMainApp() {
       states.set(sub.sessionName, withActiveDispatch);
     }
     return states;
-  }, [managedSharedSessionStateByName, managedSharedStateByTarget, selectedServerId, selectedServerSharedOutState, sharedActiveDispatchIds, subSessions]);
+  }, [managedSharedSessionStateByName, managedSharedStateByTarget, mergedSubSessions, selectedServerId, selectedServerSharedOutState, sharedActiveDispatchIds]);
+
+  const computeSharedSubSessionStates = useCallback((mode: 'connection' | 'navigation') => (
+    buildSharedServerSubSessionStates({
+      serverId: selectedServerId,
+      isOwnedServer: Boolean(selectedServerId && ownedServerIdsRef.current.has(selectedServerId)),
+      activeTarget: selectedShareTarget,
+      activeCoverageRole: selectedShareCoverageRole,
+      authorizedScopedSubIds: scopedAuthorizedSubIds,
+      sharedEntries,
+      excludedEntryIds: deniedSharedEntryIds,
+      subSessions: mergedSubSessions,
+      baseStates: managedSharedSubSessionBaseStates,
+      activeDispatchIds: sharedActiveDispatchIds,
+      mode,
+    })
+  ), [deniedSharedEntryIds, managedSharedSubSessionBaseStates, mergedSubSessions, scopedAuthorizedSubIds, selectedServerId, selectedShareCoverageRole, selectedShareTarget, sharedActiveDispatchIds, sharedEntries]);
+
+  const managedSharedSubSessionStateById = useMemo(
+    () => computeSharedSubSessionStates('connection'),
+    [computeSharedSubSessionStates],
+  );
+  const managedSharedSubSessionNavStateById = useMemo(
+    () => computeSharedSubSessionStates('navigation'),
+    [computeSharedSubSessionStates],
+  );
 
   const resetServerScopedOverlaysAndTargets = useCallback((preservePendingNavForServerId?: string | null) => {
     askAnswerTrackerRef.current?.dispose();
-    dismissedQuestionsRef.current.clear();
+    if (!preservePendingNavForServerId) {
+      dismissedQuestionsRef.current.clear();
+      notifiedAsyncQuestionsRef.current.clear();
+    }
+    pendingQuestionAtMapRef.current.clear();
     detectedModelsRef.current = new Map();
     subUsageBatcherRef.current?.cancel();
     activeSplitPairRef.current = null;
     (window as Window & { __imcodesActiveSplitTaskId?: string | null }).__imcodesActiveSplitTaskId = null;
     setActiveSplitPairTaskId(null);
-    setPendingQuestion(null);
+    setPendingQuestions([]);
     setAskAnswerFailure(null);
     setShareDialogTarget(null);
     setSettingsTarget(null);
@@ -4816,6 +6289,7 @@ function InternalMainApp() {
     setRepoPanelTarget(null);
     setRepoFocusLatestAction(null);
     setShowCronManager(false);
+    setShowCcPresetManager(false);
     setShowDiscussionsPage(false);
     setDiscussionInitialId(null);
     setDiscussionInitialTab('team');
@@ -4835,6 +6309,7 @@ function InternalMainApp() {
     setShowDiscussionDialog(false);
     setAppOpenSpecAutoDetailsOpen(false);
     setRenameRequest(null);
+    setRenameServerTarget(null);
     setDeleteTarget(null);
     setDaemonUpgradeConfirmTarget(null);
     setIdleAlerts(new Set());
@@ -4845,21 +6320,102 @@ function InternalMainApp() {
     if (!preservePendingNavForServerId || pendingNavRef.current?.serverId !== preservePendingNavForServerId) {
       updatePendingNav(null);
       setPendingTaskQuote(null);
+      clearPendingTaskPanelCollapse();
+      setPendingTaskPanelCollapse(null);
     }
     setPendingPrefills({});
   }, [updatePendingNav]);
+
+  const exitRevokedSharedServer = useCallback(() => {
+    const returnTarget = sharedReturnServer && ownedServerIdsRef.current.has(sharedReturnServer.id)
+      ? sharedReturnServer
+      : null;
+    const revokedServerId = selectedServerIdRef.current;
+    sharedOpenAbortRef.current?.abort();
+    sharedOpenAbortRef.current = null;
+    sharedOpenGenerationRef.current += 1;
+    sharedOpenIntentRef.current = null;
+    externalRouteGenerationRef.current += 1;
+    externalRouteInFlightKeyRef.current = null;
+    setOpeningSharedEntryId(null);
+    if (revokedServerId) {
+      visitedSharedSessionsByServerRef.current.delete(revokedServerId);
+      visitedSharedSubSessionsByServerRef.current.delete(revokedServerId);
+    }
+    setSharedReturnServer(null);
+    setShowSharedReturnGuide(false);
+    clearSharedTabRestoreMarker();
+    if (returnTarget && switchToOwnedServerInAppRef.current) {
+      switchToOwnedServerInAppRef.current(returnTarget.id, returnTarget.name);
+      return;
+    }
+    resetServerScopedOverlaysAndTargets();
+    openSubPersistenceSessionRef.current = null;
+    openSubPersistenceServerRef.current = null;
+    openSubIdsRef.current = new Set();
+    setOpenSubIdsRaw(new Set());
+    setRetainedOpenSubIds(new Set());
+    setMaximizedSubIds(new Set());
+    setSelectedShareTarget(null);
+    setSelectedShareCoverageRole(null);
+    setSelectedSharedEntryId(null);
+    setManualDashboard(true);
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_server_name');
+    localStorage.removeItem('rcc_session');
+    selectedServerIdRef.current = null;
+    setSelectedServerId(null);
+    setSelectedServerName(null);
+    setSessions([]);
+    setSessionsLoaded(false);
+    setSharedActiveDispatchIds(new Map());
+    setDaemonStats(null);
+    setDaemonOnline(false);
+    setConnected(false);
+    setConnecting(false);
+    setLatencyMs(null);
+    setActiveSession(null, { remember: false, keepSubWindows: true });
+    cancelDowngradedFallbackRecovery();
+    writeHashState(null, null, null);
+  }, [cancelDowngradedFallbackRecovery, resetServerScopedOverlaysAndTargets, setActiveSession, sharedReturnServer]);
 
   const handleOpenSharedEntry = useCallback(async (
     entry: SharedEntrySummary,
     options?: {
       restoreFromHash?: boolean;
       preferredSessionName?: string | null;
+      openSubSessionId?: string;
+      openSubSessionLayout?: 'normal' | 'maximized';
+      isFallbackRecovery?: boolean;
+      fallbackEntry?: SharedEntrySummary | null;
+      isDowngradedFallback?: boolean;
+      isDowngradedRecoveryRetry?: boolean;
+      recoveryEpoch?: number;
+      attemptedEntryIds?: ReadonlySet<string>;
       source?: 'ui' | 'external' | 'startup';
     },
   ): Promise<SharedOpenResultStatus> => {
+    const source = options?.source ?? (options?.restoreFromHash ? 'startup' : 'ui');
+    if (options?.isDowngradedRecoveryRetry && options?.recoveryEpoch !== sharedFallbackRecoveryEpochRef.current) {
+      return 'superseded';
+    }
+    if (!options?.isDowngradedFallback && !options?.isDowngradedRecoveryRetry) {
+      // Authoritative new navigation (explicit UI click, discovered external
+      // route, or fallback recovery) supersedes any prior downgraded intent
+      // before starting openSharedEntry so a subsequent discovery cannot abort it.
+      cancelDowngradedFallbackRecovery();
+    } else if (
+      !options?.isDowngradedRecoveryRetry
+      && downgradedFallbackShareRef.current
+      && entry.serverId !== downgradedFallbackShareRef.current.serverId
+    ) {
+      cancelDowngradedFallbackRecovery();
+    }
     const preferredSession = options?.preferredSessionName
       ?? (entry.target.kind === 'main' ? entry.target.sessionName : null);
     const subSessionId = entry.target.kind === 'subsession' ? entry.target.subSessionId : undefined;
+    const openSubSessionId = options?.openSubSessionId;
+    const openSubSessionLayout = options?.openSubSessionLayout ?? 'normal';
 
     const currentIntent = sharedOpenIntentRef.current;
     if (
@@ -4868,6 +6424,8 @@ function InternalMainApp() {
       && currentIntent.targetKind === entry.target.kind
       && currentIntent.preferredSessionName === preferredSession
       && currentIntent.subSessionId === subSessionId
+      && currentIntent.openSubSessionId === openSubSessionId
+      && currentIntent.openSubSessionLayout === openSubSessionLayout
     ) {
       return 'duplicate';
     }
@@ -4877,7 +6435,6 @@ function InternalMainApp() {
     sharedOpenAbortRef.current = abortController;
     const openGeneration = ++sharedOpenGenerationRef.current;
 
-    const source = options?.source ?? (options?.restoreFromHash ? 'startup' : 'ui');
     if (source !== 'external') {
       externalRouteGenerationRef.current += 1;
       externalRouteInFlightKeyRef.current = null;
@@ -4890,6 +6447,8 @@ function InternalMainApp() {
       serverId: entry.serverId,
       preferredSessionName: preferredSession,
       subSessionId,
+      openSubSessionId,
+      openSubSessionLayout,
       source,
     };
     const returnServer = options?.restoreFromHash
@@ -4937,13 +6496,24 @@ function InternalMainApp() {
           state: session.state as SessionInfo['state'],
           label: session.title,
           supervisionMode: session.supervisionMode ?? null,
-          sharedState: {
-            targetKind: opened.target.kind,
-            effectiveRole: opened.coverage.effectiveRole,
-            status: 'active',
-            scopeLabel: entry.targetLabel,
-            activeDispatchId: session.activeDispatchId ?? null,
-          },
+          sharedState: opened.target.kind === 'subsession'
+            ? {
+                // A parent main session returned alongside a `subsession` open is a
+                // navigation/tree container only; it must NEVER inherit the
+                // sub-session's participant controls.
+                targetKind: 'subsession',
+                effectiveRole: 'viewer',
+                status: 'active',
+                scopeLabel: entry.targetLabel,
+                activeDispatchId: null,
+              }
+            : {
+                targetKind: opened.target.kind,
+                effectiveRole: opened.coverage.effectiveRole,
+                status: 'active',
+                scopeLabel: entry.targetLabel,
+                activeDispatchId: session.activeDispatchId ?? null,
+              },
         };
       });
 
@@ -4966,14 +6536,23 @@ function InternalMainApp() {
         pendingServerSwitchScrollRef.current = opened.server.id;
         setDiscussions([]);
         setRepoContexts(new Map());
-        setManagedShares([]);
+        setManagedSharesState({ serverId: null, loaded: false, shares: [] });
       }
       setSharedActiveDispatchIds(openedDispatchIds);
 
+      ownedServerEpochRef.current += 1;
+      wsAuthoritativeServerEpochRef.current = null;
       setSelectedShareTarget(opened.target);
+      setSelectedShareCoverageRole(opened.coverage.effectiveRole);
+      setAuthorizedScopedSubState({
+        targetKey: shareTargetKey(opened.target),
+        ids: new Set(opened.subSessions.map((sub) => sub.subSessionId)),
+      });
       setSelectedSharedEntryId(entry.id);
+      lastSharedEntryIdByServerRef.current.set(opened.server.id, entry.id);
       rememberSharedTab(entry);
       setManualDashboard(false);
+      dashboardReturnWorkspaceRef.current = null;
       selectedServerIdRef.current = opened.server.id;
       setSelectedServerId(opened.server.id);
       setSelectedServerName(opened.server.name);
@@ -4992,19 +6571,36 @@ function InternalMainApp() {
           : [nextServer, ...prev]
       ));
       setServersLoaded(true);
+      if (opened.target.kind !== 'server') {
+        let serverCache = visitedSharedSessionsByServerRef.current.get(opened.server.id);
+        if (!serverCache) {
+          serverCache = new Map<string, SessionInfo>();
+          visitedSharedSessionsByServerRef.current.set(opened.server.id, serverCache);
+        }
+        for (const session of mappedSessions) {
+          serverCache.set(session.name, session);
+        }
+      }
+      sessionsServerIdRef.current = opened.server.id;
+      sessionsRef.current = mappedSessions;
       setSessions(mappedSessions);
       setSessionsLoaded(true);
       hydrateSharedSubSessions(opened.server.id, opened.subSessions);
 
       const openedTarget = opened.target;
-      const preferredSessionName = options?.preferredSessionName;
+      const preferredSessionName = preferredSession;
       const activeFromTarget = preferredSessionName
         && mappedSessions.some((session) => session.name === preferredSessionName)
         ? preferredSessionName
         : openedTarget.kind === 'main'
         ? openedTarget.sessionName
         : openedTarget.kind === 'subsession'
-          ? (opened.subSessions.find((sub) => sub.subSessionId === openedTarget.subSessionId)?.parentSessionName ?? null)
+          ? (() => {
+              const parentName = opened.subSessions.find((sub) => sub.subSessionId === openedTarget.subSessionId)?.parentSessionName ?? null;
+              return parentName && mappedSessions.some((session) => session.name === parentName && isNavigableMainSession(session))
+                ? parentName
+                : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
+            })()
           : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
       safeLocalStorageSetItem('rcc_server', opened.server.id);
       safeLocalStorageSetItem('rcc_server_name', opened.server.name);
@@ -5017,8 +6613,27 @@ function InternalMainApp() {
       // servers: never remember it, and never let it block a later restore.
       setActiveSession(activeFromTarget, { keepSubWindows: true, remember: false });
       if (openedTarget.kind === 'subsession') {
-        setOpenSubIds((prev) => new Set([...prev, openedTarget.subSessionId]));
-        scheduleSubChatScrollToBottom(openedTarget.subSessionId);
+        const subIdToOpen = openedTarget.subSessionId;
+        if (options?.openSubSessionLayout === 'maximized' && !isMobileRef.current) {
+          unpinSubSessionPanel(subIdToOpen);
+          setSubSessionMaximized(subIdToOpen, true);
+        } else if (options?.openSubSessionLayout === 'normal') {
+          clearSubSessionMaximized(subIdToOpen);
+        }
+        setOpenSubIds((prev) => (prev.has(subIdToOpen) ? prev : new Set([...prev, subIdToOpen])));
+        bringSubToFront(subIdToOpen);
+        scheduleSubChatScrollToBottom(subIdToOpen);
+      } else if (options?.openSubSessionId) {
+        const subIdToOpen = options.openSubSessionId;
+        if (options.openSubSessionLayout === 'maximized' && !isMobileRef.current) {
+          unpinSubSessionPanel(subIdToOpen);
+          setSubSessionMaximized(subIdToOpen, true);
+        } else if (options.openSubSessionLayout === 'normal') {
+          clearSubSessionMaximized(subIdToOpen);
+        }
+        setOpenSubIds((prev) => (prev.has(subIdToOpen) ? prev : new Set([...prev, subIdToOpen])));
+        bringSubToFront(subIdToOpen);
+        scheduleSubChatScrollToBottom(subIdToOpen);
       }
       if (returnServer) {
         setSharedReturnServer(returnServer);
@@ -5035,6 +6650,16 @@ function InternalMainApp() {
       initialHashStateRef.current = nextRoute;
       sharedHashRestoreStartedRef.current = true;
       setSharedHashRestorePending(false);
+      if (
+        downgradedFallbackShareRef.current
+        && downgradedFallbackShareRef.current.recoveryEpoch === options?.recoveryEpoch
+      ) {
+        if (opened.target.kind === 'server' || !options?.isDowngradedFallback) {
+          downgradedFallbackShareRef.current = null;
+        } else {
+          downgradedFallbackShareRef.current.committed = true;
+        }
+      }
       writeHashState(nextRoute.serverId, nextRoute.sessionName, nextRoute.sharedEntryId);
 
       return 'opened';
@@ -5044,6 +6669,71 @@ function InternalMainApp() {
         return 'superseded';
       }
       setSharedEntriesError(formatSharedAccessError(err, trans));
+      if (!isDefinitiveShareDenial(err)) {
+        sharedOpenIntentRef.current = null;
+        sharedOpenAbortRef.current = null;
+        return 'denied';
+      }
+      const nextDenied = new Set(deniedSharedEntryIdsRef.current);
+      nextDenied.add(entry.id);
+      deniedSharedEntryIdsRef.current = nextDenied;
+      setDeniedSharedEntryIds(nextDenied);
+      if (entry.target.kind === 'main') {
+        visitedSharedSessionsByServerRef.current.get(entry.serverId)?.delete(entry.target.sessionName);
+      } else if (entry.target.kind === 'subsession') {
+        visitedSharedSubSessionsByServerRef.current.get(entry.serverId)?.delete(entry.target.subSessionId);
+      }
+      if (lastSharedEntryIdByServerRef.current.get(entry.serverId) === entry.id) {
+        lastSharedEntryIdByServerRef.current.delete(entry.serverId);
+      }
+      void refreshSharedEntries({ silent: true });
+
+      const nextAttempted = new Set(options?.attemptedEntryIds ?? []);
+      nextAttempted.add(entry.id);
+      const fallbackBeforeServer = options?.fallbackEntry ?? null;
+      const hasFallbackBeforeServer = Boolean(
+        fallbackBeforeServer
+        && fallbackBeforeServer.serverId === entry.serverId
+        && !nextDenied.has(fallbackBeforeServer.id)
+        && !nextAttempted.has(fallbackBeforeServer.id),
+      );
+      const shouldSwitchOffEntry = Boolean(
+        hasFallbackBeforeServer
+        || options?.isFallbackRecovery
+        || selectedSharedEntryIdRef.current === entry.id
+        || selectedServerIdRef.current !== entry.serverId,
+      );
+      if (shouldSwitchOffEntry) {
+        const recoveryExcluded = new Set<string>([...nextDenied, ...nextAttempted]);
+        const nextCandidate = hasFallbackBeforeServer
+          ? fallbackBeforeServer!
+          : resolvePreferredSharedEntryForServer(
+              sharedEntriesRef.current,
+              entry.serverId,
+              null,
+              null,
+              recoveryExcluded,
+            );
+        if (nextCandidate) {
+          if (openGeneration === sharedOpenGenerationRef.current) {
+            sharedOpenIntentRef.current = null;
+            sharedOpenAbortRef.current = null;
+          }
+          return handleOpenSharedEntry(nextCandidate, {
+            restoreFromHash: options?.restoreFromHash,
+            preferredSessionName: options?.preferredSessionName ?? preferredSession,
+            openSubSessionId: options?.openSubSessionId,
+            openSubSessionLayout: options?.openSubSessionLayout,
+            isFallbackRecovery: true,
+            fallbackEntry: null,
+            attemptedEntryIds: nextAttempted,
+            source: options?.source,
+          });
+        }
+        if (selectedServerIdRef.current === entry.serverId) {
+          exitRevokedSharedServer();
+        }
+      }
       return 'denied';
     } finally {
       if (openGeneration === sharedOpenGenerationRef.current) {
@@ -5052,7 +6742,47 @@ function InternalMainApp() {
         setOpeningSharedEntryId(null);
       }
     }
-  }, [clearPendingMainChatScroll, clearPendingSubChatScroll, hydrateSharedSubSessions, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, sharedReturnServer, trans]);
+  }, [bringSubToFront, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, exitRevokedSharedServer, hydrateSharedSubSessions, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
+  handleOpenSharedEntryLatestRef.current = handleOpenSharedEntry;
+
+  const openSharedServerEntryPreferringLast = useCallback((entry: SharedEntrySummary) => {
+    const plan = resolvePreferredSharedEntryPlan(
+      sharedEntriesRef.current,
+      entry.serverId,
+      lastSharedEntryIdByServerRef.current.get(entry.serverId) ?? null,
+      entry,
+      deniedSharedEntryIdsRef.current,
+    );
+    return handleOpenSharedEntry(plan?.entry ?? entry, {
+      isFallbackRecovery: true,
+      preferredSessionName: plan?.preferredSessionName,
+      fallbackEntry: plan?.fallbackEntry,
+    });
+  }, [handleOpenSharedEntry]);
+
+  useEffect(() => {
+    if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId)) return;
+    if (!sharedEntriesLoaded || !selectedShareTarget || !selectedSharedEntryId) return;
+    if (!activeSharedEntryConfirmedRevoked) return;
+    const recoveryExcluded = new Set<string>([...deniedSharedEntryIds, selectedSharedEntryId]);
+    const plan = resolveRevokedSharedEntryRecoveryPlan({
+      entries: sharedEntries,
+      serverId: selectedServerId,
+      activeTarget: selectedShareTarget,
+      activeSessionName: activeSessionRef.current,
+      preferredEntryId: lastSharedEntryIdByServerRef.current.get(selectedServerId) ?? null,
+      excludedEntryIds: recoveryExcluded,
+    });
+    if (plan) {
+      void handleOpenSharedEntry(plan.entry, {
+        isFallbackRecovery: true,
+        preferredSessionName: plan.preferredSessionName,
+        fallbackEntry: plan.fallbackEntry,
+      });
+    } else {
+      exitRevokedSharedServer();
+    }
+  }, [activeSharedEntryConfirmedRevoked, deniedSharedEntryIds, exitRevokedSharedServer, handleOpenSharedEntry, selectedServerId, selectedShareTarget, selectedSharedEntryId, sharedEntries, sharedEntriesLoaded]);
 
   useEffect(() => {
     if (initialAuthVerificationPending || !sharedHashRestorePending || !auth || !serversLoaded) return;
@@ -5077,16 +6807,22 @@ function InternalMainApp() {
     }
     if (!sharedEntriesLoaded) return;
 
+    const rememberedEntry = remembered
+      ? findRememberedSharedEntry(sharedEntries, remembered, deniedSharedEntryIds)
+      : null;
+    const plan = resolveHashSharedEntryPlan({
+      entries: sharedEntries,
+      serverId: initial.serverId,
+      sessionName: initial.sessionName,
+      sharedEntryId: urlSharedEntryId,
+      rememberedEntry,
+      excludedEntryIds: deniedSharedEntryIds,
+    });
+    const discoveredEntry = plan?.entry ?? null;
+    if (!discoveredEntry && !urlSharedEntryId && sharedDiscoveryRetryPending) {
+      return;
+    }
     sharedHashRestoreStartedRef.current = true;
-    const discoveredEntry = urlSharedEntryId
-      ? sharedEntries.find((candidate) => (
-          candidate.status === 'active'
-          && candidate.id === urlSharedEntryId
-          && candidate.serverId === initial.serverId
-        )) ?? null
-      : remembered
-        ? findRememberedSharedEntry(sharedEntries, remembered)
-        : findSharedEntryForHash(sharedEntries, initial.serverId, initial.sessionName);
     // The shared inventory is navigation UI, not restore authority. It can be
     // temporarily empty during auth refresh/reconnect. For an explicit shared
     // URL, reconstruct the main/server target and let /api/shares/open perform
@@ -5102,9 +6838,26 @@ function InternalMainApp() {
       return;
     }
 
+    const preferredSessionName = plan?.preferredSessionName ?? initial.sessionName;
+    const isDowngradedFallback = !discoveredEntry && entry.target.kind !== 'server';
+    const recoveryEpoch = isDowngradedFallback ? ++sharedFallbackRecoveryEpochRef.current : undefined;
+    if (isDowngradedFallback && recoveryEpoch !== undefined) {
+      downgradedFallbackShareRef.current = {
+        entryId: entry.id,
+        serverId: entry.serverId,
+        requestedSessionName: preferredSessionName,
+        committed: false,
+        recoveryEpoch,
+        lastAttemptedDiscoverySeq: sharedEntriesSuccessSeqRef.current,
+      };
+    }
+
     void handleOpenSharedEntry(entry, {
       restoreFromHash: true,
-      preferredSessionName: initial.sessionName,
+      preferredSessionName,
+      fallbackEntry: plan?.fallbackEntry ?? null,
+      isDowngradedFallback,
+      recoveryEpoch,
       source: 'startup',
     }).then((result) => {
       if (result === 'opened' || !urlSharedEntryId) {
@@ -5113,15 +6866,103 @@ function InternalMainApp() {
     });
   }, [
     auth,
+    deniedSharedEntryIds,
     handleOpenSharedEntry,
     initialAuthVerificationPending,
     selectedServerId,
     selectedShareTarget,
     servers,
     serversLoaded,
+    sharedDiscoveryRetryPending,
     sharedEntries,
     sharedEntriesLoaded,
     sharedHashRestorePending,
+  ]);
+
+  useEffect(() => {
+    const downgraded = downgradedFallbackShareRef.current;
+    if (!downgraded) return;
+    if (downgraded.recoveryEpoch !== sharedFallbackRecoveryEpochRef.current) {
+      downgradedFallbackShareRef.current = null;
+      return;
+    }
+    if (sharedEntriesSuccessSeq <= downgraded.lastAttemptedDiscoverySeq) return;
+    if (selectedServerId !== downgraded.serverId) {
+      cancelDowngradedFallbackRecovery();
+      return;
+    }
+    if (selectedShareTarget?.kind === 'server') {
+      cancelDowngradedFallbackRecovery();
+      return;
+    }
+    if (
+      (sharedOpenAbortRef.current && !sharedOpenAbortRef.current.signal.aborted)
+      || openingSharedEntryId !== null
+    ) {
+      return;
+    }
+    const serverRoleMeetsActive = (candidate: SharedEntrySummary): boolean => (
+      !selectedShareCoverageRole || shareRoleRank(candidate.role) >= shareRoleRank(selectedShareCoverageRole)
+    );
+    const upgraded = (downgraded.committed && selectedShareTarget?.kind === 'main')
+      ? (
+          sharedEntries.find((candidate) => (
+            candidate.status === 'active'
+            && candidate.serverId === downgraded.serverId
+            && candidate.target.kind === 'server'
+            && candidate.id === downgraded.entryId
+            && !deniedSharedEntryIds.has(candidate.id)
+            && serverRoleMeetsActive(candidate)
+          )) ?? sharedEntries.find((candidate) => (
+            candidate.status === 'active'
+            && candidate.serverId === downgraded.serverId
+            && candidate.target.kind === 'server'
+            && !deniedSharedEntryIds.has(candidate.id)
+            && serverRoleMeetsActive(candidate)
+          )) ?? null
+        )
+      : (
+          sharedEntries.find((candidate) => (
+            candidate.status === 'active'
+            && candidate.serverId === downgraded.serverId
+            && candidate.target.kind === 'server'
+            && candidate.id === downgraded.entryId
+            && !deniedSharedEntryIds.has(candidate.id)
+          )) ?? sharedEntries.find((candidate) => (
+            candidate.status === 'active'
+            && candidate.serverId === downgraded.serverId
+            && candidate.target.kind === 'server'
+            && !deniedSharedEntryIds.has(candidate.id)
+          )) ?? sharedEntries.find((candidate) => (
+            candidate.status === 'active'
+            && candidate.serverId === downgraded.serverId
+            && candidate.id === downgraded.entryId
+            && !deniedSharedEntryIds.has(candidate.id)
+          )) ?? null
+        );
+    if (!upgraded) return;
+    downgraded.lastAttemptedDiscoverySeq = sharedEntriesSuccessSeq;
+    const preferredSessionName = downgraded.committed
+      ? (activeSessionRef.current ?? downgraded.requestedSessionName)
+      : downgraded.requestedSessionName;
+    void handleOpenSharedEntry(upgraded, {
+      restoreFromHash: true,
+      preferredSessionName,
+      isDowngradedFallback: upgraded.target.kind !== 'server',
+      isDowngradedRecoveryRetry: true,
+      recoveryEpoch: downgraded.recoveryEpoch,
+      source: 'startup',
+    });
+  }, [
+    cancelDowngradedFallbackRecovery,
+    deniedSharedEntryIds,
+    handleOpenSharedEntry,
+    openingSharedEntryId,
+    selectedServerId,
+    selectedShareCoverageRole,
+    selectedShareTarget,
+    sharedEntries,
+    sharedEntriesSuccessSeq,
   ]);
 
   const closeSubSessionAndClearMaximized = useCallback((id: string) => {
@@ -5169,6 +7010,13 @@ function InternalMainApp() {
     if (!connected || !weeklyQuotaOptIn.loaded) return;
     wsRef.current?.setClaudeWeeklyQuotaOptIn(weeklyQuotaOptIn.value === true);
   }, [connected, weeklyQuotaOptIn.loaded, weeklyQuotaOptIn.value, selectedServerId]);
+
+  // AGY banked quota resets Keychain/credential opt-in (per-user pref → live owner daemon).
+  const agyBankedResetsOptIn = usePref<boolean>(AGY_BANKED_RESETS_PREF_KEY, { parse: parseBooleanish });
+  useEffect(() => {
+    if (!connected || !daemonOnline || !agyBankedResetsOptIn.loaded) return;
+    wsRef.current?.setAgyBankedResetsOptIn?.(agyBankedResetsOptIn.value === true);
+  }, [connected, daemonOnline, agyBankedResetsOptIn.loaded, agyBankedResetsOptIn.value, selectedServerId]);
   const subSessionParentSignature = useMemo(
     () => p2pSubSessionParentSignature(subSessions),
     [subSessions],
@@ -5233,22 +7081,118 @@ function InternalMainApp() {
   const unreadCounts = useUnreadCounts(sessionNames, activeSession, wsRef.current, selectedServerId);
 
   // Auto-create a shell sub-session when switching to a session with none.
-  // Only update the ref after we've acted (created or confirmed existing) —
-  // otherwise a race between activeSession changing and loadedServerId syncing
-  // causes the ref to advance before conditions are met, skipping auto-creation.
+  // Require both server-scoped state and an authoritative fresh sub-session load
+  // (never cached/stale/unhydrated state), and track per-(serverId, activeSession)
+  // handled + in-flight keys to prevent duplicate bootstrap creation. Only mark
+  // a session handled once shells exist or createSubSession settles without a
+  // retryable failure; retryable errors (e.g. 503 while daemon/bridge is down)
+  // schedule bounded retries and recover immediately on DAEMON_MSG.RECONNECTED.
   const prevActiveSessionRef = useRef<string | null>(null);
+  const inFlightAutoShellKeysRef = useRef<Set<string>>(new Set());
+  const currentAutoShellKey = !selectedShareTarget && selectedServerId && activeSession
+    ? `${selectedServerId}\0${activeSession}`
+    : null;
+  const activeAutoShellKeyRef = useRef<string | null>(currentAutoShellKey);
+  const pendingAutoShellRetryRef = useRef<{
+    key: string;
+    attempts: number;
+    waiting: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const [autoShellRetryTick, setAutoShellRetryTick] = useState(0);
+
   useEffect(() => {
-    const prev = prevActiveSessionRef.current;
-    if (selectedShareTarget) return;
-    if (!activeSession || activeSession === prev) return;
-    if (!connected || loadedServerId !== selectedServerId) return;
+    activeAutoShellKeyRef.current = currentAutoShellKey;
+    if (
+      pendingAutoShellRetryRef.current
+      && (pendingAutoShellRetryRef.current.key !== currentAutoShellKey || !connected)
+    ) {
+      if (pendingAutoShellRetryRef.current.timer) {
+        clearTimeout(pendingAutoShellRetryRef.current.timer);
+      }
+      pendingAutoShellRetryRef.current = null;
+    }
+  }, [currentAutoShellKey, connected]);
+
+  useEffect(() => () => {
+    if (pendingAutoShellRetryRef.current?.timer) {
+      clearTimeout(pendingAutoShellRetryRef.current.timer);
+    }
+    pendingAutoShellRetryRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!currentAutoShellKey) return;
+    if (!connected || !subSessionsScopedToServer || !subSessionsAuthoritativelyLoaded) return;
     if (!defaultShellPref.loaded) return;
-    // Conditions met — mark this session as handled
-    prevActiveSessionRef.current = activeSession;
-    if (visibleSubSessions.length > 0) return;
+    const autoShellKey = currentAutoShellKey;
+    if (visibleSubSessions.length > 0) {
+      prevActiveSessionRef.current = autoShellKey;
+      if (pendingAutoShellRetryRef.current?.key === autoShellKey) {
+        if (pendingAutoShellRetryRef.current.timer) {
+          clearTimeout(pendingAutoShellRetryRef.current.timer);
+        }
+        pendingAutoShellRetryRef.current = null;
+      }
+      return;
+    }
+    if (prevActiveSessionRef.current === autoShellKey || inFlightAutoShellKeysRef.current.has(autoShellKey)) return;
+    if (pendingAutoShellRetryRef.current?.key === autoShellKey && pendingAutoShellRetryRef.current.waiting) return;
+    inFlightAutoShellKeysRef.current.add(autoShellKey);
     const shell = defaultShellPref.value || '/bin/bash';
-    void createSubSession('shell', shell);
-  }, [activeSession, connected, loadedServerId, selectedServerId, selectedShareTarget, visibleSubSessions.length, createSubSession, defaultShellPref.loaded, defaultShellPref.value]);
+    void Promise.resolve(
+      createSubSession('shell', shell, undefined, undefined, { autoBootstrap: true, rethrowRetryable: true }),
+    ).then(
+      () => {
+        if (activeAutoShellKeyRef.current === autoShellKey) {
+          prevActiveSessionRef.current = autoShellKey;
+        }
+        if (pendingAutoShellRetryRef.current?.key === autoShellKey) {
+          if (pendingAutoShellRetryRef.current.timer) {
+            clearTimeout(pendingAutoShellRetryRef.current.timer);
+          }
+          pendingAutoShellRetryRef.current = null;
+        }
+      },
+      () => {
+        if (activeAutoShellKeyRef.current !== autoShellKey || prevActiveSessionRef.current === autoShellKey) return;
+        const prevAttempts = pendingAutoShellRetryRef.current?.key === autoShellKey
+          ? pendingAutoShellRetryRef.current.attempts
+          : 0;
+        const retryDelaysMs = [1000, 2000, 4000];
+        if (prevAttempts < retryDelaysMs.length) {
+          const nextAttempts = prevAttempts + 1;
+          const delayMs = retryDelaysMs[prevAttempts]!;
+          const timer = setTimeout(() => {
+            if (
+              pendingAutoShellRetryRef.current?.key !== autoShellKey
+              || activeAutoShellKeyRef.current !== autoShellKey
+            ) {
+              return;
+            }
+            pendingAutoShellRetryRef.current.timer = null;
+            pendingAutoShellRetryRef.current.waiting = false;
+            setAutoShellRetryTick((t) => t + 1);
+          }, delayMs);
+          pendingAutoShellRetryRef.current = {
+            key: autoShellKey,
+            attempts: nextAttempts,
+            waiting: true,
+            timer,
+          };
+        } else {
+          pendingAutoShellRetryRef.current = {
+            key: autoShellKey,
+            attempts: prevAttempts,
+            waiting: true,
+            timer: null,
+          };
+        }
+      },
+    ).finally(() => {
+      inFlightAutoShellKeysRef.current.delete(autoShellKey);
+    });
+  }, [currentAutoShellKey, connected, subSessionsScopedToServer, subSessionsAuthoritativelyLoaded, visibleSubSessions.length, createSubSession, defaultShellPref.loaded, defaultShellPref.value, autoShellRetryTick]);
 
   // Load P2P config — determine which sessions are enabled for P2P tagging
   useEffect(() => {
@@ -5274,7 +7218,59 @@ function InternalMainApp() {
   // bringSubToFront so the callback can close over it). Just sync each render.
   subSessionsRef.current = subSessions;
 
-  const submitAskQuestionAnswer = useCallback((sessionName: string, toolUseId: string, answer: string): boolean => {
+  const dismissPendingQuestionCard = useCallback((sessionName: string, toolUseId: string, eventId?: string, disposition: AskQuestionDisposition = 'dismissed') => {
+    const serverId = selectedServerIdRef.current ?? '';
+    const rememberDismissal = (key: string) => {
+      const dismissed = dismissedQuestionsRef.current.get(serverId);
+      const previous = dismissed?.get(key);
+      if (previous === disposition || previous === 'answered') return false;
+      dismissedQuestionsRef.current.set(serverId, new Map(dismissed).set(key, disposition));
+      return true;
+    };
+    if (hasPendingQuestionIdentity(toolUseId, eventId)) {
+      const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
+      const newlyDismissed = rememberDismissal(cardKey);
+      pendingQuestionAtMapRef.current.delete(cardKey);
+      setPendingQuestions((prev) => {
+        const next = prev.filter((p) => getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) !== cardKey);
+        // The inline dock may be open without an entry in the dialog deck.
+        return newlyDismissed || next.length !== prev.length ? next : prev;
+      });
+      return;
+    }
+    // Empty toolUseId without an eventId (e.g. inline answer / cross-device echo):
+    // close open empty-ID cards for this session and dismiss each card by its own eventId
+    // so subsequent empty-toolUseId prompts with new eventIds remain allowed.
+    setPendingQuestions((prev) => {
+      let changed = false;
+      const next: PendingQuestion[] = [];
+      for (const pq of prev) {
+        if (pq.sessionName === sessionName && pq.toolUseId.trim().length === 0) {
+          changed = true;
+          const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
+          if (hasPendingQuestionIdentity(pq.toolUseId, pq.eventId)) {
+            rememberDismissal(pqKey);
+          }
+          pendingQuestionAtMapRef.current.delete(pqKey);
+        } else {
+          next.push(pq);
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+  const closedQuestions = dismissedQuestionsRef.current.get(selectedServerId ?? '');
+  const askQuestionDismissal = useMemo(() => selectedServerId ? {
+    serverId: selectedServerId,
+    closedQuestions,
+    dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
+      if (selectedServerIdRef.current === selectedServerId) {
+        dismissPendingQuestionCard(sessionName, toolUseId, eventId);
+      }
+    },
+  } : null, [selectedServerId, closedQuestions, dismissPendingQuestionCard]);
+
+  const submitAskQuestionAnswer = useCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string): boolean => {
     const ws = wsRef.current;
     const sent = ws?.askAnswer(
       sessionName,
@@ -5301,29 +7297,38 @@ function InternalMainApp() {
         answer,
       });
     }
-    dismissedQuestionsRef.current.add(toolUseId);
-    setPendingQuestion((prev) => (prev && prev.toolUseId === toolUseId ? null : prev));
+    dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'answered');
     return true;
-  }, []);
+  }, [dismissPendingQuestionCard]);
 
-  // Re-surface a still-pending question in the DEDICATED dialog from timeline
-  // history — `pendingQuestion` is otherwise only set from live WS events, so a
+  // Re-surface still-pending questions in the DEDICATED dialog from timeline
+  // history — `pendingQuestions` is otherwise only set from live WS events, so a
   // question received via push (or after a reload / on another device) would be
   // lost. A session view calls this with the trailing ask.question it finds.
-  // Only surfaces one that isn't already showing, hasn't been answered/dismissed,
-  // and isn't already visible inline in the active session's chat timeline.
+  // Only surfaces one that isn't already showing for that session, hasn't been
+  // answered/dismissed, and isn't already visible inline in the active session's chat timeline.
   const surfaceAskQuestionFromHistory = useCallback((sessionName: string, q: TrailingAskQuestion | null) => {
-    if (!q || !q.toolUseId || dismissedQuestionsRef.current.has(q.toolUseId)) return;
+    if (!q || typeof q.toolUseId !== 'string') return;
+    const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
+    const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, eventId);
+    if (dismissedQuestionsRef.current.get(selectedServerIdRef.current ?? '')?.has(cardKey)) return;
     if (isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return;
-    setPendingQuestion((prev) => {
-      if (prev) return prev; // a question (live or already-hydrated) is showing — don't override
-      pendingQuestionAtRef.current = Date.now();
-      return {
-        sessionName,
-        toolUseId: q.toolUseId,
-        questions: normalizeAskQuestionsPayload(q.questions),
-        ...(typeof q.waitMs === 'number' ? { waitMs: q.waitMs } : {}),
-      };
+    setPendingQuestions((prev) => {
+      if (prev.some((p) => (!q.nonBlocking && !p.nonBlocking && p.sessionName === sessionName) || getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) === cardKey)) {
+        return prev; // this session already has an active question showing — don't override
+      }
+      pendingQuestionAtMapRef.current.set(cardKey, Date.now());
+      return [
+        ...prev,
+        {
+          sessionName,
+          toolUseId: q.toolUseId,
+          ...(eventId ? { eventId } : {}),
+          questions: normalizeAskQuestionsPayload(q.questions),
+          ...(typeof q.waitMs === 'number' ? { waitMs: q.waitMs } : {}),
+          ...(q.nonBlocking ? { nonBlocking: true } : {}),
+        },
+      ];
     });
   }, []);
 
@@ -5583,6 +7588,10 @@ function InternalMainApp() {
 
   const isMobile = isMobileDevice();
   isMobileRef.current = isMobile;
+  // Reset before paint so switching mobile navigation surfaces never flashes an open fold.
+  useLayoutEffect(() => {
+    setMobileFoldedOpen(false);
+  }, [isMobile, showMobileServerMenu, mobileServerMenuTab, mobileSidebarOpen, mobileHideServerBar, selectedServerId]);
   const [isExpandedMobile, setIsExpandedMobile] = useState(() => isExpandedMobileViewport());
   useEffect(() => {
     const syncExpanded = () => {
@@ -5634,6 +7643,16 @@ function InternalMainApp() {
       visibleSubSessionNames: p2pDiscussionScopeSubSessionNames,
     })
   )), [activeRootSession, activeSession, discussions, p2pDiscussionScopeSubSessionNames]);
+  const nonDevActiveMachineDiscussions = useMemo(
+    () => (
+      nonDeveloperMode
+        ? (selectedShareTarget && selectedShareCoverageRole !== 'participant'
+            ? []
+            : discussions.filter(isBarActiveDiscussion))
+        : undefined
+    ),
+    [discussions, nonDeveloperMode, selectedShareCoverageRole, selectedShareTarget],
+  );
   const mobileRemoteSurfaceActive = isMobile
     && ((remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
       || (remoteDesktopWallOpen && !remoteDesktopWallMinimized));
@@ -5725,6 +7744,7 @@ function InternalMainApp() {
     if (!auth || !selectedServerId || sharedHashRestorePending) return;
 
     const targetServerId = selectedServerId;
+    const wsOwnedEpoch = ownedServerEpochRef.current;
     selectedServerIdRef.current = targetServerId;
     let effectDisposed = false;
     const isStaleSocket = () => (
@@ -5732,6 +7752,7 @@ function InternalMainApp() {
     );
     const ws = new WsClient(auth.baseUrl, targetServerId, { shareTarget: selectedShareTarget });
     wsRef.current = ws;
+    let hasOpenedMainSocket = false;
     // Test-only, opt-in via an explicit query param: lets the identity-over-lease
     // real-machine harness (test/perf/browser/identity-p2p.spec.mjs) call
     // getSessionIdentityDirect/setSessionIdentityDirect directly against the
@@ -5750,13 +7771,59 @@ function InternalMainApp() {
     const unsub = ws.onMessage((msg) => {
       if (isStaleSocket()) return;
       askAnswerTrackerRef.current?.handle(msg);
+      if (msg.type === QUICK_DATA_UPDATED_MSG) {
+        notifyQuickDataUpdatedFromServer(msg.version);
+        return;
+      }
+      if (msg.type === 'session.event' && msg.event === 'connected' && msg.reason === 'socket_open') {
+        const isReconnect = hasOpenedMainSocket;
+        hasOpenedMainSocket = true;
+        notifyQuickDataReconnect({ isReconnect });
+      }
+      if (msg.type === 'share.role_changed') {
+        const currentTarget = selectedShareTargetRef.current;
+        const incomingTarget = msg.target;
+        const nextRole = msg.effectiveRole;
+        if (
+          currentTarget
+          && shareTargetsEqual(incomingTarget, currentTarget)
+          && (nextRole === 'viewer' || nextRole === 'participant')
+        ) {
+          const roleChanged = selectedShareCoverageRoleRef.current !== nextRole;
+          selectedShareCoverageRoleRef.current = nextRole;
+          setSelectedShareCoverageRole(nextRole);
+          if (currentTarget.kind === 'server' || currentTarget.kind === 'main') {
+            setSessions((prev) => prev.map((session) => {
+              if (!session.sharedState) return session;
+              if (currentTarget.kind === 'main' && session.name !== currentTarget.sessionName) return session;
+              return {
+                ...session,
+                sharedState: { ...session.sharedState, effectiveRole: nextRole },
+              };
+            }));
+            const serverCache = visitedSharedSessionsByServerRef.current.get(targetServerId);
+            if (serverCache) {
+              for (const [name, cached] of serverCache) {
+                if (!cached.sharedState) continue;
+                if (currentTarget.kind === 'main' && name !== currentTarget.sessionName) continue;
+                serverCache.set(name, {
+                  ...cached,
+                  sharedState: { ...cached.sharedState, effectiveRole: nextRole },
+                });
+              }
+            }
+          }
+          if (roleChanged) {
+            void refreshSharedEntries({ silent: true });
+          }
+        }
+      }
       if (msg.type === 'timeline.event' && msg.event.type === 'user.message') {
         // The echo of an answer names the question it settled: close this
         // device's copy of the card (answered from another tab/device).
         const answeredId = msg.event.payload.askToolUseId;
-        if (typeof answeredId === 'string' && answeredId) {
-          dismissedQuestionsRef.current.add(answeredId);
-          setPendingQuestion((pq) => (pq?.toolUseId === answeredId ? null : pq));
+        if (typeof answeredId === 'string' && msg.event.sessionId && isHumanUserMessage(msg.event)) {
+          dismissPendingQuestionCard(msg.event.sessionId, answeredId, undefined, 'answered');
         }
       }
       if (msg.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS
@@ -5773,6 +7840,12 @@ function InternalMainApp() {
           ? m.id
           : (rawSession.startsWith('deck_sub_') ? rawSession.slice('deck_sub_'.length) : '');
         if (removedId) {
+          setAuthorizedScopedSubState((prev) => {
+            if (!prev.ids.has(removedId)) return prev;
+            const next = new Set(prev.ids);
+            next.delete(removedId);
+            return { ...prev, ids: next };
+          });
           if (selectedServerId) {
             for (const [key, ids] of incognitoOpenSubWindowsRef.current) {
               if (key.startsWith(`${selectedServerId}:`)) {
@@ -5832,11 +7905,10 @@ function InternalMainApp() {
           // `probe_recovered` only proves the socket is alive; control-plane
           // state (session list, P2P discussions/status) may still be stale
           // because we silently missed live events during the half-open window.
-          // Run the light refresh below, but skip the heavy timeline
-          // `requestActiveTimelineRefresh({resetCooldowns:true})` reset — the
-          // active-refresh listener in `useTimeline` already bare-dispatches on
-          // probe_recovered (governed by the 15s success-only cooldown).
-          if (!isProbeRecovered) ws.requestSessionList();
+          // Always re-request the authoritative session list on recovery so
+          // shared participants/owners catch any missed session_list updates,
+          // while skipping heavy timeline/metadata fan-out handled elsewhere.
+          ws.requestSessionList();
           // Migrate to scoped p2p list. The active session is captured via the
           // ref to survive useEffect closure; the daemon will fail-closed and
           // return [] if it cannot resolve a project scope from this session,
@@ -5961,8 +8033,18 @@ function InternalMainApp() {
         // the browser's settled ledger during reconnect/restore.  Feed the
         // watch projection the coalesced local row so its queue reducer keeps
         // the same settled/generation fence as the main UI.
+        const msgEnvDisabled = (msg as { taskPairEngineEnvDisabled?: boolean }).taskPairEngineEnvDisabled === true;
+        const normalizeIncomingSession = (raw: unknown): IncomingSessionListEntry => {
+          const entry = raw as IncomingSessionListEntry;
+          return {
+            ...entry,
+            taskPairEngineEnvDisabled: entry.taskPairEngineEnvDisabled !== undefined
+              ? entry.taskPairEngineEnvDisabled === true
+              : msgEnvDisabled,
+          };
+        };
         const watchSessions = msg.sessions.map((raw) => {
-          const incoming = raw as IncomingSessionListEntry;
+          const incoming = normalizeIncomingSession(raw);
           const existing = sessionsRef.current.find((session) => session.name === incoming.name);
           const merged = mergeSessionListEntry(incoming, existing);
           return {
@@ -5996,11 +8078,14 @@ function InternalMainApp() {
           selectedServerId,
           msg.daemonVersion,
         ));
-        const newSessions = msg.sessions.filter((s) => !isSubSessionName(s.name));
+        const newSessions = msg.sessions
+          .filter((s) => !isSubSessionName(s.name))
+          .map(normalizeIncomingSession);
         const navigableNewSessions = newSessions.filter(isNavigableMainSession);
+        const existingServerSessions = sessionsServerIdRef.current === selectedServerId ? sessionsRef.current : [];
         const mergedSessionList = newSessions.map((s) => {
-          const existing = sessionsRef.current.find((p) => p.name === s.name);
-          return mergeSessionListEntry(s as IncomingSessionListEntry, existing);
+          const existing = existingServerSessions.find((p) => p.name === s.name);
+          return mergeSessionListEntry(s, existing);
         });
         const liveIncogMain = mergedSessionList.filter((s) => s.incognito === true);
         if (liveIncogMain.length > 0) incognitoMainSessionsByServerRef.current.set(selectedServerId, liveIncogMain);
@@ -6011,18 +8096,75 @@ function InternalMainApp() {
             manualStoppedMainSessionsRef.current.delete(key);
           }
         }
+        const isRestrictedSharedUpdate = isActiveRestrictedSharedServer({
+          serverId: selectedServerId,
+          isOwnedServer: ownedServerIdsRef.current.has(selectedServerId),
+          activeTarget: selectedShareTargetRef.current,
+        });
+        if (isRestrictedSharedUpdate) {
+          let serverCache = visitedSharedSessionsByServerRef.current.get(selectedServerId);
+          if (!serverCache) {
+            serverCache = new Map<string, SessionInfo>();
+            visitedSharedSessionsByServerRef.current.set(selectedServerId, serverCache);
+          }
+          for (const session of mergedSessionList) {
+            serverCache.set(session.name, session);
+          }
+        }
+        sessionsServerIdRef.current = selectedServerId;
+        sessionsRef.current = mergedSessionList;
         setSessions((prev) => newSessions.map((s) => {
           const existing = prev.find((p) => p.name === s.name);
-          return mergeSessionListEntry(s as IncomingSessionListEntry, existing);
+          return mergeSessionListEntry(s, existing);
         }));
+        if (
+          !selectedShareTarget
+          && selectedServerIdRef.current === selectedServerId
+          && ownedServerEpochRef.current === wsOwnedEpoch
+        ) {
+          wsAuthoritativeServerEpochRef.current = { serverId: selectedServerId, epoch: wsOwnedEpoch };
+          writeCachedServerSessions(selectedServerId, mergedSessionList);
+        }
         setSessionsLoaded(true);
+        const postMergeNavigable = isRestrictedSharedUpdate
+          ? mergeSharedServerSessions({
+              serverId: selectedServerId,
+              isOwnedServer: false,
+              activeTarget: selectedShareTargetRef.current,
+              activeCoverageRole: selectedShareCoverageRoleRef.current,
+              sharedEntries: sharedEntriesRef.current,
+              activeEntryRevoked: activeSharedEntryConfirmedRevokedRef.current,
+              excludedEntryIds: deniedSharedEntryIdsRef.current,
+              revokedSessionNames: revokedSharedTargetsForServerRef.current.revokedSessionNames,
+              liveSessions: mergedSessionList,
+              cachedSessions: visitedSharedSessionsByServerRef.current.get(selectedServerId),
+            }).filter(isNavigableMainSession)
+          : navigableNewSessions;
         // If the active top-level session disappeared or is a hidden worker,
         // navigate back to the owning brain session instead of surfacing W1/W2
         // as independent windows.
-        if (activeSessionRef.current && !navigableNewSessions.some((s) => s.name === activeSessionRef.current)) {
+        const pendingCandidate = pendingDashboardTabCandidateRef.current;
+        if (pendingCandidate && pendingCandidate.serverId === selectedServerId) {
+          pendingDashboardTabCandidateRef.current = null;
+          if (postMergeNavigable.some((s) => s.name === pendingCandidate.sessionName)) {
+            if (activeSessionRef.current !== pendingCandidate.sessionName) {
+              selectMainSessionTabNavRef.current(pendingCandidate.sessionName);
+            }
+          } else {
+            if (activeSessionRef.current && !postMergeNavigable.some((s) => s.name === activeSessionRef.current)) {
+              setActiveSession(null, { remember: false });
+              if (explicitSelectionServerRef.current === selectedServerId) {
+                explicitSelectionServerRef.current = null;
+              }
+            }
+            if ((!activeSessionRef.current || activeSessionRef.current === pendingCandidate.sessionName) && !selectedShareTarget && !sharedHashRestorePending) {
+              restoreLastTabRef.current(selectedServerId, postMergeNavigable.map((s) => s.name));
+            }
+          }
+        } else if (activeSessionRef.current && !postMergeNavigable.some((s) => s.name === activeSessionRef.current)) {
           const hiddenActive = newSessions.find((s) => s.name === activeSessionRef.current);
           const replacement = hiddenActive
-            ? navigableNewSessions.find((s) => s.project === hiddenActive.project)
+            ? postMergeNavigable.find((s) => s.project === hiddenActive.project)
             : null;
           setActiveSession(replacement?.name ?? null, { remember: false });
         } else if (!activeSessionRef.current && !selectedShareTarget && !sharedHashRestorePending) {
@@ -6080,41 +8222,93 @@ function InternalMainApp() {
             : null;
         if (event.type === 'ask.question' || (isAskToolCall && liveAskQuestions && liveAskQuestions.length > 0)) {
           const normalizedQuestions = liveAskQuestions ?? [];
-          if (!isAskQuestionSessionVisible(event.sessionId, askQuestionUiStateRef.current)) {
-            pendingQuestionAtRef.current = Date.now();
-            setPendingQuestion({
-              sessionName: event.sessionId,
-              toolUseId: resolveAskQuestionEventToolUseId(event),
-              questions: normalizedQuestions,
-              ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+          const toolUseId = resolveAskQuestionEventToolUseId(event);
+          const eventId = typeof event.eventId === 'string' && event.eventId.trim().length > 0
+            ? event.eventId.trim()
+            : undefined;
+          const cardKey = getPendingQuestionKey(event.sessionId, toolUseId, eventId);
+          const isDismissed = dismissedQuestionsRef.current.get(targetServerId)?.has(cardKey);
+          if (
+            !isDismissed
+            && !isAskQuestionSessionVisible(event.sessionId, askQuestionUiStateRef.current)
+          ) {
+            setPendingQuestions((prev) => {
+              const now = Date.now();
+              const next: PendingQuestion[] = [];
+              let updatedExisting = false;
+              for (const existing of prev) {
+                const existingKey = getPendingQuestionKey(existing.sessionName, existing.toolUseId, existing.eventId);
+                if (existingKey === cardKey) {
+                  if (!pendingQuestionAtMapRef.current.has(cardKey)) {
+                    pendingQuestionAtMapRef.current.set(cardKey, now);
+                  }
+                  next.push({
+                    sessionName: event.sessionId,
+                    toolUseId,
+                    ...(eventId ? { eventId } : {}),
+                    questions: normalizedQuestions,
+                    ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+                    ...(isNonBlockingAskQuestion(event) ? { nonBlocking: true } : {}),
+                  });
+                  updatedExisting = true;
+                } else if (!existing.nonBlocking && !isNonBlockingAskQuestion(event) && existing.sessionName === event.sessionId) {
+                  pendingQuestionAtMapRef.current.delete(existingKey);
+                } else {
+                  next.push(existing);
+                }
+              }
+              if (!updatedExisting) {
+                pendingQuestionAtMapRef.current.set(cardKey, now);
+                next.push({
+                  sessionName: event.sessionId,
+                  toolUseId,
+                  ...(eventId ? { eventId } : {}),
+                  questions: normalizedQuestions,
+                  ...(typeof event.payload.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+                    ...(isNonBlockingAskQuestion(event) ? { nonBlocking: true } : {}),
+                });
+              }
+              return next;
             });
           }
-          const firstQuestion = normalizedQuestions
-            .map((item) => item.question.trim())
-            .find(Boolean) ?? '';
-          const localSub = subSessions.find(s => s.sessionName === event.sessionId);
-          const localMain = sessionsRef.current.find((s) => s.name === event.sessionId);
-          const label = localSub?.label || localMain?.label || undefined;
-          const parentLabel = localSub?.parentSession
-            ? sessionsRef.current.find((s) => s.name === localSub.parentSession)?.label
-            : undefined;
-          const agentType = localSub?.type || localMain?.agentType || undefined;
-          const displayProject = buildSessionToastLabel(event.sessionId, {
-            label,
-            parentLabel,
-            project: localMain?.project ?? localSub?.parentSession ?? event.sessionId,
-            agentType,
-          });
-          void watchProjectionStore.pushDurableEvent({
-            type: 'ask.question',
-            session: event.sessionId,
-            serverId: selectedServerId,
-            title: displayProject,
-            message: firstQuestion || 'Waiting for your answer',
-            ...(agentType ? { agentType } : {}),
-            ...(label ? { label } : {}),
-            ...(parentLabel ? { parentLabel } : {}),
-          });
+          const notificationKey = JSON.stringify([targetServerId, cardKey]);
+          const notified = notifiedAsyncQuestionsRef.current;
+          const nonBlocking = isNonBlockingAskQuestion(event);
+          if (!nonBlocking || (!isDismissed && !notified.has(notificationKey))) {
+            if (nonBlocking) {
+              notified.add(notificationKey);
+              if (notified.size > 512) {
+                const oldest = notified.values().next().value;
+                if (oldest) notified.delete(oldest);
+              }
+            }
+            const firstQuestion = normalizedQuestions
+              .map((item) => item.question.trim())
+              .find(Boolean) ?? '';
+            const localSub = subSessions.find(s => s.sessionName === event.sessionId);
+            const localMain = sessionsRef.current.find((s) => s.name === event.sessionId);
+            const label = localSub?.label || localMain?.label || undefined;
+            const parentLabel = localSub?.parentSession
+              ? sessionsRef.current.find((s) => s.name === localSub.parentSession)?.label
+              : undefined;
+            const agentType = localSub?.type || localMain?.agentType || undefined;
+            const displayProject = buildSessionToastLabel(event.sessionId, {
+              label,
+              parentLabel,
+              project: localMain?.project ?? localSub?.parentSession ?? event.sessionId,
+              agentType,
+            });
+            void watchProjectionStore.pushDurableEvent({
+              type: 'ask.question',
+              session: event.sessionId,
+              serverId: selectedServerId,
+              title: displayProject,
+              message: firstQuestion || 'Waiting for your answer',
+              ...(agentType ? { agentType } : {}),
+              ...(label ? { label } : {}),
+              ...(parentLabel ? { parentLabel } : {}),
+            });
+          }
         }
         // Auto-dismiss a stale question card only once the model's turn is
         // actually done (session idle). The SDK self-continues if the question
@@ -6123,13 +8317,20 @@ function InternalMainApp() {
         // user override it mid-run. The grace ignores an idle "blip" at the
         // instant the question's tool call pauses the turn.
         if (isIdleSessionStateTimelineEvent(event)) {
-          setPendingQuestion((pq) => (
-            shouldDismissPendingQuestion(
-              pq ? { sessionName: pq.sessionName, askedAt: pendingQuestionAtRef.current } : null,
-              { sessionId: event.sessionId, sessionIdle: true },
-              Date.now(),
-            ) ? null : pq
-          ));
+          const now = Date.now();
+          setPendingQuestions((prev) => {
+            const next = prev.filter((pq) => {
+              const cardKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
+              const dismiss = !pq.nonBlocking && shouldDismissPendingQuestion(
+                { sessionName: pq.sessionName, askedAt: pendingQuestionAtMapRef.current.get(cardKey) ?? 0 },
+                { sessionId: event.sessionId, sessionIdle: true },
+                now,
+              );
+              if (dismiss) pendingQuestionAtMapRef.current.delete(cardKey);
+              return !dismiss;
+            });
+            return next.length === prev.length ? prev : next;
+          });
         }
         if (event.type === 'user.message' && !event.sessionId.startsWith('deck_sub_')) {
           // A drained message enters the timeline as user.message carrying the
@@ -6231,43 +8432,57 @@ function InternalMainApp() {
           if (liveState) watchProjectionStore.updateSessionState(event.sessionId, liveState);
         }
         if (event.type === 'usage.update') {
-          // Model detection
-          if (event.payload.model) {
-            const rawModel = String(event.payload.model);
-            const modelStr = rawModel.toLowerCase();
-            // Preserve the full Claude id (e.g. "claude-opus-4-8") so the ctx-bar
-            // label can surface the version ("opus-4.8"). The model picker still
-            // normalizes this to its canonical option via
-            // normalizeClaudeCodeModelId, so selection is unaffected.
-            const claudeM: string | null =
-              (modelStr.includes('opus') || modelStr.includes('sonnet') || modelStr.includes('haiku'))
-                ? rawModel
-                : null;
-            const gptM = modelStr.match(/\b(gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*)\b/);
-            const gemM = modelStr.match(/\b(gemini[- ]\d[\w.-]*)\b/);
-            const det = claudeM ?? (gptM ? gptM[1] : null) ?? (gemM ? gemM[1] : null);
-            if (det) {
-              recordDetectedModel(event.sessionId, det);
+          const currentRawTarget = event.sessionId.startsWith('deck_sub_')
+            ? rawSubSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId)
+            : sessionsRef.current.find((candidate) => candidate.name === event.sessionId);
+          if (doesTimelineEventMatchSessionInstance(event, currentRawTarget)) {
+            const payload = event.payload as { inputTokens?: number; cacheTokens?: number; outputTokens?: number; contextWindow?: number; contextWindowSource?: UsageContextWindowSource; model?: string };
+            // Model detection
+            if (payload.model) {
+              const rawModel = String(payload.model);
+              const modelStr = rawModel.toLowerCase();
+              // Preserve the full Claude id (e.g. "claude-opus-4-8") so the ctx-bar
+              // label can surface the version ("opus-4.8"). The model picker still
+              // normalizes this to its canonical option via
+              // normalizeClaudeCodeModelId, so selection is unaffected.
+              const claudeM: string | null =
+                (modelStr.includes('opus') || modelStr.includes('sonnet') || modelStr.includes('haiku'))
+                  ? rawModel
+                  : null;
+              const gptM = modelStr.match(/\b(gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*)\b/);
+              const gemM = modelStr.match(/\b(gemini[- ]\d[\w.-]*)\b/);
+              const det = claudeM
+                ?? (gptM ? gptM[1] : null)
+                ?? (gemM ? gemM[1] : null)
+                ?? (isDaemonModelSwitchUsagePayload(payload) ? rawModel.trim() : null);
+              if (det) {
+                recordDetectedModel(event.sessionId, det);
+              }
+              if (isDaemonModelSwitchUsagePayload(payload)) {
+                setPendingDaemonModelSwitches((prev) =>
+                  recordPendingDaemonModelSwitch(prev, event.sessionId, rawModel, currentRawTarget, event),
+                );
+              }
             }
-          }
-          // Track usage data for all sub-sessions (ctx bar in collapsed buttons)
-          if (event.sessionId.startsWith('deck_sub_')) {
-            const payload = event.payload as { inputTokens?: number; cacheTokens?: number; contextWindow?: number; contextWindowSource?: UsageContextWindowSource; model?: string };
-            const sub = subSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId);
-            const detectedModel = detectedModelsRef.current.get(event.sessionId);
-            const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(sub, detectedModel, payload.model);
-            const effectiveModel = resolveEffectiveSessionModel(
-              sub,
-              detectedModel,
-              payload.model,
-              legacyCodexModel,
-            );
-            const displayPayload = effectiveModel && payload.model !== effectiveModel
-              ? { ...payload, model: effectiveModel }
-              : payload;
-            // Token usage arrives at up to 25 Hz per session; commit it in one
-            // batch per interval instead of re-rendering the app per frame.
-            subUsageBatcherRef.current?.push(event.sessionId, (current) => mergeUsageUpdate(current, displayPayload as Record<string, unknown>));
+            // Track usage data for all sub-sessions (ctx bar in collapsed buttons)
+            if (event.sessionId.startsWith('deck_sub_')) {
+              const sub = subSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId);
+              const detectedModel = detectedModelsRef.current.get(event.sessionId);
+              const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(sub, detectedModel, payload.model);
+              const effectiveModel = resolveSubUsageUpdateDisplayModel(
+                payload,
+                sub,
+                detectedModel,
+                payload.model,
+                legacyCodexModel,
+              );
+              const displayPayload = effectiveModel && payload.model !== effectiveModel
+                ? { ...payload, model: effectiveModel }
+                : payload;
+              // Token usage arrives at up to 25 Hz per session; commit it in one
+              // batch per interval instead of re-rendering the app per frame.
+              subUsageBatcherRef.current?.push(event.sessionId, (current) => mergeUsageUpdate(current, displayPayload as Record<string, unknown>));
+            }
           }
         }
       }
@@ -6345,11 +8560,24 @@ function InternalMainApp() {
           : (typeof msg.session === 'string' && msg.session
             ? msg.session
             : (typeof msg.id === 'string' && msg.id ? `deck_sub_${msg.id}` : ''));
+        if (msg.errorCode === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE) {
+          const id = Date.now() + Math.random();
+          setToasts((prev) => [...prev, {
+            id,
+            sessionName: errTargetSession,
+            project: msg.project ?? '',
+            kind: 'error',
+            title: trans('ccPreset.codexChatIncompatible'),
+          }]);
+          setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 8000);
+        }
         if (!isIncognitoSession(msg) && !(errTargetSession && isIncognitoTimelineSession(selectedServerId, errTargetSession))) {
           void watchProjectionStore.pushDurableEvent({
             type: 'session.error',
             project: msg.project ?? '',
-            message: msg.message,
+            message: msg.errorCode === CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE
+              ? trans('ccPreset.codexChatIncompatible')
+              : msg.message,
           });
         }
       }
@@ -6357,6 +8585,22 @@ function InternalMainApp() {
         const items = msg.type === SUBSESSION_CREATED_BATCH_MSG
           ? (Array.isArray(msg.items) ? msg.items : [])
           : [msg];
+        const activeTarget = selectedShareTargetRef.current;
+        const activeTargetKey = activeTarget ? shareTargetKey(activeTarget) : null;
+        if (activeTargetKey) {
+          const createdIds = items
+            .map((item) => (typeof item.id === 'string' ? item.id : ''))
+            .filter(Boolean);
+          if (createdIds.length > 0) {
+            setAuthorizedScopedSubState((prev) => {
+              if (prev.targetKey !== activeTargetKey) return prev;
+              if (createdIds.every((id) => prev.ids.has(id))) return prev;
+              const next = new Set(prev.ids);
+              for (const id of createdIds) next.add(id);
+              return { ...prev, ids: next };
+            });
+          }
+        }
         for (const item of items) {
           if (isIncognitoSession(item)) continue;
           watchProjectionStore.addSubSession({
@@ -6417,6 +8661,13 @@ function InternalMainApp() {
         });
       }
       if (msg.type === 'discussion.done') {
+        const doneId = typeof msg.discussionId === 'string' ? msg.discussionId : '';
+        if (doneId) {
+          const timer = discussionStopTimersRef.current.get(doneId);
+          if (timer) { clearTimeout(timer); discussionStopTimersRef.current.delete(doneId); }
+          setNonDevStoppingDiscussionIds((prev) => { if (!prev.has(doneId)) return prev; const next = new Set(prev); next.delete(doneId); return next; });
+          setNonDevFailedStopDiscussionIds((prev) => { if (!prev.has(doneId)) return prev; const next = new Set(prev); next.delete(doneId); return next; });
+        }
         setDiscussions((prev) => {
           const idx = matchDiscussionIndex(prev, msg);
           if (idx < 0) return prev;
@@ -6451,6 +8702,24 @@ function InternalMainApp() {
         if (matchedId) scheduleClassicDiscussionCleanup(matchedId);
       }
       if (msg.type === 'discussion.list') {
+        const liveIds = new Set(
+          ((msg.discussions ?? []) as Array<{ id?: unknown }>)
+            .map((d) => (typeof d.id === 'string' ? d.id : ''))
+            .filter(Boolean),
+        );
+        setNonDevStoppingDiscussionIds((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const id of prev) {
+            if (!id.startsWith('p2p_') && !liveIds.has(id)) {
+              const timer = discussionStopTimersRef.current.get(id);
+              if (timer) { clearTimeout(timer); discussionStopTimersRef.current.delete(id); }
+              next.delete(id);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
         // Single requestId-aware reconciler: preserve unresolved pending entries,
         // merge present entries in place (no daemon-shaped replacement), keep
         // terminal history + p2p_ entries, drop resolved active classic entries
@@ -6496,8 +8765,186 @@ function InternalMainApp() {
           }, 120_000);
         }
       }
-      if (msg.type === P2P_WORKFLOW_MSG.CANCEL_RESPONSE && msg.ok && msg.runId) {
-        setDiscussions((prev) => prev.filter((d) => d.id !== `p2p_${msg.runId}`));
+      if (msg.type === P2P_WORKFLOW_MSG.CANCEL_RESPONSE && msg.runId) {
+        const discId = `p2p_${msg.runId}`;
+        const stopTimer = discussionStopTimersRef.current.get(discId);
+        if (stopTimer) {
+          clearTimeout(stopTimer);
+          discussionStopTimersRef.current.delete(discId);
+        }
+        setNonDevStoppingDiscussionIds((prev) => {
+          if (!prev.has(discId)) return prev;
+          const next = new Set(prev);
+          next.delete(discId);
+          return next;
+        });
+        if (msg.ok) {
+          setNonDevFailedStopDiscussionIds((prev) => {
+            if (!prev.has(discId)) return prev;
+            const next = new Set(prev);
+            next.delete(discId);
+            return next;
+          });
+          setDiscussions((prev) => prev.filter((d) => d.id !== discId));
+        } else {
+          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(discId));
+        }
+      }
+      const msgType = String((msg as { type?: unknown }).type ?? '');
+      if (msgType === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE) {
+        const respRequestId = typeof (msg as { requestId?: unknown }).requestId === 'string'
+          ? (msg as { requestId: string }).requestId
+          : '';
+        const reqMeta = respRequestId
+          ? machineAutoDeliverListRequestsRef.current.get(respRequestId)
+          : undefined;
+        if (respRequestId) machineAutoDeliverListRequestsRef.current.delete(respRequestId);
+        const rawRows = Array.isArray((msg as { rows?: unknown }).rows)
+          ? (msg as unknown as { rows: unknown[] }).rows
+          : [];
+        const rows = rawRows
+          .map(normalizeOpenSpecAutoDeliverListRow)
+          .filter((row): row is NonNullable<ReturnType<typeof normalizeOpenSpecAutoDeliverListRow>> => row !== null);
+        const activeShareTarget = selectedShareTargetRef.current;
+        const activeShareRole = selectedShareCoverageRoleRef.current;
+        const canStopFromShare = !activeShareTarget || activeShareRole === 'participant';
+        const isAuthoritativeList = (msg as { authoritative?: unknown }).authoritative === true;
+        const hasListError = typeof (msg as { error?: unknown }).error === 'string'
+          && Boolean((msg as { error: string }).error.trim());
+        const scopedSession = reqMeta?.sessionName ?? null;
+        if (hasListError) {
+          return;
+        }
+        // On shared connections (including whole-server shares talking to an older
+        // server that rejects targetless LIST_REQUEST with rows=[] and no
+        // `authoritative: true`), an unconfirmed empty targetless response must
+        // never clear already-projected runs. Preserve active runs and issue
+        // participant-scoped session queries when on a whole-server share.
+        if (scopedSession === null && activeShareTarget && rows.length === 0 && !isAuthoritativeList) {
+          if (activeShareTarget.kind === 'server' && reqMeta?.allowScopedFallback && wsRef.current?.connected) {
+            try {
+              sendParticipantScopedAutoDeliverListRequests(wsRef.current);
+            } catch {
+              // Ignore send errors; keep preserved runs.
+            }
+          }
+          return;
+        }
+        const replaceWholeList = scopedSession === null && (!activeShareTarget || isAuthoritativeList);
+        setMachineAutoDeliverRuns((prev) => {
+          const next = replaceWholeList ? new Map<string, MachineAutoDeliverEntry>() : new Map(prev);
+          if (scopedSession) {
+            const activeRunIdsInResponse = new Set(
+              rows
+                .filter((r) => !isOpenSpecAutoDeliverTerminalStatus(r.status) && r.visibility !== 'conflict')
+                .map((r) => r.runId),
+            );
+            for (const [existingRunId, existingEntry] of prev) {
+              const belongsToScopedSession = existingEntry.sessionName === scopedSession
+                || existingEntry.owningMainSessionName === scopedSession
+                || existingEntry.launchedFromSessionName === scopedSession;
+              if (belongsToScopedSession && !activeRunIdsInResponse.has(existingRunId)) {
+                next.delete(existingRunId);
+              }
+            }
+          }
+          for (const row of rows) {
+            if (isOpenSpecAutoDeliverTerminalStatus(row.status)) continue;
+            if (row.visibility === 'conflict') continue;
+            const existing = prev.get(row.runId);
+            const rowSessionName = row.targetImplementationSessionName
+              ?? row.launchedFromSessionName
+              ?? row.owningMainSessionName
+              ?? null;
+            next.set(row.runId, {
+              runId: row.runId,
+              sessionName: rowSessionName,
+              owningMainSessionName: row.owningMainSessionName ?? null,
+              launchedFromSessionName: row.launchedFromSessionName ?? null,
+              canStop: canStopFromShare,
+              stopPending: existing?.stopPending ?? false,
+              failed: existing?.failed ?? false,
+              stopRequestId: existing?.stopRequestId ?? null,
+            });
+          }
+          return next;
+        });
+      }
+      if (
+        msgType === OPENSPEC_AUTO_DELIVER_MSG.LAUNCH_ACK
+        || msgType === OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION
+        || msgType === OPENSPEC_AUTO_DELIVER_MSG.PROJECTION
+        || msgType === OPENSPEC_AUTO_DELIVER_MSG.CONFLICT_SUMMARY
+        || msgType === OPENSPEC_AUTO_DELIVER_MSG.TERMINAL
+      ) {
+        const proj = normalizeOpenSpecAutoDeliverProjection((msg as { projection?: unknown; run?: unknown }).projection ?? (msg as { run?: unknown }).run);
+        if (proj && proj.runId) {
+          const terminal = proj.terminal === true || isOpenSpecAutoDeliverTerminalStatus(proj.status);
+          if (terminal) {
+            const timer = machineAutoDeliverStopTimersRef.current.get(proj.runId);
+            if (timer) {
+              clearTimeout(timer);
+              machineAutoDeliverStopTimersRef.current.delete(proj.runId);
+            }
+            setMachineAutoDeliverRuns((prev) => {
+              if (!prev.has(proj.runId)) return prev;
+              const next = new Map(prev);
+              next.delete(proj.runId);
+              return next;
+            });
+          } else if (proj.visibility !== 'conflict' && proj.canStop !== false) {
+            setMachineAutoDeliverRuns((prev) => {
+              const next = new Map(prev);
+              const existing = prev.get(proj.runId);
+              const canStopFromShare = !selectedShareTargetRef.current || selectedShareCoverageRoleRef.current === 'participant';
+              next.set(proj.runId, {
+                runId: proj.runId,
+                sessionName: proj.targetImplementationSessionName ?? proj.launchedFromSessionName ?? proj.owningMainSessionName ?? null,
+                owningMainSessionName: proj.owningMainSessionName ?? null,
+                launchedFromSessionName: proj.launchedFromSessionName ?? null,
+                canStop: canStopFromShare,
+                stopPending: existing?.stopPending ?? false,
+                failed: existing?.failed ?? false,
+                stopRequestId: existing?.stopRequestId ?? null,
+              });
+              return next;
+            });
+          }
+        }
+      }
+      if (msgType === OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK) {
+        const ackRaw = msg as { ok?: unknown; requestId?: unknown; projection?: unknown; runId?: unknown };
+        const ackReqId = typeof ackRaw.requestId === 'string' ? ackRaw.requestId : null;
+        const ackProj = normalizeOpenSpecAutoDeliverProjection(ackRaw.projection);
+        const matchedRunId = ackProj?.runId ?? (typeof ackRaw.runId === 'string' ? ackRaw.runId : null);
+        if (ackProj && (ackProj.terminal === true || isOpenSpecAutoDeliverTerminalStatus(ackProj.status))) {
+          const timer = machineAutoDeliverStopTimersRef.current.get(ackProj.runId);
+          if (timer) { clearTimeout(timer); machineAutoDeliverStopTimersRef.current.delete(ackProj.runId); }
+          setMachineAutoDeliverRuns((prev) => {
+            if (!prev.has(ackProj.runId)) return prev;
+            const next = new Map(prev);
+            next.delete(ackProj.runId);
+            return next;
+          });
+        } else {
+          setMachineAutoDeliverRuns((prev) => {
+            let changed = false;
+            const next = new Map(prev);
+            for (const [id, entry] of prev.entries()) {
+              if ((matchedRunId && id === matchedRunId) || (ackReqId && entry.stopRequestId === ackReqId)) {
+                const timer = machineAutoDeliverStopTimersRef.current.get(id);
+                if (timer) { clearTimeout(timer); machineAutoDeliverStopTimersRef.current.delete(id); }
+                if (ackRaw.ok === false) {
+                  next.set(id, { ...entry, stopPending: false, failed: true, stopRequestId: null });
+                } else {
+                  next.set(id, { ...entry, stopPending: false, failed: false, stopRequestId: null });
+                }
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
       }
       if (msg.type === P2P_WORKFLOW_MSG.STATUS_RESPONSE) {
         const runs = Array.isArray(msg.runs)
@@ -6812,6 +9259,13 @@ function InternalMainApp() {
         // the daemon WS was down can remain visually "running" until a manual
         // refresh or unrelated session_list broadcast.
         ws.requestSessionList();
+        const pendingRetry = pendingAutoShellRetryRef.current;
+        const activeAutoKey = activeAutoShellKeyRef.current;
+        if (pendingRetry && activeAutoKey && pendingRetry.key === activeAutoKey) {
+          if (pendingRetry.timer) clearTimeout(pendingRetry.timer);
+          pendingAutoShellRetryRef.current = null;
+          setAutoShellRetryTick((t) => t + 1);
+        }
         // Daemon process (re)started — all its subscriptions are gone.
         // Re-subscribe active targets first, then stagger the rest to avoid a herd.
         const activeName = activeSessionRef.current;
@@ -7186,6 +9640,13 @@ function InternalMainApp() {
         return;
       }
 
+      const mainSession = sessionsRef.current.find((item) => item.name === session);
+      const isShareScopedTarget = selectedShareTargetRef.current !== null
+        || Boolean(mainSession?.sharedState && mainSession.sharedState.outgoing !== true);
+      const effectiveShareRole = selectedShareCoverageRoleRef.current
+        ?? (mainSession?.sharedState && mainSession.sharedState.outgoing !== true ? mainSession.sharedState.effectiveRole : null);
+      if (isShareScopedTarget && effectiveShareRole !== 'participant') return;
+
       let data: string | null = null;
       if (e.key === 'Enter')     { data = '\r'; }
       else if (e.key === 'Backspace') { data = '\x7f'; }
@@ -7237,6 +9698,12 @@ function InternalMainApp() {
         fallbackMainViewMode: viewModesRef.current[session] ?? defaultViewMode,
       });
       if (currentViewMode !== 'terminal') return;
+      const mainSession = sessionsRef.current.find((item) => item.name === session);
+      const isShareScopedTarget = selectedShareTargetRef.current !== null
+        || Boolean(mainSession?.sharedState && mainSession.sharedState.outgoing !== true);
+      const effectiveShareRole = selectedShareCoverageRoleRef.current
+        ?? (mainSession?.sharedState && mainSession.sharedState.outgoing !== true ? mainSession.sharedState.effectiveRole : null);
+      if (isShareScopedTarget && effectiveShareRole !== 'participant') return;
       const text = e.clipboardData?.getData('text/plain') ?? '';
       if (!text) return;
       e.preventDefault();
@@ -7271,10 +9738,10 @@ function InternalMainApp() {
   const sidebarPanelRef = useRef<HTMLDivElement>(null);
   const closeSidebar = useCallback(() => setMobileSidebarOpen(false), []);
 
-  const handleLogout = useCallback(async () => {
-    // User intent to leave is authoritative immediately; a shared-open response
-    // that settles while logout I/O is pending must not restore the old route.
+  const resetVolatileSessionState = useCallback(() => {
     authMutationGenerationRef.current += 1;
+    ownedServerEpochRef.current += 1;
+    wsAuthoritativeServerEpochRef.current = null;
     sharedOpenAbortRef.current?.abort();
     sharedOpenAbortRef.current = null;
     sharedOpenGenerationRef.current += 1;
@@ -7285,49 +9752,88 @@ function InternalMainApp() {
     externalRouteGenerationRef.current += 1;
     externalRouteInFlightKeyRef.current = null;
     setOpeningSharedEntryId(null);
-    if (isNative()) {
-      // Native: revoke API key server-side, clear biometric storage
-      const credentialServerUrl = auth?.baseUrl ?? nativeServerUrl;
-      try {
-        const keyId = await getAuthKeyId(credentialServerUrl);
-        if (keyId) {
-          await apiFetch(`/api/auth/user/me/keys/${keyId}`, { method: 'DELETE' }).catch(() => {});
-        }
-      } catch { /* ignore */ }
-      // Local authority revocation must continue even if Secure Storage is
-      // unavailable. In particular, server switching must never carry the old
-      // in-memory/localStorage identity into ServerSetupPage.
-      await clearStoredAuthForServer(credentialServerUrl);
-      clearApiKey();
-    } else {
-      try {
-        await apiFetch('/api/auth/logout', { method: 'POST' });
-      } catch { /* ignore — clear local state regardless */ }
+    stopProactiveRefresh();
+    if (sessionListRetryRef.current) {
+      clearTimeout(sessionListRetryRef.current);
+      sessionListRetryRef.current = null;
     }
+    if (daemonOfflineGraceTimerRef.current) {
+      clearTimeout(daemonOfflineGraceTimerRef.current);
+      daemonOfflineGraceTimerRef.current = null;
+    }
+    if (wsRef.current) {
+      wsRef.current.disconnect();
+      wsRef.current = null;
+    }
+    setConnected(false);
+    setConnecting(false);
+    setDaemonOnline(false);
+    setLatencyMs(null);
+    setDaemonStats(null);
     localStorage.removeItem('rcc_auth');
     localStorage.removeItem('rcc_server');
     localStorage.removeItem('rcc_server_name');
     localStorage.removeItem('rcc_session');
+    localStorage.removeItem('rcc_session_index_v1');
+    localStorage.removeItem('rcc_tab_pinned');
+    localStorage.removeItem('rcc_tab_order');
+    localStorage.removeItem('rcc_push_target');
+    localStorage.removeItem('rcc_push_quote');
+    localStorage.removeItem('rcc_login_username');
+    localStorage.removeItem('rcc_login_password');
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (
+          k.startsWith('rcc_session_')
+          || k.startsWith('rcc_open_subs_')
+          || k.startsWith('rcc_sub_max_')
+          || k.startsWith('rcc_sub_desktop_')
+        ) {
+          localStorage.removeItem(k);
+        }
+      }
+    } catch { /* ignore storage restrictions */ }
+    try {
+      writeHashState(null, null, null);
+      sessionStorage.removeItem(RELOAD_INTENT_STORAGE_KEY);
+      clearTaskModeOpenPersistence();
+    } catch { /* ignore storage/history restrictions */ }
     clearSharedTabRestoreMarker();
     clearMessagePinsCache();
     clearMessagePinNavigation();
+    clearCachedServerSessions();
+    clearCachedDaemonCapabilities();
+    runTimelineAccountCleanup();
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
-    setAuth(null);
-    authRef.current = null;
+    setRenameServerTarget(null);
     setSharedEntries([]);
     setServers([]);
+    setServersLoaded(false);
+    setServersSynced(false);
     ownedServerIdsRef.current = new Set();
     sharedNavigationServerIdsRef.current = new Set();
+    sessionsServerIdRef.current = null;
+    sessionsRef.current = [];
+    staleSubSessionsSnapshotRef.current = [];
+    openSubPersistenceSessionRef.current = null;
+    openSubPersistenceServerRef.current = null;
     setSessions([]);
+    setSessionsLoaded(false);
     setActiveSession(null);
+    setOpenSubIds(new Set());
+    setMaximizedSubIds(new Set());
+    incognitoOpenSubWindowsRef.current.clear();
+    incognitoMaximizedSubWindowsRef.current.clear();
+    incognitoActiveSessionByServerRef.current.clear();
+    incognitoMainSessionsByServerRef.current.clear();
+    manualStoppedMainSessionsRef.current.clear();
     setSelectedServerId(null);
     setSelectedShareTarget(null);
     setSelectedSharedEntryId(null);
     setSharedReturnServer(null);
     setShowSharedReturnGuide(false);
-    setSharedEntries([]);
     setSharedEntriesError(null);
     setDiscussions([]);
     setRepoContexts(new Map());
@@ -7343,7 +9849,288 @@ function InternalMainApp() {
     clearGlobalTaskModeSessionState();
     setManualDashboard(false);
     setAutoEnteringRecent(false);
-  }, [auth?.baseUrl, nativeServerUrl, setActiveSession]);
+    setRemoteDesktopWallOpen(false);
+    setRemoteDesktopWallHostKeys([]);
+    setRemoteDesktopGuestAccess(null);
+    setIsAdmin(false);
+    setIsDocCollaborator(false);
+    setCurrentUserMe(null);
+    setUserDisplayName(null);
+    setUsername(null);
+    setUserHasPassword(false);
+    setShowSettingsPage(false);
+    setShowAdminPage(false);
+    setShowEnterpriseConsole(false);
+    setShowDiscussionsPage(false);
+    setShowCloudDocs(false);
+    setMobileSidebarOpen(false);
+    setAddAccountMode(false);
+  }, [setActiveSession, setOpenSubIds]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onAccountChanged = () => {
+      if (isNative()) return;
+      resetVolatileSessionState();
+      setAuth(null);
+      authRef.current = null;
+      onRemountAccountRoot?.();
+      try {
+        window.location.reload();
+      } catch {
+        // jsdom / non-reloading test environment
+      }
+    };
+    window.addEventListener('imcodes:account-changed', onAccountChanged);
+    return () => window.removeEventListener('imcodes:account-changed', onAccountChanged);
+  }, [onRemountAccountRoot, resetVolatileSessionState]);
+
+  const handleLogout = useCallback(async () => {
+    const activeUserId = authRef.current?.userId ?? null;
+    const activeApiKey = getApiKey();
+    const credentialServerUrl = authRef.current?.baseUrl ?? auth?.baseUrl ?? nativeServerUrlRef.current ?? nativeServerUrl;
+    const releaseCleanupGate = holdAuthCredentialCleanupGate();
+    // Bump generation synchronously so any in-flight login/switch/boot is invalidated immediately.
+    authMutationGenerationRef.current += 1;
+    const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
+    // User intent to leave is authoritative immediately; clear volatile & UI session state right away.
+    resetVolatileSessionState();
+    clearApiKey();
+    configureExpectedUserId(null);
+    setFileRelayUser(null);
+    setServerR2RelayEnabled(false);
+    localStorage.removeItem('rcc_auth');
+    setAuth(null);
+    authRef.current = null;
+    try {
+      if (isNative()) {
+        const logoutPrep = await prepareNativeLogoutPushAndKeyRevocation({
+          serverUrl: credentialServerUrl,
+          activeUserId,
+          activeApiKey,
+        });
+        if (logoutPrep.failed) {
+          setAccountSwitchError(trans('account.switch_error_generic'));
+        }
+        // Wait for any already-started auth attempt on this server to finish or abort,
+        // then record any pending push unregister and clear active session inside the per-server lock.
+        await Promise.allSettled(staleAuthAttempts);
+        await runWithServerAuthStorageLock(credentialServerUrl, async () => {
+          for (const item of logoutPrep.pendingItems) {
+            await recordPendingPushUnregister(item);
+          }
+          await clearStoredAuthForServer(credentialServerUrl, activeUserId, { clearActiveSession: true });
+        });
+      } else {
+        await Promise.allSettled(staleAuthAttempts);
+        try {
+          await apiFetch('/api/auth/logout', { method: 'POST' });
+        } catch { /* ignore — clear local state regardless */ }
+      }
+      await refreshSavedAccounts();
+    } finally {
+      releaseCleanupGate();
+    }
+  }, [auth?.baseUrl, holdAuthCredentialCleanupGate, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState, trans]);
+
+  const handleSwitchAccount = useCallback(async (targetUserId: string) => {
+    setAccountSwitchError(null);
+    setSwitchingUserId(targetUserId);
+    stopProactiveRefresh();
+    const attempt = beginAuthAttempt();
+    try {
+      if (!isNative()) {
+        const res = await switchAuthAccount(targetUserId);
+        if (!appMountedRef.current || !attempt.isCurrent()) return;
+        const baseUrl = window.location.origin;
+        const nextAuth: AuthState = { userId: res.user.id, baseUrl };
+        resetVolatileSessionState();
+        configureExpectedUserId(res.user.id);
+        setFileRelayUser(res.user.id);
+        localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+        setAuth(nextAuth);
+        authRef.current = nextAuth;
+        onRemountAccountRoot?.();
+        try {
+          window.location.reload();
+        } catch {
+          // jsdom / non-reloading test environment
+        }
+        return;
+      }
+
+      const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+      if (!targetServerUrl) return;
+      const isCurrentNativeContext = () =>
+        appMountedRef.current
+        && attempt.isCurrent()
+        && (authRef.current?.baseUrl ?? nativeServerUrlRef.current) === targetServerUrl;
+
+      // Read target credentials WITHOUT mutating active state or global API key before verification succeeds.
+      const creds = await getSavedAccountCredentials(targetServerUrl, targetUserId);
+      if (!isCurrentNativeContext()) return;
+      if (!creds) {
+        await runWithServerAuthStorageLock(targetServerUrl, async () => {
+          if (!isCurrentNativeContext()) return;
+          await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+        });
+        if (!isCurrentNativeContext()) return;
+        setAccountSwitchError(trans('account.switch_error_expired'));
+        await refreshSavedAccounts();
+        return;
+      }
+      let me: { id: string; r2RelayEnabled?: boolean };
+      try {
+        me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+          bearerToken: creds.apiKey,
+          expectedUserId: targetUserId,
+          skipAuthExpired: true,
+        });
+      } catch (err) {
+        if (!isCurrentNativeContext()) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          await runWithServerAuthStorageLock(targetServerUrl, async () => {
+            if (!isCurrentNativeContext()) return;
+            await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+          });
+          if (!isCurrentNativeContext()) return;
+          setAccountSwitchError(
+            err.status === 403 ? trans('account.switch_error_disabled') : trans('account.switch_error_expired'),
+          );
+          await refreshSavedAccounts();
+        } else {
+          setAccountSwitchError(trans('account.switch_error_generic'));
+        }
+        return;
+      }
+      if (!isCurrentNativeContext()) return;
+
+      await runWithServerAuthStorageLock(targetServerUrl, async () => {
+        if (!isCurrentNativeContext()) return;
+        // Target verified cleanly — confirm old account push unregister before committing target.
+        const pushTeardown = await preparePushNotificationsForAccountSwitch({
+          serverUrl: targetServerUrl,
+          fromUserId: authRef.current?.userId ?? null,
+          fromApiKey: getApiKey(),
+          requireConfirmed: true,
+        });
+        if (!isCurrentNativeContext()) return;
+        if (!pushTeardown.ok) {
+          setAccountSwitchError(trans('account.switch_error_generic'));
+          return;
+        }
+
+        const switchResult = await switchActiveAccount(targetServerUrl, me.id);
+        if (!isCurrentNativeContext()) return;
+        if (!switchResult) {
+          setAccountSwitchError(trans('account.switch_error_expired'));
+          await refreshSavedAccounts();
+          return;
+        }
+
+        resetVolatileSessionState();
+        const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
+        configureApi(targetServerUrl);
+        configureApiKey(creds.apiKey);
+        configureExpectedUserId(me.id);
+        setFileRelayUser(me.id);
+        setServerR2RelayEnabled(me.r2RelayEnabled === true);
+        localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+        setAuth(nextAuth);
+        authRef.current = nextAuth;
+        onRemountAccountRoot?.();
+      });
+    } catch (err) {
+      if (!appMountedRef.current || !attempt.isCurrent()) return;
+      const status = err instanceof ApiError ? err.status : 0;
+      const body = err instanceof ApiError && typeof err.body === 'string' ? err.body : '';
+      if (status === 403 || body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED)) {
+        setAccountSwitchError(trans('account.switch_error_disabled'));
+      } else if (status === 401 || body.includes('invalid_token')) {
+        setAccountSwitchError(trans('account.switch_error_expired'));
+      } else {
+        setAccountSwitchError(trans('account.switch_error_generic'));
+      }
+      await refreshSavedAccounts();
+    } finally {
+      attempt.finish();
+      setSwitchingUserId(null);
+    }
+  }, [beginAuthAttempt, onRemountAccountRoot, refreshSavedAccounts, resetVolatileSessionState, trans]);
+
+  const handleSignOutAccount = useCallback(async (targetUserId: string) => {
+    const activeUserId = authRef.current?.userId ?? null;
+    if (activeUserId && targetUserId === activeUserId) {
+      await handleLogout();
+      return;
+    }
+    setAccountSwitchError(null);
+    if (isNative()) {
+      const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+      if (targetServerUrl) {
+        await runWithServerAuthStorageLock(targetServerUrl, async () => {
+          await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+        });
+      }
+    } else {
+      await logoutAuthAccount({ userId: targetUserId }).catch(() => {});
+    }
+    await refreshSavedAccounts();
+  }, [handleLogout, refreshSavedAccounts]);
+
+  const handleSignOutAll = useCallback(async () => {
+    const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+    const activeUserId = authRef.current?.userId ?? null;
+    const activeApiKey = getApiKey();
+    const releaseCleanupGate = holdAuthCredentialCleanupGate();
+    authMutationGenerationRef.current += 1;
+    const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
+    resetVolatileSessionState();
+    clearApiKey();
+    configureExpectedUserId(null);
+    setFileRelayUser(null);
+    setServerR2RelayEnabled(false);
+    localStorage.removeItem('rcc_auth');
+    setAuth(null);
+    authRef.current = null;
+    try {
+      if (isNative() && targetServerUrl) {
+        const logoutPrep = await prepareNativeLogoutPushAndKeyRevocation({
+          serverUrl: targetServerUrl,
+          activeUserId,
+          activeApiKey,
+        });
+        if (logoutPrep.failed) {
+          setAccountSwitchError(trans('account.switch_error_generic'));
+        }
+        await Promise.allSettled(staleAuthAttempts);
+        await runWithServerAuthStorageLock(targetServerUrl, async () => {
+          for (const item of logoutPrep.pendingItems) {
+            await recordPendingPushUnregister(item);
+          }
+          await clearAllSavedAccounts(targetServerUrl).catch(() => {});
+        });
+      } else {
+        await Promise.allSettled(staleAuthAttempts);
+        await logoutAuthAccount({ all: true }).catch(() => {});
+      }
+      setSavedAccounts([]);
+      onRemountAccountRoot?.();
+    } finally {
+      releaseCleanupGate();
+    }
+  }, [holdAuthCredentialCleanupGate, onRemountAccountRoot, resetVolatileSessionState, trans]);
+
+  const prepareWebAddAccountReload = useCallback(() => {
+    resetVolatileSessionState();
+  }, [resetVolatileSessionState]);
+
+  const handleAddAccount = useCallback(() => {
+    setAccountSwitchError(null);
+    setShowSettingsPage(false);
+    setMobileSidebarOpen(false);
+    setAddAccountMode(true);
+  }, []);
 
   // Native only: suspend the current server locally and return to the picker.
   // Stored credentials remain isolated under that server URL, so selecting it
@@ -7385,10 +10172,18 @@ function InternalMainApp() {
   const lastNavIntentKeyRef = useRef<string | null>(null);
   const lastAutoFocusedRef = useRef<{ key: string; element: HTMLDivElement } | null>(null);
 
-  const resetServerScopedStateForSwitch = useCallback((nextServerId?: string | null) => {
+  const resetServerScopedStateForSwitch = useCallback((
+    nextServerId?: string | null,
+    options?: { restoreCachedOwnedSessions?: boolean },
+  ): SessionInfo[] => {
+    ownedServerEpochRef.current += 1;
+    wsAuthoritativeServerEpochRef.current = null;
     staleSubSessionsSnapshotRef.current = rawSubSessionsRef.current;
     managedSharesGenerationRef.current += 1;
     explicitSelectionServerRef.current = null;
+    if (pendingDashboardTabCandidateRef.current && pendingDashboardTabCandidateRef.current.serverId !== nextServerId) {
+      pendingDashboardTabCandidateRef.current = null;
+    }
     if (sessionListRetryRef.current) {
       clearTimeout(sessionListRetryRef.current);
       sessionListRetryRef.current = null;
@@ -7401,7 +10196,17 @@ function InternalMainApp() {
     const restoredIncogMain = nextServerId
       ? (incognitoMainSessionsByServerRef.current.get(nextServerId) ?? [])
       : [];
-    setSessions(restoredIncogMain);
+    const cachedOwnedMain = options?.restoreCachedOwnedSessions && nextServerId
+      ? readCachedServerSessions(nextServerId)
+      : [];
+    const cachedOwnedNames = new Set(cachedOwnedMain.map((s) => s.name));
+    const initialSwitchSessions = [
+      ...cachedOwnedMain,
+      ...restoredIncogMain.filter((s) => !cachedOwnedNames.has(s.name)),
+    ];
+    sessionsServerIdRef.current = nextServerId ?? null;
+    sessionsRef.current = initialSwitchSessions;
+    setSessions(initialSwitchSessions);
     setSessionsLoaded(false);
     // Clear only active view state without erasing per-server incognito caches/open windows.
     openSubPersistenceSessionRef.current = null;
@@ -7445,12 +10250,19 @@ function InternalMainApp() {
     }
     setRepoContexts(restoredRepoContexts ? new Map(restoredRepoContexts) : new Map());
     repoContextsOwnerServerIdRef.current = nextServerId ?? null;
-    setManagedShares([]);
+    setManagedSharesState({ serverId: nextServerId ?? null, loaded: false, shares: [] });
+    return initialSwitchSessions;
   }, [resetServerScopedOverlaysAndTargets, setActiveSession]);
 
-  const switchToOwnedServerInApp = useCallback((serverId: string, serverName?: string | null) => {
+  const switchToOwnedServerInApp = useCallback((
+    serverId: string,
+    serverName?: string | null,
+    options?: { targetSessionName?: string },
+  ) => {
     setManualDashboard(false);
+    dashboardReturnWorkspaceRef.current = null;
     setSelectedShareTarget(null);
+    setSelectedShareCoverageRole(null);
     setSelectedSharedEntryId(null);
     clearSharedTabRestoreMarker();
     setShowSharedReturnGuide(false);
@@ -7485,6 +10297,7 @@ function InternalMainApp() {
     // authoritative. Converge the canonical state before any hash-sync or late
     // shared-open callback can act on the outgoing server route.
     const nextRoute = { serverId, sessionName: null, sharedEntryId: null };
+    cancelDowngradedFallbackRecovery();
     initialHashStateRef.current = nextRoute;
     initialSharedTabRestoreRef.current = null;
     sharedHashRestoreStartedRef.current = true;
@@ -7495,11 +10308,39 @@ function InternalMainApp() {
     selectedServerIdRef.current = serverId;
     setSelectedServerId(serverId);
     setSelectedServerName(serverName ?? null);
-    resetServerScopedStateForSwitch(serverId);
-    writeHashState(serverId, null, null);
-  }, [resetServerScopedStateForSwitch, selectedShareTarget]);
+    const initialSwitchSessions = resetServerScopedStateForSwitch(serverId, { restoreCachedOwnedSessions: true });
+    const navigableSwitchNames = initialSwitchSessions
+      .filter(isNavigableMainSession)
+      .map((session) => session.name);
+    const explicitTarget = options?.targetSessionName;
+    if (explicitTarget && (navigableSwitchNames.length === 0 || navigableSwitchNames.includes(explicitTarget))) {
+      explicitSelectionServerRef.current = serverId;
+      const isIncogExplicit = isIncognitoMainSessionName(serverId, explicitTarget);
+      initialHashStateRef.current = {
+        serverId,
+        sessionName: isIncogExplicit ? null : explicitTarget,
+        sharedEntryId: null,
+      };
+      setActiveSession(explicitTarget, { remember: false });
+      writeSafeHashState(serverId, explicitTarget, null);
+    } else if (pendingDashboardTabCandidateRef.current?.serverId === serverId) {
+      writeSafeHashState(serverId, null, null);
+    } else if (navigableSwitchNames.length > 0) {
+      restoreLastTabRef.current(serverId, navigableSwitchNames);
+    } else {
+      writeSafeHashState(serverId, null, null);
+    }
+  }, [isIncognitoMainSessionName, resetServerScopedStateForSwitch, selectedShareTarget, setActiveSession, writeSafeHashState]);
+  switchToOwnedServerInAppRef.current = switchToOwnedServerInApp;
 
-  const handleSelectServer = useCallback(async (serverId: string, serverName?: string) => {
+  const handleSelectServer = useCallback(async (
+    serverId: string,
+    serverName?: string,
+    options?: { targetSessionName?: string; preserveDashboardTabCandidate?: boolean },
+  ) => {
+    if (!options?.preserveDashboardTabCandidate) {
+      pendingDashboardTabCandidateRef.current = null;
+    }
     const hadPendingSharedNavigation = Boolean(
       sharedOpenAbortRef.current
       || sharedOpenIntentRef.current
@@ -7530,13 +10371,13 @@ function InternalMainApp() {
         pendingServerSwitchScrollRef.current = null;
       }
       if (hadPendingSharedNavigation) {
-        writeHashState(serverId, activeSessionRef.current ?? null, null);
+        writeSafeHashState(serverId, activeSessionRef.current ?? null, null);
       }
       return;
     }
 
-    switchToOwnedServerInApp(serverId, serverName);
-  }, [manualDashboard, selectedShareTarget, selectedSharedEntryId, switchToOwnedServerInApp]);
+    switchToOwnedServerInApp(serverId, serverName, options);
+  }, [manualDashboard, selectedShareTarget, selectedSharedEntryId, switchToOwnedServerInApp, writeSafeHashState]);
 
   const handleSelectServerForShare = useCallback((serverId: string) => {
     if (!serverId || serverId === selectedServerIdRef.current) return;
@@ -7600,12 +10441,12 @@ function InternalMainApp() {
   const handleUnifiedServerSelect = useCallback((item: UnifiedServerItem) => {
     if (item.isSharedIn) {
       if (item.sharedEntry) {
-        void handleOpenSharedEntry(item.sharedEntry);
+        void openSharedServerEntryPreferringLast(item.sharedEntry);
       }
       return;
     }
     handleSelectServer(item.id, item.name);
-  }, [handleOpenSharedEntry, handleSelectServer]);
+  }, [handleSelectServer, openSharedServerEntryPreferringLast]);
 
   const selectedServerIsSharedIn = useMemo(() => {
     if (!selectedServerId) return false;
@@ -7651,7 +10492,10 @@ function InternalMainApp() {
      * "empty on purpose", so reuse it rather than inventing a second flag.
      */
     const failClosedToDashboard = () => {
+      cancelDowngradedFallbackRecovery();
       autoEntryRunRef.current++;
+      dashboardReturnWorkspaceRef.current = null;
+      pendingDashboardTabCandidateRef.current = null;
       setManualDashboard(true);
       localStorage.removeItem('rcc_server');
       localStorage.removeItem('rcc_server_name');
@@ -7679,6 +10523,7 @@ function InternalMainApp() {
         // let a late /api/shares/open result land and render a session the user
         // had already left.
         if (externalRouteInFlightKeyRef.current !== null) {
+          cancelDowngradedFallbackRecovery();
           externalRouteInFlightKeyRef.current = null;
           sharedOpenAbortRef.current?.abort();
           sharedOpenAbortRef.current = null;
@@ -7722,6 +10567,7 @@ function InternalMainApp() {
         ? servers.find((server) => server.id === route.serverId)
         : undefined;
       if (ownedServer) {
+        cancelDowngradedFallbackRecovery();
         const switchingServers = ownedServer.id !== selectedServerIdRef.current;
         if (switchingServers) {
           resetServerScopedStateForSwitch(ownedServer.id);
@@ -7756,13 +10602,15 @@ function InternalMainApp() {
       // Not an owned server. The only way this may render is if the existing
       // share-open path authorizes it; the inventory is navigation UI, so a
       // hash-only target is reconstructed and left for the server to judge.
-      const entry = (route.sharedEntryId
-        ? sharedEntries.find((candidate) => (
-            candidate.status === 'active'
-            && candidate.id === route.sharedEntryId
-            && candidate.serverId === route.serverId
-          )) ?? null
-        : findSharedEntryForHash(sharedEntries, route.serverId, route.sessionName))
+      const plan = resolveHashSharedEntryPlan({
+        entries: sharedEntries,
+        serverId: route.serverId,
+        sessionName: route.sessionName,
+        sharedEntryId: route.sharedEntryId,
+        excludedEntryIds: deniedSharedEntryIdsRef.current,
+      });
+      const discovered = plan?.entry ?? null;
+      const entry = discovered
         ?? sharedEntryFallbackFromHash(route.sharedEntryId, route.serverId, route.sessionName);
 
       if (!entry) {
@@ -7773,7 +10621,27 @@ function InternalMainApp() {
         return;
       }
 
-      void handleOpenSharedEntry(entry, { preferredSessionName: route.sessionName, source: 'external' })
+      const preferredSessionName = plan?.preferredSessionName ?? route.sessionName;
+      const isDowngradedFallback = !discovered && entry.target.kind !== 'server';
+      const recoveryEpoch = isDowngradedFallback ? ++sharedFallbackRecoveryEpochRef.current : undefined;
+      if (isDowngradedFallback && recoveryEpoch !== undefined) {
+        downgradedFallbackShareRef.current = {
+          entryId: entry.id,
+          serverId: entry.serverId,
+          requestedSessionName: preferredSessionName,
+          committed: false,
+          recoveryEpoch,
+          lastAttemptedDiscoverySeq: sharedEntriesSuccessSeqRef.current,
+        };
+      }
+
+      void handleOpenSharedEntry(entry, {
+        preferredSessionName,
+        fallbackEntry: plan?.fallbackEntry ?? null,
+        isDowngradedFallback,
+        recoveryEpoch,
+        source: 'external',
+      })
         .then((result) => {
           if (externalRouteInFlightKeyRef.current === routeKey) externalRouteInFlightKeyRef.current = null;
           if (generation !== externalRouteGenerationRef.current) return;
@@ -7793,6 +10661,7 @@ function InternalMainApp() {
   }, [
     activeSession,
     auth,
+    cancelDowngradedFallbackRecovery,
     handleOpenSharedEntry,
     selectedServerId,
     selectedSharedEntryId,
@@ -7808,6 +10677,12 @@ function InternalMainApp() {
   const taskQuoteNonceRef = useRef(0);
   const consumePendingTaskQuote = useCallback((nonce: number) => {
     setPendingTaskQuote((prev) => (prev?.nonce === nonce ? null : prev));
+  }, []);
+
+  const consumePendingTaskPanelCollapse = useCallback((nonce?: number) => {
+    markPendingTaskPanelCollapseConfirmed(nonce);
+    clearPendingTaskPanelCollapse(nonce);
+    setPendingTaskPanelCollapse((prev) => (nonce === undefined || prev?.nonce === nonce ? null : prev));
   }, []);
 
   const resolveNavigationSubSession = useCallback((sessionName: string, candidates: readonly SubSession[]) => {
@@ -7835,26 +10710,40 @@ function InternalMainApp() {
     setShowSettingsPage(false);
     setShowAdminPage(false);
     setShowUsageSummaryPage(false);
-    setShowControlledNodes(false);
+    closeControlledNodes();
     setShowDownloadsModal(false);
     setShowDiscussionsPage(false);
     setShowRepoPage(false);
     setShowCronManager(false);
+    setShowCcPresetManager(false);
     setShowMobileFileBrowser(false);
     setShowSharedContextManagement(false);
     setShowSharedContextDiagnostics(false);
     setShowCloudDocs(false);
     setShowMobileServerMenu(false);
-  }, []);
+  }, [closeControlledNodes]);
 
   // Helper: navigate to a session (main or sub) without reload.
   // For sub-sessions, if sub-session data isn't loaded yet, queues a pending nav.
   const navigateToSession = useCallback((
     session: string,
     quote?: string,
-    options?: { scrollToBottom?: boolean; taskQuote?: PendingTaskQuotePayload },
+    options?: {
+      scrollToBottom?: boolean;
+      taskQuote?: PendingTaskQuotePayload;
+      collapseTarget?: PendingTaskPanelCollapseTarget;
+      collapseOverlay?: boolean;
+    },
   ) => {
     const target = resolveNavigationSubSession(session, subSessionsRef.current);
+    const resolvedCollapseTarget: PendingTaskPanelCollapseTarget | null = options?.collapseTarget
+      ?? (options?.collapseOverlay
+        ? {
+            serverId: selectedServerIdRef.current ?? null,
+            sessionName: session,
+            nonce: nextTaskPanelCollapseNonce(),
+          }
+        : null);
     if (target.isSubSession) {
       const sub = target.sub;
       if (!sub) {
@@ -7864,16 +10753,25 @@ function InternalMainApp() {
           session,
           quote,
           ...(options?.taskQuote ? { taskQuote: options.taskQuote } : {}),
+          ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         });
         setPendingTaskQuote(null);
+        if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
+          recordPendingTaskPanelCollapse(resolvedCollapseTarget);
+          setPendingTaskPanelCollapse(resolvedCollapseTarget);
+        } else {
+          clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
+          setPendingTaskPanelCollapse(null);
+        }
         return;
       }
-      // Activate parent main session first
-      if (sub.parentSession) {
+      // Activate parent main session first when it is a navigable main session
+      if (sub.parentSession && navigableMainSessionsRef.current.some((s) => s.name === sub.parentSession)) {
         safeLocalStorageSetItem('rcc_session', sub.parentSession);
         setActiveSession(sub.parentSession, {
           keepSubWindows: true,
           scrollToBottom: options?.scrollToBottom,
+          preserveCollapseTarget: Boolean(resolvedCollapseTarget),
         });
       }
       // Use the same authoritative open path as the mobile sub-session bar.
@@ -7885,7 +10783,10 @@ function InternalMainApp() {
       openSubSessionWindow(sub.id, { scrollToBottom: options?.scrollToBottom });
     } else {
       safeLocalStorageSetItem('rcc_session', session);
-      setActiveSession(session, { scrollToBottom: options?.scrollToBottom });
+      setActiveSession(session, {
+        scrollToBottom: options?.scrollToBottom,
+        preserveCollapseTarget: Boolean(resolvedCollapseTarget),
+      });
       // A mobile sub-session is a full-screen overlay. Merely selecting its
       // already-active parent session restores the persisted overlay, leaving
       // the notification's main-session target hidden underneath it.
@@ -7904,6 +10805,13 @@ function InternalMainApp() {
       });
     } else {
       setPendingTaskQuote(null);
+    }
+    if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
+      recordPendingTaskPanelCollapse(resolvedCollapseTarget);
+      setPendingTaskPanelCollapse(resolvedCollapseTarget);
+    } else {
+      clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
+      setPendingTaskPanelCollapse((prev) => (resolvedCollapseTarget && prev?.nonce === resolvedCollapseTarget.nonce ? null : (resolvedCollapseTarget ? prev : null)));
     }
   }, [closeAllSubSessionWindows, openSubSessionWindow, resolveNavigationSubSession, setActiveSession, updatePendingNav]);
 
@@ -7941,7 +10849,11 @@ function InternalMainApp() {
     if (pendingNav.serverId && selectedServerId !== pendingNav.serverId) return;
     if (!sessionsLoaded) return;
     const target = resolveNavigationSubSession(pendingNav.session, subSessions);
-    const navOptions = pendingNav.taskQuote ? { taskQuote: pendingNav.taskQuote } : undefined;
+    const navOptions = {
+      ...(pendingNav.taskQuote ? { taskQuote: pendingNav.taskQuote } : {}),
+      ...(pendingNav.collapseTarget ? { collapseTarget: pendingNav.collapseTarget } : {}),
+      ...(pendingNav.collapseOverlay ? { collapseOverlay: pendingNav.collapseOverlay } : {}),
+    };
     if (target.isSubSession) {
       if (!target.sub) return;
       navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
@@ -7957,6 +10869,8 @@ function InternalMainApp() {
     // Non-existent / deleted main session once destination server sessions loaded:
     // clear pendingNav and fall back cleanly to the server's normal tab.
     updatePendingNav(null);
+    clearPendingTaskPanelCollapse();
+    setPendingTaskPanelCollapse(null);
     if (selectedServerId && !activeSessionRef.current) {
       restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
     }
@@ -7978,6 +10892,8 @@ function InternalMainApp() {
     const timer = setTimeout(() => {
       const expired = pendingNavRef.current;
       updatePendingNav(null);
+      clearPendingTaskPanelCollapse();
+      setPendingTaskPanelCollapse(null);
       if (
         expired
         && (!expired.serverId || expired.serverId === selectedServerIdRef.current)
@@ -7998,6 +10914,7 @@ function InternalMainApp() {
     targetSession?: string | null,
     quote?: string,
     taskQuote?: PendingTaskQuotePayload,
+    collapseTargetOrOverlay?: PendingTaskPanelCollapseTarget | boolean,
   ) => {
     const sid = typeof targetServerId === 'string' && targetServerId.trim() ? targetServerId : null;
     const session = typeof targetSession === 'string' && targetSession.trim() ? targetSession : null;
@@ -8010,6 +10927,18 @@ function InternalMainApp() {
     dismissNotificationBlockingViews();
 
     const scopedServerId = sid ?? selectedServerIdRef.current ?? undefined;
+    const resolvedCollapseTarget: PendingTaskPanelCollapseTarget | null = (
+      typeof collapseTargetOrOverlay === 'object' && collapseTargetOrOverlay !== null
+        ? collapseTargetOrOverlay
+        : (collapseTargetOrOverlay === true && session
+          ? {
+              serverId: scopedServerId ?? null,
+              sessionName: session,
+              nonce: nextTaskPanelCollapseNonce(),
+            }
+          : null)
+    );
+
     if (needsServerSwitch || (scopedServerId && !sessionsLoadedRef.current)) {
       setPendingTaskQuote(null);
       if (session) {
@@ -8018,9 +10947,19 @@ function InternalMainApp() {
           session,
           quote,
           ...(taskQuote ? { taskQuote } : {}),
+          ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         });
+        if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
+          recordPendingTaskPanelCollapse(resolvedCollapseTarget);
+          setPendingTaskPanelCollapse(resolvedCollapseTarget);
+        } else {
+          clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
+          setPendingTaskPanelCollapse((prev) => (resolvedCollapseTarget && prev?.nonce === resolvedCollapseTarget.nonce ? null : (resolvedCollapseTarget ? prev : null)));
+        }
       } else {
         updatePendingNav(null);
+        clearPendingTaskPanelCollapse();
+        setPendingTaskPanelCollapse(null);
       }
       if (needsServerSwitch && sid) {
         void handleSelectServer(sid);
@@ -8030,9 +10969,14 @@ function InternalMainApp() {
 
     updatePendingNav(null);
     if (session) {
-      navigateToSession(session, quote, taskQuote ? { taskQuote } : undefined);
+      navigateToSession(session, quote, {
+        ...(taskQuote ? { taskQuote } : {}),
+        ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+      });
     } else {
       setPendingTaskQuote(null);
+      clearPendingTaskPanelCollapse();
+      setPendingTaskPanelCollapse(null);
     }
   }, [
     dismissNotificationBlockingViews,
@@ -8046,11 +10990,39 @@ function InternalMainApp() {
   // Push notification tap → navigate to the right server + session.
   useEffect(() => {
     const handler = (e: Event) => {
-      const { serverId: sid, session, quote } = (e as CustomEvent).detail ?? {};
+      const { serverId: sid, session, quote, taskContext, taskPanelCollapseNonce } = (e as CustomEvent).detail ?? {};
+      let nextTaskQuote: PendingTaskQuotePayload | undefined;
+      const cleanTitle = (taskContext as GlobalTaskJumpContext | undefined)?.title?.trim() ?? '';
+      let collapseTarget: PendingTaskPanelCollapseTarget | undefined;
+      if (cleanTitle) {
+        const quoteText = formatTaskJumpQuote(cleanTitle, i18n?.resolvedLanguage || i18n?.language);
+        taskQuoteNonceRef.current += 1;
+        nextTaskQuote = { quote: quoteText, nonce: taskQuoteNonceRef.current };
+        if (typeof session === 'string' && session.trim()) {
+          const collapseNonce = (typeof taskPanelCollapseNonce === 'number')
+            ? taskPanelCollapseNonce
+            : nextTaskPanelCollapseNonce();
+          collapseTarget = {
+            serverId: typeof sid === 'string' && sid.trim() ? sid.trim() : (selectedServerIdRef.current ?? null),
+            sessionName: session.trim(),
+            nonce: collapseNonce,
+          };
+          recordPendingTaskPanelCollapse(collapseTarget);
+          setPendingTaskPanelCollapse(collapseTarget);
+          window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+        } else {
+          window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+        }
+      } else {
+        clearPendingTaskPanelCollapse();
+        setPendingTaskPanelCollapse(null);
+      }
       navigateToTargetServerAndSession(
         sid as string | undefined,
         session as string | undefined,
         quote as string | undefined,
+        nextTaskQuote,
+        collapseTarget,
       );
     };
     window.addEventListener('deck:navigate', handler);
@@ -8068,6 +11040,8 @@ function InternalMainApp() {
 
     return () => { window.removeEventListener('deck:navigate', handler); window.removeEventListener('deck:view-discussion', discussionHandler); };
   }, [
+    i18n?.language,
+    i18n?.resolvedLanguage,
     navigateToTargetServerAndSession,
     runVersionSensitiveAction,
     trans,
@@ -8096,7 +11070,16 @@ function InternalMainApp() {
     } else {
       setPendingTaskQuote(null);
     }
-    navigateToTargetServerAndSession(targetServerId, targetSessionName, undefined, nextTaskQuote);
+    const collapseNonce = nextTaskPanelCollapseNonce();
+    const collapseTarget: PendingTaskPanelCollapseTarget = {
+      serverId: targetServerId,
+      sessionName: targetSessionName,
+      nonce: collapseNonce,
+    };
+    recordPendingTaskPanelCollapse(collapseTarget);
+    setPendingTaskPanelCollapse(collapseTarget);
+    window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+    navigateToTargetServerAndSession(targetServerId, targetSessionName, undefined, nextTaskQuote, collapseTarget);
   }, [dismissNotificationBlockingViews, i18n?.language, i18n?.resolvedLanguage, navigateToTargetServerAndSession]);
 
   const handlePairSplit = useCallback((detail: {
@@ -8277,9 +11260,34 @@ function InternalMainApp() {
     autoEntryRunRef.current++;
     const prevServer = selectedServerIdRef.current;
     const currentSession = activeSessionRef.current;
+    const prevOwnedServer = prevServer && !selectedShareTargetNavRef.current
+      ? unifiedServersNavRef.current.find((srv) => srv.id === prevServer && !srv.isSharedIn)
+      : undefined;
+    if (prevOwnedServer) {
+      const liveIncogFromSessions = sessionsServerIdRef.current === prevOwnedServer.id
+        ? sessionsRef.current.filter((s) => isNavigableMainSession(s) && s.incognito === true)
+        : [];
+      if (liveIncogFromSessions.length > 0) {
+        const existingIncog = incognitoMainSessionsByServerRef.current.get(prevOwnedServer.id) ?? [];
+        const byName = new Map(existingIncog.map((s) => [s.name, s]));
+        for (const s of liveIncogFromSessions) byName.set(s.name, s);
+        incognitoMainSessionsByServerRef.current.set(prevOwnedServer.id, Array.from(byName.values()));
+      }
+    }
+    pendingDashboardTabCandidateRef.current = null;
+    dashboardReturnWorkspaceRef.current = prevOwnedServer && orderedTabsNavRef.current.length > 0
+      ? {
+          serverId: prevOwnedServer.id,
+          serverName: prevOwnedServer.name ?? resolvedSelectedServerNameNavRef.current ?? null,
+          orderedTabs: orderedTabsNavRef.current.map((s) => ({
+            name: s.name,
+            label: s.label || s.project || s.name,
+            incognito: s.incognito === true,
+          })),
+        }
+      : null;
     if (prevServer && currentSession) {
-      const isCurrentIncog = isIncognitoTimelineSession(prevServer, currentSession)
-        || sessionsRef.current.some((s) => s.name === currentSession && s.incognito === true);
+      const isCurrentIncog = isIncognitoMainSessionName(prevServer, currentSession);
       if (isCurrentIncog) {
         incognitoActiveSessionByServerRef.current.set(prevServer, currentSession);
       } else if (rememberIntentRef.current === currentSession) {
@@ -8302,14 +11310,15 @@ function InternalMainApp() {
     setSelectedServerId(null);
     setSelectedServerName(null);
     setSelectedShareTarget(null);
+    setSelectedShareCoverageRole(null);
     setSelectedSharedEntryId(null);
     setActiveSession(null, { remember: false, keepSubWindows: true });
     setShowMobileServerMenu(false);
-  }, [resetServerScopedOverlaysAndTargets, setActiveSession]);
+  }, [isIncognitoMainSessionName, resetServerScopedOverlaysAndTargets, setActiveSession]);
 
   const canStopProjectForCurrentShare = !selectedShareTarget || (
     selectedShareTarget.kind === 'server'
-    && sessions.find((session) => session.name === activeSession)?.sharedState?.effectiveRole === 'participant'
+    && (selectedShareCoverageRole ?? sessions.find((session) => session.name === activeSession)?.sharedState?.effectiveRole ?? 'viewer') === 'participant'
   );
 
   const handleStopProject = useCallback((project: string) => {
@@ -8357,21 +11366,16 @@ function InternalMainApp() {
   }
 
   const activeSessionInfo = sessions.find((s) => s.name === activeSession) ?? null;
-  // Session list refreshes can replace the initially hydrated sharedState. Keep
-  // the share entry's role as the durable fallback so a whole-server
-  // participant does not briefly become a viewer (and lose cron controls).
-  const selectedSharedEntry = selectedSharedEntryId
-    ? sharedEntries.find((entry) => entry.id === selectedSharedEntryId)
-    : null;
   const sharedAccessRole = selectedShareTarget
-    ? (selectedSharedEntry?.role ?? activeSessionInfo?.sharedState?.effectiveRole ?? 'viewer')
+    ? (selectedShareCoverageRole ?? activeSessionInfo?.sharedState?.effectiveRole ?? 'viewer')
     : null;
+  const mainSharedAccessRole = selectedShareTarget?.kind === 'subsession'
+    ? 'viewer'
+    : sharedAccessRole;
   const supervisionTaskConsoleVisibility = {
     session: activeSessionInfo,
     shareTargetKind: selectedShareTarget?.kind ?? null,
-    sharedAccessRole: selectedShareTarget
-      ? (activeSessionInfo?.sharedState?.effectiveRole ?? null)
-      : null,
+    sharedAccessRole: mainSharedAccessRole,
   };
   const canViewTaskConsole = canViewSupervisionTaskConsole(supervisionTaskConsoleVisibility);
   useEffect(() => {
@@ -8383,6 +11387,97 @@ function InternalMainApp() {
       coordinatorSessionName: activeSessionInfo.name,
     });
   }, [activeSessionInfo?.name, activeSessionInfo?.project, auth?.userId, canViewTaskConsole, selectedServerId]);
+
+  const handleCommitNativeLogin = useCallback(async (
+    submission: NativeLoginSubmission,
+    parentAttempt?: { isCurrent: () => boolean; finish: () => void },
+  ) => {
+    const ownedAttempt = parentAttempt ? null : beginAuthAttempt();
+    const attempt = parentAttempt ?? ownedAttempt!;
+    const targetServerUrl = submission.serverUrl;
+    const prevUserId = authRef.current?.userId ?? null;
+    const prevApiKey = getApiKey();
+    const isAddAccountSwitch = Boolean(addAccountMode && prevUserId && prevUserId !== submission.userId);
+    const isCurrentNativeContext = () =>
+      appMountedRef.current
+      && attempt.isCurrent()
+      && (authRef.current?.baseUrl ?? nativeServerUrlRef.current) === targetServerUrl;
+
+    try {
+      if (!isCurrentNativeContext()) return;
+      configureApi(targetServerUrl);
+      const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+        bearerToken: submission.apiKey,
+        expectedUserId: submission.userId,
+        skipAuthExpired: true,
+      });
+      if (!isCurrentNativeContext()) return;
+
+      await runWithServerAuthStorageLock(targetServerUrl, async () => {
+        if (!isCurrentNativeContext()) return;
+
+        // Phase 1: store credentials as non-active first so cancellation/logout
+        // during storage I/O or push teardown never leaves the new user active.
+        await storeAccountCredentials({
+          serverUrl: targetServerUrl,
+          userId: me.id,
+          apiKey: submission.apiKey,
+          keyId: submission.keyId,
+          username: submission.username ?? null,
+          displayName: submission.displayName ?? null,
+          makeActive: false,
+        });
+        if (!isCurrentNativeContext()) return;
+
+        const pushTeardown = await preparePushNotificationsForAccountSwitch({
+          serverUrl: targetServerUrl,
+          fromUserId: isAddAccountSwitch ? prevUserId : null,
+          fromApiKey: isAddAccountSwitch ? prevApiKey : null,
+          requireConfirmed: true,
+        });
+        if (!isCurrentNativeContext()) return;
+        if (!pushTeardown.ok) {
+          throw new Error(trans('account.switch_error_generic'));
+        }
+
+        // Phase 2: promote saved slot to active and commit runtime auth inside the same lock.
+        const promoted = await switchActiveAccount(targetServerUrl, me.id);
+        if (!isCurrentNativeContext() || !promoted) return;
+
+        if (isAddAccountSwitch) {
+          resetVolatileSessionState();
+        } else {
+          setAddAccountMode(false);
+        }
+        const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
+        authMutationGenerationRef.current += 1;
+        configureApi(targetServerUrl);
+        configureApiKey(submission.apiKey);
+        configureExpectedUserId(me.id);
+        setFileRelayUser(me.id);
+        setServerR2RelayEnabled(submission.r2RelayEnabled ?? me.r2RelayEnabled === true);
+        localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+        setAuth((prev) => (
+          prev && prev.userId === nextAuth.userId && prev.baseUrl === nextAuth.baseUrl ? prev : nextAuth
+        ));
+        authRef.current = nextAuth;
+        if (isAddAccountSwitch) {
+          onRemountAccountRoot?.();
+          return;
+        }
+        void refreshSavedAccounts();
+      });
+    } finally {
+      ownedAttempt?.finish();
+    }
+  }, [
+    addAccountMode,
+    beginAuthAttempt,
+    onRemountAccountRoot,
+    refreshSavedAccounts,
+    resetVolatileSessionState,
+    trans,
+  ]);
 
   const handleAppLoginSuccess = (
     userId: string,
@@ -8398,9 +11493,19 @@ function InternalMainApp() {
     if (activeServerUrl && activeServerUrl !== url) {
       return;
     }
+    const isAddAccountSwitch = addAccountMode && authRef.current && authRef.current.userId !== userId;
+    if (isAddAccountSwitch) {
+      if (isNative()) {
+        void preparePushNotificationsForAccountSwitch().catch(() => {});
+      }
+      resetVolatileSessionState();
+    } else {
+      setAddAccountMode(false);
+    }
     const authState: AuthState = { userId, baseUrl: url };
     const nextGeneration = authMutationGenerationRef.current + 1;
     authMutationGenerationRef.current = nextGeneration;
+    configureApi(url);
     configureExpectedUserId(userId);
     setFileRelayUser(userId);
     setServerR2RelayEnabled(r2RelayEnabled === true);
@@ -8408,12 +11513,17 @@ function InternalMainApp() {
     setAuth((prev) => (
       prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl ? prev : authState
     ));
+    if (isAddAccountSwitch) {
+      onRemountAccountRoot?.();
+      return;
+    }
     if (r2RelayEnabled === undefined) {
       void apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me').then((me) => {
         if (!appMountedRef.current || authMutationGenerationRef.current !== nextGeneration || me.id !== userId) return;
         setServerR2RelayEnabled(me.r2RelayEnabled === true);
       }).catch(() => { /* fail-closed false already set */ });
     }
+    void refreshSavedAccounts();
   };
 
   if (!nativeReady || !splashDone) {
@@ -8457,7 +11567,11 @@ function InternalMainApp() {
         beginAuthAttempt={beginAuthAttempt}
         sessionNotStuck={sessionNotStuck}
         onLoginSuccess={handleAppLoginSuccess}
+        onCommitNativeLogin={handleCommitNativeLogin}
         onChangeServer={isNative() ? handleChangeServer : undefined}
+        savedAccounts={savedAccounts}
+        onQuickSwitchAccount={handleSwitchAccount}
+        quickSwitchError={accountSwitchError}
       />
     );
   }
@@ -8471,12 +11585,12 @@ function InternalMainApp() {
   }
 
   const isSharedServerParticipant = selectedShareTarget?.kind === 'server'
-    && sharedAccessRole === 'participant';
+    && mainSharedAccessRole === 'participant';
   const isTabShare = Boolean(selectedShareTarget && selectedShareTarget.kind !== 'server');
   const canManageServerFileShares = !selectedServerIsSharedIn && !selectedShareTarget;
   const canCreateMainSession = !selectedShareTarget || isSharedServerParticipant;
   const canCreateSubSession = !selectedShareTarget
-    || sharedAccessRole === 'participant';
+    || mainSharedAccessRole === 'participant';
 
   const resolveRepoProjectDir = useCallback((sessionId?: string | null) => {
     if (!sessionId) return activeSessionInfo?.projectDir ?? undefined;
@@ -8531,10 +11645,13 @@ function InternalMainApp() {
     });
   }, [activeSession, ensureDesktopWindow, isTabShare, removeDesktopWindow, repoPanelTarget?.parentSubId, resolveRepoProjectDir, runVersionSensitiveAction, selectedServerId, subSessions, trans]);
 
-  const repoPanelSessionId = repoPanelTarget?.sessionId ?? activeSession ?? null;
-  const repoPanelProjectDir = isTabShare
-    ? FS_SESSION_ROOT_PATH
-    : repoPanelTarget?.projectDir ?? activeSessionInfo?.projectDir;
+  const { sessionId: repoPanelSessionId, projectDir: repoPanelProjectDir } = resolveFloatingRepoPanelScope({
+    repoPanelTarget,
+    activeSession,
+    activeSessionProjectDir: activeSessionInfo?.projectDir,
+    isTabShare,
+    sessionRootPath: FS_SESSION_ROOT_PATH,
+  });
 
   // Audit fix (DiscussionsPage spam-fetch loop) — memoize the
   // request-scope object so its identity stays stable across parent
@@ -8558,8 +11675,12 @@ function InternalMainApp() {
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
-    document.title = buildDocumentTitle(resolvedSelectedServerName, activeSessionInfo);
-  }, [resolvedSelectedServerName, activeSessionInfo]);
+    document.title = buildDocumentTitle(
+      resolvedSelectedServerName,
+      activeSessionInfo,
+      trans('app.document_title'),
+    );
+  }, [resolvedSelectedServerName, activeSessionInfo, trans, i18n.language]);
 
   const newUserGuideSteps = useMemo<NewUserGuideStep[]>(() => [
     {
@@ -8633,13 +11754,15 @@ function InternalMainApp() {
     || showSettingsPage
     || showUsageSummaryPage
     || showAdminPage
+    || (showEnterpriseConsole && canAccessEnterpriseConsole)
     || showMobileFileBrowser
     || settingsTarget !== null
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
+    || renameServerTarget !== null
     || deleteTarget !== null
     || renameRequest !== null
-    || pendingQuestion !== null
+    || pendingQuestions.length > 0
     || pendingSharedPayload !== null
     || appUpdateNotice?.required === true;
   const featureAnnouncementBlocked = showNewUserGuidePrompt
@@ -8651,7 +11774,9 @@ function InternalMainApp() {
     || showSettingsPage
     || showUsageSummaryPage
     || showCronManager
+    || showCcPresetManager
     || showAdminPage
+    || (showEnterpriseConsole && canAccessEnterpriseConsole)
     || showSharedContextManagement
     || showControlledNodes
     || showCloudDocs
@@ -8662,8 +11787,9 @@ function InternalMainApp() {
     || settingsTarget !== null
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
+    || renameServerTarget !== null
     || deleteTarget !== null
-    || pendingQuestion !== null
+    || pendingQuestions.length > 0
     || pendingSharedPayload !== null
     || appUpdateNotice?.required === true;
   const hasBlockingComposerOverlay = featureAnnouncementBlocked
@@ -8701,7 +11827,9 @@ function InternalMainApp() {
     || showSettingsPage
     || showUsageSummaryPage
     || showCronManager
+    || showCcPresetManager
     || showAdminPage
+    || (showEnterpriseConsole && canAccessEnterpriseConsole)
     || showSharedContextManagement
     || showControlledNodes
     || showCloudDocs
@@ -8731,14 +11859,13 @@ function InternalMainApp() {
     .map((entry) => `${entry.sessionName}:${entry.viewMode}`)
     .join(',');
   useEffect(() => {
-    if (!pendingQuestion) return;
-    if (isAskQuestionSessionVisible(pendingQuestion.sessionName, askQuestionUiStateRef.current)) {
-      setPendingQuestion((prev) => (
-        prev && prev.toolUseId === pendingQuestion.toolUseId ? null : prev
-      ));
-    }
+    if (pendingQuestions.length === 0) return;
+    setPendingQuestions((prev) => {
+      const next = prev.filter((pq) => !isAskQuestionSessionVisible(pq.sessionName, askQuestionUiStateRef.current));
+      return next.length === prev.length ? prev : next;
+    });
   }, [
-    pendingQuestion,
+    pendingQuestions,
     askQuestionChatObscured,
     isMobile,
     activeSession,
@@ -8768,9 +11895,8 @@ function InternalMainApp() {
   const dismissServerSwitchWatermark = useCallback(() => {
     setServerSwitchWatermark(null);
   }, []);
-  const unifiedServersNavRef = useRef(unifiedServers);
   unifiedServersNavRef.current = unifiedServers;
-  const orderedTabsNavRef = useRef(orderedVisibleMainSessions);
+  unfoldedServersNavRef.current = unfoldedServers;
   orderedTabsNavRef.current = orderedVisibleMainSessions;
   const resolvedShortcutSlotsRef = useRef(resolvedShortcutSlots);
   resolvedShortcutSlotsRef.current = resolvedShortcutSlots;
@@ -8778,6 +11904,12 @@ function InternalMainApp() {
   resolvedSubSessionQuickModifiersRef.current = resolvedSubSessionQuickModifiers;
   const resolvedTaskPairSplitModifiersRef = useRef(resolvedTaskPairSplitModifiers);
   resolvedTaskPairSplitModifiersRef.current = resolvedTaskPairSplitModifiers;
+  const resolvedMainTabQuickModifiersRef = useRef(resolvedMainTabQuickModifiers);
+  resolvedMainTabQuickModifiersRef.current = resolvedMainTabQuickModifiers;
+  tabOrderRef.current = tabOrder;
+  pinnedTabsRef.current = pinnedTabs;
+  const showTaskModeRef = useRef(showTaskMode);
+  showTaskModeRef.current = showTaskMode;
   useEffect(() => {
     (window as Window & { __imcodesTaskPairSplitModifiers?: ShortcutModifierKey[] }).__imcodesTaskPairSplitModifiers = resolvedTaskPairSplitModifiers;
     window.dispatchEvent(new CustomEvent('deck:task-pair-split-modifiers'));
@@ -8800,6 +11932,108 @@ function InternalMainApp() {
   remoteDesktopWorkspaceMinimizedRef.current = remoteDesktopWorkspaceMinimized;
   const remoteDesktopWallMinimizedRef = useRef(remoteDesktopWallMinimized);
   remoteDesktopWallMinimizedRef.current = remoteDesktopWallMinimized;
+  const daemonOnlineRef = useRef(daemonOnline);
+  daemonOnlineRef.current = daemonOnline;
+  const minimizeRemoteDesktopSurface = useCallback((
+    selector: string,
+    setMinimized: (value: boolean) => void,
+  ) => {
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      const fsEl = document.fullscreenElement;
+      if ((fsEl.closest(selector) || fsEl.querySelector(selector)) && typeof document.exitFullscreen === 'function') {
+        void document.exitFullscreen().catch(() => {});
+      }
+    }
+    setMinimized(true);
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      if (document.activeElement.closest(selector)) {
+        document.activeElement.blur();
+      }
+    }
+    lastAutoFocusedRef.current = null;
+    setSubQuickFocusTick((prev) => prev + 1);
+  }, []);
+  const toggleCurrentServerRemoteDesktop = useCallback(async (eventTarget: EventTarget | null) => {
+    if (isMobileRef.current) return;
+    const targetEl = eventTarget instanceof Element ? eventTarget : null;
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const wallFocused = Boolean(
+      targetEl?.closest('.remote-desktop-wall-window')
+      || activeEl?.closest('.remote-desktop-wall-window'),
+    );
+
+    if (wallFocused && remoteDesktopWallOpenRef.current && !remoteDesktopWallMinimizedRef.current) {
+      minimizeRemoteDesktopSurface('.remote-desktop-wall-window', setRemoteDesktopWallMinimized);
+      return;
+    }
+    if (remoteDesktopWorkspaceOpenRef.current && !remoteDesktopWorkspaceMinimizedRef.current) {
+      minimizeRemoteDesktopSurface('.remote-desktop-workspace-window', setRemoteDesktopWorkspaceMinimized);
+      return;
+    }
+
+    const serverId = selectedServerIdRef.current;
+    const shareTarget = selectedShareTargetNavRef.current;
+    if (!serverId || manualDashboardRef.current || (shareTarget && shareTarget.kind !== 'server')) {
+      showErrorToast(trans('remote_desktop.shortcut_no_server'));
+      return;
+    }
+
+    const serverName = resolvedSelectedServerNameNavRef.current
+      || serversRef.current.find((srv) => srv.id === serverId)?.name
+      || serverId;
+    let machinesSnapshot = peekMachinesSnapshot();
+    if (!machinesSnapshot.loaded) {
+      const refreshed = await reloadMachines().catch(() => null);
+      const nextShareTarget = selectedShareTargetNavRef.current;
+      if (
+        selectedServerIdRef.current !== serverId
+        || manualDashboardRef.current
+        || (nextShareTarget && nextShareTarget.kind !== 'server')
+      ) {
+        return;
+      }
+      if (Array.isArray(refreshed)) {
+        machinesSnapshot = { machines: refreshed, loaded: true };
+      }
+    }
+
+    const ws = wsRef.current;
+    const capabilities = ws && (typeof ws.targetsServer !== 'function' || ws.targetsServer(serverId))
+      ? ws.getDaemonCapabilitySnapshot()?.capabilities
+      : undefined;
+    const resolution = resolveServerRemoteDesktopTarget({
+      serverId,
+      serverName,
+      daemonOnline: daemonOnlineRef.current,
+      capabilities,
+      machines: machinesSnapshot.machines,
+    });
+    if (!resolution.target) {
+      showErrorToast(
+        resolution.unavailableReason === 'offline'
+          ? trans('remote_desktop.citation_offline', { name: serverName })
+          : resolution.unavailableReason === 'no_server'
+            ? trans('remote_desktop.shortcut_no_server')
+            : trans('remote_desktop.citation_unavailable', { name: serverName }),
+      );
+      return;
+    }
+
+    const hostKey = remoteDesktopHostKey(resolution.target);
+    const isWallHost = Boolean(
+      hostKey
+      && !remoteDesktopWorkspaceRef.current.hosts[hostKey]
+      && remoteDesktopWallOpenRef.current
+      && remoteDesktopWallHostKeysRef.current.includes(hostKey),
+    );
+    if (isWallHost && !remoteDesktopWallMinimizedRef.current) {
+      minimizeRemoteDesktopSurface('.remote-desktop-wall-window', setRemoteDesktopWallMinimized);
+      return;
+    }
+    openRemoteDesktop(resolution.target);
+  }, [minimizeRemoteDesktopSurface, openRemoteDesktop, showErrorToast, trans]);
+  const toggleCurrentServerRemoteDesktopRef = useRef(toggleCurrentServerRemoteDesktop);
+  toggleCurrentServerRemoteDesktopRef.current = toggleCurrentServerRemoteDesktop;
   const returnToMainWindow = useCallback(() => {
     if (isMobileRef.current) return;
     if (typeof document !== 'undefined' && document.fullscreenElement && typeof document.exitFullscreen === 'function') {
@@ -8820,8 +12054,9 @@ function InternalMainApp() {
     setShowRepoPage(false);
     setPreviewFileRequest(null);
     setShowCronManager(false);
+    setShowCcPresetManager(false);
     setShowSharedContextManagement(false);
-    setShowControlledNodes(false);
+    closeControlledNodes();
     setShowCloudDocs(false);
     setShowSharedContextDiagnostics(false);
     setShowDownloadsModal(false);
@@ -8839,7 +12074,7 @@ function InternalMainApp() {
       scheduleMainChatScrollToBottom(activeSessionRef.current);
     }
     setSubQuickFocusTick((prev) => prev + 1);
-  }, [scheduleMainChatScrollToBottom]);
+  }, [closeControlledNodes, scheduleMainChatScrollToBottom]);
   const returnToMainWindowRef = useRef(returnToMainWindow);
   returnToMainWindowRef.current = returnToMainWindow;
   const jumpToAskQuestionSession = useCallback((sessionName: string) => {
@@ -8850,9 +12085,10 @@ function InternalMainApp() {
     setShowSettingsPage(false);
     setShowUsageSummaryPage(false);
     setShowCronManager(false);
+    setShowCcPresetManager(false);
     setShowAdminPage(false);
     setShowSharedContextManagement(false);
-    setShowControlledNodes(false);
+    closeControlledNodes();
     setShowCloudDocs(false);
     setShowSharedContextDiagnostics(false);
     setShowDiscussionsPage(false);
@@ -8875,7 +12111,11 @@ function InternalMainApp() {
           updatePinnedPanelProps(pinnedPanel.id, { viewMode: 'chat' });
         }
       } else if (sub) {
-        if (sub.parentSession && sub.parentSession !== activeSessionRef.current) {
+        if (
+          sub.parentSession
+          && sub.parentSession !== activeSessionRef.current
+          && navigableMainSessionsRef.current.some((s) => s.name === sub.parentSession)
+        ) {
           setActiveSession(sub.parentSession, { keepSubWindows: true });
         }
         openSubSessionWindow(sub.id, { scrollToBottom: true });
@@ -8895,7 +12135,10 @@ function InternalMainApp() {
       }
       selectMainSessionTab(sessionName);
     }
-    setPendingQuestion(null);
+    setPendingQuestions((prev) => {
+      const next = prev.filter((pq) => pq.sessionName !== sessionName);
+      return next.length === prev.length ? prev : next;
+    });
   }, [
     isPinnedPanelForServer,
     navigateToSession,
@@ -8920,9 +12163,7 @@ function InternalMainApp() {
   selectMainSessionTabNavRef.current = selectMainSessionTab;
   const manualDashboardRef = useRef(manualDashboard);
   manualDashboardRef.current = manualDashboard;
-  const selectedShareTargetNavRef = useRef(selectedShareTarget);
   selectedShareTargetNavRef.current = selectedShareTarget;
-  const resolvedSelectedServerNameNavRef = useRef(resolvedSelectedServerName);
   resolvedSelectedServerNameNavRef.current = resolvedSelectedServerName;
   const viewModeNavRef = useRef(viewMode);
   viewModeNavRef.current = viewMode;
@@ -9068,7 +12309,7 @@ function InternalMainApp() {
     shortcutKeycaps: readonly string[],
     minCount = 1,
   ): boolean => {
-    const serversList = unifiedServersNavRef.current;
+    const serversList = unfoldedServersNavRef.current;
     const normalizedStep = Number.isFinite(stepDelta) ? Math.trunc(stepDelta) : 0;
     if (serversList.length < minCount || normalizedStep === 0) return false;
     const currentServerId = sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current;
@@ -9087,7 +12328,16 @@ function InternalMainApp() {
     );
     const nextServer = nextId ? serversList.find((srv) => srv.id === nextId) : null;
     if (nextServer && (nextServer.id !== currentServerId || (hasActiveShare && !nextServer.isSharedIn))) {
-      const targetSharedEntry = nextServer.isSharedIn ? (nextServer.sharedEntry ?? null) : null;
+      const targetPlan = nextServer.isSharedIn
+        ? resolvePreferredSharedEntryPlan(
+            sharedEntriesRef.current,
+            nextServer.id,
+            lastSharedEntryIdByServerRef.current.get(nextServer.id) ?? null,
+            nextServer.sharedEntry ?? null,
+            deniedSharedEntryIdsRef.current,
+          )
+        : null;
+      const targetSharedEntry = targetPlan?.entry ?? (nextServer.isSharedIn ? (nextServer.sharedEntry ?? null) : null);
       setServerSwitchWatermark((prev) => ({
         serverId: nextServer.id,
         serverName: nextServer.name || nextServer.id,
@@ -9099,7 +12349,10 @@ function InternalMainApp() {
       if (targetSharedEntry) {
         armServerSwitchFocusGuard();
         pendingServerSwitchScrollRef.current = nextServer.id;
-        void handleOpenSharedEntryNavRef.current(targetSharedEntry);
+        void handleOpenSharedEntryNavRef.current(targetSharedEntry, {
+          preferredSessionName: targetPlan?.preferredSessionName,
+          fallbackEntry: targetPlan?.fallbackEntry,
+        });
       } else {
         armServerSwitchFocusGuard();
         pendingServerSwitchScrollRef.current = nextServer.id;
@@ -9156,6 +12409,7 @@ function InternalMainApp() {
 
   useEffect(() => {
     if (isMobile) return;
+    const suppressedKeyUpCodes = new Set<string>();
     const handler = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isImeComposingKeyEvent(e)) return;
       const matched = matchNavigationShortcutBinding(e, resolvedShortcutSlotsRef.current);
@@ -9165,7 +12419,10 @@ function InternalMainApp() {
       const pairSplitMatch = matched || quickSubMatch
         ? null
         : matchTaskPairSplitQuickShortcut(e, resolvedTaskPairSplitModifiersRef.current);
-      if (!matched && !quickSubMatch && !pairSplitMatch) return;
+      const mainTabMatch = matched || quickSubMatch || pairSplitMatch
+        ? null
+        : matchMainTabQuickShortcut(e, resolvedMainTabQuickModifiersRef.current);
+      if (!matched && !quickSubMatch && !pairSplitMatch && !mainTabMatch) return;
 
       if (matched?.action === 'subSessionCloseAll') {
         if (!canHandleReturnToMainWindowShortcut(e.target, document.activeElement, {
@@ -9194,8 +12451,28 @@ function InternalMainApp() {
         return;
       }
 
+      if (matched?.action === 'toggleRemoteDesktop') {
+        if (!canHandleToggleRemoteDesktopShortcut(e.target, document.activeElement, {
+          hasBlockingOverlay: hasBlockingNavigationOverlayRef.current,
+          isMobile,
+          isComposing: isImeComposingKeyEvent(e),
+        })) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) return;
+        if (e.code) {
+          suppressedKeyUpCodes.add(e.code);
+        }
+        void toggleCurrentServerRemoteDesktopRef.current(e.target);
+        return;
+      }
+
       const subId = focusedSubIdRef.current;
       const subRecord = subId ? subSessionsRef.current.find((item) => item.id === subId) : undefined;
+      const allowSurfaceFallbackToChat = Boolean(mainTabMatch)
+        && (!selectedServerIdRef.current || manualDashboardRef.current || showTaskModeRef.current);
       const targetViewMode = resolveFocusedKeyboardViewMode({
         target: e.target,
         activeElement: document.activeElement,
@@ -9204,7 +12481,7 @@ function InternalMainApp() {
         focusedSubType: subRecord?.type ?? null,
         focusedSubSessionName: subRecord?.sessionName ?? null,
         inputRefs: inputRefsMap.current,
-        fallbackMainViewMode: viewModeNavRef.current,
+        fallbackMainViewMode: allowSurfaceFallbackToChat ? 'chat' : viewModeNavRef.current,
       });
 
       if (!canHandleGlobalNavigationShortcut(e.target, document.activeElement, {
@@ -9218,10 +12495,12 @@ function InternalMainApp() {
 
       if (quickSubMatch) {
         if (!selectedServerIdRef.current || manualDashboardRef.current) return;
-        const targetSub = orderedVisibleSubSessionsRef.current[quickSubMatch.index];
-        if (!targetSub) return;
+        // Active workspace exists: consume Option/Alt+Digit immediately (even if index is out-of-range)
+        // so macOS never inserts printable Option characters into the focused composer.
         e.preventDefault();
         e.stopPropagation();
+        const targetSub = orderedVisibleSubSessionsRef.current[quickSubMatch.index];
+        if (!targetSub) return;
         lastAutoFocusedRef.current = null;
         if (openSubIdsRef.current.has(targetSub.id)) {
           minimizeSubSessionWindowRef.current(targetSub.id);
@@ -9266,6 +12545,101 @@ function InternalMainApp() {
         return;
       }
 
+      if (mainTabMatch) {
+        if (!selectedServerIdRef.current) {
+          if (!manualDashboardRef.current) return;
+          const returnCtx = dashboardReturnWorkspaceRef.current;
+          const liveOwnedServer = returnCtx
+            ? unifiedServersNavRef.current.find((srv) => srv.id === returnCtx.serverId && !srv.isSharedIn)
+            : undefined;
+          if (!returnCtx || !liveOwnedServer) return;
+          // Inside an authorized Dashboard-return workspace context: always consume the digit shortcut
+          // even if out-of-range so macOS Option+Digit cannot fall through to printable characters.
+          e.preventDefault();
+          e.stopPropagation();
+          suppressHoverPreviewsUntilPointerMove();
+          const candidate = returnCtx.orderedTabs[mainTabMatch.index];
+          if (!candidate) return;
+          dashboardReturnWorkspaceRef.current = null;
+          const cachedSession = readCachedServerSessions(returnCtx.serverId).find((s) => s.name === candidate.name);
+          const sessionLabel = cachedSession
+            ? (cachedSession.label || cachedSession.project || cachedSession.name)
+            : candidate.label;
+          const serverName = liveOwnedServer.name || returnCtx.serverName || returnCtx.serverId;
+          const keycaps = [
+            ...formatShortcutModifierKeycaps(resolvedMainTabQuickModifiersRef.current, isMacPlatform()),
+            String(mainTabMatch.index + 1),
+          ];
+          setServerSwitchWatermark((prev) => ({
+            serverId: returnCtx.serverId,
+            serverName,
+            sessionName: sessionLabel,
+            switchKind: 'session',
+            shortcutKeycaps: keycaps,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+          pendingDashboardTabCandidateRef.current = {
+            serverId: returnCtx.serverId,
+            sessionName: candidate.name,
+            incognito: candidate.incognito || isIncognitoMainSessionName(returnCtx.serverId, candidate.name),
+          };
+          void handleSelectServerNavRef.current(returnCtx.serverId, liveOwnedServer.name, {
+            preserveDashboardTabCandidate: true,
+          });
+          return;
+        }
+
+        // Active workspace exists: consume Option+Digit immediately (even if index is out-of-range)
+        // so macOS never inserts printable Option characters into the focused composer.
+        e.preventDefault();
+        e.stopPropagation();
+        const targetTab = orderedTabsNavRef.current[mainTabMatch.index];
+        if (!targetTab) return;
+        suppressHoverPreviewsUntilPointerMove();
+        const wasInDashboard = manualDashboardRef.current;
+        if (wasInDashboard) {
+          setManualDashboard(false);
+        }
+        const wasInTaskMode = showTaskModeRef.current;
+        if (wasInTaskMode) {
+          setShowTaskMode(false);
+        }
+        const alreadyActiveMainTab = !wasInTaskMode
+          && !wasInDashboard
+          && activeSessionRef.current === targetTab.name;
+        if (alreadyActiveMainTab) {
+          const hasOpenOverlay = openSubIdsRef.current.size > 0
+            || (remoteDesktopWorkspaceOpenRef.current && !remoteDesktopWorkspaceMinimizedRef.current)
+            || (remoteDesktopWallOpenRef.current && !remoteDesktopWallMinimizedRef.current);
+          if (hasOpenOverlay) {
+            returnToMainWindowRef.current();
+          }
+          return;
+        }
+        const shareTarget = selectedShareTargetNavRef.current;
+        if (!shareTarget || shareTarget.kind === 'server') {
+          const serverId = selectedServerIdRef.current;
+          const serverName = resolvedSelectedServerNameNavRef.current
+            || unifiedServersNavRef.current.find((srv) => srv.id === serverId)?.name
+            || serverId;
+          const sessionLabel = targetTab.label || targetTab.project || targetTab.name;
+          const keycaps = [
+            ...formatShortcutModifierKeycaps(resolvedMainTabQuickModifiersRef.current, isMacPlatform()),
+            String(mainTabMatch.index + 1),
+          ];
+          setServerSwitchWatermark((prev) => ({
+            serverId,
+            serverName,
+            sessionName: sessionLabel,
+            switchKind: 'session',
+            shortcutKeycaps: keycaps,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }
+        selectMainSessionTabNavRef.current(targetTab.name);
+        return;
+      }
+
       if (!matched) return;
       const shortcutKeycaps = formatShortcutKeycaps(matched.chord, isMacPlatform());
       if (matched.action === 'serverPrev' || matched.action === 'serverNext') {
@@ -9282,8 +12656,24 @@ function InternalMainApp() {
       e.stopPropagation();
     };
 
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!e.code || !suppressedKeyUpCodes.delete(e.code)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    const onBlur = () => {
+      suppressedKeyUpCodes.clear();
+    };
+
     window.addEventListener('keydown', handler, true);
-    return () => window.removeEventListener('keydown', handler, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      suppressedKeyUpCodes.clear();
+      window.removeEventListener('keydown', handler, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
   }, [isMobile, navigateServerByStep, navigateTabByStep]);
 
   useEffect(() => {
@@ -9326,7 +12716,7 @@ function InternalMainApp() {
       isMobile,
       isBlocked: () => hasBlockingMobileGestureOverlayRef.current,
       getAvailableSteps: (direction) => resolveMobileSwipeTargets({
-        servers: unifiedServersNavRef.current,
+        servers: unfoldedServersNavRef.current,
         currentServerId: sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current,
         hasActiveShareTarget: selectedShareTargetNavRef.current !== null,
         tabs: orderedTabsNavRef.current,
@@ -9593,7 +12983,7 @@ function InternalMainApp() {
 
   // Memoized sub-session mappings — avoids creating new arrays on every render,
   // which would defeat memo() on child components (SessionPane, SessionTree, pinned panels).
-  const quickDelegationSessions = useStructuralIdentity(useMemo(() => sessions.map((session) => {
+  const quickDelegationSessions = useStructuralIdentity(useMemo(() => effectiveMainSessions.map((session) => {
     const effectiveModel = resolveQuickAgentDelegationModel(
       session,
       detectedModels.get(session.name),
@@ -9601,7 +12991,7 @@ function InternalMainApp() {
     return effectiveModel && effectiveModel !== session.activeModel
       ? { ...session, activeModel: effectiveModel }
       : session;
-  }), [detectedModels, sessions]));
+  }), [detectedModels, effectiveMainSessions]));
   const subSessionsSlim = useStructuralIdentity(useMemo(() => subSessions.map((session) => ({
     sessionName: session.sessionName,
     type: session.type,
@@ -9644,6 +13034,44 @@ function InternalMainApp() {
     const parentMain = activeSub ? sessions.find((s) => s.name === activeSub.parentSession) : null;
     return activeMain?.project ?? parentMain?.project ?? sessions[0]?.project ?? null;
   }, [activeSession, sessions, subSessionsSlim]);
+  const activeSessionProject = useMemo(() => {
+    if (!activeSession) return null;
+    const activeSub = subSessionsSlim.find((s) => s.sessionName === activeSession);
+    const activeMain = sessions.find((s) => s.name === activeSession);
+    const parentMain = activeSub ? sessions.find((s) => s.name === activeSub.parentSession) : null;
+    return activeMain?.project ?? parentMain?.project ?? null;
+  }, [activeSession, sessions, subSessionsSlim]);
+  const activeVoiceHotwordProjectKey = useMemo(
+    () => (activeSessionProject ? encodeVoiceHotwordProjectKey(activeSessionProject, selectedServerId) : null),
+    [activeSessionProject, selectedServerId],
+  );
+  const voiceHotwordServerNamesById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const srv of unifiedServers) {
+      if (srv.id && srv.name) {
+        map[srv.id] = srv.name;
+      }
+    }
+    return map;
+  }, [unifiedServers]);
+  useEffect(() => {
+    const scope = auth ? { userId: auth.userId, baseUrl: auth.baseUrl } : null;
+    setVoiceHotwordsAuthScope(scope);
+    setGlobalTaskModeAuthScope(scope);
+  }, [auth]);
+  useEffect(() => {
+    setActiveVoiceHotwordProject(activeVoiceHotwordProjectKey);
+  }, [activeVoiceHotwordProjectKey]);
+  useEffect(() => {
+    return registerOpenVoiceHotwordsSettingsHandler((projectKey) => {
+      setSettingsFocusTarget((prev) => ({
+        section: 'voice-hotwords',
+        projectKey: projectKey ?? null,
+        token: (prev?.token ?? 0) + 1,
+      }));
+      setShowSettingsPage(true);
+    });
+  }, []);
   const cronJobCount = useCronJobCount({
     enabled: Boolean(nativeReady && auth && selectedServerId),
     serverId: selectedServerId,
@@ -9703,6 +13131,16 @@ function InternalMainApp() {
       detectedModel: detectedModels.get(activeSessionInfo.name),
     };
   }, [activeSessionInfo, connected, detectedModels, quickData, quickDelegationSessions, selectedServerId, subSessionsSlim]);
+
+  const openShareDialogForServer = useCallback((server: ServerInfo) => {
+    setShareDialogTarget({
+      serverId: server.id,
+      serverLabel: server.name,
+      sessionName: '',
+      tabLabel: server.name,
+      fixedTarget: { kind: 'server', serverId: server.id },
+    });
+  }, []);
 
   const openShareDialogForSession = useCallback((session: SessionInfo, subSessionId?: string | null) => {
     if (!selectedServerId) return;
@@ -9796,7 +13234,7 @@ function InternalMainApp() {
       activeSession: sidebarActiveSession,
       activeProjectDir: sidebarProjectDir,
       sessionsLoading,
-      sharedAccessRole,
+      sharedAccessRole: mainSharedAccessRole,
       shareTargetKind: selectedShareTarget?.kind ?? null,
       canManageFileShares: canManageServerFileShares,
       sharedSessionName: canonicalSharedSessionName,
@@ -9817,7 +13255,7 @@ function InternalMainApp() {
         }
       },
       t: trans,
-      onAskAnswer: (sessionName, toolUseId, answer) => submitAskQuestionAnswer(sessionName, toolUseId, answer),
+      onAskAnswer: (sessionName, toolUseId, answer, eventId) => submitAskQuestionAnswer(sessionName, toolUseId, answer, eventId),
       updatePanelProps: updatePinnedPanelProps,
     };
     return visiblePinnedPanels.map((panel) => (
@@ -9948,6 +13386,7 @@ function InternalMainApp() {
     !hasEnteredAppShellRef.current
     && !selectedServerKnownOffline
     && !pendingSharedPayload
+    && visibleMainSessions.length === 0
     && shouldShowInitialConnectingGate(
       Boolean(auth),
       selectedServerId,
@@ -9977,6 +13416,10 @@ function InternalMainApp() {
   };
   const busyDaemonSessionCount = sessions.filter((session) => session.state === 'running' || session.state === 'queued').length;
   const daemonBadgeState = getDaemonBadgeState(connected, connecting, daemonOnline, selectedServerInfo);
+  const accountScope = buildAccountScope(auth?.baseUrl, auth?.userId);
+  const matchingWs = selectedServerId && wsRef.current && (typeof wsRef.current.targetsServer !== 'function' || wsRef.current.targetsServer(selectedServerId))
+    ? wsRef.current
+    : null;
 
   useEffect(() => {
     if (!auth || !selectedServerId || connected || !isServerOnline(selectedServerInfo)) return;
@@ -10066,7 +13509,8 @@ function InternalMainApp() {
   );
 
   const renderTeamDiscussionRailHost = () => (
-    !isMobile
+    !nonDeveloperMode
+      && !isMobile
       && selectedServerId
       && visibleTeamDiscussions.length > 0
       && teamDiscussionLayout === TEAM_DISCUSSION_LAYOUT.RIGHT
@@ -10081,8 +13525,98 @@ function InternalMainApp() {
       : null
   );
 
+  const renderMobileFoldedServerToggle = (group: readonly { id: string }[] = foldedServers) => (
+    <FoldedServerToggle
+      count={group.length}
+      open={mobileFoldedOpen}
+      containsActive={group.some((server) => server.id === selectedServerId)}
+      onToggle={() => setMobileFoldedOpen((open) => !open)}
+    />
+  );
+  const renderMobileMenuServer = (s: UnifiedServerItem) => (
+    <MobileServerMenuItem
+      key={s.id}
+      server={s}
+      presence={getServerPresence(s)}
+      active={s.id === selectedServerId}
+      pinned={pinnedServerIds.has(s.id)}
+      returnHint={showSharedReturnGuide && s.id === sharedReturnServer?.id}
+      pushEnabled={effectivePushEnabledServerIdSet.has(s.id)}
+      sharedOut={managedSharedServerStateById.get(s.id)}
+      onClick={() => { handleUnifiedServerSelect(s); setShowMobileServerMenu(false); }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setShowMobileServerMenu(false);
+        openUnifiedServerContextMenu(s, e.clientX, e.clientY);
+      }}
+    />
+  );
+  const renderMobileSidebarServer = (s: UnifiedServerItem | ServerInfo) => {
+    const inDrawer = 'isSharedIn' in s;
+    const presence = getServerPresence(s);
+    const online = presence === 'online';
+    const presenceColor = online ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
+    const presenceSymbol = online ? '●' : presence === 'offline' ? '○' : '◌';
+    const presenceLabel = online
+      ? trans('server.online', { defaultValue: 'Online' })
+      : presence === 'offline'
+        ? trans('server.offline', { defaultValue: 'Offline' })
+        : trans('server.status_unknown', { defaultValue: 'Status unknown' });
+    return (
+      <button
+        key={s.id}
+        class={`server-item${s.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
+        onClick={() => {
+          if (inDrawer) {
+            handleUnifiedServerSelect(s);
+            closeSidebar();
+          } else {
+            void handleSelectServer(s.id, s.name);
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (inDrawer) {
+            closeSidebar();
+            openUnifiedServerContextMenu(s, e.clientX, e.clientY);
+          } else {
+            setServerCtxMenu({ server: s, x: e.clientX, y: e.clientY });
+          }
+        }}
+      >
+        <span
+          class={`server-item-dot server-item-dot-${presence}`}
+          style={{ color: presenceColor }}
+          title={presenceLabel}
+          aria-label={presenceLabel}
+        >
+          {presenceSymbol}
+        </span>
+        {pinnedServerIds.has(s.id) && (
+          <span
+            class="server-item-pin"
+            aria-label={trans('session.pinned', { defaultValue: 'Pinned' })}
+            title={trans('session.pinned', { defaultValue: 'Pinned' })}
+          >
+            📌
+          </span>
+        )}
+        <span class="server-item-name">{s.name}</span>
+        {inDrawer && (s.isSharedIn ? (
+          <SharedStateIndicator variant="shared-in" iconOnly />
+        ) : (
+          <>
+            <PushStatusBadge enabled={effectivePushEnabledServerIdSet.has(s.id)} variant="inline" />
+            <SharedStateIndicator state={managedSharedServerStateById.get(s.id) ?? null} iconOnly variant="shared-out" />
+          </>
+        ))}
+      </button>
+    );
+  };
+
   return (
     <NodeGroupsNavContext.Provider value={openControlledNodes}>
+    <AskQuestionDismissContext.Provider value={askQuestionDismissal}>
     <div
       class={`layout${isMobile ? ' layout-mobile' : ''}${isMobile && isExpandedMobile ? ' layout-mobile-expanded' : ''}${mobileRemoteSurfaceActive ? ' layout-mobile-remote-surface-active' : ''}`}
       key={selectedServerId ?? ''}
@@ -10120,7 +13654,7 @@ function InternalMainApp() {
             servers={unifiedServers}
             activeServerId={selectedServerId}
             onSelectServer={handleSelectServer}
-            onOpenSharedEntry={(entry) => void handleOpenSharedEntry(entry)}
+            onOpenSharedEntry={(entry) => void openSharedServerEntryPreferringLast(entry)}
             onServerContextMenu={(server, x, y) => setServerCtxMenu({ server: server as ServerInfo, x, y })}
             sidebarCollapsed={sidebarCollapsed}
             onToggleSidebar={handleToggleSidebar}
@@ -10132,6 +13666,9 @@ function InternalMainApp() {
             sharedServerStates={managedSharedServerStateById}
             returnHintServerId={showSharedReturnGuide ? sharedReturnServer?.id : null}
             pinnedServerIds={pinnedServerIds}
+            foldedServerIds={foldedServerIds}
+            foldedOpen={foldedOpen}
+            onToggleFolded={toggleFoldedOpen}
             pushEnabledServerIds={effectivePushEnabledServerIdSet}
           />
           <Sidebar
@@ -10156,6 +13693,30 @@ function InternalMainApp() {
               >
                 {trans('sharedContext.management.title')}
               </button>
+              {canAccessEnterpriseConsole && (
+                <button
+                  type="button"
+                  class="btn desktop-enterprise-console-btn"
+                  data-testid="desktop-enterprise-console-btn"
+                  style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
+                  onClick={() => setShowEnterpriseConsole(true)}
+                  title={enterprisePanelTitle}
+                >
+                  {enterprisePanelLabel}
+                </button>
+              )}
+              {!selectedShareTarget && matchingWs && (
+                <button
+                  type="button"
+                  class="btn desktop-cc-presets-btn"
+                  data-testid="desktop-cc-presets-btn"
+                  style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
+                  onClick={openCcPresetManager}
+                  title={trans('ccPreset.managerTitle')}
+                >
+                  {trans('ccPreset.toolbarButton')}
+                </button>
+              )}
               <div class="controlled-nodes-shortcut-group">
                 <button
                   class="btn controlled-nodes-shortcut-main"
@@ -10175,10 +13736,11 @@ function InternalMainApp() {
               <DaemonRemoteDesktopControl
                 compact
                 offerLoginScreenSetup={false}
-                ws={wsRef.current}
+                ws={matchingWs}
                 serverId={selectedServerId}
                 serverName={selectedServerInfo?.name}
                 daemonOnline={daemonOnline}
+                accountScope={accountScope}
                 onOpen={openRemoteDesktop}
                 canSetUp={!selectedShareTarget}
               />
@@ -10219,18 +13781,22 @@ function InternalMainApp() {
             </div>
             <SharedEntriesPanel
               entries={restrictedSharedEntries}
+              groupServers={groupParticipantServers}
+              activeServerId={hasActiveServerPrivatePolicy ? selectedServerId : null}
               loading={sharedEntriesLoading}
               error={sharedEntriesError}
               openingEntryId={openingSharedEntryId}
               onOpen={(entry) => void handleOpenSharedEntry(entry)}
               onRefresh={() => void refreshSharedEntries()}
+              onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
             />
             {/* Session tree — hidden via the ⊞ list toggle above */}
             {!mobileHideTabBar && <SessionTree
               serverId={selectedServerId}
               sessions={visibleMainSessions}
-              subSessions={subSessions}
-              sharedSubSessionStates={managedSharedSubSessionStateById}
+              subSessions={mergedSubSessions}
+              directSharedSubSessions={directSharedSubSessions}
+              sharedSubSessionStates={managedSharedSubSessionNavStateById}
               activeSession={activeSession}
               unreadCounts={unreadCounts}
               idleFlashTokens={idleFlashTokens}
@@ -10246,7 +13812,7 @@ function InternalMainApp() {
             />}
 
             {/* P2P ring progress — show active P2P runs */}
-            {discussions.filter((d) => d.state === 'running' || d.state === 'setup').filter((d) => d.id.startsWith('p2p_')).map((d) => (
+            {!nonDeveloperMode && discussions.filter((d) => d.state === 'running' || d.state === 'setup').filter((d) => d.id.startsWith('p2p_')).map((d) => (
               <P2pRingProgress
                 key={d.id}
                 completedRounds={Math.max(0, d.currentRound - 1)}
@@ -10263,6 +13829,20 @@ function InternalMainApp() {
 
             {/* Pinned panels — server-bound panels filtered by current server; follow-current panels wait until target server hydrates */}
             {renderSidebarPinnedPanels()}
+            <div style={{ marginTop: 'auto', padding: '10px 12px 6px', borderTop: '1px solid #1e293b' }}>
+              <AccountSwitcher
+                compact
+                accounts={savedAccounts}
+                activeUserId={auth?.userId ?? null}
+                maxAccounts={maxSavedAccounts}
+                switchingUserId={switchingUserId}
+                error={accountSwitchError}
+                onSwitchAccount={handleSwitchAccount}
+                onAddAccount={handleAddAccount}
+                onSignOutAccount={handleSignOutAccount}
+                onSignOutAll={handleSignOutAll}
+              />
+            </div>
           </Sidebar>
         </>
       )}
@@ -10287,44 +13867,9 @@ function InternalMainApp() {
           </span>
         </div>
         <div class="server-list">
-          {orderedServers.map((server) => {
-            const presence = getServerPresence(server);
-            const online = presence === 'online';
-            const presenceColor = online ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
-            const presenceSymbol = online ? '●' : presence === 'offline' ? '○' : '◌';
-            const presenceLabel = online
-              ? trans('server.online', { defaultValue: 'Online' })
-              : presence === 'offline'
-                ? trans('server.offline', { defaultValue: 'Offline' })
-                : trans('server.status_unknown', { defaultValue: 'Status unknown' });
-            return (
-              <button
-                key={server.id}
-                class={`server-item${server.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && server.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
-                onClick={() => handleSelectServer(server.id, server.name)}
-                onContextMenu={(e) => { e.preventDefault(); setServerCtxMenu({ server, x: e.clientX, y: e.clientY }); }}
-              >
-                <span
-                  class={`server-item-dot server-item-dot-${presence}`}
-                  style={{ color: presenceColor }}
-                  title={presenceLabel}
-                  aria-label={presenceLabel}
-                >
-                  {presenceSymbol}
-                </span>
-                {pinnedServerIds.has(server.id) && (
-                  <span
-                    class="server-item-pin"
-                    aria-label={trans('session.pinned', { defaultValue: 'Pinned' })}
-                    title={trans('session.pinned', { defaultValue: 'Pinned' })}
-                  >
-                    📌
-                  </span>
-                )}
-                <span class="server-item-name">{server.name}</span>
-              </button>
-            );
-          })}
+          {unfoldedSidebarServers.map(renderMobileSidebarServer)}
+          {renderMobileFoldedServerToggle(foldedSidebarServers)}
+          {mobileFoldedOpen && foldedSidebarServers.map(renderMobileSidebarServer)}
           {servers.length === 0 && (
             <div style={{ padding: '12px 16px', fontSize: 12, color: '#475569' }}>No devices</div>
           )}
@@ -10390,6 +13935,20 @@ function InternalMainApp() {
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
             <LanguageSwitcher /><VoiceLanguageSwitcher /><R2RelayToggle />
           </div>
+          <div style={{ marginBottom: 8 }}>
+            <AccountSwitcher
+              compact
+              accounts={savedAccounts}
+              activeUserId={auth?.userId ?? null}
+              maxAccounts={maxSavedAccounts}
+              switchingUserId={switchingUserId}
+              error={accountSwitchError}
+              onSwitchAccount={handleSwitchAccount}
+              onAddAccount={handleAddAccount}
+              onSignOutAccount={handleSignOutAccount}
+              onSignOutAll={handleSignOutAll}
+            />
+          </div>
           <button class="btn btn-secondary" style={{ width: '100%', fontSize: 11 }} onClick={handleLogout}>
             Log Out
           </button>
@@ -10401,6 +13960,7 @@ function InternalMainApp() {
       {/* Main */}
       <main class="main">
         <PcAppUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
+        <AndroidUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
         {!selectedServerId && !manualDashboard && (!serversLoaded || autoEnteringRecent || servers.length > 0) ? (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', flexDirection: 'column', gap: 12 }}>
             <div class="spinner" />
@@ -10432,6 +13992,7 @@ function InternalMainApp() {
                 openingSharedEntryId={openingSharedEntryId}
                 onOpenSharedEntry={(entry) => void handleOpenSharedEntry(entry)}
                 onRefreshSharedEntries={() => void refreshSharedEntries()}
+                onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
               />
             </Suspense>
           </div>
@@ -10442,7 +14003,10 @@ function InternalMainApp() {
               <button class="mobile-sidebar-toggle" aria-expanded={mobileSidebarOpen} onClick={toggleMobileSidebar}>≡</button>
               <div class="mobile-server-switcher-wrap">
                 <button
+                  type="button"
                   class="mobile-server-btn"
+                  aria-expanded={showMobileServerMenu}
+                  aria-haspopup="menu"
                   onClick={() => {
                     setShowMobileServerMenu((o) => {
                       const next = !o;
@@ -10459,6 +14023,11 @@ function InternalMainApp() {
                   ) : (
                     <SharedStateIndicator state={selectedServerSharedOutState} iconOnly variant="shared-out" />
                   )}
+                  <ServerLatencyIndicator
+                    connected={connected}
+                    latencyMs={latencyMs}
+                    className="mobile-server-latency"
+                  />
                   <span class="mobile-server-btn-chevron" aria-hidden="true">▾</span>
                 </button>
                 {showMobileServerMenu && (
@@ -10489,50 +14058,18 @@ function InternalMainApp() {
                       />
                     ) : (
                       <>
-                        {unifiedServers.map((s) => {
-                          const presence = getServerPresence(s);
-                          const online = presence === 'online';
-                          const presenceColor = online ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
-                          const presenceSymbol = online ? '●' : presence === 'offline' ? '○' : '◌';
-                          const presenceLabel = online
-                            ? trans('server.online', { defaultValue: 'Online' })
-                            : presence === 'offline'
-                              ? trans('server.offline', { defaultValue: 'Offline' })
-                              : trans('server.status_unknown', { defaultValue: 'Status unknown' });
-                          return (
-                            <button
-                              key={s.id}
-                              class={`mobile-server-menu-item mobile-server-menu-server${s.id === selectedServerId ? ' active' : ''}${pinnedServerIds.has(s.id) ? ' pinned' : ''}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
-                              onClick={() => { handleUnifiedServerSelect(s); setShowMobileServerMenu(false); }}
-                              onContextMenu={(e) => {
-                                e.preventDefault();
-                                setShowMobileServerMenu(false);
-                                openUnifiedServerContextMenu(s, e.clientX, e.clientY);
-                              }}
-                            >
-                              <span
-                                class={`mobile-server-menu-dot mobile-server-menu-dot-${presence}`}
-                                style={{ color: presenceColor }}
-                                title={presenceLabel}
-                                aria-label={presenceLabel}
-                              >
-                                {presenceSymbol}
-                              </span>
-                              <span class="mobile-server-menu-name">{s.name}</span>
-                              {!s.isSharedIn && (
-                                <PushStatusBadge enabled={effectivePushEnabledServerIdSet.has(s.id)} variant="inline" />
-                              )}
-                              {s.isSharedIn ? (
-                                <SharedStateIndicator variant="shared-in" iconOnly />
-                              ) : (
-                                <SharedStateIndicator state={managedSharedServerStateById.get(s.id) ?? null} iconOnly variant="shared-out" />
-                              )}
-                            </button>
-                          );
-                        })}
-                        {(restrictedSharedEntries.length > 0 || sharedEntriesError !== null) && (
+                        {unfoldedServers.map(renderMobileMenuServer)}
+                        {renderMobileFoldedServerToggle()}
+                        {mobileFoldedOpen && foldedServers.length > 0 && (
+                          <div class="mobile-server-menu-folded">
+                            {foldedServers.map(renderMobileMenuServer)}
+                          </div>
+                        )}
+                        {(restrictedSharedEntries.length > 0 || hasActiveServerPrivatePolicy || sharedEntriesError !== null) && (
                           <MobileSharedEntriesMenu
                             entries={restrictedSharedEntries}
+                            groupServers={groupParticipantServers}
+                            activeServerId={hasActiveServerPrivatePolicy ? selectedServerId : null}
                             loading={sharedEntriesLoading}
                             error={sharedEntriesError}
                             openingEntryId={openingSharedEntryId}
@@ -10541,6 +14078,7 @@ function InternalMainApp() {
                               setShowMobileServerMenu(false);
                             }}
                             onRefresh={() => void refreshSharedEntries()}
+                            onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
                           />
                         )}
                       </>
@@ -10556,10 +14094,11 @@ function InternalMainApp() {
                   <DaemonRemoteDesktopControl
                     compact
                     offerLoginScreenSetup={false}
-                    ws={wsRef.current}
+                    ws={matchingWs}
                     serverId={selectedServerId}
                     serverName={selectedServerInfo?.name}
                     daemonOnline={daemonOnline}
+                    accountScope={accountScope}
                     onOpen={openRemoteDesktop}
                     canSetUp={!selectedShareTarget}
                   />
@@ -10652,8 +14191,10 @@ function InternalMainApp() {
                 supervisionMode: session.supervisionMode ?? null,
                 canControlAutomaticSupervision: canSharedActorControlSession(session.sharedState)
                   && canSessionRoleOwnAutomaticSupervision(session.role),
+                ...(nonDeveloperMode ? { openIntent: { surface: 'session' as const } } : {}),
               })}
               onCloneSession={(session) => setCloneSessionTarget(session)}
+              canCloneSession={(_session) => !selectedShareTarget || isSharedServerParticipant}
               onShareSession={selectedShareTarget ? undefined : openShareDialogForSession}
               renameRequest={renameRequest}
               onRenameHandled={() => setRenameRequest(null)}
@@ -10674,6 +14215,11 @@ function InternalMainApp() {
             {/* Desktop local preview shortcut — available even before a session is active */}
             {!isMobile && selectedServerId && !resolvedActiveSessionExists && (
               <div class="desktop-view-toggle">
+                <ServerLatencyIndicator
+                  connected={connected}
+                  latencyMs={latencyMs}
+                  className="desktop-server-latency"
+                />
                 <button
                   class="view-toggle"
                   title={trans('localWebPreview.title')}
@@ -10684,10 +14230,11 @@ function InternalMainApp() {
                 </button>
                 <DaemonRemoteDesktopControl
                   compact
-                  ws={wsRef.current}
+                  ws={matchingWs}
                   serverId={selectedServerId}
                   serverName={selectedServerInfo?.name}
                   daemonOnline={daemonOnline}
+                  accountScope={accountScope}
                   onOpen={openRemoteDesktop}
                   canSetUp={!selectedShareTarget}
                 />
@@ -10697,14 +14244,20 @@ function InternalMainApp() {
             {/* Desktop view mode toggle — mobile uses the one in mobile-server-bar */}
             {!isMobile && resolvedActiveSessionExists && (
               <div class="desktop-view-toggle">
+                <ServerLatencyIndicator
+                  connected={connected}
+                  latencyMs={latencyMs}
+                  className="desktop-server-latency"
+                />
                 {/* Left of the file-manager button, on purpose: remote-desktop
                     launch/enable is the first action in this row. */}
                 <DaemonRemoteDesktopControl
                   compact
-                  ws={wsRef.current}
+                  ws={matchingWs}
                   serverId={selectedServerId}
                   serverName={selectedServerInfo?.name}
                   daemonOnline={daemonOnline}
+                  accountScope={accountScope}
                   onOpen={openRemoteDesktop}
                   canSetUp={!selectedShareTarget}
                 />
@@ -10745,14 +14298,32 @@ function InternalMainApp() {
             <div class="supervision-task-console-workspace">
               <div class="supervision-task-console-primary">
               {/* Session panes: visible brain sessions stay mounted; worker sessions remain addressable but hidden from main windows. */}
-              {visibleMainSessions.map((s) => (
+              {visibleMainSessions.map((s) => {
+                const isMainSessionAuthorizedForPane = !selectedShareTarget
+                  || selectedShareTarget.kind === 'server'
+                  || (selectedShareTarget.kind === 'main' && selectedShareTarget.sessionName === s.name);
+                const paneSession: SessionInfo = isMainSessionAuthorizedForPane
+                  ? s
+                  : {
+                      ...s,
+                      sharedState: {
+                        targetKind: selectedShareTarget.kind,
+                        effectiveRole: 'viewer',
+                        status: s.sharedState?.status ?? 'active',
+                        scopeLabel: s.sharedState?.scopeLabel ?? null,
+                        activeDispatchId: null,
+                      },
+                    };
+                return (
               <ErrorBoundary key={`eb-${selectedServerId ?? ''}:${s.name}`}>
               <SessionPane
                 key={`${selectedServerId ?? ''}:${s.name}`}
                 serverId={selectedServerId ?? ''}
+                serverName={selectedServerInfo?.name}
+                onOpenRemoteDesktop={openRemoteDesktop}
                 onPendingQuestion={surfaceAskQuestionFromHistory}
-                onAskAnswer={(toolUseId, answer) => submitAskQuestionAnswer(s.name, toolUseId, answer)}
-                session={s}
+                onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(s.name, toolUseId, answer, eventId)}
+                session={paneSession}
                 canManageFileShares={canManageServerFileShares && !isShareScopedState(s.sharedState)}
                 sessions={quickDelegationSessions}
                 subSessions={subSessionsSlim}
@@ -10792,6 +14363,45 @@ function InternalMainApp() {
                     session.name === s.name ? { ...session, transportConfig } : session
                   )));
                 }}
+                getLatestSession={() => sessionsRef.current.find((session) => session.name === s.name) ?? s}
+                onSessionSwitchCommit={(sessionName, baseline, applied) => {
+                  pendingQuickSwitchCommitsRef.current.set(sessionName, { baseline, applied });
+                }}
+                onSessionSaved={(fields) => {
+                  const switchGuard = pendingQuickSwitchCommitsRef.current.get(s.name) ?? null;
+                  if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(s.name);
+                  setPendingDaemonModelSwitches((prev) => {
+                    if (!prev.has(s.name)) return prev;
+                    const next = new Map(prev);
+                    next.delete(s.name);
+                    return next;
+                  });
+                  setSessions((prev) => prev.map((session) => {
+                    if (session.name !== s.name) return session;
+                    if (switchGuard && isSessionSwitchSupersededBySync(session, switchGuard.baseline, switchGuard.applied)) {
+                      return session;
+                    }
+                    const updated = { ...session };
+                    if (fields.type !== undefined) {
+                      updated.agentType = fields.type;
+                      updated.runtimeType = getSessionRuntimeType(fields.type);
+                      if (fields.type !== session.agentType) delete updated.qwenModel;
+                    }
+                    if (switchGuard?.applied?.runtimeEpoch !== undefined) {
+                      updated.runtimeEpoch = switchGuard.applied.runtimeEpoch ?? undefined;
+                    }
+                    if (fields.ccPreset === null) delete updated.ccPreset;
+                    else if (fields.ccPreset !== undefined) updated.ccPreset = fields.ccPreset;
+                    if (fields.requestedModel === null) delete updated.requestedModel;
+                    else if (fields.requestedModel !== undefined) updated.requestedModel = fields.requestedModel;
+                    if (fields.activeModel === null) delete updated.activeModel;
+                    else if (fields.activeModel !== undefined) updated.activeModel = fields.activeModel;
+                    if (fields.modelDisplay === null) delete updated.modelDisplay;
+                    else if (fields.modelDisplay !== undefined) updated.modelDisplay = fields.modelDisplay;
+                    return updated;
+                  }));
+                }}
+                onOpenCcPresetManager={!selectedShareTarget && matchingWs ? openCcPresetManager : undefined}
                 onPreviewFile={(request) => handlePreviewFileRequest({ ...request, sourcePreviewLive: false })}
                 onOpenLocalWebPreview={openLocalWebPreviewFromChat}
                 onCloudDocClick={openCloudDocPreview}
@@ -10811,6 +14421,12 @@ function InternalMainApp() {
                   ? { quote: pendingTaskQuote!.quote, nonce: pendingTaskQuote!.nonce }
                   : null}
                 onPendingTaskQuoteConsumed={consumePendingTaskQuote}
+                pendingCollapseOverlay={matchesPendingTaskPanelCollapse(
+                  pendingTaskPanelCollapse,
+                  selectedServerId,
+                  s.name,
+                ) ? pendingTaskPanelCollapse : null}
+                onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
                 pendingSharedUpload={
                   pendingSharedUpload
                   && pendingSharedUpload.serverId === selectedServerId
@@ -10822,7 +14438,8 @@ function InternalMainApp() {
                 onVersionSensitiveAction={runVersionSensitiveAction}
               />
               </ErrorBoundary>
-              ))}
+                );
+              })}
 
               {!resolvedActiveSessionExists && !sessionsLoaded && (
               <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', flexDirection: 'column', gap: 12 }}>
@@ -10852,7 +14469,7 @@ function InternalMainApp() {
                   coordinatorSessionName={activeSessionInfo.name}
                 />
               )}
-              {showSupervisionTaskConsole && canViewTaskConsole && activeSessionInfo && (
+              {!nonDeveloperMode && showSupervisionTaskConsole && canViewTaskConsole && activeSessionInfo && (
                 <SupervisionTaskConsole
                   key={`${auth.userId}:${selectedServerId}:${activeSessionInfo.project}:${activeSessionInfo.name}`}
                   ws={wsRef.current}
@@ -10862,7 +14479,7 @@ function InternalMainApp() {
                   projectName={activeSessionInfo.project}
                   coordinatorSessionName={activeSessionInfo.name}
                   mobile={isMobile}
-                  readOnly={sharedAccessRole === 'viewer'}
+                  readOnly={mainSharedAccessRole === 'viewer'}
                   onClose={closeSupervisionTaskConsole}
                   onNavigateSession={(sessionName) => {
                     navigateToSession(sessionName);
@@ -10898,7 +14515,7 @@ function InternalMainApp() {
                   serverId={selectedServerId}
                   sessionName={activeSession ?? undefined}
                   scopeToSessionRoot={isTabShare}
-                  readOnly={sharedAccessRole === 'viewer'}
+                  readOnly={mainSharedAccessRole === 'viewer'}
                   canShare={canManageServerFileShares}
                   mode="file-multi"
                   layout="panel"
@@ -10955,7 +14572,7 @@ function InternalMainApp() {
               </FloatingPanel>
             )}
 
-            {appOpenSpecAutoDetailsOpen && (
+            {!nonDeveloperMode && appOpenSpecAutoDetailsOpen && (
               <OpenSpecAutoDeliverDetailsPanel
                 projection={appOpenSpecAutoProjection}
                 stopPending={appOpenSpecAutoDeliver.stopPending}
@@ -10969,7 +14586,7 @@ function InternalMainApp() {
             {/* Sub-session bar — hidden on desktop when sidebar is expanded (SessionTree shows sub-sessions there) */}
             {selectedServerId && (
               <SubSessionBar
-                subSessions={visibleSubSessions}
+                subSessions={mergedVisibleSubSessions}
                 daemonBadgeState={daemonBadgeState}
                 sharedSubSessionStates={managedSharedSubSessionStateById}
                 openIds={openSubIds}
@@ -11002,7 +14619,7 @@ function InternalMainApp() {
                 onToggleSubSessionPin={togglePinnedSubSession}
                 onNew={canCreateSubSession ? () => setShowSubDialog(true) : undefined}
                 onViewAutoDeliver={() => runVersionSensitiveAction(trans('openspec.auto.list_title'), () => { setDiscussionInitialId(null); setDiscussionInitialTab('auto'); setShowDiscussionsPage(true); })}
-                openSpecAutoProjection={appOpenSpecAutoRunbarVisible ? appOpenSpecAutoProjection : null}
+                openSpecAutoProjection={(nonDeveloperMode ? appOpenSpecAutoHasActiveRun : appOpenSpecAutoRunbarVisible) ? appOpenSpecAutoProjection : null}
                 openSpecAutoStopPending={appOpenSpecAutoDeliver.stopPending}
                 openSpecAutoCompact={appOpenSpecAutoRunbarCompact}
                 onOpenSpecAutoView={() => setAppOpenSpecAutoDetailsOpen(true)}
@@ -11011,9 +14628,14 @@ function InternalMainApp() {
                 onOpenSpecAutoHide={() => {
                   if (appOpenSpecAutoProjection) setAppOpenSpecAutoRunbarHiddenRunId(appOpenSpecAutoProjection.runId);
                 }}
+                nonDevActiveAutoDeliverRuns={nonDevActiveAutoDeliverList}
+                onStopAutoDeliverRun={stopMachineAutoDeliverRun}
                 onViewDiscussions={() => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(null); setDiscussionInitialTab('team'); setShowDiscussionsPage(true); })}
                 onViewDiscussion={(fileId) => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(fileId); setDiscussionInitialTab('team'); setShowDiscussionsPage(true); })}
                 discussions={visibleTeamDiscussions}
+                nonDevActiveDiscussions={nonDevActiveMachineDiscussions}
+                nonDevStoppingDiscussionIds={nonDevStoppingDiscussionIds}
+                nonDevFailedStopDiscussionIds={nonDevFailedStopDiscussionIds}
                 // Daemon-wide running count (NOT scoped to this
                 // session) so the View Discussions (📋) button shows
                 // a badge even when the user is viewing a session
@@ -11029,11 +14651,91 @@ function InternalMainApp() {
                       setDiscussions((prev) => prev.filter((d) => d.id !== id));
                       break;
                     case 'p2p-cancel':
+                      if (nonDeveloperModeRef.current) {
+                        const ws = wsRef.current;
+                        if (!ws || !ws.connected) {
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                          break;
+                        }
+                        const prevTimer = discussionStopTimersRef.current.get(id);
+                        if (prevTimer) clearTimeout(prevTimer);
+                        setNonDevStoppingDiscussionIds((prev) => new Set(prev).add(id));
+                        setNonDevFailedStopDiscussionIds((prev) => {
+                          if (!prev.has(id)) return prev;
+                          const next = new Set(prev);
+                          next.delete(id);
+                          return next;
+                        });
+                        const timer = setTimeout(() => {
+                          discussionStopTimersRef.current.delete(id);
+                          setNonDevStoppingDiscussionIds((prev) => {
+                            if (!prev.has(id)) return prev;
+                            const next = new Set(prev);
+                            next.delete(id);
+                            return next;
+                          });
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                        }, 15_000);
+                        discussionStopTimersRef.current.set(id, timer);
+                        try {
+                          ws.send({ type: P2P_WORKFLOW_MSG.CANCEL, runId: id.slice(4) });
+                        } catch {
+                          clearTimeout(timer);
+                          discussionStopTimersRef.current.delete(id);
+                          setNonDevStoppingDiscussionIds((prev) => {
+                            const next = new Set(prev);
+                            next.delete(id);
+                            return next;
+                          });
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                        }
+                        break;
+                      }
                       // P2P runs use p2p.cancel with the actual run ID (strip p2p_ prefix)
                       wsRef.current?.send({ type: P2P_WORKFLOW_MSG.CANCEL, runId: id.slice(4) });
                       setDiscussions((prev) => prev.filter((d) => d.id !== id));
                       break;
                     case 'daemon-stop':
+                      if (nonDeveloperModeRef.current) {
+                        const ws = wsRef.current;
+                        if (!ws || !ws.connected) {
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                          break;
+                        }
+                        const prevTimer = discussionStopTimersRef.current.get(id);
+                        if (prevTimer) clearTimeout(prevTimer);
+                        setNonDevStoppingDiscussionIds((prev) => new Set(prev).add(id));
+                        setNonDevFailedStopDiscussionIds((prev) => {
+                          if (!prev.has(id)) return prev;
+                          const next = new Set(prev);
+                          next.delete(id);
+                          return next;
+                        });
+                        const timer = setTimeout(() => {
+                          discussionStopTimersRef.current.delete(id);
+                          setNonDevStoppingDiscussionIds((prev) => {
+                            if (!prev.has(id)) return prev;
+                            const next = new Set(prev);
+                            next.delete(id);
+                            return next;
+                          });
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                        }, 15_000);
+                        discussionStopTimersRef.current.set(id, timer);
+                        try {
+                          ws.discussionStop(id);
+                        } catch {
+                          clearTimeout(timer);
+                          discussionStopTimersRef.current.delete(id);
+                          setNonDevStoppingDiscussionIds((prev) => {
+                            const next = new Set(prev);
+                            next.delete(id);
+                            return next;
+                          });
+                          setNonDevFailedStopDiscussionIds((prev) => new Set(prev).add(id));
+                        }
+                        break;
+                      }
                       wsRef.current?.discussionStop(id);
                       break;
                   }
@@ -11102,6 +14804,15 @@ function InternalMainApp() {
                     title={trans('admin.title')}
                   >🛡</button>
                 )}
+                {canAccessEnterpriseConsole && (
+                  <button
+                    type="button"
+                    class="mobile-sidebar-hdr-btn"
+                    data-testid="mobile-enterprise-console-btn"
+                    onClick={() => { setShowEnterpriseConsole(true); closeSidebar(); }}
+                    title={enterprisePanelTitle}
+                  >ENT</button>
+                )}
                 {selectedServerId && (
                   <button
                     class="mobile-sidebar-hdr-btn"
@@ -11111,7 +14822,20 @@ function InternalMainApp() {
                       closeSidebar();
                     }}
                     title={trans('sharedContext.management.title')}
-                  >CTX</button>
+                  >MEM</button>
+                )}
+                {selectedServerId && !selectedShareTarget && matchingWs && (
+                  <button
+                    type="button"
+                    class="mobile-sidebar-hdr-btn"
+                    data-testid="mobile-cc-presets-btn"
+                    onClick={() => {
+                      openCcPresetManager();
+                      closeSidebar();
+                    }}
+                    title={trans('ccPreset.managerTitle')}
+                    aria-label={trans('ccPreset.managerTitle')}
+                  >BYOK</button>
                 )}
                 {(unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && (
                   <button
@@ -11136,63 +14860,19 @@ function InternalMainApp() {
               {/* Server switcher — collapsible via sidebar toggle */}
               {(unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && !mobileHideServerBar && (
                 <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b' }}>
-                  {unifiedServers.map((s) => {
-                    const presence = getServerPresence(s);
-                    const online = presence === 'online';
-                    const presenceColor = online ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
-                    const presenceSymbol = online ? '●' : presence === 'offline' ? '○' : '◌';
-                    const presenceLabel = online
-                      ? trans('server.online', { defaultValue: 'Online' })
-                      : presence === 'offline'
-                        ? trans('server.offline', { defaultValue: 'Offline' })
-                        : trans('server.status_unknown', { defaultValue: 'Status unknown' });
-                    return (
-                      <button
-                        key={s.id}
-                        class={`server-item${s.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
-                        onClick={() => { handleUnifiedServerSelect(s); closeSidebar(); }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          closeSidebar();
-                          openUnifiedServerContextMenu(s, e.clientX, e.clientY);
-                        }}
-                      >
-                        <span
-                          class={`server-item-dot server-item-dot-${presence}`}
-                          style={{ color: presenceColor }}
-                          title={presenceLabel}
-                          aria-label={presenceLabel}
-                        >
-                          {presenceSymbol}
-                        </span>
-                        {pinnedServerIds.has(s.id) && (
-                          <span
-                            class="server-item-pin"
-                            aria-label={trans('session.pinned', { defaultValue: 'Pinned' })}
-                            title={trans('session.pinned', { defaultValue: 'Pinned' })}
-                          >
-                            📌
-                          </span>
-                        )}
-                        <span class="server-item-name">{s.name}</span>
-                        {!s.isSharedIn && (
-                          <PushStatusBadge enabled={effectivePushEnabledServerIdSet.has(s.id)} variant="inline" />
-                        )}
-                        {s.isSharedIn ? (
-                          <SharedStateIndicator variant="shared-in" iconOnly />
-                        ) : (
-                          <SharedStateIndicator state={managedSharedServerStateById.get(s.id) ?? null} iconOnly variant="shared-out" />
-                        )}
-                      </button>
-                    );
-                  })}
+                  {unfoldedServers.map(renderMobileSidebarServer)}
+                  {renderMobileFoldedServerToggle()}
+                  {mobileFoldedOpen && foldedServers.map(renderMobileSidebarServer)}
                   <SharedEntriesPanel
                     entries={restrictedSharedEntries}
+                    groupServers={groupParticipantServers}
+                    activeServerId={hasActiveServerPrivatePolicy ? selectedServerId : null}
                     loading={sharedEntriesLoading}
                     error={sharedEntriesError}
                     openingEntryId={openingSharedEntryId}
                     onOpen={(entry) => void handleOpenSharedEntry(entry)}
                     onRefresh={() => void refreshSharedEntries()}
+                    onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
                   />
                 </div>
               )}
@@ -11200,8 +14880,9 @@ function InternalMainApp() {
               {selectedServerId && !mobileHideTabBar && <SessionTree
                 serverId={selectedServerId}
                 sessions={visibleMainSessions}
-                subSessions={subSessions}
-                sharedSubSessionStates={managedSharedSubSessionStateById}
+                subSessions={mergedSubSessions}
+                directSharedSubSessions={directSharedSubSessions}
+                sharedSubSessionStates={managedSharedSubSessionNavStateById}
                 activeSession={activeSession}
                 unreadCounts={unreadCounts}
                 idleFlashTokens={idleFlashTokens}
@@ -11220,7 +14901,7 @@ function InternalMainApp() {
                 onResizeHeight={saveSessionTreeHeight}
               />}
               {/* P2P ring progress */}
-              {selectedServerId && discussions.filter((d) => d.state === 'running' || d.state === 'setup').filter((d) => d.id.startsWith('p2p_')).map((d) => (
+              {!nonDeveloperMode && selectedServerId && discussions.filter((d) => d.state === 'running' || d.state === 'setup').filter((d) => d.id.startsWith('p2p_')).map((d) => (
                 <P2pRingProgress
                   key={d.id}
                   completedRounds={Math.max(0, d.currentRound - 1)}
@@ -11285,6 +14966,20 @@ function InternalMainApp() {
                   >⌚</button>
                 </div>
               )}
+              <div style={{ marginBottom: 8 }}>
+                <AccountSwitcher
+                  compact
+                  accounts={savedAccounts}
+                  activeUserId={auth?.userId ?? null}
+                  maxAccounts={maxSavedAccounts}
+                  switchingUserId={switchingUserId}
+                  error={accountSwitchError}
+                  onSwitchAccount={handleSwitchAccount}
+                  onAddAccount={handleAddAccount}
+                  onSignOutAccount={handleSignOutAccount}
+                  onSignOutAll={handleSignOutAll}
+                />
+              </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                 <LanguageSwitcher /><VoiceLanguageSwitcher /><R2RelayToggle />
                 <span style={{ fontSize: 10, color: '#475569' }}>
@@ -11296,7 +14991,7 @@ function InternalMainApp() {
         </div>
       )}
 
-      {showDiscussionsPage && selectedServerId && (
+      {!nonDeveloperMode && showDiscussionsPage && selectedServerId && (
         <FloatingPanel
           id="discussions"
           title={trans('p2p.discussions.title')}
@@ -11340,7 +15035,7 @@ function InternalMainApp() {
         </FloatingPanel>
       )}
 
-      {showRepoPage && wsRef.current && repoPanelProjectDir && (
+      {!nonDeveloperMode && showRepoPage && wsRef.current && repoPanelProjectDir && (
         <FloatingPanel
           id="repo"
           title="Repository"
@@ -11357,7 +15052,7 @@ function InternalMainApp() {
           )}
           onFocus={() => bringDesktopWindowToFront(repoPanelDesktopWindowId)}
         >
-          <RepoPage key={`${selectedServerId ?? ''}:${isTabShare ? (repoPanelSessionId ?? '') : ''}:${repoPanelProjectDir}`} ws={wsRef.current} sessionId={repoPanelSessionId} projectDir={repoPanelProjectDir} serverId={selectedServerId} callbackTargets={buildRepoCallbackTargetOptions(repoPanelProjectDir, sessions, subSessions)} scopeToSessionRoot={isTabShare} readOnly={sharedAccessRole === 'viewer'} initialTab={repoPanelTarget?.initialTab} initialTabToken={repoPanelTarget?.initialTabToken} onBack={() => setShowRepoPage(false)} onCiEvent={(run) => {
+          <RepoPage key={`${selectedServerId ?? ''}:${isTabShare ? (repoPanelSessionId ?? '') : ''}:${repoPanelProjectDir}`} ws={wsRef.current} sessionId={repoPanelSessionId} projectDir={repoPanelProjectDir} serverId={selectedServerId} callbackTargets={buildRepoCallbackTargetOptions(repoPanelProjectDir, sessions, subSessions)} scopeToSessionRoot={isTabShare} readOnly={mainSharedAccessRole === 'viewer'} initialTab={repoPanelTarget?.initialTab} initialTabToken={repoPanelTarget?.initialTabToken} onBack={() => setShowRepoPage(false)} onCiEvent={(run) => {
             const id = Date.now();
             const icon = run.status === 'success' ? '✅' : '❌';
             const failurePath = [run.failedJobName, run.failedStepName].filter(Boolean).join(' → ');
@@ -11407,7 +15102,7 @@ function InternalMainApp() {
             serverId={selectedServerId ?? undefined}
             sessionName={previewFileRequest.sessionName ?? activeSession ?? undefined}
             scopeToSessionRoot={isTabShare}
-            readOnly={sharedAccessRole === 'viewer'}
+            readOnly={mainSharedAccessRole === 'viewer'}
             canShare={canManageServerFileShares}
             mode="file-single"
             layout="panel"
@@ -11449,13 +15144,53 @@ function InternalMainApp() {
             hasPassword={userHasPassword}
             isAdmin={isAdmin}
             serverUrl={auth?.baseUrl ?? nativeServerUrl}
+            activeProjectName={activeSessionProject}
+            activeProjectKey={activeVoiceHotwordProjectKey}
+            serverNamesById={voiceHotwordServerNamesById}
+            focusTarget={settingsFocusTarget}
             shortcutOverrides={shortcutOverrides}
             onChangeShortcutOverrides={setShortcutOverrides}
-            onBack={() => setShowSettingsPage(false)}
+            onBack={() => {
+              setShowSettingsPage(false);
+              setSettingsFocusTarget(null);
+            }}
             onDisplayNameChanged={(name) => setUserDisplayName(name)}
             onUserAuthUpdated={(next) => {
               setUsername(next.username);
               setUserHasPassword(next.hasPassword);
+            }}
+            accounts={savedAccounts}
+            activeUserId={auth?.userId ?? null}
+            maxAccounts={maxSavedAccounts}
+            switchingUserId={switchingUserId}
+            accountSwitchError={accountSwitchError}
+            onSwitchAccount={handleSwitchAccount}
+            onAddAccount={handleAddAccount}
+            onSignOutAccount={handleSignOutAccount}
+            onSignOutAll={handleSignOutAll}
+          />
+        </div>
+      )}
+
+      {addAccountMode && (
+        <div
+          data-testid="add-account-overlay"
+          style={{
+            position: 'fixed', inset: 0, zIndex: 10000,
+            width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))',
+            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
+          }}
+        >
+          <LoginPage
+            serverUrl={auth.baseUrl || nativeServerUrl}
+            beginAuthAttempt={beginAuthAttempt}
+            onLoginSuccess={handleAppLoginSuccess}
+            onCommitNativeLogin={handleCommitNativeLogin}
+            onBeforeWebComplete={prepareWebAddAccountReload}
+            addAccountMode
+            onCancelAddAccount={() => {
+              authMutationGenerationRef.current += 1;
+              setAddAccountMode(false);
             }}
           />
         </div>
@@ -11498,9 +15233,10 @@ function InternalMainApp() {
               activeSession={activeSession}
               sharedSessionName={canonicalSharedSessionName}
               sharedScope={Boolean(selectedShareTarget)}
-              readOnly={sharedAccessRole === 'viewer'}
+              readOnly={mainSharedAccessRole === 'viewer'}
               onNavigateSession={(sessionName, quote) => {
                 setShowCronManager(false);
+    setShowCcPresetManager(false);
                 window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { session: sessionName, quote } }));
               }}
               onBack={() => setShowCronManager(false)}
@@ -11546,24 +15282,31 @@ function InternalMainApp() {
           />
         </FloatingPanel>
       )}
-      {showControlledNodes && !mobileRemoteSurfaceActive && (
+      {showControlledNodes && (!mobileRemoteSurfaceActive || (showEnterpriseConsole && canAccessEnterpriseConsole)) && (
         <FloatingPanel
           id="controlled-nodes"
           title={trans('controlled_nodes.title')}
-          onClose={() => setShowControlledNodes(false)}
+          onClose={closeControlledNodes}
           defaultW={860}
           defaultH={680}
-          zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100)}
+          zIndex={
+            showEnterpriseConsole && canAccessEnterpriseConsole
+              ? Math.max(getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100), 10050)
+              : getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100)
+          }
           onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.controlledNodes)}
           className="controlled-nodes-floating-panel"
         >
           <ControlledNodesPanel
+            isAdmin={isAdmin}
             onOpenRemoteDesktop={openRemoteDesktop}
             onOpenRemoteDesktopWall={openRemoteDesktopWall}
             onConnectById={openRemoteDesktopById}
             projectKey={activeSessionInfo?.contextNamespace?.projectId || activeSessionInfo?.project}
-            initialNodeId={aideskManagementNodeId ?? undefined}
-            initialAction={aideskManagementAction}
+            initialNodeId={controlledNodesDeepLink?.nodeId}
+            initialAction={controlledNodesDeepLink?.action}
+            initialTab={controlledNodesInitialTab}
+            initialTabNonce={controlledNodesTabNonce}
             remoteDesktopManager={remoteDesktopConnectionManager}
           />
         </FloatingPanel>
@@ -11586,6 +15329,7 @@ function InternalMainApp() {
           } : undefined}
           openNewWindowTooltip={trans('cloud_docs.open_new_window', 'Open in new window')}
           enableMaximize
+          maximizeFullViewport
           isMaximized={desktopCloudDocsMaximized}
           onToggleMaximized={() => setDesktopCloudDocsMaximized((current) => !current)}
           getMaximizeBounds={getDesktopMaximizeBounds}
@@ -11732,6 +15476,23 @@ function InternalMainApp() {
         </div>
       )}
 
+      {showEnterpriseConsole && canAccessEnterpriseConsole && currentUserMe && EnterpriseConsoleComponent && (
+        <div
+          data-testid="enterprise-console-overlay"
+          style={{
+            position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
+            width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
+            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+          }}
+        >
+          <EnterpriseConsoleComponent
+            onBack={() => setShowEnterpriseConsole(false)}
+            me={currentUserMe}
+            onOpenControlledNodes={openControlledNodesWithOptions}
+          />
+        </div>
+      )}
+
       {showTaskMode && (
         <div
           class="global-task-mode-overlay"
@@ -11833,8 +15594,19 @@ function InternalMainApp() {
       {shareDialogTarget && (
         <ShareSessionDialog
           target={shareDialogTarget}
+          fixedTarget={shareDialogTarget.fixedTarget}
+          existingServerShares={
+            managedSharesState.serverId === shareDialogTarget.serverId
+              ? managedSharesState.shares
+              : []
+          }
+          existingServerSharesLoaded={
+            managedSharesState.serverId === shareDialogTarget.serverId && managedSharesState.loaded
+          }
           onClose={() => setShareDialogTarget(null)}
-          onSharesChanged={() => void refreshManagedShares()}
+          onSharesChanged={() => {
+            if (shareDialogTarget.serverId === selectedServerIdRef.current) void refreshManagedShares();
+          }}
         />
       )}
 
@@ -11854,6 +15626,7 @@ function InternalMainApp() {
               ws={wsRef.current}
               connected={connected}
               daemonOnline={daemonOnline}
+              accountScope={accountScope}
               onOpenRemoteDesktop={openRemoteDesktop}
               remoteDesktopCanSetUp={!selectedShareTarget}
               canManageFileShares={canManageServerFileShares}
@@ -11877,7 +15650,7 @@ function InternalMainApp() {
                 });
               } : undefined}
               onPendingQuestion={surfaceAskQuestionFromHistory}
-              onAskAnswer={(toolUseId, answer) => submitAskQuestionAnswer(sub.sessionName, toolUseId, answer)}
+              onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(sub.sessionName, toolUseId, answer, eventId)}
               onViewModeChange={handleSubSessionViewModeChange}
               idleFlashToken={idleFlashTokens.get(sub.sessionName) ?? 0}
               onDiff={registerDiffApplyer}
@@ -11904,6 +15677,34 @@ function InternalMainApp() {
               onShareSession={selectedShareTarget ? undefined : openShareDialogForSession}
               onViewRepo={() => openRepoPage({ sessionId: sub.sessionName, projectDir: sub.cwd, initialTab: 'branches', parentSubId: sub.id })}
               onTransportConfigSaved={(transportConfig) => updateSubLocal(sub.id, { transportConfig })}
+              getLatestSession={() => getSubSessionSnapshotById(sub.id) ?? sub}
+              onSessionSwitchCommit={(sessionName, baseline, applied) => {
+                pendingQuickSwitchCommitsRef.current.set(sessionName, { baseline, applied });
+              }}
+              onSessionSaved={(fields) => {
+                const switchGuard = pendingQuickSwitchCommitsRef.current.get(sub.sessionName) ?? null;
+                if (switchGuard) pendingQuickSwitchCommitsRef.current.delete(sub.sessionName);
+                setPendingDaemonModelSwitches((prev) => {
+                  if (!prev.has(sub.sessionName)) return prev;
+                  const next = new Map(prev);
+                  next.delete(sub.sessionName);
+                  return next;
+                });
+                updateSubLocal(
+                  sub.id,
+                  {
+                    type: fields.type !== undefined ? fields.type : undefined,
+                    runtimeType: fields.type !== undefined ? getSessionRuntimeType(fields.type) : undefined,
+                    ...(switchGuard?.applied?.runtimeEpoch !== undefined ? { runtimeEpoch: switchGuard.applied.runtimeEpoch } : {}),
+                    ccPresetId: fields.ccPreset !== undefined ? fields.ccPreset : undefined,
+                    requestedModel: fields.requestedModel,
+                    activeModel: fields.activeModel,
+                    modelDisplay: fields.modelDisplay,
+                  },
+                  switchGuard,
+                );
+              }}
+              onOpenCcPresetManager={!selectedShareTarget && matchingWs ? openCcPresetManager : undefined}
               onLiveSessionStateChange={(liveState) => updateSubLocal(sub.id, {
                 state: liveState,
                 ...(liveState === 'idle'
@@ -11962,6 +15763,12 @@ function InternalMainApp() {
                 ? { quote: pendingTaskQuote!.quote, nonce: pendingTaskQuote!.nonce }
                 : null}
               onPendingTaskQuoteConsumed={consumePendingTaskQuote}
+              pendingCollapseOverlay={matchesPendingTaskPanelCollapse(
+                pendingTaskPanelCollapse,
+                selectedServerId,
+                sub.sessionName,
+              ) ? pendingTaskPanelCollapse : null}
+              onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
               onVersionSensitiveAction={runVersionSensitiveAction}
             />
           </div>
@@ -11982,22 +15789,34 @@ function InternalMainApp() {
         />
       )}
 
-      {pendingQuestion && wsRef.current && (() => {
-        const source = resolveAskQuestionSource(pendingQuestion.sessionName, sessions, subSessions);
+      {pendingQuestions.length > 0 && wsRef.current && (() => {
+        const deckItems: AskQuestionDeckItem[] = pendingQuestions.map((pq) => {
+          const source = resolveAskQuestionSource(pq.sessionName, sessions, subSessions);
+          return {
+            pending: pq,
+            sourceLabel: source.label,
+            sourceParentLabel: source.parentLabel,
+            sourceKind: source.kind,
+            onJumpToSession: () => jumpToAskQuestionSession(pq.sessionName),
+            onSubmit: (answer) => {
+              submitAskQuestionAnswer(pq.sessionName, pq.toolUseId, answer, pq.eventId);
+            },
+            onDismiss: () => {
+              dismissPendingQuestionCard(pq.sessionName, pq.toolUseId, pq.eventId);
+            },
+          };
+        });
+        const first = deckItems[0]!;
         return (
           <AskQuestionDialog
-            pending={pendingQuestion}
-            sourceLabel={source.label}
-            sourceParentLabel={source.parentLabel}
-            sourceKind={source.kind}
-            onJumpToSession={() => jumpToAskQuestionSession(pendingQuestion.sessionName)}
-            onSubmit={(answer) => {
-              submitAskQuestionAnswer(pendingQuestion.sessionName, pendingQuestion.toolUseId, answer);
-            }}
-            onDismiss={() => {
-              dismissedQuestionsRef.current.add(pendingQuestion.toolUseId);
-              setPendingQuestion(null);
-            }}
+            pending={first.pending}
+            sourceLabel={first.sourceLabel}
+            sourceParentLabel={first.sourceParentLabel}
+            sourceKind={first.sourceKind}
+            onJumpToSession={first.onJumpToSession}
+            onSubmit={first.onSubmit}
+            onDismiss={first.onDismiss}
+            pendingItems={deckItems}
           />
         );
       })()}
@@ -12013,13 +15832,15 @@ function InternalMainApp() {
         />
       )}
 
-      {serverCtxMenu && (() => {
+      {serverCtxMenu?.server && (() => {
         const isOwned = ownedServerIdsRef.current.has(serverCtxMenu.server.id);
         return (
           <ServerContextMenu
             x={serverCtxMenu.x}
             y={serverCtxMenu.y}
             pinned={pinnedServerIds.has(serverCtxMenu.server.id)}
+            folded={foldedServerIds.has(serverCtxMenu.server.id)}
+            onToggleFold={() => toggleServerFolded(serverCtxMenu.server.id)}
             pushMuted={!effectivePushEnabledServerIdSet.has(serverCtxMenu.server.id)}
             onTogglePin={() => toggleServerPinned(serverCtxMenu.server.id)}
             onTogglePushMute={
@@ -12027,7 +15848,8 @@ function InternalMainApp() {
                 ? () => void handleToggleServerPushMute(serverCtxMenu.server.id)
                 : undefined
             }
-            onRename={isOwned ? () => handleRenameServer(serverCtxMenu.server) : undefined}
+            onRename={isOwned ? () => setRenameServerTarget(serverCtxMenu.server) : undefined}
+            onShare={isOwned ? () => openShareDialogForServer(serverCtxMenu.server) : undefined}
             onUpgrade={isOwned ? () => handleUpgradeDaemon(serverCtxMenu.server) : undefined}
             onUpgradeAll={isOwned && servers.length > 1 ? handleUpgradeAll : undefined}
             onDelete={isOwned ? () => setDeleteTarget(serverCtxMenu.server) : undefined}
@@ -12047,11 +15869,28 @@ function InternalMainApp() {
         />
       )}
 
+      {renameServerTarget && (
+        <RenameServerDialog
+          key={renameServerTarget.id}
+          serverName={renameServerTarget.name}
+          onConfirm={(name) => confirmRenameServer(renameServerTarget, name)}
+          onCancel={() => setRenameServerTarget(null)}
+        />
+      )}
+
       {deleteTarget && (
         <DeleteServerDialog
           serverName={deleteTarget.name}
           onConfirm={() => handleDeleteServer(deleteTarget)}
           onCancel={() => setDeleteTarget(null)}
+        />
+      )}
+
+      {showCcPresetManager && selectedServerId && !selectedShareTarget && matchingWs && (
+        <CcPresetManagerDialog
+          ws={matchingWs}
+          onClose={() => setShowCcPresetManager(false)}
+          onToast={showSuccessToast}
         />
       )}
 
@@ -12143,6 +15982,9 @@ function InternalMainApp() {
               updateSubLocal(settingsTarget.subId, {
                 type: fields.type !== undefined ? fields.type : undefined,
                 runtimeType: fields.type !== undefined ? getSessionRuntimeType(fields.type) : undefined,
+                ...(fields.type !== undefined && !isPresetCompatibleCrossSdkSwitch(settingsTarget.type, fields.type)
+                  ? { ccPresetId: null }
+                  : {}),
                 label: fields.label !== undefined ? (fields.label ?? null) : undefined,
                 description: fields.description !== undefined ? (fields.description ?? null) : undefined,
                 cwd: fields.cwd !== undefined ? (fields.cwd ?? null) : undefined,
@@ -12160,6 +16002,7 @@ function InternalMainApp() {
                   updated.agentType = fields.type;
                   updated.runtimeType = getSessionRuntimeType(fields.type);
                   if (fields.type !== s.agentType) delete updated.qwenModel;
+                  if (!isPresetCompatibleCrossSdkSwitch(s.agentType, fields.type)) delete updated.ccPreset;
                 }
                 if (fields.label !== undefined) updated.label = fields.label ?? null;
                 if (fields.description !== undefined) updated.description = fields.description ?? null;
@@ -12352,7 +16195,7 @@ function InternalMainApp() {
             : null;
         const mobileSwipeTargetInputRef = {
           current: {
-            servers: unifiedServers,
+            servers: unfoldedServers,
             currentServerId: sharedOpenIntentRef.current?.serverId ?? selectedServerId,
             hasActiveShareTarget: selectedShareTarget !== null,
             tabs: orderedVisibleMainSessions,
@@ -12435,6 +16278,7 @@ function InternalMainApp() {
         </div>
       )}
     </div>
+    </AskQuestionDismissContext.Provider>
     </NodeGroupsNavContext.Provider>
   );
 }

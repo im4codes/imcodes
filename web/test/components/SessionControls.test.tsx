@@ -13,8 +13,10 @@ import { DIRECT_FILE_TRANSFER_ERROR } from '../../../shared/direct-file-transfer
 import { HERMES_AGENT_PROVIDER_ID } from '../../../shared/hermes-agent.js';
 import { AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
 import { readFileSync } from 'node:fs';
+import * as haptics from '../../src/util/haptics.js';
 import { resolve } from 'node:path';
 import { SUPPORTED_LOCALES } from '../../src/i18n/locales/index.js';
+import { applyUiScale } from '../../src/ui-scale.js';
 
 const DEFAULT_INNER_WIDTH = 1280;
 const { mockI18n, directFileTransferMocks, voiceOverlayMock } = vi.hoisted(() => ({
@@ -30,6 +32,10 @@ const { mockI18n, directFileTransferMocks, voiceOverlayMock } = vi.hoisted(() =>
     notepad: { instruction: 'Summarize it', transcript: '', onAccepted: (() => {}) as () => void },
     result: null as Promise<'accepted' | 'pending' | 'rejected'> | null,
     inputAvailable: true,
+    onResult: null as null | ((text: string, isFinal: boolean) => void),
+    onListeningChange: null as null | ((listening: boolean) => void),
+    startListening: null as null | ReturnType<typeof vi.fn>,
+    stopListening: null as null | ReturnType<typeof vi.fn>,
   },
 }));
 
@@ -263,6 +269,31 @@ vi.mock('../../src/components/VoiceOverlay.js', () => ({
 
 vi.mock('../../src/components/VoiceInput.js', () => ({
   isAvailable: () => voiceOverlayMock.inputAvailable,
+  startListening: (...args: [
+    (text: string, isFinal: boolean) => void,
+    ((listening: boolean) => void)?,
+    ((error: string) => void)?,
+    unknown?,
+  ]) => {
+    voiceOverlayMock.onResult = args[0];
+    voiceOverlayMock.onListeningChange = args[1] ?? null;
+    if (voiceOverlayMock.startListening) {
+      return voiceOverlayMock.startListening(...args);
+    }
+    args[1]?.(true);
+    return Promise.resolve(true);
+  },
+  stopListening: (options?: { abort?: boolean }) => {
+    if (voiceOverlayMock.stopListening) {
+      return voiceOverlayMock.stopListening(options);
+    }
+    voiceOverlayMock.onListeningChange?.(false);
+    return Promise.resolve();
+  },
+  onAudioLevel: vi.fn(),
+  onModelLoading: vi.fn(),
+  primeVoiceGesture: vi.fn(() => true),
+  cancelVoiceGesturePrime: vi.fn(),
 }));
 
 vi.mock('../../src/components/AtPicker.js', () => ({
@@ -388,6 +419,7 @@ import {
   SessionControls,
   isCaretAtComposerLineBoundary,
   readComposerElementText,
+  resetPendingUploadRecoveryForTests,
 } from '../../src/components/SessionControls.js';
 import { DirectFileTransferFailure } from '../../src/direct-file-transfer.js';
 import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
@@ -600,11 +632,11 @@ async function openVoiceComboConfirmation(ws: ReturnType<typeof makeWs>, session
   await flushAsync();
   await waitFor(() => expect(screen.getByTestId('attachment-tag-1').textContent).toBe('#1'));
 
+  fireEvent.click(screen.getByTitle('voice_input'));
   const input = screen.getByRole('textbox') as HTMLDivElement;
   input.textContent = '@';
   fireEvent.input(input);
   fireEvent.click(screen.getByText('mock-select-all-combo'));
-  fireEvent.click(screen.getByTitle('voice_input'));
   const voiceSend = screen.getByText('voice-overlay-send');
   fireEvent.click(voiceSend);
 
@@ -623,6 +655,17 @@ afterEach(() => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    voiceOverlayMock.onResult = null;
+    voiceOverlayMock.onListeningChange = null;
+    voiceOverlayMock.startListening = vi.fn(async (onResult, onListeningChange) => {
+      voiceOverlayMock.onResult = onResult;
+      voiceOverlayMock.onListeningChange = onListeningChange ?? null;
+      onListeningChange?.(true);
+      return true;
+    });
+    voiceOverlayMock.stopListening = vi.fn(async () => {
+      voiceOverlayMock.onListeningChange?.(false);
+    });
     mockI18n.language = undefined;
     mockI18n.resolvedLanguage = undefined;
     deleteAttachmentMock.mockResolvedValue(undefined);
@@ -1284,13 +1327,410 @@ afterEach(() => {
     expect(screen.queryByText('Current mode: Queue')).toBeNull();
   });
 
-  it('hides the embedded voice button after typing on mobile', () => {
+  it('transforms the embedded voice button into a compact inline dictation toggle after typing on mobile and inserts at any cursor position across stop/restart', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     render(<SessionControls ws={makeWs() as any} activeSession={makeSession()} quickData={makeQuickData() as any} />);
     const input = screen.getByRole('textbox') as HTMLDivElement;
-    input.textContent = 'hello';
+
+    // Empty mobile composer keeps normal embedded mic (opens VoiceOverlay)
+    const initialMic = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
+    expect(initialMic).toBeTruthy();
+    expect(initialMic.classList.contains('btn-voice-embedded-compact')).toBe(false);
+
+    // After typing, transforms into compact inline mic inside composer
+    input.focus();
+    input.textContent = 'hello world';
+    const textNode = input.firstChild as Text;
+    const sel = window.getSelection()!;
+    const range = document.createRange();
+    range.setStart(textNode, 5);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
     fireEvent.input(input);
-    expect(document.querySelector('.btn-voice-embedded')).toBeNull();
+
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).toBeTruthy();
+    expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+    expect(compactMic.getAttribute('aria-pressed')).toBe('false');
+
+    // Touch pointerDown + synthetic trailing click deduplicates cleanly and starts inline dictation (no VoiceOverlay)
+    fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
+    fireEvent.click(compactMic);
+    expect(screen.queryByText('voice-overlay-send')).toBeNull();
+    expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(true);
+    expect(compactMic.getAttribute('aria-pressed')).toBe('true');
+
+    voiceOverlayMock.onResult?.('there', false);
+    expect(input.textContent).toBe('hello there world');
+
+    // Stop via compact mic: preserves text and places caret after inserted dictation
+    fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
+    fireEvent.click(compactMic);
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(false);
+    expect(input.textContent).toBe('hello there world');
+    expect(window.getSelection()?.getRangeAt(0).startOffset).toBe(11);
+
+    // Move caret to start (offset 0) and restart inline dictation
+    const updatedNode = input.firstChild as Text;
+    const startRange = document.createRange();
+    startRange.setStart(updatedNode, 0);
+    startRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(startRange);
+    fireEvent(document, new Event('selectionchange'));
+
+    fireEvent.click(compactMic);
+    expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(2);
+    voiceOverlayMock.onResult?.('Hi,', true);
+    expect(input.textContent).toBe('Hi,hello there world');
+
+    // Stop again keeping full text and updated caret
+    fireEvent.click(compactMic);
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledTimes(2);
+    expect(input.textContent).toBe('Hi,hello there world');
+    expect(window.getSelection()?.getRangeAt(0).startOffset).toBe(3);
+
+    // Even if the composer blurs before tapping compact mic, the saved middle caret is still honored
+    const afterStartNode = input.firstChild as Text;
+    const savedMidRange = document.createRange();
+    savedMidRange.setStart(afterStartNode, 8);
+    savedMidRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(savedMidRange);
+    fireEvent(document, new Event('selectionchange'));
+    sel.removeAllRanges();
+    input.blur();
+    fireEvent.blur(input);
+
+    fireEvent.click(compactMic);
+    voiceOverlayMock.onResult?.('X', true);
+    expect(input.textContent).toBe('Hi,hello X there world');
+    fireEvent.click(compactMic);
+  });
+
+  it('replaces desktop external mic with compact embedded inline mic once text is typed, stays visible while active if cleared, and restores external mic when cleared & stopped', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const { container } = render(
+      <SessionControls ws={makeWs() as any} serverId="srv-desktop" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    // Empty desktop normal web shows external desktop mic (opens VoiceOverlay)
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeTruthy();
+    expect(container.querySelector('.btn-voice-embedded')).toBeNull();
+
+    // Typing swaps external desktop mic -> compact embedded inline mic inside .controls-composer
+    input.focus();
+    input.textContent = 'hello';
+    const sel = window.getSelection()!;
+    const r = document.createRange();
+    r.setStart(input.firstChild as Text, 5);
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    fireEvent.input(input);
+
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeNull();
+    const compactMic = container.querySelector('.controls-composer .btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).toBeTruthy();
+    expect(input.classList.contains('controls-input-with-trailing-1')).toBe(true);
+
+    // Clicking compact mic starts inline dictation at cursor without opening VoiceOverlay
+    fireEvent.click(compactMic);
+    expect(screen.queryByText('voice-overlay-send')).toBeNull();
+    expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+    expect(compactMic.getAttribute('aria-pressed')).toBe('true');
+
+    // Even if partial is empty so text hasn't updated yet, compact mic remains rendered while inlineVoiceActive is true
+    voiceOverlayMock.onResult?.('', true);
+    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+
+    // Append spoken phrase, stop, then clear text manually while still focused -> compact mic remains until blurred
+    voiceOverlayMock.onResult?.('world', false);
+    expect(input.textContent).toBe('hello world');
+    fireEvent.click(compactMic);
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
+    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')?.getAttribute('aria-pressed')).toBe('false');
+
+    input.textContent = '';
+    fireEvent.input(input);
+    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+
+    act(() => input.blur());
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeTruthy();
+    expect(container.querySelector('.btn-voice-embedded')).toBeNull();
+  });
+
+  it('switches mobile empty composer mic to compact inline mode immediately upon focus without typing, dictates inline, and reverts on blur', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    render(<SessionControls ws={makeWs() as any} activeSession={makeSession()} quickData={makeQuickData() as any} />);
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    // Unfocused empty mobile composer keeps normal embedded mic which opens VoiceOverlay
+    const unfocusedMic = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
+    expect(unfocusedMic).toBeTruthy();
+    expect(unfocusedMic.classList.contains('btn-voice-embedded-compact')).toBe(false);
+    expect(unfocusedMic.getAttribute('data-voice-mode')).toBeNull();
+    fireEvent.click(unfocusedMic);
+    expect(screen.getByText('voice-overlay-send')).toBeTruthy();
+    fireEvent.click(screen.getByText('voice-overlay-close'));
+
+    // Focusing empty composer (no typing) switches immediately to compact inline mic
+    fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).toBeTruthy();
+    expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+    expect(compactMic.getAttribute('aria-pressed')).toBe('false');
+
+    // Tapping compact mic starts inline dictation in empty composer (never opens VoiceOverlay)
+    fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
+    fireEvent.click(compactMic);
+    expect(screen.queryByText('voice-overlay-send')).toBeNull();
+    expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+    expect(compactMic.getAttribute('aria-pressed')).toBe('true');
+
+    // Blurring while inline dictation is active keeps compact mic stoppable
+    act(() => input.blur());
+    expect(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+
+    // Stop dictation (still empty & unfocused) -> reverts immediately to normal non-compact embedded mic
+    fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
+    fireEvent.click(compactMic);
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
+    const revertedMic = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
+    expect(revertedMic).toBeTruthy();
+    expect(revertedMic.classList.contains('btn-voice-embedded-compact')).toBe(false);
+
+    // Tapping reverted unfocused empty mic opens VoiceOverlay again
+    fireEvent.click(revertedMic);
+    expect(screen.getByText('voice-overlay-send')).toBeTruthy();
+  });
+
+  it('switches desktop web empty composer from external mic to compact embedded inline mic immediately upon focus without typing', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const { container } = render(
+      <SessionControls ws={makeWs() as any} serverId="srv-desktop-focus" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    // Unfocused empty desktop web keeps external mic and opens VoiceOverlay
+    const externalMic = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    expect(externalMic).toBeTruthy();
+    expect(container.querySelector('.btn-voice-embedded')).toBeNull();
+    fireEvent.click(externalMic);
+    expect(screen.getByText('voice-overlay-send')).toBeTruthy();
+    fireEvent.click(screen.getByText('voice-overlay-close'));
+
+    // Focusing empty composer (no typing) swaps external mic -> compact embedded inline mic
+    act(() => input.focus());
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeNull();
+    expect(container.querySelector('[data-composer-send="mobile-compact"]')).toBeNull();
+    expect(input.classList.contains('controls-input-with-trailing-1')).toBe(true);
+    const compactMic = container.querySelector('.controls-composer .btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).toBeTruthy();
+    expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+
+    // Clicking compact mic starts inline dictation into empty composer without opening VoiceOverlay
+    fireEvent.click(compactMic);
+    expect(screen.queryByText('voice-overlay-send')).toBeNull();
+    expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+    expect(compactMic.getAttribute('aria-pressed')).toBe('true');
+
+    voiceOverlayMock.onResult?.('dictated phrase', false);
+    expect(input.textContent).toBe('dictated phrase');
+
+    // Stop, clear, stay focused -> still compact; blur while empty -> restores external desktop mic
+    fireEvent.click(compactMic);
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
+    input.textContent = '';
+    fireEvent.input(input);
+    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+
+    act(() => input.blur());
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeTruthy();
+    expect(container.querySelector('.btn-voice-embedded')).toBeNull();
+    expect(input.classList.contains('controls-input-with-trailing-1')).toBe(false);
+  });
+
+  it('hands keyboard focus from unmounting compact inline mic to replacement desktop external mic on Tab blur without stealing unrelated blurs', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const { container } = render(
+      <SessionControls ws={makeWs() as any} serverId="srv-desktop-tab" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    // Focus empty desktop composer -> transient compact inline mic mounts
+    act(() => input.focus());
+    const compactMic = container.querySelector('.controls-composer .btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).toBeTruthy();
+
+    // Tabbing from empty composer blurs input with relatedTarget === compactMic ->
+    // focus hands off to replacement desktop external mic (never dropped to document.body)
+    fireEvent(input, new FocusEvent('blur', { relatedTarget: compactMic }));
+    fireEvent(input, new FocusEvent('focusout', { bubbles: true, relatedTarget: compactMic }));
+    const externalMic = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    expect(externalMic).toBeTruthy();
+    expect(container.querySelector('.btn-voice-embedded')).toBeNull();
+    expect(document.activeElement).toBe(externalMic);
+
+    // Activating the focused desktop mic opens VoiceOverlay
+    fireEvent.click(externalMic);
+    expect(screen.getByText('voice-overlay-send')).toBeTruthy();
+    fireEvent.click(screen.getByText('voice-overlay-close'));
+
+    // Normal blur without relatedTarget (e.g. clicking outside) does NOT focus the external mic
+    act(() => input.focus());
+    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+    fireEvent(input, new FocusEvent('blur', { relatedTarget: null }));
+    fireEvent(input, new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    const externalMicAfterBlur = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    expect(externalMicAfterBlur).toBeTruthy();
+    expect(document.activeElement).not.toBe(externalMicAfterBlur);
+  });
+
+  it('keeps the compact inline mic inside mobile composer alongside stacked multiline attachment', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    const { container } = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-mobile-compact-multi"
+        activeSession={makeTransportSession({ name: 'transport-mobile-compact-multi' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    Object.defineProperty(input, 'clientHeight', { configurable: true, value: 32 });
+    Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 44 });
+    input.textContent = 'line one\nline two';
+    fireEvent.input(input);
+
+    expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
+    expect(input.classList.contains('controls-input-with-trailing-2')).toBe(true);
+    const trailing = container.querySelector('.controls-composer-trailing-actions');
+    expect(trailing).toBeTruthy();
+    expect(Array.from(trailing!.children).map((node) => (node as HTMLElement).className)).toEqual([
+      expect.stringContaining('btn-voice-embedded-compact'),
+      expect.stringContaining('btn-send-embedded-compact'),
+    ]);
+    expect(container.querySelector('.composer-mobile-side-actions .btn-attachment-mobile-stacked')).toBeTruthy();
+  });
+
+  it('shows compact circular mobile Send button beside compact inline mic, stops active dictation on tap, sends after blur, and hides on desktop', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    const ws = makeWs();
+    const view = render(
+      <SessionControls
+        ws={ws as any}
+        serverId="srv-mob-send"
+        activeSession={makeTransportSession({ name: 'transport-mob-send' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    // 1. Idle unfocused empty mobile composer: NO compact send button
+    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    expect(screen.queryByRole('button', { name: /send/i })).toBeNull();
+
+    // 2. Focusing empty mobile composer: shows [compact mic, +, compact send(disabled)]
+    fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+    const trailingFocused = view.container.querySelector('.controls-composer-trailing-actions')!;
+    expect(Array.from(trailingFocused.children).map((node) => (node as HTMLElement).className)).toEqual([
+      expect.stringContaining('btn-voice-embedded-compact'),
+      expect.stringContaining('btn-attachment-embedded'),
+      expect.stringContaining('btn-send-embedded-compact'),
+    ]);
+    expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
+    const sendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(sendBtn).toBeTruthy();
+    expect(sendBtn.getAttribute('data-composer-send')).toBe('mobile-compact');
+    expect(sendBtn.disabled).toBe(true);
+
+    // 3. Dictating into empty composer enables Send; pointerdown prevents blur, and tapping Send stops active dictation & sends
+    const compactMic = view.container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
+    fireEvent.click(compactMic);
+    act(() => {
+      voiceOverlayMock.onResult?.('dictated command', false);
+    });
+    expect(input.textContent).toBe('dictated command');
+    expect(sendBtn.disabled).toBe(false);
+    const pointerDownCancelled = !fireEvent.pointerDown(sendBtn, { button: 0, cancelable: true });
+    expect(pointerDownCancelled).toBe(true);
+
+    // Disconnected / uploading disables Send
+    view.rerender(
+      <SessionControls
+        ws={ws as any}
+        connected={false}
+        serverId="srv-mob-send"
+        activeSession={makeTransportSession({ name: 'transport-mob-send' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    expect((view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement).disabled).toBe(true);
+    view.rerender(
+      <SessionControls
+        ws={ws as any}
+        connected={true}
+        serverId="srv-mob-send"
+        activeSession={makeTransportSession({ name: 'transport-mob-send' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    expect((view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement).disabled).toBe(false);
+
+    // Tap compact Send while dictation active -> stops dictation (abort=true) & sends immediately
+    fireEvent.click(view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement);
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: true });
+    expectSendPayload(ws, { sessionName: 'transport-mob-send', text: 'dictated command' });
+    // Late trailing interim after send must not repopulate cleared input
+    voiceOverlayMock.onResult?.('phantom tail', false);
+    expect(input.textContent).toBe('');
+
+    // 4. Typed/dictated text persists after blur (keyboard dismissed) -> compact Send remains enabled, sends cleanly & reverts to idle
+    input.textContent = 'send without keyboard';
+    fireEvent.input(input);
+    act(() => input.blur());
+    const dismissedSendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(dismissedSendBtn).toBeTruthy();
+    expect(dismissedSendBtn.disabled).toBe(false);
+    fireEvent.click(dismissedSendBtn);
+    expectSendPayload(ws, { sessionName: 'transport-mob-send', text: 'send without keyboard' });
+    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    expect(view.container.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
+
+    // 5. Attachment-only while focused on mobile enables compact Send and sends cleanly
+    uploadFileMock.mockResolvedValue({ attachment: { daemonPath: '/tmp/att.txt' } });
+    const file = new File(['hello'], 'att.txt', { type: 'text/plain' });
+    fireEvent.drop(input, { dataTransfer: { files: [file], types: ['Files'], dropEffect: 'copy' } });
+    await waitFor(() => {
+      expect(view.container.querySelector('.attachment-badge')).toBeTruthy();
+    });
+    fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+    const attSendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(attSendBtn).toBeTruthy();
+    expect(attSendBtn.disabled).toBe(false);
+    fireEvent.click(attSendBtn);
+    expect(gatherSendCalls(ws).some((p) => /\/tmp\/att\.txt/.test(String(p.text ?? '')))).toBe(true);
+
+    // 6. Desktop (1280px) never renders .btn-send-embedded-compact when idle, focused, or typing
+    cleanup();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const desktop = render(
+      <SessionControls ws={makeWs() as any} serverId="srv-desktop-no-mob-send" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+    );
+    const desktopInput = screen.getByRole('textbox') as HTMLDivElement;
+    expect(desktop.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    act(() => desktopInput.focus());
+    expect(desktop.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    desktopInput.textContent = 'desktop text';
+    fireEvent.input(desktopInput);
+    expect(desktop.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    expect(desktop.container.querySelectorAll('.btn.btn-primary')).toHaveLength(1);
   });
 
   it('sends on Enter on mobile without a send button', () => {
@@ -1603,13 +2043,77 @@ afterEach(() => {
       />,
     );
     const input = screen.getByRole('textbox') as HTMLDivElement;
+    const commands = ['/compact', '/clear', '/handoff', '/help', '/model gpt-5.4', '/fast on'];
+    for (const cmd of commands) {
+      input.textContent = cmd;
+      fireEvent.input(input);
+      fireEvent.click(screen.getByRole('button', { name: /send/i }));
+    }
+
+    const payloads = gatherSendCalls(ws);
+    expect(payloads).toHaveLength(commands.length);
+    for (const [idx, cmd] of commands.entries()) {
+      expect(payloads[idx]).toMatchObject({ sessionName: 'transport-command', text: cmd });
+      expect(payloads[idx]).not.toHaveProperty('deliveryMode');
+    }
+  });
+
+  it('applies composer append mode to messages starting with Unix file paths', () => {
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeTransportSession({ name: 'transport-path-append', state: 'streaming' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    const samples = [
+      '/www/ztx-new/secrets/admin-credentials.json 下载到本机',
+      '/tmp/test.log check',
+      '/foo.json inspect',
+      '//unc/path read',
+    ];
+    for (const text of samples) {
+      input.textContent = text;
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+    }
+
+    const payloads = gatherSendCalls(ws);
+    expect(payloads).toHaveLength(samples.length);
+    for (const [idx, text] of samples.entries()) {
+      expect(payloads[idx]).toMatchObject({
+        sessionName: 'transport-path-append',
+        text,
+        deliveryMode: 'append',
+      });
+    }
+  });
+
+  it('shows optimistic queue entry in Queue mode for Unix paths while still skipping slash commands', async () => {
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeTransportSession({ name: 'transport-path-queue', state: 'streaming' })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', {
+      name: 'Append: Add to the current reply at the next safe boundary',
+    }));
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+
+    input.textContent = '/www/ztx-new/secrets/admin-credentials.json 下载到本机';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByText('/www/ztx-new/secrets/admin-credentials.json 下载到本机')).toBeTruthy();
+
     input.textContent = '/compact';
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Enter' });
-
-    const payload = gatherSendCalls(ws)[0];
-    expect(payload).toMatchObject({ sessionName: 'transport-command', text: '/compact' });
-    expect(payload).not.toHaveProperty('deliveryMode');
+    expect(screen.queryByText('/compact')).toBeNull();
   });
 
   it('generates a distinct commandId for each send', () => {
@@ -3961,16 +4465,17 @@ afterEach(() => {
       render(<SessionControls ws={ws as any} activeSession={makeSession({ name: 'my-session', project: 'my-project' })} quickData={makeQuickData() as any} />);
       // Open the ⋯ menu
       fireEvent.click(screen.getByTitle('actions'));
+      const actionsMenu = document.querySelector('.session-actions-menu') as HTMLElement;
       // Click 1: triggers level 1 (warn)
-      const stopBtn = screen.getByRole('button', { name: /stop/i });
+      const stopBtn = within(actionsMenu).getByRole('button', { name: /stop/i });
       fireEvent.click(stopBtn);
       expect(ws.sendSessionCommand).not.toHaveBeenCalled();
       // Click 2: triggers level 2 (danger)
-      const warnBtn = screen.getByRole('button', { name: /stop/i });
+      const warnBtn = within(actionsMenu).getByRole('button', { name: /stop/i });
       fireEvent.click(warnBtn);
       expect(ws.sendSessionCommand).not.toHaveBeenCalled();
       // Click 3: triggers window.confirm dialog → executes stop
-      const dangerBtn = screen.getByRole('button', { name: /stop/i });
+      const dangerBtn = within(actionsMenu).getByRole('button', { name: /stop/i });
       fireEvent.click(dangerBtn);
       expect(ws.sendSessionCommand).toHaveBeenCalledWith('stop', { project: 'my-project' });
     } finally {
@@ -9720,6 +10225,8 @@ afterEach(() => {
     // composer's module-level upload list, which is keyed by session, and must
     // not leak into the upload tests that use 'my-session'.
     const SESSION = 'notepad-session';
+    beforeEach(resetPendingUploadRecoveryForTests);
+
     function renderForNotepad(ws: ReturnType<typeof makeWs>) {
       render(
         <SessionControls
@@ -9842,12 +10349,13 @@ afterEach(() => {
       });
       await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(1));
       fireEvent.click(screen.getByTitle('voice_input'));
-      // Let the slow upload fail so the next send is no longer blocked.
+      // Dismiss the failed upload so the next send can use the retained notepad.
       return async () => {
         await act(async () => {
           failSlowUpload(new Error('slow upload failed'));
           await Promise.resolve();
         });
+        fireEvent.click(screen.getByRole('button', { name: /dismiss_failure: slow\.txt/ }));
       };
     }
 
@@ -11883,18 +12391,18 @@ afterEach(() => {
           name: 'cursor-headless-session',
           agentType: 'cursor-headless',
           runtimeType: 'transport',
-          activeModel: 'gpt-5.2',
+          activeModel: 'composer-2.5-fast',
         })}
         quickData={makeQuickData() as any}
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /^gpt-5.2$/i }));
-    fireEvent.click(screen.getAllByRole('button', { name: /gpt-5.2/i })[1]!);
+    fireEvent.click(screen.getByTestId('session-model-trigger'));
+    fireEvent.click(screen.getByRole('button', { name: /composer-2\.5$/i }));
 
     expectSendPayload(ws, {
       sessionName: 'cursor-headless-session',
-      text: '/model gpt-5.2',
+      text: '/model composer-2.5',
     });
   });
 
@@ -12641,4 +13149,768 @@ afterEach(() => {
     expect(document.querySelectorAll('.quote-badge')).toHaveLength(1);
   });
 
+  it('renders two independent desktop upload buttons when r2RelayAvailable is true and preserves preferRelay=true vs direct upload', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
+    directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
+      ok: true,
+      attachment: { id: 'att-r2-btn', serverId: 'srv-r2', daemonPath: '/tmp/r2.txt' },
+    });
+
+    try {
+      setServerR2RelayEnabled(false);
+      const { container, rerender } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-r2"
+          activeSession={makeSession({ name: 'r2-session' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
+      expect(screen.queryByTestId('composer-r2-upload-input')).toBeNull();
+
+      // Direct mode opens file picker immediately without a menu.
+      const normalInputDirect = container.querySelector('input[type="file"]') as HTMLInputElement;
+      const directClickSpy = vi.spyOn(normalInputDirect, 'click');
+      fireEvent.click(screen.getByTitle('upload_file'));
+      expect(directClickSpy).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        setServerR2RelayEnabled(true);
+      });
+
+      // Desktop layout splits into two direct trigger buttons with no + menu trigger.
+      expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      const splitWrap = container.querySelector('.composer-upload-menu-anchor.composer-upload-split');
+      expect(splitWrap).toBeTruthy();
+      const directBtn = screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement;
+      const r2Btn = screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement;
+      expect(directBtn.textContent).toContain('📎');
+      expect(directBtn.getAttribute('aria-label')).toBe('choice_direct_btn');
+      expect(directBtn.getAttribute('title')).toBe('choice_direct_btn');
+      expect(r2Btn.querySelector('svg.composer-upload-relay-icon')).toBeTruthy();
+      expect(r2Btn.textContent ?? '').not.toMatch(/R2/i);
+      expect(r2Btn.getAttribute('aria-label')).toBeTruthy();
+      expect(r2Btn.getAttribute('title')).toBe(r2Btn.getAttribute('aria-label'));
+
+      // Right-clicking either button without an active default must not open a custom menu or block contextmenu.
+      const noDefaultCtxDirect = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      directBtn.dispatchEvent(noDefaultCtxDirect);
+      expect(noDefaultCtxDirect.defaultPrevented).toBe(false);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      const noDefaultCtxRelay = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      r2Btn.dispatchEvent(noDefaultCtxRelay);
+      expect(noDefaultCtxRelay.defaultPrevented).toBe(false);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      // Clicking Relay button opens relay file picker directly and sends preferRelay=true.
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      const r2ClickSpy = vi.spyOn(r2Input, 'click');
+      fireEvent.click(r2Btn);
+      expect(r2ClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      const file = new File(['r2-content'], 'relay.txt', { type: 'text/plain' });
+      Object.defineProperty(r2Input, 'files', { configurable: true, value: [file] });
+      await act(async () => {
+        fireEvent(r2Input, new Event('change', { bubbles: true }));
+      });
+
+      await waitFor(() => {
+        expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledWith(expect.objectContaining({
+          serverId: 'srv-r2',
+          file,
+          preferRelay: true,
+        }));
+      });
+
+      // Clicking Direct button opens direct file picker directly and omits preferRelay.
+      directFileTransferMocks.uploadFileWithDirectFallback.mockClear();
+      const normalInput = container.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement;
+      const normalClickSpy = vi.spyOn(normalInput, 'click');
+      fireEvent.click(directBtn);
+      expect(normalClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      const normalFile = new File(['direct-content'], 'direct.txt', { type: 'text/plain' });
+      Object.defineProperty(normalInput, 'files', { configurable: true, value: [normalFile] });
+      await act(async () => {
+        fireEvent(normalInput, new Event('change', { bubbles: true }));
+      });
+
+      await waitFor(() => {
+        expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+      });
+      expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls[0]![0]).not.toHaveProperty('preferRelay', true);
+
+      // Compact mode keeps both split buttons enabled when session is writable, and inputDisabled disables both buttons.
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          connected={true}
+          serverId="srv-r2"
+          activeSession={makeSession({ name: 'r2-session' })}
+          quickData={makeQuickData() as any}
+          compact
+        />,
+      );
+      expect((screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement).disabled).toBe(false);
+
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          connected={true}
+          serverId="srv-r2"
+          activeSession={null}
+          quickData={makeQuickData() as any}
+          compact
+        />,
+      );
+      expect((screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
+      setServerR2RelayEnabled(false);
+    }
+  });
+
+  it('renders a single + upload trigger in mobile embedded and multiline stacked modes without stacked R2 text', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
+    directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
+      ok: true,
+      attachment: { id: 'att-mob', serverId: 'srv-mob', daemonPath: '/tmp/mob.txt' },
+    });
+
+    try {
+      setServerR2RelayEnabled(true);
+      const { container } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-mob"
+          activeSession={makeSession({ name: 'mob-r2', runtimeType: 'transport' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      // Embedded mode: voice + single + menu anchor (only 2 trailing items, never 3; no R2↑ text)
+      const trailing = container.querySelector('.controls-composer-trailing-actions');
+      expect(trailing).toBeTruthy();
+      expect(trailing!.children).toHaveLength(2);
+      expect(screen.getAllByTestId('composer-upload-menu-btn')).toHaveLength(1);
+      expect(container.textContent ?? '').not.toContain('R2↑');
+
+      // Multiline stacked mode: single stacked + menu anchor + delivery toggle (2 items, never 3)
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      Object.defineProperty(input, 'clientHeight', { configurable: true, value: 32 });
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 44 });
+      input.textContent = 'multiline text';
+      fireEvent.input(input);
+
+      expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
+      const sideActions = container.querySelector('.composer-mobile-side-actions');
+      expect(sideActions).toBeTruthy();
+      expect(sideActions!.children).toHaveLength(2);
+      expect(screen.getAllByTestId('composer-upload-menu-btn')).toHaveLength(1);
+      expect(container.querySelector('.composer-mobile-side-actions .btn-attachment-mobile-stacked.composer-upload-trigger')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      const r2ClickSpy = vi.spyOn(r2Input, 'click');
+      fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      expect(r2ClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+    } finally {
+      directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
+      setServerR2RelayEnabled(false);
+    }
+  });
+
+  it('closes the open upload menu when switching activeSession or serverId across upload-capable scopes (mobile + menu and desktop default menu)', async () => {
+    const { setServerR2RelayEnabled, setFileRelayUser, saveServerDefaultUploadTransport } = await import('../../src/r2-relay-preference.js');
+    const prevInnerWidth = window.innerWidth;
+    directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
+    directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
+      ok: true,
+      attachment: { id: 'att-switch', serverId: 'srv-b', daemonPath: '/tmp/switch.txt' },
+    });
+
+    try {
+      // Mobile + menu closes on session/server switches and reopens cleanly on the new scope.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      setServerR2RelayEnabled(true);
+      const { rerender } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-a"
+          activeSession={makeSession({ name: 'session-a' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-a"
+          activeSession={makeSession({ name: 'session-b' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-b"
+          activeSession={makeSession({ name: 'session-b' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      const file = new File(['switch-content'], 'switch.txt', { type: 'text/plain' });
+      Object.defineProperty(r2Input, 'files', { configurable: true, value: [file] });
+      await act(async () => {
+        fireEvent(r2Input, new Event('change', { bubbles: true }));
+      });
+      await waitFor(() => {
+        expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledWith(expect.objectContaining({
+          serverId: 'srv-b',
+          file,
+          preferRelay: true,
+        }));
+      });
+
+      // Desktop split default context menu also closes on scope switch and updates default dots synchronously.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      setFileRelayUser('user-switch');
+      saveServerDefaultUploadTransport('user-switch', 'srv-a', 'r2_relay');
+      saveServerDefaultUploadTransport('user-switch', 'srv-b', null);
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-a"
+          activeSession={makeSession({ name: 'session-a' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      const relayBtnA = screen.getByTestId('composer-r2-upload-btn');
+      expect(relayBtnA.getAttribute('data-default-transport')).toBe('r2_relay');
+      fireEvent.contextMenu(relayBtnA);
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-b"
+          activeSession={makeSession({ name: 'session-a' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      expect(screen.getByTestId('composer-r2-upload-btn').getAttribute('data-default-transport')).toBeNull();
+      expect(screen.getByTestId('composer-upload-direct-btn').getAttribute('data-default-transport')).toBeNull();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
+      directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
+      setServerR2RelayEnabled(false);
+    }
+  });
+
+  it('keeps the upload menu inside desktop .session-pane and dragged .subsession-window clip bounds', async () => {
+    const { setServerR2RelayEnabled, setFileRelayUser, saveServerDefaultUploadTransport } = await import('../../src/r2-relay-preference.js');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+    let clipRect = { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 };
+    let anchorRect = { left: 61, top: 750, right: 93, bottom: 782, width: 32, height: 32 };
+    const menuSize = { width: 168, height: 48 };
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('session-pane') || this.classList.contains('subsession-window')) {
+        return { ...clipRect, x: clipRect.left, y: clipRect.top, toJSON: () => clipRect } as DOMRect;
+      }
+      if (this.classList.contains('composer-upload-menu-anchor')) {
+        return { ...anchorRect, x: anchorRect.left, y: anchorRect.top, toJSON: () => anchorRect } as DOMRect;
+      }
+      if (this.classList.contains('composer-upload-menu')) {
+        const isRight = this.classList.contains('is-align-right');
+        const isDown = this.classList.contains('is-open-down');
+        const left = isRight ? anchorRect.right - menuSize.width : anchorRect.left;
+        const top = isDown ? anchorRect.bottom + 6 : anchorRect.top - 6 - menuSize.height;
+        const rect = {
+          left,
+          top,
+          right: left + menuSize.width,
+          bottom: top + menuSize.height,
+          width: menuSize.width,
+          height: menuSize.height,
+        };
+        return { ...rect, x: rect.left, y: rect.top, toJSON: () => rect } as DOMRect;
+      }
+      return originalGetBoundingClientRect.call(this);
+    });
+
+    try {
+      setServerR2RelayEnabled(true);
+      setFileRelayUser('user-clip');
+      saveServerDefaultUploadTransport('user-clip', 'srv-clip', 'r2_relay');
+
+      // 1) Desktop left-edge process composer (anchor x=61..93): right-click menu expands rightward, never x=-75!
+      const paneHost = document.createElement('div');
+      paneHost.className = 'session-pane';
+      paneHost.style.overflow = 'hidden';
+      document.body.appendChild(paneHost);
+
+      const { unmount } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-clip"
+          activeSession={makeSession({ name: 'desktop-left', runtimeType: 'process' })}
+          quickData={makeQuickData() as any}
+        />,
+        { container: paneHost },
+      );
+
+      fireEvent.contextMenu(screen.getByTestId('composer-r2-upload-btn'));
+      const leftMenu = screen.getByTestId('composer-upload-menu');
+      expect(leftMenu.classList.contains('is-align-left')).toBe(true);
+      expect(leftMenu.classList.contains('is-open-up')).toBe(true);
+      const leftRect = leftMenu.getBoundingClientRect();
+      expect(leftRect.left).toBeGreaterThanOrEqual(clipRect.left);
+      expect(leftRect.right).toBeLessThanOrEqual(clipRect.right);
+      expect(leftRect.top).toBeGreaterThanOrEqual(clipRect.top);
+      unmount();
+      paneHost.remove();
+
+      // 2) Dragged floating SubSessionWindow near top-right boundary: right-click menu flips leftward and downward cleanly!
+      clipRect = { left: 960, top: 8, right: 1272, bottom: 260, width: 312, height: 252 };
+      anchorRect = { left: 1220, top: 38, right: 1252, bottom: 70, width: 32, height: 32 };
+      const winHost = document.createElement('div');
+      winHost.className = 'subsession-window';
+      winHost.style.overflow = 'hidden';
+      document.body.appendChild(winHost);
+
+      render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-clip"
+          activeSession={makeSession({ name: 'sub-dragged', runtimeType: 'transport' })}
+          quickData={makeQuickData() as any}
+        />,
+        { container: winHost },
+      );
+
+      fireEvent.contextMenu(screen.getByTestId('composer-upload-direct-btn'));
+      const draggedMenu = screen.getByTestId('composer-upload-menu');
+      expect(draggedMenu.classList.contains('is-align-right')).toBe(true);
+      expect(draggedMenu.classList.contains('is-open-down')).toBe(true);
+      const draggedRect = draggedMenu.getBoundingClientRect();
+      expect(draggedRect.left).toBeGreaterThanOrEqual(clipRect.left);
+      expect(draggedRect.right).toBeLessThanOrEqual(clipRect.right);
+      expect(draggedRect.top).toBeGreaterThanOrEqual(clipRect.top);
+      expect(draggedRect.bottom).toBeLessThanOrEqual(clipRect.bottom);
+      winHost.remove();
+    } finally {
+      saveServerDefaultUploadTransport('user-clip', 'srv-clip', null);
+      rectSpy.mockRestore();
+      setServerR2RelayEnabled(false);
+    }
+  });
+
+  it('converts available viewport width by getActiveCssZoom() before writing CSS maxWidth and comparing against 168px minWidth', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    const prevInnerWidth = window.innerWidth;
+    const prevInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 360 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 780 });
+
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+    let anchorRect = { left: 296, top: 700, right: 344, bottom: 744, width: 48, height: 44 };
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('composer-upload-menu-anchor')) {
+        return { ...anchorRect, x: anchorRect.left, y: anchorRect.top, toJSON: () => anchorRect } as DOMRect;
+      }
+      if (this.classList.contains('composer-upload-menu')) {
+        const rect = { left: 20, top: 610, right: 344, bottom: 694, width: 324, height: 84 };
+        return { ...rect, x: rect.left, y: rect.top, toJSON: () => rect } as DOMRect;
+      }
+      return originalGetBoundingClientRect.call(this);
+    });
+
+    try {
+      setServerR2RelayEnabled(true);
+      applyUiScale(150);
+
+      const { unmount } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-zoom"
+          activeSession={makeSession({ name: 'mobile-zoom', runtimeType: 'process' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      const menu = screen.getByTestId('composer-upload-menu');
+      // Available viewport width = 344px leftward; at 150% zoom -> 344 / 1.5 = 229.33 CSS px -> floor - 4 = 225px CSS maxWidth.
+      expect(menu.style.maxWidth).toBe('225px');
+      expect(menu.style.minWidth).toBe('');
+
+      // Narrow clip where zoomed viewport space >= 168px (200px) yet CSS space < 168px (200 / 1.5 = 133.3px -> 129px).
+      anchorRect = { left: 180, top: 700, right: 200, bottom: 744, width: 20, height: 44 };
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      expect(menu.style.maxWidth).toBe('129px');
+      expect(menu.style.minWidth).toBe('0px');
+      unmount();
+    } finally {
+      applyUiScale(100);
+      rectSpy.mockRestore();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight });
+      setServerR2RelayEnabled(false);
+    }
+  });
+
+  describe('Stop button haptic feedback', () => {
+    it('triggers haptic feedback once when clicking .shortcut-btn-stop directly without queued messages', () => {
+      const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            activeSession={makeSession({
+              name: 'qwen-session',
+              agentType: 'qwen',
+              runtimeType: 'transport',
+              state: 'running',
+              transportPendingMessageEntries: [],
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const stop = screen.getByRole('button', { name: /^stop$/i });
+        fireEvent.click(stop);
+
+        expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        hapticSpy.mockRestore();
+      }
+    });
+
+    it('triggers haptic feedback on pointerDown and prevents double-trigger on synthetic click', () => {
+      const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            activeSession={makeSession({
+              name: 'qwen-session',
+              agentType: 'qwen',
+              runtimeType: 'transport',
+              state: 'running',
+              transportPendingMessageEntries: [],
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const stop = screen.getByRole('button', { name: /^stop$/i });
+        fireEvent.pointerDown(stop);
+        expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(stop, { detail: 1 });
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        hapticSpy.mockRestore();
+      }
+    });
+
+    it('triggers haptic feedback when pressing stop with queued messages without duplicate on synthetic click', () => {
+      const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            activeSession={makeSession({
+              name: 'qwen-session',
+              agentType: 'qwen',
+              runtimeType: 'transport',
+              state: 'running',
+              transportPendingMessageEntries: [
+                { clientMessageId: 'msg-haptic-1', text: 'queued for haptic stop' },
+              ],
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const stop = screen.getByRole('button', { name: /^stop$/i });
+        fireEvent.pointerDown(stop);
+        expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(stop, { detail: 1 });
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        hapticSpy.mockRestore();
+      }
+    });
+
+    it('pressing Escape key does NOT trigger haptic feedback', () => {
+      const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            activeSession={makeSession({
+              name: 'qwen-session',
+              agentType: 'qwen',
+              runtimeType: 'transport',
+              state: 'running',
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const input = screen.getByRole('textbox') as HTMLDivElement;
+        input.focus();
+        fireEvent.keyDown(input, { key: 'Escape' });
+
+        expectUrgentCancelPayload(ws, { sessionName: 'qwen-session' });
+        expect(hapticSpy).not.toHaveBeenCalled();
+      } finally {
+        hapticSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('inline voice auto-expand, tail scroll, and network error auto-stop', () => {
+    it('auto-expands desktop composer past sharedComposerHeight during/after inline dictation, scrolls to tail, and restores height on clear or manual resize', () => {
+      localStorage.setItem(COMPOSER_HEIGHT_STORAGE_KEY, '72');
+      let onErrorCb: ((err: string) => void) | undefined;
+      voiceOverlayMock.startListening = vi.fn(async (onResult, onListeningChange, onError) => {
+        voiceOverlayMock.onResult = onResult;
+        voiceOverlayMock.onListeningChange = onListeningChange ?? null;
+        onErrorCb = onError;
+        onListeningChange?.(true);
+        return true;
+      });
+      const ws = makeWs();
+      render(
+        <SessionControls
+          ws={ws as any}
+          connected
+          activeSession={makeSession({ name: 'deck_brain', state: 'idle' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      expect(input.style.height).toBe('72px');
+      expect(input.style.maxHeight).toBe('72px');
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(false);
+
+      let fakeScrollHeight = 72;
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => fakeScrollHeight });
+      Object.defineProperty(input, 'clientHeight', { configurable: true, get: () => 240 });
+
+      act(() => input.focus());
+      const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+      expect(mic).toBeTruthy();
+      fireEvent.click(mic);
+      expect(mic.classList.contains('btn-voice-inline-active')).toBe(true);
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+      expect(input.style.height).toBe('auto');
+      expect(input.style.minHeight).toBe('72px');
+      expect(input.style.maxHeight).toBe('240px');
+
+      fakeScrollHeight = 320;
+      act(() => {
+        voiceOverlayMock.onResult?.('line1\nline2\nline3\nline4\nline5', false);
+      });
+      expect(input.scrollTop).toBe(320);
+
+      // Network failure auto-stops inline voice cleanly, preserves dictated text + expanded state + scroll position, and shows clear warning
+      fakeScrollHeight = 360;
+      act(() => {
+        onErrorCb?.('ws_heartbeat_timeout');
+      });
+      expect(mic.classList.contains('btn-voice-inline-active')).toBe(false);
+      expect(mic.getAttribute('aria-pressed')).toBe('false');
+      expect(input.textContent).toBe('line1\nline2\nline3\nline4\nline5');
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+      expect(input.style.height).toBe('auto');
+      expect(input.scrollTop).toBe(360);
+      expect(document.body.textContent).toContain('network_error_stopped');
+
+      // Manual resize restores explicit sharedComposerHeight lock
+      const resizeEdge = screen.getByRole('separator', { name: 'Resize message input from top edge' });
+      fireEvent.keyDown(resizeEdge, { key: 'ArrowUp' });
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(false);
+      expect(input.style.height).not.toBe('auto');
+
+      // Re-start and send -> clearing composer resets expanded class back to stored sharedComposerHeight
+      fireEvent.click(mic);
+      act(() => {
+        voiceOverlayMock.onResult?.('after resize dictation', true);
+      });
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+      fireEvent.click(screen.getByRole('button', { name: /send/i }));
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(false);
+      expect(input.style.maxHeight).toBe(input.style.height);
+    });
+
+    it('expands compact subcard and mobile composers for inline voice, keeps tail scrolled even when unfocused, and warns if startListening returns false', async () => {
+      const ws = makeWs();
+      const view = render(
+        <SessionControls
+          ws={ws as any}
+          compact
+          activeSession={makeSession({ name: 'deck_sub_1', state: 'idle' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      let subScrollHeight = 40;
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => subScrollHeight });
+      Object.defineProperty(input, 'clientHeight', { configurable: true, get: () => 160 });
+
+      act(() => input.focus());
+      const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+      expect(mic).toBeTruthy();
+      fireEvent.click(mic);
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+
+      act(() => input.blur());
+      subScrollHeight = 280;
+      act(() => {
+        voiceOverlayMock.onResult?.('compact line 1\ncompact line 2\ncompact line 3', false);
+      });
+      expect(input.scrollTop).toBe(280);
+
+      // Stopping while unfocused still scrolls to tail and keeps expanded class
+      subScrollHeight = 310;
+      fireEvent.click(mic);
+      expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
+      expect(input.scrollTop).toBe(310);
+      view.unmount();
+
+      // Mobile startListening returning false without onError -> auto-stops and surfaces clear warning
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      voiceOverlayMock.startListening = vi.fn(async () => false);
+      render(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeSession({ name: 'deck_brain', state: 'idle' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      const mobileInput = screen.getByRole('textbox') as HTMLDivElement;
+      act(() => mobileInput.focus());
+      const mobileMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+      expect(mobileMic).toBeTruthy();
+      fireEvent.click(mobileMic);
+      await waitFor(() => expect(mobileMic.classList.contains('btn-voice-inline-active')).toBe(false));
+      expect(document.body.textContent).toContain('network_error_stopped');
+    });
+
+    it('scrolls to caretAfterSegment rather than suffix end during unfocused stop and draining results when a long multi-line suffix exists', () => {
+      const ws = makeWs();
+      const longSuffix = Array.from({ length: 12 }, (_, i) => `suffix-line-${i}`).join('\n');
+      render(
+        <SessionControls
+          ws={ws as any}
+          connected
+          activeSession={makeSession({ name: 'deck_brain', state: 'idle' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      const fullInitial = `prefix ${longSuffix}`;
+      input.textContent = fullInitial;
+      fireEvent.input(input);
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => 600 });
+      Object.defineProperty(input, 'clientHeight', { configurable: true, get: () => 120 });
+      vi.spyOn(input, 'getBoundingClientRect').mockReturnValue({
+        top: 100, bottom: 220, left: 0, right: 300, width: 300, height: 120, x: 0, y: 100, toJSON: () => ({}),
+      } as DOMRect);
+
+      // Place caret after "prefix " (offset 7, before long multi-line suffix)
+      act(() => input.focus());
+      const sel = window.getSelection()!;
+      const initRange = document.createRange();
+      initRange.setStart(input.firstChild as Text, 7);
+      initRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(initRange);
+
+      const origGetClientRects = Range.prototype.getClientRects;
+      Range.prototype.getClientRects = function () {
+        const containerText = this.startContainer.textContent ?? '';
+        // When measuring near the end of dictated segment (before long suffix), report rect below root bottom (260..280)
+        if (this.startOffset > 7 && this.startOffset < containerText.indexOf('suffix-line-0') + 2) {
+          const top = 260 - input.scrollTop;
+          const bottom = 280 - input.scrollTop;
+          return [{ top, bottom, left: 10, right: 20, width: 10, height: 20, x: 10, y: top, toJSON: () => ({}) }] as unknown as DOMRectList;
+        }
+        return origGetClientRects.call(this);
+      };
+
+      try {
+        const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+        fireEvent.click(mic);
+        act(() => {
+          voiceOverlayMock.onResult?.('dictated middle', false);
+        });
+
+        // Blur, stop (entering drain), and receive a draining trailing update -> must stay anchored at dictated position (~68), NOT jump to scrollHeight (600)
+        act(() => input.blur());
+        sel.removeAllRanges();
+        input.scrollTop = 0;
+        fireEvent.click(mic);
+        expect(input.scrollTop).toBe(68);
+
+        input.scrollTop = 0;
+        act(() => {
+          voiceOverlayMock.onResult?.('dictated middle final', true);
+        });
+        expect(input.scrollTop).toBe(68);
+        expect(input.scrollTop).toBeLessThan(200);
+        expect(sel.rangeCount).toBe(0);
+      } finally {
+        Range.prototype.getClientRects = origGetClientRects;
+      }
+    });
+  });
 });

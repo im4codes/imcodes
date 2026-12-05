@@ -1,7 +1,11 @@
 import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { EnvConfig } from '../env.js';
+import logger from '../util/logger.js';
 import { presignR2Artifact, r2CredentialsFromEnv } from './r2-relay.js';
+import type {
+  AndroidReleaseManifestResponse,
+} from '../../../shared/client-downloads.js';
 import type { ControlledNodeAbiProfile } from '../../../shared/controlled-node-abi.js';
 import {
   CONTROLLED_NODE_ARTIFACT_ASSETS,
@@ -45,24 +49,31 @@ export interface VerifyExternalArtifactIdentity {
   authenticodeSignerSha256?: string;
 }
 
-const R2_MANIFEST_FETCH_TIMEOUT_MS = 3_000;
+const R2_MANIFEST_FETCH_TIMEOUT_MS = 10_000;
 const R2_MANIFEST_CACHE_HIT_TTL_MS = 60_000;
 const R2_MANIFEST_CACHE_ERROR_TTL_MS = 15_000;
 const R2_MANIFEST_CACHE_MAX_ENTRIES = 64;
+
+export const ANDROID_RELEASE_MANIFEST_FILENAME = 'latest.json';
 
 interface CachedManifest {
   fileKey: string;
   manifest: ControlledNodeReleaseArtifactsManifest | null;
 }
 
-interface CachedR2Manifest {
+interface R2JsonFetchResult<T> {
+  status: 'ok' | 'not_found' | 'error';
+  data: T | null;
+}
+
+interface CachedR2JsonEntry {
   expiresAt: number;
-  manifest: ControlledNodeReleaseArtifactsManifest | null;
+  result: R2JsonFetchResult<unknown>;
 }
 
 const manifestCache = new Map<string, CachedManifest>();
-const r2ManifestCache = new Map<string, CachedR2Manifest>();
-const r2ManifestInFlight = new Map<string, Promise<ControlledNodeReleaseArtifactsManifest | null>>();
+const r2JsonCache = new Map<string, CachedR2JsonEntry>();
+const r2JsonInFlight = new Map<string, Promise<R2JsonFetchResult<unknown>>>();
 let r2ManifestFetchImpl: typeof fetch | null = null;
 
 function parseHttpsBaseUrl(raw?: string): string | null {
@@ -173,8 +184,8 @@ export function invalidateReleaseArtifactsManifestCache(dir?: string): void {
 }
 
 export function invalidateR2ReleaseManifestCache(): void {
-  r2ManifestCache.clear();
-  r2ManifestInFlight.clear();
+  r2JsonCache.clear();
+  r2JsonInFlight.clear();
 }
 
 export function setR2ManifestFetchForTests(fetchImpl: typeof fetch | null): void {
@@ -277,6 +288,22 @@ export function resolveR2ObjectUrl(
   return `${DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL}/${encodedPath}`;
 }
 
+export function controlledNodeArtifactConnectOrigins(env: Partial<EnvConfig>): string[] {
+  const origins = new Set([
+    DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL,
+    DEFAULT_GITHUB_BASE_URL,
+    'https://release-assets.githubusercontent.com',
+    'https://objects.githubusercontent.com',
+  ]);
+  for (const url of [env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL, env.CONTROLLED_NODE_ARTIFACT_GITHUB_BASE_URL]) {
+    const base = parseHttpsBaseUrl(url);
+    if (base) origins.add(new URL(base).origin);
+  }
+  const r2 = r2CredentialsFromEnv(env);
+  if (r2) origins.add(`https://${r2.accountId}.r2.cloudflarestorage.com`);
+  return [...origins];
+}
+
 function resolveR2Url(
   env: Partial<EnvConfig>,
   manifest: ControlledNodeReleaseArtifactsManifest,
@@ -310,8 +337,13 @@ function resolveGitHubUrl(
   return `${baseUrl}/${repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(entry.assetFilename)}`;
 }
 
-function r2ManifestCacheKey(env: Partial<EnvConfig>, channel: ArtifactReleaseChannel): string {
+function r2ManifestCacheKey(
+  namespace: string,
+  env: Partial<EnvConfig>,
+  channel: ArtifactReleaseChannel,
+): string {
   return [
+    namespace,
     channel,
     env.USE_R2_ARTIFACT ?? '',
     env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL?.trim().replace(/\/+$/, '') ?? '',
@@ -321,45 +353,54 @@ function r2ManifestCacheKey(env: Partial<EnvConfig>, channel: ArtifactReleaseCha
   ].join('|');
 }
 
-function setCachedR2Manifest(
+function setCachedR2Json(
   cacheKey: string,
-  manifest: ControlledNodeReleaseArtifactsManifest | null,
+  result: R2JsonFetchResult<unknown>,
   ttlMs: number,
 ): void {
-  if (r2ManifestCache.has(cacheKey)) {
-    r2ManifestCache.delete(cacheKey);
-  } else if (r2ManifestCache.size >= R2_MANIFEST_CACHE_MAX_ENTRIES) {
-    const oldestKey = r2ManifestCache.keys().next().value;
-    if (oldestKey !== undefined) r2ManifestCache.delete(oldestKey);
+  if (r2JsonCache.has(cacheKey)) {
+    r2JsonCache.delete(cacheKey);
+  } else if (r2JsonCache.size >= R2_MANIFEST_CACHE_MAX_ENTRIES) {
+    const oldestKey = r2JsonCache.keys().next().value;
+    if (oldestKey !== undefined) r2JsonCache.delete(oldestKey);
   }
-  r2ManifestCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, manifest });
+  r2JsonCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, result });
 }
 
-async function fetchLiveR2Manifest(
+async function fetchCachedR2Json<T>(
+  namespace: string,
   env: Partial<EnvConfig>,
   channel: ArtifactReleaseChannel,
-): Promise<ControlledNodeReleaseArtifactsManifest | null> {
-  const manifestUrl = resolveR2ObjectUrl(env, `${channel}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`);
+  relativeKey: string,
+  parse: (value: unknown) => T | null,
+): Promise<R2JsonFetchResult<T> | null> {
+  const manifestUrl = resolveR2ObjectUrl(env, relativeKey);
   if (!manifestUrl) return null;
 
-  const cacheKey = r2ManifestCacheKey(env, channel);
+  const cacheKey = r2ManifestCacheKey(namespace, env, channel);
   const now = Date.now();
-  const cached = r2ManifestCache.get(cacheKey);
+  const cached = r2JsonCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
-    return cached.manifest;
+    return cached.result as R2JsonFetchResult<T>;
   }
 
-  const inFlight = r2ManifestInFlight.get(cacheKey);
+  const inFlight = r2JsonInFlight.get(cacheKey);
   if (inFlight) {
-    return inFlight;
+    return inFlight as Promise<R2JsonFetchResult<T>>;
   }
 
   const fetchImpl = r2ManifestFetchImpl ?? globalThis.fetch;
-  const promise = (async (): Promise<ControlledNodeReleaseArtifactsManifest | null> => {
+  const promise = (async (): Promise<R2JsonFetchResult<T>> => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       controller.abort();
     }, R2_MANIFEST_FETCH_TIMEOUT_MS);
+    const miss = (reason: string, httpStatus?: number): R2JsonFetchResult<T> => {
+      logger.warn({ namespace, channel, reason, httpStatus }, 'R2 release manifest unavailable');
+      const result: R2JsonFetchResult<T> = { status: httpStatus === 404 ? 'not_found' : 'error', data: null };
+      setCachedR2Json(cacheKey, result, R2_MANIFEST_CACHE_ERROR_TTL_MS);
+      return result;
+    };
     try {
       const response = await fetchImpl(manifestUrl, {
         method: 'GET',
@@ -368,93 +409,178 @@ async function fetchLiveR2Manifest(
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        setCachedR2Manifest(cacheKey, null, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return null;
+        return miss('http', response.status);
       }
       const contentLengthHeader = response.headers.get('content-length');
       const declaredSize = contentLengthHeader && /^\d+$/.test(contentLengthHeader) ? Number(contentLengthHeader) : null;
       if (declaredSize !== null && (!Number.isSafeInteger(declaredSize) || declaredSize <= 0 || declaredSize > MAX_MANIFEST_BYTES)) {
         await response.body?.cancel().catch(() => {});
-        setCachedR2Manifest(cacheKey, null, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return null;
+        return miss('invalid_size');
       }
       const rawText = await response.text();
       const actualBytes = Buffer.byteLength(rawText, 'utf8');
-      if (actualBytes <= 0 || actualBytes > MAX_MANIFEST_BYTES) {
-        setCachedR2Manifest(cacheKey, null, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return null;
-      }
-      const liveManifest = parseReleaseArtifactsManifestObject(JSON.parse(rawText) as unknown);
-      if (!liveManifest) {
-        setCachedR2Manifest(cacheKey, null, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return null;
-      }
-      setCachedR2Manifest(cacheKey, liveManifest, R2_MANIFEST_CACHE_HIT_TTL_MS);
-      return liveManifest;
+      if (actualBytes <= 0 || actualBytes > MAX_MANIFEST_BYTES) return miss('invalid_size');
+      const parsed = parse(JSON.parse(rawText) as unknown);
+      if (!parsed) return miss('invalid_manifest');
+      const hit: R2JsonFetchResult<T> = { status: 'ok', data: parsed };
+      setCachedR2Json(cacheKey, hit, R2_MANIFEST_CACHE_HIT_TTL_MS);
+      return hit;
     } catch {
-      setCachedR2Manifest(cacheKey, null, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-      return null;
+      return miss(controller.signal.aborted ? 'timeout' : 'fetch_or_parse_failed');
     } finally {
       clearTimeout(timeoutId);
-      r2ManifestInFlight.delete(cacheKey);
+      r2JsonInFlight.delete(cacheKey);
     }
   })();
 
-  r2ManifestInFlight.set(cacheKey, promise);
+  r2JsonInFlight.set(cacheKey, promise);
   return promise;
 }
 
-async function verifyLiveR2ManifestMatchesEntry(
+async function fetchLiveR2Version(
   env: Partial<EnvConfig>,
   channel: ArtifactReleaseChannel,
-  entry: ControlledNodeReleaseArtifactEntry,
-  identity: VerifyExternalArtifactIdentity,
-): Promise<boolean> {
-  const liveManifest = await fetchLiveR2Manifest(env, channel);
-  if (!liveManifest) return false;
-  const r2Entry = findVerifiedManifestEntry(liveManifest, {
-    ...identity,
-    asset: entry.asset,
-    os: entry.os,
-    arch: entry.arch,
-    abiProfile: entry.abiProfile,
-    sha256: entry.sha256,
-    sizeBytes: entry.sizeBytes,
-    version: entry.version ?? identity.version,
-    authenticodeSignerSha256: entry.authenticodeSignerSha256,
-  });
-  return Boolean(r2Entry && r2Entry.assetFilename === entry.assetFilename);
+): Promise<string | null> {
+  const result = await fetchCachedR2Json(
+    'controlled-node',
+    env,
+    channel,
+    `${channel}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`,
+    (value) => {
+      if (!value || typeof value !== 'object' || !('version' in value) || typeof value.version !== 'string') {
+        return null;
+      }
+      return value.version.trim() || null;
+    },
+  );
+  return result?.status === 'ok' ? result.data : null;
+}
+
+interface ParsedAndroidVariantMeta {
+  sha256: string;
+  sizeBytes: number;
+}
+
+function parseAndroidVariantMeta(value: unknown): ParsedAndroidVariantMeta | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(obj.sha256)) return null;
+  if (typeof obj.sizeBytes !== 'number' || !Number.isSafeInteger(obj.sizeBytes) || obj.sizeBytes <= 0) return null;
+  return {
+    sha256: obj.sha256.toLowerCase(),
+    sizeBytes: obj.sizeBytes,
+  };
+}
+
+function parseAndroidReleaseManifestObject(raw: unknown): Omit<AndroidReleaseManifestResponse, 'variants'> & {
+  files: { withFcm: ParsedAndroidVariantMeta; withoutFcm: ParsedAndroidVariantMeta };
+} | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.schemaVersion !== 1) return null;
+  if (typeof obj.version !== 'string' || !obj.version.trim() || obj.version.length > 128) return null;
+  if (typeof obj.tag !== 'string' || !obj.tag.trim() || obj.tag.length > 128) return null;
+  if (typeof obj.updatedAt !== 'string' || !obj.updatedAt.trim() || obj.updatedAt.length > 128) return null;
+  let versionCode: number | undefined;
+  if (obj.versionCode !== undefined) {
+    if (typeof obj.versionCode !== 'number' || !Number.isSafeInteger(obj.versionCode) || obj.versionCode <= 0) {
+      return null;
+    }
+    versionCode = obj.versionCode;
+  }
+  if (!obj.files || typeof obj.files !== 'object') return null;
+  const files = obj.files as Record<string, unknown>;
+  const withFcm = parseAndroidVariantMeta(files.withFcm);
+  const withoutFcm = parseAndroidVariantMeta(files.withoutFcm);
+  if (!withFcm || !withoutFcm) return null;
+  return {
+    schemaVersion: 1,
+    version: obj.version.trim(),
+    ...(versionCode !== undefined ? { versionCode } : {}),
+    tag: obj.tag.trim(),
+    updatedAt: obj.updatedAt.trim(),
+    files: { withFcm, withoutFcm },
+  };
+}
+
+export async function fetchAndroidReleaseManifest(
+  env: Partial<EnvConfig>,
+  channel: ArtifactReleaseChannel,
+  explicitChannelQuery?: ArtifactReleaseChannel,
+): Promise<{ status: 'ok'; manifest: AndroidReleaseManifestResponse } | { status: 'not_found' | 'unavailable' }> {
+  const result = await fetchCachedR2Json(
+    'android',
+    env,
+    channel,
+    `${channel}/android/${ANDROID_RELEASE_MANIFEST_FILENAME}`,
+    parseAndroidReleaseManifestObject,
+  );
+  if (!result) return { status: 'unavailable' };
+  if (result.status === 'not_found') return { status: 'not_found' };
+  if (result.status !== 'ok' || !result.data) return { status: 'unavailable' };
+
+  const suffix = explicitChannelQuery ? `?channel=${explicitChannelQuery}` : '';
+  return {
+    status: 'ok',
+    manifest: {
+      schemaVersion: 1,
+      version: result.data.version,
+      ...(result.data.versionCode !== undefined ? { versionCode: result.data.versionCode } : {}),
+      tag: result.data.tag,
+      updatedAt: result.data.updatedAt,
+      variants: {
+        withFcm: {
+          sha256: result.data.files.withFcm.sha256,
+          sizeBytes: result.data.files.withFcm.sizeBytes,
+          downloadPath: `/api/downloads/latest/android-with-fcm${suffix}`,
+        },
+        withoutFcm: {
+          sha256: result.data.files.withoutFcm.sha256,
+          sizeBytes: result.data.files.withoutFcm.sizeBytes,
+          downloadPath: `/api/downloads/latest/android-without-fcm${suffix}`,
+        },
+      },
+    },
+  };
 }
 
 /**
  * Resolve optional external controlled-node artifact distribution in strict priority:
- * 1. Optional R2 (CDN public base URL or presigned R2 GET) — verified against live R2 release-artifacts-manifest.json
+ * 1. Optional R2 (CDN or presigned GET) when the live and shipped release versions match.
  * 2. Optional GitHub Releases deterministic flat asset URL
- * 3. null -> caller falls back to Tier 3 built-in Docker streaming
+ * 3. [] -> caller falls back to Tier 3 built-in Docker streaming
  */
+export async function resolveControlledNodeExternalArtifactCandidates(
+  dir: string,
+  env: Partial<EnvConfig>,
+  identity: VerifyExternalArtifactIdentity,
+): Promise<ResolvedExternalArtifactDistribution[]> {
+  const manifest = await loadReleaseArtifactsManifest(dir);
+  if (!manifest) return [];
+  const entry = findVerifiedManifestEntry(manifest, identity);
+  if (!entry) return [];
+
+  const candidates: ResolvedExternalArtifactDistribution[] = [];
+  const version = manifest.version ?? entry.version;
+  const channel = resolveArtifactChannel(version);
+  const r2Url = resolveR2Url(env, manifest, entry);
+  if (r2Url && version && await fetchLiveR2Version(env, channel) === version) {
+    candidates.push({ tier: 'r2', url: r2Url, entry });
+  }
+  const githubUrl = resolveGitHubUrl(env, manifest, entry);
+  if (githubUrl && githubUrl !== candidates[0]?.url) {
+    candidates.push({ tier: 'github', url: githubUrl, entry });
+  }
+  return candidates;
+}
+
 export async function resolveControlledNodeExternalArtifact(
   dir: string,
   env: Partial<EnvConfig>,
   identity: VerifyExternalArtifactIdentity,
 ): Promise<ResolvedExternalArtifactDistribution | null> {
-  const manifest = await loadReleaseArtifactsManifest(dir);
-  if (!manifest) return null;
-  const entry = findVerifiedManifestEntry(manifest, identity);
-  if (!entry) return null;
-
-  const channel = resolveArtifactChannel(manifest.version ?? entry.version);
-  const r2Url = resolveR2Url(env, manifest, entry);
-  if (r2Url && await verifyLiveR2ManifestMatchesEntry(env, channel, entry, {
-    ...identity,
-    version: identity.version ?? manifest.version,
-  })) {
-    return { tier: 'r2', url: r2Url, entry };
-  }
-  const githubUrl = resolveGitHubUrl(env, manifest, entry);
-  if (githubUrl) {
-    return { tier: 'github', url: githubUrl, entry };
-  }
-  return null;
+  const [first] = await resolveControlledNodeExternalArtifactCandidates(dir, env, identity);
+  return first ?? null;
 }
 
 export async function resolveControlledNodeManifestEntryByKey(

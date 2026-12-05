@@ -264,7 +264,7 @@ function plist(relative: string): any {
 }
 
 describe('iOS localized Action extension and shared Inbox handoff', () => {
-  const localizations = { en:'Send to IM.codes', 'zh-Hans':'发送到 IM.codes', 'zh-Hant':'傳送到 IM.codes', ja:'IM.codes に送信', ko:'IM.codes로 보내기', es:'Enviar a IM.codes', ru:'Отправить в IM.codes' };
+  const localizations = { en:'Send to IM.codes', 'zh-Hans':'发送到 IM.codes爱码', 'zh-Hant':'傳送到 IM.codes愛碼', ja:'IM.codes に送信', ko:'IM.codes로 보내기', es:'Enviar a IM.codes', ru:'Отправить в IM.codes' };
   it('declares a vertical Action extension with bounded file/image/movie/URL activation and the correct App Group', () => {
     const info = plist('../ios/App/ShareActionExtension/Info.plist');
     expect(info.CFBundleDisplayName).toBe('Send to IM.codes');
@@ -292,7 +292,7 @@ describe('iOS localized Action extension and shared Inbox handoff', () => {
     const project = read('../ios/App/App.xcodeproj/project.pbxproj');
     const ids = [...project.matchAll(/^\s*([A-F0-9]{24}) \/\*.*?\*\/ = \{/gm)].map(match => match[1]);
     expect(new Set(ids).size).toBe(ids.length);
-    for (const text of ['ShareActionExtension.appex', 'com.apple.product-type.app-extension', 'Embed App Extensions', 'dstSubfolderSpec = 13', 'com.im.codes.ShareAction', 'APPLICATION_EXTENSION_API_ONLY = YES', 'ShareActionExtension/ShareActionExtension.entitlements', 'PRODUCT_BUNDLE_IDENTIFIER = com.im.codes.ShareAction', 'MARKETING_VERSION = 1.3']) expect(project).toContain(text);
+    for (const text of ['ShareActionExtension.appex', 'com.apple.product-type.app-extension', 'Embed App Extensions', 'dstSubfolderSpec = 13', 'com.im.codes.ShareAction', 'APPLICATION_EXTENSION_API_ONLY = YES', 'ShareActionExtension/ShareActionExtension.entitlements', 'PRODUCT_BUNDLE_IDENTIFIER = com.im.codes.ShareAction', 'MARKETING_VERSION = 1.5']) expect(project).toContain(text);
     const extension = read('../ios/App/ShareActionExtension/ShareActionViewController.swift');
     expect(extension).toContain('loadFileRepresentation'); expect(extension).toContain('copyItem(at: source');
     expect(extension).toContain('moveItem(at: staging'); expect(extension).toContain('UNUserNotificationCenter.current()');
@@ -600,6 +600,69 @@ describe('voice recognition engine preference & cache switching', () => {
     }
   });
 
+  it('allows up to PC_APP_FINALIZE_DRAIN_MS (46s) even when mobile preference is system, and forwards post-stop abort:true to PC App', async () => {
+    vi.stubGlobal('Capacitor', undefined);
+    // Saved mobile recognizer preference = 'system' must NOT shrink PC App Qwen 46s drain budget!
+    input.setVoiceRecognitionEngine('system');
+    let resolveStopFalse!: () => void;
+    let pcSub: ((ev: any) => void) | null = null;
+    const stopCalls: Array<{ abort?: boolean }> = [];
+    (globalThis as any).__IMCODES_PC_APP__ = {
+      platform: 'win32',
+      voice: {
+        isNativeSpeechSupported: () => true,
+        getPermissions: vi.fn(async () => ({ mic: 'granted', speech: 'granted' })),
+        requestPermissions: vi.fn(async () => ({ mic: 'granted', speech: 'granted' })),
+        getSpeechModelStatus: vi.fn(async () => ({ selectedModel: 'qwen3-0.6b', activeBackend: 'qwen3-0.6b', state: 'ready' })),
+        startListening: vi.fn(async () => ({ ok: true })),
+        stopListening: vi.fn((opts?: { abort?: boolean }) => {
+          stopCalls.push(opts ?? {});
+          if (opts?.abort) {
+            resolveStopFalse?.();
+            return Promise.resolve();
+          }
+          return new Promise<void>((resolve) => {
+            resolveStopFalse = resolve;
+          });
+        }),
+        subscribe: (fn: (ev: any) => void) => { pcSub = fn; return () => { pcSub = null; }; },
+      },
+    };
+    vi.useFakeTimers();
+    try {
+      // 1) Slow 30s+ Qwen final drain succeeds even with mobile preference = 'system'
+      const onResult = vi.fn();
+      expect(await input.startListening(onResult)).toBe(true);
+      let stopSettled = false;
+      const stopPromise = input.stopListening().then(() => { stopSettled = true; });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(stopSettled).toBe(false);
+
+      pcSub?.({ type: 'result', text: 'Windows 慢速完整终解', isFinal: true });
+      pcSub?.({ type: 'end' });
+      resolveStopFalse();
+      await stopPromise;
+      expect(stopSettled).toBe(true);
+      expect(onResult).toHaveBeenLastCalledWith('Windows 慢速完整终解', true);
+      expect(stopCalls).toEqual([{ abort: false }]);
+
+      // 2) Renderer calls stopListening() -> still waiting for final decode -> stopListening({ abort: true }) MUST forward { abort: true } to PC bridge!
+      stopCalls.length = 0;
+      const onAbortResult = vi.fn();
+      expect(await input.startListening(onAbortResult)).toBe(true);
+      let firstStopDone = false;
+      const inflightStop = input.stopListening().then(() => { firstStopDone = true; });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(firstStopDone).toBe(false);
+      await input.stopListening({ abort: true });
+      await inflightStop;
+      expect(stopCalls).toEqual([{ abort: false }, { abort: true }]);
+    } finally {
+      vi.useRealTimers();
+      delete (globalThis as any).__IMCODES_PC_APP__;
+    }
+  });
+
   it('caches SpeechRecognition fallback while StreamingSpeech is downloading and surfaces fallback errors clearly', async () => {
     // 1. First press probes StreamingSpeech (downloading) -> falls back to platform SpeechRecognition and caches it in _prewarmCache
     bridges.streaming.available.mockResolvedValueOnce({ available: false, downloading: true, progress: 0.25 } as any);
@@ -692,9 +755,12 @@ describe('active voice service tracking & formatting', () => {
     }
   });
 
-  it('tracks PC App local speech models (1.7B, 0.6B, system) and blocks stale async status overwrites', async () => {
+  it('tracks PC App local speech models (1.7B, 0.6B, system), blocks stale system status overwrite, and preserves 25s final drain', async () => {
     vi.stubGlobal('Capacitor', undefined);
     let resolveFirstStatus!: (status: any) => void;
+    let releaseSlowStop!: () => void;
+    let deferStop = true;
+    let pcSub: ((ev: any) => void) | null = null;
     const getSpeechModelStatus = vi.fn()
       .mockImplementationOnce(() => new Promise((resolve) => { resolveFirstStatus = resolve; }))
       .mockImplementationOnce(async () => ({ selectedModel: 'qwen3-0.6b', activeBackend: 'qwen3-0.6b', state: 'ready' }))
@@ -708,33 +774,54 @@ describe('active voice service tracking & formatting', () => {
         getPermissions: vi.fn(async () => ({ mic: 'granted', speech: 'granted' })),
         requestPermissions: vi.fn(async () => ({ mic: 'granted', speech: 'granted' })),
         startListening: vi.fn(async () => ({ ok: true })),
-        stopListening: vi.fn(async () => {}),
+        stopListening: vi.fn(() => (deferStop
+          ? new Promise<void>((resolve) => { releaseSlowStop = resolve; })
+          : Promise.resolve())),
         getSpeechModelStatus,
-        subscribe: () => () => {},
+        subscribe: (fn: (ev: any) => void) => { pcSub = fn; return () => { pcSub = null; }; },
       },
     };
 
     try {
-      // Session 1 starts while status is slow; stop and immediately start Session 2 with 0.6B
+      // Session 1 starts while system status is slow; stop and immediately start Session 2 with 0.6B
       await input.startListening(vi.fn());
       await input.stopListening({ abort: true });
-      await input.startListening(vi.fn());
+      const onSession2Result = vi.fn();
+      await input.startListening(onSession2Result);
       await vi.waitFor(() => {
         expect(input.getActiveVoiceService()).toEqual({ kind: 'local_pc_model', label: 'Qwen3-ASR 0.6B' });
       });
 
-      // Stale status response from Session 1 (1.7B) must NOT overwrite Session 2 (0.6B)
-      resolveFirstStatus({ selectedModel: 'qwen3-1.7b', activeBackend: 'qwen3-1.7b', state: 'ready' });
+      // Stale status response from Session 1 ('system') arrives LATE:
+      // must NOT overwrite Session 2 label OR shrink Session 2 drain below 25s!
+      resolveFirstStatus({ selectedModel: 'system', activeBackend: 'system', state: 'ready' });
       await Promise.resolve();
       await Promise.resolve();
       expect(input.getActiveVoiceService()).toEqual({ kind: 'local_pc_model', label: 'Qwen3-ASR 0.6B' });
 
-      await input.stopListening();
+      vi.useFakeTimers();
+      try {
+        let settled = false;
+        const stopP = input.stopListening().then(() => { settled = true; });
+        await vi.advanceTimersByTimeAsync(25_000);
+        expect(settled).toBe(false);
+        pcSub?.({ type: 'result', text: '乱序后25秒终解成功', isFinal: true });
+        pcSub?.({ type: 'end' });
+        releaseSlowStop();
+        await stopP;
+        expect(settled).toBe(true);
+        expect(onSession2Result).toHaveBeenLastCalledWith('乱序后25秒终解成功', true);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      deferStop = false;
       await input.startListening(vi.fn());
       await vi.waitFor(() => {
         expect(input.getActiveVoiceService()).toEqual({ kind: 'local_pc_model' });
       });
       expect(input.formatActiveVoiceServiceLabel(input.getActiveVoiceService(), (k) => k, true)).toBe('voice.engine_system');
+      await input.stopListening();
     } finally {
       await input.stopListening({ abort: true });
       delete (globalThis as any).__IMCODES_PC_APP__;

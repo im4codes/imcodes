@@ -4,10 +4,14 @@ import {
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
   isGlobalTaskTerminalStatus,
   isNoAuditorSentinel,
+  normalizeGlobalTaskSchedulingSummary,
   type GlobalTaskFleetSnapshotFrame,
   type GlobalTaskFleetSnapshotPair,
 } from '../../../shared/global-task-mode.js';
-import { TASK_PAIR_NO_AUDITOR } from '../../../shared/task-pair.js';
+import { buildGlobalTaskAuditSummary } from '../../../shared/task-pair-brief.js';
+import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
+import { projectPairScheduling } from '../../../shared/task-pair-suspension.js';
+import { isAppliedVerdict, TASK_PAIR_NO_AUDITOR } from '../../../shared/task-pair.js';
 import { isInternalSessionDisplayValue } from '../../../shared/session-display.js';
 import { taskPairChecklistCounts } from '../../../shared/task-pair-checklist.js';
 import { getSession } from '../../store/session-store.js';
@@ -42,7 +46,15 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
   const auditorLabel = sessionLabel(state.auditor);
   const executorModel = sessionModel(state.executor, state.executorModel);
   const auditorModel = sessionModel(state.auditor, state.auditorModel);
-  const liveSummary = state.blockedNote?.trim() || state.lastVerdict?.noticeText?.trim() || undefined;
+  const lastAudit = buildGlobalTaskAuditSummary(state.lastVerdict, state.blocking);
+  const appliedNoticeText = state.lastVerdict && isAppliedVerdict(state.lastVerdict.judgement)
+    ? state.lastVerdict.noticeText?.trim()
+    : undefined;
+  // Keep independent blockedNote; fall back to compact applied audit summary for legacy clients while avoiding dumping unapplied/raw noticeText.
+  const liveSummary = state.blockedNote?.trim()
+    || lastAudit?.summary
+    || appliedNoticeText
+    || undefined;
   const startedAt = typeof state.startedAt === 'number' && Number.isFinite(state.startedAt) && state.startedAt > 0
     ? state.startedAt
     : undefined;
@@ -50,6 +62,22 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
   const endedAt = typeof rawEndedAt === 'number' && Number.isFinite(rawEndedAt) && rawEndedAt > 0
     ? rawEndedAt
     : (isGlobalTaskTerminalStatus(state.status) ? (state.updatedAt || state.createdAt || undefined) : undefined);
+  const scheduling = !isGlobalTaskTerminalStatus(state.status) && state.scheduling
+    ? (() => {
+        const store = getTaskPairStore();
+        const lookup = (id: string) => store.getPair(project, id)?.state;
+        const liveTitles = state.scheduling.dependsOn.length > 0
+          ? buildDependencyTitleRecord(state.scheduling.dependsOn, lookup)
+          : undefined;
+        const completedDepIds = state.scheduling.dependsOn.length > 0
+          ? buildDependencyCompletedIds(state.scheduling.dependsOn, lookup)
+          : undefined;
+        const mergedTitles = state.scheduling.dependencyTitles || liveTitles
+          ? { ...state.scheduling.dependencyTitles, ...liveTitles }
+          : undefined;
+        return normalizeGlobalTaskSchedulingSummary(projectPairScheduling(state.scheduling, mergedTitles, completedDepIds));
+      })()
+    : undefined;
   return {
     taskId: state.taskId,
     brain: state.brain,
@@ -65,6 +93,8 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
     ...(auditorModel ? { auditorModel } : {}),
     ...(state.auditor ? { auditor: state.auditor } : {}),
     ...(liveSummary ? { liveSummary: liveSummary.slice(0, 240) } : {}),
+    ...(lastAudit ? { lastAudit } : {}),
+    ...(scheduling ? { scheduling } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),
     ...(endedAt !== undefined ? { endedAt } : {}),
     createdAt: state.createdAt,

@@ -6,7 +6,7 @@ import type { Database } from '../db/client.js';
 import { requireAuth } from '../security/authorization.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
-import { abandonAllForTarget } from '../ws/machine-exec-registry.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { MACHINE_ACTION, evaluateMachineAction, type MachineAccessSource } from '../../../shared/machine-access-policy.js';
 import { listMachineActionAudit } from '../security/machine-exec-audit.js';
 import {
@@ -26,18 +26,35 @@ import {
 } from '../../../shared/machine-reference.js';
 import {
   listAccessibleControlledMachines,
+  listHostCliControlledMachines,
   resolveControlledMachineManagementAccess,
 } from '../share/machine-access.js';
+import {
+  resolveHostCliControlPolicy,
+  type HostCliControlPolicy,
+} from '../share/host-cli-control.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import {
   isImcodesVersionOutdated,
   parseImcodesVersion,
 } from '../../../shared/imcodes-version.js';
-import {
-  REMOTE_DESKTOP_TERMINAL_REASON,
-  REMOTE_DESKTOP_CAPABILITY,
-} from '../../../shared/remote-desktop.js';
+import { REMOTE_DESKTOP_CAPABILITY } from '../../../shared/remote-desktop.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from '../../../shared/controlled-node-worker-refresh.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+} from '../enterprise-host.js';
+
+class DeskBindingRouteAbortError extends Error {
+  constructor(
+    public readonly status: 403 | 404 | 409 | 503,
+    public readonly code: string,
+    public readonly reason?: string,
+  ) {
+    super(code);
+  }
+}
 import { randomUUID } from 'node:crypto';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
@@ -50,7 +67,6 @@ import {
   cancelPendingAutoUnlock,
   registerPendingAutoUnlock,
 } from '../ws/auto-unlock-registry.js';
-import { REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY } from '../../../shared/remote-desktop-install.js';
 import { backfillCanonicalHosts } from '../services/remote-desktop-host-identity.js';
 import {
   MACHINE_HOST_LINK_AUDIT,
@@ -66,10 +82,12 @@ import {
   CONTROLLED_NODE_UPGRADE_STATUS,
   DAEMON_UPGRADE_DELIVERY_STATUS,
   DAEMON_UPGRADE_SOURCE,
+  isWithinControlledNodeReconnectWindow,
   type ControlledNodeUpgradeStatus,
 } from '../../../shared/daemon-upgrade.js';
 import {
   CONTROLLED_NODE_WORKER_REFRESH_PHASE,
+  pickLatestControlledNodeWorkerRefresh,
   type ControlledNodeWorkerRefreshPhase,
 } from '../../../shared/controlled-node-worker-refresh.js';
 import { checkControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
@@ -82,40 +100,6 @@ export const machinesRoutes = new Hono<{
   Variables: { userId: string; role: string; nodeRole?: string; authServerId?: string };
 }>();
 
-interface ControlledRow {
-  id: string;
-  node_id: string | null;
-  team_ids: string[] | null;
-  team_names: string[] | null;
-  ref_name: string | null;
-  display_name: string | null;
-  status: string | null;
-  last_heartbeat_at: number | null;
-  exec_enabled: boolean;
-  os: string | null;
-  arch?: string | null;
-  abi_profile?: unknown;
-  daemon_version: string | null;
-  auto_unlock_configured: boolean;
-  controlled_upgrade_status: string | null;
-  controlled_upgrade_target_version: string | null;
-  controlled_upgrade_reason: string | null;
-  controlled_worker_refresh_attempt_id: string | null;
-  controlled_worker_refresh_phase: string | null;
-  controlled_worker_refresh_installed_version: string | null;
-  controlled_worker_refresh_target_version: string | null;
-  controlled_worker_refresh_artifact_sha256: string | null;
-  controlled_worker_refresh_reason: string | null;
-  controlled_worker_refresh_recorded_at: number | null;
-  host_server_id: string | null;
-  remote_desktop_host_id: string | null;
-  access_role: MachineAccessRole;
-  access_source: MachineAccessSource | null;
-  exec_granted: boolean;
-  can_rename?: boolean;
-  controlled_capabilities: unknown;
-}
-
 /**
  * Shared access-scoped controlled-machine query + DTO mapping (F1: presence is
  * read from the DB `status`/`last_heartbeat_at`, NOT per-pod WsBridge). Both the
@@ -127,6 +111,7 @@ export async function listControlledMachines(
   nowMs: number,
   /** A shared-session participant driving the owner's agent: only machines they can operate themselves are listed. */
   delegatedActorUserId?: string,
+  options?: { sourceServerId?: string; hostCliPolicy?: HostCliControlPolicy },
 ): Promise<{ machines: (MachineSummary & {
   nodeId: string;
   refName: string;
@@ -137,6 +122,10 @@ export async function listControlledMachines(
   canExecute: boolean;
   /** Browser-only live role hint; absent on legacy peers and daemon DTOs. */
   canRename?: boolean;
+  /** Browser-only presence timestamps. The daemon list allowlist excludes these. */
+  boundAtMs?: number;
+  onlineSinceMs?: number;
+  lastOfflineAtMs?: number;
   execGranted: boolean;
   accessSource?: MachineAccessSource;
   remoteDesktopHostId?: string;
@@ -145,9 +134,12 @@ export async function listControlledMachines(
   // the whole machine list as malformed.
   hostServerId?: string;
 })[]; overLimit: boolean }> {
-  const rows: ControlledRow[] = delegatedActorUserId
-    ? [...(await listActorOperableMachineAccess(db, delegatedActorUserId, nowMs, MACHINE_LIST_MAX_ITEMS + 1)).values()]
-    : await listAccessibleControlledMachines(db, userId, nowMs, MACHINE_LIST_MAX_ITEMS + 1);
+  const sourceFilter = options?.sourceServerId ? { excludePrivateOnSourceServerId: options.sourceServerId } : undefined;
+  const rows = delegatedActorUserId
+    ? [...(await listActorOperableMachineAccess(db, delegatedActorUserId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, options?.sourceServerId)).values()]
+    : options?.hostCliPolicy?.enabled
+      ? await listHostCliControlledMachines(db, options.hostCliPolicy, MACHINE_LIST_MAX_ITEMS + 1)
+      : await listAccessibleControlledMachines(db, userId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, false, sourceFilter);
   // The bound is on the authenticated actual actor's fleet, not the source owner's.
   const overLimit = rows.length > MACHINE_LIST_MAX_ITEMS;
   const page = rows.slice(0, MACHINE_LIST_MAX_ITEMS);
@@ -179,6 +171,12 @@ export async function listControlledMachines(
     const online = r.status === 'online'
       && typeof r.last_heartbeat_at === 'number'
       && nowMs - r.last_heartbeat_at < MACHINE_PRESENCE_STALENESS_MS;
+    const onlineSinceMs = online ? r.last_online_at ?? r.last_heartbeat_at : undefined;
+    const lastOfflineAtMs = online
+      ? r.last_offline_at
+      : r.status === 'online'
+        ? r.last_heartbeat_at ?? r.last_offline_at
+        : r.last_offline_at ?? r.last_heartbeat_at;
     const capabilities = validateControlledNodeCapabilities(r.controlled_capabilities);
     // Only a parseable release is echoed back: the string arrives from the node
     // itself, so this keeps arbitrary reported text out of every consumer.
@@ -194,9 +192,9 @@ export async function listControlledMachines(
       && Object.values(CONTROLLED_NODE_WORKER_REFRESH_PHASE).includes(
         persistedWorkerRefreshPhase as ControlledNodeWorkerRefreshPhase,
       )
-      ? persistedWorkerRefreshPhase
+      ? persistedWorkerRefreshPhase as ControlledNodeWorkerRefreshPhase
       : null;
-    const workerRefresh = liveWorkerRefresh ?? (r.controlled_worker_refresh_attempt_id
+    const persistedWorkerRefresh = r.controlled_worker_refresh_attempt_id
       && workerRefreshPhase
       && typeof r.controlled_worker_refresh_recorded_at === 'number'
       ? {
@@ -209,22 +207,31 @@ export async function listControlledMachines(
         ...(r.controlled_worker_refresh_reason ? { reason: r.controlled_worker_refresh_reason } : {}),
         recordedAt: r.controlled_worker_refresh_recorded_at,
       }
-      : undefined);
+      : undefined;
+    const workerRefresh = pickLatestControlledNodeWorkerRefresh(persistedWorkerRefresh, liveWorkerRefresh);
     const platformKey = `${typeof r.os === 'string' ? r.os.trim().toLowerCase() : ''}|${typeof r.arch === 'string' ? r.arch.trim().toLowerCase() : ''}|${typeof r.abi_profile === 'string' ? r.abi_profile.trim().toLowerCase() : ''}`;
     const artifactAvailable = availabilityByPlatformKey.get(platformKey) ?? true;
     const persistedUpgradeStatus = Object.values(CONTROLLED_NODE_UPGRADE_STATUS)
       .includes(r.controlled_upgrade_status as ControlledNodeUpgradeStatus)
       ? r.controlled_upgrade_status as ControlledNodeUpgradeStatus
       : null;
+    const offlineUpgradingExpired = !online
+      && persistedUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING
+      && !isWithinControlledNodeReconnectWindow(r.last_heartbeat_at, nowMs);
     const upgrade = !artifactAvailable
       ? null
-      : persistedUpgradeStatus
+      : persistedUpgradeStatus && !offlineUpgradingExpired
         ? {
           status: persistedUpgradeStatus,
           ...(r.controlled_upgrade_target_version ? { targetVersion: r.controlled_upgrade_target_version } : {}),
           ...(r.controlled_upgrade_reason ? { reason: r.controlled_upgrade_reason } : {}),
         }
-        : liveUpgrade;
+        : liveUpgrade && (!offlineUpgradingExpired || (
+          liveUpgrade.status !== CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING
+          && liveUpgrade.status !== CONTROLLED_NODE_UPGRADE_STATUS.CURRENT
+        ))
+          ? liveUpgrade
+          : null;
     const canExecute = evaluateMachineAction({
       accessRole: r.access_role,
       accessSource: r.access_source,
@@ -240,13 +247,12 @@ export async function listControlledMachines(
       displayName: r.display_name ?? r.node_id,
       online,
       nodeRole: NODE_ROLE.CONTROLLED,
-      // Actor-facing execute state must match the relay gate: group members,
-      // viewers, and participant shares without an explicit grant are false.
+      // Actor-facing execute state must match the relay gate: owner and any
+      // effective participant (direct share or machine group) follow exec_enabled; viewers are false.
       execEnabled: canExecute,
       accessRole: r.access_role,
-      // Operating is not executing: the browser is told whether THIS actor may run commands / move files on the device (an owner, or a
-      // participant share with the owner's execute grant), where the access comes from, and whether a grant is held. A turn that was
-      // started by a share participant cannot use exec_remote, but other actions follow its real grant.
+      // Operating vs executing: the browser is told whether THIS actor may run commands / move files on the device (an owner, or an
+      // effective participant from direct share or machine group), where the access comes from, and whether the DB flag is set.
       canExecute,
       execGranted: r.exec_granted === true,
       ...(r.can_rename === true && r.access_role !== 'owner' ? { canRename: true } : {}),
@@ -268,6 +274,9 @@ export async function listControlledMachines(
       ...(capabilities.ok && capabilities.value.length > 0 ? { capabilities: capabilities.value } : {}),
       ...(canonicalMachineOs(r.os) ? { os: canonicalMachineOs(r.os) } : {}),
       ...(typeof r.last_heartbeat_at === 'number' ? { lastSeenMs: r.last_heartbeat_at } : {}),
+      ...(typeof r.created_at === 'number' && Number.isFinite(r.created_at) ? { boundAtMs: r.created_at } : {}),
+      ...(typeof onlineSinceMs === 'number' && Number.isFinite(onlineSinceMs) ? { onlineSinceMs } : {}),
+      ...(typeof lastOfflineAtMs === 'number' && Number.isFinite(lastOfflineAtMs) ? { lastOfflineAtMs } : {}),
       ...(daemonVersion ? { daemonVersion } : {}),
       // The comparison stays here: only the Server knows its release target,
       // and a browser must not have to guess what "current" means.
@@ -299,6 +308,7 @@ export async function listControlledMachines(
 machinesRoutes.get('/', requireAuth(), async (c) => {
   let userId = c.get('userId' as never) as string;
   let delegatedActorUserId: string | undefined;
+  let sourceServerId: string | undefined;
   const now = Date.now();
   // Browser discovery is also the bounded, resumable provisioning seam for an
   // Owner whose remote-desktop node predates canonical host identity. This is
@@ -306,8 +316,9 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
   // the additive identity field.
   const authenticatedDaemon = c.get('nodeRole') === NODE_ROLE.FULL
     && typeof c.get('authServerId') === 'string';
+  let hostCliPolicy: HostCliControlPolicy | undefined;
   if (authenticatedDaemon) {
-    const sourceServerId = c.get('authServerId') as string;
+    sourceServerId = c.get('authServerId') as string;
     const operational = await resolveMachineOperationalUser(c.env.DB, {
       token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
       signingKey: c.env.JWT_SIGNING_KEY,
@@ -316,7 +327,17 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
       now,
     });
     if (!operational) return c.json({ error: 'forbidden' }, 403);
-    if (operational.authorityKind === 'absent' && await isSharedOrContributedServer(c.env.DB, sourceServerId, now)) {
+    hostCliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
+      sourceServerId,
+      sourceOwnerUserId: operational.userId,
+      authorityKind: operational.authorityKind,
+      now,
+    });
+    if (
+      operational.authorityKind === 'absent'
+      && !hostCliPolicy.enabled
+      && await isSharedOrContributedServer(c.env.DB, sourceServerId, now)
+    ) {
       return c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403);
     }
     userId = operational.userId;
@@ -330,7 +351,13 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
       now,
     });
   }
-  const { machines, overLimit } = await listControlledMachines(c.env.DB, userId, now, delegatedActorUserId);
+  const { machines, overLimit } = await listControlledMachines(
+    c.env.DB,
+    userId,
+    now,
+    delegatedActorUserId,
+    authenticatedDaemon ? { sourceServerId, hostCliPolicy } : undefined,
+  );
   if (overLimit) {
     return c.json({ error: 'machine_list_over_limit', maxItems: MACHINE_LIST_MAX_ITEMS }, 413);
   }
@@ -409,10 +436,14 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth(), async (c) => {
   if (!availability.available) {
     return c.json({ error: availability.reason ?? 'executable_not_built' }, 409);
   }
-  const result = WsBridge.get(serverId).requestDaemonUpgrade({
+  const bridge = WsBridge.get(serverId);
+  const result = bridge.requestDaemonUpgrade({
     targetVersion: process.env.APP_VERSION,
     source: DAEMON_UPGRADE_SOURCE.MANUAL,
   });
+  if (result.deliveryStatus === DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE || !bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+  }
   if (!result.ok) {
     return c.json({ error: result.reason ?? 'upgrade_request_failed', deliveryStatus: result.deliveryStatus }, 400);
   }
@@ -473,31 +504,77 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_body', reason: 'desk_required' }, 400);
   const { teamId, member } = parsed.data;
 
-  // Only the machine's own owner may file it, and only while it is live.
-  const machine = await c.env.DB.queryOne<{ id: string }>(
-    `SELECT id FROM servers
-      WHERE id = $1 AND user_id = $2 AND node_role = $3 AND revoked_at IS NULL`,
-    [serverId, userId, NODE_ROLE.CONTROLLED],
-  );
-  if (!machine) return c.json({ error: 'not_found' }, 404);
+  const plugin = getLoadedEnterpriseServerPlugin();
+  try {
+    await mutateAndRevalidateMachineGroupAccess(c.env.DB, { serverId }, async (tx) => {
+      await assertEnterpriseSchemaGuardInTx(tx, plugin);
 
-  // Putting a machine INTO a group requires managing that group. Taking it out
-  // requires nothing beyond owning the machine, which is checked above --
-  // otherwise an owner removed from the group could never get their own machine
-  // back out of it.
-  if (member) {
-    const membership = await c.env.DB.queryOne<{ role: string }>(
-      `SELECT tm.role FROM team_members tm
-         JOIN teams t ON t.id = tm.team_id
-        WHERE tm.team_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')`,
-      [teamId, userId],
-    );
-    if (!membership) return c.json({ error: 'forbidden', reason: 'desk_membership_required' }, 403);
-  }
-  await mutateAndRevalidateMachineGroupAccess(c.env.DB, { serverId }, (tx) => member
-    ? tx.execute(`INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)
+      // Only the machine's own owner may file it, and only while it is live.
+      const machine = await tx.queryOne<{ id: string; user_id: string }>(
+        `SELECT id, user_id FROM servers
+          WHERE id = $1 AND user_id = $2 AND node_role = $3 AND revoked_at IS NULL
+          FOR UPDATE`,
+        [serverId, userId, NODE_ROLE.CONTROLLED],
+      );
+      if (!machine) {
+        throw new DeskBindingRouteAbortError(404, 'not_found');
+      }
+
+      // Putting a machine INTO a group requires managing that group. Taking it out
+      // requires nothing beyond owning the machine, which is checked above --
+      // otherwise an owner removed from the group could never get their own machine
+      // back out of it.
+      if (member) {
+        const membership = await tx.queryOne<{ role: string }>(
+          `SELECT tm.role FROM team_members tm
+             JOIN teams t ON t.id = tm.team_id
+            WHERE tm.team_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')`,
+          [teamId, userId],
+        );
+        if (!membership) {
+          throw new DeskBindingRouteAbortError(403, 'forbidden', 'desk_membership_required');
+        }
+      }
+
+      let teamEnterpriseId: string | null = null;
+      const colRow = await tx.queryOne<{ exists?: boolean }>(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'teams' AND column_name = 'enterprise_id') AS exists",
+      );
+      if (colRow?.exists) {
+        const teamRow = await tx.queryOne<{ enterprise_id?: string | null }>(
+          'SELECT enterprise_id FROM teams WHERE id = $1',
+          [teamId],
+        );
+        teamEnterpriseId = teamRow?.enterprise_id ?? null;
+      }
+      if (plugin?.applyMachineDeskBindingInTx) {
+        const decision = await plugin.applyMachineDeskBindingInTx(tx, {
+          teamId,
+          serverId,
+          actorUserId: userId,
+          machineOwnerUserId: machine.user_id,
+          teamEnterpriseId,
+          member,
+        });
+        if (!decision.allowed) {
+          throw new DeskBindingRouteAbortError(decision.status, decision.error);
+        }
+      }
+      return member
+        ? tx.execute(`INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)
        ON CONFLICT (server_id, team_id) DO NOTHING`, [serverId, teamId, Date.now()])
-    : tx.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [serverId, teamId]));
+        : tx.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [serverId, teamId]);
+    });
+  } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
+    }
+    if (err instanceof DeskBindingRouteAbortError) {
+      return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
+    }
+    throw err;
+  }
 
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
@@ -576,17 +653,7 @@ machinesRoutes.post('/:serverId/revoke', requireAuth(), async (c) => {
     [serverId, now, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
-  // Drop the live connection immediately (the `:serverId` path is ingress
-  // pod-sticky, so this request lands on the pod holding the WS). A reconnect is
-  // rejected by the revoked_at check in WebSocket auth. Any in-flight exec is
-  // abandoned to `null` → the source sees an indeterminate outcome (the command
-  // may already have run on the node), never a fabricated success/failure.
-  try {
-    const bridge = WsBridge.get(serverId);
-    bridge.stopAllRemoteDesktop(REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED);
-    bridge.kickDaemon();
-    abandonAllForTarget(serverId);
-  } catch { /* offline / other pod */ }
+  await daemonPodRebalancer.stopMachineExecution(c.env.DB, [row.id], true);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({ userId, action: 'machine.revoke', ip, details: { serverId } }, c.env.DB).catch(() => {});
   return c.json({ ok: true });
@@ -615,7 +682,7 @@ machinesRoutes.post('/:serverId/exec-enabled', requireAuth(), async (c) => {
     [serverId, parsed.data.enabled, NODE_ROLE.CONTROLLED],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
-  if (!parsed.data.enabled) stopExecutionOnDevice(serverId);
+  if (!parsed.data.enabled) await daemonPodRebalancer.stopMachineExecution(c.env.DB, [serverId]);
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
     userId,
@@ -625,21 +692,6 @@ machinesRoutes.post('/:serverId/exec-enabled', requireAuth(), async (c) => {
   }, c.env.DB).catch(() => {});
   return c.json({ ok: true, execEnabled: parsed.data.enabled });
 });
-
-/**
- * Everything that is running or waiting on a device stops when its exec switch goes off: remote-desktop peers end, and every pending
- * exec / computer-use result wait is abandoned (the caller sees an indeterminate outcome, never a late success). New commands are refused
- * by the next admission, and a command already admitted re-reads the switch immediately before it is sent.
- */
-function stopExecutionOnDevice(serverId: string): void {
-  try {
-    const bridge = WsBridge.get(serverId);
-    // This route is pod-sticky by serverId. Terminate every peer immediately
-    // after the DB mutation; worker lease expiry remains the lost-message guard.
-    bridge.stopAllRemoteDesktop(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
-    abandonAllForTarget(serverId);
-  } catch { /* offline / other pod: the database switch is what every pod reads next */ }
-}
 
 // POST /api/machines/exec-enabled — the owner's KILL SWITCH for every device they own, at once. It can only turn execution OFF: turning
 // everything on at once is not a convenience worth having.
@@ -654,7 +706,7 @@ machinesRoutes.post('/exec-enabled', requireAuth(), async (c) => {
       RETURNING id`,
     [userId, NODE_ROLE.CONTROLLED],
   );
-  for (const device of switched) stopExecutionOnDevice(device.id);
+  await daemonPodRebalancer.stopMachineExecution(c.env.DB, switched.map((device) => device.id));
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({
     userId,
@@ -739,6 +791,7 @@ machinesRoutes.post('/:serverId/auto-unlock', requireAuth(), async (c) => {
   }), generation);
   if (sent !== 'sent') {
     cancelPendingAutoUnlock(requestId);
+    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({ error: 'node_offline' }, 503);
   }
   const result = await pending;
@@ -782,12 +835,15 @@ machinesRoutes.post('/:serverId/remote-desktop-permissions', requireAuth(), asyn
   if (owned.status !== 'online'
     || typeof owned.last_heartbeat_at !== 'number'
     || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+    if (!WsBridge.find(serverId)?.isDaemonConnected()) {
+      daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    }
     return c.json({ error: 'node_offline' }, 503);
   }
   const bridge = WsBridge.get(serverId);
-  if (bridge.tryRequestControlledNodeRemoteDesktopPermissions(
-    bridge.daemonConnectionGeneration(),
-  ) !== 'sent') {
+  const delivery = bridge.tryRequestControlledNodeRemoteDesktopPermissions(bridge.daemonConnectionGeneration());
+  if (delivery !== 'sent') {
+    if (delivery === 'offline') daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({ error: 'node_offline' }, 503);
   }
   logAudit({
@@ -806,24 +862,6 @@ machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth(), async (c)
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
   const owned = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, Date.now());
   if (!owned) return c.json({ error: 'not_found' }, 404);
-  const capabilities = validateControlledNodeCapabilities(owned.controlled_capabilities);
-  // Whichever platform advertised that it can install. The OS was checked
-  // here as well as the capability, which made the capability redundant on
-  // Windows and made every other platform unreachable -- a macOS node that
-  // advertised it could install was refused by the layer above it.
-  const installable = capabilities.ok
-    && (capabilities.value.includes(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
-      || capabilities.value.includes(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY));
-  // A controlled node may briefly advertise both capabilities while the
-  // server's durable snapshot catches up with a reconnect (notably Linux:
-  // the worker is present but the Xvfb desktop is not).  The install request
-  // is idempotent and the node-side handler decides whether provisioning or
-  // repair is still needed, so rejecting the mixed snapshot would strand the
-  // one action that can make the node usable.  Keep the capability gate, but
-  // do not turn a stale READY token into a permanent 409.
-  if (!installable) {
-    return c.json({ error: 'remote_desktop_worker_not_installable' }, 409);
-  }
   if (isImcodesVersionOutdated(owned.daemon_version, process.env.APP_VERSION)) {
     return c.json({ error: 'node_update_pending' }, 409);
   }
@@ -831,11 +869,22 @@ machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth(), async (c)
   if (owned.status !== 'online'
     || typeof owned.last_heartbeat_at !== 'number'
     || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+    if (!WsBridge.find(serverId)?.isDaemonConnected()) {
+      daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    }
     return c.json({ error: 'node_offline' }, 503);
   }
   const bridge = WsBridge.get(serverId);
   const generation = bridge.daemonConnectionGeneration();
-  if (bridge.tryInstallControlledNodeRemoteDesktopWorker(generation) !== 'sent') {
+  const dispatchResult = bridge.tryInstallControlledNodeRemoteDesktopWorker(generation);
+  if (dispatchResult === 'already_configuring') {
+    return c.json({ ok: true, configuring: true }, 202);
+  }
+  if (dispatchResult === 'not_installable') {
+    return c.json({ error: 'remote_desktop_worker_not_installable' }, 409);
+  }
+  if (dispatchResult !== 'sent') {
+    if (dispatchResult === 'offline') daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({ error: 'node_offline' }, 503);
   }
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
@@ -868,12 +917,16 @@ machinesRoutes.post('/:serverId/remote-desktop-worker/refresh', requireAuth(), a
   if (owned.status !== 'online'
     || typeof owned.last_heartbeat_at !== 'number'
     || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+    if (!WsBridge.find(serverId)?.isDaemonConnected()) {
+      daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    }
     return c.json({ error: 'node_offline' }, 503);
   }
   const bridge = WsBridge.get(serverId);
   const generation = bridge.daemonConnectionGeneration();
   const delivery = bridge.tryRefreshControlledNodeRemoteDesktopWorker(generation);
   if (delivery !== 'sent') {
+    if (delivery === 'offline') daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     return c.json({
       error: delivery === 'generation_changed' ? 'node_connection_changed' : 'node_offline',
     }, delivery === 'generation_changed' ? 409 : 503);

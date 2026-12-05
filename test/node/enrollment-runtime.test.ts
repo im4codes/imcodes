@@ -70,8 +70,10 @@ import {
   type WorkerConsentInboundFrame,
 } from '../../src/node/remote-desktop-consent-ipc.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_INSTALL_MSG,
+  REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
 } from '../../shared/remote-desktop-install.js';
 import { DAEMON_VERSION } from '../../src/util/version.js';
 import { DAEMON_UPGRADE_BLOCK_REASON } from '../../shared/daemon-upgrade.js';
@@ -1862,6 +1864,142 @@ describe('controlled node enrollment and runtime', () => {
     runtime.stop();
   });
 
+  it('advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY while Linux desktop provisioning is in flight and reverts on failure or transitions to ready', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-linux-configuring-'));
+    temporaryDirs.push(dir);
+    const workerPath = join(dir, 'imcodes-linux-remote-desktop-worker');
+    await writeFile(workerPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const remoteDesktopWorker = new LinuxRemoteDesktopWorkerHost(() => {}, { workerPath });
+    const sockets: MockSocket[] = [];
+    let displayUp = false;
+    let resolveProvision: ((res: { ok: true; user: string } | { ok: false; reason: 'install_failed'; detail: string }) => void) | null = null;
+    const provision = vi.fn(() => new Promise<{ ok: true; user: string } | { ok: false; reason: 'install_failed'; detail: string }>((resolve) => {
+      resolveProvision = resolve;
+    }));
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const next = new MockSocket();
+      sockets.push(next);
+      return next;
+    }, {
+      platform: 'linux',
+      arch: 'x64',
+      remoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => displayUp,
+        provisionSupported: () => true,
+        provision,
+      },
+    });
+    runtime.start();
+    sockets[0]!.open();
+    const initial = JSON.parse(sockets[0]!.sent[0]!) as { capabilities: string[] };
+    expect(initial.capabilities).toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(initial.capabilities).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+
+    // Trigger provisioning; holds open across the configuring republish debounce.
+    sockets[0]!.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    const configuringSocket = sockets.at(-1)!;
+    configuringSocket.open();
+    const configuringAuth = JSON.parse(configuringSocket.sent[0]!) as { capabilities: string[] };
+    expect(configuringAuth.capabilities).toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    expect(configuringAuth.capabilities).not.toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(resolveRemoteDesktopSessionProfile(configuringAuth.capabilities)).toBeNull();
+
+    // Duplicate click while configuring stays idempotent (no second provision call).
+    configuringSocket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(provision).toHaveBeenCalledTimes(1);
+
+    // If provisioning fails, configuring clears in finally and reverts to installable.
+    const countBeforeFail = sockets.length;
+    resolveProvision!({ ok: false, reason: 'install_failed', detail: 'apt_failed' });
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(countBeforeFail), { timeout: 5_000 });
+    const failedSocket = sockets.at(-1)!;
+    failedSocket.open();
+    const revertedAuth = JSON.parse(failedSocket.sent[0]!) as { capabilities: string[] };
+    expect(revertedAuth.capabilities).toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(revertedAuth.capabilities).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+
+    // Second attempt succeeds -> transitions cleanly from configuring to ready linux_x11.
+    const countBeforeSecond = sockets.length;
+    failedSocket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(countBeforeSecond), { timeout: 5_000 });
+    const configuring2 = sockets.at(-1)!;
+    configuring2.open();
+    expect((JSON.parse(configuring2.sent[0]!) as { capabilities: string[] }).capabilities)
+      .toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+
+    const countBeforeReady = sockets.length;
+    displayUp = true;
+    resolveProvision!({ ok: true, user: 'ai' });
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(countBeforeReady), { timeout: 5_000 });
+    const readySocket = sockets.at(-1)!;
+    readySocket.open();
+    const readyAuth = JSON.parse(readySocket.sent[0]!) as { capabilities: string[] };
+    expect(readyAuth.capabilities).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    expect(readyAuth.capabilities).not.toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(resolveRemoteDesktopSessionProfile(readyAuth.capabilities)?.capture).toBe('linux_x11');
+    runtime.stop();
+  });
+
+  it('advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY while Windows missing-worker repair is in flight and reverts if repair fails', async () => {
+    const sockets: MockSocket[] = [];
+    let resolveRepair: ((res: { ok: false; reason: string }) => void) | null = null;
+    const repairMissingRemoteDesktopWorker = vi.fn(() => new Promise<{ ok: false; reason: string }>((resolve) => {
+      resolveRepair = resolve;
+    }));
+    const remoteDesktopWorker = {
+      available: vi.fn(() => false),
+      handle: vi.fn(async () => false),
+      applyAutoUnlockSecret: vi.fn(async () => false),
+      autoUnlockConfigured: vi.fn(async () => false),
+      close: vi.fn(),
+    };
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const next = new MockSocket();
+      sockets.push(next);
+      return next;
+    }, {
+      platform: 'win32',
+      arch: 'x64',
+      remoteDesktopWorker,
+      repairMissingRemoteDesktopWorker,
+    });
+    runtime.start();
+    sockets[0]!.open();
+    sockets[0]!.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(repairMissingRemoteDesktopWorker).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    const cfgSocket = sockets.at(-1)!;
+    cfgSocket.open();
+    const cfgAuth = JSON.parse(cfgSocket.sent[0]!) as { capabilities: string[] };
+    expect(cfgAuth.capabilities).toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    expect(cfgAuth.capabilities).not.toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+
+    const beforeFail = sockets.length;
+    resolveRepair!({ ok: false, reason: 'download_failed' });
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(beforeFail), { timeout: 5_000 });
+    const revSocket = sockets.at(-1)!;
+    revSocket.open();
+    const revAuth = JSON.parse(revSocket.sent[0]!) as { capabilities: string[] };
+    expect(revAuth.capabilities).toContain(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY);
+    expect(revAuth.capabilities).not.toContain(REMOTE_DESKTOP_CONFIGURING_CAPABILITY);
+    runtime.stop();
+  });
+
   it('repairs missing worker binary instead of re-installing Linux desktop when display is already available', async () => {
     const socket = new MockSocket();
     const remoteDesktopWorker = {
@@ -1905,6 +2043,326 @@ describe('controlled node enrollment and runtime', () => {
     socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
     await vi.waitFor(() => expect(repairMissingRemoteDesktopWorker).toHaveBeenCalledOnce());
     expect(provision).not.toHaveBeenCalled();
+    runtime.stop();
+  });
+
+  it('auto-provisions headless Linux desktop after auth grace when elevated and respects cooldown backoff', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-linux-autoprovision-'));
+    temporaryDirs.push(dir);
+    const workerPath = join(dir, 'imcodes-linux-remote-desktop-worker');
+    await writeFile(workerPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const remoteDesktopWorker = new LinuxRemoteDesktopWorkerHost(() => {}, { workerPath });
+    const sockets: MockSocket[] = [];
+    let now = 50_000;
+    let displayUp = false;
+    const provision = vi.fn()
+      .mockResolvedValueOnce({ ok: false as const, reason: 'install_failed' as const, detail: 'transient' })
+      .mockImplementationOnce(async () => {
+        displayUp = true;
+        return { ok: true as const, user: 'dev' };
+      });
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const next = new MockSocket();
+      sockets.push(next);
+      return next;
+    }, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => now,
+      remoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => displayUp,
+        provisionSupported: () => true,
+        provision,
+        checkElevation: vi.fn(async () => true),
+      },
+    });
+    runtime.start();
+    sockets[0]!.open();
+    await Promise.resolve();
+
+    // First ack sets auth grace (10s); must NOT trigger yet.
+    sockets[0]!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    now += 9_999;
+    sockets[0]!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await Promise.resolve();
+    expect(provision).not.toHaveBeenCalled();
+
+    // Passing auth grace triggers once, even if repeated acks arrive during cooldown.
+    now += 1;
+    sockets[0]!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledOnce());
+    sockets[0]!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await Promise.resolve();
+    expect(provision).toHaveBeenCalledOnce();
+
+    // After 5m retry cooldown elapses, next ack retries cleanly and upgrades capabilities.
+    now += 5 * 60_000;
+    sockets[0]!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(1), { timeout: 10_000 });
+    sockets.at(-1)!.open();
+    const after = JSON.parse(sockets.at(-1)!.sent[0]!) as { capabilities: string[] };
+    expect(resolveRemoteDesktopSessionProfile(after.capabilities)?.capture).toBe('linux_x11');
+    runtime.stop();
+  });
+
+  it('does not auto-provision Linux desktop when sudo is required, checkElevation throws, or upgrade is in flight', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-linux-nosudo-'));
+    temporaryDirs.push(dir);
+    const workerPath = join(dir, 'imcodes-linux-remote-desktop-worker');
+    await writeFile(workerPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    // 1. checkElevation resolves false -> advertises SUDO_REQUIRED, never auto-provisions.
+    let now = 10_000;
+    const socketsSudo: MockSocket[] = [];
+    const provisionSudo = vi.fn();
+    const workerSudo = new LinuxRemoteDesktopWorkerHost(() => {}, { workerPath });
+    const runtimeSudo = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const s = new MockSocket();
+      socketsSudo.push(s);
+      return s;
+    }, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => now,
+      remoteDesktopWorker: workerSudo,
+      linuxDesktop: {
+        displayAvailable: () => false,
+        provisionSupported: () => true,
+        provision: provisionSudo,
+        checkElevation: vi.fn(async () => false),
+      },
+    });
+    runtimeSudo.start();
+    socketsSudo[0]!.open();
+    await vi.waitFor(() => expect(socketsSudo.length).toBeGreaterThanOrEqual(2));
+    const republishSudo = JSON.parse(socketsSudo.at(-1)!.sent[0] ?? 'null');
+    socketsSudo.at(-1)!.open();
+    const latestCaps = JSON.parse(socketsSudo.at(-1)!.sent[0]!) as { capabilities: string[] };
+    expect(latestCaps.capabilities).toContain(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY);
+    void republishSudo;
+    socketsSudo.at(-1)!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    now += 20_000;
+    socketsSudo.at(-1)!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(provisionSudo).not.toHaveBeenCalled();
+    runtimeSudo.stop();
+
+    // 2. checkElevation throws -> fails closed to sudo required, never auto-provisions.
+    let nowErr = 10_000;
+    const socketsErr: MockSocket[] = [];
+    const provisionErr = vi.fn();
+    const workerErr = new LinuxRemoteDesktopWorkerHost(() => {}, { workerPath });
+    const runtimeErr = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => {
+      const s = new MockSocket();
+      socketsErr.push(s);
+      return s;
+    }, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => nowErr,
+      remoteDesktopWorker: workerErr,
+      linuxDesktop: {
+        displayAvailable: () => false,
+        provisionSupported: () => true,
+        provision: provisionErr,
+        checkElevation: vi.fn(async () => { throw new Error('elevation probe failed'); }),
+      },
+    });
+    runtimeErr.start();
+    socketsErr[0]!.open();
+    await Promise.resolve();
+    socketsErr.at(-1)!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    nowErr += 20_000;
+    socketsErr.at(-1)!.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(provisionErr).not.toHaveBeenCalled();
+    runtimeErr.stop();
+
+    // 3. Worker missing (repair claims upgradeInFlight = true) -> skips desktop auto-provision until repair finishes.
+    let nowUpg = 10_000;
+    const sockUpg = new MockSocket();
+    const provisionUpg = vi.fn();
+    const repairMock = vi.fn(async () => ({ ok: true as const, targetVersion: DAEMON_VERSION }));
+    const runtimeUpg = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => sockUpg, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => nowUpg,
+      remoteDesktopWorker: {
+        available: vi.fn(() => false),
+        handle: vi.fn(async () => false),
+        applyAutoUnlockSecret: vi.fn(async () => false),
+        autoUnlockConfigured: vi.fn(async () => false),
+        close: vi.fn(),
+      },
+      repairMissingRemoteDesktopWorker: repairMock,
+      linuxDesktop: {
+        displayAvailable: () => false,
+        provisionSupported: () => true,
+        provision: provisionUpg,
+        checkElevation: vi.fn(async () => true),
+      },
+    });
+    runtimeUpg.start();
+    sockUpg.open();
+    await Promise.resolve();
+    sockUpg.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    nowUpg += 10_000;
+    sockUpg.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await vi.waitFor(() => expect(repairMock).toHaveBeenCalledOnce());
+    expect(provisionUpg).not.toHaveBeenCalled();
+    runtimeUpg.stop();
+  });
+
+  it('serializes DAEMON_UPGRADE behind pending Linux desktop provisioning and launches it once after provision settles', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-linux-upgrade-mutex-'));
+    temporaryDirs.push(dir);
+    const workerPath = join(dir, 'imcodes-linux-remote-desktop-worker');
+    await writeFile(workerPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const remoteDesktopWorker = new LinuxRemoteDesktopWorkerHost(() => {}, { workerPath });
+    const socket = new MockSocket();
+    let now = 10_000;
+    let displayUp = false;
+    let resolveProvision!: (value: { ok: true; user: string }) => void;
+    const provision = vi.fn(() => new Promise<{ ok: true; user: string }>((resolve) => {
+      resolveProvision = resolve;
+    }));
+    const startSelfUpgrade = vi.fn(async () => ({ ok: true as const, targetVersion: '2026.12.1', artifactSha256: 'c'.repeat(64) }));
+    const repairMissingRemoteDesktopWorker = vi.fn(async () => ({ ok: true as const, targetVersion: DAEMON_VERSION }));
+
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => now,
+      remoteDesktopWorker,
+      startSelfUpgrade,
+      repairMissingRemoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => displayUp,
+        provisionSupported: () => true,
+        provision,
+        checkElevation: vi.fn(async () => true),
+      },
+    });
+    runtime.start();
+    socket.open();
+    await Promise.resolve();
+
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    now += 10_000;
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledOnce());
+
+    // While provision is still pending, both DAEMON_UPGRADE and extra heartbeat_acks must defer cleanly.
+    socket.emit('message', JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.DAEMON_UPGRADE,
+      targetVersion: '2026.12.1',
+    }));
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(startSelfUpgrade).not.toHaveBeenCalled();
+    expect(repairMissingRemoteDesktopWorker).not.toHaveBeenCalled();
+    expect(socket.sent.map((raw) => JSON.parse(raw))).toContainEqual(expect.objectContaining({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.ALREADY_IN_PROGRESS,
+      targetVersion: '2026.12.1',
+    }));
+
+    // Once provisioning finishes, deferred upgrade starts exactly once.
+    displayUp = true;
+    resolveProvision({ ok: true, user: 'dev' });
+    await vi.waitFor(() => expect(startSelfUpgrade).toHaveBeenCalledOnce());
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(startSelfUpgrade).toHaveBeenCalledOnce();
+    expect(repairMissingRemoteDesktopWorker).not.toHaveBeenCalled();
+    runtime.stop();
+  });
+
+  it('defers worker repair during Linux desktop provisioning and runs post-provision repair only after releasing provision flag', async () => {
+    const socket = new MockSocket();
+    let now = 10_000;
+    let provisionSettled = false;
+    let resolveProvision!: (value: { ok: true; user: string }) => void;
+    const provision = vi.fn(() => new Promise<{ ok: true; user: string }>((resolve) => {
+      resolveProvision = resolve;
+    }));
+    let sawRepairWhileProvisionActive = false;
+    const repairMissingRemoteDesktopWorker = vi.fn(async () => {
+      if (!provisionSettled) sawRepairWhileProvisionActive = true;
+      return { ok: true as const, targetVersion: DAEMON_VERSION };
+    });
+
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => now,
+      remoteDesktopWorker: {
+        available: vi.fn(() => false),
+        handle: vi.fn(async () => false),
+        applyAutoUnlockSecret: vi.fn(async () => false),
+        autoUnlockConfigured: vi.fn(async () => false),
+        close: vi.fn(),
+      },
+      repairMissingRemoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => false,
+        provisionSupported: () => true,
+        provision,
+        checkElevation: vi.fn(async () => true),
+      },
+    });
+    runtime.start();
+    socket.open();
+    await Promise.resolve();
+
+    // First ack sets auth grace; trigger manual desktop install before grace elapses.
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledOnce());
+
+    // Even after repair auth grace passes, worker repair must NOT start while provision is in flight.
+    now += 20_000;
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(repairMissingRemoteDesktopWorker).not.toHaveBeenCalled();
+
+    // After provision finishes and clears linuxDesktopProvisionInFlight, post-provision repair runs once.
+    provisionSettled = true;
+    resolveProvision({ ok: true, user: 'dev' });
+    await vi.waitFor(() => expect(repairMissingRemoteDesktopWorker).toHaveBeenCalledOnce());
+    expect(sawRepairWhileProvisionActive).toBe(false);
     runtime.stop();
   });
 
@@ -2652,5 +3110,131 @@ describe('controlled runtime Remote Desktop disconnect survival & deferred upgra
     } finally {
       runtime.stop();
     }
+  });
+
+  it('aborts self-upgrade handoff via canHandoff if remote desktop becomes active mid-download, emits SESSION_BUSY, and replays on disconnect', async () => {
+    const socket = new MockSocket();
+    let rdActive = false;
+    let releaseDownload!: () => void;
+    const downloadStarted = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    let resolveDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => {
+      resolveDownload = resolve;
+    });
+    let firstAttempt = true;
+    const startSelfUpgrade = vi.fn(async (_cred, targetVersion, deps) => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        releaseDownload();
+        await downloadGate;
+        if (deps?.canHandoff && !deps.canHandoff()) {
+          return { ok: false as const, deferred: true, reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY, targetVersion };
+        }
+      }
+      return { ok: true as const, targetVersion, artifactSha256: 'f'.repeat(64) };
+    });
+    const remoteDesktopWorker = {
+      available: vi.fn(() => true),
+      activeConnections: vi.fn(() => rdActive ? [{}] : []),
+      handle: vi.fn(async () => false),
+      close: vi.fn(),
+    };
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-toctou',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'win32',
+      arch: 'x64',
+      remoteDesktopWorker,
+      startSelfUpgrade,
+    });
+    runtime.start();
+    socket.open();
+
+    socket.emit('message', JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.DAEMON_UPGRADE,
+      targetVersion: '2026.9.9999',
+    }));
+    await downloadStarted;
+    rdActive = true; // RD connects while download is in flight
+    resolveDownload();
+
+    await vi.waitFor(() => expect(socket.sent.map(JSON.parse)).toContainEqual({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+      targetVersion: '2026.9.9999',
+    }));
+    expect(socket.sent.map(JSON.parse).some((f) => f.type === DAEMON_MSG.UPGRADING)).toBe(false);
+
+    // RD ends -> deferred upgrade replays cleanly!
+    rdActive = false;
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await vi.waitFor(() => expect(startSelfUpgrade).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(socket.sent.map(JSON.parse)).toContainEqual(expect.objectContaining({
+      type: DAEMON_MSG.UPGRADING,
+      targetVersion: '2026.9.9999',
+    })));
+    runtime.stop();
+  });
+
+  it('refuses Linux desktop provision while remote desktop is busy and skips reload/startup if RD becomes busy during provision', async () => {
+    const socket = new MockSocket();
+    let rdActive = true;
+    let displayAvailable = false;
+    let resolveProvision!: () => void;
+    const provisionStarted = new Promise<void>((r) => { resolveProvision = r; });
+    let finishProvision!: () => void;
+    const provisionGate = new Promise<void>((r) => { finishProvision = r; });
+    const provision = vi.fn(async () => {
+      resolveProvision();
+      await provisionGate;
+      displayAvailable = true;
+      return { ok: true as const, user: 'imcodes-desktop' };
+    });
+    const reloadFromDisk = vi.fn(() => true);
+    const remoteDesktopWorker = {
+      available: vi.fn(() => true),
+      librariesAvailable: vi.fn(() => true),
+      reloadFromDisk,
+      activeConnections: vi.fn(() => rdActive ? [{}] : []),
+      handle: vi.fn(async () => false),
+      close: vi.fn(),
+    };
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-linux-prov',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'linux',
+      arch: 'x64',
+      remoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => displayAvailable,
+        provisionSupported: () => true,
+        provision,
+      },
+    });
+    runtime.start();
+    socket.open();
+
+    // 1) Busy at entry -> refuses provisionLinuxDesktop
+    socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(provision).not.toHaveBeenCalled();
+
+    // 2) Idle at entry, becomes busy during await provision() -> skips reloadFromDisk
+    rdActive = false;
+    socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await provisionStarted;
+    rdActive = true;
+    finishProvision();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(reloadFromDisk).not.toHaveBeenCalled();
+    runtime.stop();
   });
 });

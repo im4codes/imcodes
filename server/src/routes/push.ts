@@ -12,20 +12,27 @@
  * servers detect "I have no push credentials configured" and relay everything
  * via POST /api/push/relay back to the central server.
  */
-import { USER_STATUS, isUserStatusActive } from '../../../shared/user-status.js';
+import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
+import { createHmac } from 'node:crypto';
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
+import { timingSafeEqual, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { requireAuth } from '../security/authorization.js';
-import { timingSafeEqual } from '../security/crypto.js';
+import { loadUserAccess } from '../security/user-status.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { SignJWT, importPKCS8 } from 'jose';
 import logger from '../util/logger.js';
 import {
+  APNS_CATEGORY_ASK_QUESTION,
+  APNS_CATEGORY_ASK_QUESTION_REPLY,
+  APNS_MAX_PAYLOAD_BYTES,
   PUSH_PLATFORM_IOS,
   PUSH_PLATFORM_ANDROID_FCM,
   PUSH_PLATFORM_ANDROID_JPUSH,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
+  PUSH_REPLY_ACTION_JWT_TYPE,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   isPushPlatform,
   isPushNotificationType,
@@ -39,10 +46,147 @@ import {
 import { listAccessibleControlledMachines } from '../share/machine-access.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
+import { PUSH_STREAM_KEEPALIVE_MS, PUSH_STREAM_MAX_BUFFERED_CHUNKS, pushStreamHub, type PushStreamCredential } from '../services/push-stream-hub.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from '../security/effective-team-membership.js';
 
-export const pushRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+export const pushRoutes = new Hono<{
+  Bindings: Env;
+  Variables: {
+    userId: string;
+    role: string;
+    keyId?: string;
+  };
+}>();
 
 const APNS_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
+const PUSH_UNREGISTER_JWT_TYPE = 'push-unregister';
+const PUSH_UNREGISTER_TOKEN_TTL_SECS = 365 * 24 * 3600;
+const PUSH_REPLY_BINDING_TTL_MS = 7 * 24 * 3600 * 1000;
+const MAX_TRACKED_REPLY_INVALIDATIONS = 10_000;
+const pushReplyInvalidatedBeforeMs = new Map<string, number>();
+
+export function normalizeOriginUrl(rawUrl: string | null | undefined): string | undefined {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return undefined;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+export function invalidatePushReplyBindingsForUser(userId: string | null | undefined, nowMs = Date.now()): void {
+  const trimmed = typeof userId === 'string' ? userId.trim() : '';
+  if (!trimmed) return;
+  const prev = pushReplyInvalidatedBeforeMs.get(trimmed) ?? 0;
+  pushReplyInvalidatedBeforeMs.set(trimmed, Math.max(prev, nowMs));
+  while (pushReplyInvalidatedBeforeMs.size > MAX_TRACKED_REPLY_INVALIDATIONS) {
+    const oldest = pushReplyInvalidatedBeforeMs.keys().next().value;
+    if (oldest === undefined) break;
+    pushReplyInvalidatedBeforeMs.delete(oldest);
+  }
+}
+
+function computePushReplyMac(
+  signingKey: string,
+  input: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin: string;
+    iatMs: number;
+  },
+): string {
+  const canonical = [
+    PUSH_REPLY_ACTION_JWT_TYPE,
+    input.userId,
+    input.serverId,
+    input.session,
+    input.toolUseId,
+    input.serverOrigin,
+    String(input.iatMs),
+  ].join('\0');
+  return createHmac('sha256', signingKey).update(canonical).digest('hex').slice(0, 32);
+}
+
+export function signPushReplyBinding(
+  signingKey: string,
+  input: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin?: string;
+    iatMs?: number;
+  },
+): string {
+  const iatMs = typeof input.iatMs === 'number' && Number.isFinite(input.iatMs) ? Math.floor(input.iatMs) : Date.now();
+  const serverOrigin = normalizeOriginUrl(input.serverOrigin) ?? '';
+  const mac = computePushReplyMac(signingKey, {
+    userId: input.userId,
+    serverId: input.serverId,
+    session: input.session,
+    toolUseId: input.toolUseId,
+    serverOrigin,
+    iatMs,
+  });
+  return `${iatMs}.${mac}`;
+}
+
+export function verifyPushReplyBinding(
+  token: string,
+  signingKey: string,
+  expected: {
+    userId: string;
+    serverId: string;
+    session: string;
+    toolUseId: string;
+    serverOrigin?: string;
+    apiKeyCreatedAtMs?: number | null;
+    sessionsValidAfterMs?: number | null;
+    nowMs?: number;
+  },
+): { ok: true; iatMs: number } | { ok: false; error: string } {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return { ok: false, error: 'invalid_reply_binding' };
+  const iatRaw = token.slice(0, dotIdx);
+  const mac = token.slice(dotIdx + 1);
+  if (!/^\d+$/.test(iatRaw) || !/^[a-f0-9]{32}$/i.test(mac)) {
+    return { ok: false, error: 'invalid_reply_binding' };
+  }
+  const iatMs = Number(iatRaw);
+  const nowMs = expected.nowMs ?? Date.now();
+  if (!Number.isFinite(iatMs) || iatMs > nowMs + 60_000 || nowMs - iatMs > PUSH_REPLY_BINDING_TTL_MS) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  const serverOrigin = normalizeOriginUrl(expected.serverOrigin) ?? '';
+  const expectedMac = computePushReplyMac(signingKey, {
+    userId: expected.userId,
+    serverId: expected.serverId,
+    session: expected.session,
+    toolUseId: expected.toolUseId,
+    serverOrigin,
+    iatMs,
+  });
+  if (!timingSafeEqual(mac.toLowerCase(), expectedMac)) {
+    return { ok: false, error: 'invalid_reply_binding' };
+  }
+  const invalidatedBefore = pushReplyInvalidatedBeforeMs.get(expected.userId);
+  if (invalidatedBefore !== undefined && iatMs <= invalidatedBefore) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  if (typeof expected.apiKeyCreatedAtMs === 'number' && Number.isFinite(expected.apiKeyCreatedAtMs) && expected.apiKeyCreatedAtMs > iatMs) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  if (typeof expected.sessionsValidAfterMs === 'number' && Number.isFinite(expected.sessionsValidAfterMs) && expected.sessionsValidAfterMs > iatMs) {
+    return { ok: false, error: 'notification_binding_expired' };
+  }
+  return { ok: true, iatMs };
+}
 const pushRelayRateLimiter = new MemoryRateLimiter();
 const PUSH_RELAY_RATE_LIMIT = 60;
 const PUSH_RELAY_RATE_WINDOW_MS = 60_000;
@@ -51,10 +195,174 @@ export function isValidApnsDeviceToken(token: string): boolean {
   return APNS_DEVICE_TOKEN_RE.test(token);
 }
 
-// Auth required for register/unregister/preferences; relay is protected by optional PUSH_RELAY_SECRET + rate limit
+async function checkPushStreamApiKeyState(
+  db: Database,
+  userId: string,
+  keyId: string,
+): Promise<{ ok: true; sessionEpoch: number } | { ok: false; status: 401 | 403; error: string }> {
+  const access = await loadUserAccess(db, userId);
+  if (!access) {
+    return { ok: false, status: 401, error: 'unauthorized' };
+  }
+  if (!isUserStatusActive(access.status)) {
+    return { ok: false, status: 403, error: userStatusDenialCode(access.status) };
+  }
+  const row = await db.queryOne<{ id: string }>(
+    `SELECT id FROM api_keys
+      WHERE id = $1 AND user_id = $2
+        AND revoked_at IS NULL
+        AND (grace_expires_at IS NULL OR grace_expires_at > $3)`,
+    [keyId, userId, Date.now()],
+  );
+  if (!row) {
+    return { ok: false, status: 401, error: 'unauthorized' };
+  }
+  return { ok: true, sessionEpoch: access.sessionsValidAfter };
+}
+
+// Auth required for register/preferences/stream; /unregister verifies either active auth,
+// a scoped push-unregister credential issued at registration, or proof of an owned revoked/disabled key.
 pushRoutes.use('/register', requireAuth());
-pushRoutes.use('/unregister', requireAuth());
 pushRoutes.use('/preferences', requireAuth());
+pushRoutes.use('/stream', requireAuth({ refuseDaemonCredential: true }));
+
+// GET /api/push/stream — lightweight SSE push stream for native clients without FCM (e.g. Android withoutFcm)
+pushRoutes.get('/stream', async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const keyId = c.get('keyId' as never) as string | undefined;
+  if (!keyId) {
+    // Restrict background SSE push stream to native API key Bearer credentials with a real keyId.
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  let state: Awaited<ReturnType<typeof checkPushStreamApiKeyState>>;
+  try {
+    state = await checkPushStreamApiKeyState(c.env.DB, userId, keyId);
+  } catch (err) {
+    logger.warn({ err, userId, keyId }, 'Push stream API key verification failed');
+    return c.json({ error: 'service_unavailable' }, 503);
+  }
+  if (!state.ok) {
+    return c.json({ error: state.error }, state.status);
+  }
+  const credential: PushStreamCredential = { kind: 'api_key', keyId };
+
+  const encoder = new TextEncoder();
+  const signal = c.req.raw.signal;
+  let cleanupFn: (() => void) | null = null;
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let cleaned = false;
+      let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+      let unsubscribe: (() => void) | null = null;
+
+      const sendChunk = (chunk: string): boolean => {
+        if (cleaned) return false;
+        const desired = controller.desiredSize;
+        if (desired !== null && desired <= -PUSH_STREAM_MAX_BUFFERED_CHUNKS) {
+          logger.warn({ userId, desiredSize: desired }, 'Closing slow SSE push stream consumer');
+          cleanup();
+          return false;
+        }
+        try {
+          controller.enqueue(encoder.encode(chunk));
+          return true;
+        } catch {
+          cleanup();
+          return false;
+        }
+      };
+
+      const onAbort = (): void => {
+        cleanup();
+      };
+
+      const cleanup = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        if (keepaliveTimer !== null) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = null;
+        }
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {
+          // ignore
+        }
+        if (unsubscribe) {
+          const fn = unsubscribe;
+          unsubscribe = null;
+          fn();
+        }
+        try {
+          controller.close();
+        } catch {
+          // ignore already-closed controller
+        }
+      };
+
+      cleanupFn = cleanup;
+
+      if (signal.aborted) {
+        cleanup();
+        return;
+      }
+
+      unsubscribe = pushStreamHub.subscribe(userId, {
+        send: sendChunk,
+        close: cleanup,
+        credential,
+        sessionEpoch: state.sessionEpoch,
+      });
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      if (!sendChunk(': connected\n\n')) {
+        cleanup();
+        return;
+      }
+
+      keepaliveTimer = setInterval(() => {
+        if (cleaned) return;
+        void checkPushStreamApiKeyState(c.env.DB, userId, keyId)
+          .then((nextState) => {
+            if (cleaned) return;
+            if (!nextState.ok) {
+              cleanup();
+              return;
+            }
+            if (!sendChunk(': keepalive\n\n')) {
+              cleanup();
+            }
+          })
+          .catch((err) => {
+            // Transient DB hiccup must not revoke/abort an active SSE session prematurely;
+            // keepalive continues and next tick re-checks DB state.
+            logger.warn({ err, userId, keyId }, 'Push stream API key revalidation failed (transient)');
+            if (!cleaned && !sendChunk(': keepalive\n\n')) {
+              cleanup();
+            }
+          });
+      }, PUSH_STREAM_KEEPALIVE_MS);
+      if (typeof (keepaliveTimer as { unref?: () => void }).unref === 'function') {
+        (keepaliveTimer as { unref: () => void }).unref();
+      }
+    },
+    cancel() {
+      cleanupFn?.();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+      Connection: 'keep-alive',
+    },
+  });
+});
 
 // POST /api/push/register — store device token for user
 pushRoutes.post('/register', async (c) => {
@@ -71,6 +379,7 @@ pushRoutes.post('/register', async (c) => {
     ? rawTypes.filter(isPushNotificationType)
     : undefined;
 
+  let registeredOk = false;
   try {
     if (hasExplicitTypes) {
       await c.env.DB.execute(
@@ -107,11 +416,24 @@ pushRoutes.post('/register', async (c) => {
         [userId, body.token, body.platform, seededTypes, Date.now()],
       );
     }
+    registeredOk = true;
   } catch (err) {
     logger.warn({ err }, 'push_tokens insert failed');
   }
 
-  return c.json({ ok: true });
+  const unregisterToken = registeredOk && c.env.JWT_SIGNING_KEY
+    ? signJwt(
+        {
+          type: PUSH_UNREGISTER_JWT_TYPE,
+          sub: userId,
+          tok: sha256Hex(body.token),
+        },
+        c.env.JWT_SIGNING_KEY,
+        PUSH_UNREGISTER_TOKEN_TTL_SECS,
+      )
+    : undefined;
+
+  return c.json({ ok: true, ...(unregisterToken ? { unregisterToken } : {}) });
 });
 
 // GET /api/push/preferences — get notification types and allowed servers preferences
@@ -232,14 +554,94 @@ pushRoutes.post('/preferences', async (c) => {
 
 // DELETE /api/push/unregister — remove device token
 pushRoutes.delete('/unregister', async (c) => {
-  const userId = c.get('userId' as never) as string;
-  const body = await c.req.json<{ token: string }>().catch(() => null);
-  if (!body?.token) return c.json({ error: 'token required' }, 400);
+  const body = await c.req.json<{ token?: unknown; unregisterToken?: unknown }>().catch(() => null);
+  const token = typeof body?.token === 'string' ? body.token : '';
+  if (!token) return c.json({ error: 'token required' }, 400);
+
+  let targetUserId: string | null = null;
+  if (typeof body?.unregisterToken === 'string' && body.unregisterToken.length > 0) {
+    const signingKey = c.env.JWT_SIGNING_KEY;
+    if (!signingKey) {
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    const payload = verifyJwt(body.unregisterToken, signingKey);
+    if (
+      !payload
+      || payload.type !== PUSH_UNREGISTER_JWT_TYPE
+      || typeof payload.sub !== 'string'
+      || !payload.sub
+      || typeof payload.tok !== 'string'
+      || !timingSafeEqual(payload.tok, sha256Hex(token))
+    ) {
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    targetUserId = payload.sub;
+  } else {
+    let authed = false;
+    const authResponse = await requireAuth()(c as never, async () => {
+      authed = true;
+    });
+    if (authed) {
+      const resolvedUserId = c.get('userId' as never) as string | undefined;
+      const resolvedServerId = c.get('serverId' as never) as string | undefined;
+      if (resolvedServerId || !resolvedUserId) {
+        return c.json({ error: 'unauthorized' }, 401);
+      }
+      targetUserId = resolvedUserId;
+    } else {
+      // Recovery branch for devices whose login API key was revoked or owner disabled
+      // before an upgrade that persisted unregisterToken: cryptographic proof of the
+      // departing user's raw key authorizes deleting ONLY this device token for that owner.
+      const authHeader = c.req.header('Authorization');
+      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (bearer) {
+        let row: {
+          user_id: string;
+          revoked_at: number | null;
+          grace_expires_at: number | null;
+          user_status: string;
+        } | null = null;
+        try {
+          row = await c.env.DB.queryOne<{
+            user_id: string;
+            revoked_at: number | null;
+            grace_expires_at: number | null;
+            user_status: string;
+          }>(
+            `SELECT ak.user_id, ak.revoked_at, ak.grace_expires_at, u.status AS user_status
+               FROM api_keys ak
+               JOIN users u ON u.id = ak.user_id
+              WHERE ak.key_hash = $1
+              LIMIT 1`,
+            [sha256Hex(bearer)],
+          );
+        } catch (err) {
+          logger.error({ err }, 'Failed to verify recovery key during push unregister');
+          return c.json({ error: 'failed to unregister push token' }, 500);
+        }
+        if (row) {
+          const now = Date.now();
+          const keyRevoked = row.revoked_at !== null || (row.grace_expires_at !== null && row.grace_expires_at <= now);
+          const userInactive = !isUserStatusActive(row.user_status);
+          if (keyRevoked || userInactive) {
+            targetUserId = row.user_id;
+          }
+        }
+      }
+      if (!targetUserId) {
+        return authResponse instanceof Response ? authResponse : c.json({ error: 'unauthorized' }, 401);
+      }
+    }
+  }
 
   try {
     await c.env.DB.execute('DELETE FROM push_tokens WHERE user_id = $1 AND token = $2',
-      [userId, body.token]);
-  } catch { /* ignore */ }
+      [targetUserId, token]);
+    invalidatePushReplyBindingsForUser(targetUserId);
+  } catch (err) {
+    logger.error({ err, userId: targetUserId }, 'Failed to unregister push token');
+    return c.json({ error: 'failed to unregister push token' }, 500);
+  }
 
   return c.json({ ok: true });
 });
@@ -345,29 +747,50 @@ export interface PushPayload {
   serverId?: string;
   eventId?: string;
   suppressMobilePush?: boolean;
+  suppressTokenPush?: boolean;
+  suppressStreamPush?: boolean;
   suppressDesktopPush?: boolean;
 }
 
-async function getAccessiblePushServerIds(db: Database, userId: string): Promise<string[]> {
+export async function getAccessiblePushServerIds(db: Database, userId: string): Promise<string[]> {
   // Only needed when user.push_enabled_server_ids is null (auto-default enables
   // push iff the user has exactly one accessible server). Fetch at most 2 distinct
   // IDs per side instead of loading full server rows and 5,000+ controlled hosts.
+  const fullServersQuery = isEffectiveTeamMembershipPluginActive()
+    ? (async () => {
+        const { allTeamIds } = await resolveEffectiveTeamIds(db, userId);
+        return db.query<{ id: string }>(
+          `SELECT id FROM (
+             SELECT s.id
+               FROM servers s
+              WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
+             UNION
+             SELECT s.id
+               FROM servers s
+               JOIN machine_groups mg ON mg.server_id = s.id
+              WHERE mg.team_id = ANY($3::text[]) AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
+           ) AS accessible_full
+           LIMIT 2`,
+          [userId, NODE_ROLE.CONTROLLED, allTeamIds],
+        );
+      })()
+    : db.query<{ id: string }>(
+        `SELECT id FROM (
+           SELECT s.id
+             FROM servers s
+            WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
+           UNION
+           SELECT s.id
+             FROM servers s
+             JOIN machine_groups mg ON mg.server_id = s.id
+             JOIN team_members tm ON tm.team_id = mg.team_id
+            WHERE tm.user_id = $1 AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
+         ) AS accessible_full
+         LIMIT 2`,
+        [userId, NODE_ROLE.CONTROLLED],
+      );
   const [fullServerRows, controlledMachines] = await Promise.all([
-    db.query<{ id: string }>(
-      `SELECT id FROM (
-         SELECT s.id
-           FROM servers s
-          WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
-         UNION
-         SELECT s.id
-           FROM servers s
-           JOIN machine_groups mg ON mg.server_id = s.id
-           JOIN team_members tm ON tm.team_id = mg.team_id
-          WHERE tm.user_id = $1 AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
-       ) AS accessible_full
-       LIMIT 2`,
-      [userId, NODE_ROLE.CONTROLLED],
-    ),
+    fullServersQuery,
     listAccessibleControlledMachines(db, userId, Date.now(), 2),
   ]);
   const ids = new Set<string>();
@@ -378,10 +801,17 @@ async function getAccessiblePushServerIds(db: Database, userId: string): Promise
 
 function resolvePushEventId(payload: PushPayload, targetServerId: string | null): string {
   const explicit = typeof payload.eventId === 'string' ? payload.eventId.trim() : '';
-  if (explicit) return explicit;
+  if (explicit) {
+    return Buffer.byteLength(explicit, 'utf8') <= 128
+      ? explicit
+      : `evt_${sha256Hex(explicit).slice(0, 32)}`;
+  }
   const scope = payload.data?.session ?? payload.data?.taskId ?? '';
   const eventType = payload.data?.type ?? payload.type ?? 'push';
-  return `${eventType}:${targetServerId ?? ''}:${scope}:${payload.title}:${payload.body}`;
+  const raw = `${eventType}:${targetServerId ?? ''}:${scope}:${payload.title}:${payload.body}`;
+  return Buffer.byteLength(raw, 'utf8') <= 128
+    ? raw
+    : `evt_${sha256Hex(raw).slice(0, 32)}`;
 }
 
 /**
@@ -390,7 +820,14 @@ function resolvePushEventId(payload: PushPayload, targetServerId: string | null)
  */
 export async function dispatchPush(payload: PushPayload, env: Env): Promise<void>;
 export async function dispatchPush(payload: PushPayload, db: Database, env?: Env): Promise<void>;
-export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database, maybeEnv?: Env): Promise<void> {
+export async function dispatchPush(
+  payload: PushPayload,
+  envOrDb: Env | Database,
+  maybeEnv?: Env,
+  hubOverrides?: {
+    globalHub?: typeof globalTaskHub;
+  },
+): Promise<void> {
   let db: Database;
   let env: Env;
 
@@ -401,6 +838,7 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
     db = envOrDb as Database;
     env = maybeEnv!;
   }
+  const taskHub = hubOverrides?.globalHub ?? globalTaskHub;
 
   const targetServerId = resolvePushPayloadServerId(payload);
 
@@ -468,9 +906,17 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
   const desktopAllowed = userNotificationTypes !== null
     ? (!payload.type || userNotificationTypes.includes(payload.type))
     : (matchingTokens.length > 0 || !payload.type);
+  const streamAllowed = desktopAllowed;
 
-  if (matchingTokens.length === 0 && !desktopAllowed) return;
-  if ((matchingTokens.length === 0 || payload.suppressMobilePush) && (!desktopAllowed || payload.suppressDesktopPush)) return;
+  const wantsDesktop = desktopAllowed && !payload.suppressDesktopPush;
+  const wantsTokenMobile = matchingTokens.length > 0 && !payload.suppressMobilePush && !payload.suppressTokenPush;
+  const wantsStreamMobile = streamAllowed && (
+    payload.suppressStreamPush === false
+      ? true
+      : (!payload.suppressMobilePush && !payload.suppressStreamPush)
+  );
+
+  if (!wantsDesktop && !wantsTokenMobile && !wantsStreamMobile) return;
 
   if (targetServerId && !shouldBypassServerPushMute(payload.type)) {
     if (Array.isArray(rawEnabledServerIds)) {
@@ -481,10 +927,12 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
     }
   }
 
-  if (desktopAllowed && !payload.suppressDesktopPush) {
-    await globalTaskHub.notifyPushNotification(db, {
+  const eventId = resolvePushEventId(payload, targetServerId);
+
+  if (wantsDesktop) {
+    await taskHub.notifyPushNotification(db, {
       userId: payload.userId,
-      eventId: resolvePushEventId(payload, targetServerId),
+      eventId,
       title: payload.title,
       body: payload.body,
       ...(payload.type ? { notificationType: payload.type } : {}),
@@ -498,20 +946,69 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
     });
   }
 
-  if (matchingTokens.length === 0 || payload.suppressMobilePush) return;
+  if (!wantsTokenMobile && !wantsStreamMobile) return;
 
-  // Atomically increment badge count and read the new value
-  let badgeCount = 1;
-  try {
-    const rows = await db.query<{ badge_count: number }>(
-      'UPDATE users SET badge_count = badge_count + 1 WHERE id = $1 RETURNING badge_count',
-      [payload.userId],
-    );
-    if (rows.length > 0) badgeCount = rows[0].badge_count;
-  } catch (err) {
-    logger.warn({ err, userId: payload.userId }, 'Failed to increment badge_count — falling back to 1');
+  // Atomically increment shared user badge_count ONLY for matching mobile push tokens (APNs/FCM/JPush).
+  // SSE-only clients must never inflate APNs/FCM badges or trigger spurious DB writes when no replica has SSE.
+  let badgeCount: number | undefined;
+  if (wantsTokenMobile) {
+    badgeCount = 1;
+    try {
+      const rows = await db.query<{ badge_count: number }>(
+        'UPDATE users SET badge_count = badge_count + 1 WHERE id = $1 RETURNING badge_count',
+        [payload.userId],
+      );
+      if (rows.length > 0) badgeCount = rows[0].badge_count;
+    } catch (err) {
+      logger.warn({ err, userId: payload.userId }, 'Failed to increment badge_count — falling back to 1');
+    }
+    payload.badge = badgeCount;
   }
-  payload.badge = badgeCount;
+
+  let effectivePayload = payload;
+  if (payload.data?.type === 'ask.question') {
+    const nextData: Record<string, string> = { ...payload.data, userId: payload.userId };
+    const serverOrigin = nextData.serverOrigin || normalizeOriginUrl(env.SERVER_URL) || '';
+    if (serverOrigin) {
+      nextData.serverOrigin = serverOrigin;
+    }
+    const signingKey = typeof env.JWT_SIGNING_KEY === 'string' ? env.JWT_SIGNING_KEY.trim() : '';
+    const sid = targetServerId ?? nextData.serverId ?? '';
+    const ses = nextData.session ?? '';
+    const tid = nextData.toolUseId ?? '';
+    if (signingKey && sid && ses && tid && serverOrigin && !nextData.replyAuth) {
+      nextData.replyAuth = signPushReplyBinding(signingKey, {
+        userId: payload.userId,
+        serverId: sid,
+        session: ses,
+        toolUseId: tid,
+        serverOrigin,
+      });
+    }
+    if (!nextData.userId || !nextData.serverOrigin || !nextData.toolUseId || !nextData.replyAuth) {
+      delete nextData.interactive;
+      delete nextData.recommendedAnswer;
+      delete nextData.recommendedLabel;
+    }
+    effectivePayload = { ...payload, data: nextData };
+  }
+
+  if (wantsStreamMobile) {
+    await taskHub.notifyPushStream(db, {
+      userId: effectivePayload.userId,
+      eventId,
+      title: effectivePayload.title,
+      body: effectivePayload.body,
+      ...(effectivePayload.type ? { notificationType: effectivePayload.type } : {}),
+      ...(badgeCount != null ? { badge: badgeCount } : {}),
+      ...(effectivePayload.data ? { data: effectivePayload.data } : {}),
+      ts: Date.now(),
+    }).catch((err) => {
+      logger.warn({ err, userId: effectivePayload.userId }, 'SSE pushStream notification emit failed');
+    });
+  }
+
+  if (!wantsTokenMobile) return;
 
   const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
   const hasFcm = !!env.FCM_SERVICE_ACCOUNT_JSON?.trim();
@@ -528,13 +1025,13 @@ export async function dispatchPush(payload: PushPayload, envOrDb: Env | Database
     try {
       if (relayUrl) {
         // Self-hosted: relay through central server
-        await relayPush(relayUrl, token, platform, payload, relayClientSecret);
+        await relayPush(relayUrl, token, platform, effectivePayload, relayClientSecret);
       } else if (platform === PUSH_PLATFORM_IOS && hasApns) {
-        await sendApns(token, payload, env);
+        await sendApns(token, effectivePayload, env);
       } else if (platform === PUSH_PLATFORM_ANDROID_FCM && hasFcm) {
-        await sendFcm(token, payload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
+        await sendFcm(token, effectivePayload, env.FCM_SERVICE_ACCOUNT_JSON!, env.FCM_PROJECT_ID);
       } else if (platform === PUSH_PLATFORM_ANDROID_JPUSH && hasJpush) {
-        await sendJpush(token, payload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
+        await sendJpush(token, effectivePayload, env.JPUSH_APP_KEY!, env.JPUSH_MASTER_SECRET!);
       }
     } catch (err) {
       logger.warn({ token: token.slice(0, 10) + '...', platform, err: err instanceof Error ? err.message : err }, 'Push dispatch failed');
@@ -616,6 +1113,167 @@ async function getApnsJwt(env: Env): Promise<string> {
   return jwt;
 }
 
+function apnsPayloadSize(obj: Record<string, unknown>): number {
+  return Buffer.byteLength(JSON.stringify(obj), 'utf8');
+}
+
+function truncateUtf8ByPrefix(value: string, maxChars: number, suffix = '…'): string {
+  const chars = Array.from(value);
+  if (chars.length <= maxChars) return value;
+  if (maxChars <= 0) return '';
+  if (maxChars <= suffix.length) return chars.slice(0, maxChars).join('');
+  return chars.slice(0, maxChars - suffix.length).join('') + suffix;
+}
+
+function fitStringFieldToApnsBudget(
+  buildCandidate: (str: string) => Record<string, unknown>,
+  raw: string,
+  maxBytes: number,
+  suffix = '…',
+): string {
+  const chars = Array.from(raw);
+  let lo = 0;
+  let hi = chars.length;
+  let best = '';
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidateStr = mid === chars.length ? raw : truncateUtf8ByPrefix(raw, mid, suffix);
+    if (apnsPayloadSize(buildCandidate(candidateStr)) <= maxBytes) {
+      best = candidateStr;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/** Build APNs JSON payload guaranteed <= 4096 UTF-8 bytes; exported for unit tests. */
+export function buildApnsPayload(payload: PushPayload): Record<string, unknown> {
+  const isAskQuestion =
+    payload.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
+    || payload.data?.type === 'ask.question';
+  const rawData: Record<string, string> = { ...(payload.data ?? {}) };
+  const hasToolUseId = typeof rawData.toolUseId === 'string' && rawData.toolUseId.trim().length > 0;
+
+  const assemble = (
+    title: string,
+    body: string,
+    data: Record<string, string>,
+    category?: string,
+  ): Record<string, unknown> => ({
+    aps: {
+      alert: { title, body },
+      sound: 'default',
+      badge: payload.badge ?? 1,
+      'mutable-content': 1,
+      ...(category ? { category } : {}),
+      ...(isAskQuestion ? { 'interruption-level': 'time-sensitive' } : {}),
+    },
+    ...data,
+  });
+
+  const currentCategory = (data: Record<string, string>): string | undefined => {
+    if (!isAskQuestion || !hasToolUseId || data.interactive !== '1') return undefined;
+    const hasRec = typeof data.recommendedAnswer === 'string' && data.recommendedAnswer.trim().length > 0;
+    return hasRec ? APNS_CATEGORY_ASK_QUESTION : APNS_CATEGORY_ASK_QUESTION_REPLY;
+  };
+
+  let title = payload.title;
+  let body = payload.body;
+  let candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  // Step 1: Drop recommendedLabel and its "\n推荐: ..." body suffix before shrinking recommendedAnswer or identity fields.
+  const recLabel = rawData.recommendedLabel;
+  if (recLabel) {
+    delete rawData.recommendedLabel;
+    const suffix = `\n推荐: ${recLabel}`;
+    if (body.endsWith(suffix)) {
+      body = body.slice(0, body.length - suffix.length);
+    }
+    candidate = assemble(title, body, rawData, currentCategory(rawData));
+    if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+      return candidate;
+    }
+  }
+
+  // Step 2: Shrink alert body while preserving full interactive identity & recommendedAnswer (if at least 40 chars of body still fit).
+  const bodyMinChars = Math.min(Array.from(body).length, 40);
+  const fittedBodyWithRec = fitStringFieldToApnsBudget(
+    (b) => assemble(title, b, rawData, currentCategory(rawData)),
+    body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  if (Array.from(fittedBodyWithRec).length >= bodyMinChars && apnsPayloadSize(assemble(title, fittedBodyWithRec, rawData, currentCategory(rawData))) <= APNS_MAX_PAYLOAD_BYTES) {
+    return assemble(title, fittedBodyWithRec, rawData, currentCategory(rawData));
+  }
+
+  // Step 3: Drop recommendedAnswer & downgrade category to reply-only.
+  if (rawData.recommendedAnswer) {
+    delete rawData.recommendedAnswer;
+    candidate = assemble(title, body, rawData, currentCategory(rawData));
+    if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+      return candidate;
+    }
+  }
+
+  // Step 4: Shrink alert body, then title, preserving full identity fields (toolUseId, userId, serverId, session, replyAuth).
+  body = fitStringFieldToApnsBudget(
+    (b) => assemble(title, b, rawData, currentCategory(rawData)),
+    body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  title = fitStringFieldToApnsBudget(
+    (t) => assemble(t, body, rawData, currentCategory(rawData)),
+    title,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  candidate = assemble(title, body, rawData, currentCategory(rawData));
+  if (apnsPayloadSize(candidate) <= APNS_MAX_PAYLOAD_BYTES) {
+    return candidate;
+  }
+
+  // Step 5: Identity or extra metadata alone exceeded 4096 bytes — rebuild a fresh minimal
+  // tap-to-open notification preserving only intact routing fields that still fit whole.
+  const fallbackData: Record<string, string> = {};
+  for (const key of ['type', 'serverId', 'session'] as const) {
+    const val = rawData[key];
+    if (typeof val === 'string' && val.length > 0) {
+      const next = { ...fallbackData, [key]: val };
+      if (apnsPayloadSize(assemble('', '', next)) <= APNS_MAX_PAYLOAD_BYTES) {
+        fallbackData[key] = val;
+      }
+    }
+  }
+  const fallbackTitle = fitStringFieldToApnsBudget(
+    (t) => assemble(t, '', fallbackData),
+    payload.title,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  const fallbackBody = fitStringFieldToApnsBudget(
+    (b) => assemble(fallbackTitle, b, fallbackData),
+    payload.body,
+    APNS_MAX_PAYLOAD_BYTES,
+  );
+  const finalPayload = assemble(fallbackTitle, fallbackBody, fallbackData);
+  if (apnsPayloadSize(finalPayload) <= APNS_MAX_PAYLOAD_BYTES) {
+    return finalPayload;
+  }
+  const minimal = assemble('', '', {});
+  if (apnsPayloadSize(minimal) <= APNS_MAX_PAYLOAD_BYTES) {
+    return minimal;
+  }
+  return { aps: { alert: { title: '', body: '' }, sound: 'default' } };
+}
+
 /** Send APNs push via HTTP/2 (required by Apple). Returns { status, body }. */
 async function sendApnsToHost(
   host: string, deviceToken: string, payload: PushPayload, jwt: string, bundleId: string,
@@ -624,15 +1282,10 @@ async function sendApnsToHost(
     throw new PushError('Invalid APNs device token', false);
   }
   const { connect } = await import('node:http2');
-  const jsonBody = JSON.stringify({
-    aps: {
-      alert: { title: payload.title, body: payload.body },
-      sound: 'default',
-      badge: payload.badge ?? 1,
-      'mutable-content': 1,
-    },
-    ...payload.data,
-  });
+  const jsonBody = JSON.stringify(buildApnsPayload(payload));
+  if (Buffer.byteLength(jsonBody, 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+    throw new PushError('APNs payload exceeds 4096-byte budget', false);
+  }
 
   return new Promise((resolve, reject) => {
     const client = connect(`https://${host}`);

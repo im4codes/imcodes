@@ -4,10 +4,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { SessionControls } from '../../src/components/SessionControls.js';
+import {
+  QuickInputPanel,
+  __resetQuickDataForTests,
+  useQuickData,
+  type QuickData,
+} from '../../src/components/QuickInputPanel.js';
 import type { SessionInfo } from '../../src/types.js';
 
 const fetchSupervisorDefaultsMock = vi.fn().mockResolvedValue(null);
 const patchSessionSupervisionMock = vi.fn().mockResolvedValue(null);
+const apiFetchMock = vi.fn();
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -24,6 +31,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 vi.mock('../../src/api.js', () => ({
+  apiFetch: (...args: unknown[]) => apiFetchMock(...args),
   deleteAttachment: vi.fn().mockResolvedValue(undefined),
   fetchSessionSupervisorDefaults: (...args: unknown[]) => fetchSupervisorDefaultsMock(...args),
   fetchSupervisorDefaults: (...args: unknown[]) => fetchSupervisorDefaultsMock(...args),
@@ -364,7 +372,7 @@ describe('SessionControls shared participant settings entry points', () => {
     expect(within(viewerMenu).queryByRole('button', { name: 'Settings' })).toBeNull();
     view.unmount();
 
-    render(
+    const shellView = render(
       <SessionControls
         ws={makeWs() as never}
         connected
@@ -386,8 +394,34 @@ describe('SessionControls shared participant settings entry points', () => {
     fireEvent.click(screen.getByTitle('Actions'));
     const shellMenu = document.querySelector('.session-actions-menu') as HTMLElement;
     expect(shellMenu).not.toBeNull();
-    expect(within(shellMenu).getByRole('button', { name: 'Settings' })).toBeDefined();
+    expect(within(shellMenu).queryByRole('button', { name: 'Settings' })).toBeNull();
     expect(within(shellMenu).queryByRole('button', { name: 'Supervision settings' })).toBeNull();
+    shellView.unmount();
+
+    render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="server-shared"
+        activeSession={{
+          ...sharedSession('participant'),
+          name: 'deck_sub_proc',
+          role: 'worker',
+          agentType: 'claude-code',
+          runtimeType: 'process',
+        } as SessionInfo}
+        subSessionId="sub-1"
+        hideWorkflowControls
+        onSubStop={vi.fn()}
+        quickData={quickData}
+        onSettings={onSettings}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Actions'));
+    const procMenu = document.querySelector('.session-actions-menu') as HTMLElement;
+    expect(procMenu).not.toBeNull();
+    expect(within(procMenu).getByRole('button', { name: 'Settings' })).toBeDefined();
+    expect(within(procMenu).queryByRole('button', { name: 'Supervision settings' })).toBeNull();
   });
 
   it('removes both settings entries when an open participant surface is downgraded to viewer', () => {
@@ -438,5 +472,225 @@ describe('SessionControls shared participant settings entry points', () => {
     );
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull();
     expect(onSettings).not.toHaveBeenCalled();
+  });
+
+  it('shows group clone menu when a whole-server participant views a group with shell/script members while hiding it for tab-scoped shares', () => {
+    const serverParticipant = {
+      name: 'deck_proj_brain',
+      project: 'proj',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      userCreated: true,
+      sharedState: {
+        targetKind: 'server',
+        effectiveRole: 'participant',
+        status: 'active',
+        outgoing: false,
+      },
+    } as SessionInfo;
+
+    const mixedView = render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="server-shared"
+        activeSession={serverParticipant}
+        subSessions={[
+          { sessionName: 'deck_sub_sh1', type: 'shell', state: 'idle', parentSession: 'deck_proj_brain' },
+        ]}
+        quickData={quickData}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Actions'));
+    const mixedMenu = document.querySelector('.session-actions-menu') as HTMLElement;
+    expect(within(mixedMenu).getByRole('button', { name: 'menu' })).toBeDefined();
+    mixedView.unmount();
+
+    const tabParticipantView = render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="server-shared"
+        activeSession={sharedSession('participant')}
+        subSessions={[
+          { sessionName: 'deck_sub_sh1', type: 'shell', state: 'idle', parentSession: 'deck_proj_brain' },
+        ]}
+        quickData={quickData}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Actions'));
+    const tabParticipantMenu = document.querySelector('.session-actions-menu') as HTMLElement;
+    expect(within(tabParticipantMenu).queryByRole('button', { name: 'menu' })).toBeNull();
+    tabParticipantView.unmount();
+
+    const stoppedShellView = render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="server-shared"
+        activeSession={serverParticipant}
+        subSessions={[
+          { sessionName: 'deck_sub_shstop', type: 'shell', state: 'stopped', parentSession: 'deck_proj_brain' },
+          { sessionName: 'deck_sub_llm1', type: 'codex-sdk', state: 'running', parentSession: 'deck_proj_brain' },
+        ]}
+        quickData={quickData}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Actions'));
+    const stoppedShellMenu = document.querySelector('.session-actions-menu') as HTMLElement;
+    expect(within(stoppedShellMenu).getByRole('button', { name: 'menu' })).toBeDefined();
+    stoppedShellView.unmount();
+
+    const llmView = render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="server-shared"
+        activeSession={serverParticipant}
+        subSessions={[
+          { sessionName: 'deck_sub_llm1', type: 'codex-sdk', state: 'idle', parentSession: 'deck_proj_brain' },
+        ]}
+        quickData={quickData}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Actions'));
+    const llmMenu = document.querySelector('.session-actions-menu') as HTMLElement;
+    expect(within(llmMenu).getByRole('button', { name: 'menu' })).toBeDefined();
+    llmView.unmount();
+
+    render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected
+        serverId="server-owner"
+        activeSession={{
+          name: 'deck_proj_brain',
+          project: 'proj',
+          role: 'brain',
+          agentType: 'claude-code-sdk',
+          runtimeType: 'transport',
+          userCreated: true,
+        } as SessionInfo}
+        subSessions={[
+          { sessionName: 'deck_sub_sh1', type: 'shell', state: 'idle', parentSession: 'deck_proj_brain' },
+        ]}
+        quickData={quickData}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('Actions'));
+    const ownerMenu = document.querySelector('.session-actions-menu') as HTMLElement;
+    expect(within(ownerMenu).getByRole('button', { name: 'menu' })).toBeDefined();
+  });
+
+  it('persists shared-participant composer send under canonical sessionName and projects it in another device QuickInputPanel', async () => {
+    __resetQuickDataForTests();
+    let persistedQuickData: QuickData = {
+      history: [],
+      sessionHistory: {},
+      commands: [],
+      phrases: [],
+    };
+    const putPayloads: QuickData[] = [];
+
+    apiFetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/quick-data' && (!init?.method || init.method === 'GET')) {
+        return Promise.resolve({ data: persistedQuickData, version: 'v1:shared-init' });
+      }
+      if (url === '/api/quick-data' && init?.method === 'PUT') {
+        const parsed = JSON.parse(String(init.body)) as { data: QuickData };
+        persistedQuickData = parsed.data;
+        putPayloads.push(parsed.data);
+        return Promise.resolve({ ok: true, version: 'v1:shared-saved' });
+      }
+      return Promise.resolve({ aliases: [] });
+    });
+
+    const sharedParticipantTarget: SessionInfo = {
+      name: 'deck_owner_sub_canonical_42',
+      label: 'Shared Alias Label',
+      project: 'alias-project-id',
+      role: 'w1',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      sharedState: {
+        targetKind: 'subsession',
+        scopeLabel: 'Share Target Alias',
+        effectiveRole: 'participant',
+        status: 'active',
+      },
+    };
+
+    const ws = makeWs();
+    function DeviceASharedParticipant() {
+      const realQuick = useQuickData();
+      return (
+        <SessionControls
+          ws={ws as never}
+          connected
+          serverId="server-shared"
+          activeSession={sharedParticipantTarget}
+          subSessions={[]}
+          quickData={realQuick}
+        />
+      );
+    }
+
+    vi.useFakeTimers();
+    try {
+      const viewA = render(<DeviceASharedParticipant />);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const input = screen.getByRole('textbox');
+      input.textContent = 'shared participant canonical prompt';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByRole('button', { name: 'send' }));
+
+      expect(ws.sendSessionCommandUrgent).toHaveBeenCalledWith('send', expect.objectContaining({
+        sessionName: 'deck_owner_sub_canonical_42',
+        text: 'shared participant canonical prompt',
+      }));
+
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(putPayloads).toHaveLength(1);
+      expect(Object.keys(putPayloads[0]!.sessionHistory)).toEqual(['deck_owner_sub_canonical_42']);
+      expect(putPayloads[0]!.sessionHistory['deck_owner_sub_canonical_42']).toEqual(['shared participant canonical prompt']);
+      viewA.unmount();
+
+      // Simulate Device B fresh load fetching from server and projecting the same canonical sessionName
+      __resetQuickDataForTests();
+      function DeviceBQuickPanel() {
+        const realQuick = useQuickData();
+        return (
+          <QuickInputPanel
+            open={true}
+            onClose={vi.fn()}
+            onSelect={vi.fn()}
+            onSend={vi.fn()}
+            agentType="claude-code-sdk"
+            sessionName="deck_owner_sub_canonical_42"
+            data={realQuick.data}
+            loaded={realQuick.loaded}
+            onAddCommand={realQuick.addCommand}
+            onAddPhrase={realQuick.addPhrase}
+            onRemoveCommand={realQuick.removeCommand}
+            onRemovePhrase={realQuick.removePhrase}
+            onRemoveHistory={realQuick.removeHistory}
+            onRemoveSessionHistory={realQuick.removeSessionHistory}
+            onClearHistory={realQuick.clearHistory}
+            onClearSessionHistory={realQuick.clearSessionHistory}
+          />
+        );
+      }
+
+      render(<DeviceBQuickPanel />);
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(screen.getByText('shared participant canonical prompt')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+      __resetQuickDataForTests();
+    }
   });
 });

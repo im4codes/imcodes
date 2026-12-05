@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from 'vitest';
-import { fireEvent, render, waitFor } from '@testing-library/preact';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 
 // ChatMarkdown's CodeBlock uses react-i18next for the per-block copy button's
 // tooltip. The runtime build aliases react → preact/compat via @preact/preset-vite,
@@ -17,6 +17,7 @@ vi.mock('react-i18next', () => ({
 
 import { ChatMarkdown } from '../../src/components/ChatMarkdown';
 import { RICH_TEXT_ENHANCEMENT_CHAR_LIMIT } from '../../src/chat-render-limits';
+import { STREAMING_MARKDOWN_REFRESH_MS } from '../../src/streaming-markdown';
 
 describe('ChatMarkdown', () => {
   it('adds preview and direct actions to detected loopback links when the preview host is available', () => {
@@ -148,7 +149,7 @@ describe('ChatMarkdown', () => {
     const onDownload = vi.fn();
     const { container } = render(
       <ChatMarkdown
-        text={'```bash\n/home/big/Desktop/拼团经济模型v1.0.docx\n```'}
+        text={'```bash\n/home/dev/Desktop/拼团经济模型v1.0.docx\n```'}
         onPathClick={(path) => clicked.push(path)}
         onDownload={onDownload}
       />
@@ -156,14 +157,14 @@ describe('ChatMarkdown', () => {
 
     const pathLink = container.querySelector('.chat-code-block .chat-path-link') as HTMLElement | null;
     expect(pathLink).not.toBeNull();
-    expect(pathLink?.textContent).toBe('/home/big/Desktop/拼团经济模型v1.0.docx');
+    expect(pathLink?.textContent).toBe('/home/dev/Desktop/拼团经济模型v1.0.docx');
     fireEvent.click(pathLink!);
-    expect(clicked).toEqual(['/home/big/Desktop/拼团经济模型v1.0.docx']);
+    expect(clicked).toEqual(['/home/dev/Desktop/拼团经济模型v1.0.docx']);
 
     const button = container.querySelector('.chat-code-block .chat-dl-btn') as HTMLButtonElement | null;
     expect(button).not.toBeNull();
     fireEvent.click(button!);
-    expect(onDownload).toHaveBeenCalledWith('/home/big/Desktop/拼团经济模型v1.0.docx');
+    expect(onDownload).toHaveBeenCalledWith('/home/dev/Desktop/拼团经济模型v1.0.docx');
   });
 
 
@@ -176,7 +177,7 @@ describe('ChatMarkdown', () => {
 
     const { container } = render(
       <ChatMarkdown
-        text={'```bash\n/home/big/Desktop/拼团经济模型v1.0.docx\n```'}
+        text={'```bash\n/home/dev/Desktop/拼团经济模型v1.0.docx\n```'}
         onPathClick={() => {}}
         onDownload={() => {}}
       />
@@ -189,7 +190,7 @@ describe('ChatMarkdown', () => {
     expect(copyButton).not.toBeNull();
     fireEvent.click(copyButton!);
 
-    expect(writeText).toHaveBeenCalledWith('/home/big/Desktop/拼团经济模型v1.0.docx');
+    expect(writeText).toHaveBeenCalledWith('/home/dev/Desktop/拼团经济模型v1.0.docx');
   });
 
   it('places the code block copy button next to the language title', () => {
@@ -227,7 +228,7 @@ describe('ChatMarkdown', () => {
     ['spaces and parentheses', '[final report](</Users/dev/My Files/report (final).pdf>)', '/Users/dev/My Files/report (final).pdf'],
     ['percent encoding', '[季度报告](/Users/dev/My%20Files/%E5%AD%A3%E5%BA%A6%E6%8A%A5%E5%91%8A.pdf)', '/Users/dev/My Files/季度报告.pdf'],
     ['non-ASCII', '[设计稿](</Users/dev/交付/最终设计稿.pdf>)', '/Users/dev/交付/最终设计稿.pdf'],
-    ['Windows drive', String.raw`[Windows report](<C:\Users\K\My Files\report (final).pdf>)`, String.raw`C:\Users\K\My Files\report (final).pdf`],
+    ['Windows drive', String.raw`[Windows report](<C:\Users\dev\My Files\report (final).pdf>)`, String.raw`C:\Users\dev\My Files\report (final).pdf`],
   ])('keeps only the display name visible and passes the decoded full path for %s links', (_name, text, expectedPath) => {
     const onPathClick = vi.fn();
     const onDownload = vi.fn();
@@ -876,5 +877,454 @@ describe('streaming render mode', () => {
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(1, '6000000001');
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, 'srv_win_01');
     expect(onPathClick).not.toHaveBeenCalled();
+  });
+
+  it('renders reported domains as direct https links in plain text and codespans without download buttons', () => {
+    const domains = [
+      'speed.cloudflare.com',
+      'speedtest.tele2.net',
+      'proof.ovh.net',
+      'api.ipify.org',
+      'ip-api.com',
+      'whois.pconline.com.cn',
+      'slardar-Cd.feishu.cn',
+      'store.steampowered.com',
+      'uplb.115.com',
+      'gateway.icloud.com',
+      'p3-pc-sign.douyinpic.com',
+      'weibo.com',
+      'p1.img.cctvpic.com',
+      'pcauto.com.cn',
+    ];
+    const plainText = [
+      '测速与公网探测：speed.cloudflare.com、speedtest.tele2.net、proof.ovh.net、api.ipify.org、ip-api.com、whois.pconline.com.cn',
+      '/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com、uplb.115.com、gateway.icloud.com、p3-pc-sign.douyinpic.com、weibo.com、p1.img.cctvpic.com、pcauto.com.cn',
+    ].join('\n\n');
+
+    const plainRendered = render(
+      <ChatMarkdown text={plainText} onPathClick={() => {}} onDownload={() => {}} onUrlClick={() => {}} />,
+    );
+    expect(plainRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    expect(plainRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    const plainLinks = Array.from(plainRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(plainLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual(
+      domains.map((d) => ({ text: d, href: `https://${d}` })),
+    );
+
+    const backtickText = domains.map((d) => `\`${d}\``).join('、') + ' `/opt/mimic/`';
+    const backtickRendered = render(
+      <ChatMarkdown text={backtickText} onPathClick={() => {}} onDownload={() => {}} onUrlClick={() => {}} />,
+    );
+    expect(backtickRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    expect(backtickRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    const backtickLinks = Array.from(backtickRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(backtickLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual(
+      domains.map((d) => ({ text: d, href: `https://${d}` })),
+    );
+  });
+
+  it('produces zero download buttons or web domain links for versions, IPs, emails, directories, and code expressions', () => {
+    const nonEmailMarkdown = [
+      '| 项目 | 版本 | 内核 |',
+      '| --- | --- | --- |',
+      '| 系统 / 内核 | CentOS 7.9 / 3.10.0-1160 | CentOS 7.9 定制 / 5.4.199-200（支持 BBR + 高吞吐 NFQUEUE） |',
+      '',
+      '目录 `/opt/mimic/` `/var/log/` 版本 v1.2.3 `v1.2.3` Node 24.16 IP 192.168.1.1 127.0.0.1:8080',
+      '代码 console.log `console.log` process.env `process.env` foo.bar `foo.bar`',
+    ].join('\n');
+
+    const nonEmail = render(
+      <ChatMarkdown text={nonEmailMarkdown} onPathClick={() => {}} onDownload={() => {}} onUrlClick={() => {}} />,
+    );
+    expect(nonEmail.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    expect(nonEmail.container.querySelectorAll('.chat-external-link')).toHaveLength(0);
+    expect(nonEmail.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+
+    const emailRendered = render(
+      <ChatMarkdown
+        text={'邮箱 user@example.com root@198.51.100.95 `user@example.com` `root@198.51.100.95`'}
+        onPathClick={() => {}}
+        onDownload={() => {}}
+        onUrlClick={() => {}}
+      />,
+    );
+    expect(emailRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    expect(emailRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    const nonMailtoLinks = Array.from(emailRendered.container.querySelectorAll('.chat-external-link'))
+      .filter((a) => !(a.getAttribute('href') ?? '').startsWith('mailto:'));
+    expect(nonMailtoLinks).toHaveLength(0);
+  });
+
+  it('preserves file links and download buttons for real file references without web-link hijacking', () => {
+    const onDownload = vi.fn();
+    const text = [
+      '/home/dev/Desktop/拼团经济模型v1.0.docx',
+      '查看 ./README.md、report.pdf、foo-bar.ts、src/app.tsx:42:7、结果.pdf、[报告](dist/报告.pdf)、`./dist/report.pdf`、run.sh、main.rs、script.py',
+    ].join('\n\n');
+
+    const { container } = render(
+      <ChatMarkdown text={text} onPathClick={() => {}} onDownload={onDownload} onUrlClick={() => {}} />,
+    );
+    expect(container.querySelectorAll('.chat-external-link')).toHaveLength(0);
+    const dlButtons = Array.from(container.querySelectorAll('.chat-dl-btn')) as HTMLButtonElement[];
+    expect(dlButtons).toHaveLength(11);
+    fireEvent.click(dlButtons[0]!);
+    expect(onDownload.mock.calls.length).toBeGreaterThanOrEqual(1);
+    for (const btn of dlButtons.slice(1)) fireEvent.click(btn);
+    expect(onDownload.mock.calls.map(([p]) => p)).toEqual([
+      '/home/dev/Desktop/拼团经济模型v1.0.docx',
+      './README.md',
+      'report.pdf',
+      'foo-bar.ts',
+      'src/app.tsx',
+      '结果.pdf',
+      'dist/报告.pdf',
+      './dist/report.pdf',
+      'run.sh',
+      'main.rs',
+      'script.py',
+    ]);
+  });
+
+  it('preserves full POSIX/Windows paths with CJK punctuation, spaced backtick filenames, and same-paragraph domains while blocking domain.photography and UNC', () => {
+    const onPathClick = vi.fn();
+    const onDownload = vi.fn();
+    const onUrlClick = vi.fn();
+    const text = [
+      '查看 /home/user/报告、总表.pdf、C:\\Users\\dev\\Downloads\\报告、总表.pdf、`quarterly report.pdf`',
+      '访问 speed.cloudflare.com 和 whois.pconline.com.cn，忽略 domain.photography/report.pdf、example.com/report.pdf 与 \\\\host\\share\\report.pdf。',
+    ].join('\n\n');
+
+    const { container } = render(
+      <ChatMarkdown
+        text={text}
+        onPathClick={onPathClick}
+        onDownload={onDownload}
+        onUrlClick={onUrlClick}
+      />,
+    );
+
+    const pathLinks = Array.from(container.querySelectorAll('.chat-path-link')) as HTMLElement[];
+    expect(pathLinks.map((n) => n.textContent)).toEqual([
+      '/home/user/报告、总表.pdf',
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+      'quarterly report.pdf',
+    ]);
+    for (const link of pathLinks) fireEvent.click(link);
+    expect(onPathClick.mock.calls.map(([p]) => p)).toEqual([
+      '/home/user/报告、总表.pdf',
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+      'quarterly report.pdf',
+    ]);
+
+    const dlButtons = Array.from(container.querySelectorAll('.chat-dl-btn')) as HTMLButtonElement[];
+    expect(dlButtons).toHaveLength(3);
+    for (const btn of dlButtons) fireEvent.click(btn);
+    expect(onDownload.mock.calls.map(([p]) => p)).toEqual([
+      '/home/user/报告、总表.pdf',
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+      'quarterly report.pdf',
+    ]);
+
+    const extLinks = Array.from(container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(extLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'speed.cloudflare.com', href: 'https://speed.cloudflare.com' },
+      { text: 'whois.pconline.com.cn', href: 'https://whois.pconline.com.cn' },
+      { text: 'example.com/report.pdf', href: 'https://example.com/report.pdf' },
+    ]);
+    for (const link of extLinks) fireEvent.click(link);
+    expect(onUrlClick.mock.calls.map(([u]) => u)).toEqual([
+      'https://speed.cloudflare.com',
+      'https://whois.pconline.com.cn',
+      'https://example.com/report.pdf',
+    ]);
+  });
+
+  it('preserves spaced explicit local paths with domain-named directories while direct-linking domains after directory prose', () => {
+    const onPathClick = vi.fn();
+    const onDownload = vi.fn();
+    const onUrlClick = vi.fn();
+    const text = [
+      '/home/user/Copy of example.com/report.pdf',
+      '`/home/user/Copy of example.com/report.pdf`',
+      '/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com',
+    ].join('\n\n');
+
+    const { container } = render(
+      <ChatMarkdown
+        text={text}
+        onPathClick={onPathClick}
+        onDownload={onDownload}
+        onUrlClick={onUrlClick}
+      />,
+    );
+
+    const pathLinks = Array.from(container.querySelectorAll('.chat-path-link')) as HTMLElement[];
+    expect(pathLinks.map((n) => n.textContent)).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+    for (const link of pathLinks) fireEvent.click(link);
+    expect(onPathClick.mock.calls.map(([p]) => p)).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+
+    const dlButtons = Array.from(container.querySelectorAll('.chat-dl-btn')) as HTMLButtonElement[];
+    expect(dlButtons).toHaveLength(2);
+    for (const btn of dlButtons) fireEvent.click(btn);
+    expect(onDownload.mock.calls.map(([p]) => p)).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+
+    const extLinks = Array.from(container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(extLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'slardar-Cd.feishu.cn', href: 'https://slardar-Cd.feishu.cn' },
+      { text: 'store.steampowered.com', href: 'https://store.steampowered.com' },
+    ]);
+
+    const curlRendered = render(
+      <ChatMarkdown
+        text="`/usr/bin/curl https://example.com/report.pdf`"
+        onPathClick={vi.fn()}
+        onDownload={vi.fn()}
+        onUrlClick={onUrlClick}
+      />,
+    );
+    expect(curlRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    expect(curlRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    const curlLinks = Array.from(curlRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(curlLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'https://example.com/report.pdf', href: 'https://example.com/report.pdf' },
+    ]);
+    fireEvent.click(curlLinks[0]!);
+    expect(onUrlClick).toHaveBeenCalledWith('https://example.com/report.pdf');
+
+    const cjkColonPath = render(
+      <ChatMarkdown
+        text="查看 `/home/user/报告：最终稿.pdf`"
+        onPathClick={onPathClick}
+        onDownload={onDownload}
+      />,
+    );
+    const cjkColonLinks = Array.from(cjkColonPath.container.querySelectorAll('.chat-path-link'));
+    const cjkColonDls = Array.from(cjkColonPath.container.querySelectorAll('.chat-dl-btn'));
+    expect(cjkColonLinks.map((el) => el.textContent)).toEqual(['/home/user/报告：最终稿.pdf']);
+    expect(cjkColonDls).toHaveLength(1);
+    onPathClick.mockClear();
+    onDownload.mockClear();
+    fireEvent.click(cjkColonLinks[0]!);
+    fireEvent.click(cjkColonDls[0]!);
+    expect(onPathClick).toHaveBeenCalledWith('/home/user/报告：最终稿.pdf');
+    expect(onDownload).toHaveBeenCalledWith('/home/user/报告：最终稿.pdf');
+
+    onUrlClick.mockClear();
+    const backtickMimicRendered = render(
+      <ChatMarkdown
+        text="`/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com`"
+        onPathClick={vi.fn()}
+        onDownload={vi.fn()}
+        onUrlClick={onUrlClick}
+      />,
+    );
+    expect(backtickMimicRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    expect(backtickMimicRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    const backtickMimicLinks = Array.from(backtickMimicRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(backtickMimicLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'slardar-Cd.feishu.cn', href: 'https://slardar-Cd.feishu.cn' },
+      { text: 'store.steampowered.com', href: 'https://store.steampowered.com' },
+    ]);
+
+    const backtickHostPathRendered = render(
+      <ChatMarkdown
+        text="`Host：slardar-Cd.feishu.cn/report.pdf`"
+        onPathClick={vi.fn()}
+        onDownload={vi.fn()}
+        onUrlClick={onUrlClick}
+      />,
+    );
+    expect(backtickHostPathRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    expect(backtickHostPathRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    const backtickHostPathLinks = Array.from(backtickHostPathRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(backtickHostPathLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'slardar-Cd.feishu.cn/report.pdf', href: 'https://slardar-Cd.feishu.cn/report.pdf' },
+    ]);
+
+    const brainLocalPaths = render(
+      <ChatMarkdown
+        text={'/tmp/报告：最终版.pdf\n\n/opt/app/example.com/config.json'}
+        onPathClick={onPathClick}
+        onDownload={onDownload}
+      />,
+    );
+    expect(
+      Array.from(brainLocalPaths.container.querySelectorAll('.chat-path-link')).map((el) => el.textContent),
+    ).toEqual(['/tmp/报告：最终版.pdf', '/opt/app/example.com/config.json']);
+    expect(brainLocalPaths.container.querySelectorAll('.chat-dl-btn')).toHaveLength(2);
+  });
+
+  describe('streaming throttle timing', () => {
+    afterEach(() => {
+      cleanup();
+      vi.useRealTimers();
+    });
+
+    it('commits streaming updates synchronously once the refresh window has elapsed', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+      const { container, rerender } = render(<ChatMarkdown text="**first**" streaming />);
+      expect(container.textContent).toContain('first');
+
+      vi.advanceTimersByTime(STREAMING_MARKDOWN_REFRESH_MS);
+      rerender(<ChatMarkdown text="**first** **second**" streaming />);
+      expect(container.textContent).toContain('second');
+    });
+
+    it('coalesces burst chunks inside the refresh interval and flushes the trailing chunk at the deadline', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+      const { container, rerender } = render(<ChatMarkdown text="start" streaming />);
+
+      act(() => {
+        vi.advanceTimersByTime(10);
+      });
+      rerender(<ChatMarkdown text="start **chunk1**" streaming />);
+      expect(container.textContent).toContain('chunk1');
+
+      act(() => {
+        vi.advanceTimersByTime(20);
+      });
+      rerender(<ChatMarkdown text="start **chunk1** **chunk2**" streaming />);
+
+      act(() => {
+        vi.advanceTimersByTime(20);
+      });
+      rerender(<ChatMarkdown text="start **chunk1** **chunk2** **tail**" streaming />);
+      expect(container.textContent).not.toContain('tail');
+
+      act(() => {
+        vi.advanceTimersByTime(STREAMING_MARKDOWN_REFRESH_MS - 41);
+      });
+      expect(container.textContent).not.toContain('tail');
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(container.textContent).toContain('tail');
+    });
+
+    it('cancels any pending throttle timer and commits immediately when streaming ends', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+      const { container, rerender } = render(<ChatMarkdown text="start" streaming />);
+      rerender(<ChatMarkdown text="start **first**" streaming />);
+      expect(container.textContent).toContain('first');
+
+      act(() => {
+        vi.advanceTimersByTime(20);
+      });
+      rerender(<ChatMarkdown text="start **first** **pending**" streaming />);
+      expect(container.textContent).not.toContain('pending');
+
+      rerender(<ChatMarkdown text="start **first** **final**" streaming={false} />);
+      expect(container.textContent).toContain('final');
+      expect(container.textContent).not.toContain('pending');
+
+      act(() => {
+        vi.advanceTimersByTime(STREAMING_MARKDOWN_REFRESH_MS * 2);
+      });
+      expect(container.textContent).toContain('final');
+      expect(container.textContent).not.toContain('pending');
+    });
+  });
+
+  describe('URI scheme allowlist (P1-5)', () => {
+    it.each([
+      ['javascript scheme', '[click me](javascript:alert(1))', 'click me'],
+      ['leading whitespace javascript', '[ws](  javascript:alert(1))', 'ws'],
+      ['newline entity obfuscation', '[nl](java&#x0a;script:alert(1))', 'nl'],
+      ['tab entity obfuscation', '[tab](java&#x09;script:alert(1))', 'tab'],
+      ['colon entity obfuscation', '[colon](javascript&#x3a;alert(1))', 'colon'],
+      ['DATA html URI', '[data](DATA:text/html,<script>alert(1)</script>)', 'data'],
+      ['vbscript URI', '[vbs](vbscript:msgbox(1))', 'vbs'],
+      ['remote file URI', '[file](file://evil.example/etc/passwd)', 'file'],
+      ['percent-encoded javascript', '[enc](%6A%61%76%61%73%63%72%69%70%74%3Aalert(1))', 'enc'],
+    ])('renders unsafe %s as inert span even when onUrlClick is omitted', (_name, markdown, label) => {
+      const { container } = render(<ChatMarkdown text={markdown} />);
+      expect(container.querySelector('a')).toBeNull();
+      expect(container.querySelector('span.chat-unsafe-link')?.textContent).toBe(label);
+    });
+
+    it('never renders an anchor for local file:/// URIs when path handler is omitted', () => {
+      const { container } = render(<ChatMarkdown text="[passwd](file:///etc/passwd)" />);
+      expect(container.querySelector('a')).toBeNull();
+      expect(container.textContent).toContain('passwd');
+    });
+
+    it('blocks unsafe markdown image schemes while preserving http/https/mailto links and typed callbacks', () => {
+      const onPathClick = vi.fn();
+      const onCloudDocClick = vi.fn();
+      const onOpenLocalWebPreview = vi.fn();
+
+      const { container } = render(
+        <ChatMarkdown
+          text={[
+            '[ext](https://example.com/ok?a=1)',
+            '[plainhttp](http://example.com/plain)',
+            '[mail](mailto:sec@im.codes)',
+            '[localapp](http://127.0.0.1:8787/docs)',
+            '[file](./README.md)',
+            '![badimg](javascript:alert(1))',
+            '![badhtml](data:text/html,<script>alert(1)</script>)',
+            '[Doc](cdoc_abc123)',
+          ].join(' ')}
+          onPathClick={onPathClick}
+          onCloudDocClick={onCloudDocClick}
+          onOpenLocalWebPreview={onOpenLocalWebPreview}
+        />,
+      );
+
+      const anchors = Array.from(container.querySelectorAll('a'));
+      expect(anchors.map((a) => a.getAttribute('href'))).toEqual([
+        'https://example.com/ok?a=1',
+        'http://example.com/plain',
+        'mailto:sec@im.codes',
+        'http://127.0.0.1:8787/docs',
+      ]);
+      expect(container.querySelector('img')).toBeNull();
+      expect(container.querySelectorAll('span.chat-unsafe-link')).toHaveLength(2);
+      expect(container.querySelector('.chat-path-link')?.textContent).toBe('file');
+      expect(container.querySelector('.chat-loopback-link')).not.toBeNull();
+      expect(container.querySelector('.chat-cloud-doc-link')?.textContent).toContain('Doc');
+    });
+
+    it('preserves an ordinary protocol-relative Markdown link and image using normalized https:// while rejecting malformed refs and SVG data images', () => {
+      const onUrlClick = vi.fn();
+      const { container } = render(
+        <ChatMarkdown
+          text={[
+            '[CDN Docs](//cdn.example.com/docs?v=1#top)',
+            '![CDN Logo](//cdn.example.com/logo.png)',
+            '![SVG](data:image/svg+xml;base64,PHN2Zz4=)',
+            '[Bad Triple](///etc/passwd)',
+            '[Bad Backslash](//\\\\evil.example/x)',
+          ].join(' ')}
+          onUrlClick={onUrlClick}
+        />,
+      );
+
+      const anchors = Array.from(container.querySelectorAll('a'));
+      expect(anchors.map((a) => a.getAttribute('href'))).toEqual(['https://cdn.example.com/docs?v=1#top']);
+      fireEvent.click(anchors[0]!);
+      expect(onUrlClick).toHaveBeenCalledWith('https://cdn.example.com/docs?v=1#top');
+
+      const imgs = Array.from(container.querySelectorAll('img'));
+      expect(imgs.map((img) => img.getAttribute('src'))).toEqual(['https://cdn.example.com/logo.png']);
+      expect(container.querySelectorAll('span.chat-unsafe-link')).toHaveLength(3);
+    });
   });
 });

@@ -22,6 +22,7 @@ export const PREFERENCE_CONTEXT_END = '</imcodes-user-preferences>';
 export const PREFERENCE_CONTEXT_MAX_ITEMS = 8;
 export const PREFERENCE_CONTEXT_ITEM_MAX_BYTES = 1024;
 export const PREFERENCE_IDEMPOTENCY_PREFIX = 'pref:v1';
+export const PREFERENCE_MCP_IDEMPOTENCY_PREFIX = 'pref:mcp:v1';
 
 export type PreferenceIngestOutcome =
   | 'disabled_pass_through'
@@ -103,7 +104,8 @@ export function renderPreferenceProviderContext(
   records: readonly PreferenceProviderContextRecord[],
 ): string {
   const rendered: string[] = [];
-  const seen = new Set<string>();
+  const seenFingerprints = new Set<string>();
+  const seenTexts = new Set<string>();
   const ordered = [...records].sort((left, right) => {
     const leftTime = left.updatedAt ?? Number.MAX_SAFE_INTEGER;
     const rightTime = right.updatedAt ?? Number.MAX_SAFE_INTEGER;
@@ -111,15 +113,17 @@ export function renderPreferenceProviderContext(
   });
   for (const record of ordered) {
     if (rendered.length >= PREFERENCE_CONTEXT_MAX_ITEMS) break;
-    const key = record.fingerprint?.trim() || normalizePreferenceContextText(record.text);
-    if (!key || seen.has(key)) continue;
+    const fingerprint = record.fingerprint?.trim();
+    const textKey = normalizePreferenceContextText(record.text);
+    if (!textKey || seenTexts.has(textKey) || (fingerprint && seenFingerprints.has(fingerprint))) continue;
     const item = renderMemoryContextItem({
       kind: 'preference',
       content: record.text,
       maxBytes: PREFERENCE_CONTEXT_ITEM_MAX_BYTES,
     });
     if (!item.ok || !item.text.trim()) continue;
-    seen.add(key);
+    if (fingerprint) seenFingerprints.add(fingerprint);
+    seenTexts.add(textKey);
     rendered.push(`- ${item.text}`);
   }
   if (rendered.length === 0) return '';

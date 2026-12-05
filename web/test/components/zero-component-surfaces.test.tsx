@@ -154,32 +154,39 @@ describe('previously uncovered component surfaces', () => {
   });
 
   it('manages passkeys through list, add, delete, and error paths', async () => {
-    const { PasskeyManager } = await import('../../src/components/PasskeyManager.js');
-    listPasskeysMock
-      .mockResolvedValueOnce({
-        credentials: [{
-          id: 'cred-1',
-          deviceName: 'Laptop',
-          createdAt: Date.now(),
-          lastUsedAt: Date.now(),
-        }],
-      })
-      .mockResolvedValue({ credentials: [] });
+    vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn(), create: vi.fn() }, configurable: true });
+    try {
+      const { PasskeyManager } = await import('../../src/components/PasskeyManager.js');
+      listPasskeysMock
+        .mockResolvedValueOnce({
+          credentials: [{
+            id: 'cred-1',
+            deviceName: 'Laptop',
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+          }],
+        })
+        .mockResolvedValue({ credentials: [] });
 
-    render(<PasskeyManager />);
+      render(<PasskeyManager />);
 
-    expect(await screen.findByText('Laptop')).toBeTruthy();
-    fireEvent.click(screen.getByText('common.delete'));
-    fireEvent.click(screen.getByText('common.confirm'));
-    await waitFor(() => expect(deletePasskeyMock).toHaveBeenCalledWith('cred-1'));
+      expect(await screen.findByText('Laptop')).toBeTruthy();
+      fireEvent.click(screen.getByText('common.delete'));
+      fireEvent.click(screen.getByText('common.confirm'));
+      await waitFor(() => expect(deletePasskeyMock).toHaveBeenCalledWith('cred-1'));
 
-    fireEvent.input(screen.getByPlaceholderText('passkey.device_name_placeholder'), { target: { value: 'Work laptop' } });
-    fireEvent.click(screen.getByText('passkey.add'));
-    await waitFor(() => expect(passkeyRegisterCompleteMock).toHaveBeenCalledWith(
-      'challenge-1',
-      { id: 'credential-response' },
-      'Work laptop',
-    ));
+      fireEvent.input(screen.getByPlaceholderText('passkey.device_name_placeholder'), { target: { value: 'Work laptop' } });
+      fireEvent.click(screen.getByText('passkey.add'));
+      await waitFor(() => expect(passkeyRegisterCompleteMock).toHaveBeenCalledWith(
+        'challenge-1',
+        { id: 'credential-response' },
+        'Work laptop',
+      ));
+    } finally {
+      Reflect.deleteProperty(navigator, 'credentials');
+      vi.unstubAllGlobals();
+    }
   });
 
   it('renders review, audit, split-view, and preview panes', async () => {

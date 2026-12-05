@@ -1,15 +1,16 @@
 # IM.codes offline streaming speech
 
-Android AudioRecord (`onnxruntime-android` in Gradle + ONNX/tokenizer assets in `models/`) and iOS AVAudioEngine (`mlx-swift` Metal GPU in `ios-models/`, iOS 17.0+) expose the same StreamingSpeech
+Android AudioRecord (`onnxruntime-android` in Gradle + ONNX/tokenizer assets in `models/`) and iOS AVAudioEngine (`mlx-swift` Metal GPU via Apple-Hosted Background Assets / runtime download staged from `ios-models/`, iOS 17.0+) expose the same StreamingSpeech
 Capacitor events as VoiceInput/VoiceOverlay. All languages use **Qwen3-ASR-0.6B
 INT4** when this plugin is installed; only old shells without the plugin retain
 their platform recognizer. There is no cloud API/key, audio upload or language
 switching UI. Native multilingual recognition and punctuation come from Qwen3;
 no separate punctuation graph or transcript rewriting is used.
 
-Run `npm --prefix web run prepare:speech` before native sync/build (or pass `--ios` / `--android`). The script
+Run `npm --prefix web run prepare:speech` before native sync/build or asset-pack creation (or pass `--ios` / `--android`). The script
 pins Android ONNX revision `9012f07ac1ce43c7e9fbd3afd8cad90fe147f88e` (`models/`) and
 iOS MLX revision `bc441bd1e4295c1f42d9879f056049a925b6e013` (`ios-models/` from `aufklarer/Qwen3-ASR-0.6B-MLX-4bit`) by SHA256 and size.
+`Package.swift` explicitly excludes `ios-models` and packages only the lightweight compliance notices in `ios/Resources/`, so the 708 MB iOS model weights are **never** embedded into the main `.app` / `.ipa` bundle (even when `ios-models/model.safetensors` exists locally on the build machine). Instead, iOS distributes the `ios-models/` directory as an Apple-Hosted Background Assets `prefetch` `.aar` (`web/scripts/package-ios-speech-asset-pack.mjs`) for automatic background download on unmetered Wi-Fi with sufficient disk space, while falling back to on-demand download (`IosSpeechModelDownloader`) on cellular/constrained networks or older iOS versions.
 Incomplete/corrupt downloads are never published. Obsolete Zipformer/punctuation
 assets are removed only after the replacement verifies; unrelated files remain.
 Binaries remain ignored, never committed. This requires a **new native build**;
@@ -39,7 +40,7 @@ startup behavior require device measurements. See the complete
 Android copies the packaged assets once into a revision-keyed **no-backup private
 cache**, atomically per file, because ONNX external `.weights` need filesystem
 paths rather than an in-memory AssetManager graph. Allow storage for both the
-packaged model and its extracted copy. iOS reads its model bundle directly.
+packaged model and its extracted copy. iOS main app bundles contain only `ios/Resources/` license files (`Bundle.module`); iOS reads Qwen3-ASR weights from Apple-Hosted Background Assets or the verified on-demand download directory.
 Then `cd web && npx cap sync android` / `npx cap sync ios` and use the normal build.
 No claims of physical-device performance or App Store approval are made by unit
 fixtures; native compile/device validation remains a separate step.

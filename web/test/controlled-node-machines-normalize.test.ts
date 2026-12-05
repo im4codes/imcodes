@@ -53,6 +53,13 @@ describe('controlled-node availability normalization', () => {
     expect(res.artifacts).toEqual([
       { os: 'win', arch: 'x64', filename: 'good.exe', sizeBytes: 1, sha256: VALID_SHA256 },
     ]);
+    expect('targetGroupReady' in res).toBe(false);
+
+    apiFetch.mockResolvedValueOnce({ available: ['linux'], artifacts: [], targetGroupReady: false });
+    expect((await listAvailableExecutables()).targetGroupReady).toBe(false);
+
+    apiFetch.mockResolvedValueOnce({ available: ['linux'], artifacts: [], targetGroupReady: true });
+    expect((await listAvailableExecutables()).targetGroupReady).toBe(true);
   });
 });
 
@@ -94,6 +101,24 @@ describe('controlled-node access-role normalization', () => {
     expect(await listControllableMachines()).toEqual([
       expect.objectContaining({ serverId: 'valid', nodeId: CONTROLLED_NODE_ID_MIN, refName: 'legacy-valid' }),
     ]);
+  });
+
+  it('preserves browser presence timestamps and safely omits malformed/legacy values', async () => {
+    apiFetch.mockResolvedValueOnce({ machines: withNodeIds([
+      { serverId: 'fresh', online: true, boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 15 },
+      { serverId: 'offline', online: false, boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 30 },
+      { serverId: 'invalid', online: true, boundAtMs: '10', onlineSinceMs: NaN, lastOfflineAtMs: Infinity },
+      { serverId: 'legacy', online: false },
+    ]) });
+    const [fresh, offline, invalid, legacy] = await listControllableMachines();
+    expect(fresh).toMatchObject({ boundAtMs: 10, onlineSinceMs: 20, lastOfflineAtMs: 15 });
+    expect(offline).toMatchObject({ boundAtMs: 10, lastOfflineAtMs: 30 });
+    expect(offline).not.toHaveProperty('onlineSinceMs');
+    for (const item of [invalid, legacy]) {
+      expect(item).not.toHaveProperty('boundAtMs');
+      expect(item).not.toHaveProperty('onlineSinceMs');
+      expect(item).not.toHaveProperty('lastOfflineAtMs');
+    }
   });
 
   it('preserves valid shared roles, defaults an old-server omission to owner, and fails malformed roles closed', async () => {
@@ -168,6 +193,7 @@ describe('controlled-node access-role normalization', () => {
     apiFetch.mockResolvedValueOnce({
       machines: withNodeIds([{
         serverId: 'worker-refresh', refName: 'worker-refresh', online: true, execEnabled: true,
+        lastSeenMs: 999_000,
         workerRefresh: {
           attemptId: 'attempt-1234', phase: 'failed', installedVersion: '2026.9.1-dev.1',
           targetVersion: '2026.10.1-dev.2', artifactSha256: VALID_SHA256,
@@ -175,7 +201,9 @@ describe('controlled-node access-role normalization', () => {
         },
       }]),
     });
-    expect((await listControllableMachines())[0]?.workerRefresh).toEqual(expect.objectContaining({
+    const [machine] = await listControllableMachines();
+    expect(machine?.lastSeenMs).toBe(999_000);
+    expect(machine?.workerRefresh).toEqual(expect.objectContaining({
       attemptId: 'attempt-1234',
       phase: 'failed',
       installedVersion: '2026.9.1-dev.1',

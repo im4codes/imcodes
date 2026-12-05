@@ -14,7 +14,18 @@ const speechApi = vi.hoisted(() => ({
   stop: vi.fn(),
 }));
 
-vi.mock('@capacitor/core', () => ({ registerPlugin: vi.fn() }));
+const streamingApi = vi.hoisted(() => ({
+  available: vi.fn(),
+  checkPermissions: vi.fn(),
+  requestPermissions: vi.fn(),
+  addListener: vi.fn(),
+  start: vi.fn(),
+  stop: vi.fn(),
+  performHaptic: vi.fn(),
+  startWithoutPrompt: vi.fn(),
+}));
+
+vi.mock('@capacitor/core', () => ({ registerPlugin: vi.fn(() => streamingApi) }));
 
 vi.mock('@capgo/capacitor-speech-recognition', () => ({
   SpeechRecognition: speechApi,
@@ -62,10 +73,60 @@ beforeEach(async () => {
   });
   speechApi.start.mockReset().mockResolvedValue({});
   speechApi.stop.mockReset().mockResolvedValue(undefined);
+  streamingApi.available.mockReset().mockResolvedValue({ available: true });
+  streamingApi.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+  streamingApi.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+  streamingApi.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+    listeners[eventName] = handler;
+    return { remove: vi.fn(async () => undefined) };
+  });
+  streamingApi.start.mockReset().mockResolvedValue({});
+  streamingApi.stop.mockReset().mockResolvedValue(undefined);
+  streamingApi.performHaptic.mockReset().mockResolvedValue(undefined);
+  streamingApi.startWithoutPrompt.mockReset().mockResolvedValue({});
+  localStorage.clear();
   VoiceInput = await import('../../src/components/VoiceInput.js');
 });
 
 describe('VoiceInput', () => {
+  it('opens the native prime before listener ACKs and retains early transcript without permission IPC', async () => {
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'startWithoutPrompt' }] }],
+    });
+    await VoiceInput.prewarm({ requestPermission: false });
+    streamingApi.checkPermissions.mockClear();
+    const listenerAck = deferred<{ remove: () => Promise<void> }>();
+    streamingApi.addListener.mockImplementation((eventName, handler) => {
+      listeners[eventName] = handler;
+      return listenerAck.promise;
+    });
+    streamingApi.startWithoutPrompt.mockImplementation(async () => {
+      listeners.partialResults?.({ matches: ['opening words'], isFinal: false });
+      return {};
+    });
+
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    expect(streamingApi.startWithoutPrompt).toHaveBeenCalledTimes(1);
+    expect(streamingApi.checkPermissions).not.toHaveBeenCalled();
+    expect(streamingApi.requestPermissions).not.toHaveBeenCalled();
+    listenerAck.resolve({ remove: async () => {} });
+    const onResult = vi.fn();
+    await expect(VoiceInput.startListening(onResult)).resolves.toBe(true);
+    expect(onResult).toHaveBeenCalledWith('opening words', false);
+    expect(streamingApi.start).not.toHaveBeenCalled();
+    await VoiceInput.stopListening({ abort: true });
+
+    // A stale grant cannot open permission UI: the new entrypoint rejects atomically.
+    await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+    streamingApi.startWithoutPrompt.mockRejectedValueOnce(new Error('Microphone permission denied'));
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false));
+    expect(streamingApi.requestPermissions).not.toHaveBeenCalled();
+    expect(streamingApi.start).not.toHaveBeenCalled();
+  });
+
   it('coalesces overlapping starts and routes partials to the latest caller', async () => {
     const started = deferred<Record<string, never>>();
     speechApi.start.mockReturnValueOnce(started.promise);
@@ -939,6 +1000,96 @@ describe('mobile capture defenses', () => {
   });
 });
 
+
+describe('remote voice fallback cleanup', () => {
+  async function mockRemoteCapture(stop = vi.fn(async (_abort?: boolean) => {})) {
+    const remote = await import('../../src/remote-voice-client.js');
+    const defaultState = remote.getRemoteVoiceState();
+    const provider = {
+      deviceId: 'remote-test', displayName: 'Test remote', model: 'test', modelLabel: 'Test',
+      ready: true, busy: false, shareScope: 'account' as const, isOwnDevice: false,
+    };
+    const state = vi.spyOn(remote, 'getRemoteVoiceState').mockReturnValue({
+      ...defaultState, primaryDeviceId: provider.deviceId, providers: [provider],
+    });
+    vi.spyOn(remote, 'primeRemoteVoiceCapture').mockImplementation(() => {});
+    vi.spyOn(remote, 'resolveRemoteVoiceRoute').mockResolvedValue({
+      route: 'remote', targetDeviceId: provider.deviceId, provider,
+    });
+    const capture = vi.spyOn(remote, 'startRemoteVoiceSession').mockImplementation(async (opts) => {
+      const handle = { stop };
+      opts.onCaptureStarted?.(handle);
+      return { ok: true, handle };
+    });
+    return { capture, useLocal: () => state.mockReturnValue(defaultState) };
+  }
+
+  it.each([false, true])('settles session_timeout handoff while a predecessor stop hangs (abort=%s)', async (abort) => {
+    vi.useFakeTimers();
+    const hungStop = deferred<void>();
+    try {
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      speechApi.stop.mockReturnValueOnce(hungStop.promise);
+      const previousStop = VoiceInput.stopListening();
+      const { capture, useLocal } = await mockRemoteCapture();
+      const listening = vi.fn();
+      await expect(VoiceInput.startListening(vi.fn(), listening)).resolves.toBe(true);
+      expect(listening).toHaveBeenLastCalledWith(true);
+
+      expect(capture.mock.calls[0]![0].onFallback?.('session_timeout')).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      let stopped = false;
+      void VoiceInput.stopListening(abort ? { abort: true } : undefined).then(() => { stopped = true; });
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_ABORT_DRAIN_MS);
+      expect(stopped).toBe(true);
+      expect(listening).toHaveBeenLastCalledWith(false);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+
+      useLocal();
+      const onFreshResult = vi.fn();
+      await expect(VoiceInput.startListening(onFreshResult)).resolves.toBe(true);
+      hungStop.resolve();
+      await previousStop;
+      await vi.advanceTimersByTimeAsync(0);
+      listeners.partialResults?.({ matches: ['fresh speech'], isFinal: false });
+      expect(onFreshResult).toHaveBeenCalledWith('fresh speech', false);
+      expect(VoiceInput.isListening()).toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+    } finally {
+      hungStop.resolve();
+      const cleanup = VoiceInput.stopListening({ abort: true });
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_ABORT_DRAIN_MS);
+      await cleanup;
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts an already-started remote stop even when the remote handle never settles', async () => {
+    const hung = deferred<void>();
+    const stop = vi.fn((_abort?: boolean) => hung.promise);
+    const { useLocal } = await mockRemoteCapture(stop);
+    try {
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      const draining = VoiceInput.stopListening();
+      expect(stop).toHaveBeenCalledWith(false);
+      const aborting = VoiceInput.stopListening({ abort: true });
+      const settled = vi.fn();
+      void draining.then(settled);
+      await waitFor(() => expect(settled).toHaveBeenCalledOnce(), { timeout: 300 });
+      await aborting;
+      expect(stop).toHaveBeenLastCalledWith(true);
+      expect(VoiceInput.isListening()).toBe(false);
+      useLocal();
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+    } finally {
+      hung.resolve();
+      await VoiceInput.stopListening({ abort: true });
+      vi.restoreAllMocks();
+    }
+  });
+});
 
 describe('Web Mobile final drain', () => {
   function browser(opts: { autoStart?: boolean } = {}) {
@@ -2049,7 +2200,8 @@ describe('Web Mobile final drain', () => {
       vi.useRealTimers();
     }
 
-    // Haptics: Android uses plugin performHaptic when available; iOS / fallback uses navigator.vibrate
+    // Haptics: both Android and iOS Capacitor shells invoke native performHaptic({ style }),
+    // falling back cleanly to navigator.vibrate when missing or rejected (never throwing).
     const vibrateSpy = vi.fn(() => true);
     const origVibrate = navigator.vibrate;
     Object.defineProperty(navigator, 'vibrate', { value: vibrateSpy, configurable: true });
@@ -2058,18 +2210,36 @@ describe('Web Mobile final drain', () => {
     const origCap = (globalThis as any).Capacitor;
     try {
       (globalThis as any).Capacitor = { isNativePlatform: () => true, getPlatform: () => 'android' };
-      await VoiceInput.triggerHapticFeedback(20);
+      await VoiceInput.triggerHapticFeedback(20, 'medium');
       expect(performHaptic).toHaveBeenCalledTimes(1);
+      expect(performHaptic).toHaveBeenLastCalledWith({ style: 'medium' });
       expect(vibrateSpy).not.toHaveBeenCalled();
 
       performHaptic.mockRejectedValueOnce(new Error('haptic disabled'));
-      await VoiceInput.triggerHapticFeedback(20);
+      await VoiceInput.triggerHapticFeedback(20, 'medium');
       expect(vibrateSpy).toHaveBeenCalledWith(20);
 
       vibrateSpy.mockClear();
       (globalThis as any).Capacitor = { isNativePlatform: () => true, getPlatform: () => 'ios' };
-      await VoiceInput.triggerHapticFeedback(20);
-      expect(performHaptic).toHaveBeenCalledTimes(2); // skipped on iOS
+      await VoiceInput.triggerHapticFeedback(12, 'selection');
+      await VoiceInput.triggerHapticFeedback(18, 'success');
+      await VoiceInput.triggerHapticFeedback(15, 'warning');
+      await VoiceInput.triggerHapticFeedback(12, 'light');
+      expect(performHaptic).toHaveBeenCalledTimes(6);
+      expect(performHaptic).toHaveBeenNthCalledWith(3, { style: 'selection' });
+      expect(performHaptic).toHaveBeenNthCalledWith(4, { style: 'success' });
+      expect(performHaptic).toHaveBeenNthCalledWith(5, { style: 'warning' });
+      expect(performHaptic).toHaveBeenNthCalledWith(6, { style: 'light' });
+      expect(vibrateSpy).not.toHaveBeenCalled();
+
+      // Legacy native shell rejecting performHaptic degrades cleanly without throwing
+      performHaptic.mockRejectedValueOnce(new Error('UNIMPLEMENTED'));
+      await expect(VoiceInput.triggerHapticFeedback(15, 'warning')).resolves.toBeUndefined();
+      expect(vibrateSpy).toHaveBeenCalledWith(15);
+
+      vibrateSpy.mockClear();
+      delete (speechApi as any).performHaptic;
+      await expect(VoiceInput.triggerHapticFeedback(20)).resolves.toBeUndefined();
       expect(vibrateSpy).toHaveBeenCalledWith(20);
     } finally {
       delete (speechApi as any).performHaptic;
@@ -2077,6 +2247,57 @@ describe('Web Mobile final drain', () => {
       Object.defineProperty(navigator, 'vibrate', { value: origVibrate, configurable: true });
     }
   });
+
+  it.each(['ios', 'android'] as const)(
+    'routes triggerHapticFeedback to StreamingSpeech even when imcodes_voice_engine=system uses platform SpeechRecognition on %s',
+    async (platform) => {
+      const vibrateSpy = vi.fn(() => true);
+      const origVibrate = navigator.vibrate;
+      Object.defineProperty(navigator, 'vibrate', { value: vibrateSpy, configurable: true });
+      const origCap = (globalThis as any).Capacitor;
+      try {
+        (globalThis as any).Capacitor = {
+          isNativePlatform: () => true,
+          getPlatform: () => platform,
+          isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        };
+        VoiceInput.setVoiceRecognitionEngine('system');
+
+        // Speech recognition still uses @capgo/capacitor-speech-recognition (speechApi), NOT streamingApi.
+        const started = await VoiceInput.startListening(() => {}, () => {});
+        expect(started).toBe(true);
+        expect(speechApi.start).toHaveBeenCalledTimes(1);
+        expect(streamingApi.start).not.toHaveBeenCalled();
+
+        // Native haptics still route to StreamingSpeech.performHaptic without falling back to navigator.vibrate.
+        await VoiceInput.triggerHapticFeedback(20, 'medium');
+        await VoiceInput.triggerHapticFeedback(12, 'selection');
+        await VoiceInput.triggerHapticFeedback(12, 'light');
+        await VoiceInput.triggerHapticFeedback(18, 'success');
+        await VoiceInput.triggerHapticFeedback(15, 'warning');
+
+        expect(streamingApi.performHaptic.mock.calls).toEqual([
+          [{ style: 'medium' }],
+          [{ style: 'selection' }],
+          [{ style: 'light' }],
+          [{ style: 'success' }],
+          [{ style: 'warning' }],
+        ]);
+        expect(vibrateSpy).not.toHaveBeenCalled();
+
+        // Rejection on StreamingSpeech still degrades cleanly without throwing.
+        streamingApi.performHaptic.mockRejectedValueOnce(new Error('UNIMPLEMENTED'));
+        await expect(VoiceInput.triggerHapticFeedback(15, 'warning')).resolves.toBeUndefined();
+        expect(vibrateSpy).toHaveBeenCalledWith(15);
+
+        await VoiceInput.stopListening({ abort: true });
+      } finally {
+        localStorage.clear();
+        (globalThis as any).Capacitor = origCap;
+        Object.defineProperty(navigator, 'vibrate', { value: origVibrate, configurable: true });
+      }
+    },
+  );
 
   it('skips local primeVoiceGesture when an online primary remote voice provider is configured', async () => {
     speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
@@ -2167,15 +2388,15 @@ describe('Web Mobile final drain', () => {
       VoiceInput.cancelVoiceGesturePrime();
       expect(stopTrack).toHaveBeenCalledTimes(1);
       expect(closeCtx).toHaveBeenCalledTimes(1);
-      // Remote voice provider must NOT require t=0 pointerdown gesture prime on single taps
-      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      // Remote voice provider with known-granted mic permission DOES prime at t=0
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
     } finally {
       remoteClient.resetRemoteVoiceClientForTesting();
       vi.unstubAllGlobals();
     }
   });
 
-  it('needsPointerDownGesturePrime returns true only for browser Web Speech API and false for native Capacitor or remote voice', async () => {
+  it('needsPointerDownGesturePrime returns true for browser Web Speech and cached-permission native/remote, and false when permission is uncached or on PC App', async () => {
     const remoteClient = await import('../../src/remote-voice-client.js');
     const origCap = (globalThis as any).Capacitor;
     class StubSpeechRecognition {
@@ -2190,14 +2411,101 @@ describe('Web Mobile final drain', () => {
       remoteClient.resetRemoteVoiceClientForTesting({ primaryDeviceId: null, providers: [] });
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
 
-      // 2. Capacitor native -> false
+      // 2. Capacitor native WITHOUT cached prewarm permission -> false (never prompt on tap)
       (globalThis as any).Capacitor = { isNativePlatform: () => true, getPlatform: () => 'ios', isPluginAvailable: () => true };
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+
+      // 3. Capacitor native AFTER prewarm verifies permission + availability -> true (t=0 capture enabled)
+      speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // 4. Online remote voice WITHOUT known-granted mic permission -> false
+      vi.stubGlobal('navigator', {
+        mediaDevices: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })) },
+        permissions: { query: vi.fn(async () => ({ state: 'prompt' })) },
+        language: 'en-US',
+        languages: ['en-US'],
+      });
+      vi.stubGlobal('AudioContext', class {
+        sampleRate = 16_000;
+        state = 'running';
+        destination = {};
+        close = vi.fn(async () => {});
+        createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+        createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+        createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
+      });
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now(),
+        providers: [
+          {
+            deviceId: 'dev-mac-1',
+            displayName: 'Mac Studio',
+            model: 'qwen3-1.7b',
+            modelLabel: 'Qwen3-ASR 1.7B',
+            ready: true,
+            busy: false,
+            shareScope: 'account',
+            isOwnDevice: true,
+          },
+        ],
+      });
+      await VoiceInput.prewarm({ requestPermission: false });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+
+      // 5. Online remote voice WITH live granted PermissionStatus -> true
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions.query = vi.fn(
+        async () => ({ state: 'granted' }),
+      );
+      await remoteClient.probeRemoteMicPermission({ forceRefresh: true });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
     } finally {
       (globalThis as any).Capacitor = origCap;
       remoteClient.resetRemoteVoiceClientForTesting();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('starts native capture at t=0 when prewarmed, preserves opening syllables across hold adoption without restarting, and recovers across rapid tap-cancel-hold', async () => {
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    speechApi.available.mockResolvedValueOnce({ available: true });
+    await VoiceInput.prewarm({ requestPermission: false });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+    // 1. Rapid short tap primes at t=0 and cancels cleanly without stalling subsequent hold
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
+    VoiceInput.cancelVoiceGesturePrime();
+    await waitFor(() => expect(speechApi.stop).toHaveBeenCalledTimes(1));
+
+    // 2. Immediate second press starts native capture at t=0, receives opening syllables before hold activation,
+    // and startListening() adopts the active session without restarting speechApi.start.
+    speechApi.start.mockClear();
+    speechApi.stop.mockClear();
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
+    listeners.listeningState?.({ status: 'started' });
+    listeners.partialResults?.({ matches: ['你好世界'] });
+
+    const results: Array<{ text: string; isFinal: boolean }> = [];
+    const listeningStates: boolean[] = [];
+    await expect(
+      VoiceInput.startListening(
+        (text, isFinal) => results.push({ text, isFinal }),
+        (listening) => listeningStates.push(listening),
+      ),
+    ).resolves.toBe(true);
+
+    expect(speechApi.start).toHaveBeenCalledTimes(1);
+    expect(listeningStates).toEqual([true]);
+    expect(results).toEqual([{ text: '你好世界', isFinal: false }]);
+
+    await VoiceInput.stopListening();
+    expect(speechApi.stop).toHaveBeenCalledTimes(1);
   });
 
   it('activates TTS suppression across active capture lifecycles without interrupting un-adopted deferAudioPause taps, and never leaks suppression on failure or abort', async () => {
@@ -2215,14 +2523,16 @@ describe('Web Mobile final drain', () => {
     });
 
     try {
-      // 1. Un-adopted deferAudioPause tap must NOT interrupt or suppress active TTS.
+      // 1. When active TTS is playing and no non-preemptive Web Audio pre-roll is available/granted,
+      //    pointerdown deferAudioPause MUST NOT call native speechApi.start (which stops native TTS);
+      //    only confirmed hold (startListening) stops TTS.
       speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
       speechApi.available.mockResolvedValueOnce({ available: true });
       await VoiceInput.prewarm({ requestPermission: false });
       await expect(tts.speakText('Background reply playing', { messageId: 'bg-1', lang: 'en-US' })).resolves.toEqual({ started: true });
-      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
-      await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
-      listeners.listeningState?.({ status: 'started' });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      expect(speechApi.start).not.toHaveBeenCalled();
       expect(tts.isTtsVoiceCaptureActive()).toBe(false);
       expect(tts.getTtsState().status).toBe('speaking');
       VoiceInput.cancelVoiceGesturePrime();
@@ -2230,7 +2540,48 @@ describe('Web Mobile final drain', () => {
       expect(tts.isTtsVoiceCaptureActive()).toBe(false);
       expect(tts.getTtsState().status).toBe('speaking');
 
-      // 2. Active native capture immediately stops TTS, suppresses new speakText calls, and releases on stop/error.
+      // 1b. Per Brain allow-confirmed-hold ruling: even with StreamingSpeech + granted Web Audio, local native
+      //     has no lossless non-preemptive switch, so active TTS blocks t=0 prime (waiting for confirmed hold)
+      //     and leaves TTS speaking across short taps without calling streamingApi.start or getUserMedia.
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      (globalThis as any).Capacitor = {
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      };
+      const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+      vi.stubGlobal('navigator', {
+        mediaDevices: { getUserMedia },
+        permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
+        language: 'en-US',
+        languages: ['en-US'],
+      });
+      vi.stubGlobal('AudioContext', class {
+        sampleRate = 16_000;
+        state = 'running';
+        destination = {};
+        close = vi.fn(async () => {});
+        createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+        createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+        createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
+      });
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      await waitFor(() => expect(remoteClient.hasGrantedWebAudioCapture()).toBe(true));
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      expect(getUserMedia).not.toHaveBeenCalled();
+      expect(streamingApi.start).not.toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
+      await VoiceInput.stopListening();
+      remoteClient.resetRemoteVoiceClientForTesting();
+      (globalThis as any).Capacitor = { isNativePlatform: () => true };
+
+      // 2. New background TTS starts cleanly once idle -> active capture stops TTS, suppresses new speakText calls, and releases on stop/error.
+      await expect(tts.speakText('Second background reply', { messageId: 'bg-1b', lang: 'en-US' })).resolves.toEqual({ started: true });
       await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
       expect(tts.isTtsVoiceCaptureActive()).toBe(true);
       await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
@@ -2277,6 +2628,391 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('counterexample (P0 #3): rapid tap -> tap -> hold unbinds unstarted queued prime synchronously without NATIVE_ABORT_DRAIN_MS circular hang', async () => {
+    vi.useFakeTimers();
+    try {
+      speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const stop1Deferred = deferred<void>();
+      speechApi.stop.mockImplementationOnce(() => stop1Deferred.promise);
+
+      // Tap #1 starts immediately on speechApi.start
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      VoiceInput.cancelVoiceGesturePrime();
+
+      // Tap #2 queues behind slow stop1 (does NOT invoke speechApi.start yet) and cancels quickly
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      VoiceInput.cancelVoiceGesturePrime();
+
+      // Hold #3 waits ONLY on stop1Deferred, not on a self-referential 1500ms drain of cancelled Tap #2
+      const start3Promise = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(20);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+
+      stop1Deferred.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(start3Promise).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counterexample (P0 #4): prewarmed primary offline/downloading fallback keys primaryRecognition for t=0 prime and adoption without double start', async () => {
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    streamingApi.available.mockResolvedValueOnce({ available: false });
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    speechApi.available.mockResolvedValueOnce({ available: true });
+
+    await VoiceInput.prewarm({ requestPermission: false });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
+    expect(streamingApi.start).not.toHaveBeenCalled();
+    listeners.listeningState?.({ status: 'started' });
+    listeners.partialResults?.({ matches: ['兜底首字'] });
+
+    const results: Array<{ text: string; isFinal: boolean }> = [];
+    await expect(
+      VoiceInput.startListening((text, isFinal) => results.push({ text, isFinal })),
+    ).resolves.toBe(true);
+    expect(speechApi.start).toHaveBeenCalledTimes(1);
+    expect(results).toEqual([{ text: '兜底首字', isFinal: false }]);
+    await VoiceInput.stopListening({ abort: true });
+  });
+
+  it('counterexample (P0 #2 native): invalidates native prime cache on TTL expiry and synchronously clears stale grant on forceRefresh', async () => {
+    vi.useFakeTimers();
+    try {
+      speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // 1. Advance past 5-minute TTL -> expires cached t=0 prime and schedules passive refresh
+      const refreshPerms = deferred<{ speechRecognition: 'granted' | 'denied' }>();
+      speechApi.checkPermissions.mockReturnValueOnce(refreshPerms.promise);
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      await vi.advanceTimersByTimeAsync(0);
+      refreshPerms.resolve({ speechRecognition: 'granted' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // 2. Foreground forceRefresh synchronously clears stale grant WHILE checkPermissions is pending;
+      //    revoked permission stays false after check completes.
+      const revokedPerms = deferred<{ speechRecognition: 'granted' | 'denied' }>();
+      speechApi.checkPermissions.mockReturnValueOnce(revokedPerms.promise);
+      const refreshP = VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      revokedPerms.resolve({ speechRecognition: 'denied' });
+      await refreshP;
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counterexample (P0 #1 mid-await TTS): aborts speculative native prime before speechApi.start if TTS begins during async addListener', async () => {
+    const tts = await import('../../src/tts.js');
+    await tts.__resetTtsForTests();
+    vi.stubGlobal('speechSynthesis', { speak: vi.fn(), cancel: vi.fn() });
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      text: string;
+      lang = '';
+      rate = 1;
+      onend: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(text: string) { this.text = text; }
+    });
+    try {
+      speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const gateListener = deferred<{ remove: () => Promise<void> }>();
+      speechApi.addListener.mockReturnValueOnce(gateListener.promise);
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      expect(speechApi.start).not.toHaveBeenCalled();
+
+      // TTS begins while native listener registration is still pending
+      await expect(tts.speakText('Started mid-await', { messageId: 'mid-1', lang: 'en-US' })).resolves.toEqual({ started: true });
+      gateListener.resolve({ remove: async () => {} });
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(speechApi.start).not.toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      VoiceInput.cancelVoiceGesturePrime();
+      expect(tts.getTtsState().status).toBe('speaking');
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      await tts.__resetTtsForTests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (P0 #2 old-shell native-only grant): native checkPermissions/requestPermissions NEVER marks WebView mic permission granted when startRawPcmCapture is absent', async () => {
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia },
+      permissions: { query: vi.fn(async () => ({ state: 'prompt' })) },
+      language: 'en-US',
+      languages: ['en-US'],
+    });
+    vi.stubGlobal('AudioContext', class {
+      sampleRate = 16_000;
+      state = 'running';
+      destination = {};
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+      createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+      createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
+    });
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    try {
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now(),
+        providers: [
+          {
+            deviceId: 'dev-mac-1',
+            displayName: 'Mac Studio',
+            model: 'qwen3-1.7b',
+            modelLabel: 'Qwen3-ASR 1.7B',
+            ready: true,
+            busy: false,
+            shareScope: 'account',
+            isOwnDevice: true,
+          },
+        ],
+      });
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      const res = await VoiceInput.ensureNativeMicPermissionForHold();
+      expect(res.granted).toBe(true);
+      expect(remoteClient.isWebMicPermissionKnownGranted()).toBe(false);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      expect(getUserMedia).not.toHaveBeenCalled();
+    } finally {
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (Round 3 P0 #1 native): prewarm granted -> revoked to prompt before prime aborts without start/requestPermissions, and primary error + fallback=prompt never calls fallback.requestPermissions on short tap', async () => {
+    // 1. Prewarm granted, then checkPermissions revoked to prompt before speculative prime ->
+    //    must NOT call speechApi.start or speechApi.requestPermissions on tap; confirmed hold still prompts and starts.
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    speechApi.available.mockResolvedValueOnce({ available: true });
+    await VoiceInput.prewarm({ requestPermission: false });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'prompt' });
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(speechApi.start).not.toHaveBeenCalled();
+    expect(speechApi.requestPermissions).not.toHaveBeenCalled();
+    VoiceInput.cancelVoiceGesturePrime();
+
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'prompt' });
+    speechApi.requestPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    speechApi.available.mockResolvedValueOnce({ available: true });
+    await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+    expect(speechApi.requestPermissions).toHaveBeenCalledTimes(1);
+    expect(speechApi.start).toHaveBeenCalledTimes(1);
+    await VoiceInput.stopListening({ abort: true });
+
+    // 2. Primary start fails with non-permission error while fallback checkPermissions='prompt':
+    //    speculative prime MUST NOT call fallback speechApi.requestPermissions or speechApi.start;
+    //    subsequent confirmed hold still resolves fallback permission and captures cleanly.
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    streamingApi.available.mockResolvedValueOnce({ available: true });
+    await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+    speechApi.requestPermissions.mockClear();
+    speechApi.start.mockClear();
+    streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    streamingApi.start.mockRejectedValueOnce(new Error('Offline model start error'));
+    speechApi.available.mockResolvedValue({ available: true });
+    speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'prompt' });
+
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(speechApi.requestPermissions).not.toHaveBeenCalled();
+    expect(speechApi.start).not.toHaveBeenCalled();
+    VoiceInput.cancelVoiceGesturePrime();
+
+    // Confirmed hold after speculative fallback-prompt abort still enters normal permission + capture path
+    streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    streamingApi.available.mockResolvedValueOnce({ available: true });
+    streamingApi.start.mockRejectedValueOnce(new Error('Offline model start error'));
+    speechApi.requestPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+    expect(speechApi.requestPermissions).toHaveBeenCalledTimes(1);
+    expect(speechApi.start).toHaveBeenCalledTimes(1);
+    await VoiceInput.stopListening({ abort: true });
+  });
+
+  it('counterexample (Round 3 P0 #2 fallback TTS guard): primary non-permission failure + TTS starts while fallback addListener awaits skips fallback.start, cleans listeners, preserves TTS, and next hold captures', async () => {
+    const tts = await import('../../src/tts.js');
+    await tts.__resetTtsForTests();
+    vi.stubGlobal('speechSynthesis', { speak: vi.fn(), cancel: vi.fn() });
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      text: string;
+      lang = '';
+      rate = 1;
+      onend: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(text: string) { this.text = text; }
+    });
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    try {
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      const removeFallbackListener = vi.fn(async () => {});
+      const gateFallbackListener = deferred<{ remove: () => Promise<void> }>();
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.start.mockRejectedValueOnce(new Error('Offline engine glitch'));
+      speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValue({ available: true });
+      speechApi.addListener.mockReturnValueOnce(gateFallbackListener.promise);
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(speechApi.addListener).toHaveBeenCalled());
+
+      // TTS starts while fallback listener registration is still pending
+      await expect(tts.speakText('Fallback TTS preservation', { messageId: 'fb-tts-1', lang: 'en-US' })).resolves.toEqual({ started: true });
+      gateFallbackListener.resolve({ remove: removeFallbackListener });
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(speechApi.start).not.toHaveBeenCalled();
+      expect(removeFallbackListener).toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      VoiceInput.cancelVoiceGesturePrime();
+      expect(tts.getTtsState().status).toBe('speaking');
+
+      // Confirmed hold afterwards stops TTS cleanly and captures via fallback
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      streamingApi.start.mockRejectedValueOnce(new Error('Offline engine glitch'));
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      await tts.__resetTtsForTests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('auditor async native permission adoption: uses confirmed hold live hotwords (BetaTerm) instead of stale primed AlphaTerm when adopted while checkPermissions is pending', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: () => true,
+      getPlatform: () => 'ios',
+    };
+    const hotwordsMod = await import('../../src/voice-hotwords.js');
+    hotwordsMod.resetVoiceHotwordsScopeForTesting();
+    hotwordsMod.setProjectVoiceHotwordsRaw('proj-a', 'AlphaTerm');
+    hotwordsMod.setProjectVoiceHotwordsRaw('proj-b', 'BetaTerm');
+    try {
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      const pendingCheck = deferred<{ speechRecognition: 'granted' }>();
+      streamingApi.checkPermissions.mockReturnValueOnce(pendingCheck.promise);
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true, projectKey: 'proj-a' })).toBe(true);
+      await waitFor(() => expect(streamingApi.addListener).toHaveBeenCalledTimes(4));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(streamingApi.start).not.toHaveBeenCalled();
+
+      const holdP = VoiceInput.startListening(vi.fn(), undefined, undefined, { projectKey: 'proj-b' });
+      pendingCheck.resolve({ speechRecognition: 'granted' });
+      await expect(holdP).resolves.toBe(true);
+
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+      expect(streamingApi.start.mock.calls[0]?.[0]?.hotwords).toEqual(['BetaTerm']);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it('auditor async native permission adoption: requests fallback permission and starts when hold confirms while silent fallback checkPermissions is still pending on prompt', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      getPlatform: () => 'ios',
+    };
+    try {
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      const pendingFallbackCheck = deferred<{ speechRecognition: 'prompt' }>();
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.start.mockRejectedValueOnce(new Error('Offline engine glitch'));
+      speechApi.checkPermissions.mockReturnValueOnce(pendingFallbackCheck.promise);
+      speechApi.requestPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(speechApi.checkPermissions).toHaveBeenCalledTimes(1));
+      expect(speechApi.requestPermissions).not.toHaveBeenCalled();
+
+      // User confirms hold WHILE silent fallback checkPermissions is still pending
+      const holdP = VoiceInput.startListening(vi.fn());
+      pendingFallbackCheck.resolve({ speechRecognition: 'prompt' });
+      await expect(holdP).resolves.toBe(true);
+
+      expect(speechApi.requestPermissions).toHaveBeenCalledTimes(1);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
   it('normalizes raw voice waveform levels with noise-floor cutoff and perceptual boost for mobile RMS', () => {
     expect(VoiceInput.normalizeVoiceWaveformLevel(Number.NaN)).toBe(0);
     expect(VoiceInput.normalizeVoiceWaveformLevel(-0.5)).toBe(0);
@@ -2314,6 +3050,425 @@ describe('Web Mobile final drain', () => {
       await VoiceInput.stopListening({ abort: true });
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('passes project hotwords during warm-cache prime and restarts mismatched native capture cleanly without clearing prewarm', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: () => true,
+      getPlatform: () => 'ios',
+    };
+    const hotwordsMod = await import('../../src/voice-hotwords.js');
+    hotwordsMod.resetVoiceHotwordsScopeForTesting();
+    hotwordsMod.setProjectVoiceHotwordsRaw('proj-a', 'AlphaTerm\nalpha term => AlphaTerm');
+    hotwordsMod.setProjectVoiceHotwordsRaw('proj-b', 'BetaTerm\nbeta term => BetaTerm');
+
+    try {
+      await VoiceInput.prewarm({ requestPermission: false });
+      streamingApi.checkPermissions.mockClear();
+      streamingApi.requestPermissions.mockClear();
+      streamingApi.available.mockClear();
+
+      // 1. Prime with proj-a: StreamingSpeech.start receives proj-a hotwords immediately.
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true, projectKey: 'proj-a' })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      expect(streamingApi.start.mock.calls[0]?.[0]).toMatchObject({ hotwords: ['AlphaTerm', 'alpha term'] });
+
+      // Adopt with matching proj-a: reuses primed session with zero restart, and applies proj-a post-processing.
+      const resA = vi.fn();
+      await expect(VoiceInput.startListening(resA, undefined, undefined, { projectKey: 'proj-a' })).resolves.toBe(true);
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+      listeners.partialResults?.({ matches: ['check alpha term now'], isFinal: true });
+      expect(resA).toHaveBeenLastCalledWith('check AlphaTerm now', true);
+      await VoiceInput.stopListening({ abort: true });
+
+      // 2. Prime without project (empty/global) while native start fires, then adopt with proj-b:
+      //    must stop the mismatched primed capture and restart native start with proj-b hotwords
+      //    without clearing prewarm / re-calling requestPermissions or available.
+      streamingApi.start.mockClear();
+      streamingApi.stop.mockClear();
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true, projectKey: null })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      expect(streamingApi.start.mock.calls[0]?.[0]?.hotwords).toBeUndefined();
+
+      const resB = vi.fn();
+      await expect(VoiceInput.startListening(resB, undefined, undefined, { projectKey: 'proj-b' })).resolves.toBe(true);
+      expect(streamingApi.stop).toHaveBeenCalledTimes(1);
+      expect(streamingApi.start).toHaveBeenCalledTimes(2);
+      expect(streamingApi.start.mock.calls[1]?.[0]).toMatchObject({ hotwords: ['BetaTerm', 'beta term'] });
+      expect(streamingApi.requestPermissions).not.toHaveBeenCalled();
+      expect(streamingApi.available).not.toHaveBeenCalled();
+      listeners.partialResults?.({ matches: ['using beta term here'], isFinal: true });
+      expect(resB).toHaveBeenLastCalledWith('using BetaTerm here', true);
+
+      await VoiceInput.stopListening({ abort: true });
+
+      // 3. Ended native prime with proj-a must be discarded when startListening adopts for proj-b.
+      streamingApi.start.mockClear();
+      streamingApi.stop.mockClear();
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true, projectKey: 'proj-a' })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      listeners.listeningState?.({ status: 'started' });
+      listeners.partialResults?.({ matches: ['stale alpha term'], isFinal: true });
+      listeners.listeningState?.({ status: 'stopped' });
+
+      const resAfterEnd = vi.fn();
+      await expect(VoiceInput.startListening(resAfterEnd, undefined, undefined, { projectKey: 'proj-b' })).resolves.toBe(true);
+      expect(resAfterEnd).not.toHaveBeenCalled();
+      expect(streamingApi.start).toHaveBeenCalledTimes(2);
+      expect(streamingApi.start.mock.calls[1]?.[0]).toMatchObject({ hotwords: ['BetaTerm', 'beta term'] });
+      listeners.partialResults?.({ matches: ['fresh beta term'], isFinal: true });
+      expect(resAfterEnd).toHaveBeenLastCalledWith('fresh BetaTerm', true);
+      await VoiceInput.stopListening({ abort: true });
+
+      // 4. Native primary fails and falls back to platform speechApi (no hotwords): same-project adoption
+      //    reuses the working fallback session cleanly without spurious mismatch restart.
+      streamingApi.start.mockReset().mockRejectedValueOnce(new Error('offline engine unavailable'));
+      speechApi.start.mockClear().mockResolvedValue({});
+      speechApi.stop.mockClear();
+
+      const resFallback1 = vi.fn();
+      await expect(VoiceInput.startListening(resFallback1, undefined, undefined, { projectKey: 'proj-a' })).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      expect((speechApi.start.mock.calls[0]?.[0] as Record<string, unknown> | undefined)?.hotwords).toBeUndefined();
+
+      const resFallback2 = vi.fn();
+      await expect(VoiceInput.startListening(resFallback2, undefined, undefined, { projectKey: 'proj-a' })).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      expect(speechApi.stop).not.toHaveBeenCalled();
+      listeners.partialResults?.({ matches: ['using alpha term fallback'], isFinal: true });
+      expect(resFallback2).toHaveBeenLastCalledWith('using AlphaTerm fallback', true);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it('restarts primed native capture when alias from trigger is updated', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: () => true,
+      getPlatform: () => 'ios',
+    };
+    const hotwordsMod = await import('../../src/voice-hotwords.js');
+    hotwordsMod.resetVoiceHotwordsScopeForTesting();
+
+    try {
+      await VoiceInput.prewarm({ requestPermission: false });
+      hotwordsMod.setProjectVoiceHotwordsRaw('proj-alias-update', 'AlphaTerm\nalpha old => AlphaTerm');
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true, projectKey: 'proj-alias-update' })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      expect(streamingApi.start.mock.calls[0]?.[0]).toMatchObject({ hotwords: ['AlphaTerm', 'alpha old'] });
+
+      // Change from trigger in project hotwords -> startedHotwordsKey mismatch triggers clean restart
+      hotwordsMod.setProjectVoiceHotwordsRaw('proj-alias-update', 'AlphaTerm\nalpha new => AlphaTerm');
+      const resUpdated = vi.fn();
+      await expect(VoiceInput.startListening(resUpdated, undefined, undefined, { projectKey: 'proj-alias-update' })).resolves.toBe(true);
+      expect(streamingApi.stop).toHaveBeenCalledTimes(1);
+      expect(streamingApi.start).toHaveBeenCalledTimes(2);
+      expect(streamingApi.start.mock.calls[1]?.[0]).toMatchObject({ hotwords: ['AlphaTerm', 'alpha new'] });
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it('aborts pending native permission await on account switch and preserves same-account primed errors', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: () => true,
+      getPlatform: () => 'ios',
+    };
+    const hotwordsMod = await import('../../src/voice-hotwords.js');
+    hotwordsMod.resetVoiceHotwordsScopeForTesting();
+
+    try {
+      // 1. Account switch during pending requestPermissions() prevents native start() from running.
+      hotwordsMod.setVoiceHotwordsAuthScope({ userId: 'user-a', baseUrl: 'https://srv.example' });
+      hotwordsMod.setProjectVoiceHotwordsRaw('proj-a', 'SecretA');
+
+      const permDeferred = deferred<{ speechRecognition: 'granted' | 'denied' | 'prompt' }>();
+      streamingApi.requestPermissions.mockReturnValueOnce(permDeferred.promise);
+
+      const resA = vi.fn();
+      const errA = vi.fn();
+      const startP = VoiceInput.startListening(resA, undefined, errA, { projectKey: 'proj-a' });
+      await waitFor(() => expect(streamingApi.requestPermissions).toHaveBeenCalledTimes(1));
+
+      hotwordsMod.setVoiceHotwordsAuthScope({ userId: 'user-b', baseUrl: 'https://srv.example' });
+      permDeferred.resolve({ speechRecognition: 'granted' });
+
+      await expect(startP).resolves.toBe(false);
+      expect(streamingApi.start).not.toHaveBeenCalled();
+      expect(resA).not.toHaveBeenCalled();
+
+      // 2. Primed start failure (recognitionError / start reject) preserves scope so same-account adopt surfaces error.
+      hotwordsMod.setVoiceHotwordsAuthScope({ userId: 'user-a', baseUrl: 'https://srv.example' });
+      streamingApi.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      streamingApi.start.mockRejectedValueOnce(new Error('permission_denied'));
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true, projectKey: 'proj-a' })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const errSame = vi.fn();
+      await expect(VoiceInput.startListening(vi.fn(), undefined, errSame, { projectKey: 'proj-a' })).resolves.toBe(false);
+      expect(errSame).toHaveBeenCalledWith('permission_denied');
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it('strips repeated hotword hallucination loops and silent-audio single echoes while keeping audible single hotwords and real speech', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: () => true,
+      getPlatform: () => 'ios',
+    };
+    const hotwordsMod = await import('../../src/voice-hotwords.js');
+    hotwordsMod.resetVoiceHotwordsScopeForTesting();
+    hotwordsMod.setProjectVoiceHotwordsRaw('proj-hallucination', 'IM.codes\nCodex');
+
+    try {
+      // 1. Multi-term hallucination loop is suppressed right away without emitting stray text
+      const onEchoResult = vi.fn();
+      await VoiceInput.startListening(onEchoResult, undefined, undefined, { projectKey: 'proj-hallucination' });
+      listeners.partialResults({ matches: ['IM.codes，IM.codes。IM.codes，IM.codes。'], isFinal: false });
+      listeners.partialResults({ matches: ['IM.codes，IM.codes。IM.codes，IM.codes。'], isFinal: true });
+      expect(onEchoResult).not.toHaveBeenCalled();
+      await VoiceInput.stopListening();
+
+      // 2. Single hotword with low audioLevel (< 0.03) is treated as silent-audio hallucination and suppressed
+      const onSilentSingle = vi.fn();
+      await VoiceInput.startListening(onSilentSingle, undefined, undefined, { projectKey: 'proj-hallucination' });
+      listeners.audioLevel({ level: 0.01 });
+      listeners.audioLevel({ level: 0.02 });
+      listeners.partialResults({ matches: ['IM.codes'], isFinal: true });
+      expect(onSilentSingle).not.toHaveBeenCalled();
+      await VoiceInput.stopListening();
+
+      // 3. Single hotword with normal speech audioLevel (>= 0.03) passes through
+      const onLoudSingle = vi.fn();
+      await VoiceInput.startListening(onLoudSingle, undefined, undefined, { projectKey: 'proj-hallucination' });
+      listeners.audioLevel({ level: 0.01 });
+      listeners.audioLevel({ level: 0.25 });
+      listeners.partialResults({ matches: ['IM.codes'], isFinal: true });
+      expect(onLoudSingle).toHaveBeenCalledWith('IM.codes', true);
+      await VoiceInput.stopListening();
+
+      // 4. Single hotword when no audioLevel events arrived (e.g. engine without meter) passes through
+      const onNoMeterSingle = vi.fn();
+      await VoiceInput.startListening(onNoMeterSingle, undefined, undefined, { projectKey: 'proj-hallucination' });
+      listeners.partialResults({ matches: ['IM.codes'], isFinal: true });
+      expect(onNoMeterSingle).toHaveBeenCalledWith('IM.codes', true);
+      await VoiceInput.stopListening();
+
+      // 5. Real sentence containing hotwords passes through regardless of audioLevel
+      const onRealSentence = vi.fn();
+      await VoiceInput.startListening(onRealSentence, undefined, undefined, { projectKey: 'proj-hallucination' });
+      listeners.audioLevel({ level: 0.01 });
+      listeners.partialResults({ matches: ['打开 IM.codes 再看看 Codex'], isFinal: true });
+      expect(onRealSentence).toHaveBeenCalledWith('打开 IM.codes 再看看 Codex', true);
+      await VoiceInput.stopListening();
+
+      // 6. If an interim single hotword emitted first, and subsequent tokens turn it into a pure loop, interim is cleared with ''
+      const onClearedInterim = vi.fn();
+      await VoiceInput.startListening(onClearedInterim, undefined, undefined, { projectKey: 'proj-hallucination' });
+      listeners.audioLevel({ level: 0.1 });
+      listeners.partialResults({ matches: ['IM.codes'], isFinal: false });
+      expect(onClearedInterim).toHaveBeenLastCalledWith('IM.codes', false);
+      listeners.partialResults({ matches: ['IM.codes，IM.codes。'], isFinal: true });
+      expect(onClearedInterim).toHaveBeenLastCalledWith('', true);
+      await VoiceInput.stopListening();
+
+      // 7. Fullwidth dot & adjacent repetition variants are stripped without dropping real preceding speech
+      const onTrustedPreserved = vi.fn();
+      await VoiceInput.startListening(onTrustedPreserved, undefined, undefined, { projectKey: 'proj-hallucination' });
+      listeners.audioLevel({ level: 0.2 });
+      listeners.partialResults({ matches: ['打开 IM.codes 再看看 Codex'], isFinal: false });
+      expect(onTrustedPreserved).toHaveBeenLastCalledWith('打开 IM.codes 再看看 Codex', false);
+      // Hallucination interim frame is dropped rather than clearing real text
+      listeners.partialResults({ matches: ['IM．codes，IM．codes。'], isFinal: false });
+      listeners.partialResults({ matches: ['IM.codesIM.codes'], isFinal: false });
+      expect(onTrustedPreserved).toHaveBeenCalledTimes(1);
+      // Hallucination final frame terminates with last trusted real text
+      listeners.partialResults({ matches: ['IM.codes，IM.codes。'], isFinal: true });
+      expect(onTrustedPreserved).toHaveBeenCalledTimes(2);
+      expect(onTrustedPreserved).toHaveBeenLastCalledWith('打开 IM.codes 再看看 Codex', true);
+      await VoiceInput.stopListening();
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it('never overwrites non-empty transcript with empty interim/final updates during local recognition', async () => {
+    const instances = browser({ autoStart: false });
+    const partials: Array<[string, boolean]> = [];
+    const errors: string[] = [];
+    try {
+      await expect(VoiceInput.startListening(
+        (text, isFinal) => partials.push([text, isFinal]),
+        undefined,
+        (err) => errors.push(err),
+      )).resolves.toBe(true);
+      const rec = instances[instances.length - 1];
+      rec.onstart?.();
+      rec.onaudiostart?.();
+      rec.onresult?.({
+        results: {
+          length: 1,
+          0: { 0: { transcript: 'keep spoken words' }, isFinal: false },
+        },
+      });
+      // Subsequent empty interim & empty final must NOT wipe non-empty transcript
+      rec.onresult?.({
+        results: {
+          length: 1,
+          0: { 0: { transcript: '' }, isFinal: false },
+        },
+      });
+      expect(partials).toEqual([['keep spoken words', false]]);
+
+      rec.onresult?.({
+        results: {
+          length: 1,
+          0: { 0: { transcript: '' }, isFinal: true },
+        },
+      });
+      expect(partials).toEqual([
+        ['keep spoken words', false],
+        ['keep spoken words', true],
+      ]);
+      const stopP = VoiceInput.stopListening();
+      rec.onend?.();
+      await stopP;
+      expect(errors).toEqual([]);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+    }
+  });
+
+  it('surfaces stop_drain_timeout for unfinalized browser interim and Speech recognition stop timed out on native stop timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Browser Web Speech stop expires with unfinalized interim -> emits interim text + stop_drain_timeout error
+      const instances = browser();
+      const webResults: Array<[string, boolean]> = [];
+      const webErrors: string[] = [];
+      await VoiceInput.startListening(
+        (text, isFinal) => webResults.push([text, isFinal]),
+        undefined,
+        (err) => webErrors.push(err),
+      );
+      instances[0].onresult?.({
+        results: {
+          length: 1,
+          0: { 0: { transcript: 'unfinalized web interim' }, isFinal: false },
+        },
+      });
+      const webStopP = VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(VoiceInput.WEB_FINAL_DRAIN_MS);
+      await webStopP;
+      expect(webResults).toEqual([
+        ['unfinalized web interim', false],
+        ['unfinalized web interim', true],
+      ]);
+      expect(webErrors).toEqual(['stop_drain_timeout']);
+      expect(VoiceInput.getLastError()).toBe('stop_drain_timeout');
+
+      // 2. Native stop() exceeds NATIVE_STOP_DRAIN_MS -> surfaces Speech recognition stop timed out error
+      vi.unstubAllGlobals();
+      vi.stubGlobal('Capacitor', { isNativePlatform: () => true });
+      const nativeErrors: string[] = [];
+      speechApi.available.mockResolvedValue({ available: true });
+      speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      speechApi.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      speechApi.start.mockResolvedValue({});
+      speechApi.stop.mockImplementationOnce(() => new Promise(() => {}));
+      await expect(VoiceInput.startListening(
+        vi.fn(),
+        undefined,
+        (err) => nativeErrors.push(err),
+      )).resolves.toBe(true);
+      const nativeStopP = VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(20_500);
+      await nativeStopP;
+      expect(nativeErrors).toEqual(['Speech recognition stop timed out']);
+      expect(VoiceInput.getLastError()).toBe('Speech recognition stop timed out');
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('aborts Web Speech cleanly on network errors without waiting for WEB_FINAL_DRAIN_MS and allows immediate retry', async () => {
+    vi.useFakeTimers();
+    const instances: any[] = [];
+    class MockWebSpeech {
+      onstart: any = null;
+      onaudiostart: any = null;
+      onresult: any = null;
+      onend: any = null;
+      onerror: any = null;
+      start = vi.fn(() => {
+        this.onstart?.();
+        this.onaudiostart?.();
+      });
+      stop = vi.fn();
+      abort = vi.fn();
+      constructor() {
+        instances.push(this);
+      }
+    }
+    vi.stubGlobal('Capacitor', { isNativePlatform: () => false });
+    vi.stubGlobal('SpeechRecognition', MockWebSpeech);
+    vi.stubGlobal('webkitSpeechRecognition', MockWebSpeech);
+    try {
+      const listening: boolean[] = [];
+      const errors: string[] = [];
+      const results: Array<[string, boolean]> = [];
+      await expect(VoiceInput.startListening(
+        (t, f) => results.push([t, f]),
+        (l) => listening.push(l),
+        (e) => errors.push(e),
+      )).resolves.toBe(true);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      instances[0].onresult?.({
+        results: { length: 1, 0: { 0: { transcript: 'partial before network drop' }, isFinal: false } },
+      });
+      instances[0].onerror?.({ error: 'network' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(errors).toEqual(['network']);
+      expect(results).toEqual([['partial before network drop', false]]);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(listening).toEqual([true, false]);
+      expect(instances[0].abort).toHaveBeenCalledTimes(1);
+
+      // Immediate retry succeeds without stalling behind a 10s final drain
+      await expect(VoiceInput.startListening(vi.fn(), undefined, vi.fn())).resolves.toBe(true);
+      expect(instances).toHaveLength(2);
+      expect(VoiceInput.isListening()).toBe(true);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     }
   });
 

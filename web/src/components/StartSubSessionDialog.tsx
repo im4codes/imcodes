@@ -8,33 +8,30 @@ import type { RemoteSession } from '../hooks/useProviderStatus.js';
 import { parseString, usePref } from '../hooks/usePref.js';
 import { PREF_KEY_DEFAULT_SHELL } from '../constants/prefs.js';
 import { CLAUDE_SDK_EFFORT_LEVELS, CODEX_SDK_EFFORT_LEVELS, COPILOT_SDK_EFFORT_LEVELS, MUSE_SDK_EFFORT_LEVELS, OPENCLAW_THINKING_LEVELS, PI_EFFORT_LEVELS, QWEN_EFFORT_LEVELS, clampTransportEffort, formatEffortLevel, type TransportEffortLevel } from '@shared/effort-levels.js';
-import { getSessionAgentGroups, getSessionAgentLabel, isSessionAgentTypeSelectable, SESSION_AGENT_GROUP_LABEL_KEYS } from './session-agent-options.js';
+import { DEFAULT_CUSTOM_PROVIDER_SDK, getSessionAgentGroups, getSessionAgentLabel, isCustomProviderTransportSdk, isSessionAgentTypeSelectable, SESSION_AGENT_GROUP_LABEL_KEYS } from './session-agent-options.js';
 import { SdkModeRecommendation } from './SdkModeRecommendation.js';
 import { QwenCodingPlanHint } from './QwenCodingPlanHint.js';
 import { useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
+import { useCcPresets } from '../hooks/useCcPresets.js';
+import { CcPresetEditorPanel } from './CcPresetManager.js';
 import { ModelCombobox } from './ModelCombobox.js';
 import { usePresetModelSelection } from '../hooks/usePresetModelSelection.js';
 import {
-  buildCcPresetFromDraft,
-  createCcPresetDraftFromPreset,
-  createDefaultCcPresetDraft,
-  DEFAULT_CC_PRESET_BASE_URL,
-  DEFAULT_CC_PRESET_MODEL,
-  DEFAULT_OPENAI_PRESET_BASE_URL,
-  DEFAULT_OPENAI_PRESET_MODEL,
-  type CcPresetEntry,
-  type CcPresetDraft,
-} from './cc-preset-form.js';
-import {
-  CC_PRESET_MSG,
   CUSTOM_PROVIDER_SDK_AGENT_TYPES,
   getCcPresetAvailableModelIds,
   getCcPresetEffectiveModel,
+  isCodexCompatibleCcPreset,
   normalizeCcPresetName,
-  type CcPreset,
-  type CcPresetAuthType,
 } from '@shared/cc-presets.js';
-import { AGY_MODEL_IDS, CODEX_MODEL_IDS, mergeModelSuggestions, resolveCodexAutoDefaultModel } from '../../../src/shared/models/options.js';
+import {
+  AGY_MODEL_IDS,
+  CODEX_MODEL_IDS,
+  CURSOR_HEADLESS_MODEL_IDS,
+  DEFAULT_CLAUDE_CODE_MODEL_ID,
+  DEFAULT_OPENCODE_MODEL_ID,
+  mergeModelSuggestions,
+  resolveCodexAutoDefaultModel,
+} from '../../../src/shared/models/options.js';
 import { loadAgyModelPreference, saveAgyModelPreference } from '../agy-model-preference.js';
 import {
   CODEBUDDY_CHINA_DEFAULT_MODEL,
@@ -47,10 +44,11 @@ import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { SESSION_INCOGNITO_CAPABILITY, supportsSessionIncognito } from '@shared/session-incognito-types.js';
+import { IncognitoCreateOption } from './IncognitoCreateOption.js';
 
 /** Upper bound on how many identical sub-sessions one launch can request at once. */
 const MAX_SUB_SESSION_LAUNCH_COUNT = 20;
-const CURSOR_HEADLESS_MODEL_SUGGESTIONS = ['gpt-5.2'] as const;
+const CURSOR_HEADLESS_MODEL_SUGGESTIONS = [...CURSOR_HEADLESS_MODEL_IDS] as const;
 const COPILOT_SDK_MODEL_SUGGESTIONS = ['gpt-5.4', 'gpt-5.4-mini'] as const;
 const CODEX_SDK_MODEL_SUGGESTIONS = [...CODEX_MODEL_IDS] as const;
 const MUSE_SDK_MODEL_SUGGESTIONS = ['muse-spark-1.3', 'muse-spark', 'muse-wonder', 'muse-fast'] as const;
@@ -125,56 +123,109 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
   const [ocSelectedSession, setOcSelectedSession] = useState('');
 
   // CC env presets
-  const [ccPresets, setCcPresets] = useState<CcPresetEntry[]>([]);
+  const {
+    presets: ccPresets,
+    loaded: ccPresetsLoaded,
+    loading: ccPresetsLoading,
+    refreshing: ccPresetsRefreshing,
+    saving: savingPreset,
+    discovering: discoveringPreset,
+    error: presetError,
+    setError: setPresetError,
+    savePreset: saveCcPreset,
+    deletePreset: deleteCcPreset,
+    discoverModels: discoverCcPresetModels,
+  } = useCcPresets(ws, { enabled: true });
   const [ccPreset, setCcPreset] = useState<string>('');
   const [ccInitPrompt, setCcInitPrompt] = useState<string>('');
   const [showPresetEditor, setShowPresetEditor] = useState(false);
-  const defaultPresetDraft = createDefaultCcPresetDraft();
-  const [newPresetName, setNewPresetName] = useState('');
-  const [newPresetAuthType, setNewPresetAuthType] = useState<CcPresetAuthType>(defaultPresetDraft.authType);
-  const [newPresetBaseUrl, setNewPresetBaseUrl] = useState(defaultPresetDraft.baseUrl);
-  const [newPresetToken, setNewPresetToken] = useState('');
-  const [newPresetModel, setNewPresetModel] = useState(defaultPresetDraft.model);
-  const [newPresetCtx, setNewPresetCtx] = useState(defaultPresetDraft.contextWindow);
-  const [newPresetCustomEnv, setNewPresetCustomEnv] = useState<Array<{ key: string; value: string }>>(defaultPresetDraft.customEnv);
-  const [newPresetInit, setNewPresetInit] = useState(defaultPresetDraft.initMessage);
-  const [newPresetAvailableModels, setNewPresetAvailableModels] = useState(defaultPresetDraft.availableModels);
-  const [presetError, setPresetError] = useState('');
-  const [discoveringPreset, setDiscoveringPreset] = useState(false);
-  const fmtCtx = (v: string) => { const n = parseInt(v, 10); if (!n) return ''; if (n >= 1000000) return `${(n/1000000).toFixed(n%1000000===0?0:1)}M`; if (n >= 1000) return `${(n/1000).toFixed(0)}K`; return String(n); };
-  const applyPresetDraft = (draft: CcPresetDraft) => {
-    setNewPresetName(draft.name);
-    setNewPresetAuthType(draft.authType);
-    setNewPresetBaseUrl(draft.baseUrl);
-    setNewPresetToken(draft.token);
-    setNewPresetModel(draft.model);
-    setNewPresetCtx(draft.contextWindow);
-    setNewPresetCustomEnv(draft.customEnv);
-    setNewPresetInit(draft.initMessage);
-    setNewPresetAvailableModels(draft.availableModels);
+  const ccPresetRef = useRef(ccPreset);
+  ccPresetRef.current = ccPreset;
+  const ccPresetEpochRef = useRef(0);
+  const requestedModelEpochRef = useRef(0);
+  const selectCcPreset = (nextPreset: string) => {
+    ccPresetEpochRef.current += 1;
+    requestedModelEpochRef.current += 1;
+    ccPresetRef.current = nextPreset;
+    setCcPreset(nextPreset);
   };
-  const buildCurrentPresetDraft = (): CcPresetDraft => ({
-    name: newPresetName,
-    authType: newPresetAuthType,
-    baseUrl: newPresetBaseUrl,
-    token: newPresetToken,
-    model: newPresetModel,
-    contextWindow: newPresetCtx,
-    customEnv: newPresetCustomEnv,
-    initMessage: newPresetInit,
-    availableModels: newPresetAvailableModels,
-  });
-  const persistPresetDraft = (): CcPresetEntry => {
-    const preset = buildCcPresetFromDraft(buildCurrentPresetDraft());
-    const presetKey = normalizeCcPresetName(preset.name);
-    const updated = [...ccPresets.filter((p) => normalizeCcPresetName(p.name) !== presetKey), preset];
-    setCcPresets(updated);
-    try { ws?.send({ type: CC_PRESET_MSG.SAVE, requestId: `cc-preset-save-${Date.now()}`, presets: updated }); } catch {}
-    return preset;
+  const suppressEditorAutoSelectRef = useRef(false);
+  const handleEditorSavePreset = async (preset: Parameters<typeof saveCcPreset>[0]) => {
+    const epochAtStart = ccPresetEpochRef.current;
+    const result = await saveCcPreset(preset);
+    suppressEditorAutoSelectRef.current = Boolean(result.ok && ccPresetEpochRef.current !== epochAtStart);
+    if (suppressEditorAutoSelectRef.current) {
+      queueMicrotask(() => { suppressEditorAutoSelectRef.current = false; });
+    }
+    return result;
+  };
+  const handleEditorDeletePreset = async (presetName: string) => {
+    const epochAtStart = ccPresetEpochRef.current;
+    const result = await deleteCcPreset(presetName);
+    suppressEditorAutoSelectRef.current = Boolean(
+      result.ok
+      && (ccPresetEpochRef.current !== epochAtStart
+        || (ccPresetRef.current && normalizeCcPresetName(ccPresetRef.current) !== normalizeCcPresetName(presetName))),
+    );
+    if (suppressEditorAutoSelectRef.current) {
+      queueMicrotask(() => { suppressEditorAutoSelectRef.current = false; });
+    }
+    return result;
+  };
+  const handleEditorSelectPresetName = (nextName: string) => {
+    if (suppressEditorAutoSelectRef.current) {
+      suppressEditorAutoSelectRef.current = false;
+      return;
+    }
+    selectCcPreset(nextName);
+  };
+  const handleDiscoverPresetModels = async (preset: Parameters<typeof discoverCcPresetModels>[0]) => {
+    const selectionAtStart = ccPresetRef.current;
+    const epochAtStart = ccPresetEpochRef.current;
+    const modelEpochAtStart = requestedModelEpochRef.current;
+    const result = await discoverCcPresetModels(preset);
+    if (!result.ok || !result.preset) return result;
+    const currentSelection = ccPresetRef.current;
+    if (
+      ccPresetEpochRef.current === epochAtStart
+      && (currentSelection === result.preset.name || (!currentSelection && selectionAtStart === ''))
+    ) {
+      const shouldAutoSelectModel = requestedModelEpochRef.current === modelEpochAtStart;
+      if (!currentSelection) selectCcPreset(result.preset.name);
+      if (shouldAutoSelectModel) {
+        const nextModel = getCcPresetEffectiveModel(result.preset)
+          ?? getCcPresetAvailableModelIds(result.preset)[0];
+        if (nextModel) setRequestedModel(nextModel);
+      }
+    }
+    return result;
+  };
+  const agentGroups = getSessionAgentGroups('sub-session');
+  const allowedAgentTypeSet = useMemo(
+    () => allowedAgentTypes ? new Set(allowedAgentTypes.filter(isSessionAgentTypeSelectable)) : null,
+    [allowedAgentTypes],
+  );
+  const isTypeValidForCustomProvider = (candidate: string): boolean => (
+    isSessionAgentTypeSelectable(candidate)
+    && isCustomProviderTransportSdk(candidate)
+    && (!allowedAgentTypeSet || allowedAgentTypeSet.has(candidate))
+    && (!incognito || supportsSessionIncognito(candidate))
+  );
+  const resolveCustomProviderType = (): string | null => {
+    if (isTypeValidForCustomProvider(DEFAULT_CUSTOM_PROVIDER_SDK)) {
+      return DEFAULT_CUSTOM_PROVIDER_SDK;
+    }
+    for (const group of agentGroups) {
+      for (const choice of group.items) {
+        if (choice.hidden) continue;
+        if (isTypeValidForCustomProvider(choice.id)) return choice.id;
+      }
+    }
+    return null;
   };
   const selectType = (nextType: string) => {
     if (!isSessionAgentTypeSelectable(nextType)) return;
-    if (customProviderSdk && !CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(nextType)) return;
+    if (customProviderSdk && !isCustomProviderTransportSdk(nextType)) return;
     if (incognito && !supportsSessionIncognito(nextType)) return;
     if (nextType !== type) {
       if (nextType === AGY_SDK_PROVIDER_ID) {
@@ -191,11 +242,14 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     setCustomProviderSdk(enabled);
     setPresetError('');
     if (enabled) {
-      if (!ccPreset && ccPresets.length > 0) setCcPreset(ccPresets[0].name);
-      if (!CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(type)) {
-        setLastUnlockedType(type);
-        setRequestedModel('');
-        setType('claude-code-sdk');
+      if (!ccPreset && ccPresets.length > 0) selectCcPreset(ccPresets[0].name);
+      if (!isTypeValidForCustomProvider(type)) {
+        const nextCustom = resolveCustomProviderType();
+        if (nextCustom) {
+          setLastUnlockedType(type);
+          setRequestedModel('');
+          setType(nextCustom);
+        }
       }
       return;
     }
@@ -209,47 +263,16 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     setType(lastUnlockedType);
   };
   const selectedCcPreset = useMemo(
-    () => ccPresets.find((preset) => preset.name === ccPreset),
-    [ccPreset, ccPresets],
+    () => (CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(type) ? ccPresets.find((preset) => preset.name === ccPreset) : undefined),
+    [type, ccPreset, ccPresets],
   );
   const selectedPresetModels = useMemo(
     () => selectedCcPreset ? getCcPresetAvailableModelIds(selectedCcPreset) : [],
     [selectedCcPreset],
   );
-  const importPresetFromClipboard = async () => {
-    try {
-      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
-      const parsed = JSON.parse(await navigator.clipboard.readText()) as CcPresetEntry;
-      if (!parsed || typeof parsed.name !== 'string' || !parsed.env || typeof parsed.env !== 'object') {
-        throw new Error('Invalid preset JSON');
-      }
-      applyPresetDraft(createCcPresetDraftFromPreset(parsed));
-      setCcPreset(parsed.name);
-      setShowPresetEditor(true);
-      setPresetError('');
-    } catch {
-      setPresetError(t('new_session.api_provider_import_error'));
-    }
-  };
-  const exportPresetToClipboard = async (preset: CcPresetEntry) => {
-    try {
-      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText(JSON.stringify(preset, null, 2));
-      setPresetError('');
-      onToast?.(t('new_session.api_provider_export_success'));
-    } catch {
-      setPresetError(t('new_session.api_provider_export_error'));
-    }
-  };
 
   // Remote sessions come from the provider status hook (pushed on connect, cached in DB)
   const ocRemoteSessions = getRemoteSessions('openclaw');
-
-  const agentGroups = getSessionAgentGroups('sub-session');
-  const allowedAgentTypeSet = useMemo(
-    () => allowedAgentTypes ? new Set(allowedAgentTypes.filter(isSessionAgentTypeSelectable)) : null,
-    [allowedAgentTypes],
-  );
 
   useEffect(() => {
     if (!allowedAgentTypeSet || allowedAgentTypeSet.has(type)) return;
@@ -283,32 +306,10 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
         setDetectingShells(false);
         setShellBin((prev) => (msg.shells.includes(prev) ? prev : (msg.shells[0] ?? prev)));
       }
-      if (msg.type === CC_PRESET_MSG.LIST_RESPONSE) {
-        setCcPresets((msg as any).presets ?? []);
-      }
-      if (msg.type === CC_PRESET_MSG.DISCOVER_MODELS_RESPONSE) {
-        setDiscoveringPreset(false);
-        if (msg.preset) {
-          const presetKey = normalizeCcPresetName(msg.preset.name);
-          setCcPresets((current) => [
-            ...current.filter((preset) => normalizeCcPresetName(preset.name) !== presetKey),
-            msg.preset,
-          ].filter((preset): preset is CcPreset => preset !== undefined));
-          if (newPresetName.trim().toLowerCase() === msg.preset.name.trim().toLowerCase()) {
-            applyPresetDraft(createCcPresetDraftFromPreset(msg.preset));
-          }
-          if (ccPreset === msg.preset.name || !ccPreset) setCcPreset(msg.preset.name);
-          const nextModel = getCcPresetEffectiveModel(msg.preset)
-            ?? getCcPresetAvailableModelIds(msg.preset)[0];
-          if (nextModel) setRequestedModel(nextModel);
-        }
-        setPresetError(msg.ok ? '' : (msg.error ?? 'Failed to discover models'));
-      }
     });
 
     setDetectingShells(true);
     ws.subSessionDetectShells();
-    try { ws.send({ type: CC_PRESET_MSG.LIST }); } catch {}
     return unsub;
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ws]);
@@ -326,9 +327,16 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
 
   useEffect(() => {
     if (!customProviderSdk) return;
-    if (!CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(type)) setType('claude-code-sdk');
+    if (!isTypeValidForCustomProvider(type)) {
+      const nextCustom = resolveCustomProviderType();
+      if (nextCustom && nextCustom !== type) {
+        setRequestedModel('');
+        setType(nextCustom);
+      }
+    }
     if (!ccPreset && ccPresets.length > 0) setCcPreset(ccPresets[0].name);
-  }, [ccPreset, ccPresets, customProviderSdk, type]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allowedAgentTypeSet, ccPreset, ccPresets, customProviderSdk, incognito, type]);
 
   // A bind-mode OpenClaw launch connects to one specific EXISTING external
   // session, so repeating it does not mean "N sessions" -- it always launches
@@ -338,10 +346,16 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     ? Math.min(MAX_SUB_SESSION_LAUNCH_COUNT, Math.max(1, parseInt(countInput, 10) || 1))
     : 1;
 
-  const canStartType = isSessionAgentTypeSelectable(type) && (!allowedAgentTypeSet || allowedAgentTypeSet.has(type));
+  const selectedPresetObj = ccPresets.find((p) => p.name === ccPreset);
+  const isCodexPresetIncompatible = Boolean(
+    (type === 'codex' || type === 'codex-sdk') && selectedPresetObj && !isCodexCompatibleCcPreset(selectedPresetObj),
+  );
+  const canStartType = isSessionAgentTypeSelectable(type)
+    && (!allowedAgentTypeSet || allowedAgentTypeSet.has(type))
+    && (!customProviderSdk || isCustomProviderTransportSdk(type));
   const incognitoBlocked = incognito && (!canIncognito || !supportsSessionIncognito(type));
   const handleStart = () => {
-    if (!canStartType || incognitoBlocked) return;
+    if (!canStartType || incognitoBlocked || isCodexPresetIncompatible) return;
     const desc = description.trim() || undefined;
     if (customProviderSdk && !ccPreset) {
       setPresetError(t('new_session.custom_provider_preset_required'));
@@ -476,14 +490,26 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
   });
 
   const codexModelManuallySelectedRef = useRef(false);
-  const lastCodexTargetRef = useRef<string | WsClient | null>(serverId?.trim() || ws || null);
+  const claudeCodeModelManuallySelectedRef = useRef(false);
+  const openCodeModelManuallySelectedRef = useRef(false);
+  const lastTargetRef = useRef<string | WsClient | null>(serverId?.trim() || ws || null);
   useEffect(() => {
     const nextTarget = serverId?.trim() || ws || null;
-    if (lastCodexTargetRef.current && nextTarget && lastCodexTargetRef.current !== nextTarget) {
+    if (lastTargetRef.current && nextTarget && lastTargetRef.current !== nextTarget) {
       codexModelManuallySelectedRef.current = false;
-      if (type === 'codex-sdk' && !selectedCcPreset) setRequestedModel('');
+      claudeCodeModelManuallySelectedRef.current = false;
+      openCodeModelManuallySelectedRef.current = false;
+      if (
+        (type === 'codex-sdk' ||
+          type === 'claude-code-sdk' ||
+          type === CLAUDE_CODE_CLI_SDK_AGENT_TYPE ||
+          type === 'opencode-sdk') &&
+        !selectedCcPreset
+      ) {
+        setRequestedModel('');
+      }
     }
-    lastCodexTargetRef.current = nextTarget;
+    lastTargetRef.current = nextTarget;
   }, [serverId, selectedCcPreset, type, ws]);
 
   useEffect(() => {
@@ -495,6 +521,37 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
       const trimmed = current.trim();
       if (codexModelManuallySelectedRef.current && trimmed) return trimmed;
       return resolveCodexAutoDefaultModel(modelSuggestions, transportModels.defaultModel) ?? '';
+    });
+  }, [type, selectedCcPreset, modelSuggestions, transportModels.defaultModel, serverId]);
+
+  useEffect(() => {
+    const isClaudeCode = type === 'claude-code-sdk' || type === CLAUDE_CODE_CLI_SDK_AGENT_TYPE;
+    if (!isClaudeCode || selectedCcPreset) {
+      claudeCodeModelManuallySelectedRef.current = false;
+      return;
+    }
+    setRequestedModel((current) => {
+      const trimmed = current.trim();
+      if (claudeCodeModelManuallySelectedRef.current && trimmed) return trimmed;
+      if (modelSuggestions.length === 0 || modelSuggestions.includes(DEFAULT_CLAUDE_CODE_MODEL_ID)) {
+        return DEFAULT_CLAUDE_CODE_MODEL_ID;
+      }
+      return transportModels.defaultModel ?? modelSuggestions[0] ?? DEFAULT_CLAUDE_CODE_MODEL_ID;
+    });
+  }, [type, selectedCcPreset, modelSuggestions, transportModels.defaultModel, serverId]);
+
+  useEffect(() => {
+    if (type !== 'opencode-sdk' || selectedCcPreset) {
+      openCodeModelManuallySelectedRef.current = false;
+      return;
+    }
+    setRequestedModel((current) => {
+      const trimmed = current.trim();
+      if (openCodeModelManuallySelectedRef.current && trimmed) return trimmed;
+      if (modelSuggestions.length === 0 || modelSuggestions.includes(DEFAULT_OPENCODE_MODEL_ID)) {
+        return DEFAULT_OPENCODE_MODEL_ID;
+      }
+      return transportModels.defaultModel ?? modelSuggestions[0] ?? DEFAULT_OPENCODE_MODEL_ID;
     });
   }, [type, selectedCcPreset, modelSuggestions, transportModels.defaultModel, serverId]);
 
@@ -561,14 +618,15 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                   ? group.items.filter((choice) => allowedAgentTypeSet.has(choice.id))
                   : group.items;
                 const visibleItems = customProviderSdk
-                  ? allowedItems.filter((choice) => CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(choice.id))
+                  ? allowedItems.filter((choice) => isCustomProviderTransportSdk(choice.id))
                   : allowedItems;
                 if (visibleItems.length === 0) return null;
                 return (
                   <div key={group.id} class="session-agent-group">
                     <div class="session-agent-group-title">{t(SESSION_AGENT_GROUP_LABEL_KEYS[group.id])}</div>
                     <div class="session-agent-grid">
-                      {visibleItems.map((choice) => (
+                      {visibleItems.map((choice) => {
+                        return (
                         <button
                           key={choice.id}
                           type="button"
@@ -586,14 +644,15 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                           // deliberate exception and renders normally. Unavailable Claude CLI SDK
                           // is never restored by an allow-list.
                           style={(choice.hidden && (!isSessionAgentTypeSelectable(choice.id) || !allowedAgentTypeSet?.has(choice.id))) ? { display: 'none' } : undefined}
-                          disabled={!isSessionAgentTypeSelectable(choice.id) || (incognito && !supportsSessionIncognito(choice.id)) || (customProviderSdk && !CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(choice.id))}
+                          disabled={!isSessionAgentTypeSelectable(choice.id) || (incognito && !supportsSessionIncognito(choice.id)) || (customProviderSdk && !isCustomProviderTransportSdk(choice.id))}
                           aria-pressed={type === choice.id}
                           onClick={() => selectType(choice.id)}
                         >
                           <span class="session-agent-card-icon" aria-hidden="true">{choice.icon}</span>
                           <span>{getSessionAgentLabel(t, choice)}</span>
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 );
@@ -790,178 +849,41 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                   </button>
                 </div>
 	                {ccPresets.length > 0 ? (
-	                  <select class="input" value={ccPreset} onInput={(e) => setCcPreset((e.target as HTMLSelectElement).value)} style={{ width: '100%' }}>
+	                  <select class="input" value={ccPreset} onInput={(e) => selectCcPreset((e.target as HTMLSelectElement).value)} style={{ width: '100%' }}>
 	                    <option value="">{t('new_session.api_provider_default')}</option>
 	                    {ccPresets.map((p) => <option key={p.name} value={p.name}>{p.name}{getCcPresetEffectiveModel(p) ? ` (${getCcPresetEffectiveModel(p)})` : ''}</option>)}
 	                  </select>
                 ) : !showPresetEditor && (
                   <div style={{ fontSize: 11, color: '#475569' }}>{t('new_session.api_provider_default')}</div>
                 )}
+                {isCodexPresetIncompatible && (
+                  <div role="alert" class="cc-preset-alert" style={{ marginTop: 8 }}>
+                    {t('ccPreset.codexChatIncompatible')}
+                  </div>
+                )}
               </div>
 
               {showPresetEditor && (
-                <div style={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 6, padding: 10, fontSize: 11 }}>
-                  <div style={{ color: '#64748b', marginBottom: 4, fontSize: 10 }}>Stored locally (~/.imcodes/cc-presets.json)</div>
-                  {presetError && <div style={{ color: '#ef4444', fontSize: 11, marginBottom: 4 }}>{presetError}</div>}
-                  <div style={{ marginBottom: 6 }}>
-                    <div style={{ fontSize: 9, color: '#64748b', marginBottom: 2 }}>API Protocol</div>
-                    <div style={{ display: 'flex', gap: 12 }}>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 10, color: '#e2e8f0' }}>
-                        <input
-                          type="radio"
-                          name="subsession-preset-auth-type"
-                          value="anthropic"
-                          checked={newPresetAuthType === 'anthropic'}
-                          onChange={() => {
-                            setNewPresetAuthType('anthropic');
-                            if (!newPresetBaseUrl || newPresetBaseUrl === DEFAULT_OPENAI_PRESET_BASE_URL) {
-                              setNewPresetBaseUrl(DEFAULT_CC_PRESET_BASE_URL);
-                            }
-                            if (!newPresetModel || newPresetModel === DEFAULT_OPENAI_PRESET_MODEL) {
-                              setNewPresetModel(DEFAULT_CC_PRESET_MODEL);
-                            }
-                          }}
-                        />
-                        Anthropic Compatible
-                      </label>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 10, color: '#e2e8f0' }}>
-                        <input
-                          type="radio"
-                          name="subsession-preset-auth-type"
-                          value="openai"
-                          checked={newPresetAuthType === 'openai'}
-                          onChange={() => {
-                            setNewPresetAuthType('openai');
-                            if (!newPresetBaseUrl || newPresetBaseUrl === DEFAULT_CC_PRESET_BASE_URL) {
-                              setNewPresetBaseUrl(DEFAULT_OPENAI_PRESET_BASE_URL);
-                            }
-                            if (!newPresetModel || newPresetModel === DEFAULT_CC_PRESET_MODEL) {
-                              setNewPresetModel(DEFAULT_OPENAI_PRESET_MODEL);
-                            }
-                          }}
-                        />
-                        OpenAI Compatible
-                      </label>
-                    </div>
-                  </div>
-                  {[
-                    { label: 'Preset Name', envKey: '', ph: 'e.g. MiniMax', val: newPresetName, set: setNewPresetName },
-                    {
-                      label: 'API Base URL',
-                      envKey: newPresetAuthType === 'openai' ? 'OPENAI_BASE_URL' : 'ANTHROPIC_BASE_URL',
-                      ph: newPresetAuthType === 'openai' ? DEFAULT_OPENAI_PRESET_BASE_URL : DEFAULT_CC_PRESET_BASE_URL,
-                      val: newPresetBaseUrl,
-                      set: setNewPresetBaseUrl,
-                    },
-                    {
-                      label: 'API Key',
-                      envKey: newPresetAuthType === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_AUTH_TOKEN',
-                      ph: 'your-api-key',
-                      val: newPresetToken,
-                      set: setNewPresetToken,
-                      type: 'password' as const,
-                    },
-                    {
-                      label: 'Model',
-                      envKey: newPresetAuthType === 'openai' ? 'OPENAI_MODEL' : 'ANTHROPIC_MODEL',
-                      ph: newPresetAuthType === 'openai' ? `e.g. ${DEFAULT_OPENAI_PRESET_MODEL}` : `e.g. ${DEFAULT_CC_PRESET_MODEL}`,
-                      val: newPresetModel,
-                      set: setNewPresetModel,
-                    },
-                  ].map(({ label, envKey, ph, val, set, type }) => (
-                    <div key={label} style={{ marginBottom: 4 }}>
-                      <div style={{ fontSize: 9, color: '#64748b', marginBottom: 1 }}>{label}{envKey && <span style={{ color: '#334155', marginLeft: 4 }}>{envKey}</span>}</div>
-                      <input class="input" type={type ?? 'text'} placeholder={ph} value={val} onInput={(e) => set((e.target as HTMLInputElement).value)} style={{ width: '100%', fontSize: 11 }} />
-                    </div>
-                  ))}
-                  {newPresetAvailableModels.length > 0 && (
-                    <div style={{ marginBottom: 4 }}>
-                      <div style={{ fontSize: 9, color: '#64748b', marginBottom: 1 }}>Discovered Models</div>
-                      <select class="input" value={newPresetModel} onInput={(e) => setNewPresetModel((e.target as HTMLSelectElement).value)} style={{ width: '100%', fontSize: 11 }}>
-                        {newPresetAvailableModels.map((item) => (
-                          <option key={item.id} value={item.id}>{item.name ? `${item.name} (${item.id})` : item.id}</option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                  <div style={{ marginBottom: 4 }}>
-                    <div style={{ fontSize: 9, color: '#64748b', marginBottom: 1 }}>Context Window{newPresetCtx && <span style={{ color: '#3b82f6', marginLeft: 4 }}>{fmtCtx(newPresetCtx)}</span>}</div>
-                    <input class="input" type="text" placeholder="1000000" value={newPresetCtx} onInput={(e) => setNewPresetCtx((e.target as HTMLInputElement).value)} style={{ width: '100%', fontSize: 11 }} />
-                  </div>
-                  <div style={{ marginBottom: 4 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 1 }}>
-                      <span style={{ fontSize: 9, color: '#64748b' }}>Custom ENV Vars</span>
-                      <button type="button" style={{ background: 'none', border: 'none', color: '#3b82f6', cursor: 'pointer', fontSize: 9, padding: 0 }} onClick={() => setNewPresetCustomEnv([...newPresetCustomEnv, { key: '', value: '' }])}>+ Add</button>
-                    </div>
-                    {newPresetCustomEnv.map((item, i) => (
-                      <div key={i} style={{ display: 'flex', gap: 3, marginBottom: 2 }}>
-                        <input class="input" placeholder="ENV_KEY" value={item.key} onInput={(e) => { const u = [...newPresetCustomEnv]; u[i] = { ...u[i], key: (e.target as HTMLInputElement).value }; setNewPresetCustomEnv(u); }} style={{ flex: 1, fontSize: 10, fontFamily: 'monospace' }} />
-                        <input class="input" placeholder="value" value={item.value} onInput={(e) => { const u = [...newPresetCustomEnv]; u[i] = { ...u[i], value: (e.target as HTMLInputElement).value }; setNewPresetCustomEnv(u); }} style={{ flex: 2, fontSize: 10 }} />
-                        <button type="button" style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontSize: 11, padding: '0 3px' }} onClick={() => setNewPresetCustomEnv(newPresetCustomEnv.filter((_, j) => j !== i))}>×</button>
-                      </div>
-                    ))}
-                  </div>
-                  <div style={{ marginBottom: 4 }}>
-                    <div style={{ fontSize: 9, color: '#64748b', marginBottom: 1 }}>Init Message</div>
-                    <textarea class="input" value={newPresetInit} rows={2} onInput={(e) => setNewPresetInit((e.target as HTMLTextAreaElement).value)} style={{ width: '100%', fontSize: 10, resize: 'vertical' }} />
-                  </div>
-                  <button type="button" class="btn btn-primary" style={{ fontSize: 11, padding: '3px 10px' }} disabled={!newPresetName.trim() || !newPresetBaseUrl.trim()}
-                    onClick={() => {
-                      const preset = persistPresetDraft();
-                      applyPresetDraft(createDefaultCcPresetDraft());
-                      setCcPreset(preset.name); setPresetError('');
-                    }}
-                  >Save</button>
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    style={{ fontSize: 11, padding: '3px 10px', marginLeft: 8 }}
-                    onClick={() => { void importPresetFromClipboard(); }}
-                  >{t('new_session.api_provider_import_json')}</button>
-	                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    style={{ fontSize: 11, padding: '3px 10px', marginLeft: 8 }}
-                    disabled={discoveringPreset || !newPresetName.trim() || !newPresetBaseUrl.trim() || !newPresetToken.trim()}
-                    onClick={() => {
-                      if (!ws?.connected) {
-                        setPresetError('Daemon offline');
-                        return;
-                      }
-                      const preset = persistPresetDraft();
-                      setCcPreset(preset.name);
-                      setDiscoveringPreset(true);
-                      setPresetError('');
-                      try {
-                        ws.send({
-                          type: CC_PRESET_MSG.DISCOVER_MODELS,
-                          requestId: `cc-preset-discover-${Date.now()}`,
-                          presetName: preset.name,
-                        });
-                      } catch {
-                        setDiscoveringPreset(false);
-                        setPresetError('Failed to send discover request');
-                      }
-                    }}
-                  >{discoveringPreset ? 'Discovering...' : 'Discover Models'}</button>
-                  {ccPresets.length > 0 && (
-                    <div style={{ marginTop: 8, borderTop: '1px solid #334155', paddingTop: 6 }}>
-                      {ccPresets.map((p) => (
-                        <div key={p.name} style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 0', fontSize: 11 }}>
-	                          <span style={{ color: '#e2e8f0' }}>{p.name} <span style={{ color: '#475569' }}>{getCcPresetEffectiveModel(p) ?? ''}</span></span>
-	                          <div style={{ display: 'flex', gap: 4 }}>
-                            <button type="button" style={{ background: 'none', border: 'none', color: '#3b82f6', cursor: 'pointer', fontSize: 10 }} onClick={() => {
-                              applyPresetDraft(createCcPresetDraftFromPreset(p));
-                              setPresetError(p.modelDiscoveryError ?? '');
-                            }}>Edit</button>
-	                            <button type="button" style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontSize: 10 }} onClick={() => { const u = ccPresets.filter(x => normalizeCcPresetName(x.name) !== normalizeCcPresetName(p.name)); setCcPresets(u); try { ws?.send({ type: CC_PRESET_MSG.SAVE, requestId: `cc-preset-save-${Date.now()}`, presets: u }); } catch {} if (normalizeCcPresetName(ccPreset) === normalizeCcPresetName(p.name)) setCcPreset(''); }}>Del</button>
-                            <button type="button" style={{ background: 'none', border: 'none', color: '#22c55e', cursor: 'pointer', fontSize: 10 }} onClick={() => { void exportPresetToClipboard(p); }}>{t('new_session.api_provider_export_json')}</button>
-	                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <CcPresetEditorPanel
+                  ws={ws}
+                  presets={ccPresets}
+                  loaded={ccPresetsLoaded}
+                  loading={ccPresetsLoading}
+                  refreshing={ccPresetsRefreshing}
+                  saving={savingPreset}
+                  discovering={discoveringPreset}
+                  error={presetError}
+                  onClearError={() => setPresetError('')}
+                  onError={setPresetError}
+                  onSavePreset={handleEditorSavePreset}
+                  onDeletePreset={handleEditorDeletePreset}
+                  onDiscoverModels={handleDiscoverPresetModels}
+                  selectedPresetName={ccPreset}
+                  onSelectPresetName={handleEditorSelectPresetName}
+                  onToast={onToast}
+                  radioName="subsession-preset-auth-type"
+                  compact
+                />
               )}
 
               {ccPreset && (
@@ -993,25 +915,42 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           {supportsModelSelection && (
             <div>
               <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('session.supervision.model')}</div>
-              {((type === 'qwen' || type === 'claude-code-sdk' || type === CLAUDE_CODE_CLI_SDK_AGENT_TYPE) || (Boolean(selectedCcPreset) && CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(type))) && modelSuggestions.length > 0 ? (
-                <select
-                  class="input"
-                  value={requestedModel}
-                  onInput={(e) => {
-                    const val = (e.target as HTMLSelectElement).value;
-                    if (type === AGY_SDK_PROVIDER_ID) agyModelManuallySelectedRef.current = true;
-                    if (type === 'codex-sdk' && !selectedCcPreset) {
-                      codexModelManuallySelectedRef.current = val.trim().length > 0;
-                    }
-                    setRequestedModel(val);
-                  }}
-                  style={{ width: '100%' }}
-                >
-                  {modelSuggestions.map((model) => (
-                    <option key={model} value={model}>{model}</option>
-                  ))}
-                </select>
-              ) : (
+              {modelSuggestions.length > 0 ? (() => {
+                const selectedModel = requestedModel.trim();
+                return (
+                  <select
+                    class="input"
+                    id={`sub-session-model-${type}`}
+                    value={selectedModel}
+                    onInput={(e) => {
+                      const val = (e.target as HTMLSelectElement).value;
+                      if (type === AGY_SDK_PROVIDER_ID) agyModelManuallySelectedRef.current = true;
+                      if (type === 'codex-sdk' && !selectedCcPreset) {
+                        codexModelManuallySelectedRef.current = val.trim().length > 0;
+                      }
+                      if ((type === 'claude-code-sdk' || type === CLAUDE_CODE_CLI_SDK_AGENT_TYPE) && !selectedCcPreset) {
+                        claudeCodeModelManuallySelectedRef.current = val.trim().length > 0;
+                      }
+                      if (type === 'opencode-sdk' && !selectedCcPreset) {
+                        openCodeModelManuallySelectedRef.current = val.trim().length > 0;
+                      }
+                      requestedModelEpochRef.current += 1;
+                      setRequestedModel(val);
+                    }}
+                    style={{ width: '100%' }}
+                  >
+                    {!selectedModel && (
+                      <option value="">{t('new_session.default_model')}</option>
+                    )}
+                    {selectedModel && !modelSuggestions.includes(selectedModel) && (
+                      <option value={selectedModel}>{selectedModel}</option>
+                    )}
+                    {modelSuggestions.map((model) => (
+                      <option key={model} value={model}>{model}</option>
+                    ))}
+                  </select>
+                );
+              })() : (
                 <ModelCombobox
                   className="input"
                   id={`sub-session-model-${type}`}
@@ -1023,6 +962,13 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                     if (type === 'codex-sdk' && !selectedCcPreset) {
                       codexModelManuallySelectedRef.current = val.trim().length > 0;
                     }
+                    if ((type === 'claude-code-sdk' || type === CLAUDE_CODE_CLI_SDK_AGENT_TYPE) && !selectedCcPreset) {
+                      claudeCodeModelManuallySelectedRef.current = val.trim().length > 0;
+                    }
+                    if (type === 'opencode-sdk' && !selectedCcPreset) {
+                      openCodeModelManuallySelectedRef.current = val.trim().length > 0;
+                    }
+                    requestedModelEpochRef.current += 1;
                     setRequestedModel(val);
                   }}
                   style={{ width: '100%' }}
@@ -1112,23 +1058,16 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           </div>
         </div>
 
-        <div class={`incognito-create-option${incognito ? ' is-active' : ''}`}>
-          <label class={`incognito-toggle-btn${incognito ? ' is-active' : ''}`}>
-            <input
-              type="checkbox"
-              checked={incognito}
-              disabled={!canIncognito}
-              onChange={(event) => setIncognito(event.currentTarget.checked)}
-            />
-            <span>🕶️ {t('session.incognito')}</span>
-          </label>
-          <p>{incognito ? t('session.incognito_hint') : t('session.incognito_available')}</p>
-          {(!canIncognito || (incognito && !supportsSessionIncognito(type))) && <p role="status">{t('session.incognito_unsupported')}</p>}
-        </div>
+        <IncognitoCreateOption
+          incognito={incognito}
+          canIncognito={canIncognito}
+          agentType={type}
+          onChange={setIncognito}
+        />
 
         <div class="dialog-footer">
           <button class="btn btn-secondary" onClick={onClose}>Cancel</button>
-          <button class={`btn btn-primary${incognito ? ' incognito-launch-btn' : ''}`} onClick={handleStart} disabled={!canStartType || incognitoBlocked}>Launch</button>
+          <button class={`btn btn-primary${incognito ? ' incognito-launch-btn' : ''}`} onClick={handleStart} disabled={!canStartType || incognitoBlocked || isCodexPresetIncompatible}>Launch</button>
         </div>
       </div>
     </div>

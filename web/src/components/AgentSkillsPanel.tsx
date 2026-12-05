@@ -1,5 +1,5 @@
 import { Fragment } from 'preact';
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   AGENT_SKILLS_ACTION,
@@ -23,6 +23,8 @@ import { MachineSelect, MachineTargets } from './MachinePicker.js';
 interface Props {
   /** The machine the panel opens on. */
   serverId?: string;
+  /** Incremented by parent to reload skills for the currently selected machine without remounting. */
+  refreshSignal?: number;
 }
 
 interface MachineResult extends AgentSkillsRunResult {
@@ -45,11 +47,12 @@ const AUDITOR_NAMES: Record<string, string> = { ath: 'Gen ATH', socket: 'Socket'
  * searches the skills.sh directory with its security audits, and runs the
  * `skills` CLI: install on any set of machines at once, update, remove.
  */
-export function AgentSkillsPanel({ serverId }: Props) {
+export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
   const { t } = useTranslation();
   const { machines, onlineMachines, machineName } = useDaemonMachines();
   const { targets, toggle: toggleTarget } = useMachineTargets(serverId);
   const [machineId, setMachineId] = useState<string | undefined>(serverId);
+  const lastRefreshSignalRef = useRef(refreshSignal ?? 0);
   const [skills, setSkills] = useState<AgentSkillEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -62,31 +65,62 @@ export function AgentSkillsPanel({ serverId }: Props) {
   const [found, setFound] = useState<AgentSkillSearchResult[] | null>(null);
   const [selected, setSelected] = useState<AgentSkillSearchResult | null>(null);
   const [audit, setAudit] = useState<AuditState | null>(null);
+  const currentMachineIdRef = useRef(machineId);
+  currentMachineIdRef.current = machineId;
+  const loadGenerationRef = useRef(0);
+
+  useEffect(() => () => {
+    loadGenerationRef.current += 1;
+  }, []);
 
   useEffect(() => {
     setMachineId(serverId);
   }, [serverId]);
 
-  const load = useCallback(async () => {
-    if (!machineId) {
+  const commitLoadedSkills = useCallback((targetMachineId: string | undefined, nextSkills: AgentSkillEntry[]) => {
+    if (!targetMachineId || currentMachineIdRef.current !== targetMachineId) return;
+    loadGenerationRef.current += 1;
+    setSkills(nextSkills);
+    setLoadError(false);
+    setLoading(false);
+  }, []);
+
+  const loadForMachine = useCallback(async (targetMachineId: string | undefined) => {
+    const generation = ++loadGenerationRef.current;
+    if (!targetMachineId) {
       setSkills([]);
+      setLoadError(false);
+      setLoading(false);
       return;
     }
     setLoading(true);
     setLoadError(false);
     try {
-      setSkills(await listAgentSkills(machineId));
+      const nextSkills = await listAgentSkills(targetMachineId);
+      if (loadGenerationRef.current !== generation || currentMachineIdRef.current !== targetMachineId) return;
+      setSkills(nextSkills);
     } catch {
+      if (loadGenerationRef.current !== generation || currentMachineIdRef.current !== targetMachineId) return;
       setSkills([]);
       setLoadError(true);
     } finally {
-      setLoading(false);
+      if (loadGenerationRef.current === generation) {
+        setLoading(false);
+      }
     }
-  }, [machineId]);
+  }, []);
+
+  const load = useCallback(() => loadForMachine(machineId), [loadForMachine, machineId]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (refreshSignal === undefined || refreshSignal === lastRefreshSignalRef.current) return;
+    lastRefreshSignalRef.current = refreshSignal;
+    if (machineId) void load();
+  }, [load, machineId, refreshSignal]);
 
 
   const errorText = (error?: string) => t(
@@ -101,12 +135,18 @@ export function AgentSkillsPanel({ serverId }: Props) {
   ) => {
     setBusy(label);
     setResults([]);
+    const operatedOn = new Set(ids);
     try {
       const settled = await Promise.all(ids.map(async (id) => ({ serverId: id, ...(await runAgentSkills(id, request)) })));
       setResults(settled);
-      const current = settled.find((result) => result.serverId === machineId);
-      if (current?.skills) setSkills(current.skills);
-      else await load();
+      const activeMachineId = currentMachineIdRef.current;
+      if (!activeMachineId || !operatedOn.has(activeMachineId)) return;
+      const current = settled.find((result) => result.serverId === activeMachineId);
+      if (current?.skills) {
+        commitLoadedSkills(activeMachineId, current.skills);
+      } else {
+        await loadForMachine(activeMachineId);
+      }
     } finally {
       setBusy(null);
     }

@@ -365,13 +365,14 @@ export function isRemoteDesktopActivePasteShortcut(
 /**
  * Whether a recognised copy keystroke should still reach the remote as well.
  *
- * Only a PC operator's Control+C / Control+Shift+C on Linux: the worker
- * reads the selection without pressing anything, and the chord itself still
- * has to arrive -- Control+C interrupts a remote terminal, while
- * Control+Shift+C is that terminal's copy shortcut. A Mac operator's
- * Command+C would arrive as Control+C, i.e. as that interrupt, so it never
- * travels (their physical Control+C still does); Windows and Mac workers
- * press their own copy shortcut when asked for the selection.
+ * Only a PC operator's bare Control+C on Linux: the worker's `CopySelection`
+ * skips bare Ctrl+C inside terminals (and reads selection without pressing),
+ * while the raw Control+C keystroke interrupts a running terminal command.
+ * Dedicated Control+Shift+C on Linux is handled exclusively via the
+ * `copy_selection` bridge so terminals never receive a duplicate copy chord.
+ * A Mac operator's Command+C would arrive as Control+C (interrupt), so it
+ * never travels (their physical Control+C still does); Windows and Mac
+ * workers press their own copy shortcut when asked for the selection.
  */
 export function shouldForwardRemoteDesktopCopyKeystroke(
   event: RemoteDesktopKeyboardEventLike & { shiftKey?: boolean },
@@ -381,6 +382,7 @@ export function shouldForwardRemoteDesktopCopyKeystroke(
   return targetPlatform === 'linux'
     && !isAppleControllerPlatform(platform)
     && event.code === 'KeyC'
+    && !event.shiftKey
     && detectRemoteDesktopClipboardShortcut(event, platform, targetPlatform)
       === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.COPY;
 }
@@ -787,6 +789,13 @@ export const REMOTE_DESKTOP_GLOBAL_MODIFIER_KEYS: readonly RemoteDesktopComputer
   { code: 'AltLeft', key: 'Alt', modifier: true },
   { code: 'ShiftLeft', key: 'Shift', modifier: true },
   { code: 'MetaLeft', key: 'Meta', modifier: true },
+];
+
+export const REMOTE_DESKTOP_COMBO_QUICK_KEYS: readonly (RemoteDesktopComputerKeySpec & { label: string })[] = [
+  { code: 'Escape', key: 'Escape', modifier: false, label: 'ESC' },
+  { code: 'Tab', key: 'Tab', modifier: false, label: 'Tab' },
+  { code: 'Home', key: 'Home', modifier: false, label: 'Home' },
+  { code: 'End', key: 'End', modifier: false, label: 'End' },
 ];
 
 export function remoteDesktopGlobalModifierLabel(

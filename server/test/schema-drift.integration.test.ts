@@ -67,7 +67,7 @@ const SCHEMA_MAP: Array<[string, string[]]> = [
     'expires_at', 'completion_policy', 'created_at', 'updated_at',
   ]],
   ['cron_executions', [
-    'id', 'job_id', 'status', 'detail', 'created_at',
+    'id', 'job_id', 'status', 'detail', 'created_at', 'claim_lease_expires_at', 'trigger_kind',
   ]],
   ['sessions', [
     'id', 'server_id', 'name', 'project_name', 'role', 'agent_type',
@@ -98,6 +98,43 @@ const SCHEMA_MAP: Array<[string, string[]]> = [
     'mode_key', 'status', 'request_message_id', 'callback_message_id',
     'context_ref', 'timeout_ms', 'result_summary', 'error', 'progress_snapshot',
     'created_at', 'updated_at', 'completed_at',
+  ]],
+  ['cloud_docs', [
+    'id', 'user_id', 'folder_id', 'name', 'ext', 'mime_type',
+    'size_bytes', 'content_sha256', 'storage_key', 'doc_version',
+    'save_seq', 'write_lease_token', 'write_lease_epoch', 'write_lease_expires_at',
+    'ai_index_mode', 'ai_summary', 'ai_summary_source', 'ai_summary_content_sha256',
+    'created_at', 'updated_at', 'last_opened_at',
+  ]],
+  ['cloud_doc_wopi_locks', [
+    'file_id', 'doc_id', 'lock_id', 'lock_instance_id', 'base_version', 'put_file_version', 'put_file_storage_key',
+    'put_file_at', 'put_file_seq', 'expires_at', 'updated_at',
+  ]],
+  ['cloud_doc_editor_sessions', [
+    'doc_id', 'session_key', 'session_id', 'engine', 'status', 'room_id', 'policy_v',
+    'expires_at', 'last_seen_at', 'closed_at', 'closed_seq', 'put_file_at', 'put_file_seq',
+    'final_committed_version', 'final_storage_key',
+  ]],
+  ['cloud_doc_live_sockets', [
+    'doc_id', 'pod_id', 'conn_id', 'user_id', 'role', 'editor_generation',
+    'editor_session_key', 'editor_room_id', 'engine', 'mode', 'expires_at', 'last_seen_at',
+  ]],
+  ['cloud_doc_rollout_state', [
+    'id', 'wopi_db_locks_ready', 'updated_at',
+  ]],
+  ['controlled_node_rollout_state', [
+    'id', 'target_group_redeem_ready', 'updated_at',
+  ]],
+  ['cloud_doc_ws_tickets', [
+    'token_hash', 'claims_json', 'expires_at',
+  ]],
+  ['cloud_doc_live_ops', [
+    'doc_id', 'actor_user_id', 'idempotency_key', 'expected_version', 'request_digest',
+    'op_id', 'status', 'target_pod_id', 'target_conn_id', 'editor_session_key', 'editor_room_id',
+    'editor_generation', 'created_seq', 'dispatch_deadline_at', 'dispatched_ack_deadline_at',
+    'fallback_lease_token', 'fallback_lease_expires_at', 'staged_storage_key',
+    'client_ack_at', 'server_save_confirmed_at', 'room_put_file_version', 'final_committed_version',
+    'final_storage_key', 'room_closed_at', 'result_json', 'created_at', 'updated_at',
   ]],
 ];
 

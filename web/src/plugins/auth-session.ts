@@ -6,7 +6,7 @@
 import { registerPlugin } from '@capacitor/core';
 
 interface AuthSessionPlugin {
-  start(options: { url: string; callbackScheme: string }): Promise<{ url: string }>;
+  start(options: { url: string; callbackScheme: string; prefersEphemeral?: boolean }): Promise<{ url: string }>;
 }
 
 const AuthSession = registerPlugin<AuthSessionPlugin>('AuthSession');

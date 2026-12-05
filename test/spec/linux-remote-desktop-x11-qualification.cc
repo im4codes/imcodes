@@ -10,7 +10,7 @@
 //   ../../native/linux-remote-desktop/linux_capability_probe.cc
 //   ../../native/linux-remote-desktop/linux_x11_backend.cc
 //   ../../native/remote-desktop-common/value_types.cc
-//   $(pkg-config --cflags --libs x11 xtst xfixes xrandr) -o x11-qual
+//   $(pkg-config --cflags --libs x11 xext xtst xfixes xrandr) -o x11-qual
 //
 // Exit 0 means the X11 fallback qualified. Any other exit names the failure.
 
@@ -19,6 +19,7 @@
 #include <cstring>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -123,12 +124,32 @@ struct SelectionOwner {
   Display* display = nullptr;
   Window window = 0;
   std::string text;
+  std::mutex pending_mu;
+  std::optional<std::string> pending_reown_text;
+  std::atomic<bool> reown_done{false};
   std::atomic<bool> stop{false};
   std::thread server;
+  bool ReOwn(std::string next_value) {
+    {
+      std::lock_guard<std::mutex> lock(pending_mu);
+      reown_done.store(false);
+      pending_reown_text = std::move(next_value);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!reown_done.load()) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      usleep(1'000);
+    }
+    return true;
+  }
   bool Own(const char* selection_name, std::string value,
            const char* accepted_target = "UTF8_STRING",
            int response_delay_ms = 0,
-           Window focus_switch_target = None) {
+           Window focus_switch_target = None,
+           const char* alt_format_target = nullptr,
+           const char* empty_target = nullptr,
+           int alt_format_bits = 32,
+           int alt_format_items = 1) {
     text = std::move(value);
     display = XOpenDisplay(nullptr);
     if (display == nullptr) return false;
@@ -137,9 +158,15 @@ struct SelectionOwner {
     XSetSelectionOwner(display, selection, window, CurrentTime);
     XSync(display, False);
     if (XGetSelectionOwner(display, selection) != window) return false;
+    const std::string sel_name(selection_name);
     const std::string target_name(accepted_target);
-    server = std::thread([this, target_name, response_delay_ms, focus_switch_target] {
+    const std::string fmt_name(alt_format_target ? alt_format_target : "");
+    const std::string empty_name(empty_target ? empty_target : "");
+    server = std::thread([this, sel_name, target_name, fmt_name, empty_name, alt_format_bits, alt_format_items, response_delay_ms, focus_switch_target] {
+      const Atom owned_selection = XInternAtom(display, sel_name.c_str(), False);
       const Atom expected_target = XInternAtom(display, target_name.c_str(), False);
+      const Atom bad_fmt_target = fmt_name.empty() ? None : XInternAtom(display, fmt_name.c_str(), False);
+      const Atom zero_len_target = empty_name.empty() ? None : XInternAtom(display, empty_name.c_str(), False);
       bool switched_focus = false;
       struct PendingReply {
         std::chrono::steady_clock::time_point due;
@@ -160,7 +187,27 @@ struct SelectionOwner {
         reply.target = request.target;
         reply.time = request.time;
         reply.property = None;
-        if (request.target == expected_target) {
+        if (bad_fmt_target != None && request.target == bad_fmt_target) {
+          if (alt_format_bits == 16) {
+            std::vector<unsigned short> words(static_cast<std::size_t>(alt_format_items), 42);
+            XChangeProperty(display, request.requestor, request.property,
+                            XA_INTEGER, 16, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(words.data()),
+                            alt_format_items);
+          } else {
+            std::vector<unsigned long> words(static_cast<std::size_t>(alt_format_items), 42);
+            XChangeProperty(display, request.requestor, request.property,
+                            XA_INTEGER, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(words.data()),
+                            alt_format_items);
+          }
+          reply.property = request.property;
+        } else if (zero_len_target != None && request.target == zero_len_target) {
+          XChangeProperty(display, request.requestor, request.property,
+                          zero_len_target, 8, PropModeReplace,
+                          reinterpret_cast<const unsigned char*>(""), 0);
+          reply.property = request.property;
+        } else if (request.target == expected_target) {
           XChangeProperty(display, request.requestor, request.property,
                           expected_target, 8, PropModeReplace,
                           reinterpret_cast<const unsigned char*>(text.data()),
@@ -171,6 +218,16 @@ struct SelectionOwner {
         XFlush(display);
       };
       while (!stop.load()) {
+        {
+          std::lock_guard<std::mutex> lock(pending_mu);
+          if (pending_reown_text.has_value()) {
+            text = std::move(*pending_reown_text);
+            pending_reown_text.reset();
+            XSetSelectionOwner(display, owned_selection, window, CurrentTime);
+            XSync(display, False);
+            reown_done.store(true);
+          }
+        }
         while (XPending(display) > 0) {
           XEvent event;
           XNextEvent(display, &event);
@@ -212,8 +269,10 @@ struct SelectionOwner {
 // Interactive X11 app window that watches KeyPress on its focused window (or
 // inner child window), takes CLIPBOARD ownership on Ctrl+C (non-terminal) or
 // Ctrl+Shift+C (terminal), and serves UTF8_STRING (or INCR) without touching
-// PRIMARY.
+// PRIMARY. Records paste key events on the same focused window.
 struct ShortcutCopyClient {
+  static constexpr unsigned int kShortcutModifiers =
+      ControlMask | ShiftMask | Mod1Mask | Mod4Mask;
   Display* display = nullptr;
   Window top_window = 0;
   Window focus_window = 0;
@@ -228,6 +287,8 @@ struct ShortcutCopyClient {
   std::atomic<bool> saw_bare_ctrl_c{false};
   std::atomic<int> any_c_count{0};
   std::atomic<int> copy_count{0};
+  std::atomic<int> paste_count{0};
+  std::atomic<unsigned int> paste_modifiers{0};
   std::thread loop;
 
   bool Open(const char* wm_class, const char* wm_name, bool use_child_focus,
@@ -269,9 +330,10 @@ struct ShortcutCopyClient {
     XSync(display, False);
 
     const KeyCode key_c = XKeysymToKeycode(display, XK_c);
+    const KeyCode key_v = XKeysymToKeycode(display, XK_v);
     const Atom utf8 = XInternAtom(display, "UTF8_STRING", False);
     const Atom incr = XInternAtom(display, "INCR", False);
-    loop = std::thread([this, key_c, clipboard, utf8, incr] {
+    loop = std::thread([this, key_c, key_v, clipboard, utf8, incr] {
       std::optional<std::chrono::steady_clock::time_point> take_due;
       struct PendingReply {
         std::chrono::steady_clock::time_point due;
@@ -311,8 +373,8 @@ struct ShortcutCopyClient {
           XNextEvent(display, &event);
           if (event.type == KeyPress && event.xkey.keycode == key_c) {
             any_c_count.fetch_add(1);
-            const unsigned int mods = event.xkey.state & (ControlMask | ShiftMask);
-            if (mods == ControlMask) {
+            const unsigned int mods = event.xkey.state & kShortcutModifiers;
+            if ((mods & (ControlMask | ShiftMask)) == ControlMask) {
               saw_bare_ctrl_c.store(true);
             }
             const unsigned int wanted =
@@ -332,6 +394,9 @@ struct ShortcutCopyClient {
                            std::chrono::milliseconds(take_delay_ms);
               }
             }
+          } else if (event.type == KeyPress && event.xkey.keycode == key_v) {
+            paste_modifiers.store(event.xkey.state & kShortcutModifiers);
+            paste_count.fetch_add(1);
           } else if (event.type == SelectionRequest) {
             if (reply_delay_ms <= 0) {
               send_reply(event.xselectionrequest);
@@ -1258,16 +1323,18 @@ int main(int argc, char** argv) {
         return 114;
       }
       XWarpPointer(display, None, DefaultRootWindow(display), 0, 0, 0, 0, 400, 400);
-      XSetInputFocus(display, DefaultRootWindow(display), RevertToParent, CurrentTime);
-      XSync(display, False);
       const int c_before = terminal_app.any_c_count.load();
-      copied.clear();
-      if (!clipboard.CopySelection(&copied) || copied != "root fallback text" ||
-          terminal_app.any_c_count.load() != c_before ||
-          terminal_app.saw_bare_ctrl_c.load()) {
-        std::fprintf(stderr, "Root focus fallback failed: copied=[%s]\n", copied.c_str());
-        XCloseDisplay(display);
-        return 115;
+      for (const Window focus : {DefaultRootWindow(display), Window{PointerRoot}}) {
+        XSetInputFocus(display, focus, RevertToParent, CurrentTime);
+        XSync(display, False);
+        copied.clear();
+        if (!clipboard.CopySelection(&copied) || copied != "root fallback text" ||
+            terminal_app.any_c_count.load() != c_before ||
+            terminal_app.saw_bare_ctrl_c.load()) {
+          std::fprintf(stderr, "Root focus fallback failed: copied=[%s]\n", copied.c_str());
+          XCloseDisplay(display);
+          return 115;
+        }
       }
       std::printf("CopySelection: ancestor-WM_CLASS and PointerRoot terminal received Ctrl+Shift+C with no SIGINT; unconfirmed root skipped injection\n");
     }
@@ -1706,7 +1773,171 @@ int main(int argc, char** argv) {
         XCloseDisplay(display);
         return 160;
       }
-      std::printf("PollRemoteClipboardChange: pushes external copies once, suppresses PasteText echo, and pushes same-text re-copy\n");
+      // Same owner updating CLIPBOARD a second time must also push updated text.
+      if (!same_text_owner.ReOwn("same owner second copy") ||
+          !clipboard.PollRemoteClipboardChange(&polled) ||
+          polled != "same owner second copy") {
+        std::fprintf(stderr, "PollRemoteClipboardChange missed consecutive same-owner copy: [%s]\n", polled.c_str());
+        XCloseDisplay(display);
+        return 161;
+      }
+      std::printf("PollRemoteClipboardChange: pushes external copies once, suppresses PasteText echo, and pushes same-text/same-owner re-copy\n");
+    }
+
+    // ReadSelection fallback when first target returns format != 8 or items == 0.
+    {
+      const Atom clipboard_atom = XInternAtom(display, "CLIPBOARD", False);
+      XSetSelectionOwner(display, XA_PRIMARY, None, CurrentTime);
+      XSetSelectionOwner(display, clipboard_atom, None, CurrentTime);
+      XSync(display, False);
+
+      SelectionOwner fmt32_owner;
+      if (!fmt32_owner.Own("CLIPBOARD", "fallback after fmt32",
+                           "text/plain;charset=utf-8", 0, None, "UTF8_STRING", nullptr)) {
+        XCloseDisplay(display);
+        return 162;
+      }
+      std::string copied;
+      if (!clipboard.CopySelection(&copied) || copied != "fallback after fmt32") {
+        std::fprintf(stderr, "ReadSelection aborted on actual_format!=8: [%s]\n", copied.c_str());
+        XCloseDisplay(display);
+        return 163;
+      }
+
+      SelectionOwner empty_first_owner;
+      if (!empty_first_owner.Own("CLIPBOARD", "fallback after empty",
+                                 "STRING", 0, None, nullptr, "UTF8_STRING")) {
+        XCloseDisplay(display);
+        return 164;
+      }
+      if (!clipboard.CopySelection(&copied) || copied != "fallback after empty") {
+        std::fprintf(stderr, "ReadSelection aborted on items==0: [%s]\n", copied.c_str());
+        XCloseDisplay(display);
+        return 165;
+      }
+
+      // Slightly over kMaxClipboardTextBytes in 32-bit (3073 * 4 = 12292B) or
+      // 16-bit (6145 * 2 = 12290B) format MUST be rejected directly without
+      // falling back to text/plain;charset=utf-8 / STRING.
+      {
+        SelectionOwner oversized_fmt32_owner;
+        if (!oversized_fmt32_owner.Own("CLIPBOARD", "should never fall back 32",
+                                       "text/plain;charset=utf-8", 0, None,
+                                       "UTF8_STRING", nullptr, 32, 3073)) {
+          XCloseDisplay(display);
+          return 174;
+        }
+        if (clipboard.CopySelection(&copied) || !copied.empty()) {
+          std::fprintf(stderr, "Oversized format=32 fell back instead of rejecting: [%s]\n", copied.c_str());
+          XCloseDisplay(display);
+          return 175;
+        }
+      }
+      {
+        SelectionOwner oversized_fmt16_owner;
+        if (!oversized_fmt16_owner.Own("CLIPBOARD", "should never fall back 16",
+                                       "STRING", 0, None,
+                                       "UTF8_STRING", nullptr, 16, 6145)) {
+          XCloseDisplay(display);
+          return 176;
+        }
+        if (clipboard.CopySelection(&copied) || !copied.empty()) {
+          std::fprintf(stderr, "Oversized format=16 fell back instead of rejecting: [%s]\n", copied.c_str());
+          XCloseDisplay(display);
+          return 177;
+        }
+      }
+      std::printf("ReadSelection: continues fallback on bounded non-8-bit/empty and rejects oversized 16/32-bit replies\n");
+    }
+
+    // Check clipboard routing through real XTEST events, including focus on
+    // an unnamed child and modifiers already pressed by the remote operator.
+    {
+      rd::X11InputAdapter held_input(connection);
+      auto is_keysym_down = [&](KeySym sym) {
+        char km[32] = {};
+        XQueryKeymap(display, km);
+        const KeyCode kc = XKeysymToKeycode(display, sym);
+        return kc != 0 && (km[kc / 8] & (1 << (kc % 8))) != 0;
+      };
+
+      struct ClipboardTarget {
+        const char* wm_class;
+        const char* wm_instance;
+        bool terminal;
+        bool shift_held = false;
+      };
+      constexpr ClipboardTarget targets[] = {
+          {"Zutty", "custom", true},
+          {"Custom", "zutty", true, true},
+          {"Gnome-terminal", "gnome-terminal-server", true},
+          {"Xfce4-terminal", "xfce4-terminal", true},
+          {"Mate-terminal", "mate-terminal", true, true},
+          {"Sakura", "sakura", true},
+          {"ROXTerm", "roxterm", true},
+          {"Guake", "guake", true},
+          {"st-256color", "st", true},
+          {"Gedit", "gedit", false, true},
+          {"Chrome", "chrome", false},
+          {"StudioApp", "studio", false},
+          {"Postman", "postman", false},
+          {"Steam", "steam", false},
+          {"Curio", "curio", false},
+          {"Determine", "determine", false},
+          {"Watermark", "watermark", false},
+          {"ZuttySettings", "zutty-settings", false},
+      };
+      auto modifiers_preserved = [&](bool shift_held) {
+        const std::size_t expected_held = shift_held ? 3 : 2;
+        return held_input.held_count() == expected_held &&
+               is_keysym_down(XK_Control_L) && is_keysym_down(XK_Super_L) &&
+               is_keysym_down(XK_Shift_L) == shift_held;
+      };
+      for (const auto& target : targets) {
+        ShortcutCopyClient app;
+        if (!app.Open(target.wm_class, target.wm_instance, true,
+                      target.terminal, "copied from focused window") ||
+            !held_input.EmitKey("ControlLeft", true) ||
+            !held_input.EmitKey("MetaLeft", true) ||
+            (target.shift_held && !held_input.EmitKey("ShiftLeft", true))) {
+          std::fprintf(stderr, "could not prepare clipboard test for %s/%s\n",
+                       target.wm_class, target.wm_instance);
+          held_input.ReleaseAllEmittedState();
+          XCloseDisplay(display);
+          return 166;
+        }
+
+        const bool pasted = clipboard.PasteText("clipboard paste");
+        const bool preserved_after_paste = modifiers_preserved(target.shift_held);
+        // The copy event follows the paste event in the focused client's queue.
+        std::string copied;
+        const bool copy_ok = clipboard.CopySelection(&copied);
+        const bool preserved_after_copy = modifiers_preserved(target.shift_held);
+        held_input.ReleaseAllEmittedState();
+        const unsigned int expected_modifiers =
+            ControlMask | (target.terminal ? ShiftMask : 0);
+        if (!pasted || app.paste_count.load() != 1 ||
+            app.paste_modifiers.load() != expected_modifiers ||
+            !copy_ok || copied != "copied from focused window" ||
+            app.any_c_count.load() != 1 || app.copy_count.load() != 1 ||
+            app.saw_bare_ctrl_c.load() == target.terminal) {
+          std::fprintf(stderr,
+                       "clipboard shortcut mismatch for %s/%s: paste modifiers=0x%x, expected=0x%x, copy=[%s]\n",
+                       target.wm_class, target.wm_instance,
+                       app.paste_modifiers.load(), expected_modifiers, copied.c_str());
+          XCloseDisplay(display);
+          return 168;
+        }
+        if (!preserved_after_paste || !preserved_after_copy ||
+            held_input.held_count() != 0 || is_keysym_down(XK_Control_L) ||
+            is_keysym_down(XK_Super_L) || is_keysym_down(XK_Shift_L)) {
+          std::fprintf(stderr, "clipboard shortcuts changed modifier state for %s/%s\n",
+                       target.wm_class, target.wm_instance);
+          XCloseDisplay(display);
+          return 169;
+        }
+      }
+      std::printf("Clipboard: terminal and GUI copy/paste chords and held modifiers verified\n");
     }
   }
 

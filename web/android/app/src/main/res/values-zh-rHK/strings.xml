@@ -1,0 +1,11 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">IM.codes愛碼</string>
+    <string name="title_activity_main">IM.codes愛碼</string>
+    <string name="bg_push_notification_title">IM.codes愛碼</string>
+    <string name="notification_action_approve_recommended">批准推薦</string>
+    <string name="notification_action_reply">回覆</string>
+    <string name="notification_action_reply_hint">輸入回覆…</string>
+    <string name="notification_action_reply_failed_title">回覆發送失敗</string>
+    <string name="notification_action_reply_failed">請打開應用後重試。</string>
+</resources>

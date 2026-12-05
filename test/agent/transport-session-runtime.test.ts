@@ -211,6 +211,7 @@ describe('TransportSessionRuntime memory provenance', () => {
 
     async function setup(reasserts: boolean | undefined) {
       let complete: ((sessionId: string, message: AgentMessage) => void) | undefined;
+      let onError: ((sessionId: string, err: { code: string; message: string; recoverable: boolean }) => void) | undefined;
       const provider = makeProvider();
       provider.capabilities.compact = {
         execution: 'sdk-rpc',
@@ -224,13 +225,22 @@ describe('TransportSessionRuntime memory provenance', () => {
         complete = callback;
         return () => undefined;
       };
+      provider.onError = (callback) => {
+        onError = callback;
+        return () => undefined;
+      };
       provider.onStatus = (callback) => {
         (provider as unknown as { __status?: typeof callback }).__status = callback;
         return () => undefined;
       };
       const runtime = new TransportSessionRuntime(provider, 'deck_auto_compact');
       await runtime.initialize({ sessionKey: 'deck_auto_compact', identityPrompt: 'identity survives compaction' });
-      return { provider, runtime, complete: (m: AgentMessage) => complete?.('provider-session-1', m) };
+      return {
+        provider,
+        runtime,
+        complete: (m: AgentMessage) => complete?.('provider-session-1', m),
+        fail: (err: { code: string; message: string; recoverable: boolean }) => onError?.('provider-session-1', err),
+      };
     }
 
     it('never auto-compacts a nearly full context, even when the env override is set', async () => {
@@ -259,6 +269,56 @@ describe('TransportSessionRuntime memory provenance', () => {
       (provider as unknown as { __status?: (sid: string, update: ProviderStatusUpdate) => void }).__status?.('provider-session-1', { status: 'compacting' });
       complete(turnDone('turn-1', 60_000));
       expect(provider.refreshSessionSystemText).toHaveBeenCalledWith('provider-session-1');
+    });
+
+    it('does not leak compacting observation into the next normal turn after cancel or error', async () => {
+      const { provider, runtime, complete, fail } = await setup(true);
+      try {
+        // Turn A observes compacting, then fails with onError (e.g. child exit / turn error).
+        runtime.send('turn A', 'work-err');
+        await waitForProviderSend(provider);
+        (provider as unknown as { __status?: (sid: string, update: ProviderStatusUpdate) => void }).__status?.('provider-session-1', { status: 'compacting' });
+        fail({ code: PROVIDER_ERROR_CODES.PROVIDER_ERROR, message: 'child exited', recoverable: true });
+
+        // Turn B completes normally without compaction: must NOT trigger reinjectAfterCompaction.
+        runtime.send('turn B', 'work-ok');
+        await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2), { timeout: 2_000 });
+        complete(turnDone('turn-b', 10_000));
+        await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+        expect(provider.refreshSessionSystemText).not.toHaveBeenCalled();
+
+        // Turn C observes compacting, is locally cancelled while Turn D starts; Turn D normal completion must stay clean.
+        runtime.send('turn C', 'work-cancel');
+        await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(3), { timeout: 2_000 });
+        (provider as unknown as { __status?: (sid: string, update: ProviderStatusUpdate) => void }).__status?.('provider-session-1', { status: 'compacting' });
+        await runtime.cancel();
+
+        runtime.send('turn D', 'work-d');
+        await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(4), { timeout: 2_000 });
+        complete(turnDone('turn-d', 10_000));
+        await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+        expect(provider.refreshSessionSystemText).not.toHaveBeenCalled();
+
+        // Turn E observes explicit compactionOutcome: 'failed', then completes normally -> must NOT refresh.
+        runtime.send('turn E', 'work-e');
+        await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(5), { timeout: 2_000 });
+        const statusFn = (provider as unknown as { __status?: (sid: string, update: ProviderStatusUpdate) => void }).__status;
+        statusFn?.('provider-session-1', { status: 'compacting' });
+        statusFn?.('provider-session-1', { status: null, label: null, compactionOutcome: 'failed' });
+        complete(turnDone('turn-e', 10_000));
+        await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 2_000 });
+        expect(provider.refreshSessionSystemText).not.toHaveBeenCalled();
+
+        // Turn F observes explicit compactionOutcome: 'committed', then errors -> runtime caches STILL invalidate.
+        runtime.send('turn F', 'work-f');
+        await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(6), { timeout: 2_000 });
+        statusFn?.('provider-session-1', { status: 'compacting' });
+        statusFn?.('provider-session-1', { status: null, label: null, compactionOutcome: 'committed' });
+        fail({ code: PROVIDER_ERROR_CODES.PROVIDER_ERROR, message: 'post-compact failure', recoverable: true });
+        expect(provider.refreshSessionSystemText).toHaveBeenCalledTimes(1);
+      } finally {
+        await runtime.kill();
+      }
     });
 
     it('uses the model\'s known window when the provider reports none, as Claude does', async () => {
@@ -1241,6 +1301,90 @@ describe('Pair pause during asynchronous pre-provider assembly', () => {
       expect(cancelSpy).toHaveBeenCalledWith('provider-session-1', expect.objectContaining({
         origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
       }));
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('preserves system prompt, preferences, and semantic memory recall for Unix-path prompts while still skipping them for slash controls', async () => {
+    searchLocalMemorySemanticMock.mockResolvedValue({
+      items: [{
+        id: 'unix-path-hit',
+        type: 'processed',
+        projectId: 'github-im4codes/im4codes/imcodes',
+        scope: 'personal',
+        projectionClass: 'recent_summary',
+        summary: 'Use scp when downloading server credentials cleanly',
+        relevanceScore: 0.92,
+        createdAt: 100,
+      }],
+      stats: {
+        totalRecords: 1,
+        matchedRecords: 1,
+        recentSummaryCount: 1,
+        durableCandidateCount: 0,
+        projectCount: 1,
+        stagedEventCount: 0,
+        dirtyTargetCount: 0,
+        pendingJobCount: 0,
+      },
+    } satisfies MemorySearchResult);
+
+    let onCompleteCb: ((sid: string, msg: AgentMessage) => void) | undefined;
+    const provider = makeProvider();
+    provider.onComplete = (cb) => {
+      onCompleteCb = cb;
+      return () => undefined;
+    };
+    const runtime = new TransportSessionRuntime(provider, 'deck_unix_path_recall');
+    runtime.setContextBootstrapResolver(async () => ({
+      namespace: { scope: 'personal', projectId: 'github-im4codes/im4codes/imcodes' },
+      diagnostics: ['namespace:explicit'],
+      localProcessedFreshness: 'fresh',
+    }));
+    await runtime.initialize({
+      sessionKey: 'deck_unix_path_recall',
+      sessionName: 'deck_unix_path_recall',
+      systemPrompt: 'Custom Brain system prompt',
+    });
+
+    try {
+      searchLocalMemorySemanticMock.mockClear();
+      const unixPathMsg = '/www/ztx-new/secrets/admin-credentials.json 下载到本机';
+      runtime.send(unixPathMsg, 'unix-path-recall-1');
+      await waitForProviderSend(provider);
+      expect(searchLocalMemorySemanticMock).toHaveBeenCalledTimes(1);
+      expect(provider.send).toHaveBeenNthCalledWith(
+        1,
+        'provider-session-1',
+        expect.objectContaining({
+          userMessage: unixPathMsg,
+          sessionSystemText: expect.stringContaining('Custom Brain system prompt'),
+          memoryRecall: expect.objectContaining({
+            items: [expect.objectContaining({ id: 'unix-path-hit' })],
+          }),
+        }),
+      );
+      onCompleteCb?.('provider-session-1', {
+        id: 'resp-1',
+        sessionId: 'provider-session-1',
+        kind: 'text',
+        role: 'assistant',
+        content: 'done',
+        timestamp: Date.now(),
+        status: 'complete',
+      });
+
+      searchLocalMemorySemanticMock.mockClear();
+      runtime.send('/help', 'ctrl-help-1');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      expect(searchLocalMemorySemanticMock).not.toHaveBeenCalled();
+      const secondPayload = (provider.send as ReturnType<typeof vi.fn>).mock.calls[1]?.[1];
+      expect(secondPayload).toMatchObject({
+        userMessage: '/help',
+        assembledMessage: '/help',
+      });
+      expect(secondPayload?.memoryRecall).toBeUndefined();
     } finally {
       await runtime.kill();
     }

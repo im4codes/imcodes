@@ -1,10 +1,16 @@
 import type { PushNotificationType } from './push-notifications.js';
+import { QUICK_DATA_UPDATED_MSG, type QuickDataUpdatedMessage } from './quick-data.js';
+import { isUsableTaskPairTitle } from './supervision-task-identity.js';
 
 export const GLOBAL_TASK_WS_PATH = '/api/global-tasks/ws' as const;
 export const GLOBAL_TASK_SNAPSHOT_PATH = '/api/global-tasks' as const;
 export const GLOBAL_TASK_TICKET_PATH = '/api/global-tasks/ws-ticket' as const;
 export const GLOBAL_TASK_FLEET_SNAPSHOT_MSG = 'task_pair.fleet_snapshot' as const;
 export const GLOBAL_TASK_BRAIN_TEXT_MAX_CHARS = 1200 as const;
+export const GLOBAL_TASK_AUDIT_SUMMARY_MAX_CHARS = 160 as const;
+export const GLOBAL_TASK_SCHEDULING_MAX_DEPS = 32 as const;
+export const GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS = 80 as const;
+export const GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS = 160 as const;
 export const GLOBAL_TASK_NOTIFY_CHANNEL = 'global_task_pair_updates' as const;
 export const GLOBAL_TASK_WS_TICKET_TYPE = 'global-tasks-ws-ticket' as const;
 export const GLOBAL_TASK_PG_NOTIFY_MAX_BYTES = 4000 as const;
@@ -18,6 +24,15 @@ export const GLOBAL_TASK_STATS_WINDOW_MS = {
 } as const;
 export const GLOBAL_TASK_STATS_MAX_WINDOW_MS = GLOBAL_TASK_STATS_WINDOW_MS.m1;
 export const GLOBAL_TASK_STATS_FUTURE_SKEW_MS = 60 * 1000;
+
+export const GLOBAL_TASK_ACCESS_SCOPES = ['owner', 'server_share', 'session_share', 'org_oversight'] as const;
+export type GlobalTaskAccessScope = (typeof GLOBAL_TASK_ACCESS_SCOPES)[number];
+
+export const GLOBAL_TASK_SHARE_ROLES = ['owner', 'participant', 'viewer'] as const;
+export type GlobalTaskShareRole = (typeof GLOBAL_TASK_SHARE_ROLES)[number];
+
+export const GLOBAL_TASK_SERVER_VISIBILITY_SCOPES = ['full', 'sessions'] as const;
+export type GlobalTaskServerVisibilityScope = (typeof GLOBAL_TASK_SERVER_VISIBILITY_SCOPES)[number];
 
 export interface GlobalTaskWindowStats {
   completedCount: number;
@@ -35,6 +50,17 @@ export const GLOBAL_TASK_MODE_MSG = {
   SET_FILTER: 'global_tasks.set_filter',
   REFRESH: 'global_tasks.refresh',
   PING: 'ping',
+  DOC_SUBSCRIBE: 'cloud_doc.subscribe',
+  DOC_UNSUBSCRIBE: 'cloud_doc.unsubscribe',
+  DOC_SUBSCRIBE_ACK: 'cloud_doc.subscribe_ack',
+  CLOUD_DOC_UPDATED: 'cloud_doc.updated',
+  CLOUD_DOC_LIVE_OP: 'cloud_doc.live_op',
+  CLOUD_DOC_LIVE_ACK: 'cloud_doc.live_ack',
+  CLOUD_DOC_ACCESS_CHANGED: 'cloud_doc.access_changed',
+  SERVER_DOC_UPDATED: 'server_doc.updated',
+  DOC_RESYNC: 'doc.resync',
+  DOC_WS_OPEN: 'doc_ws.open',
+  QUICK_DATA_UPDATED: QUICK_DATA_UPDATED_MSG,
   SNAPSHOT: 'global_tasks.snapshot',
   UPSERT: 'global_tasks.upsert',
   BRAIN_TEXT: 'global_tasks.brain_text',
@@ -49,7 +75,50 @@ export interface GlobalTaskChecklistProgress {
   audited: number;
 }
 
-export interface GlobalTaskSummaryRow {
+export interface GlobalTaskAuditCounts {
+  p0: number;
+  p1: number;
+  p2: number;
+  p3: number;
+  p4: number;
+}
+
+export interface GlobalTaskAuditSummary {
+  verb: 'PASS' | 'REWORK';
+  round: number;
+  counts: GlobalTaskAuditCounts;
+  blocking: string[];
+  blockingCount: number;
+  findingsCount: number;
+  summary?: string;
+}
+
+export interface GlobalTaskSchedulingSummary {
+  manual?: boolean;
+  dependsOn?: string[];
+  dependencyTitles?: Record<string, string>;
+  completedDepIds?: string[];
+  hiddenDependencyCount?: number;
+  note?: string;
+}
+
+export interface GlobalTaskGroupMetadata {
+  groupId?: string;
+  groupName?: string;
+  parentGroupId?: string;
+  parentGroupName?: string;
+}
+
+export function pickGlobalTaskGroupMetadata(meta: GlobalTaskGroupMetadata): GlobalTaskGroupMetadata {
+  return {
+    ...(meta.groupId ? { groupId: meta.groupId } : {}),
+    ...(meta.groupName ? { groupName: meta.groupName } : {}),
+    ...(meta.parentGroupId ? { parentGroupId: meta.parentGroupId } : {}),
+    ...(meta.parentGroupName ? { parentGroupName: meta.parentGroupName } : {}),
+  };
+}
+
+export interface GlobalTaskSummaryRow extends GlobalTaskGroupMetadata {
   serverId: string;
   serverName: string;
   serverOnline: boolean;
@@ -68,15 +137,19 @@ export interface GlobalTaskSummaryRow {
   auditorModel?: string;
   auditor?: string;
   liveSummary?: string;
+  lastAudit?: GlobalTaskAuditSummary;
+  scheduling?: GlobalTaskSchedulingSummary;
   startedAt?: number;
   endedAt?: number;
   createdAt: number;
   updatedAt: number;
   isTerminal: boolean;
   needsAttention: boolean;
+  accessScope?: GlobalTaskAccessScope;
+  shareRole?: GlobalTaskShareRole;
 }
 
-export interface GlobalTaskBrainSummary {
+export interface GlobalTaskBrainSummary extends GlobalTaskGroupMetadata {
   serverId: string;
   serverName: string;
   serverOnline: boolean;
@@ -85,12 +158,25 @@ export interface GlobalTaskBrainSummary {
   label: string;
   state: string;
   agentType: string;
+  accessScope?: GlobalTaskAccessScope;
+  shareRole?: GlobalTaskShareRole;
 }
 
-export interface GlobalTaskServerSummary {
+export interface GlobalTaskServerSummary extends GlobalTaskGroupMetadata {
   id: string;
   name: string;
   online: boolean;
+  scope?: GlobalTaskServerVisibilityScope;
+  allowedBrainSessions?: string[];
+  sessionRoles?: Record<string, GlobalTaskShareRole>;
+  accessScope?: GlobalTaskAccessScope;
+  shareRole?: GlobalTaskShareRole;
+  hasDirectShare?: boolean;
+}
+
+export interface GlobalTaskAppliedFilter {
+  mutedServerIds: string[];
+  mutedProjectKeys: string[];
 }
 
 export interface GlobalTaskBrainTextEvent {
@@ -120,6 +206,8 @@ export interface GlobalTaskSnapshotResponse {
   brains: GlobalTaskBrainSummary[];
   servers: GlobalTaskServerSummary[];
   stats?: GlobalTaskCompletionStats;
+  filterConfirmed?: boolean;
+  appliedFilter?: GlobalTaskAppliedFilter;
   ts: number;
 }
 
@@ -138,6 +226,8 @@ export interface GlobalTaskFleetSnapshotPair {
   auditorModel?: string;
   auditor?: string;
   liveSummary?: string;
+  lastAudit?: GlobalTaskAuditSummary;
+  scheduling?: GlobalTaskSchedulingSummary;
   startedAt?: number;
   endedAt?: number;
   createdAt: number;
@@ -150,9 +240,65 @@ export interface GlobalTaskFleetSnapshotFrame {
 }
 
 export type GlobalTaskClientFrame =
-  | { type: typeof GLOBAL_TASK_MODE_MSG.SET_FILTER; mutedServerIds: string[] }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.SET_FILTER; mutedServerIds: string[]; mutedProjectKeys?: string[] }
   | { type: typeof GLOBAL_TASK_MODE_MSG.REFRESH }
+  | {
+      type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE;
+      docId: string;
+      editorGeneration?: number;
+      editorSessionKey?: string;
+      editorSessionToken?: string;
+      engine?: string;
+      mode?: 'view' | 'edit';
+    }
+  | {
+      type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_ACK;
+      docId: string;
+      opId: string;
+      editorGeneration: number;
+      applied: boolean;
+      reason?: string;
+    }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE; docId: string; releaseSession?: true; editorSessionToken?: string; collaboraSaving?: true }
   | { type: typeof GLOBAL_TASK_MODE_MSG.PING };
+
+export interface CloudDocLiveOpEvent {
+  docId: string;
+  opId: string;
+  editorGeneration: number;
+  editorSessionKey: string;
+  editorRoomId?: string;
+  sheetName: string;
+  cellRef: string;
+  value: string | number;
+  ts: number;
+}
+
+export interface CloudDocUpdatedEvent {
+  docId: string;
+  docVersion: number;
+  saveSeq: number;
+  contentSha256: string;
+  originEditorSessionKey?: string;
+  ts: number;
+}
+
+export type CloudDocAccessChangedReason = 'share_revoked' | 'role_downgraded';
+
+export interface CloudDocAccessChangedEvent {
+  docId: string;
+  allowed: boolean;
+  role?: 'viewer' | 'editor';
+  reason: CloudDocAccessChangedReason;
+}
+
+export interface ServerDocUpdatedEvent {
+  serverId: string;
+  path: string;
+  originEditorSessionKey?: string;
+  contentSha256?: string;
+  ts: number;
+}
 
 export type GlobalTaskServerFrame =
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.SNAPSHOT } & GlobalTaskSnapshotResponse)
@@ -160,6 +306,14 @@ export type GlobalTaskServerFrame =
   | { type: typeof GLOBAL_TASK_MODE_MSG.BRAIN_TEXT; event: GlobalTaskBrainTextEvent }
   | { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION; event: GlobalTaskNotificationEvent }
   | { type: typeof GLOBAL_TASK_MODE_MSG.SERVER_STATE; serverId: string; online: boolean }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number; editorRoomId?: string }
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED } & CloudDocUpdatedEvent)
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP } & CloudDocLiveOpEvent)
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED } & CloudDocAccessChangedEvent)
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.SERVER_DOC_UPDATED } & ServerDocUpdatedEvent)
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_WS_OPEN; serverId: string; path: string; ts: number }
+  | QuickDataUpdatedMessage
   | { type: typeof GLOBAL_TASK_MODE_MSG.PONG };
 
 const TERMINAL_STATUSES = new Set(['done', 'cancelled']);
@@ -173,6 +327,20 @@ export function isGlobalTaskTerminalStatus(status: string): boolean {
 export function isNoAuditorSentinel(value: string | null | undefined): boolean {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed === 'none' || trimmed === '__none__';
+}
+
+/**
+ * Determine whether a server entry restricts visibility/actions to the sessions explicitly
+ * present in the snapshot. Preserves full visibility for `org_oversight` with `scope === 'full'`
+ * while remaining conservatively session-scoped for `sessions` or legacy servers omitting `scope`.
+ */
+export function isGlobalTaskServerSessionScoped(
+  server: Pick<GlobalTaskServerSummary, 'scope' | 'accessScope'> | null | undefined,
+): boolean {
+  if (!server) return true;
+  if (server.scope === 'sessions') return true;
+  if (server.scope === 'full') return false;
+  return server.accessScope === 'session_share' || server.accessScope === 'org_oversight';
 }
 
 /**
@@ -282,6 +450,110 @@ export function normalizeGlobalChecklist(
   const implemented = Math.max(0, Math.floor(Number(checklist?.implemented ?? 0) || 0));
   const audited = Math.max(0, Math.floor(Number(checklist?.audited ?? 0) || 0));
   return { total, implemented, audited };
+}
+
+const VALID_AUDIT_BLOCKING = new Set(['P0', 'P1', 'P2', 'P3', 'P4']);
+
+export function normalizeGlobalTaskAuditSummary(raw: unknown): GlobalTaskAuditSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+  const verb = rec.verb === 'PASS' || rec.verb === 'REWORK' ? rec.verb : undefined;
+  if (!verb) return undefined;
+  const countsObj = rec.counts && typeof rec.counts === 'object' ? (rec.counts as Record<string, unknown>) : {};
+  const counts: GlobalTaskAuditCounts = {
+    p0: Math.max(0, Math.floor(Number(countsObj.p0 ?? 0) || 0)),
+    p1: Math.max(0, Math.floor(Number(countsObj.p1 ?? 0) || 0)),
+    p2: Math.max(0, Math.floor(Number(countsObj.p2 ?? 0) || 0)),
+    p3: Math.max(0, Math.floor(Number(countsObj.p3 ?? 0) || 0)),
+    p4: Math.max(0, Math.floor(Number(countsObj.p4 ?? 0) || 0)),
+  };
+  const blockingRaw = Array.isArray(rec.blocking)
+    ? rec.blocking
+        .map((item) => (typeof item === 'string' ? item.trim().toUpperCase() : ''))
+        .filter((item) => VALID_AUDIT_BLOCKING.has(item))
+    : [];
+  const blocking = blockingRaw.length > 0 ? [...new Set(blockingRaw)] : ['P0'];
+  const computedBlockingCount = blocking.reduce((sum, lvl) => {
+    const key = lvl.toLowerCase() as keyof GlobalTaskAuditCounts;
+    return sum + (counts[key] ?? 0);
+  }, 0);
+  const countSum = counts.p0 + counts.p1 + counts.p2 + counts.p3 + counts.p4;
+  const rawBlockingCount = typeof rec.blockingCount === 'number' && Number.isFinite(rec.blockingCount) && rec.blockingCount >= 0
+    ? Math.floor(rec.blockingCount)
+    : computedBlockingCount;
+  const rawFindingsCount = typeof rec.findingsCount === 'number' && Number.isFinite(rec.findingsCount) && rec.findingsCount >= 0
+    ? Math.floor(rec.findingsCount)
+    : countSum;
+  const summary = typeof rec.summary === 'string' && rec.summary.trim()
+    ? truncateGlobalBrainText(rec.summary.replace(/\s+/gu, ' ').trim(), GLOBAL_TASK_AUDIT_SUMMARY_MAX_CHARS)
+    : '';
+  return {
+    verb,
+    round: Math.max(0, Math.floor(Number(rec.round ?? 0) || 0)),
+    counts,
+    blocking,
+    blockingCount: rawBlockingCount,
+    findingsCount: Math.max(rawFindingsCount, countSum > 0 && rawFindingsCount === 0 ? countSum : rawFindingsCount),
+    ...(summary ? { summary } : {}),
+  };
+}
+
+export function normalizeGlobalTaskSchedulingSummary(raw: unknown): GlobalTaskSchedulingSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+  const detailsObj = rec.details && typeof rec.details === 'object' ? (rec.details as Record<string, unknown>) : null;
+  const briefObj = detailsObj?.brief && typeof detailsObj.brief === 'object' ? (detailsObj.brief as Record<string, unknown>) : null;
+  const merged: Record<string, unknown> = briefObj ? { ...rec, ...briefObj } : rec;
+  const manual = merged.manual === true;
+  const dependsOn: string[] = [];
+  const seenDeps = new Set<string>();
+  if (Array.isArray(merged.dependsOn)) {
+    for (const item of merged.dependsOn) {
+      if (typeof item !== 'string') continue;
+      const cleanId = item.trim();
+      if (!cleanId || seenDeps.has(cleanId)) continue;
+      seenDeps.add(cleanId);
+      dependsOn.push(cleanId);
+      if (dependsOn.length >= GLOBAL_TASK_SCHEDULING_MAX_DEPS) break;
+    }
+  }
+  const dependencyTitles: Record<string, string> = {};
+  const rawTitles = merged.dependencyTitles && typeof merged.dependencyTitles === 'object'
+    ? (merged.dependencyTitles as Record<string, unknown>)
+    : null;
+  if (rawTitles && dependsOn.length > 0) {
+    for (const id of dependsOn) {
+      const candidate = rawTitles[id];
+      if (!isUsableTaskPairTitle(candidate, id)) continue;
+      const collapsed = candidate.replace(/\s+/gu, ' ').trim();
+      const bounded = truncateGlobalBrainText(collapsed, GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS);
+      if (bounded) dependencyTitles[id] = bounded;
+    }
+  }
+  const depSet = new Set(dependsOn);
+  const completedDepIds: string[] = [];
+  const seenCompleted = new Set<string>();
+  if (Array.isArray(merged.completedDepIds) && depSet.size > 0) {
+    for (const item of merged.completedDepIds) {
+      if (typeof item !== 'string') continue;
+      const cleanId = item.trim();
+      if (!cleanId || !depSet.has(cleanId) || seenCompleted.has(cleanId)) continue;
+      seenCompleted.add(cleanId);
+      completedDepIds.push(cleanId);
+    }
+  }
+  const note = typeof merged.note === 'string' && merged.note.trim()
+    ? truncateGlobalBrainText(merged.note.replace(/\s+/gu, ' ').trim(), GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS)
+    : '';
+  // An empty wait (`manual=false` and `dependsOn=[]`) must be cleared even if a stale note lingers.
+  if (!manual && dependsOn.length === 0) return undefined;
+  return {
+    ...(manual ? { manual: true } : {}),
+    ...(dependsOn.length > 0 ? { dependsOn } : {}),
+    ...(Object.keys(dependencyTitles).length > 0 ? { dependencyTitles } : {}),
+    ...(completedDepIds.length > 0 ? { completedDepIds } : {}),
+    ...(note ? { note } : {}),
+  };
 }
 
 /**

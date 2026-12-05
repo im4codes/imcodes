@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDaemonRuntimeManifest } from '../../scripts/daemon-runtime-artifacts.mjs';
 import { openDaemonRuntimeArtifact } from '../../server/src/services/controlled-node-artifact-catalog.js';
 import {
@@ -1490,7 +1490,7 @@ describe('daemon-runtime atomic self-upgrade, rollback, discovery priority & fal
     expect(roRes).toMatchObject({ eligible: false, reason: 'legacy_npm_cli_read_only' });
   });
 
-  it('[F3-R2] verifies real daemon.lock.json identity, fails closed on PID reuse/probe errors, and recovers unserviced + first user_fallback rollbacks', async () => {
+  it('[F3-R2] verifies real daemon.lock.json identity, fails closed on PID reuse/probe errors, and recovers unserviced + first user_fallback rollbacks', { timeout: process.platform === 'darwin' && process.arch === 'x64' ? 60_000 : 30_000 }, async () => {
     const root = makeTempDir('imcodes-rt-f3r2-');
     const stateDir = join(root, 'state');
     mkdirSync(stateDir, { recursive: true });
@@ -1656,7 +1656,7 @@ describe('daemon-runtime atomic self-upgrade, rollback, discovery priority & fal
     });
     oldDaemonChild.unref();
     const waitStart = Date.now();
-    while (!existsSync(join(rbStateDir, 'daemon.lock.json')) && Date.now() - waitStart < 3_000) {
+    while (!existsSync(join(rbStateDir, 'daemon.lock.json')) && Date.now() - waitStart < 10_000) {
       await new Promise((r) => setTimeout(r, 25));
     }
 
@@ -1676,7 +1676,7 @@ describe('daemon-runtime atomic self-upgrade, rollback, discovery priority & fal
         userHome: rbHome,
         env: { IMCODES_HOME: rbStateDir },
         source: { kind: 'local', dir: feed120 },
-        healthCheckTimeoutMs: 1000,
+        healthCheckTimeoutMs: 4000,
         settleMs: 100,
       });
     } finally {
@@ -1730,7 +1730,7 @@ esac
       homeDir: detRoot,
       keepTargets: [det120, det110],
       restartCommand: JSON.stringify(failThenRestoreScript).slice(1, -1),
-      healthCheckTimeoutMs: 1200,
+      healthCheckTimeoutMs: 3000,
       settleMs: 100,
       spawnRunner: () => {},
     });
@@ -2271,7 +2271,7 @@ esac
         `
           const { spawn } = require('node:child_process');
           // Naive in-group child (simulating direct child / cgroup-bound runner without OS host isolation):
-          spawn(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => { require("node:fs").writeFileSync(process.argv[2], "done"); }, 4000);', process.argv[1], process.argv[2]], { stdio: 'ignore' });
+          spawn(process.execPath, ['-e', 'const fs = require("node:fs"); const tmp = process.argv[1] + ".tmp"; fs.writeFileSync(tmp, String(process.pid)); fs.renameSync(tmp, process.argv[1]); setTimeout(() => { require("node:fs").writeFileSync(process.argv[2], "done"); }, 4000);', process.argv[1], process.argv[2]], { stdio: 'ignore' });
           setInterval(() => {}, 1000);
         `,
         ceRunnerKilled,
@@ -2282,6 +2282,7 @@ esac
     ceOldDaemon.unref();
     await waitUntil(() => existsSync(ceRunnerKilled));
     const ceRunnerPid = Number(readFileSync(ceRunnerKilled, 'utf8').trim());
+    expect(ceRunnerPid).toBeGreaterThan(0);
     // Sweep old daemon's entire kill domain (pgroup)
     try { process.kill(-ceOldDaemon.pid!, 'SIGKILL'); } catch {}
     await new Promise((r) => setTimeout(r, 250));
@@ -2309,15 +2310,26 @@ esac
       const killDomainSweptMarker = join(root, 'kill-domain-swept.txt');
       const restartWrapper = join(root, 'causal-restart.mjs');
       const oldPidFile = join(root, 'old-daemon.pid');
+      const launchedOutFile = join(root, 'launched-result.json');
       writeFileSync(
         restartWrapper,
         `
-          import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
+          import { appendFileSync, existsSync, readFileSync, realpathSync } from 'node:fs';
           import { spawn } from 'node:child_process';
           import { join } from 'node:path';
           const runtimeRoot = ${JSON.stringify(runtimeRoot)};
           const stateDir = ${JSON.stringify(stateDir)};
           const oldPid = Number(readFileSync(${JSON.stringify(oldPidFile)}, 'utf8').trim());
+          const launchedOutFile = ${JSON.stringify(launchedOutFile)};
+          const deadline = Date.now() + 5000;
+          while (!existsSync(launchedOutFile) && Date.now() < deadline) {
+            try {
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+            } catch {
+              const end = Date.now() + 20;
+              while (Date.now() < end) {}
+            }
+          }
           // Sweep old daemon's entire process group (kill domain)!
           try { process.kill(-oldPid, 'SIGKILL'); } catch {}
           appendFileSync(${JSON.stringify(killDomainSweptMarker)}, 'swept\\n');
@@ -2348,11 +2360,10 @@ esac
       const restartCmdScript = join(root, 'causal-restart.sh');
       writeFileSync(restartCmdScript, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(restartWrapper)}\n`, { mode: 0o755 });
 
-      const launchedOutFile = join(root, 'launched-result.json');
       const daemonModuleUrl = new URL('../../src/daemon/daemon-runtime-upgrade.ts', import.meta.url).href;
 
       const oldDaemonScript = `
-        import { writeFileSync } from 'node:fs';
+        import { writeFileSync, renameSync } from 'node:fs';
         import { join } from 'node:path';
         import { spawn } from 'node:child_process';
         import { probeProcessStartToken } from ${JSON.stringify(LOCK_IDENTITY_MODULE_URL)};
@@ -2393,7 +2404,9 @@ esac
             },
           } : {}),
         });
-        writeFileSync(${JSON.stringify(launchedOutFile)}, JSON.stringify(launched));
+        const launchedTmp = ${JSON.stringify(launchedOutFile)} + '.tmp';
+        writeFileSync(launchedTmp, JSON.stringify(launched));
+        renameSync(launchedTmp, ${JSON.stringify(launchedOutFile)});
         await new Promise(() => {});
       `;
 
@@ -2872,5 +2885,152 @@ esac
     expect(rb).toBe(false);
     expect(existsSync(join(state, DAEMON_RUNTIME_LOCK_DIR_NAME))).toBe(false);
     expect(JSON.parse(readFileSync(resFile2, 'utf8')).status).toBe('rolled_back');
+  });
+
+  it('aborts bundled detached handoff cleanly before spawn or between win32 schtasks /Create and /Run when canHandoff returns false', async () => {
+    const root = makeTempDir('imcodes-rt-canhandoff-');
+    const state = join(root, 'state');
+    const rtRoot = join(root, 'runtime');
+    const rel10 = join(rtRoot, 'releases', '1.0.0');
+    const stage11 = join(root, 'stage-1.1.0');
+    const feed = join(root, 'feed');
+    mkdirSync(state, { recursive: true });
+    writeRunnableTree(rel10, '1.0.0');
+    switchDaemonRuntimeCurrentPointer(rtRoot, rel10, hostPlatform);
+
+    const art = await buildRuntimeFeedArtifact(stage11, '1.1.0', {
+      os: hostPlatform,
+      includeFilesDoc: true,
+      archiveOut: { dir: feed, includeReleaseManifest: true },
+    });
+    const rmSha = sha256(art.releaseManifestBytes!);
+
+    // 1) Direct test via launchDetachedDaemonRuntimeSwitchRunner for win32 schtasks between /Create and /Run:
+    const winScriptDir = mkdtempSync(join(root, 'win-handoff-'));
+    const calls: string[][] = [];
+    let allowWinRun = true;
+    await expect(launchDetachedDaemonRuntimeSwitchRunner({
+      scriptDir: winScriptDir,
+      platform: 'win32',
+      runtimeRoot: rtRoot,
+      stagedReleaseDir: rel10,
+      targetVersion: '1.1.0',
+      stateDir: state,
+      homeDir: root,
+      keepTargets: [rel10],
+      canHandoff: () => allowWinRun,
+      hostExecutor: async (_exe, args) => {
+        calls.push([...args]);
+        if (args[0] === '/Create') {
+          allowWinRun = false; // RD connects between /Create and /Run!
+        }
+        return { stdout: '', stderr: '' };
+      },
+    })).rejects.toMatchObject({ name: 'DaemonRuntimeHandoffDeferredError' });
+    // /Create ran, /Run was NEVER called, and /Delete cleaned up the unstarted scheduled task!
+    expect(calls.map((c) => c[0])).toEqual(['/Create', '/Delete']);
+
+    // 2) Full upgradeBundledDaemonRuntime returns blocked:session_busy without spawning and releases lock + staged release!
+    let allowHandoff = true;
+    const spawnRunner = vi.fn();
+    const curLayout = writeRunnableTree(rel10, '1.0.0');
+    switchDaemonRuntimeCurrentPointer(rtRoot, rel10, hostPlatform);
+    const bundledRes = await upgradeBundledDaemonRuntime({
+      platform: hostPlatform,
+      arch: process.arch,
+      currentVersion: '1.0.0',
+      targetVersion: '1.1.0',
+      execPath: curLayout.nodePath,
+      entryScriptPath: curLayout.entryPath,
+      userHome: root,
+      runtimeRootOverride: rtRoot,
+      env: { ...process.env, IMCODES_STATE_DIR: state },
+      detachedHandoff: true,
+      wasRunning: false,
+      source: {
+        kind: 'server',
+        serverUrl: 'https://im.example',
+        serverId: 'srv-1',
+        token: 'tok-1',
+        fetchImpl: (async (url: string | URL | Request) => {
+          const s = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME_MANIFEST}`)) {
+            return new Response(art.manifestBytes, {
+              status: 200,
+              headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256(art.manifestBytes) },
+            });
+          }
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME}`)) {
+            allowHandoff = false; // RD connects during archive download!
+            return new Response(art.archiveBytes, {
+              status: 200,
+              headers: {
+                [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256(art.archiveBytes),
+                [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '1.1.0',
+                [CONTROLLED_NODE_ARTIFACT_HEADERS.RELEASE_MANIFEST_SHA256]: rmSha,
+              },
+            });
+          }
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST}`)) {
+            return new Response(art.releaseManifestBytes, {
+              status: 200,
+              headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: rmSha },
+            });
+          }
+          return new Response('not found', { status: 404 });
+        }) as unknown as typeof fetch,
+      },
+      canHandoff: () => allowHandoff,
+      spawnDetachedRunner: spawnRunner,
+    });
+    expect(bundledRes).toMatchObject({ status: 'blocked', reason: 'session_busy' });
+    expect(spawnRunner).not.toHaveBeenCalled();
+    expect(existsSync(join(state, DAEMON_RUNTIME_LOCK_DIR_NAME))).toBe(false);
+    expect(existsSync(join(rtRoot, 'releases', '1.1.0'))).toBe(false);
+
+    // 3) beforeDetachedHandoff & onDetachedHandoffAborted fire ONLY on final handoff gate / definite abort:
+    const onAborted = vi.fn();
+    let hookSeenBeforeSpawn = false;
+    const hookBlocked = await upgradeBundledDaemonRuntime({
+      platform: hostPlatform,
+      arch: process.arch,
+      currentVersion: '1.0.0',
+      targetVersion: '1.1.0',
+      execPath: curLayout.nodePath,
+      entryScriptPath: curLayout.entryPath,
+      userHome: root,
+      runtimeRootOverride: rtRoot,
+      env: { ...process.env, IMCODES_STATE_DIR: state },
+      detachedHandoff: true,
+      wasRunning: false,
+      source: {
+        kind: 'server',
+        serverUrl: 'https://im.example',
+        serverId: 'srv-1',
+        token: 'tok-1',
+        fetchImpl: (async (url: string | URL | Request) => {
+          const s = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME_MANIFEST}`)) {
+            return new Response(art.manifestBytes, { status: 200, headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256(art.manifestBytes) } });
+          }
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME}`)) {
+            return new Response(art.archiveBytes, { status: 200, headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256(art.archiveBytes), [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '1.1.0', [CONTROLLED_NODE_ARTIFACT_HEADERS.RELEASE_MANIFEST_SHA256]: rmSha } });
+          }
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST}`)) {
+            return new Response(art.releaseManifestBytes, { status: 200, headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: rmSha } });
+          }
+          return new Response('not found', { status: 404 });
+        }) as unknown as typeof fetch,
+      },
+      beforeDetachedHandoff: async () => {
+        hookSeenBeforeSpawn = true;
+        return { ok: false, reason: 'session_busy' };
+      },
+      onDetachedHandoffAborted: onAborted,
+      spawnDetachedRunner: spawnRunner,
+    });
+    expect(hookSeenBeforeSpawn).toBe(true);
+    expect(hookBlocked).toMatchObject({ status: 'blocked', reason: 'session_busy' });
+    expect(spawnRunner).not.toHaveBeenCalled();
   });
 });

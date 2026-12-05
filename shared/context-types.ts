@@ -1,3 +1,4 @@
+import type { CloudSkillDocIndexResponse, CloudSkillDocsBinding } from './cloud-docs.js';
 import type { MemoryScoringWeights } from './memory-scoring.js';
 import type { ActivityGeneration } from './session-activity-types.js';
 import type {
@@ -17,12 +18,16 @@ export interface CanonicalRepositoryId {
   originUrl?: string;
   remoteName?: string;
   cwd?: string;
+  /** False when SSH alias resolution failed or remained unverified so callers can keep aliases isolated. */
+  sshVerified?: boolean;
 }
 
 export interface RepositoryAlias {
   aliasKey: string;
   canonicalKey: string;
   reason: 'ssh-https-equivalent' | 'explicit-migration' | 'local-fallback';
+  /** Resolved canonical host (including non-default port) when alias was resolved via SSH config. */
+  resolvedAliasHost?: string;
   createdAt?: number;
 }
 
@@ -50,6 +55,7 @@ export interface SharedContextNamespaceResolution {
   visibilityState: 'active' | 'pending_removal' | 'removed' | 'unenrolled';
   remoteProcessedFreshness: ContextFreshness;
   retryExhausted: boolean;
+  atomicSupersedeSupported?: boolean;
   sharedPolicyOverride?: SharedScopePolicyOverride;
   diagnostics: string[];
 }
@@ -113,6 +119,11 @@ export type MemoryRecallInjectionSurface =
   | 'system-text'
   | 'message-preamble';
 
+export interface TransportManagedSkillEntry {
+  id: string;
+  text: string;
+}
+
 export interface TransportMemoryRecallArtifact {
   reason: 'message' | 'startup';
   injectedText: string;
@@ -122,6 +133,18 @@ export interface TransportMemoryRecallArtifact {
   injectionSurface?: MemoryRecallInjectionSurface;
   authoritySource?: ContextAuthorityDecision['authoritySource'];
   sourceKind?: MemoryRecallSourceKind;
+  /** True when the artifact only carries Managed Skills (no historical memory items). */
+  managedSkillsOnly?: boolean;
+  /** Structured Managed Skills entries so authority filtering re-renders from data rather than scraping injectedText. */
+  managedSkills?: TransportManagedSkillEntry[];
+  /** Structured Cloud Skill Docs index so authority filtering re-renders cleanly without scraping injectedText. */
+  cloudSkillDocsIndex?: CloudSkillDocIndexResponse;
+  /** Non-secret authority binding for cloudSkillDocsIndex (verified against canonical turn authority before injection). */
+  cloudSkillDocsBinding?: CloudSkillDocsBinding;
+  /** True when rendering replaces/clears a previously delivered Cloud Skill Docs catalog in this conversation. */
+  cloudSkillDocsReplacePrevious?: boolean;
+  /** Pre-rendered startup memory/skills text without cloudSkillDocsIndex, so stripping/recomputing never scrapes injectedText. */
+  startupBaseText?: string;
 }
 
 /**
@@ -187,6 +210,11 @@ export interface ProviderContextPayload {
    * session's own cwd, which is also what reverts the turn afterwards.
    */
   turnCwd?: string;
+  /**
+   * True when the active turn was initiated by or tainted by a shared participant
+   * lacking host machine authority; providers fail closed if guard evaluation errors.
+   */
+  participantRestricted?: boolean;
   sessionSystemText?: string;
   turnSystemText?: string;
   /**
@@ -301,7 +329,13 @@ export interface ContextReplicationState {
 
 export type SharedContextModelSelectionMode = 'auto' | 'manual';
 
-export type SharedContextRuntimeBackend = 'claude-code-sdk' | 'codex-sdk' | 'agy-sdk' | 'opencode-sdk' | 'openclaw';
+export type SharedContextRuntimeBackend =
+  | 'claude-code-sdk'
+  | 'codex-sdk'
+  | 'agy-sdk'
+  | 'opencode-sdk'
+  | 'openclaw'
+  | 'server-proxy';
 
 export interface ContextModelConfig {
   modelSelectionMode?: SharedContextModelSelectionMode;
@@ -387,6 +421,11 @@ export interface ContextMemoryView {
 
 export interface ProcessedContextReplicationBody {
   namespace: ContextNamespace;
-  projections: Array<Omit<ProcessedContextProjection, 'class'> & { class: ReplicableProcessedContextClass }>;
+  projections: Array<
+    Omit<ProcessedContextProjection, 'class'> & {
+      class: ReplicableProcessedContextClass;
+      supersedeTargetId?: string;
+    }
+  >;
 }
 import type { TransportAttachment } from './transport-attachments.js';

@@ -15,10 +15,13 @@ import {
   resolveHttpShareAccessForCoveredSession,
   resolveServerMemberAccessOrShareDeny,
 } from './share-http-auth.js';
+import { buildHttpSharedActor, isWholeServerShareAccess } from '../share/http-shared-actor.js';
+import { extractCommittedTransportConfigVersion } from './transport-config-version.js';
 import { WsBridge } from '../ws/bridge.js';
 import logger from '../util/logger.js';
 import { listActiveSharesForUser } from '../db/tab-sharing.js';
 import { rawSubSessionIdFromDisplayName } from '../../../shared/tab-sharing.js';
+import type { AppliedSessionRestartState, SessionRestartRelayResult } from '../../../shared/session-restart-contract.js';
 import { getSessionRuntimeType, isSessionAgentType } from '../../../shared/agent-types.js';
 import { SESSION_INCOGNITO_UNSUPPORTED, supportsSessionIncognito } from '../../../shared/session-incognito-types.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
@@ -31,6 +34,56 @@ import {
 
 export const subSessionRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 type SubSessionRouteContext = Context<{ Bindings: Env; Variables: { userId: string; role: string } }>;
+type SubSessionRow = Awaited<ReturnType<typeof getSubSessionsByServer>>[number];
+
+const autoBootstrapLocks = new Map<string, Promise<unknown>>();
+
+async function withAutoBootstrapLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = autoBootstrapLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.catch(() => undefined).then(() => current);
+  autoBootstrapLocks.set(lockKey, tail);
+  try {
+    await prev.catch(() => undefined);
+    return await fn();
+  } finally {
+    release();
+    if (autoBootstrapLocks.get(lockKey) === tail) {
+      autoBootstrapLocks.delete(lockKey);
+    }
+  }
+}
+
+function listOpenSubSessionsForParent(
+  subSessions: SubSessionRow[],
+  parentSession: string,
+): SubSessionRow[] {
+  const bySessionName = new Map<string, SubSessionRow>();
+  const byId = new Map<string, SubSessionRow>();
+  for (const sub of subSessions) {
+    bySessionName.set(`deck_sub_${sub.id}`, sub);
+    byId.set(sub.id, sub);
+  }
+  const isUnderParent = (sub: SubSessionRow): boolean => {
+    if (sub.parent_session === parentSession) return true;
+    if (!sub.parent_session) return false;
+    const visited = new Set<string>();
+    let cur: SubSessionRow | undefined = sub;
+    while (cur) {
+      const parent: string | null | undefined = cur.parent_session;
+      if (!parent) return false;
+      if (parent === parentSession) return true;
+      if (visited.has(cur.id)) return false;
+      visited.add(cur.id);
+      cur = bySessionName.get(parent) ?? byId.get(parent);
+    }
+    return false;
+  };
+  return subSessions.filter((sub) => !sub.closed_at && isUnderParent(sub));
+}
 
 subSessionRoutes.use('/*', requireAuth());
 subSessionRoutes.use('/:id/*', async (c, next) => {
@@ -95,6 +148,7 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
     effort?: string | null;
     transport_config?: Record<string, unknown> | null;
     incognito?: boolean;
+    auto_bootstrap?: boolean;
   };
   try {
     body = await c.req.json() as typeof body;
@@ -192,9 +246,11 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
     const reason = shareReason ?? (member.ok ? 'share-role-denied' : member.reason);
     return c.json({ error: 'forbidden', reason }, 403);
   }
+  const realMembershipForCreate = memberMayCreate
+    ? await resolveServerMembershipRole(c.env.DB, serverId, userId)
+    : 'none';
   if (body.transport_config !== undefined && body.transport_config !== null) {
-    const realMembership = await resolveServerMembershipRole(c.env.DB, serverId, userId);
-    if (realMembership !== 'owner' && realMembership !== 'admin') {
+    if (realMembershipForCreate !== 'owner' && realMembershipForCreate !== 'admin') {
       return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
     }
   }
@@ -236,27 +292,150 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
     return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
   }
 
-  const sub = await createSubSession(
-    c.env.DB,
-    id,
-    serverId,
-    body.type,
-    body.shellBin ?? null,
-    body.cwd ?? null,
-    body.label ?? null,
-    body.cc_session_id ?? null,
-    body.gemini_session_id ?? null,
-    effectiveParentSession || null,
-    null, null, null,
-    body.description ?? null,
-    body.cc_preset_id ?? null,
-    body.requested_model ?? null,
-    body.active_model ?? null,
-    body.effort ?? null,
-    body.transport_config ?? null,
-  );
+  const createAndRespond = async (autoBootstrap: boolean) => {
+    const sub = await createSubSession(
+      c.env.DB,
+      id,
+      serverId,
+      body.type!,
+      body.shellBin ?? null,
+      body.cwd ?? null,
+      body.label ?? null,
+      body.cc_session_id ?? null,
+      body.gemini_session_id ?? null,
+      effectiveParentSession || null,
+      null, null, null,
+      body.description ?? null,
+      body.cc_preset_id ?? null,
+      body.requested_model ?? null,
+      body.active_model ?? null,
+      body.effort ?? null,
+      body.transport_config ?? null,
+    );
+    const bridge = WsBridge.get(serverId);
+    bridge.invalidateSessionAgentTypeCache?.(sessionName);
 
-  return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
+    if (!autoBootstrap) {
+      return c.json({ id: sub.id, sessionName, subSession: sub }, 201);
+    }
+
+    let outcome: 'sent' | 'queued' | 'rejected' = 'rejected';
+    try {
+      if (typeof bridge.dispatchAutoBootstrapSubSessionStart === 'function') {
+        outcome = bridge.dispatchAutoBootstrapSubSessionStart({
+          id: sub.id,
+          type: sub.type,
+          shellBin: sub.shell_bin,
+          cwd: sub.cwd,
+          ccSessionId: sub.cc_session_id,
+          parentSession: sub.parent_session,
+        }, { db: c.env.DB });
+      } else if (typeof bridge.sendToDaemon === 'function') {
+        const sent = bridge.sendToDaemon(JSON.stringify({
+          type: 'subsession.start',
+          id: sub.id,
+          sessionType: sub.type,
+          ...(sub.shell_bin ? { shellBin: sub.shell_bin } : {}),
+          ...(sub.cwd ? { cwd: sub.cwd } : {}),
+          ...(sub.cc_session_id ? { ccSessionId: sub.cc_session_id } : {}),
+          ...(sub.parent_session ? { parentSession: sub.parent_session } : {}),
+        })) === true;
+        outcome = sent ? 'sent' : 'rejected';
+      }
+    } catch (err) {
+      logger.warn({ serverId, id: sub.id, err }, 'Failed to dispatch auto-bootstrap subsession.start via WsBridge');
+    }
+
+    if (outcome === 'sent') {
+      return c.json({
+        id: sub.id,
+        sessionName,
+        subSession: sub,
+        startDisposition: 'dispatched',
+      }, 201);
+    }
+    if (outcome === 'queued') {
+      return c.json({
+        id: sub.id,
+        sessionName,
+        subSession: sub,
+        startDisposition: 'queued',
+      }, 201);
+    }
+    let rollbackSucceeded = false;
+    try {
+      await deleteSubSession(c.env.DB, sub.id, serverId);
+      rollbackSucceeded = true;
+    } catch (err) {
+      logger.warn({ serverId, id: sub.id, err }, 'Failed rolling back unstarted auto-bootstrap reservation row; retaining deferred start recovery');
+    }
+    if (rollbackSucceeded) {
+      bridge.clearAutoBootstrapStartState?.(sub.id);
+    } else {
+      bridge.forceRegisterDeferredAutoBootstrapStart?.({
+        id: sub.id,
+        type: sub.type,
+        shellBin: sub.shell_bin,
+        cwd: sub.cwd,
+        ccSessionId: sub.cc_session_id,
+        parentSession: sub.parent_session,
+      }, c.env.DB);
+    }
+    return c.json({ error: 'subsession_start_unavailable', retryable: true }, 503);
+  };
+
+  const canAutoBootstrap = body.auto_bootstrap === true
+    && body.type === 'shell'
+    && Boolean(effectiveParentSession)
+    && memberMayCreate
+    && (realMembershipForCreate === 'owner' || realMembershipForCreate === 'admin');
+
+  if (canAutoBootstrap) {
+    const lockKey = `${serverId}\0${effectiveParentSession}`;
+    return withAutoBootstrapLock(lockKey, async () => {
+      const existingList = (await getSubSessionsByServer(c.env.DB, serverId, { includeExecutionClones: false })) ?? [];
+      const bridge = WsBridge.get(serverId);
+      const matchingForParent = listOpenSubSessionsForParent(existingList, effectiveParentSession);
+      const cleanedIds = new Set<string>();
+      for (const candidate of matchingForParent) {
+        if (bridge.isPendingExpiredAutoBootstrapCleanup?.(candidate.id)) {
+          try {
+            await deleteSubSession(c.env.DB, candidate.id, serverId);
+            bridge.clearPendingExpiredAutoBootstrapCleanup?.(candidate.id);
+            cleanedIds.add(candidate.id);
+          } catch (err) {
+            logger.warn({ serverId, id: candidate.id, err }, 'Failed cleaning pending expired auto-bootstrap placeholder during auto_bootstrap POST');
+            return c.json({ error: 'subsession_start_unavailable', retryable: true }, 503);
+          }
+        }
+      }
+      const remainingForParent = cleanedIds.size > 0
+        ? matchingForParent.filter((row) => !cleanedIds.has(row.id))
+        : matchingForParent;
+      const existing = remainingForParent.find((sub) => sub.type === 'shell') ?? remainingForParent[0] ?? null;
+      if (existing) {
+        if (bridge.hasQueuedAutoBootstrapStart?.(existing.id)) {
+          return c.json({
+            id: existing.id,
+            sessionName: `deck_sub_${existing.id}`,
+            subSession: existing,
+            reused: true,
+            startDisposition: 'queued',
+          }, 200);
+        }
+        return c.json({
+          id: existing.id,
+          sessionName: `deck_sub_${existing.id}`,
+          subSession: existing,
+          reused: true,
+          startDisposition: 'reused',
+        }, 200);
+      }
+      return createAndRespond(true);
+    });
+  }
+
+  return createAndRespond(false);
 });
 
 /** PATCH /api/server/:id/sub-sessions/reorder — set sort_order for all sub-sessions (must be before :subId route) */
@@ -306,6 +485,7 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
 
   let body: {
     type?: string | null;
+    sessionType?: string | null;
     label?: string | null;
     closedAt?: number | null;
     description?: string | null;
@@ -327,15 +507,29 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
   // authority. Reject every shape (including null/empty/partial) before a DB
   // write or daemon relay, using the server-resolved share capability rather
   // than any client/projected session role.
-  const isWholeServerShare = access?.actor.kind === 'share'
-    && (access.shareProvenance === 'server'
-      || (access.shareProvenance === undefined && access.actor.coverage?.target?.kind === 'server'));
-  if (access?.actor.kind === 'share'
+  const realMembership = memberMayUpdate
+    ? await resolveServerMembershipRole(c.env.DB, serverId, userId)
+    : 'none';
+  const serverShareAccess = memberMayUpdate && realMembership === 'none'
+    ? await resolveHttpShareAccess(c.env.DB, {
+        serverId,
+        userId,
+        target: { kind: 'server', serverId },
+      })
+    : null;
+  const effectiveShareAccess = access?.actor.kind === 'share'
+    ? access
+    : (serverShareAccess?.actor.kind === 'share' ? serverShareAccess : null);
+  const isShareActor = effectiveShareAccess?.actor.kind === 'share' || (memberMayUpdate && realMembership === 'none');
+  if (memberMayUpdate && realMembership === 'none' && (effectiveShareAccess?.actor.kind !== 'share' || effectiveShareAccess.actor.effectiveActorRole !== 'participant')) {
+    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+  }
+  const subSessionName = `deck_sub_${subId}`;
+  const isWholeServerShare = effectiveShareAccess ? isWholeServerShareAccess(effectiveShareAccess) : false;
+  if (isShareActor
     && (Object.prototype.hasOwnProperty.call(body, 'transportConfig')
       || (!isWholeServerShare
-        && (Object.prototype.hasOwnProperty.call(body, 'cwd')
-          || body.type === 'shell'
-          || body.type === 'script')))) {
+        && Object.prototype.hasOwnProperty.call(body, 'cwd')))) {
     return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
   }
 
@@ -355,13 +549,25 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
       return c.json({ error: 'invalid_agent_type' }, 400);
     }
   }
+  let hasCcPreset = false;
+  let normalizedCcPresetId: string | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(body, 'ccPresetId') && body.ccPresetId !== undefined) {
+    hasCcPreset = true;
+    if (body.ccPresetId === null) {
+      normalizedCcPresetId = null;
+    } else if (typeof body.ccPresetId === 'string') {
+      normalizedCcPresetId = body.ccPresetId.trim() || null;
+    } else {
+      return c.json({ error: 'invalid_cc_preset' }, 400);
+    }
+  }
   if ('closedAt' in body) {
     return c.json({ error: 'closed_at_managed_by_daemon' }, 400);
   }
   if ('label' in body) fields.label = body.label ?? null;
   if ('description' in body) fields.description = body.description ?? null;
   if ('cwd' in body) fields.cwd = body.cwd ?? null;
-  if ('ccPresetId' in body) fields.cc_preset_id = body.ccPresetId ?? null;
+  if (hasCcPreset) fields.cc_preset_id = normalizedCcPresetId ?? null;
   if ('requestedModel' in body) fields.requested_model = body.requestedModel ?? null;
   if ('activeModel' in body) fields.active_model = body.activeModel ?? null;
   if ('effort' in body) fields.effort = body.effort ?? null;
@@ -374,45 +580,126 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
     return c.json({ error: 'forbidden', reason: 'brain_session_required' }, 403);
   }
 
-  await updateSubSession(c.env.DB, subId, serverId, fields);
+  const sharedActorNow = Date.now();
+  const sharedActor = effectiveShareAccess?.actor.kind === 'share' && effectiveShareAccess.actor.coverage
+    ? await buildHttpSharedActor(c.env.DB, {
+        userId,
+        coverage: effectiveShareAccess.actor.coverage,
+        actionId: `subsession-settings-${sharedActorNow}`,
+        now: sharedActorNow,
+        origin: isWholeServerShare ? 'shared-server' : 'shared-tab',
+      })
+    : null;
 
-  if (typeof body.type === 'string') {
-    try {
-      WsBridge.get(serverId).sendToDaemon(JSON.stringify({
-        type: 'subsession.restart',
-        sessionName: `deck_sub_${subId}`,
-        agentType: body.type,
-        ...(body.label !== undefined ? { label: body.label } : {}),
-        ...(body.description !== undefined ? { description: body.description } : {}),
-        ...(body.cwd !== undefined ? { cwd: body.cwd } : {}),
-        ...(body.requestedModel !== undefined ? { requestedModel: body.requestedModel } : {}),
-        ...(body.activeModel !== undefined ? { activeModel: body.activeModel } : {}),
-        ...(body.effort !== undefined ? { effort: body.effort } : {}),
-        ...(body.transportConfig !== undefined ? { transportConfig: body.transportConfig } : {}),
-      }));
-    } catch (err) {
-      logger.error({ serverId, subId, err }, 'WsBridge sub-session settings relay failed');
-      return c.json({ error: 'relay_failed' }, 502);
+  const bridge = WsBridge.get(serverId);
+  const shouldRestartSubSession = typeof body.type === 'string' || hasCcPreset;
+  let patchedSubTransportConfigVersion: number | undefined;
+  if (shouldRestartSubSession) {
+    const restartFrame = {
+      type: 'subsession.restart',
+      sessionName: subSessionName,
+      ...(typeof body.type === 'string' ? { agentType: body.type } : {}),
+      ...(hasCcPreset ? { ccPreset: normalizedCcPresetId ?? null } : {}),
+      ...(body.label !== undefined ? { label: body.label } : {}),
+      ...(body.description !== undefined ? { description: body.description } : {}),
+      ...(body.cwd !== undefined ? { cwd: body.cwd } : {}),
+      ...(body.requestedModel !== undefined ? { requestedModel: body.requestedModel } : {}),
+      ...(body.activeModel !== undefined ? { activeModel: body.activeModel } : {}),
+      ...(body.effort !== undefined ? { effort: body.effort } : {}),
+      ...(body.transportConfig !== undefined ? { transportConfig: body.transportConfig } : {}),
+      ...(sharedActor ? { sharedActor } : {}),
+    };
+    if (hasCcPreset && typeof bridge.sendSessionRestartCommand === 'function') {
+      const persistApplied = async (applied: AppliedSessionRestartState) => {
+        await updateSubSession(c.env.DB, subId, serverId, {
+          ...fields,
+          type: applied.agentType,
+          cc_preset_id: applied.ccPreset,
+          requested_model: applied.requestedModel,
+          active_model: applied.activeModel,
+          ...('label' in body ? { label: applied.label } : {}),
+          ...('description' in body ? { description: applied.description } : {}),
+          ...('cwd' in body ? { cwd: applied.cwd } : {}),
+          ...('effort' in body ? { effort: applied.effort } : {}),
+          ...('transportConfig' in body ? { transport_config: applied.transportConfig } : {}),
+        });
+        bridge.invalidateSessionAgentTypeCache?.(subSessionName);
+      };
+      let restartResult: SessionRestartRelayResult | { status?: undefined; ok?: boolean; error?: string; errorCode?: string };
+      try {
+        restartResult = await bridge.sendSessionRestartCommand(restartFrame, { persistApplied }) as SessionRestartRelayResult | { status?: undefined; ok?: boolean; error?: string; errorCode?: string };
+      } catch (err) {
+        logger.error({ serverId, subId, err }, 'WsBridge sub-session settings relay failed');
+        return c.json({ error: 'relay_failed' }, 502);
+      }
+      if (restartResult.status === 'pending') {
+        return c.json({ ok: false, pending: true, requestId: restartResult.requestId }, 202);
+      }
+      if (restartResult.status === 'superseded') {
+        return c.json({ ok: false, superseded: true }, 200);
+      }
+      if (restartResult.status === 'rejected' || (restartResult.status === undefined && restartResult.ok === false)) {
+        return c.json({
+          error: restartResult.error || 'relaunch_rejected',
+          ...(restartResult.errorCode ? { errorCode: restartResult.errorCode } : {}),
+        }, 422);
+      }
+      if (restartResult.status === 'committed') {
+        return c.json({ ok: true, ...(restartResult.applied ? { applied: restartResult.applied } : {}) });
+      }
+      // legacy_sent or minimal test mock returning { ok: true }
+      await updateSubSession(c.env.DB, subId, serverId, fields);
+      if (typeof body.type === 'string') {
+        bridge.invalidateSessionAgentTypeCache?.(subSessionName);
+      }
+    } else {
+      const writeRes = await updateSubSession(c.env.DB, subId, serverId, fields);
+      const restartConfigVersion = body.transportConfig !== undefined
+        ? extractCommittedTransportConfigVersion(writeRes)
+        : undefined;
+      if (typeof body.type === 'string') {
+        bridge.invalidateSessionAgentTypeCache?.(subSessionName);
+      }
+      try {
+        bridge.sendToDaemon(JSON.stringify({
+          ...restartFrame,
+          ...(restartConfigVersion !== undefined ? { configVersion: restartConfigVersion } : {}),
+        }));
+      } catch (err) {
+        logger.error({ serverId, subId, err }, 'WsBridge sub-session settings relay failed');
+        return c.json({ error: 'relay_failed' }, 502);
+      }
+    }
+  } else {
+    const writeRes = await updateSubSession(c.env.DB, subId, serverId, fields);
+    if (body.transportConfig !== undefined) {
+      patchedSubTransportConfigVersion = extractCommittedTransportConfigVersion(writeRes);
+    }
+    if (typeof body.type === 'string') {
+      bridge.invalidateSessionAgentTypeCache?.(subSessionName);
     }
   }
-  if (body.type == null && body.label !== undefined) {
+  if (!shouldRestartSubSession && body.label !== undefined) {
     try {
-      WsBridge.get(serverId).sendToDaemon(JSON.stringify({
+      bridge.sendToDaemon(JSON.stringify({
         type: 'subsession.rename',
-        sessionName: `deck_sub_${subId}`,
+        sessionName: subSessionName,
         label: body.label ?? null,
+        ...(sharedActor ? { sharedActor } : {}),
       }));
     } catch (err) {
       logger.error({ serverId, subId, err }, 'WsBridge sub-session rename relay failed');
       return c.json({ error: 'relay_failed' }, 502);
     }
   }
-  if (body.type == null && body.transportConfig !== undefined) {
+  if (!shouldRestartSubSession && body.transportConfig !== undefined) {
     try {
       WsBridge.get(serverId).sendToDaemon(JSON.stringify({
         type: DAEMON_COMMAND_TYPES.SUBSESSION_UPDATE_TRANSPORT_CONFIG,
-        sessionName: `deck_sub_${subId}`,
+        sessionName: subSessionName,
         transportConfig: body.transportConfig ?? null,
+        ...(patchedSubTransportConfigVersion !== undefined ? { configVersion: patchedSubTransportConfigVersion } : {}),
+        ...(sharedActor ? { sharedActor } : {}),
       }));
     } catch (err) {
       logger.error({ serverId, subId, err }, 'WsBridge sub-session transportConfig relay failed');
@@ -433,6 +720,9 @@ subSessionRoutes.delete('/:id/sub-sessions/:subId', async (c) => {
   if (role !== 'owner' && role !== 'admin') return c.json({ error: 'forbidden' }, 403);
 
   await deleteSubSession(c.env.DB, subId, serverId);
-  void WsBridge.get(serverId).revalidateShareSocketsForTarget({ kind: 'subsession', serverId, subSessionId: subId });
+  const bridge = WsBridge.get(serverId);
+  bridge.clearAutoBootstrapStartState?.(subId);
+  bridge.invalidateSessionAgentTypeCache?.(`deck_sub_${subId}`);
+  void bridge.revalidateShareSocketsForTarget({ kind: 'subsession', serverId, subSessionId: subId });
   return c.json({ ok: true });
 });

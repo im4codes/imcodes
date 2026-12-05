@@ -31,7 +31,9 @@ function normalize(sql: string): string {
 function makeDb(servers: ServerRow[]) {
   const cronJobs = new Map<string, MockRow>();
   const cronProvenance = new Map<string, MockRow>();
+  const cronExecutions: MockRow[] = [];
   const writes: string[] = [];
+  const queryLog: Array<{ sql: string; params: unknown[] }> = [];
   const find = (id: unknown) => servers.find((server) => server.id === id);
   const db = {
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
@@ -45,7 +47,22 @@ function makeDb(servers: ServerRow[]) {
         const server = find(params[0]);
         return (server ? { user_id: server.user_id, owner_status: 'active', actor_status: 'active' } : null) as T | null;
       }
+      if (s.includes('s.user_id') && s.includes('from servers s')) {
+        const server = find(params[0]);
+        return (server ? { user_id: server.user_id, user_status: 'active' } : null) as T | null;
+      }
       if (s.includes('exists (select 1 from servers')) return { exists: Boolean(find(params[0])) } as T;
+      if (s.includes('from cron_jobs j left join cron_job_provenance')) {
+        const job = cronJobs.get(params[0] as string);
+        if (!job) return null;
+        const prov = cronProvenance.get(params[0] as string);
+        return {
+          ...job,
+          prov_creator_user_id: prov?.creator_user_id ?? null,
+          prov_shared: prov ? Boolean(prov.shared) : null,
+          prov_present: Boolean(prov),
+        } as T;
+      }
       if (s.includes('from cron_job_provenance where job_id')) {
         return (cronProvenance.get(params[0] as string) ?? null) as T | null;
       }
@@ -56,8 +73,71 @@ function makeDb(servers: ServerRow[]) {
       return null;
     },
     query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      queryLog.push({ sql, params });
       const s = normalize(sql);
-      if (s.includes('from cron_jobs')) return [...cronJobs.values()].filter((job) => job.user_id === params[0]) as T[];
+      if (s.includes('from cron_executions')) {
+        if (s.includes('where job_id = $1')) {
+          return cronExecutions
+            .filter((e) => e.job_id === params[0])
+            .sort((a, b) => Number(b.created_at) - Number(a.created_at))
+            .slice(0, Number(params[1] ?? 20)) as T[];
+        }
+        const ownerUserId = params[0] as string;
+        const serverId = params[1] as string | null;
+        const projectName = params[2] as string | null;
+        const isLatest = s.includes('distinct on');
+        const limit = isLatest ? Number.POSITIVE_INFINITY : Number(params[3] ?? 50);
+        const extFilter = (isLatest ? params[3] : params[4]) as string | null | undefined;
+        const filtered = cronExecutions
+          .map((exec) => {
+            const job = cronJobs.get(String(exec.job_id ?? ''));
+            if (!job || job.user_id !== ownerUserId) return null;
+            if (serverId && job.server_id !== serverId) return null;
+            if (projectName && job.project_name !== projectName) return null;
+            const prov = cronProvenance.get(String(job.id ?? ''));
+            if (extFilter && prov?.creator_user_id !== extFilter) return null;
+            return {
+              ...exec,
+              job_name: job.name,
+              server_id: job.server_id,
+              project_name: job.project_name,
+              cron_expr: job.cron_expr,
+              target_role: job.target_role,
+              target_session_name: job.target_session_name,
+              action: job.action,
+              creator_user_id: prov?.creator_user_id ?? job.user_id,
+              creator_name: null,
+              creator_is_shared: Boolean(prov?.shared),
+            };
+          })
+          .filter((row): row is NonNullable<typeof row> => row !== null)
+          .sort((a, b) => Number(b.created_at) - Number(a.created_at));
+        if (isLatest) {
+          const seen = new Set<string>();
+          return filtered.filter((row) => {
+            const id = String(row.job_id);
+            if (seen.has(id)) return false;
+            seen.add(id);
+            return true;
+          }) as T[];
+        }
+        return filtered.slice(0, limit) as T[];
+      }
+      if (s.includes('from cron_jobs')) {
+        const extFilter = params[3] as string | null | undefined;
+        return [...cronJobs.values()]
+          .filter((job) => {
+            if (job.user_id !== params[0]) return false;
+            const prov = cronProvenance.get(job.id as string);
+            if (extFilter && prov?.creator_user_id !== extFilter) return false;
+            return true;
+          })
+          .map((job) => ({
+            ...job,
+            creator_user_id: cronProvenance.get(job.id as string)?.creator_user_id ?? job.user_id,
+            creator_is_shared: Boolean(cronProvenance.get(job.id as string)?.shared),
+          })) as T[];
+      }
       return [] as T[];
     },
     execute: async (sql: string, params: unknown[] = []): Promise<{ changes: number }> => {
@@ -71,6 +151,17 @@ function makeDb(servers: ServerRow[]) {
           next_run_at: params[11], expires_at: params[12], completion_policy: params[13], created_at: params[14], updated_at: params[14], last_run_at: null,
         });
       }
+      if (s.includes('update cron_jobs set')) {
+        const job = cronJobs.get(params[params.length - 1] as string);
+        if (job) {
+          const setClause = s.slice(s.indexOf('set ') + 4, s.indexOf(' where '));
+          const parts = setClause.split(',').map((p) => p.trim());
+          parts.forEach((part, idx) => {
+            const col = part.split('=')[0]!.trim();
+            job[col] = params[idx];
+          });
+        }
+      }
       if (s.includes('insert into cron_job_provenance')) {
         cronProvenance.set(params[0] as string, {
           job_id: params[0],
@@ -80,6 +171,22 @@ function makeDb(servers: ServerRow[]) {
           shared: s.includes('true') ? true : Boolean(params[4]),
         });
       }
+      if (s.includes('update cron_job_provenance')) {
+        const prov = cronProvenance.get(params[params.length - 1] as string);
+        if (prov) {
+          prov.shared = true;
+          if (params[0] !== null && params[0] !== undefined) prov.project_name = params[0];
+        }
+      }
+      if (s.includes('insert into cron_executions')) {
+        cronExecutions.push({
+          id: params[0],
+          job_id: params[1],
+          status: params[2],
+          detail: params[3] ?? null,
+          created_at: params[4],
+        });
+      }
       if (s.includes('delete from cron_job_provenance')) cronProvenance.delete(params[0] as string);
       if (s.includes('delete from cron_jobs')) cronJobs.delete(params[0] as string);
       return { changes: 1 };
@@ -87,7 +194,7 @@ function makeDb(servers: ServerRow[]) {
     exec: async () => {},
     close: async () => {},
   } as unknown as Database;
-  return { db, cronJobs, cronProvenance, writes };
+  return { db, cronJobs, cronProvenance, cronExecutions, writes, queryLog };
 }
 
 const OWNER = 'user-owner';
@@ -115,8 +222,8 @@ function env(db: Database): Env {
   } as Env;
 }
 
-async function buildApp(db: Database) {
-  const { cronApiRoutes } = await import('../src/routes/cron-api.js');
+async function buildApp(db: Database, opts?: { includeRestrictedMount?: boolean }) {
+  const { cronApiRoutes, cronRestrictedApiRoutes } = await import('../src/routes/cron-api.js');
   const app = new Hono<{ Bindings: Env }>();
   app.use('*', async (c, next) => {
     if (!c.env) (c as unknown as { env: Env }).env = {} as Env;
@@ -125,6 +232,9 @@ async function buildApp(db: Database) {
   });
   app.route('/api/cron', cronApiRoutes);
   app.route('/api/server/:serverId/cron', cronApiRoutes);
+  if (opts?.includeRestrictedMount !== false) {
+    app.route('/api/server/:serverId/cron-restricted', cronRestrictedApiRoutes);
+  }
   return app;
 }
 
@@ -298,6 +408,278 @@ describe('cron API authentication (real auth middleware)', () => {
       const res = await request(app, base, ROUTES[0]!, { Cookie: `${COOKIE_SESSION}=${encodeURIComponent(jwt)}` });
       expect([401, 403, 404]).toContain(res.status);
       expect(await res.text()).not.toContain('Owner job');
+    });
+
+    it('external-CLI restricted cron uses dedicated cron-restricted route, filters execution histories before pagination, preserves restriction across owner edits/triggers, and fails closed on old servers', async () => {
+      const { CRON_RESTRICTED_ACTOR_EXTERNAL_CLI, CRON_RESTRICTED_ACTOR_HEADER, CRON_RESTRICTED_ROUTE_SEGMENT } = await import('../../shared/shared-machine-authority.js');
+      const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../shared/imcodes-send.js');
+      const { dispatchJobNow } = await import('../src/cron/job-dispatch.js');
+      const { WsBridge } = await import('../src/ws/bridge.js');
+
+      const restrictedBase = `/api/server/${VICTIM_SERVER}/${CRON_RESTRICTED_ROUTE_SEGMENT}`;
+      const daemon = daemonServerAuthHeaders({ serverId: VICTIM_SERVER, token: TOKENS.victim });
+      const extHeaders = {
+        ...daemon,
+        [CRON_RESTRICTED_ACTOR_HEADER]: CRON_RESTRICTED_ACTOR_EXTERNAL_CLI,
+      };
+
+      // Old server without cron-restricted mount refuses before any DB write (and ordinary /cron refuses external_cli header)
+      const extCreateSend = {
+        ...ROUTES[1]!,
+        body: {
+          ...createBody,
+          action: { type: 'send', target: 'brain', message: 'ping safely' },
+        },
+      };
+      const extCreateSelfCmd = {
+        ...ROUTES[1]!,
+        body: {
+          ...createBody,
+          name: 'Restricted Self Command',
+          action: { type: 'command', command: '/status', selfManaged: true },
+        },
+      };
+      const oldServerApp = await buildApp(state.db, { includeRestrictedMount: false });
+      const oldRejected = await request(oldServerApp, restrictedBase, extCreateSend, extHeaders);
+      expect([403, 404]).toContain(oldRejected.status);
+      expect(state.writes).toEqual([]);
+      expect(state.cronJobs.size).toBe(1);
+
+      const headerOnOldCron = await request(app, base, extCreateSend, extHeaders);
+      expect(headerOnOldCron.status).toBe(403);
+      expect(state.writes).toEqual([]);
+
+      // Interactive browser user, headerless owner daemon, AND user-JWT bearer + X-Server-Id + X-IMCodes-Cron-Actor MUST NOT fall back to ordinary processing on cron-restricted
+      const attackerJwt = signJwt({ sub: ATTACKER, role: 'owner' }, SIGNING_KEY, 3600);
+      const ownerJwt = signJwt({ sub: OWNER, role: 'owner' }, SIGNING_KEY, 3600);
+      expect((await request(app, restrictedBase, extCreateSend, {
+        Cookie: `${COOKIE_SESSION}=${encodeURIComponent(attackerJwt)}`,
+        [CRON_RESTRICTED_ACTOR_HEADER]: CRON_RESTRICTED_ACTOR_EXTERNAL_CLI,
+      })).status).toBe(403);
+      expect((await request(app, restrictedBase, extCreateSend, {
+        Authorization: `Bearer ${ownerJwt}`,
+        [SERVER_ID_HEADER]: VICTIM_SERVER,
+        [CRON_RESTRICTED_ACTOR_HEADER]: CRON_RESTRICTED_ACTOR_EXTERNAL_CLI,
+      })).status).toBe(403);
+      expect((await request(app, restrictedBase, extCreateSend, daemon)).status).toBe(403);
+      expect(state.cronJobs.size).toBe(1);
+
+      // Disallowed actions (raw non-selfManaged command & P2P) are rejected at creation under external_cli
+      for (const disallowedAction of [
+        { type: 'command', command: '/status' },
+        { type: 'p2p', mode: 'audit', topic: 'hijack', participants: ['brain'] },
+      ]) {
+        const res = await request(app, restrictedBase, {
+          name: 'disallowed-ext-create',
+          method: 'POST',
+          path: '',
+          body: { ...createBody, action: disallowedAction },
+        }, extHeaders);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ reason: 'external_cli_cron_action_not_allowed' });
+      }
+      expect(state.cronJobs.size).toBe(1);
+
+      // Allowed actions (structured send AND selfManaged command) create restricted crons with shared=true (old schedulers fail closed!)
+      // and persist the versioned external_cli_restricted wrapper while keeping public HTTP action unwrapped.
+      const created = await request(app, restrictedBase, extCreateSend, extHeaders);
+      expect(created.status).toBe(201);
+      const createdJson = await created.json() as { id: string; action: Record<string, unknown> };
+      expect(createdJson.action).toMatchObject({ type: 'send', target: 'brain', message: 'ping safely' });
+      expect(JSON.parse(String(state.cronJobs.get(createdJson.id)?.action))).toMatchObject({
+        type: 'external_cli_restricted',
+        version: 1,
+        action: { type: 'send', target: 'brain', message: 'ping safely' },
+      });
+      expect(state.cronProvenance.get(createdJson.id)).toMatchObject({
+        creator_user_id: IMCODES_EXTERNAL_CLI_SENDER,
+        shared: true,
+      });
+
+      const createdSelf = await request(app, restrictedBase, extCreateSelfCmd, extHeaders);
+      expect(createdSelf.status).toBe(201);
+      const createdSelfJson = await createdSelf.json() as { id: string; action: Record<string, unknown> };
+      expect(createdSelfJson.action).toMatchObject({ type: 'command', selfManaged: true, command: '/status' });
+      expect(JSON.parse(String(state.cronJobs.get(createdSelfJson.id)?.action))).toMatchObject({
+        type: 'external_cli_restricted',
+        version: 1,
+        action: { type: 'command', selfManaged: true, command: '/status' },
+      });
+      expect(state.cronProvenance.get(createdSelfJson.id)).toMatchObject({
+        creator_user_id: IMCODES_EXTERNAL_CLI_SENDER,
+        shared: true,
+      });
+
+      // List returns only external-CLI-owned jobs with unwrapped public actions, hiding owner's job-1
+      const listed = await request(app, restrictedBase, ROUTES[0]!, extHeaders);
+      expect(listed.status).toBe(200);
+      const listedBody = (await listed.json()) as { jobs: Array<MockRow & { action: string }> };
+      expect(listedBody.jobs.map((j) => j.id).sort()).toEqual([createdJson.id, createdSelfJson.id].sort());
+      for (const listedJob of listedBody.jobs) {
+        expect(['send', 'command']).toContain((JSON.parse(listedJob.action) as { type: string }).type);
+      }
+
+      // Execution history routes isolate owner executions and filter before SQL LIMIT
+      state.cronExecutions.push(
+        { id: 'exec-ext-1', job_id: createdJson.id, status: 'sent', detail: 'ext-ok', created_at: 100 },
+        { id: 'exec-owner-newer-1', job_id: 'job-1', status: 'error', detail: 'owner-secret-1', created_at: 200 },
+        { id: 'exec-owner-newer-2', job_id: 'job-1', status: 'error', detail: 'owner-secret-2', created_at: 300 },
+      );
+      const execAll = await request(app, restrictedBase, { name: 'ext-exec-all', method: 'GET', path: '/executions?mode=all&limit=1' }, extHeaders);
+      expect(execAll.status).toBe(200);
+      const execAllJson = await execAll.json() as { executions: MockRow[] };
+      expect(execAllJson.executions.map((e) => e.id)).toEqual(['exec-ext-1']);
+
+      const execLatest = await request(app, restrictedBase, { name: 'ext-exec-latest', method: 'GET', path: '/executions?mode=latest' }, extHeaders);
+      expect(execLatest.status).toBe(200);
+      const execLatestJson = await execLatest.json() as { executions: MockRow[] };
+      expect(execLatestJson.executions.map((e) => e.id)).toEqual(['exec-ext-1']);
+
+      const ownerJobExecsDenied = await request(app, restrictedBase, { name: 'ext-owner-job-exec', method: 'GET', path: '/job-1/executions' }, extHeaders);
+      expect(ownerJobExecsDenied.status).toBe(403);
+      const extJobExecsAllowed = await request(app, restrictedBase, { name: 'ext-own-job-exec', method: 'GET', path: `/${createdJson.id}/executions` }, extHeaders);
+      expect(extJobExecsAllowed.status).toBe(200);
+      expect(((await extJobExecsAllowed.json()) as { executions: MockRow[] }).executions.map((e) => e.id)).toEqual(['exec-ext-1']);
+
+      // Normal owner reads full execution history as before
+      const ownerHeaders = { Cookie: `${COOKIE_SESSION}=${encodeURIComponent(ownerJwt)}` };
+      const ownerAll = await request(app, base, { name: 'owner-exec-all', method: 'GET', path: '/executions?mode=all' }, ownerHeaders);
+      expect(ownerAll.status).toBe(200);
+      expect(((await ownerAll.json()) as { executions: MockRow[] }).executions.map((e) => e.id)).toEqual([
+        'exec-owner-newer-2',
+        'exec-owner-newer-1',
+        'exec-ext-1',
+      ]);
+      const ownerJob1Execs = await request(app, base, { name: 'owner-job1-exec', method: 'GET', path: '/job-1/executions' }, ownerHeaders);
+      expect(ownerJob1Execs.status).toBe(200);
+      expect(((await ownerJob1Execs.json()) as { executions: MockRow[] }).executions).toHaveLength(2);
+
+      // External-CLI turn cannot modify, pause, trigger, or delete owner's job-1
+      for (const call of [ROUTES[2]!, ROUTES[3]!, ROUTES[4]!, ROUTES[5]!]) {
+        const res = await request(app, restrictedBase, call, extHeaders);
+        expect(res.status, call.name).toBe(403);
+      }
+      expect(state.cronJobs.has('job-1')).toBe(true);
+
+      // Owner CANNOT escalate an existing restricted job's action into P2P or raw command,
+      // while owner CAN still edit normal job-1 into P2P or raw command!
+      for (const badOwnerAction of [
+        { type: 'command', command: '/status' },
+        { type: 'p2p', mode: 'audit', topic: 'hijack', participants: ['brain'] },
+      ]) {
+        const escalated = await request(app, base, {
+          name: 'owner-escalate-ext-action',
+          method: 'PUT',
+          path: `/${createdJson.id}`,
+          body: { action: badOwnerAction },
+        }, ownerHeaders);
+        expect(escalated.status).toBe(403);
+        expect(await escalated.json()).toMatchObject({ reason: 'external_cli_cron_action_not_allowed' });
+      }
+      const ownerNormalP2pUpdate = await request(app, base, {
+        name: 'owner-normal-p2p',
+        method: 'PUT',
+        path: '/job-1',
+        body: { action: { type: 'p2p', mode: 'audit', topic: 'ok owner p2p', participants: ['brain'] } },
+      }, ownerHeaders);
+      expect(ownerNormalP2pUpdate.status).toBe(200);
+      // Restore job-1 command action before trigger check
+      expect((await request(app, base, {
+        name: 'owner-restore-job1',
+        method: 'PUT',
+        path: '/job-1',
+        body: { action: { type: 'command', command: '/status' } },
+      }, ownerHeaders)).status).toBe(200);
+
+      // Owner renaming the restricted job keeps restricted external-CLI provenance (shared=true) intact
+      const ownerRename = await request(app, base, {
+        name: 'owner-rename-ext',
+        method: 'PUT',
+        path: `/${createdJson.id}`,
+        body: { name: 'Owner Renamed CLI Job' },
+      }, ownerHeaders);
+      expect(ownerRename.status).toBe(200);
+      expect(state.cronProvenance.get(createdJson.id)).toMatchObject({
+        creator_user_id: IMCODES_EXTERNAL_CLI_SENDER,
+        shared: true,
+      });
+      expect(JSON.parse(String(state.cronJobs.get(createdJson.id)?.action))).toMatchObject({
+        type: 'external_cli_restricted',
+        version: 1,
+      });
+
+      // Legacy-scheduler backward compat proof: with shared=true + creator_user_id='external-cli' (not a server member/share holder),
+      // an old scheduler lacking special IMCODES_EXTERNAL_CLI_SENDER handling sees shared=true and fails closed ({ authorized: false }).
+      const { resolveServerMemberAccessOrShareDeny } = await import('../src/routes/share-http-auth.js');
+      const { listActiveSharesForUser } = await import('../src/db/tab-sharing.js');
+      const storedExtProv = state.cronProvenance.get(createdJson.id)!;
+      expect(Boolean(storedExtProv.shared)).toBe(true);
+      expect((await resolveServerMemberAccessOrShareDeny(state.db, {
+        serverId: VICTIM_SERVER,
+        userId: String(storedExtProv.creator_user_id),
+      })).ok).toBe(false);
+      expect(await listActiveSharesForUser(state.db, String(storedExtProv.creator_user_id), Date.now())).toEqual([]);
+
+      const sentPayloads: string[] = [];
+      const bridge = WsBridge.get(VICTIM_SERVER);
+      const origConnected = bridge.isDaemonConnected.bind(bridge);
+      const origSend = bridge.sendToDaemon.bind(bridge);
+      const origCap = bridge.hasDaemonCapability.bind(bridge);
+      bridge.isDaemonConnected = () => true;
+      bridge.hasDaemonCapability = () => true;
+      bridge.sendToDaemon = (raw: string) => { sentPayloads.push(raw); };
+      try {
+        // Reload-based scheduled dispatch preserves restricted authority for both send and selfManaged command
+        await dispatchJobNow(env(state.db), state.cronJobs.get(createdJson.id) as never);
+        await dispatchJobNow(env(state.db), state.cronJobs.get(createdSelfJson.id) as never);
+        // Owner manual trigger of restricted job also preserves restricted authority
+        const manualExt = await request(app, base, { name: 'owner-trig-ext', method: 'POST', path: `/${createdJson.id}/trigger` }, ownerHeaders);
+        expect(manualExt.status).toBe(200);
+        // Legacy manual-trigger shape (`skipReload: true` missing IMCODES_EXTERNAL_CLI_SENDER provenance) fails closed with 0 dispatches
+        const extJobRow = state.cronJobs.get(createdJson.id) as never;
+        await expect(dispatchJobNow(env(state.db), extJobRow, {
+          skipReload: true,
+          verifiedProvenance: { ok: true, row: { creator_user_id: 'usr-ordinary-member', shared: true } },
+        })).rejects.toThrow('share_revoked');
+        await expect(dispatchJobNow(env(state.db), extJobRow, {
+          skipReload: true,
+          verifiedProvenance: { ok: true, row: null },
+        })).rejects.toThrow('share_revoked');
+        // Owner manual trigger of normal owner job retains ownerMachineAuthority
+        const manualOwner = await request(app, base, { name: 'owner-trig-job1', method: 'POST', path: '/job-1/trigger' }, ownerHeaders);
+        expect(manualOwner.status).toBe(200);
+        // Server-side dispatch refuses tampered restricted DB job with disallowed P2P action
+        const tamperedJob = {
+          ...(state.cronJobs.get(createdJson.id) as MockRow),
+          action: JSON.stringify({ type: 'p2p', mode: 'audit', topic: 'tampered', participants: ['brain'] }),
+        };
+        state.cronJobs.set(createdJson.id, tamperedJob);
+        await expect(dispatchJobNow(env(state.db), tamperedJob as never)).rejects.toThrow('share_revoked');
+      } finally {
+        bridge.isDaemonConnected = origConnected;
+        bridge.hasDaemonCapability = origCap;
+        bridge.sendToDaemon = origSend;
+      }
+      expect(sentPayloads).toHaveLength(4);
+      for (const idx of [0, 1, 2]) {
+        const dispatched = JSON.parse(sentPayloads[idx]!) as Record<string, unknown>;
+        expect(dispatched.action).not.toHaveProperty('version');
+        expect(['send', 'command']).toContain((dispatched.action as { type: string }).type);
+        expect(dispatched.sharedActor).toMatchObject({
+          actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+          effectiveActorRole: 'participant',
+          origin: 'server-member',
+        });
+        expect(dispatched.ownerMachineAuthority).toBeUndefined();
+        expect(dispatched.sharedMachineAuthority).toBeUndefined();
+      }
+      const ownerDispatched = JSON.parse(sentPayloads[3]!) as Record<string, unknown>;
+      expect(ownerDispatched.sharedActor).toBeUndefined();
+      expect(typeof ownerDispatched.ownerMachineAuthority).toBe('string');
+      expect(state.cronProvenance.get(createdJson.id)).toMatchObject({
+        creator_user_id: IMCODES_EXTERNAL_CLI_SENDER,
+        shared: true,
+      });
     });
   });
 });

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/preact';
 
 const nativeListeners: Record<string, (data: any) => void> = {};
+const systemSpeechListeners: Record<string, (data: any) => void> = {};
 const nativeBridge = vi.hoisted(() => ({
   available: vi.fn(),
   checkPermissions: vi.fn(),
@@ -15,9 +16,21 @@ const nativeBridge = vi.hoisted(() => ({
   prewarm: vi.fn(),
   performHaptic: vi.fn(),
 }));
+const systemSpeechBridge = vi.hoisted(() => ({
+  available: vi.fn(),
+  checkPermissions: vi.fn(),
+  requestPermissions: vi.fn(),
+  addListener: vi.fn(),
+  start: vi.fn(),
+  stop: vi.fn(),
+}));
 
 vi.mock('@capacitor/core', () => ({
   registerPlugin: () => nativeBridge,
+}));
+
+vi.mock('@capgo/capacitor-speech-recognition', () => ({
+  SpeechRecognition: systemSpeechBridge,
 }));
 
 vi.mock('react-i18next', () => ({
@@ -119,6 +132,8 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
   beforeEach(() => {
     vi.useFakeTimers();
+    sessionStorage.clear();
+    localStorage.clear();
     instances = [];
     inUserGesture = false;
     origTouchPoints = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints');
@@ -713,7 +728,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     }));
   });
 
-  it('integrates real SessionControls + real VoiceInput on Capacitor native: skips native audio churn on short taps, adopts hold with haptic + first-syllable send, and refreshes prewarm on visibilitychange', async () => {
+  it('integrates real SessionControls + real VoiceInput on Capacitor native: primes prewarmed t=0 capture without audio pause or haptic on short taps, adopts hold without restart + pauses audio, and refreshes prewarm on visibilitychange', async () => {
     for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
     nativeBridge.available.mockReset().mockResolvedValue({ available: true });
     nativeBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
@@ -767,13 +782,15 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
       const input = document.querySelector('.controls-input') as HTMLElement;
 
-      // 1. Short tap (<145ms): skips native bridge start/stop & permission re-checks, focusing immediately with zero audio churn
+      // 1. Short tap (<145ms): prewarmed native starts at t=0 with silent checkPermissions (never requestPermissions), zero DOM audio pause, and zero haptic;
+      //    releasing early silently stops capture and focuses composer immediately
       fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
         clientX: 160, clientY: 500, pointerId: 21, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
       }));
       await vi.advanceTimersByTimeAsync(0);
-      expect(nativeBridge.start).not.toHaveBeenCalled();
-      expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(2);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+      expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(3);
+      expect(nativeBridge.requestPermissions).not.toHaveBeenCalled();
       expect(audioPause).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(50);
@@ -781,8 +798,8 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
         clientX: 160, clientY: 500, pointerId: 21, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
       }));
       await vi.advanceTimersByTimeAsync(0);
-      expect(nativeBridge.start).not.toHaveBeenCalled();
-      expect(nativeBridge.stop).not.toHaveBeenCalled();
+      expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+      expect(nativeBridge.stop).toHaveBeenCalledTimes(1);
       expect(document.activeElement).toBe(input);
       expect(input.getAttribute('contenteditable')).toBe('true');
       expect(audioPause).not.toHaveBeenCalled();
@@ -793,16 +810,17 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       fireEvent.blur(input);
       await vi.advanceTimersByTimeAsync(0);
 
-      // 2. Hold past 175ms: activates native capture once on hold, triggers performHaptic, pauses audio, shows HUD in 'recording', and release sends!
+      // 2. Hold past 175ms: starts native capture once at t=0, adopts at 175ms without restarting, triggers performHaptic, pauses audio, shows HUD in 'recording', and release sends!
       fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
         clientX: 160, clientY: 500, pointerId: 22, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
       }));
       await vi.advanceTimersByTimeAsync(0);
-      expect(nativeBridge.start).not.toHaveBeenCalled();
+      expect(nativeBridge.start).toHaveBeenCalledTimes(2);
+      expect(audioPause).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(175);
       await vi.advanceTimersByTimeAsync(0);
-      expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(2);
       nativeListeners.listeningState?.({ status: 'started' });
       nativeListeners.partialResults?.({ matches: ['安卓秒录'], isFinal: false });
       await vi.advanceTimersByTimeAsync(0);
@@ -822,10 +840,997 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
         text: '安卓秒录完成',
       }));
+      expect(nativeBridge.performHaptic).toHaveBeenCalledWith({ style: 'medium' });
+      expect(nativeBridge.performHaptic).toHaveBeenCalledWith({ style: 'success' });
     } finally {
       audio.remove();
       (globalThis as any).Capacitor = origCap;
       Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    }
+  });
+
+  it('triggers iOS native Taptic Engine haptics across hold, left/right zone slides without jitter, send, edit, and cancel, while degrading cleanly on legacy native rejection', async () => {
+    for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
+    nativeBridge.available.mockReset().mockResolvedValue({ available: true });
+    nativeBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.start.mockReset().mockResolvedValue(undefined);
+    nativeBridge.stop.mockReset().mockResolvedValue(undefined);
+    nativeBridge.prewarm.mockReset().mockResolvedValue(undefined);
+    nativeBridge.performHaptic.mockReset().mockResolvedValue(undefined);
+    nativeBridge.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+      nativeListeners[eventName] = handler;
+      return { remove: async () => { if (nativeListeners[eventName] === handler) delete nativeListeners[eventName]; } };
+    });
+
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: () => true,
+    };
+
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      const renderControls = () => render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      const view1 = renderControls();
+      await vi.advanceTimersByTimeAsync(0);
+      let input = document.querySelector('.controls-input') as HTMLElement;
+
+      // 1. Short tap never triggers haptic
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 31, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(40);
+      fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 31, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.performHaptic).not.toHaveBeenCalled();
+
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 2. Hold -> slide left (cancel) -> move within cancel (no extra haptic) -> slide center (send) -> slide right (edit) -> release edit -> light
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 32, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(175);
+      await vi.advanceTimersByTimeAsync(0);
+      nativeListeners.listeningState?.({ status: 'started' });
+      nativeListeners.partialResults?.({ matches: ['iOS震动测试'], isFinal: true });
+      await vi.advanceTimersByTimeAsync(0);
+
+      fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+        clientX: 90, clientY: 500, pointerId: 32, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      // Repeated moves inside cancel zone must NOT jitter
+      fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+        clientX: 80, clientY: 500, pointerId: 32, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 32, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+        clientX: 280, clientY: 500, pointerId: 32, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 280, clientY: 500, pointerId: 32, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(nativeBridge.performHaptic.mock.calls).toEqual([
+        [{ style: 'medium' }],
+        [{ style: 'selection' }],
+        [{ style: 'selection' }],
+        [{ style: 'selection' }],
+        [{ style: 'light' }],
+      ]);
+      view1.unmount();
+
+      // 3. Re-mount fresh composer & test left-slide cancel -> warning + legacy rejection resilience
+      nativeBridge.performHaptic.mockClear().mockRejectedValue(new Error('UNIMPLEMENTED'));
+      const view2 = renderControls();
+      await vi.advanceTimersByTimeAsync(0);
+      input = document.querySelector('.controls-input') as HTMLElement;
+
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 33, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(175);
+      await vi.advanceTimersByTimeAsync(0);
+      nativeListeners.listeningState?.({ status: 'started' });
+      nativeListeners.partialResults?.({ matches: ['取消句子'], isFinal: false });
+      await vi.advanceTimersByTimeAsync(0);
+
+      fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+        clientX: 90, clientY: 500, pointerId: 33, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 90, clientY: 500, pointerId: 33, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(nativeBridge.performHaptic.mock.calls).toEqual([
+        [{ style: 'medium' }],
+        [{ style: 'selection' }],
+        [{ style: 'warning' }],
+      ]);
+      expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+      view2.unmount();
+    } finally {
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it.each(['ios', 'android'] as const)(
+    'routes speech via system SpeechRecognition while still firing StreamingSpeech haptics on %s when imcodes_voice_engine=system',
+    async (platform) => {
+      for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
+      for (const key of Object.keys(systemSpeechListeners)) delete systemSpeechListeners[key];
+      nativeBridge.available.mockReset().mockResolvedValue({ available: true });
+      nativeBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+      nativeBridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+      nativeBridge.start.mockReset().mockResolvedValue(undefined);
+      nativeBridge.stop.mockReset().mockResolvedValue(undefined);
+      nativeBridge.prewarm.mockReset().mockResolvedValue(undefined);
+      nativeBridge.performHaptic.mockReset().mockResolvedValue(undefined);
+      nativeBridge.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+        nativeListeners[eventName] = handler;
+        return { remove: async () => { if (nativeListeners[eventName] === handler) delete nativeListeners[eventName]; } };
+      });
+
+      systemSpeechBridge.available.mockReset().mockResolvedValue({ available: true });
+      systemSpeechBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+      systemSpeechBridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+      systemSpeechBridge.start.mockReset().mockResolvedValue(undefined);
+      systemSpeechBridge.stop.mockReset().mockResolvedValue(undefined);
+      systemSpeechBridge.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+        systemSpeechListeners[eventName] = handler;
+        return { remove: async () => { if (systemSpeechListeners[eventName] === handler) delete systemSpeechListeners[eventName]; } };
+      });
+
+      const vibrateSpy = vi.fn(() => true);
+      const origVibrate = navigator.vibrate;
+      Object.defineProperty(navigator, 'vibrate', { value: vibrateSpy, configurable: true });
+      const origCap = (globalThis as any).Capacitor;
+      (globalThis as any).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => platform,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      };
+      VoiceInput.setVoiceRecognitionEngine('system');
+
+      try {
+        const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+        const view = render(
+          <SessionControls
+            ws={ws}
+            activeSession={makeSession()}
+            quickData={makeQuickData()}
+            sessions={[]}
+            subSessions={[]}
+            serverId="srv-1"
+          />,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        const input = document.querySelector('.controls-input') as HTMLElement;
+
+        // Hold -> slide right (edit) -> slide back center -> release send
+        fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+          clientX: 180, clientY: 500, pointerId: 41, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+        }));
+        await vi.advanceTimersByTimeAsync(175);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(systemSpeechBridge.start).toHaveBeenCalledTimes(1);
+        expect(nativeBridge.start).not.toHaveBeenCalled();
+
+        systemSpeechListeners.listeningState?.({ status: 'started' });
+        systemSpeechListeners.partialResults?.({ matches: ['system voice haptics'], isFinal: true });
+        await vi.advanceTimersByTimeAsync(0);
+
+        fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+          clientX: 280, clientY: 500, pointerId: 41, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+        }));
+        fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+          clientX: 180, clientY: 500, pointerId: 41, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+        }));
+        fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+          clientX: 180, clientY: 500, pointerId: 41, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+        }));
+        await vi.advanceTimersByTimeAsync(350);
+
+        expect(systemSpeechBridge.stop).toHaveBeenCalled();
+        expect(nativeBridge.stop).not.toHaveBeenCalled();
+        expect(ws.sendSessionCommand).toHaveBeenCalled();
+        expect(nativeBridge.performHaptic.mock.calls).toEqual([
+          [{ style: 'medium' }],
+          [{ style: 'selection' }],
+          [{ style: 'selection' }],
+          [{ style: 'success' }],
+        ]);
+        expect(vibrateSpy).not.toHaveBeenCalled();
+        view.unmount();
+      } finally {
+        localStorage.clear();
+        (globalThis as any).Capacitor = origCap;
+        Object.defineProperty(navigator, 'vibrate', { value: origVibrate, configurable: true });
+      }
+    },
+  );
+
+  it('counterexample (P0 #2 continuous foreground TTL): keeps first hold past 300s at t=0 via background prewarm refresh without sacrificing a hold, while short-tap cancel stays clean', async () => {
+    for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
+    nativeBridge.available.mockReset().mockResolvedValue({ available: true });
+    nativeBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.start.mockReset().mockResolvedValue(undefined);
+    nativeBridge.stop.mockReset().mockResolvedValue(undefined);
+    nativeBridge.prewarm.mockReset().mockResolvedValue(undefined);
+    nativeBridge.performHaptic.mockReset().mockResolvedValue(undefined);
+    nativeBridge.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+      nativeListeners[eventName] = handler;
+      return { remove: async () => { if (nativeListeners[eventName] === handler) delete nativeListeners[eventName]; } };
+    });
+
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: () => true,
+    };
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(1);
+
+      // Stay continuously in foreground past 300s TTL WITHOUT firing visibilitychange:
+      // 240s background refresh keeps permission cache valid before 300s expires.
+      await vi.advanceTimersByTimeAsync(240_000);
+      expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(70_000); // 310s total elapsed
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // 1. Short tap cancels cleanly without haptic
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 160, clientY: 500, pointerId: 51, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(40);
+      fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 160, clientY: 500, pointerId: 51, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.stop).toHaveBeenCalledTimes(1);
+      expect(nativeBridge.performHaptic).not.toHaveBeenCalled();
+
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 2. First hold after 310s foreground starts at t=0 immediately without sacrificing a hold, adopts at 175ms, and sends!
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 160, clientY: 500, pointerId: 52, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(2);
+      nativeListeners.listeningState?.({ status: 'started' });
+      nativeListeners.partialResults?.({ matches: ['长前台首字'] });
+      await vi.advanceTimersByTimeAsync(175);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(2);
+      nativeListeners.partialResults?.({ matches: ['长前台首字不断'], isFinal: true });
+      fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 160, clientY: 500, pointerId: 52, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '长前台首字不断',
+      }));
+    } finally {
+      (globalThis as any).Capacitor = origCap;
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    }
+  });
+
+  it('toggles real Web Speech inline dictation via compact embedded mic after typing, preserves middle/start cursor across stop and restart, and never opens VoiceOverlay', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLDivElement;
+    input.focus();
+    input.textContent = 'hello world';
+    const sel = window.getSelection()!;
+    const midRange = document.createRange();
+    midRange.setStart(input.firstChild as Text, 5);
+    midRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(midRange);
+    fireEvent.input(input);
+
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).not.toBeNull();
+    expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 10, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(document.querySelector('.voice-overlay')).toBeNull();
+    expect(instances).toHaveLength(1);
+    expect(instances[0].start).toHaveBeenCalledTimes(1);
+    expect(instances[0].startCallDepthInsideGesture).toBe(true);
+
+    const rec1 = instances[0];
+    rec1.onstart?.();
+    rec1.onresult?.({
+      results: {
+        length: 1,
+        0: { 0: { transcript: 'there' }, isFinal: false },
+      },
+    });
+    expect(input.textContent).toBe('hello there world');
+
+    // Stop via second tap, preserving spoken text and caret after segment
+    fireEvent.pointerDown(compactMic, { pointerId: 11, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    rec1.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(false);
+    expect(input.textContent).toBe('hello there world');
+    expect(window.getSelection()?.getRangeAt(0).startOffset).toBe(11);
+
+    // Move caret to start (offset 0) and tap compact mic again to insert a second segment at index 0
+    const startRange = document.createRange();
+    startRange.setStart(input.firstChild as Text, 0);
+    startRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(startRange);
+    fireEvent(document, new Event('selectionchange'));
+
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 12, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(instances).toHaveLength(2);
+    expect(instances[1].startCallDepthInsideGesture).toBe(true);
+    const rec2 = instances[1];
+    rec2.onstart?.();
+    rec2.onresult?.({
+      results: {
+        length: 1,
+        0: { 0: { transcript: 'Hi,' }, isFinal: true },
+      },
+    });
+    expect(input.textContent).toBe('Hi,hello there world');
+  });
+
+  it('prevents late draining Web Speech callbacks from overwriting manual edits, paste, or IME after Stop while still draining untouched stops', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLDivElement;
+    const sel = window.getSelection()!;
+    const setCaret = (offset: number) => {
+      const node = input.firstChild as Text;
+      const r = document.createRange();
+      r.setStart(node, offset);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      fireEvent(document, new Event('selectionchange'));
+    };
+
+    // 1. Exact auditor counterexample: Stop -> type "!" -> late rec.onresult + onend MUST NOT overwrite "!"
+    input.focus();
+    input.textContent = 'hello world';
+    setCaret(5);
+    fireEvent.input(input);
+
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 20, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const rec1 = instances[0];
+    rec1.onstart?.();
+    rec1.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'there' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('hello there world');
+
+    // Stop without firing rec1.onend yet (draining)
+    fireEvent.pointerDown(compactMic, { pointerId: 21, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // User manually types "!" at end while still draining
+    input.textContent = 'hello there world!';
+    setCaret(18);
+    fireEvent.input(input);
+
+    // Late final result & onend arrive from rec1 -> must be ignored cleanly
+    rec1.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'there friend' }, isFinal: true } },
+    });
+    rec1.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('hello there world!');
+    expect(sel.getRangeAt(0).startOffset).toBe(18);
+
+    // 2. Sibling edit classes: paste and IME compositionstart during drain also invalidate draining
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec2 = instances[1];
+    rec2.onstart?.();
+    rec2.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'ok' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('hello there world! ok');
+    fireEvent.click(compactMic); // start draining rec2
+    await vi.advanceTimersByTimeAsync(0);
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(false);
+
+    fireEvent(input, new CompositionEvent('compositionstart', { bubbles: true }));
+    rec2.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'stale after ime' }, isFinal: true } },
+    });
+    rec2.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).not.toContain('stale after ime');
+
+    // Paste during drain
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec3 = instances[2];
+    rec3.onstart?.();
+    rec3.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'before paste' }, isFinal: false } },
+    });
+    fireEvent.click(compactMic); // start draining rec3
+    await vi.advanceTimersByTimeAsync(0);
+
+    const clipboardData = { files: [], getData: () => ' [pasted]' };
+    fireEvent.paste(input, { clipboardData });
+    const textAfterPaste = input.textContent;
+    rec3.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'stale after paste' }, isFinal: true } },
+    });
+    rec3.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe(textAfterPaste);
+
+    // 3. Control: unmodified Stop (no manual edit) still drains late final text cleanly and advances caret
+    input.textContent = 'base';
+    setCaret(4);
+    fireEvent.input(input);
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec4 = instances[3];
+    rec4.onstart?.();
+    rec4.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('base one');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    rec4.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one two' }, isFinal: true } },
+    });
+    rec4.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('base one two');
+    expect(sel.rangeCount).toBeGreaterThan(0);
+    expect(sel.getRangeAt(0).startOffset).toBe(12);
+
+    // 4. Counterexample: Stop -> move cursor to 0 without editing text -> late final + onend MUST keep cursor at 0 -> restart inserts at 0
+    input.textContent = 'base';
+    setCaret(4);
+    fireEvent.input(input);
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec5 = instances[4];
+    rec5.onstart?.();
+    rec5.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('base one');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Move caret to prefix start while draining without changing text
+    setCaret(0);
+    rec5.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one two' }, isFinal: true } },
+    });
+    rec5.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('base one two');
+    expect(sel.getRangeAt(0).startOffset).toBe(0);
+
+    // Restarting after drain completes inserts at the preserved offset 0
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec6 = instances[5];
+    rec6.onstart?.();
+    rec6.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'first:' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('first:base one two');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    rec6.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 5. Suffix caret remapping + blurred saved selection during drain
+    input.textContent = 'base tail';
+    setCaret(4);
+    fireEvent.input(input);
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec7 = instances[6];
+    rec7.onstart?.();
+    rec7.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('base one tail');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Move caret into suffix (`base one ta|il`, offset 11), then blur composer cleanly
+    setCaret(11);
+    input.blur();
+    expect(document.activeElement).not.toBe(input);
+    sel.removeAllRanges();
+    rec7.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one two' }, isFinal: true } },
+    });
+    rec7.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('base one two tail');
+
+    // Restart while blurred: must resume at remapped suffix offset 15 (`base one two ta|il`)
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec8 = instances[7];
+    rec8.onstart?.();
+    rec8.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'mid' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('base one two ta midil');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    rec8.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 6. Round 3 P0 counterexample: non-collapsed suffix selection starting right at segment-end boundary [8, 13] (' tail')
+    input.focus();
+    input.textContent = 'base tail';
+    setCaret(4);
+    fireEvent.input(input);
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec9 = instances[8];
+    rec9.onstart?.();
+    rec9.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('base one tail');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Select suffix ' tail' starting at prevBeforeLen = 8 -> [8, 13]
+    const suffixRange = document.createRange();
+    const textNode9 = input.firstChild as Text;
+    suffixRange.setStart(textNode9, 8);
+    suffixRange.setEnd(textNode9, 13);
+    sel.removeAllRanges();
+    sel.addRange(suffixRange);
+    fireEvent(document, new Event('selectionchange'));
+
+    rec9.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one two' }, isFinal: true } },
+    });
+    rec9.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('base one two tail');
+    expect(sel.rangeCount).toBeGreaterThan(0);
+    expect(sel.toString()).toBe(' tail');
+    expect(sel.getRangeAt(0).startOffset).toBe(12);
+    expect(sel.getRangeAt(0).endOffset).toBe(17);
+
+    // Restarting dictation must replace ONLY the preserved ' tail' selection, keeping 'base one two' intact
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec10 = instances[9];
+    rec10.onstart?.();
+    rec10.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'end' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('base one two end');
+  });
+
+  it('synchronously starts a new Web Speech recognizer inside the gesture on immediate restart before prior stop drain finishes', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLDivElement;
+    input.focus();
+    input.textContent = 'hello world';
+    const sel = window.getSelection()!;
+    const midRange = document.createRange();
+    midRange.setStart(input.firstChild as Text, 5);
+    midRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(midRange);
+    fireEvent.input(input);
+
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 30, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(instances).toHaveLength(1);
+    const rec1 = instances[0];
+    rec1.onstart?.();
+    rec1.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'there' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('hello there world');
+
+    // Tap 2: Stop, deliberately deferring rec1.onend until AFTER Tap 3
+    fireEvent.pointerDown(compactMic, { pointerId: 31, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(false);
+
+    // Move caret to offset 0 while rec1 is still draining
+    const startRange = document.createRange();
+    startRange.setStart(input.firstChild as Text, 0);
+    startRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(startRange);
+    fireEvent(document, new Event('selectionchange'));
+
+    // Tap 3: Restart immediately inside synchronous pointerdown BEFORE rec1.onend arrives
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 32, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Must synchronously allocate & start rec2 inside the user gesture (only 1 new recognizer, no VoiceOverlay)
+    expect(document.querySelector('.voice-overlay')).toBeNull();
+    expect(instances).toHaveLength(2);
+    expect(instances[1].start).toHaveBeenCalledTimes(1);
+    expect(instances[1].startCallDepthInsideGesture).toBe(true);
+    expect(rec1.abort).toHaveBeenCalled();
+
+    // Deferred old rec1 callbacks & onend arrive after Tap 3 -> ignored cleanly without affecting rec2 or existing text
+    rec1.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'stale from round one' }, isFinal: true } },
+    });
+    rec1.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('hello there world');
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(true);
+
+    // New recognizer inserts spoken words cleanly at the moved cursor (offset 0)
+    const rec2 = instances[1];
+    rec2.onstart?.();
+    rec2.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'Hi,' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('Hi,hello there world');
+  });
+
+  it('switches to compact inline dictation immediately upon focusing an empty mobile composer and dictates cleanly inside gesture', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLDivElement;
+    expect(document.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
+
+    // Focusing empty composer immediately reveals compact inline mic without any text typed
+    fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).not.toBeNull();
+    expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 40, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(document.querySelector('.voice-overlay')).toBeNull();
+    expect(instances).toHaveLength(1);
+    expect(instances[0].start).toHaveBeenCalledTimes(1);
+    expect(instances[0].startCallDepthInsideGesture).toBe(true);
+
+    instances[0].onstart?.();
+    instances[0].onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'hello' }, isFinal: true } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('hello');
+
+    // Compact mobile Send button appears alongside compact mic and sends while stopping active dictation cleanly
+    const compactSend = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(compactSend).not.toBeNull();
+    expect(compactSend.disabled).toBe(false);
+    fireEvent.click(compactSend);
+    expect(instances[0].abort).toHaveBeenCalled();
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+      sessionName: 'deck_main',
+      text: 'hello',
+    }));
+    // Late recognizer callbacks after send must not overwrite the cleared composer
+    instances[0].onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'stale after send' }, isFinal: true } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('');
+    // Blurring empty composer reverts both compact mic and compact send button back to idle
+    fireEvent(input, new FocusEvent('focusout', { bubbles: true }));
+    expect(document.querySelector('.btn-send-embedded-compact')).toBeNull();
+    expect(document.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
+  });
+
+  it('rescues baseText + partial transcript into composer without auto-sending on empty-updated interim timeouts, rec.stop throw, and native stop timeout', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+
+    // 1. Browser Web Speech: interim -> trailing empty '' update -> WEB_FINAL_DRAIN_MS timeout restores once without sending
+    const webView = render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    const webInput = document.querySelector('.controls-input') as HTMLElement;
+    webInput.textContent = 'Fix bug:';
+    fireEvent.input(webInput);
+    webInput.blur();
+    fireEvent.blur(webInput);
+    await vi.advanceTimersByTimeAsync(0);
+
+    inUserGesture = true;
+    fireEvent(webInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 91, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    inUserGesture = false;
+    await vi.advanceTimersByTimeAsync(240);
+    const webRec = instances[0]!;
+    webRec.onstart?.();
+    webRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'check browser timeout' }, isFinal: false } },
+    });
+    // Trailing empty interim must NOT wipe session.lastText or suppress timeout rescue
+    webRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: '' }, isFinal: false } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 91, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(VoiceInput.WEB_FINAL_DRAIN_MS + 100);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(webInput.textContent).toBe('Fix bug: check browser timeout');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    // 1b. Browser Web Speech rec.stop() synchronous throw -> rescues baseText + partial once without sending
+    webInput.textContent = 'Throw base:';
+    fireEvent.input(webInput);
+    webInput.blur();
+    fireEvent.blur(webInput);
+    await vi.advanceTimersByTimeAsync(0);
+
+    inUserGesture = true;
+    fireEvent(webInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 93, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    inUserGesture = false;
+    await vi.advanceTimersByTimeAsync(240);
+    const throwRec = instances[instances.length - 1]!;
+    throwRec.onstart?.();
+    throwRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'before stop throw' }, isFinal: false } },
+    });
+    throwRec.stop = vi.fn(() => {
+      throw new Error('sync_stop_boom');
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 93, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(webInput.textContent).toBe('Throw base: before stop throw');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    // 1c. Explicit cancel still discards spoken text, and normal onend still sends cleanly
+    webInput.textContent = '';
+    fireEvent.input(webInput);
+    webInput.blur();
+    fireEvent.blur(webInput);
+    await vi.advanceTimersByTimeAsync(0);
+
+    inUserGesture = true;
+    fireEvent(webInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 200, clientY: 500, pointerId: 94, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    inUserGesture = false;
+    await vi.advanceTimersByTimeAsync(240);
+    const cancelRec = instances[instances.length - 1]!;
+    cancelRec.onstart?.();
+    cancelRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'discard me' }, isFinal: false } },
+    });
+    fireEvent(webInput, Object.assign(new Event('pointermove', { bubbles: true, cancelable: true }), {
+      clientX: 130, clientY: 500, pointerId: 94, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 130, clientY: 500, pointerId: 94, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(webInput.textContent).toBe('');
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+
+    inUserGesture = true;
+    fireEvent(webInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 95, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    inUserGesture = false;
+    await vi.advanceTimersByTimeAsync(240);
+    const sendRec = instances[instances.length - 1]!;
+    sendRec.onstart?.();
+    sendRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'normal end send' }, isFinal: true } },
+    });
+    fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 95, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    sendRec.onend?.();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'normal end send' }));
+    webView.unmount();
+    ws.sendSessionCommand.mockClear();
+
+    // 2. Capacitor native stop timeout (hung recognition.stop()) with baseText + partial -> restores once into composer, zero send
+    for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
+    nativeBridge.available.mockReset().mockResolvedValue({ available: true });
+    nativeBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.start.mockReset().mockResolvedValue(undefined);
+    nativeBridge.stop.mockReset().mockImplementation(() => new Promise<void>(() => {}));
+    nativeBridge.prewarm.mockReset().mockResolvedValue(undefined);
+    nativeBridge.performHaptic.mockReset().mockResolvedValue(undefined);
+    nativeBridge.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+      nativeListeners[eventName] = handler;
+      return { remove: async () => { if (nativeListeners[eventName] === handler) delete nativeListeners[eventName]; } };
+    });
+
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: () => true,
+    };
+    try {
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const nativeInput = document.querySelector('.controls-input') as HTMLElement;
+      nativeInput.textContent = 'Native draft:';
+      fireEvent.input(nativeInput);
+      nativeInput.blur();
+      fireEvent.blur(nativeInput);
+      await vi.advanceTimersByTimeAsync(0);
+
+      fireEvent(nativeInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 92, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(240);
+      await vi.advanceTimersByTimeAsync(0);
+      nativeListeners.partialResults?.({ matches: ['hung native stop'], isFinal: false });
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent(nativeInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 92, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(20_500);
+
+      expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+      expect(nativeInput.textContent).toBe('Native draft: hung native stop');
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      (globalThis as any).Capacitor = origCap;
     }
   });
 });

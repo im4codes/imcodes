@@ -90,4 +90,92 @@ describe('CC preset form', () => {
       ANTHROPIC_MODEL: 'MiniMax-M2.7',
     });
   });
+
+  it('omits retired DuckDuckGo default initMessage from new and legacy drafts while keeping custom text', async () => {
+    const { RETIRED_DEFAULT_CC_PRESET_INIT_MESSAGE } = await import('../../shared/cc-presets.js');
+    const { buildCcPresetFromDraft, createDefaultCcPresetDraft } = await import('../src/components/cc-preset-form.js');
+
+    expect(createDefaultCcPresetDraft().initMessage).toBe('');
+    expect(
+      createCcPresetDraftFromPreset({
+        name: 'legacy',
+        env: { ANTHROPIC_MODEL: 'm1' },
+        initMessage: RETIRED_DEFAULT_CC_PRESET_INIT_MESSAGE,
+      }).initMessage,
+    ).toBe('');
+    expect(
+      buildCcPresetFromDraft({
+        ...createDefaultCcPresetDraft(),
+        name: 'clean',
+        initMessage: RETIRED_DEFAULT_CC_PRESET_INIT_MESSAGE,
+      }).initMessage,
+    ).toBeUndefined();
+    expect(
+      buildCcPresetFromDraft({
+        ...createDefaultCcPresetDraft(),
+        name: 'custom',
+        initMessage: 'Custom boot instruction',
+      }).initMessage,
+    ).toBe('Custom boot instruction');
+  });
+
+  it('round-trips OpenAI Responses wireApi, custom httpHeaders, modelCatalogUrl, and Codex TOML imports cleanly', async () => {
+    const {
+      buildCcPresetFromDraft,
+      createCcPresetDraftFromImport,
+      createCcPresetDraftFromPreset,
+      validateDraftHttpHeaders,
+    } = await import('../src/components/cc-preset-form.js');
+    const { parseProviderConfigImport } = await import('../../shared/provider-config-import.js');
+
+    const imported = parseProviderConfigImport(`
+model_provider = "Relay"
+model = "gpt-5.4"
+review_model = "gpt-5.4-mini"
+disable_response_storage = true
+
+[model_providers.Relay]
+name = "Relay"
+base_url = "https://relay.example.com/v1/responses"
+model_catalog_url = "https://relay.example.com/custom/models"
+wire_api = "responses"
+requires_openai_auth = false
+experimental_bearer_token = "sk-relay-toml"
+http_headers = { "X-Client" = "imcodes" }
+`);
+
+    const draft = createCcPresetDraftFromImport(imported);
+    expect(draft.authType).toBe('openai');
+    expect(draft.wireApi).toBe('responses');
+    expect(draft.baseUrl).toBe('https://relay.example.com/v1');
+    expect(draft.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(draft.reviewModel).toBe('gpt-5.4-mini');
+    expect(draft.disableResponseStorage).toBe(true);
+    expect(draft.requiresOpenaiAuth).toBe(false);
+    expect(draft.token).toBe('sk-relay-toml');
+    expect(draft.model).toBe('gpt-5.4');
+    expect(draft.httpHeaders).toEqual([{ key: 'X-Client', value: 'imcodes' }]);
+
+    const preset = buildCcPresetFromDraft({ ...draft, baseUrl: 'https://relay.example.com/v1/responses' });
+    expect(preset.wireApi).toBe('responses');
+    expect(preset.env.OPENAI_BASE_URL).toBe('https://relay.example.com/v1');
+    expect(preset.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(preset.reviewModel).toBe('gpt-5.4-mini');
+    expect(preset.disableResponseStorage).toBe(true);
+    expect(preset.requiresOpenaiAuth).toBe(false);
+    expect(preset.httpHeaders).toEqual({ 'X-Client': 'imcodes' });
+
+    const reloadedDraft = createCcPresetDraftFromPreset(preset);
+    expect(reloadedDraft.wireApi).toBe('responses');
+    expect(reloadedDraft.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(reloadedDraft.reviewModel).toBe('gpt-5.4-mini');
+    expect(reloadedDraft.disableResponseStorage).toBe(true);
+    expect(reloadedDraft.requiresOpenaiAuth).toBe(false);
+    expect(reloadedDraft.httpHeaders).toEqual([{ key: 'X-Client', value: 'imcodes' }]);
+
+    expect(validateDraftHttpHeaders([{ key: 'Host', value: 'evil.com' }])).toBe('ccPreset.errorHeaderForbidden');
+    expect(validateDraftHttpHeaders([{ key: ' Authorization', value: 'Bearer x' }])).toBe('ccPreset.errorHeaderName');
+    expect(validateDraftHttpHeaders([{ key: '', value: 'orphan' }])).toBe('ccPreset.errorHeaderMissingName');
+    expect(validateDraftHttpHeaders([{ key: 'X-Ok', value: 'val' }])).toBeNull();
+  });
 });

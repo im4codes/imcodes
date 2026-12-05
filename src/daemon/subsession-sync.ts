@@ -3,10 +3,10 @@ import { mergeCodexDisplayMetadata } from '../agent/codex-display.js';
 import { getQwenDisplayMetadata } from '../agent/provider-display.js';
 import { getQwenOAuthQuotaUsageLabel } from '../agent/provider-quota.js';
 import { getClaudeSdkRuntimeConfig, getGrokSdkRuntimeConfig } from '../agent/sdk-runtime-config.js';
-import { getClaudeUsageQuota } from '../agent/claude-usage-quota.js';
-import { fetchAgyUsageQuota } from '../agent/agy-usage-quota.js';
-import { getGrokUsageQuota } from '../agent/grok-usage-quota.js';
-import { getMuseUsageQuota } from '../agent/muse-usage-quota.js';
+import { getClaudeUsageQuota, peekClaudeUsageQuotaCached } from '../agent/claude-usage-quota.js';
+import { fetchAgyUsageQuota, peekAgyUsageQuotaCached } from '../agent/agy-usage-quota.js';
+import { getGrokUsageQuota, peekGrokUsageQuotaCached } from '../agent/grok-usage-quota.js';
+import { getMuseUsageQuota, peekMuseUsageQuotaCached } from '../agent/muse-usage-quota.js';
 import { getSession, type SessionRecord } from '../store/session-store.js';
 import type { ServerLink } from './server-link.js';
 import { EXECUTION_CLONE_KIND, type ExecutionCloneMetadata } from '../../shared/execution-clone.js';
@@ -15,6 +15,10 @@ import type { QueueSnapshot } from '../../shared/transport-queue-types.js';
 import { buildTransportQueueSnapshotPayload, type TransportQueueSnapshotPayload } from './transport-queue-projection.js';
 import { getSupervisionHeartbeatProjectionForWire } from './supervision-heartbeat-projection.js';
 import { isClaudeCodeSdkAgentType } from '../../shared/agent-types.js';
+import {
+  scheduleBackgroundQuotaRefresh,
+  serializeQuotaSnapshot,
+} from './quota-background-refresh.js';
 import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
 
@@ -54,10 +58,14 @@ export interface SubSessionSyncSharedCache {
   claudeRuntimeConfig?: Promise<Awaited<ReturnType<typeof getClaudeSdkRuntimeConfig>>>;
   codexRuntimeConfig?: Promise<Awaited<ReturnType<typeof getCodexRuntimeConfig>>>;
   grokRuntimeConfig?: Promise<Awaited<ReturnType<typeof getGrokSdkRuntimeConfig>>>;
-  claudeUsageQuota?: Promise<Awaited<ReturnType<typeof getClaudeUsageQuota>>>;
-  agyUsageQuota?: Promise<Awaited<ReturnType<typeof fetchAgyUsageQuota>>>;
-  grokUsageQuota?: Promise<Awaited<ReturnType<typeof getGrokUsageQuota>>>;
-  museUsageQuota?: Promise<Awaited<ReturnType<typeof getMuseUsageQuota>>>;
+  claudeUsageQuota?: ReturnType<typeof peekClaudeUsageQuotaCached>;
+  agyUsageQuota?: ReturnType<typeof peekAgyUsageQuotaCached>;
+  grokUsageQuota?: ReturnType<typeof peekGrokUsageQuotaCached>;
+  museUsageQuota?: ReturnType<typeof peekMuseUsageQuotaCached>;
+  claudeUsageQuotaChecked?: boolean;
+  agyUsageQuotaChecked?: boolean;
+  grokUsageQuotaChecked?: boolean;
+  museUsageQuotaChecked?: boolean;
   presetModels?: Map<string, Promise<string[] | undefined>>;
 }
 
@@ -94,10 +102,10 @@ export async function buildSubSessionSyncPayload(
 ): Promise<Record<string, unknown> | null> {
   const sessionName = `deck_sub_${id}`;
   const record = getSession(sessionName);
+  const initialRuntimeEpoch = record?.runtimeEpoch ?? null;
+  const initialSessionInstanceId = record?.sessionInstanceId ?? null;
   const r = { ...record, ...overrides };
-  if (isIncognitoSessionName(sessionName) || isIncognitoSession(r)) {
-    return null;
-  }
+  const incognito = isIncognitoSessionName(sessionName) || isIncognitoSession(r);
   if (!r?.agentType) {
     logger.warn({ id, sessionName }, 'Skipping subsession.sync without agentType');
     return null;
@@ -150,36 +158,127 @@ export async function buildSubSessionSyncPayload(
           ? await readGrokRuntime()
           : {};
 
-  // Option B (best-effort, ≤1 fetch / 30min): proactive 5h+weekly quota for a
-  // claude-code-sdk sub-session. null → fall back to the rate_limit_event quota.
-  const usageQuota = isClaudeSdkSession(r.agentType)
-    ? await (cache ? (cache.claudeUsageQuota ??= getClaudeUsageQuota().catch(() => null)) : getClaudeUsageQuota().catch(() => null))
-    : null;
-  const agyUsageQuota = r.agentType === 'agy-sdk'
-    ? await (cache ? (cache.agyUsageQuota ??= fetchAgyUsageQuota().catch(() => null)) : fetchAgyUsageQuota().catch(() => null))
-    : null;
-  const grokUsageQuota = r.agentType === 'grok-sdk'
-    ? await (cache ? (cache.grokUsageQuota ??= getGrokUsageQuota().catch(() => null)) : getGrokUsageQuota().catch(() => null))
-    : null;
-  const museUsageQuota = r.agentType === 'muse-code-sdk'
-    ? await (cache ? (cache.museUsageQuota ??= getMuseUsageQuota().catch(() => null)) : getMuseUsageQuota().catch(() => null))
-    : null;
+  // Strictly cache-first non-blocking quota reads; refresh stale/missing entries
+  // asynchronously in the background without blocking subsession.sync builds.
+  let usageQuota: ReturnType<typeof peekClaudeUsageQuotaCached> = null;
+  if (isClaudeSdkSession(r.agentType)) {
+    if (cache) {
+      if (!cache.claudeUsageQuotaChecked) {
+        cache.claudeUsageQuotaChecked = true;
+        cache.claudeUsageQuota = peekClaudeUsageQuotaCached();
+        scheduleBackgroundQuotaRefresh('claude-usage-quota', () => getClaudeUsageQuota(), {
+          beforeSnapshot: serializeQuotaSnapshot(cache.claudeUsageQuota),
+          serializeResult: serializeQuotaSnapshot,
+        });
+      }
+      usageQuota = cache.claudeUsageQuota ?? null;
+    } else {
+      usageQuota = peekClaudeUsageQuotaCached();
+      scheduleBackgroundQuotaRefresh('claude-usage-quota', () => getClaudeUsageQuota(), {
+        beforeSnapshot: serializeQuotaSnapshot(usageQuota),
+        serializeResult: serializeQuotaSnapshot,
+      });
+    }
+  }
+
+  let agyUsageQuota: ReturnType<typeof peekAgyUsageQuotaCached> = null;
+  if (r.agentType === 'agy-sdk') {
+    if (cache) {
+      if (!cache.agyUsageQuotaChecked) {
+        cache.agyUsageQuotaChecked = true;
+        cache.agyUsageQuota = peekAgyUsageQuotaCached();
+        scheduleBackgroundQuotaRefresh('agy-usage-quota', () => fetchAgyUsageQuota(), {
+          beforeSnapshot: serializeQuotaSnapshot(cache.agyUsageQuota),
+          serializeResult: serializeQuotaSnapshot,
+        });
+      }
+      agyUsageQuota = cache.agyUsageQuota ?? null;
+    } else {
+      agyUsageQuota = peekAgyUsageQuotaCached();
+      scheduleBackgroundQuotaRefresh('agy-usage-quota', () => fetchAgyUsageQuota(), {
+        beforeSnapshot: serializeQuotaSnapshot(agyUsageQuota),
+        serializeResult: serializeQuotaSnapshot,
+      });
+    }
+  }
+
+  let grokUsageQuota: ReturnType<typeof peekGrokUsageQuotaCached> = null;
+  if (r.agentType === 'grok-sdk') {
+    if (cache) {
+      if (!cache.grokUsageQuotaChecked) {
+        cache.grokUsageQuotaChecked = true;
+        cache.grokUsageQuota = peekGrokUsageQuotaCached();
+        scheduleBackgroundQuotaRefresh('grok-usage-quota', () => getGrokUsageQuota(), {
+          beforeSnapshot: serializeQuotaSnapshot(cache.grokUsageQuota),
+          serializeResult: serializeQuotaSnapshot,
+        });
+      }
+      grokUsageQuota = cache.grokUsageQuota ?? null;
+    } else {
+      grokUsageQuota = peekGrokUsageQuotaCached();
+      scheduleBackgroundQuotaRefresh('grok-usage-quota', () => getGrokUsageQuota(), {
+        beforeSnapshot: serializeQuotaSnapshot(grokUsageQuota),
+        serializeResult: serializeQuotaSnapshot,
+      });
+    }
+  }
+
+  let museUsageQuota: ReturnType<typeof peekMuseUsageQuotaCached> = null;
+  if (r.agentType === 'muse-code-sdk') {
+    if (cache) {
+      if (!cache.museUsageQuotaChecked) {
+        cache.museUsageQuotaChecked = true;
+        cache.museUsageQuota = peekMuseUsageQuotaCached();
+        scheduleBackgroundQuotaRefresh('muse-usage-quota', () => getMuseUsageQuota(), {
+          beforeSnapshot: serializeQuotaSnapshot(cache.museUsageQuota),
+          serializeResult: serializeQuotaSnapshot,
+        });
+      }
+      museUsageQuota = cache.museUsageQuota ?? null;
+    } else {
+      museUsageQuota = peekMuseUsageQuotaCached();
+      scheduleBackgroundQuotaRefresh('muse-usage-quota', () => getMuseUsageQuota(), {
+        beforeSnapshot: serializeQuotaSnapshot(museUsageQuota),
+        serializeResult: serializeQuotaSnapshot,
+      });
+    }
+  }
   let transportQueue: TransportQueueSnapshotPayload | null = null;
   if (r.runtimeType === 'transport') {
     transportQueue = buildTransportQueueSnapshotPayload(sessionName, 'subsession_sync');
   }
 
-  // Execution clones inherit runtime CONFIG but NEVER runtime IDENTITY. Null out
-  // every identity field so stale identity never replicates to Postgres (and
-  // never survives a conflict upsert — see createSubSession's clone-aware CASE).
+  // Execution clones and incognito sessions inherit runtime CONFIG but NEVER
+  // persistent runtime IDENTITY. Null out every identity field so stale/private
+  // identity never replicates to Postgres (and never survives a conflict upsert).
   const cloneMetadata = r.executionCloneMetadata ?? null;
   const isClone = isExecutionClone(cloneMetadata);
+  const scrubIdentity = isClone || incognito;
   const identity = (field: (typeof CLONE_PAYLOAD_IDENTITY_FIELDS)[number]): string | null =>
-    isClone ? null : ((r[field] as string | undefined) ?? null);
+    scrubIdentity ? null : ((r[field] as string | undefined) ?? null);
+
+  if (record) {
+    const latest = getSession(sessionName);
+    if (!latest) {
+      logger.debug({ id, sessionName }, 'Skipping subsession.sync: session removed during async payload build');
+      return null;
+    }
+    if (
+      (latest.runtimeEpoch ?? null) !== initialRuntimeEpoch
+      || (latest.sessionInstanceId ?? null) !== initialSessionInstanceId
+    ) {
+      logger.debug(
+        { id, sessionName, initialRuntimeEpoch, latestRuntimeEpoch: latest.runtimeEpoch ?? null },
+        'Skipping subsession.sync: runtimeEpoch or sessionInstanceId rotated during async payload build',
+      );
+      return null;
+    }
+  }
 
   return {
     type: 'subsession.sync',
     id,
+    ...(incognito ? { incognito: true } : {}),
     sessionInstanceId: r.sessionInstanceId ?? null,
     runtimeEpoch: r.runtimeEpoch ?? null,
     state: r.state ?? null,
@@ -210,6 +309,9 @@ export async function buildSubSessionSyncPayload(
     contextRetryExhausted: r.contextRetryExhausted ?? null,
     contextSharedPolicyOverride: r.contextSharedPolicyOverride ?? null,
     transportConfig: r.transportConfig ?? null,
+    ...(typeof r.transportConfigVersion === 'number' && Number.isFinite(r.transportConfigVersion)
+      ? { transportConfigVersion: r.transportConfigVersion }
+      : {}),
     supervisionHeartbeat: getSupervisionHeartbeatProjectionForWire(sessionName) ?? null,
     qwenModel: r.qwenModel ?? null,
     qwenAuthType: r.qwenAuthType ?? null,
@@ -230,13 +332,22 @@ export async function buildSubSessionSyncPayload(
 }
 
 export async function sendSubSessionSync(
-  serverLink: Pick<ServerLink, 'send'>,
+  serverLink: Pick<ServerLink, 'send'> & Partial<Pick<ServerLink, 'supportsIncognitoSessions'>>,
   id: string,
   overrides?: Partial<SessionRecord>,
   options?: SubSessionSyncOptions,
 ): Promise<void> {
   const payload = await buildSubSessionSyncPayload(id, overrides, options);
   if (!payload) return;
+  if (
+    payload.incognito === true
+    && typeof serverLink.supportsIncognitoSessions === 'function'
+    && !serverLink.supportsIncognitoSessions()
+  ) {
+    // Fail-closed under server version skew: never send incognito sync to an
+    // older server that would treat it as a normal DB-backed sub-session.
+    return;
+  }
   serverLink.send(payload);
 }
 
@@ -254,6 +365,9 @@ export async function announceSubSession(
   id: string,
 ): Promise<SubSessionAnnounceOutcome> {
   if (!link || (link.isConnected && !link.isConnected())) return 'no_link';
+  const sessionName = `deck_sub_${id}`;
+  const rec = getSession(sessionName);
+  if (isIncognitoSessionName(sessionName) || isIncognitoSession(rec)) return 'failed';
   const payload = await buildSubSessionSyncPayload(id);
   if (!payload) return 'failed';
   try {

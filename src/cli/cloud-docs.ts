@@ -11,6 +11,7 @@ import {
   CLOUD_DOC_DOCBUILDER_MAX_TIMEOUT_MS,
   CLOUD_DOC_DOCBUILDER_OUTPUT_TYPES,
   CLOUD_DOC_EDIT_MODES,
+  CLOUD_DOC_INSPECT_QUERY_FIELDS,
   formatCloudDocCitation,
   getCloudDocExt,
   getCloudDocMeta,
@@ -22,7 +23,10 @@ import {
   type CloudDocCreateType,
   type CloudDocDocBuilderOutputType,
   type CloudDocEditMode,
+  type CloudDocInspectQueryField,
+  type CloudDocInspectRequest,
   type CloudDocItem,
+  type CloudDocOpItem,
   type CloudDocShareTargetKind,
 } from '../../shared/cloud-docs.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
@@ -35,7 +39,10 @@ import {
   cloudDocDocBuilderEditClient,
   cloudDocDownloadFileClient,
   cloudDocEditClient,
+  cloudDocInspectClient,
   cloudDocListClient,
+  cloudDocOpStatusClient,
+  cloudDocOpsClient,
   cloudDocReadClient,
   cloudDocReplaceFileClient,
   cloudDocShareClient,
@@ -516,7 +523,7 @@ export async function runCloudDocsCli(
     configureCmd(program.command('list').description('List own and shared Cloud Docs, folders, and recent documents')),
   );
   listCmd
-    .option('--folder <folderId>', 'Filter owned documents by parent folderId')
+    .option('--folder <folderId>', 'Filter own and shared items by parent folderId')
     .option('--folder-id <folderId>', 'Alias for --folder')
     .option('--search <query>', 'Case-insensitive filename or folder search filter')
     .option('--recent', 'Also include recent documents')
@@ -527,7 +534,7 @@ export async function runCloudDocsCli(
       const ctx = await acquireCreds(cmd);
       if (!ctx) return;
       const res = await cloudDocListClient(ctx.creds, {
-        ...(folderPair.value ? { folderId: folderPair.value } : {}),
+        ...(folderPair.value !== undefined ? { folderId: folderPair.value } : {}),
         ...(opts.search ? { search: opts.search } : {}),
         ...(opts.recent ? { includeRecent: true } : {}),
       });
@@ -1478,6 +1485,235 @@ export async function runCloudDocsCli(
       }
       succeed({ topic: guide.topic, text: guide.text }, guide.text, flags.json);
     });
+
+  // 13. inspect
+  const inspectCmd = addAuthAndFormatOptions(
+    configureCmd(program.command('inspect <docId>').description('Inspect OOXML structure, DOM elements, text, or schema validation via OfficeCLI')),
+  );
+  inspectCmd
+    .option('--mode <mode>', 'Inspect mode: summary|get|query|view_text|validate', 'summary')
+    .option('--path <domPath>', 'DOM path for --mode get')
+    .option('--depth <n>', 'Recursion depth (1..5) for --mode get')
+    .option('--selector <selector>', 'Element selector for --mode query')
+    .option('--find <text>', 'Literal substring filter for --mode query')
+    .option('--compact', 'Compact line format for --mode query')
+    .option('--fields <fields>', `Comma-separated fields for --mode query (${CLOUD_DOC_INSPECT_QUERY_FIELDS.join(', ')})`)
+    .option('--range <range>', 'Page/sheet/slide range for --mode view_text')
+    .action(async (docId: string, opts: {
+      mode?: string;
+      path?: string;
+      depth?: string;
+      selector?: string;
+      find?: string;
+      compact?: boolean;
+      fields?: string;
+      range?: string;
+    }, cmd: Command) => {
+      const flags = extractCommonFlags(cmd);
+      const mode = (opts.mode ?? 'summary').trim() as CloudDocInspectRequest['mode'];
+      let payloadReq: CloudDocInspectRequest;
+      if (mode === 'summary' || mode === 'validate') {
+        payloadReq = { mode };
+      } else if (mode === 'get') {
+        let depth: number | undefined;
+        if (opts.depth !== undefined) {
+          const parsedDepth = parsePositiveInt(opts.depth, '--depth', 5);
+          if (!parsedDepth.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, parsedDepth.message, { json: flags.json });
+          depth = parsedDepth.value;
+        }
+        payloadReq = {
+          mode: 'get',
+          ...(opts.path !== undefined ? { path: opts.path } : {}),
+          ...(depth !== undefined ? { depth } : {}),
+        };
+      } else if (mode === 'query') {
+        if (!opts.selector?.trim()) {
+          return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, '--selector is required for --mode query', { json: flags.json });
+        }
+        let fields: CloudDocInspectQueryField[] | undefined;
+        if (opts.fields !== undefined) {
+          const split = opts.fields.split(',').map((s) => s.trim()).filter(Boolean);
+          const invalid = split.find((f) => !(CLOUD_DOC_INSPECT_QUERY_FIELDS as readonly string[]).includes(f));
+          if (invalid) {
+            return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, `Unknown query field "${invalid}"`, { json: flags.json });
+          }
+          fields = split as CloudDocInspectQueryField[];
+        }
+        payloadReq = {
+          mode: 'query',
+          selector: opts.selector,
+          ...(opts.find !== undefined ? { find: opts.find } : {}),
+          ...(opts.compact ? { compact: true } : {}),
+          ...(fields ? { fields } : {}),
+        };
+      } else if (mode === 'view_text') {
+        payloadReq = {
+          mode: 'view_text',
+          ...(opts.range !== undefined ? { range: opts.range } : {}),
+        };
+      } else {
+        return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, `--mode must be one of summary, get, query, view_text, validate`, { json: flags.json });
+      }
+
+      const ctx = await acquireCreds(cmd);
+      if (!ctx) return;
+      const res = await cloudDocInspectClient(ctx.creds, { docId, ...payloadReq });
+      await finishClientResult(res, ctx.flags.json, (ok) => {
+        const citation = formatCloudDocCitation(ok.doc.name, ok.doc.id);
+        const body = typeof ok.data === 'string' ? ok.data : JSON.stringify(ok.data, null, 2);
+        const text = `${citation} [${ok.mode}, v${ok.doc.docVersion}]${ok.truncated ? ' (truncated)' : ''}\n${body}`;
+        succeed(withDocCitation(ok), text, ctx.flags.json);
+      });
+    });
+
+  // 14. ops
+  const opsCmd = addAuthAndFormatOptions(
+    configureCmd(program.command('ops <docId>').description('Apply atomic structured OOXML operations via OfficeCLI')),
+  );
+  opsCmd
+    .option('--ops-json <json>', 'Inline JSON array of ops (or request object { ops, ... })')
+    .option('--ops <json>', 'Compatibility alias for --ops-json')
+    .option('--ops-file <path>', 'Read JSON ops array or request object from a local file')
+    .option('--version <n>', 'Expected Cloud Doc version for optimistic concurrency control (CAS)')
+    .option('--expected-version <n>', 'Alias for --version')
+    .option('--mediation <mode>', 'Conflict mediation mode: safe | live_or_save (default: safe)')
+    .option('--idempotency-key <key>', 'Idempotency key (8..64 [A-Za-z0-9_.:-] chars)')
+    .option('--summary <text>', 'Short change summary')
+    .action(async (docId: string, opts: {
+      opsJson?: string;
+      ops?: string;
+      opsFile?: string;
+      version?: string;
+      expectedVersion?: string;
+      mediation?: string;
+      idempotencyKey?: string;
+      summary?: string;
+    }, cmd: Command) => {
+      const flags = extractCommonFlags(cmd);
+      if (opts.opsJson !== undefined && opts.ops !== undefined) {
+        return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Pass only one of --ops-json or --ops', { json: flags.json });
+      }
+      const inlineOps = opts.opsJson ?? opts.ops;
+      const opsText = await readTextOption(inlineOps, opts.opsFile, 'ops-json', cwd);
+      if (!opsText.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, opsText.message, { json: flags.json });
+      if (!opsText.value) {
+        return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Pass --ops-json <json>, --ops <json>, or --ops-file <path>', { json: flags.json });
+      }
+      const versionRes = readExpectedVersionOption(opts.version, opts.expectedVersion);
+      if (!versionRes.ok) return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, versionRes.message, { json: flags.json });
+
+      let parsedRaw: unknown;
+      try {
+        parsedRaw = JSON.parse(opsText.value);
+      } catch (err) {
+        return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, `Invalid ops JSON: ${err instanceof Error ? err.message : String(err)}`, { json: flags.json });
+      }
+
+      let opsList: CloudDocOpItem[];
+      let bodyVersion = versionRes.value;
+      let bodyMediation: unknown = opts.mediation?.trim() || undefined;
+      let bodyIdempotencyKey: unknown = opts.idempotencyKey?.trim() || undefined;
+      let bodySummary = opts.summary;
+      if (Array.isArray(parsedRaw)) {
+        opsList = parsedRaw as CloudDocOpItem[];
+      } else if (parsedRaw && typeof parsedRaw === 'object' && Array.isArray((parsedRaw as { ops?: unknown }).ops)) {
+        const envelope = parsedRaw as {
+          ops: CloudDocOpItem[];
+          expectedVersion?: number;
+          mediation?: unknown;
+          idempotencyKey?: unknown;
+          summary?: string;
+          validateAfter?: unknown;
+        };
+        if (envelope.validateAfter === false) {
+          return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'validateAfter=false is not permitted; post-edit validation is mandatory', { json: flags.json });
+        }
+        opsList = envelope.ops;
+        if (bodyVersion === undefined && envelope.expectedVersion !== undefined) {
+          bodyVersion = envelope.expectedVersion;
+        }
+        if (bodyMediation === undefined && envelope.mediation !== undefined) {
+          bodyMediation = envelope.mediation;
+        }
+        if (bodyIdempotencyKey === undefined && envelope.idempotencyKey !== undefined) {
+          bodyIdempotencyKey = envelope.idempotencyKey;
+        }
+        if (bodySummary === undefined && envelope.summary !== undefined) {
+          bodySummary = envelope.summary;
+        }
+      } else {
+        return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'ops JSON must be an array of operations or an object containing ops[]', { json: flags.json });
+      }
+
+      let validatedMediation: 'safe' | 'live_or_save' | undefined;
+      if (bodyMediation !== undefined) {
+        if (bodyMediation !== 'safe' && bodyMediation !== 'live_or_save') {
+          return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, '--mediation must be "safe" or "live_or_save"', { json: flags.json });
+        }
+        validatedMediation = bodyMediation;
+      }
+
+      let validatedIdempotencyKey: string | undefined;
+      if (bodyIdempotencyKey !== undefined) {
+        if (typeof bodyIdempotencyKey !== 'string' || !/^[A-Za-z0-9_.:-]{8,64}$/.test(bodyIdempotencyKey)) {
+          return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, '--idempotency-key must match ^[A-Za-z0-9_.:-]{8,64}$', { json: flags.json });
+        }
+        validatedIdempotencyKey = bodyIdempotencyKey;
+      }
+
+      const ctx = await acquireCreds(cmd);
+      if (!ctx) return;
+      const res = await cloudDocOpsClient(ctx.creds, {
+        docId,
+        ops: opsList,
+        ...(bodyVersion !== undefined ? { expectedVersion: bodyVersion } : {}),
+        ...(validatedMediation !== undefined ? { mediation: validatedMediation } : {}),
+        ...(validatedIdempotencyKey !== undefined ? { idempotencyKey: validatedIdempotencyKey } : {}),
+        ...(bodySummary !== undefined ? { summary: bodySummary } : {}),
+      });
+      await finishClientResult(res, ctx.flags.json, (ok) => {
+        if (ok.remoteStatus === 'outcome_unknown' || !('doc' in ok)) {
+          const opId = 'opId' in ok ? String(ok.opId) : '';
+          const unknownPayload = { ...ok, status: 'outcome_unknown' };
+          succeed(
+            unknownPayload,
+            `Live op outcome unknown (opId=${opId}); reconcile with: imcodes cloud-docs op-status ${docId} ${opId}`,
+            ctx.flags.json,
+          );
+          return;
+        }
+        const extra = ok.syncMode === 'phase1_batch' ? `${ok.opsApplied} ops applied` : `opId=${ok.opId}`;
+        succeed(withDocCitation(ok), `${formatDocSummary(ok.doc, 'Applied ops')} (${extra})`, ctx.flags.json);
+      });
+    });
+
+  const opStatusCmd = addAuthAndFormatOptions(
+    configureCmd(
+      program
+        .command('op-status <docId> <opId>')
+        .description('Check status of a Phase 2 live op or fallback op by opId'),
+    ),
+  );
+  opStatusCmd.action(async (docId: string, opId: string, _opts: Record<string, unknown>, cmd: Command) => {
+    if (!isCloudDocRecordId(docId)) {
+      return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Invalid Cloud Doc ID', { json: extractCommonFlags(cmd).json });
+    }
+    if (!opId.trim()) {
+      return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'opId is required', { json: extractCommonFlags(cmd).json });
+    }
+    const ctx = await acquireCreds(cmd);
+    if (!ctx) return;
+    const res = await cloudDocOpStatusClient(ctx.creds, { docId, opId: opId.trim() });
+    await finishClientResult(res, ctx.flags.json, (ok) => {
+      const effectiveStatus = ok.remoteStatus ?? ok.status;
+      const payload = { ...ok, status: effectiveStatus };
+      succeed(
+        payload,
+        `opId=${ok.opId} docId=${ok.docId} status=${effectiveStatus} expectedVersion=${ok.expectedVersion}${ok.appliedVersion !== undefined ? ` appliedVersion=${ok.appliedVersion}` : ''}`,
+        ctx.flags.json,
+      );
+    });
+  });
 
   const effectiveArgv = argv.length > 0 ? argv : ['--help'];
   try {

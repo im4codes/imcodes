@@ -39,7 +39,7 @@ import {
   type MemoryProjectResolutionStatus,
 } from '@shared/memory-project-options.js';
 import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey, type MemoryFeatureFlag } from '@shared/feature-flags.js';
-import { AUTHORED_CONTEXT_SCOPES, canPromoteMemoryScope, MEMORY_SCOPES, type AuthoredContextScope, type MemoryScope } from '@shared/memory-scope.js';
+import { canPromoteMemoryScope, MEMORY_SCOPES, type MemoryScope } from '@shared/memory-scope.js';
 import { OBSERVATION_CLASSES, type ObservationClass } from '@shared/memory-observation.js';
 import {
   DEFAULT_MEMORY_RECALL_MIN_SCORE,
@@ -68,42 +68,12 @@ import {
 } from '@shared/shared-context-runtime-config.js';
 import {
   ApiError,
-  activateSharedDocumentVersion,
-  getEnterpriseSharedMemory,
   getPersonalCloudMemory,
-  createSharedDocument,
-  createSharedDocumentBinding,
-  createSharedDocumentVersion,
-  createSharedWorkspace,
-  createTeam,
-  deleteEnterpriseSharedMemory,
   deletePersonalCloudMemory,
-  createTeamInvite,
-  enrollSharedProject,
-  getSharedProjectPolicy,
-  getTeam,
-  joinTeamByToken,
-  listSharedDocumentBindings,
-  listSharedDocuments,
-  listSharedProjects,
-  listSharedWorkspaces,
-  listTeams,
-  markSharedProjectPendingRemoval,
   patchSharedContextMemorySettings,
-  removeSharedProject,
-  removeTeamMember,
   fetchSharedContextRuntimeConfig,
-  type SharedDocument,
-  type SharedDocumentBinding,
-  type SharedProject,
-  type SharedProjectPolicy,
   type SharedContextRuntimeConfigView,
-  type SharedWorkspace,
-  type TeamDetail,
-  type TeamSummary,
-  updateSharedProjectPolicy,
   updateSharedContextRuntimeConfig,
-  updateTeamMemberRole,
 } from '../api.js';
 import {
   RuntimeModelPresetSelector,
@@ -154,8 +124,8 @@ const DT = {
     warn: '#fbbf24',
     error: '#f87171',
   },
-  radius: { sm: 6, md: 10, lg: 14, xl: 18, pill: 999 },
-  space: { xs: 4, sm: 8, md: 12, lg: 16, xl: 20, xxl: 24 },
+  radius: { sm: 5, md: 8, lg: 10, xl: 12, pill: 999 },
+  space: { xs: 4, sm: 6, md: 10, lg: 12, xl: 14, xxl: 18 },
   shadow: {
     sm: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 10px 24px rgba(0,0,0,0.24)',
     md: 'inset 0 1px 0 rgba(255,255,255,0.04), 0 18px 36px rgba(0,0,0,0.34)',
@@ -168,38 +138,41 @@ const shellStyle = {
   flexDirection: 'column',
   flex: '1 1 auto',
   minHeight: 0,
-  gap: SC_IS_MOBILE ? DT.space.md : DT.space.lg,
-  padding: SC_IS_MOBILE ? DT.space.sm : DT.space.lg,
+  gap: SC_IS_MOBILE ? 8 : 10,
+  padding: SC_IS_MOBILE ? 8 : 12,
   color: DT.text.primary,
   overflowY: 'auto',
   overflowX: 'hidden',
   WebkitOverflowScrolling: 'touch',
   background: `repeating-linear-gradient(90deg, transparent 0 24px, rgba(125,211,252,0.024) 24px 25px), repeating-linear-gradient(0deg, transparent 0 24px, rgba(129,140,248,0.018) 24px 25px), radial-gradient(circle at 18% 0%, rgba(34,211,238,0.16), transparent 38%), radial-gradient(circle at 88% 12%, rgba(168,85,247,0.12), transparent 34%), linear-gradient(180deg, #08111d 0%, #090e19 100%)`,
-  fontSize: SC_IS_MOBILE ? 12 : 13,
-  lineHeight: 1.5,
+  fontSize: SC_IS_MOBILE ? 12 : 12.5,
+  lineHeight: 1.45,
   position: 'relative',
   isolation: 'isolate',
 } as const;
 
 const sectionStyle = {
-  border: `1px solid ${DT.border.subtle}`,
-  borderRadius: SC_IS_MOBILE ? DT.radius.md : DT.radius.xl,
-  padding: SC_IS_MOBILE ? `${DT.space.md}px ${DT.space.md}px` : `${DT.space.lg}px ${DT.space.xl}px`,
+  border: '1px solid rgba(56,189,248,0.16)',
+  borderRadius: 10,
+  padding: SC_IS_MOBILE ? '10px' : '12px 14px',
   display: 'flex',
   flexDirection: 'column',
-  gap: DT.space.md,
-  background: `linear-gradient(180deg, rgba(15,23,42,0.90), rgba(8,13,22,0.86))`,
+  gap: 8,
+  background: 'linear-gradient(180deg, rgba(13,21,36,0.92), rgba(8,13,22,0.92))',
   boxShadow: DT.shadow.sm,
   backdropFilter: 'blur(18px)',
+  flexShrink: 0,
 } as const;
 
 const heroStyle = {
   ...sectionStyle,
-  gap: DT.space.md,
-  background: `linear-gradient(135deg, rgba(34,211,238,0.14) 0%, rgba(15,23,42,0.92) 46%, rgba(76,29,149,0.18) 100%)`,
+  gap: 8,
+  padding: SC_IS_MOBILE ? '10px' : '10px 14px',
+  background: 'linear-gradient(135deg, rgba(34,211,238,0.14) 0%, rgba(15,23,42,0.92) 46%, rgba(76,29,149,0.18) 100%)',
   border: `1px solid ${DT.border.strong}`,
   boxShadow: DT.shadow.accent,
   overflow: 'hidden',
+  flexShrink: 0,
 } as const;
 
 const rowStyle = {
@@ -215,24 +188,19 @@ const inputStyle = {
   background: 'linear-gradient(180deg, rgba(8,13,22,0.88), rgba(15,23,42,0.76))',
   color: DT.text.primary,
   border: `1px solid ${DT.border.default}`,
-  borderRadius: DT.radius.md,
-  padding: SC_IS_MOBILE ? '10px 12px' : '8px 12px',
-  fontSize: SC_IS_MOBILE ? 14 : 13,
+  borderRadius: 7,
+  padding: SC_IS_MOBILE ? '7px 10px' : '5px 9px',
+  fontSize: 12.5,
   transition: 'border-color 0.15s, box-shadow 0.15s, background 0.15s',
   outline: 'none',
   boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 0 0 1px rgba(8,13,22,0.28)',
 } as const;
 
 // Compact style for numeric inputs like a recall threshold or scoring weight.
-// The generic `inputStyle` uses `flex: 1 1 180px` which stretches to fill the
-// whole section card — a single "0.4" was rendering in an input 600+px wide,
-// which looks broken on both desktop and mobile. `maxWidth` keeps the field
-// proportional to the content while `alignSelf` prevents the flex parent from
-// re-expanding it.
 const numberInputStyle = {
   ...inputStyle,
   flex: '0 0 auto',
-  width: SC_IS_MOBILE ? 120 : 110,
+  width: SC_IS_MOBILE ? 96 : 84,
   maxWidth: '100%',
   alignSelf: 'flex-start' as const,
   textAlign: 'right' as const,
@@ -240,14 +208,14 @@ const numberInputStyle = {
 } as const;
 
 const buttonStyle = {
-  background: 'linear-gradient(135deg, rgba(8,145,178,0.95), rgba(37,99,235,0.94) 58%, rgba(124,58,237,0.9))',
+  background: 'linear-gradient(135deg, rgba(14,165,233,0.92), rgba(37,99,235,0.92))',
   color: '#ffffff',
-  border: '1px solid rgba(125,211,252,0.32)',
-  borderRadius: DT.radius.md,
-  padding: SC_IS_MOBILE ? '10px 16px' : '8px 14px',
+  border: '1px solid rgba(103,232,249,0.38)',
+  borderRadius: 7,
+  padding: SC_IS_MOBILE ? '7px 12px' : '5px 11px',
   cursor: 'pointer',
-  fontSize: SC_IS_MOBILE ? 14 : 13,
-  fontWeight: 700,
+  fontSize: 12,
+  fontWeight: 600,
   transition: 'background 0.15s, transform 0.1s, border-color 0.15s, box-shadow 0.15s',
   boxShadow: '0 0 18px rgba(34,211,238,0.12), inset 0 1px 0 rgba(255,255,255,0.12)',
   ...(SC_IS_MOBILE ? { width: '100%' } : {}),
@@ -258,6 +226,9 @@ const subtleButtonStyle = {
   background: 'linear-gradient(180deg, rgba(15,23,42,0.72), rgba(8,13,22,0.80))',
   color: DT.text.primary,
   border: `1px solid ${DT.border.subtle}`,
+  padding: SC_IS_MOBILE ? '7px 12px' : '5px 10px',
+  fontSize: 12,
+  borderRadius: 7,
   boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04), 0 0 12px rgba(34,211,238,0.06)',
 } as const;
 
@@ -265,10 +236,10 @@ const tabStyle = {
   background: 'rgba(15,23,42,0.34)',
   color: DT.text.secondary,
   border: '1px solid rgba(125,211,252,0.10)',
-  padding: SC_IS_MOBILE ? '10px 12px' : '8px 14px',
-  fontSize: SC_IS_MOBILE ? 12 : 13,
+  padding: SC_IS_MOBILE ? '7px 10px' : '5px 12px',
+  fontSize: 12,
   fontWeight: 500,
-  borderRadius: DT.radius.md,
+  borderRadius: 6,
   cursor: 'pointer',
   transition: 'background 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s, transform 0.12s',
   display: 'inline-flex',
@@ -277,7 +248,7 @@ const tabStyle = {
   whiteSpace: SC_IS_MOBILE ? 'normal' : 'nowrap',
   textAlign: 'center',
   lineHeight: 1.2,
-  minHeight: SC_IS_MOBILE ? 40 : undefined,
+  minHeight: SC_IS_MOBILE ? 34 : undefined,
   minWidth: 0,
   width: SC_IS_MOBILE ? '100%' : undefined,
   flexShrink: 0,
@@ -295,11 +266,11 @@ const tabActiveStyle = {
 const tabBarStyle = {
   display: SC_IS_MOBILE ? 'grid' : 'flex',
   gridTemplateColumns: SC_IS_MOBILE ? 'repeat(2, minmax(0, 1fr))' : undefined,
-  gap: SC_IS_MOBILE ? 6 : DT.space.xs,
+  gap: 4,
   flexWrap: SC_IS_MOBILE ? undefined : 'wrap' as const,
   alignItems: 'stretch',
-  padding: SC_IS_MOBILE ? 6 : DT.space.xs,
-  borderRadius: DT.radius.md,
+  padding: 3,
+  borderRadius: 8,
   background: 'linear-gradient(180deg, rgba(8,13,22,0.88), rgba(15,23,42,0.72))',
   border: `1px solid ${DT.border.subtle}`,
   width: '100%',
@@ -307,50 +278,34 @@ const tabBarStyle = {
   overflow: 'visible',
   boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 0 18px rgba(34,211,238,0.08)',
   backdropFilter: 'blur(16px)',
+  flexShrink: 0,
 } as const;
 
 const tabBadgeStyle = {
   display: 'inline-flex',
   alignItems: 'center',
   justifyContent: 'center',
-  marginLeft: DT.space.sm,
-  padding: '2px 7px',
+  marginLeft: 4,
+  padding: '1px 6px',
   borderRadius: DT.radius.pill,
-  fontSize: 11,
+  fontSize: 10,
   fontWeight: 600,
   background: 'rgba(34,211,238,0.16)',
   color: DT.text.accent,
-  minWidth: 20,
+  minWidth: 16,
 } as const;
 
 const pillStyle = {
   display: 'inline-flex',
   alignItems: 'center',
   gap: DT.space.xs,
-  padding: '3px 10px',
+  padding: '2px 8px',
   borderRadius: DT.radius.pill,
   background: 'linear-gradient(180deg, rgba(8,13,22,0.86), rgba(15,23,42,0.74))',
   border: `1px solid ${DT.border.subtle}`,
   color: DT.text.secondary,
-  fontSize: 12,
+  fontSize: 11.5,
   fontWeight: 500,
-} as const;
-
-const checkboxRowStyle = {
-  ...rowStyle,
-  alignItems: 'flex-start',
-} as const;
-
-const policyOptionStyle = {
-  flex: SC_IS_MOBILE ? '1 1 100%' : '1 1 260px',
-  minWidth: SC_IS_MOBILE ? 0 : 240,
-  padding: DT.space.md,
-  borderRadius: DT.radius.md,
-  border: `1px solid ${DT.border.subtle}`,
-  background: 'linear-gradient(180deg, rgba(8,13,22,0.82), rgba(15,23,42,0.72))',
-  display: 'flex',
-  flexDirection: 'column',
-  gap: DT.space.xs,
 } as const;
 
 const fieldLabelStyle = {
@@ -366,13 +321,13 @@ const fieldLabelStyle = {
 
 const statGridStyle = {
   display: 'grid',
-  gridTemplateColumns: SC_IS_MOBILE ? 'repeat(2, 1fr)' : 'repeat(auto-fit, minmax(160px, 1fr))',
+  gridTemplateColumns: SC_IS_MOBILE ? 'repeat(2, 1fr)' : 'repeat(auto-fit, minmax(120px, 1fr))',
   gap: SC_IS_MOBILE ? DT.space.xs : DT.space.sm,
 } as const;
 
 const statCardStyle = {
   borderRadius: DT.radius.md,
-  padding: SC_IS_MOBILE ? `${DT.space.sm}px ${DT.space.md}px` : `${DT.space.md}px ${DT.space.lg}px`,
+  padding: SC_IS_MOBILE ? '6px 8px' : '6px 10px',
   border: `1px solid ${DT.border.subtle}`,
   background: 'linear-gradient(180deg, rgba(8,13,22,0.82), rgba(15,23,42,0.76))',
   display: 'flex',
@@ -403,10 +358,6 @@ const resourceCardStyle = {
 
 const memorySectionStyle = {
   ...sectionStyle,
-  gap: SC_IS_MOBILE ? DT.space.md : DT.space.lg,
-  background: 'linear-gradient(180deg, rgba(22,32,51,0.96), rgba(17,24,39,0.98))',
-  border: '1px solid rgba(96,165,250,0.18)',
-  boxShadow: '0 14px 34px rgba(0,0,0,0.24)',
 } as const;
 
 const memoryFormPanelStyle = {
@@ -428,7 +379,14 @@ const memorySoftPanelStyle = {
 
 const memoryToolbarStyle = {
   display: 'grid',
-  gridTemplateColumns: SC_IS_MOBILE ? '1fr' : 'minmax(160px, 0.6fr) minmax(260px, 1.4fr) auto',
+  gridTemplateColumns: SC_IS_MOBILE ? '1fr' : 'repeat(auto-fit, minmax(180px, 1fr))',
+  gap: DT.space.sm,
+  alignItems: 'stretch',
+} as const;
+
+const memoryQueryToolbarStyle = {
+  display: 'flex',
+  flexWrap: 'wrap' as const,
   gap: DT.space.sm,
   alignItems: 'stretch',
 } as const;
@@ -466,14 +424,15 @@ const memoryRecordListStyle = {
 function memoryRecordCardStyle(isArchived = false) {
   return {
     ...resourceCardStyle,
-    gap: SC_IS_MOBILE ? DT.space.sm : DT.space.md,
-    padding: SC_IS_MOBILE ? DT.space.md : DT.space.lg,
+    gap: 6,
+    padding: SC_IS_MOBILE ? '8px 10px' : '10px 12px',
+    borderRadius: 8,
     borderLeft: isArchived
       ? '3px solid rgba(251,191,36,0.36)'
-      : '3px solid rgba(96,165,250,0.38)',
+      : '3px solid rgba(56,189,248,0.40)',
     background: isArchived
       ? 'linear-gradient(180deg, rgba(30,41,59,0.72), rgba(15,23,42,0.86))'
-      : 'linear-gradient(180deg, rgba(22,32,51,0.98), rgba(15,23,42,0.98))',
+      : 'linear-gradient(180deg, rgba(15,23,42,0.95), rgba(8,13,22,0.92))',
     opacity: isArchived ? 0.76 : 1,
   };
 }
@@ -535,12 +494,12 @@ const memoryContentCollapsedStyle = {
   maxHeight: '4.8em',
   overflowY: 'hidden',
   overflowX: 'hidden',
-  padding: SC_IS_MOBILE ? `${DT.space.sm}px ${DT.space.md}px` : `${DT.space.md}px ${DT.space.lg}px`,
-  borderRadius: DT.radius.md,
+  padding: '6px 10px',
+  borderRadius: DT.radius.sm,
   border: `1px solid ${DT.border.subtle}`,
   background: DT.bg.input,
-  lineHeight: 1.6,
-  fontSize: SC_IS_MOBILE ? 12 : 13,
+  lineHeight: 1.5,
+  fontSize: SC_IS_MOBILE ? 11.5 : 12,
   color: DT.text.primary,
   position: 'relative',
   wordBreak: 'break-word',
@@ -554,13 +513,6 @@ const memoryContentExpandedStyle = {
   overflowY: 'visible',
   maskImage: 'none',
   WebkitMaskImage: 'none',
-} as const;
-
-const splitSectionStyle = {
-  display: 'grid',
-  gridTemplateColumns: SC_IS_MOBILE ? '1fr' : 'repeat(auto-fit, minmax(320px, 1fr))',
-  gap: DT.space.md,
-  alignItems: 'start',
 } as const;
 
 const cardGridStyle = {
@@ -638,11 +590,11 @@ const processingGridStyle = {
 const processingCardStyle = {
   border: `1px solid ${DT.border.subtle}`,
   borderRadius: SC_IS_MOBILE ? DT.radius.md : DT.radius.lg,
-  padding: SC_IS_MOBILE ? DT.space.md : DT.space.lg,
+  padding: SC_IS_MOBILE ? '10px 12px' : '12px 14px',
   background: DT.bg.surface,
   display: 'flex',
   flexDirection: 'column',
-  gap: DT.space.md,
+  gap: 8,
 } as const;
 
 const backendChipRowStyle = {
@@ -667,20 +619,13 @@ function processingChipStyle(active: boolean) {
       };
 }
 
-const defaultPolicyState: SharedProjectPolicy = {
-  enrollmentId: '',
-  enterpriseId: '',
-  allowDegradedProviderSupport: true,
-  allowLocalFallback: false,
-  requireFullProviderSupport: false,
-};
-
 const PROCESSING_MODEL_OPTIONS_BY_BACKEND: Record<SharedContextRuntimeBackend, readonly string[]> = {
   'claude-code-sdk': CLAUDE_CODE_MODEL_IDS,
   'codex-sdk': Array.from(new Set([DEFAULT_MEMORY_PRIMARY_CONTEXT_MODEL, ...CODEX_MODEL_IDS])),
   'agy-sdk': AGY_FALLBACK_MODEL_IDS,
   'opencode-sdk': OPENCODE_FALLBACK_MODEL_IDS,
   openclaw: [],
+  'server-proxy': [],
 };
 
 function resolveProcessingModelForBackend(
@@ -761,11 +706,8 @@ const deleteButtonStyle = {
   border: `1px solid rgba(239,68,68,0.3)`,
 } as const;
 
-type KindOption = SharedDocument['kind'];
-type ManagementTab = 'enterprise' | 'members' | 'projects' | 'knowledge' | 'processing' | 'memory' | 'mcp' | 'skills';
-type MemoryTopTab = 'personal' | 'enterprise-memory';
+type ManagementTab = 'memory' | 'processing' | 'mcp' | 'skills';
 type MemoryPersonalSubTab = 'unprocessed' | 'processed' | 'cloud';
-type MemoryEnterpriseSubTab = 'shared-memory' | 'authored-context';
 type MemoryToolTab = 'status' | 'preferences' | 'skills' | 'md-ingest' | 'observations';
 type MemoryObservationClassFilter = '' | ObservationClass;
 type MemoryResponseStatus = 'idle' | 'loading' | 'ready' | 'unavailable' | 'timeout' | 'error';
@@ -830,13 +772,19 @@ interface TabDef {
   label: string;
 }
 
-type SharedScopeValue = AuthoredContextScope;
-
 function InfoCard(props: { title: string; children: ComponentChildren }) {
   return (
-    <div style={{ ...sectionStyle, background: DT.bg.surface }}>
-      <strong style={{ fontSize: 14, fontWeight: 600, color: DT.text.primary }}>{props.title}</strong>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: DT.space.xs, color: DT.text.secondary, fontSize: 12, lineHeight: 1.5 }}>
+    <div style={{
+      ...sectionStyle,
+      padding: '8px 12px',
+      borderRadius: 8,
+      borderLeft: '2px solid rgba(34,211,238,0.45)',
+      background: 'rgba(12,20,34,0.72)',
+      gap: 3,
+      flexShrink: 0,
+    }}>
+      <strong style={{ fontSize: 12.5, fontWeight: 600, color: DT.text.primary }}>{props.title}</strong>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, color: DT.text.secondary, fontSize: 11.5, lineHeight: 1.45 }}>
         {props.children}
       </div>
     </div>
@@ -845,9 +793,19 @@ function InfoCard(props: { title: string; children: ComponentChildren }) {
 
 function LabeledValue({ label, value }: { label: string; value: string }) {
   return (
-    <div style={{ display: 'flex', justifyContent: 'space-between', gap: DT.space.md, flexWrap: 'wrap', alignItems: 'baseline' }}>
-      <span style={{ color: DT.text.muted }}>{label}</span>
-      <code style={{ color: DT.text.primary, fontSize: 12, fontFamily: 'ui-monospace, Menlo, monospace' }}>{value}</code>
+    <div style={{ display: 'flex', justifyContent: 'space-between', gap: DT.space.sm, flexWrap: 'wrap', alignItems: 'baseline', minWidth: 0 }}>
+      <span style={{ color: DT.text.muted, flexShrink: 0 }}>{label}</span>
+      <code style={{
+        color: DT.text.primary,
+        fontSize: 12,
+        fontFamily: 'ui-monospace, Menlo, monospace',
+        minWidth: 0,
+        maxWidth: '100%',
+        overflowWrap: 'anywhere',
+        wordBreak: 'break-word',
+      }}>
+        {value}
+      </code>
     </div>
   );
 }
@@ -875,9 +833,9 @@ function SectionHeading({ title, description, action }: { title: string; descrip
 }
 
 function IOSToggle({ checked, disabled }: { checked: boolean; disabled?: boolean }) {
-  const trackW = 44;
-  const trackH = 24;
-  const knobSize = 20;
+  const trackW = 34;
+  const trackH = 19;
+  const knobSize = 15;
   const knobOffset = checked ? trackW - knobSize - 2 : 2;
   return (
     <div
@@ -888,8 +846,8 @@ function IOSToggle({ checked, disabled }: { checked: boolean; disabled?: boolean
         width: trackW,
         height: trackH,
         borderRadius: trackH / 2,
-        background: checked ? '#34c759' : 'rgba(120,120,128,0.32)',
-        transition: 'background 0.25s ease',
+        background: checked ? 'linear-gradient(135deg, #06b6d4, #10b981)' : 'rgba(100,116,139,0.32)',
+        transition: 'background 0.2s ease',
         flexShrink: 0,
         opacity: disabled ? 0.5 : 1,
         cursor: disabled ? 'not-allowed' : 'pointer',
@@ -905,7 +863,7 @@ function IOSToggle({ checked, disabled }: { checked: boolean; disabled?: boolean
           borderRadius: '50%',
           background: '#ffffff',
           boxShadow: '0 1px 3px rgba(0,0,0,0.3), 0 1px 1px rgba(0,0,0,0.15)',
-          transition: 'left 0.25s ease',
+          transition: 'left 0.2s ease',
         }}
       />
     </div>
@@ -1092,14 +1050,6 @@ const adminFormRowStyle = {
   alignItems: 'center',
   padding: SC_IS_MOBILE ? 0 : `${DT.space.xs}px 0`,
 } as const;
-
-function formatMemberIdentity(member: TeamDetail['members'][number]): string {
-  const displayName = member.display_name?.trim();
-  if (displayName) return displayName;
-  const username = member.username?.trim();
-  if (username) return `@${username}`;
-  return member.user_id.length > 16 ? `${member.user_id.slice(0, 8)}…${member.user_id.slice(-4)}` : member.user_id;
-}
 
 const EMPTY_MEMORY_VIEW: ContextMemoryView = {
   stats: {
@@ -1311,12 +1261,11 @@ function mergeMemoryProjectOption(
   target.set(id, { ...merged, id });
 }
 
-export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId, serverId, ws, onEnterpriseChange, memoryProjectCandidates = [], activeProjectDir }: Props) {
+export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandidates = [], activeProjectDir }: Props) {
   const { t } = useTranslation();
-  const onEnterpriseChangeRef = useRef(onEnterpriseChange);
-  onEnterpriseChangeRef.current = onEnterpriseChange;
   const personalMemoryRequestIdRef = useRef<string | null>(null);
   const memoryViewGenerationRef = useRef(0);
+  const processingConfigGenerationRef = useRef(0);
   const personalMemoryStatusTimerRef = useRef<TimeoutHandle | null>(null);
   const memoryFeaturesStatusTimerRef = useRef<TimeoutHandle | null>(null);
   const mcpStatusTimerRef = useRef<TimeoutHandle | null>(null);
@@ -1343,42 +1292,12 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
     mcpStatus: null,
   });
 
-  const [teams, setTeams] = useState<TeamSummary[]>([]);
-  const [enterpriseId, setEnterpriseId] = useState(initialEnterpriseId ?? '');
-  const [team, setTeam] = useState<TeamDetail | null>(null);
-  const [workspaces, setWorkspaces] = useState<SharedWorkspace[]>([]);
-  const [projects, setProjects] = useState<SharedProject[]>([]);
-  const [documents, setDocuments] = useState<SharedDocument[]>([]);
-  const [bindings, setBindings] = useState<SharedDocumentBinding[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [policyLoading, setPolicyLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** One failed load per section, so an unrelated request neither hides nor shows another's failure. */
   const [loadErrors, setLoadErrors] = useState<Partial<Record<PanelLoadSection, unknown>>>({});
-  /** Ids of the enterprises the account belongs to; null until the list has loaded (a ref: reading it must not re-run the memory load). */
-  const knownTeamIdsRef = useRef<ReadonlySet<string> | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ManagementTab>('enterprise');
-
-  const [newEnterpriseName, setNewEnterpriseName] = useState('');
-  const [inviteEmail, setInviteEmail] = useState('');
-  const [lastInviteToken, setLastInviteToken] = useState<string | null>(null);
-  const [joinToken, setJoinToken] = useState('');
-  const [workspaceName, setWorkspaceName] = useState('');
-  const [canonicalRepoId, setCanonicalRepoId] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [scope, setScope] = useState<SharedScopeValue>('project_shared');
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState('');
-  const [selectedEnrollmentId, setSelectedEnrollmentId] = useState('');
-  const [policy, setPolicy] = useState<SharedProjectPolicy>(defaultPolicyState);
-  const [documentKind, setDocumentKind] = useState<KindOption>('coding_standard');
-  const [documentTitle, setDocumentTitle] = useState('');
-  const [selectedDocumentId, setSelectedDocumentId] = useState('');
-  const [selectedVersionId, setSelectedVersionId] = useState('');
-  const [documentContent, setDocumentContent] = useState('');
-  const [bindingMode, setBindingMode] = useState<'required' | 'advisory'>('required');
-  const [bindingLanguage, setBindingLanguage] = useState('');
-  const [bindingPathPattern, setBindingPathPattern] = useState('');
+  const [activeTab, setActiveTab] = useState<ManagementTab>('memory');
+  const [skillsRefreshSignal, setSkillsRefreshSignal] = useState(0);
   const [processingLoading, setProcessingLoading] = useState(false);
   const [processingSaving, setProcessingSaving] = useState(false);
   const [processingSnapshot, setProcessingSnapshot] = useState<SharedContextRuntimeConfigSnapshot | null>(null);
@@ -1441,12 +1360,9 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
   const [localPersonalMemory, setLocalPersonalMemory] = useState<ContextMemoryView>(EMPTY_MEMORY_VIEW);
   const [localPersonalMemoryStatus, setLocalPersonalMemoryStatus] = useState<MemoryResponseStatus>('idle');
   const [cloudPersonalMemory, setCloudPersonalMemory] = useState<ContextMemoryView>(EMPTY_MEMORY_VIEW);
-  const [sharedMemory, setSharedMemory] = useState<ContextMemoryView>(EMPTY_MEMORY_VIEW);
   const [expandedMemoryRecordIds, setExpandedMemoryRecordIds] = useState<Set<string>>(new Set());
-  const [memoryTopTab, setMemoryTopTab] = useState<MemoryTopTab>('personal');
   const [memoryToolTab, setMemoryToolTab] = useState<MemoryToolTab>('status');
   const [memoryPersonalSubTab, setMemoryPersonalSubTab] = useState<MemoryPersonalSubTab>('processed');
-  const [memoryEnterpriseSubTab, setMemoryEnterpriseSubTab] = useState<MemoryEnterpriseSubTab>('shared-memory');
   const [showArchived, setShowArchived] = useState(false);
   const [deletingMemoryIds, setDeletingMemoryIds] = useState<Set<string>>(new Set());
   const [memoryFeatureRecords, setMemoryFeatureRecords] = useState<MemoryFeatureAdminRecord[]>([]);
@@ -1836,34 +1752,6 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
     );
   }, [deletingMemoryIds, editingMemoryId, editingMemoryText, expandedMemoryRecordIds, t, showArchived]);
 
-  const selectedDocument = useMemo(
-    () => documents.find((entry) => entry.id === selectedDocumentId) ?? null,
-    [documents, selectedDocumentId],
-  );
-  const selectedProject = useMemo(
-    () => projects.find((entry) => entry.id === selectedEnrollmentId) ?? null,
-    [projects, selectedEnrollmentId],
-  );
-  const workspaceNameById = useMemo(
-    () => new Map(workspaces.map((workspace) => [workspace.id, workspace.name])),
-    [workspaces],
-  );
-  const scopePresentation = useMemo<Record<SharedScopeValue, { label: string; description: string }>>(() => ({
-    project_shared: {
-      label: t('sharedContext.management.scopeProjectLabel'),
-      description: t('sharedContext.management.scopeProjectDescription'),
-    },
-    workspace_shared: {
-      label: t('sharedContext.management.scopeWorkspaceLabel'),
-      description: t('sharedContext.management.scopeWorkspaceDescription'),
-    },
-    org_shared: {
-      label: t('sharedContext.management.scopeEnterpriseLabel'),
-      description: t('sharedContext.management.scopeEnterpriseDescription'),
-    },
-  }), [t]);
-  const currentScopePresentation = scopePresentation[scope];
-
   const panelLoadErrorLines = useMemo(() => (
     (Object.entries(loadErrors) as Array<[PanelLoadSection, unknown]>)
       .filter(([section]) => PANEL_LOAD_SECTION_TABS[section].includes(activeTab))
@@ -1882,31 +1770,17 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
   ), [activeTab, loadErrors, t]);
 
   const tabs = useMemo<TabDef[]>(() => [
-    { id: 'enterprise', label: t('sharedContext.management.tabs.enterprise') },
-    { id: 'members', label: t('sharedContext.management.tabs.members') },
-    { id: 'projects', label: t('sharedContext.management.tabs.projects') },
-    { id: 'knowledge', label: t('sharedContext.management.tabs.knowledge') },
-    { id: 'processing', label: t('sharedContext.management.tabs.processing') },
     { id: 'memory', label: t('sharedContext.management.tabs.memory') },
+    { id: 'processing', label: t('sharedContext.management.tabs.processing') },
     { id: 'mcp', label: t('sharedContext.management.tabs.mcp') },
     { id: 'skills', label: t('sharedContext.management.tabs.skills') },
   ], [t]);
 
-  const memoryTopTabs = useMemo(() => [
-    { id: 'personal' as const, label: t('sharedContext.management.memoryTabPersonal'), count: localPersonalMemoryStatus === 'ready' || cloudPersonalMemory.stats.totalRecords > 0
-      ? (localPersonalMemoryStatus === 'ready' ? localPersonalMemory.stats.totalRecords + (localPersonalMemory.pendingRecords?.length ?? 0) : 0) + cloudPersonalMemory.stats.totalRecords
-      : undefined },
-    { id: 'enterprise-memory' as const, label: t('sharedContext.management.memoryTabEnterprise'), count: sharedMemory.stats.totalRecords },
-  ], [t, localPersonalMemory, localPersonalMemoryStatus, cloudPersonalMemory, sharedMemory]);
   const memoryPersonalSubTabs = useMemo(() => [
     { id: 'unprocessed' as const, label: t('sharedContext.management.memoryTabLocalPending'), count: localPersonalMemoryStatus === 'ready' ? localPersonalMemory.pendingRecords?.length ?? 0 : undefined },
     { id: 'processed' as const, label: t('sharedContext.management.memoryTabLocalProcessed'), count: localPersonalMemoryStatus === 'ready' ? localPersonalMemory.stats.totalRecords : undefined },
     { id: 'cloud' as const, label: t('sharedContext.management.memoryTabCloud'), count: cloudPersonalMemory.stats.totalRecords },
   ], [t, localPersonalMemory, localPersonalMemoryStatus, cloudPersonalMemory]);
-  const memoryEnterpriseSubTabs = useMemo(() => [
-    { id: 'shared-memory' as const, label: t('sharedContext.management.memoryTabSharedMemory'), count: sharedMemory.stats.totalRecords },
-    { id: 'authored-context' as const, label: t('sharedContext.management.memoryTabAuthoredContext') },
-  ], [t, sharedMemory]);
 
   const memoryProjectOptions = useMemo<MemoryProjectOption[]>(() => {
     const options = new Map<string, MemoryProjectOption>();
@@ -1928,19 +1802,6 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
       });
     }
 
-    for (const project of projects) {
-      if (project.status !== 'active') continue;
-      const canonicalRepoId = project.canonicalRepoId.trim();
-      if (!canonicalRepoId) continue;
-      mergeMemoryProjectOption(options, {
-        id: canonicalRepoId,
-        displayName: project.displayName?.trim() || canonicalRepoId,
-        canonicalRepoId,
-        source: 'enterprise_enrollment',
-        status: 'canonical_only',
-      });
-    }
-
     for (const option of Object.values(memoryIndexedProjects)) {
       mergeMemoryProjectOption(options, option);
     }
@@ -1954,7 +1815,7 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
       if (b.projectDir === activeProjectDir) return 1;
       return (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0) || a.displayName.localeCompare(b.displayName);
     });
-  }, [activeProjectDir, memoryIndexedProjects, memoryProjectCandidates, projects, resolvedMemoryProjects]);
+  }, [activeProjectDir, memoryIndexedProjects, memoryProjectCandidates, resolvedMemoryProjects]);
 
   const selectedMemoryProject = useMemo(
     () => memoryProjectOptions.find((option) => option.id === selectedMemoryProjectId) ?? null,
@@ -2081,109 +1942,6 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
       return next;
     });
   }, []);
-  const refreshEnterpriseData = useCallback(async (nextEnterpriseId = enterpriseId) => {
-    if (!nextEnterpriseId) {
-      setTeam(null);
-      setWorkspaces([]);
-      setProjects([]);
-      setDocuments([]);
-      setBindings([]);
-      setSelectedWorkspaceId('');
-      setSelectedEnrollmentId('');
-      setSelectedDocumentId('');
-      setSelectedVersionId('');
-      setPolicy(defaultPolicyState);
-      return;
-    }
-    setLoading(true);
-    clearLoadError(PANEL_LOAD_SECTIONS.ENTERPRISE);
-    try {
-      const [teamDetail, nextWorkspaces, nextProjects, nextDocuments, nextBindings] = await Promise.all([
-        getTeam(nextEnterpriseId),
-        listSharedWorkspaces(nextEnterpriseId),
-        listSharedProjects(nextEnterpriseId),
-        listSharedDocuments(nextEnterpriseId),
-        listSharedDocumentBindings(nextEnterpriseId),
-      ]);
-      setTeam(teamDetail);
-      setWorkspaces(nextWorkspaces);
-      setProjects(nextProjects);
-      setDocuments(nextDocuments);
-      setBindings(nextBindings);
-      setSelectedWorkspaceId((prev) => (
-        prev && nextWorkspaces.some((workspace) => workspace.id === prev)
-          ? prev
-          : (nextWorkspaces[0]?.id ?? '')
-      ));
-      setSelectedEnrollmentId((prev) => (
-        prev && nextProjects.some((project) => project.id === prev)
-          ? prev
-          : (nextProjects[0]?.id ?? '')
-      ));
-      setSelectedDocumentId((prev) => (
-        prev && nextDocuments.some((document) => document.id === prev)
-          ? prev
-          : (nextDocuments[0]?.id ?? '')
-      ));
-    } catch (err) {
-      reportLoadError(PANEL_LOAD_SECTIONS.ENTERPRISE, err);
-    } finally {
-      setLoading(false);
-    }
-  }, [clearLoadError, enterpriseId, reportLoadError]);
-
-  useEffect(() => {
-    void listTeams()
-      .then((nextTeams) => {
-        setTeams(nextTeams);
-        knownTeamIdsRef.current = new Set(nextTeams.map((candidate) => candidate.id));
-        clearLoadError(PANEL_LOAD_SECTIONS.TEAMS);
-        // A remembered enterprise (pinned panel props) the account has since left or that
-        // was deleted only answers 404: fall back to one the account really belongs to.
-        if ((!enterpriseId || !nextTeams.some((candidate) => candidate.id === enterpriseId)) && nextTeams[0]) {
-          setEnterpriseId(nextTeams[0].id);
-        } else if (enterpriseId && !nextTeams.some((candidate) => candidate.id === enterpriseId)) {
-          setEnterpriseId('');
-        }
-      })
-      .catch((err) => reportLoadError(PANEL_LOAD_SECTIONS.TEAMS, err));
-  }, []);
-
-  useEffect(() => {
-    if (!enterpriseId) return;
-    onEnterpriseChangeRef.current?.(enterpriseId);
-    void refreshEnterpriseData(enterpriseId);
-  }, [enterpriseId]);
-
-  useEffect(() => {
-    const versions = selectedDocument?.versions ?? [];
-    if (versions.length === 0) {
-      setSelectedVersionId('');
-      return;
-    }
-    setSelectedVersionId((prev) => (
-      prev && versions.some((version) => version.id === prev)
-        ? prev
-        : versions[0].id
-    ));
-  }, [selectedDocument]);
-
-  useEffect(() => {
-    if (!selectedEnrollmentId) {
-      setPolicy(defaultPolicyState);
-      return;
-    }
-    setPolicyLoading(true);
-    clearLoadError(PANEL_LOAD_SECTIONS.POLICY);
-    void getSharedProjectPolicy(selectedEnrollmentId)
-      .then((nextPolicy) => setPolicy(nextPolicy))
-      .catch((err) => {
-        setPolicy(defaultPolicyState);
-        reportLoadError(PANEL_LOAD_SECTIONS.POLICY, err);
-      })
-      .finally(() => setPolicyLoading(false));
-  }, [selectedEnrollmentId]);
-
   const handleAction = useCallback(async (label: string, fn: () => Promise<void>) => {
     setError(null);
     setNotice(null);
@@ -2290,9 +2048,11 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
   }, [applyProcessingSnapshot]);
 
   const reloadProcessingConfig = useCallback(async (options?: { preserveDirtyModelDraft?: boolean }) => {
+    const generation = ++processingConfigGenerationRef.current;
     if (!serverId) {
       loadedProcessingServerIdRef.current = undefined;
       clearLoadError(PANEL_LOAD_SECTIONS.RUNTIME_CONFIG);
+      setProcessingLoading(false);
       setProcessingSnapshot(null);
       setProcessingModelSelectionMode('auto');
       setProcessingPrimaryBackend(DEFAULT_PRIMARY_CONTEXT_BACKEND);
@@ -2314,6 +2074,7 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
     }
     try {
       const view = await fetchSharedContextRuntimeConfig(serverId);
+      if (processingConfigGenerationRef.current !== generation) return;
       const shouldPreserveDraft = options?.preserveDirtyModelDraft === true
         && loadedProcessingServerIdRef.current === serverId
         && isProcessingModelDraftDirtyRef.current;
@@ -2324,11 +2085,14 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
         applyProcessingSnapshot(view);
       }
     } catch (err) {
+      if (processingConfigGenerationRef.current !== generation) return;
       // 404 here is the server not being the account's own (or being unknown): the
       // processing defaults stay on screen and the line below says why.
       reportLoadError(PANEL_LOAD_SECTIONS.RUNTIME_CONFIG, err);
     } finally {
-      setProcessingLoading(false);
+      if (processingConfigGenerationRef.current === generation) {
+        setProcessingLoading(false);
+      }
     }
   }, [applyMemorySettingsSnapshot, applyProcessingSnapshot, clearLoadError, reportLoadError, serverId]);
 
@@ -2394,11 +2158,7 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
         setLocalPersonalMemoryStatus('unavailable');
       }
 
-      // The cloud and enterprise views are independent requests: one answering 404 (a server
-      // older than this page, or an enterprise the account is no longer in) must not blank
-      // the other, nor the local memory above, nor surface as a bare "API 404: not_found".
       clearLoadError(PANEL_LOAD_SECTIONS.CLOUD_MEMORY);
-      clearLoadError(PANEL_LOAD_SECTIONS.ENTERPRISE_MEMORY);
       try {
         const cloudView = normalizeMemoryView(await getPersonalCloudMemory(queryInput));
         if (memoryViewGenerationRef.current !== generation) return;
@@ -2408,36 +2168,13 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
         if (memoryViewGenerationRef.current !== generation) return;
         reportLoadError(PANEL_LOAD_SECTIONS.CLOUD_MEMORY, err);
       }
-
-      // Skip an enterprise the account's own team list says it does not belong to: that request
-      // can only answer 404 (same-shape not-found, by design).
-      const enterpriseKnown = !knownTeamIdsRef.current || knownTeamIdsRef.current.has(enterpriseId);
-      if (enterpriseId && enterpriseKnown) {
-        try {
-          const enterpriseView = normalizeMemoryView(await getEnterpriseSharedMemory(enterpriseId, {
-            ...(browseCanonicalRepoId ? { canonicalRepoId: browseCanonicalRepoId } : {}),
-            projectionClass: memoryProjectionClass || undefined,
-            query: memoryQuery.trim() || undefined,
-            limit: 25,
-          }));
-          if (memoryViewGenerationRef.current !== generation) return;
-          rememberMemoryProjectIndex(enterpriseView.projects ?? []);
-          setSharedMemory(enterpriseView);
-        } catch (err) {
-          if (memoryViewGenerationRef.current !== generation) return;
-          reportLoadError(PANEL_LOAD_SECTIONS.ENTERPRISE_MEMORY, err);
-        }
-      } else {
-        if (memoryViewGenerationRef.current !== generation) return;
-        setSharedMemory(EMPTY_MEMORY_VIEW);
-      }
     } catch (err) {
       // Only the local query setup can throw out here (sending on a dead socket).
       if (memoryViewGenerationRef.current === generation) setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (memoryViewGenerationRef.current === generation) setMemoryLoading(false);
     }
-  }, [browseCanonicalRepoId, clearLoadError, enterpriseId, memoryProjectionClass, memoryQuery, rememberMemoryProjectIndex, reportLoadError, showArchived, ws]);
+  }, [browseCanonicalRepoId, clearLoadError, memoryProjectionClass, memoryQuery, rememberMemoryProjectIndex, reportLoadError, showArchived, ws]);
 
   const loadMemoryAdminViews = useCallback(() => {
     if (!ws) {
@@ -2889,18 +2626,6 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
     }
   }, [confirmMemoryDelete, finishMemoryDelete, loadMemoryViews]);
 
-  const handleEnterpriseMemoryDelete = useCallback(async (id: string) => {
-    if (!enterpriseId || !confirmMemoryDelete(id)) return;
-    try {
-      await deleteEnterpriseSharedMemory(enterpriseId, id);
-      await loadMemoryViews();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      finishMemoryDelete(id);
-    }
-  }, [confirmMemoryDelete, enterpriseId, finishMemoryDelete, loadMemoryViews]);
-
   const getProcessingPresetValue = useCallback((
     backend: SharedContextRuntimeBackend,
     model: string,
@@ -3270,64 +2995,63 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
     </div>
   );
 
+  const refreshActiveTab = useCallback(() => {
+    if (activeTab === 'memory') {
+      void loadMemoryViews();
+      loadMemoryAdminViews();
+      if (serverId) void reloadProcessingConfig({ preserveDirtyModelDraft: true });
+      return;
+    }
+    if (activeTab === 'processing') {
+      void reloadProcessingConfig();
+      return;
+    }
+    if (activeTab === 'mcp') {
+      loadMemoryAdminViews();
+      loadMcpStatus();
+      return;
+    }
+    if (activeTab === 'skills') {
+      setSkillsRefreshSignal((current) => current + 1);
+    }
+  }, [activeTab, loadMcpStatus, loadMemoryAdminViews, loadMemoryViews, reloadProcessingConfig, serverId]);
+
   return (
     <div className="shared-context-shell-tech" style={shellStyle}>
       <div className="shared-context-hero-tech" style={heroStyle}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: DT.space.md, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: DT.space.xs, flex: '1 1 auto', minWidth: SC_IS_MOBILE ? 0 : 240 }}>
-            <strong style={{ fontSize: SC_IS_MOBILE ? 16 : 20, fontWeight: 700, letterSpacing: 0, color: DT.text.primary }}>
-              {t('sharedContext.management.title')}
-            </strong>
-            <span style={{ ...helperTextStyle, fontSize: 13 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: DT.space.md, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 auto', minWidth: SC_IS_MOBILE ? 0 : 200 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: SC_IS_MOBILE ? 14 : 16, fontWeight: 700, letterSpacing: 0, color: DT.text.primary }}>
+                {t('sharedContext.management.title')}
+              </strong>
+              <span
+                style={{
+                  ...pillStyle,
+                  padding: '2px 8px',
+                  fontSize: 11,
+                  cursor: 'default',
+                }}
+                title={serverId ? t('sharedContext.management.statCloudSyncedRuntimeSettings') : t('sharedContext.management.statSelectServerToSync')}
+              >
+                <span style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: serverId ? DT.text.success : DT.text.muted,
+                  boxShadow: serverId ? `0 0 6px ${DT.text.success}` : 'none',
+                  flexShrink: 0,
+                }} />
+                {formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}
+              </span>
+            </div>
+            <span style={{ ...helperTextStyle, fontSize: 11.5 }}>
               {t('sharedContext.management.heroDescription')}
             </span>
           </div>
-          <button style={subtleButtonStyle} onClick={() => void refreshEnterpriseData()}>
+          <button style={subtleButtonStyle} onClick={refreshActiveTab}>
             {t('sharedContext.refresh')}
           </button>
-        </div>
-        <div style={rowStyle}>
-          <select value={enterpriseId} onChange={(e) => setEnterpriseId((e.currentTarget as HTMLSelectElement).value)} style={inputStyle}>
-            <option value="">{t('sharedContext.management.selectEnterprise')}</option>
-            {teams.map((entry) => (
-              <option key={entry.id} value={entry.id}>{entry.name} ({entry.role})</option>
-            ))}
-          </select>
-          <input
-            value={newEnterpriseName}
-            onInput={(e) => setNewEnterpriseName((e.currentTarget as HTMLInputElement).value)}
-            placeholder={t('sharedContext.management.enterpriseNamePlaceholder')}
-            style={inputStyle}
-          />
-          <button
-            style={buttonStyle}
-            onClick={() => void handleAction(t('sharedContext.notice.enterpriseCreated'), async () => {
-              const created = await createTeam(newEnterpriseName.trim());
-              const nextTeams = await listTeams();
-              setTeams(nextTeams);
-              setEnterpriseId(created.id);
-              setNewEnterpriseName('');
-            })}
-          >
-            {t('sharedContext.management.createEnterprise')}
-          </button>
-        </div>
-        <div style={statGridStyle}>
-          <StatCard
-            label={t('sharedContext.management.statEnterprise')}
-            value={team?.name ?? t('sharedContext.management.noneValue')}
-            detail={team
-              ? t('sharedContext.management.statRole', { role: t(`sharedContext.roles.${team.myRole}`) })
-              : t('sharedContext.management.statChooseOrCreateEnterprise')}
-          />
-          <StatCard label={t('sharedContext.management.statMembers')} value={team?.members?.length ?? 0} />
-          <StatCard label={t('sharedContext.management.statProjects')} value={projects.length} />
-          <StatCard label={t('sharedContext.management.statKnowledgeDocs')} value={documents.length} />
-          <StatCard
-            label={t('sharedContext.management.statServer')}
-            value={formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}
-            detail={serverId ? t('sharedContext.management.statCloudSyncedRuntimeSettings') : t('sharedContext.management.statSelectServerToSync')}
-          />
         </div>
       </div>
 
@@ -3350,512 +3074,15 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
           </button>
         ))}
       </div>
-      {loading && <div style={helperTextStyle}>{t('sharedContext.loading')}</div>}
       {error && <div style={{ color: '#fca5a5' }}>{error}</div>}
       {panelLoadErrorLines.map((line) => <div key={line.section} data-load-error={line.section} style={{ color: '#fca5a5' }}>{line.text}</div>)}
       {notice && <div style={{ color: '#86efac' }}>{notice}</div>}
-
-      {activeTab === 'enterprise' && (
-        <div style={splitSectionStyle}>
-          <div style={sectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.invites')}
-              description={t('sharedContext.management.inviteDescription')}
-            />
-            <InfoCard title={t('sharedContext.management.inviteFlowTitle')}>
-              <div>{t('sharedContext.management.inviteFlowLine1')}</div>
-              <div>{t('sharedContext.management.inviteFlowLine2')}</div>
-            </InfoCard>
-            <div style={rowStyle}>
-              <input
-                value={inviteEmail}
-                onInput={(e) => setInviteEmail((e.currentTarget as HTMLInputElement).value)}
-                placeholder={t('sharedContext.management.inviteEmailPlaceholder')}
-                style={inputStyle}
-              />
-              <button
-                style={buttonStyle}
-                disabled={!enterpriseId}
-                onClick={() => void handleAction(t('sharedContext.notice.inviteCreated'), async () => {
-                  const created = await createTeamInvite(enterpriseId, 'member', inviteEmail.trim() || undefined);
-                  setLastInviteToken(created.token);
-                })}
-              >
-                {t('sharedContext.management.createInvite')}
-              </button>
-            </div>
-            {lastInviteToken && (
-              <div style={{ ...resourceCardStyle, gap: 6 }}>
-                <span style={{ color: '#94a3b8', fontSize: 12 }}>{t('sharedContext.management.inviteToken')}</span>
-                <code style={{ color: '#e2e8f0', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{lastInviteToken}</code>
-              </div>
-            )}
-            <div style={rowStyle}>
-              <input
-                value={joinToken}
-                onInput={(e) => setJoinToken((e.currentTarget as HTMLInputElement).value)}
-                placeholder={t('sharedContext.management.joinTokenPlaceholder')}
-                style={inputStyle}
-              />
-              <button
-                style={subtleButtonStyle}
-                onClick={() => void handleAction(t('sharedContext.notice.joinedEnterprise'), async () => {
-                  const joined = await joinTeamByToken(joinToken.trim());
-                  setJoinToken('');
-                  const nextTeams = await listTeams();
-                  setTeams(nextTeams);
-                  setEnterpriseId(joined.teamId);
-                })}
-              >
-                {t('sharedContext.management.joinEnterprise')}
-              </button>
-            </div>
-          </div>
-
-          <div style={sectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.workspaces')}
-              description={t('sharedContext.management.workspaceDescription')}
-            />
-            <div style={rowStyle}>
-              <input
-                value={workspaceName}
-                onInput={(e) => setWorkspaceName((e.currentTarget as HTMLInputElement).value)}
-                placeholder={t('sharedContext.management.workspaceNamePlaceholder')}
-                style={inputStyle}
-              />
-              <button
-                style={buttonStyle}
-                disabled={!enterpriseId}
-                onClick={() => void handleAction(t('sharedContext.notice.workspaceCreated'), async () => {
-                  await createSharedWorkspace(enterpriseId, workspaceName.trim());
-                  setWorkspaceName('');
-                  await refreshEnterpriseData();
-                })}
-              >
-                {t('sharedContext.management.createWorkspace')}
-              </button>
-            </div>
-            {workspaces.length > 0 ? (
-              <div style={cardGridStyle}>
-                {workspaces.map((workspace) => (
-                  <div key={workspace.id} style={resourceCardStyle}>
-                    <strong>{workspace.name}</strong>
-                    <div style={metaGridStyle}>
-                      <MetaCard label={t('sharedContext.management.workspaceId')} value={<code>{workspace.id}</code>} />
-                      <MetaCard label={t('sharedContext.management.projects')} value={projects.filter((project) => project.workspaceId === workspace.id).length} />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : <div style={helperTextStyle}>{t('sharedContext.empty')}</div>}
-          </div>
-        </div>
-      )}
-
-      {activeTab === 'members' && (
-        <div style={sectionStyle}>
-          <SectionHeading
-            title={t('sharedContext.management.members')}
-            description={t('sharedContext.management.memberRolesDescription')}
-            action={<span style={pillStyle}>{t('sharedContext.management.activeCount', { count: team?.members?.length ?? 0 })}</span>}
-          />
-          {team?.members?.length ? (
-            <div style={resourceListStyle}>
-              {team.members.map((member) => (
-                <div key={member.user_id} style={resourceCardStyle}>
-                  <div style={{ ...rowStyle, justifyContent: 'space-between' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      <strong>{formatMemberIdentity(member)}</strong>
-                      <span style={helperTextStyle}>{member.username ? `@${member.username}` : member.user_id}</span>
-                    </div>
-                    <div style={metaGridStyle}>
-                      <MetaCard label={t('sharedContext.management.role')} value={t(`sharedContext.roles.${member.role}`)} />
-                      <MetaCard label={t('sharedContext.management.joined')} value={new Date(member.joined_at).toLocaleString()} />
-                    </div>
-                    {member.role !== 'owner' && (
-                      <div style={rowStyle}>
-                        <button
-                          style={subtleButtonStyle}
-                          onClick={() => void handleAction(t('sharedContext.notice.memberUpdated'), async () => {
-                            await updateTeamMemberRole(enterpriseId, member.user_id, member.role === 'admin' ? 'member' : 'admin');
-                            await refreshEnterpriseData();
-                          })}
-                        >
-                          {member.role === 'admin' ? t('sharedContext.management.demoteMember') : t('sharedContext.management.promoteAdmin')}
-                        </button>
-                        <button
-                          style={subtleButtonStyle}
-                          onClick={() => void handleAction(t('sharedContext.notice.memberRemoved'), async () => {
-                            await removeTeamMember(enterpriseId, member.user_id);
-                            await refreshEnterpriseData();
-                          })}
-                        >
-                          {t('sharedContext.management.removeMember')}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : <div style={helperTextStyle}>{t('sharedContext.empty')}</div>}
-        </div>
-      )}
-
-      {activeTab === 'projects' && (
-        <>
-          <InfoCard title={t('sharedContext.management.projectRelationshipTitle')}>
-            <div>{t('sharedContext.management.projectRelationshipLine1')}</div>
-            <div>{t('sharedContext.management.projectRelationshipLine2')}</div>
-            <div>{t('sharedContext.management.projectRelationshipLine3')}</div>
-            <div>{t('sharedContext.management.projectRelationshipLine4')}</div>
-          </InfoCard>
-
-          <div style={splitSectionStyle}>
-            <InfoCard title={t('sharedContext.management.belongsToTitle')}>
-              <div><strong>{t('sharedContext.management.belongsToEnterprise')}</strong> {team?.name ?? t('sharedContext.management.notSelected')}</div>
-              <div><strong>{t('sharedContext.management.belongsToWorkspace')}</strong> {t('sharedContext.management.belongsToWorkspaceValue')}</div>
-              <div><strong>{t('sharedContext.management.belongsToProject')}</strong> {t('sharedContext.management.belongsToProjectValue')}</div>
-            </InfoCard>
-
-            <InfoCard title={t('sharedContext.management.sharesWithTitle')}>
-              <div><strong>{t('sharedContext.management.scopeProjectLabel')}</strong>: {t('sharedContext.management.sharesWithProjectValue')}</div>
-              <div><strong>{t('sharedContext.management.scopeWorkspaceLabel')}</strong>: {t('sharedContext.management.sharesWithWorkspaceValue')}</div>
-              <div><strong>{t('sharedContext.management.scopeEnterpriseLabel')}</strong>: {t('sharedContext.management.sharesWithEnterpriseValue')}</div>
-            </InfoCard>
-          </div>
-
-          <div style={splitSectionStyle}>
-            <div style={sectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.projects')}
-              description={t('sharedContext.management.enrollDescription')}
-              action={selectedProject ? (
-                <span style={pillStyle}>
-                  {selectedProject.displayName ?? selectedProject.canonicalRepoId} · {selectedProject.status}
-                </span>
-              ) : undefined}
-            />
-            <InfoCard title={t('sharedContext.management.chooseSharingLevelTitle')}>
-              <div><strong>{t('sharedContext.management.scopeProjectLabel')}</strong>: {t('sharedContext.management.chooseSharingLevelProject')}</div>
-              <div><strong>{t('sharedContext.management.scopeWorkspaceLabel')}</strong>: {t('sharedContext.management.chooseSharingLevelWorkspace')}</div>
-              <div><strong>{t('sharedContext.management.scopeEnterpriseLabel')}</strong>: {t('sharedContext.management.chooseSharingLevelEnterprise')}</div>
-            </InfoCard>
-            <div style={rowStyle}>
-              <input value={canonicalRepoId} onInput={(e) => setCanonicalRepoId((e.currentTarget as HTMLInputElement).value)} placeholder={t('sharedContext.management.canonicalRepoId')} style={inputStyle} />
-              <input value={displayName} onInput={(e) => setDisplayName((e.currentTarget as HTMLInputElement).value)} placeholder={t('sharedContext.management.displayName')} style={inputStyle} />
-              <select value={scope} onChange={(e) => setScope((e.currentTarget as HTMLSelectElement).value as SharedScopeValue)} style={inputStyle}>
-                {AUTHORED_CONTEXT_SCOPES.map((scopeValue) => (
-                  <option key={scopeValue} value={scopeValue}>{scopePresentation[scopeValue].label}</option>
-                ))}
-              </select>
-              <select value={selectedWorkspaceId} onChange={(e) => setSelectedWorkspaceId((e.currentTarget as HTMLSelectElement).value)} style={inputStyle}>
-                <option value="">{t('sharedContext.management.noWorkspace')}</option>
-                {workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
-              </select>
-              <button
-                style={buttonStyle}
-                disabled={!enterpriseId || !canonicalRepoId.trim()}
-                onClick={() => void handleAction(t('sharedContext.notice.projectEnrolled'), async () => {
-                  await enrollSharedProject(enterpriseId, {
-                    canonicalRepoId: canonicalRepoId.trim(),
-                    displayName: displayName.trim() || undefined,
-                    workspaceId: selectedWorkspaceId || undefined,
-                    scope,
-                  });
-                  setCanonicalRepoId('');
-                  setDisplayName('');
-                  await refreshEnterpriseData();
-                })}
-              >
-                {t('sharedContext.management.enrollProject')}
-              </button>
-            </div>
-            <div style={{ ...resourceCardStyle, gap: 6 }}>
-              <strong>{currentScopePresentation.label}</strong>
-              <span style={helperTextStyle}>{currentScopePresentation.description}</span>
-              <span style={helperTextStyle}>
-                {selectedWorkspaceId
-                  ? t('sharedContext.management.scopeSourceWithWorkspace', {
-                      workspace: workspaceNameById.get(selectedWorkspaceId) ?? selectedWorkspaceId,
-                      enterprise: team?.name ?? t('sharedContext.management.selectedEnterprise'),
-                    })
-                  : t('sharedContext.management.scopeSourceWithoutWorkspace', {
-                      enterprise: team?.name ?? t('sharedContext.management.selectedEnterprise'),
-                    })}
-              </span>
-            </div>
-            <div style={resourceListStyle}>
-              {projects.map((project) => (
-                <div key={project.id} style={resourceCardStyle}>
-                  <div style={{ ...rowStyle, justifyContent: 'space-between' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      <strong>{project.displayName ?? project.canonicalRepoId}</strong>
-                      <span style={helperTextStyle}>
-                        {scopePresentation[project.scope as SharedScopeValue].label}
-                      </span>
-                      <div style={metaGridStyle}>
-                        <MetaCard label={t('sharedContext.management.workspaceLabel')} value={project.workspaceId ? (workspaceNameById.get(project.workspaceId) ?? project.workspaceId) : t('sharedContext.management.noWorkspaceAssigned')} />
-                        <MetaCard label={t('sharedContext.management.statusLabel')} value={project.status} />
-                        <MetaCard label={t('sharedContext.management.scopeLabel')} value={scopePresentation[project.scope as SharedScopeValue].label} />
-                        <MetaCard label={t('sharedContext.management.meaningLabel')} value={scopePresentation[project.scope as SharedScopeValue].description} />
-                      </div>
-                    </div>
-                    <div style={rowStyle}>
-                      <button
-                        style={subtleButtonStyle}
-                        onClick={() => {
-                          setSelectedEnrollmentId(project.id);
-                          setActiveTab('projects');
-                        }}
-                      >
-                        {t('sharedContext.management.editPolicy')}
-                      </button>
-                      <button
-                        style={subtleButtonStyle}
-                        onClick={() => void handleAction(t('sharedContext.notice.projectPendingRemoval'), async () => {
-                          await markSharedProjectPendingRemoval(project.id);
-                          await refreshEnterpriseData();
-                        })}
-                      >
-                        {t('sharedContext.management.pendingRemoval')}
-                      </button>
-                      <button
-                        style={subtleButtonStyle}
-                        onClick={() => void handleAction(t('sharedContext.notice.projectRemoved'), async () => {
-                          await removeSharedProject(project.id);
-                          await refreshEnterpriseData();
-                        })}
-                      >
-                        {t('sharedContext.management.removeProject')}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-            </div>
-
-            <div style={sectionStyle}>
-              <SectionHeading
-                title={t('sharedContext.management.policyTitle')}
-                description={t('sharedContext.management.policyDescription')}
-                action={policyLoading ? <span style={pillStyle}>{t('sharedContext.management.policyLoading')}</span> : undefined}
-              />
-              <InfoCard title={t('sharedContext.management.policyExplainTitle')}>
-                <div>{t('sharedContext.management.policyExplainLine1')}</div>
-                <div>{t('sharedContext.management.policyExplainLine2')}</div>
-              </InfoCard>
-              <div style={rowStyle}>
-                <select value={selectedEnrollmentId} onChange={(e) => setSelectedEnrollmentId((e.currentTarget as HTMLSelectElement).value)} style={inputStyle}>
-                  <option value="">{t('sharedContext.management.selectProject')}</option>
-                  {projects.map((project) => <option key={project.id} value={project.id}>{project.displayName ?? project.canonicalRepoId}</option>)}
-                </select>
-              </div>
-              <div style={checkboxRowStyle}>
-                <label style={policyOptionStyle}>
-                  <span>
-                    <input type="checkbox" checked={policy.allowDegradedProviderSupport} onChange={(e) => setPolicy((prev) => ({ ...prev, allowDegradedProviderSupport: (e.currentTarget as HTMLInputElement).checked }))} />
-                    {' '}
-                    {t('sharedContext.management.allowDegraded')}
-                  </span>
-                  <span style={{ color: '#94a3b8', fontSize: 13 }}>{t('sharedContext.management.allowDegradedHelp')}</span>
-                </label>
-                <label style={policyOptionStyle}>
-                  <span>
-                    <input type="checkbox" checked={policy.allowLocalFallback} onChange={(e) => setPolicy((prev) => ({ ...prev, allowLocalFallback: (e.currentTarget as HTMLInputElement).checked }))} />
-                    {' '}
-                    {t('sharedContext.management.allowLocalFallback')}
-                  </span>
-                  <span style={{ color: '#94a3b8', fontSize: 13 }}>{t('sharedContext.management.allowLocalFallbackHelp')}</span>
-                </label>
-                <label style={policyOptionStyle}>
-                  <span>
-                    <input type="checkbox" checked={policy.requireFullProviderSupport} onChange={(e) => setPolicy((prev) => ({ ...prev, requireFullProviderSupport: (e.currentTarget as HTMLInputElement).checked }))} />
-                    {' '}
-                    {t('sharedContext.management.requireFullSupport')}
-                  </span>
-                  <span style={{ color: '#94a3b8', fontSize: 13 }}>{t('sharedContext.management.requireFullSupportHelp')}</span>
-                </label>
-              </div>
-              <button
-                style={buttonStyle}
-                disabled={!selectedEnrollmentId}
-                onClick={() => void handleAction(t('sharedContext.notice.policySaved'), async () => {
-                  await updateSharedProjectPolicy(selectedEnrollmentId, {
-                    allowDegradedProviderSupport: policy.allowDegradedProviderSupport,
-                    allowLocalFallback: policy.allowLocalFallback,
-                    requireFullProviderSupport: policy.requireFullProviderSupport,
-                  });
-                  await refreshEnterpriseData();
-                })}
-              >
-                {t('sharedContext.management.savePolicy')}
-              </button>
-            </div>
-          </div>
-        </>
-      )}
-
-      {activeTab === 'knowledge' && (
-        <div style={splitSectionStyle}>
-          <div style={sectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.documents')}
-              description={t('sharedContext.management.knowledgeDescription')}
-            />
-            <div style={rowStyle}>
-              <select value={documentKind} onChange={(e) => setDocumentKind((e.currentTarget as HTMLSelectElement).value as KindOption)} style={inputStyle}>
-                <option value="coding_standard">{t('sharedContext.management.documentKind.coding_standard')}</option>
-                <option value="architecture_guideline">{t('sharedContext.management.documentKind.architecture_guideline')}</option>
-                <option value="repo_playbook">{t('sharedContext.management.documentKind.repo_playbook')}</option>
-                <option value="knowledge_doc">{t('sharedContext.management.documentKind.knowledge_doc')}</option>
-              </select>
-              <input value={documentTitle} onInput={(e) => setDocumentTitle((e.currentTarget as HTMLInputElement).value)} placeholder={t('sharedContext.management.documentTitle')} style={inputStyle} />
-              <button
-                style={buttonStyle}
-                disabled={!enterpriseId || !documentTitle.trim()}
-                onClick={() => void handleAction(t('sharedContext.notice.documentCreated'), async () => {
-                  const created = await createSharedDocument(enterpriseId, { kind: documentKind, title: documentTitle.trim() });
-                  setDocumentTitle('');
-                  await refreshEnterpriseData();
-                  setSelectedDocumentId(created.id);
-                })}
-              >
-                {t('sharedContext.management.createDocument')}
-              </button>
-            </div>
-            <div style={resourceListStyle}>
-              {documents.map((document) => (
-                <div key={document.id} style={resourceCardStyle}>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <strong>{document.title}</strong>
-                    <span style={helperTextStyle}>{document.kind}</span>
-                  </div>
-                  <div style={metaGridStyle}>
-                    {document.createdByUserId ? (
-                      <MetaCard label={t('sharedContext.management.memoryRecordCreatedBy')} value={document.createdByUserId} />
-                    ) : null}
-                    <MetaCard label={t('sharedContext.management.versions')} value={document.versions.length} />
-                    <MetaCard label={t('sharedContext.management.activeVersion')} value={document.versions.find((version) => version.status === 'active')?.versionNumber ? `v${document.versions.find((version) => version.status === 'active')?.versionNumber}` : t('sharedContext.management.noneValue')} />
-                  </div>
-                  <div style={rowStyle}>
-                    {document.versions.map((version) => (
-                      <button
-                        key={version.id}
-                        style={version.status === 'active' ? buttonStyle : subtleButtonStyle}
-                        onClick={() => void handleAction(t('sharedContext.notice.versionActivated'), async () => {
-                          await activateSharedDocumentVersion(version.id);
-                          await refreshEnterpriseData();
-                          setSelectedDocumentId(document.id);
-                          setSelectedVersionId(version.id);
-                        })}
-                      >
-                        v{version.versionNumber} · {version.status}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                ))}
-              </div>
-            <div style={{ ...resourceCardStyle, gap: 10 }}>
-              <SectionHeading
-                title={t('sharedContext.management.createVersion')}
-                description={t('sharedContext.management.versionDescription')}
-              />
-              <div style={{ ...rowStyle, alignItems: 'stretch' }}>
-              <select value={selectedDocumentId} onChange={(e) => setSelectedDocumentId((e.currentTarget as HTMLSelectElement).value)} style={inputStyle}>
-                <option value="">{t('sharedContext.management.selectDocument')}</option>
-                {documents.map((document) => <option key={document.id} value={document.id}>{document.title}</option>)}
-              </select>
-              <select value={selectedVersionId} onChange={(e) => setSelectedVersionId((e.currentTarget as HTMLSelectElement).value)} style={inputStyle}>
-                <option value="">{t('sharedContext.management.selectVersion')}</option>
-                {(selectedDocument?.versions ?? []).map((version) => <option key={version.id} value={version.id}>v{version.versionNumber} · {version.status}</option>)}
-              </select>
-              <textarea value={documentContent} onInput={(e) => setDocumentContent((e.currentTarget as HTMLTextAreaElement).value)} placeholder={t('sharedContext.management.documentContent')} style={{ ...inputStyle, minHeight: 92 }} />
-              <button
-                style={buttonStyle}
-                disabled={!selectedDocumentId || !documentContent.trim()}
-                onClick={() => void handleAction(t('sharedContext.notice.versionCreated'), async () => {
-                  const created = await createSharedDocumentVersion(selectedDocumentId, { contentMd: documentContent.trim() });
-                  setDocumentContent('');
-                  await refreshEnterpriseData();
-                  setSelectedVersionId(created.id);
-                })}
-              >
-                {t('sharedContext.management.createVersion')}
-              </button>
-              </div>
-            </div>
-          </div>
-
-          <div style={sectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.bindings')}
-              description={t('sharedContext.management.bindingDescription')}
-            />
-            <div style={rowStyle}>
-              <select value={selectedVersionId} onChange={(e) => setSelectedVersionId((e.currentTarget as HTMLSelectElement).value)} style={inputStyle}>
-                <option value="">{t('sharedContext.management.selectVersion')}</option>
-                {documents.flatMap((document) => document.versions.map((version) => (
-                  <option key={version.id} value={version.id}>{document.title} · v{version.versionNumber}</option>
-                )))}
-              </select>
-              <select value={bindingMode} onChange={(e) => setBindingMode((e.currentTarget as HTMLSelectElement).value as 'required' | 'advisory')} style={inputStyle}>
-                <option value="required">{t('sharedContext.management.required')}</option>
-                <option value="advisory">{t('sharedContext.management.advisory')}</option>
-              </select>
-              <input value={bindingLanguage} onInput={(e) => setBindingLanguage((e.currentTarget as HTMLInputElement).value)} placeholder={t('sharedContext.management.language')} style={inputStyle} />
-              <input value={bindingPathPattern} onInput={(e) => setBindingPathPattern((e.currentTarget as HTMLInputElement).value)} placeholder={t('sharedContext.management.pathPattern')} style={inputStyle} />
-              <button
-                style={buttonStyle}
-                disabled={!enterpriseId || !selectedDocumentId || !selectedVersionId}
-                onClick={() => void handleAction(t('sharedContext.notice.bindingCreated'), async () => {
-                  await createSharedDocumentBinding(enterpriseId, {
-                    documentId: selectedDocumentId,
-                    versionId: selectedVersionId,
-                    workspaceId: selectedWorkspaceId || undefined,
-                    enrollmentId: selectedEnrollmentId || undefined,
-                    mode: bindingMode,
-                    applicabilityRepoId: canonicalRepoId.trim() || undefined,
-                    applicabilityLanguage: bindingLanguage.trim() || undefined,
-                    applicabilityPathPattern: bindingPathPattern.trim() || undefined,
-                  });
-                  await refreshEnterpriseData();
-                })}
-              >
-                {t('sharedContext.management.createBinding')}
-              </button>
-            </div>
-            {bindings.length > 0 ? (
-              <div style={resourceListStyle}>
-                {bindings.map((binding) => (
-                  <div key={binding.id} style={resourceCardStyle}>
-                    <strong>{binding.mode} · {binding.status}</strong>
-                    <div style={metaGridStyle}>
-                      <MetaCard label={t('sharedContext.management.documentLabel')} value={binding.documentId} />
-                      <MetaCard label={t('sharedContext.management.versionLabel')} value={binding.versionId} />
-                      <MetaCard label={t('sharedContext.management.language')} value={binding.applicabilityLanguage || t('sharedContext.management.anyValue')} />
-                      <MetaCard label={t('sharedContext.management.pathLabel')} value={binding.applicabilityPathPattern || t('sharedContext.management.anyValue')} />
-                      {binding.createdByUserId ? (
-                        <MetaCard label={t('sharedContext.management.memoryRecordCreatedBy')} value={binding.createdByUserId} />
-                      ) : null}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : <div style={helperTextStyle}>{t('sharedContext.empty')}</div>}
-          </div>
-        </div>
-      )}
 
       {activeTab === 'processing' && (
         <>
           <InfoCard title={t('sharedContext.management.processingSummaryTitle')}>
             <div>{t('sharedContext.management.processingSummaryLine1')}</div>
             <div>{t('sharedContext.management.processingSummaryLine2')}</div>
-            <div>{t('sharedContext.management.processingSummaryLine3')}</div>
           </InfoCard>
 
           <InfoCard title={t('sharedContext.management.processingModelTitle')}>
@@ -3891,7 +3118,7 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
                     <label style={fieldLabelStyle}>
                       <span>{t('sharedContext.management.processingPrimaryBackend')}</span>
                       <div style={backendChipRowStyle}>
-                        {SHARED_CONTEXT_RUNTIME_BACKENDS.map((backend) => (
+                        {SHARED_CONTEXT_RUNTIME_BACKENDS.filter((backend) => backend !== 'server-proxy').map((backend) => (
                           <button
                             key={`primary:${backend}`}
                             type="button"
@@ -3928,7 +3155,7 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
                     <label style={fieldLabelStyle}>
                       <span>{t('sharedContext.management.processingBackupBackend')}</span>
                       <div style={backendChipRowStyle}>
-                        {SHARED_CONTEXT_RUNTIME_BACKENDS.map((backend) => (
+                        {SHARED_CONTEXT_RUNTIME_BACKENDS.filter((backend) => backend !== 'server-proxy').map((backend) => (
                           <button
                             key={`backup:${backend}`}
                             type="button"
@@ -3985,29 +3212,40 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
                     {processingLoading ? t('sharedContext.management.processingLoading') : t('sharedContext.management.processingReload')}
                   </button>
                 </div>
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedMode')}
-                  value={(processingSnapshot ? resolveIncomingSharedContextModelSelectionMode(processingSnapshot.persisted) : 'auto') === 'manual'
-                    ? t('sharedContext.management.processingModeManual')
-                    : t('sharedContext.management.processingModeAuto')}
-                />
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedPrimaryBackend')}
-                  value={processingSnapshot?.persisted.primaryContextBackend ?? DEFAULT_PRIMARY_CONTEXT_BACKEND}
-                />
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedPrimary')}
-                  value={processingSnapshot?.persisted.primaryContextModel ?? DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL}
-                />
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedBackupBackend')}
-                  value={processingSnapshot?.persisted.backupContextBackend ?? t('sharedContext.management.processingUnsetValue')}
-                />
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedBackup')}
-                  value={processingSnapshot?.persisted.backupContextModel ?? t('sharedContext.management.processingUnsetValue')}
-                />
-                {serverId && <LabeledValue label={t('sharedContext.management.processingServerScope')} value={serverId} />}
+                <div style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                  gap: '4px 16px',
+                  padding: '8px 10px',
+                  borderRadius: DT.radius.sm,
+                  background: DT.bg.input,
+                  border: `1px solid ${DT.border.subtle}`,
+                  minWidth: 0,
+                }}>
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedMode')}
+                    value={(processingSnapshot ? resolveIncomingSharedContextModelSelectionMode(processingSnapshot.persisted) : 'auto') === 'manual'
+                      ? t('sharedContext.management.processingModeManual')
+                      : t('sharedContext.management.processingModeAuto')}
+                  />
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedPrimaryBackend')}
+                    value={processingSnapshot?.persisted.primaryContextBackend ?? DEFAULT_PRIMARY_CONTEXT_BACKEND}
+                  />
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedPrimary')}
+                    value={processingSnapshot?.persisted.primaryContextModel ?? DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL}
+                  />
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedBackupBackend')}
+                    value={processingSnapshot?.persisted.backupContextBackend ?? t('sharedContext.management.processingUnsetValue')}
+                  />
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedBackup')}
+                    value={processingSnapshot?.persisted.backupContextModel ?? t('sharedContext.management.processingUnsetValue')}
+                  />
+                  {serverId && <LabeledValue label={t('sharedContext.management.processingServerScope')} value={serverId} />}
+                </div>
                 <div>{t('sharedContext.management.processingCloudSyncNote')}</div>
                 <div>{t('sharedContext.management.processingProviderNote')}</div>
                 <div>{t('sharedContext.management.processingBackendNote')}</div>
@@ -4160,7 +3398,7 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
       )}
 
       {activeTab === 'skills' && (
-        <AgentSkillsPanel serverId={serverId} />
+        <AgentSkillsPanel serverId={serverId} refreshSignal={skillsRefreshSignal} />
       )}
 
       {activeTab === 'memory' && (
@@ -4168,266 +3406,290 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
           <InfoCard title={t('sharedContext.management.memorySummaryTitle')}>
             <div>{t('sharedContext.management.memorySummaryLine1')}</div>
             <div>{t('sharedContext.management.memorySummaryLine2')}</div>
-            <div>{t('sharedContext.management.memorySummaryLine3')}</div>
           </InfoCard>
 
           <div style={memorySectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.personalSyncTitle')}
-              description={t('sharedContext.management.personalSyncDescription')}
-              action={serverId ? <span style={pillStyle}>{formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}</span> : undefined}
-            />
-            {serverId ? (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: DT.space.md,
-                  padding: `${DT.space.md}px ${DT.space.lg}px`,
-                  borderRadius: DT.radius.md,
-                  border: `1px solid ${DT.border.subtle}`,
-                  background: DT.bg.input,
-                  cursor: processingSaving ? 'wait' : 'pointer',
-                  transition: 'border-color 0.15s',
-                }}
-                onClick={() => {
-                  if (processingSaving || processingLoading || !processingSnapshot?.persisted) return;
-                  const next = !processingPersonalSyncEnabled;
-                  const payload = buildMemorySettingsConfigPayload({ enablePersonalMemorySync: next });
-                  if (!payload) return;
-                  if (!next && !window.confirm(t('sharedContext.management.personalSyncDisableConfirm'))) return;
-                  setProcessingPersonalSyncEnabled(next);
-                  void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
-                    setProcessingSaving(true);
-                    try {
-                      const view = await patchSharedContextMemorySettings(serverId, { enablePersonalMemorySync: next }, payload);
-                      applyMemorySettingsSnapshot(view);
-                    } catch (err) {
-                      setProcessingPersonalSyncEnabled(!next);
-                      throw err;
-                    } finally {
-                      setProcessingSaving(false);
-                    }
-                  });
-                }}
-              >
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 auto', minWidth: 0 }}>
-                  <span style={{ fontWeight: 600, fontSize: SC_IS_MOBILE ? 13 : 14, color: DT.text.primary }}>{t('sharedContext.management.personalSyncToggle')}</span>
-                  <span style={{ ...helperTextStyle, fontSize: SC_IS_MOBILE ? 11 : 12 }}>{t('sharedContext.management.personalSyncHelp')}</span>
+            <div>
+              <SectionHeading
+                title={t('sharedContext.management.personalSyncTitle')}
+                description={t('sharedContext.management.personalSyncDescription')}
+                action={serverId ? <span style={pillStyle}>{formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}</span> : undefined}
+              />
+              {serverId ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: DT.space.md,
+                    marginTop: 8,
+                    padding: `${DT.space.sm}px ${DT.space.md}px`,
+                    borderRadius: DT.radius.md,
+                    border: `1px solid ${DT.border.subtle}`,
+                    background: DT.bg.input,
+                    cursor: processingSaving ? 'wait' : 'pointer',
+                    transition: 'border-color 0.15s',
+                  }}
+                  onClick={() => {
+                    if (processingSaving || processingLoading || !processingSnapshot?.persisted) return;
+                    const next = !processingPersonalSyncEnabled;
+                    const payload = buildMemorySettingsConfigPayload({ enablePersonalMemorySync: next });
+                    if (!payload) return;
+                    if (!next && !window.confirm(t('sharedContext.management.personalSyncDisableConfirm'))) return;
+                    setProcessingPersonalSyncEnabled(next);
+                    void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
+                      setProcessingSaving(true);
+                      try {
+                        const view = await patchSharedContextMemorySettings(serverId, { enablePersonalMemorySync: next }, payload);
+                        applyMemorySettingsSnapshot(view);
+                      } catch (err) {
+                        setProcessingPersonalSyncEnabled(!next);
+                        throw err;
+                      } finally {
+                        setProcessingSaving(false);
+                      }
+                    });
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 auto', minWidth: 0 }}>
+                    <span style={{ fontWeight: 600, fontSize: SC_IS_MOBILE ? 12.5 : 13, color: DT.text.primary }}>{t('sharedContext.management.personalSyncToggle')}</span>
+                    <span style={{ ...helperTextStyle, fontSize: SC_IS_MOBILE ? 11 : 11.5 }}>{t('sharedContext.management.personalSyncHelp')}</span>
+                  </div>
+                  <IOSToggle checked={processingPersonalSyncEnabled} disabled={processingSaving || processingLoading || !processingSnapshot?.persisted} />
                 </div>
-                <IOSToggle checked={processingPersonalSyncEnabled} disabled={processingSaving || processingLoading || !processingSnapshot?.persisted} />
-              </div>
-            ) : (
-              <div style={helperTextStyle}>{t('sharedContext.management.processingServerRequired')}</div>
-            )}
-          </div>
+              ) : (
+                <div style={helperTextStyle}>{t('sharedContext.management.processingServerRequired')}</div>
+              )}
+            </div>
 
-          <div style={memorySectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.memoryRecallThresholdTitle')}
-              description={t('sharedContext.management.memoryRecallThresholdDescription')}
-              action={serverId ? <span style={pillStyle}>{formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}</span> : undefined}
-            />
-            {serverId ? (
-              <>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryRecallThresholdLabel')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryRecallThresholdLabel')}
-                    type="number"
-                    min={MEMORY_RECALL_MIN_SCORE_MIN}
-                    max={MEMORY_RECALL_MIN_SCORE_MAX}
-                    step={MEMORY_RECALL_MIN_SCORE_STEP}
-                    value={processingMemoryRecallMinScore}
-                    onInput={(e) => setProcessingMemoryRecallMinScore(normalizeMemoryRecallMinScore((e.currentTarget as HTMLInputElement).valueAsNumber))}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <div style={helperTextStyle}>
-                  {t('sharedContext.management.memoryRecallThresholdHelp', { defaultValue: DEFAULT_MEMORY_RECALL_MIN_SCORE.toFixed(2) })}
-                </div>
-                <div style={rowStyle}>
-                  <button
-                    style={buttonStyle}
-                    disabled={processingSaving || processingLoading || !processingSnapshot?.persisted}
-                    onClick={() => {
-                      const nextRecallMinScore = processingMemoryRecallMinScore;
-                      const payload = buildMemorySettingsConfigPayload({
-                        memoryRecallMinScore: nextRecallMinScore,
-                      });
-                      if (!serverId || !processingSnapshot?.persisted || !payload) return;
-                      void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
-                        setProcessingSaving(true);
-                        try {
-                          const view = await patchSharedContextMemorySettings(
-                            serverId,
-                            { memoryRecallMinScore: nextRecallMinScore },
-                            payload,
-                          );
-                          applyMemorySettingsSnapshot(view);
-                        } finally {
-                          setProcessingSaving(false);
-                        }
-                      });
-                    }}
-                  >
-                    {processingSaving ? t('sharedContext.management.processingSaving') : t('sharedContext.management.processingSave')}
-                  </button>
-                  <button
-                    style={subtleButtonStyle}
-                    disabled={processingLoading}
-                    onClick={() => setProcessingMemoryRecallMinScore(processingSnapshot?.persisted.memoryRecallMinScore ?? DEFAULT_MEMORY_RECALL_MIN_SCORE)}
-                  >
-                    {t('sharedContext.management.memoryRecallThresholdReset')}
-                  </button>
-                </div>
-                <LabeledValue
-                  label={t('sharedContext.management.memoryRecallThresholdSaved')}
-                  value={(processingSnapshot?.persisted.memoryRecallMinScore ?? DEFAULT_MEMORY_RECALL_MIN_SCORE).toFixed(2)}
-                />
-              </>
-            ) : (
-              <div style={helperTextStyle}>{t('sharedContext.management.processingServerRequired')}</div>
-            )}
-          </div>
+            <div style={{ borderTop: '1px solid rgba(125,211,252,0.10)', margin: '4px 0' }} />
 
-          <div style={memorySectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.memoryAdvancedScoringTitle')}
-              description={t('sharedContext.management.memoryAdvancedScoringDescription')}
-            />
-            <button
-              type="button"
-              style={subtleButtonStyle}
-              onClick={() => setMemoryAdvancedVisible((prev) => !prev)}
-            >
-              {memoryAdvancedVisible
-                ? t('sharedContext.management.memoryAdvancedScoringHide')
-                : t('sharedContext.management.memoryAdvancedScoringShow')}
-            </button>
-            {memoryAdvancedVisible ? (
-              <>
-                <div style={helperTextStyle}>{t('sharedContext.management.memoryAdvancedScoringHelp')}</div>
-                <div style={helperTextStyle}>
-                  {t('sharedContext.management.memoryAdvancedScoringSum', {
-                    value: (
-                      processingMemoryScoringWeights.similarity
-                      + processingMemoryScoringWeights.recency
-                      + processingMemoryScoringWeights.frequency
-                      + processingMemoryScoringWeights.project
-                    ).toFixed(2),
-                  })}
+            <div>
+              <SectionHeading
+                title={t('sharedContext.management.memoryRecallThresholdTitle')}
+                description={t('sharedContext.management.memoryRecallThresholdDescription')}
+              />
+              {serverId ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: DT.space.sm, flexWrap: 'wrap' }}>
+                    <label style={{ ...fieldLabelStyle, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <span>{t('sharedContext.management.memoryRecallThresholdLabel')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryRecallThresholdLabel')}
+                        type="number"
+                        min={MEMORY_RECALL_MIN_SCORE_MIN}
+                        max={MEMORY_RECALL_MIN_SCORE_MAX}
+                        step={MEMORY_RECALL_MIN_SCORE_STEP}
+                        value={processingMemoryRecallMinScore}
+                        onInput={(e) => setProcessingMemoryRecallMinScore(normalizeMemoryRecallMinScore((e.currentTarget as HTMLInputElement).valueAsNumber))}
+                        style={numberInputStyle}
+                      />
+                    </label>
+                    <button
+                      style={buttonStyle}
+                      disabled={processingSaving || processingLoading || !processingSnapshot?.persisted}
+                      onClick={() => {
+                        const nextRecallMinScore = processingMemoryRecallMinScore;
+                        const payload = buildMemorySettingsConfigPayload({
+                          memoryRecallMinScore: nextRecallMinScore,
+                        });
+                        if (!serverId || !processingSnapshot?.persisted || !payload) return;
+                        void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
+                          setProcessingSaving(true);
+                          try {
+                            const view = await patchSharedContextMemorySettings(
+                              serverId,
+                              { memoryRecallMinScore: nextRecallMinScore },
+                              payload,
+                            );
+                            applyMemorySettingsSnapshot(view);
+                          } finally {
+                            setProcessingSaving(false);
+                          }
+                        });
+                      }}
+                    >
+                      {processingSaving ? t('sharedContext.management.processingSaving') : t('sharedContext.management.processingSave')}
+                    </button>
+                    <button
+                      style={subtleButtonStyle}
+                      disabled={processingLoading}
+                      onClick={() => setProcessingMemoryRecallMinScore(processingSnapshot?.persisted.memoryRecallMinScore ?? DEFAULT_MEMORY_RECALL_MIN_SCORE)}
+                    >
+                      {t('sharedContext.management.memoryRecallThresholdReset')}
+                    </button>
+                    <div style={{ marginLeft: SC_IS_MOBILE ? 0 : 'auto', display: 'inline-flex', alignItems: 'center' }}>
+                      <LabeledValue
+                        label={t('sharedContext.management.memoryRecallThresholdSaved')}
+                        value={(processingSnapshot?.persisted.memoryRecallMinScore ?? DEFAULT_MEMORY_RECALL_MIN_SCORE).toFixed(2)}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ ...helperTextStyle, fontSize: 11.5 }}>
+                    {t('sharedContext.management.memoryRecallThresholdHelp', { defaultValue: DEFAULT_MEMORY_RECALL_MIN_SCORE.toFixed(2) })}
+                  </div>
                 </div>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryWeightSimilarity')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryWeightSimilarity')}
-                    type="number"
-                    min={MEMORY_SCORING_WEIGHT_MIN}
-                    max={MEMORY_SCORING_WEIGHT_MAX}
-                    step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
-                    value={processingMemoryScoringWeights.similarity}
-                    onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
-                      const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
-                      return Number.isFinite(value)
-                        ? { ...prev, similarity: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
-                        : prev;
-                    })}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryWeightRecency')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryWeightRecency')}
-                    type="number"
-                    min={MEMORY_SCORING_WEIGHT_MIN}
-                    max={MEMORY_SCORING_WEIGHT_MAX}
-                    step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
-                    value={processingMemoryScoringWeights.recency}
-                    onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
-                      const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
-                      return Number.isFinite(value)
-                        ? { ...prev, recency: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
-                        : prev;
-                    })}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryWeightFrequency')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryWeightFrequency')}
-                    type="number"
-                    min={MEMORY_SCORING_WEIGHT_MIN}
-                    max={MEMORY_SCORING_WEIGHT_MAX}
-                    step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
-                    value={processingMemoryScoringWeights.frequency}
-                    onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
-                      const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
-                      return Number.isFinite(value)
-                        ? { ...prev, frequency: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
-                        : prev;
-                    })}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryWeightProject')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryWeightProject')}
-                    type="number"
-                    min={MEMORY_SCORING_WEIGHT_MIN}
-                    max={MEMORY_SCORING_WEIGHT_MAX}
-                    step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
-                    value={processingMemoryScoringWeights.project}
-                    onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
-                      const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
-                      return Number.isFinite(value)
-                        ? { ...prev, project: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
-                        : prev;
-                    })}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <div style={rowStyle}>
-                  <button
-                    style={buttonStyle}
-                    disabled={processingSaving || processingLoading || !processingSnapshot?.persisted || !serverId}
-                    onClick={() => {
-                      const nextWeights = normalizeMemoryScoringWeights(processingMemoryScoringWeights);
-                      const payload = buildMemorySettingsConfigPayload({
-                        memoryScoringWeights: nextWeights,
-                      });
-                      if (!serverId || !processingSnapshot?.persisted || !payload) return;
-                      void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
-                        setProcessingSaving(true);
-                        try {
-                          const view = await patchSharedContextMemorySettings(
-                            serverId,
-                            { memoryScoringWeights: nextWeights },
-                            payload,
-                          );
-                          applyMemorySettingsSnapshot(view);
-                        } finally {
-                          setProcessingSaving(false);
-                        }
-                      });
-                    }}
-                  >
-                    {processingSaving ? t('sharedContext.management.processingSaving') : t('sharedContext.management.processingSave')}
-                  </button>
+              ) : (
+                <div style={helperTextStyle}>{t('sharedContext.management.processingServerRequired')}</div>
+              )}
+            </div>
+
+            <div style={{ borderTop: '1px solid rgba(125,211,252,0.10)', margin: '4px 0' }} />
+
+            <div>
+              <SectionHeading
+                title={t('sharedContext.management.memoryAdvancedScoringTitle')}
+                description={t('sharedContext.management.memoryAdvancedScoringDescription')}
+                action={
                   <button
                     type="button"
-                    style={subtleButtonStyle}
-                    onClick={() => setProcessingMemoryScoringWeights(normalizeMemoryScoringWeights(processingSnapshot?.persisted.memoryScoringWeights ?? DEFAULT_MEMORY_SCORING_WEIGHTS))}
+                    style={{ ...subtleButtonStyle, width: 'auto' }}
+                    onClick={() => setMemoryAdvancedVisible((prev) => !prev)}
                   >
-                    {t('sharedContext.management.memoryAdvancedScoringReset')}
+                    {memoryAdvancedVisible
+                      ? t('sharedContext.management.memoryAdvancedScoringHide')
+                      : t('sharedContext.management.memoryAdvancedScoringShow')}
                   </button>
+                }
+              />
+              {memoryAdvancedVisible ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                    <span style={{ ...helperTextStyle, fontSize: 11.5 }}>{t('sharedContext.management.memoryAdvancedScoringHelp')}</span>
+                    <span style={{
+                      ...pillStyle,
+                      padding: '2px 8px',
+                      fontSize: 11,
+                      color: DT.text.accent,
+                      background: 'rgba(34,211,238,0.10)',
+                      borderColor: 'rgba(34,211,238,0.25)',
+                    }}>
+                      {t('sharedContext.management.memoryAdvancedScoringSum', {
+                        value: (
+                          processingMemoryScoringWeights.similarity
+                          + processingMemoryScoringWeights.recency
+                          + processingMemoryScoringWeights.frequency
+                          + processingMemoryScoringWeights.project
+                        ).toFixed(2),
+                      })}
+                    </span>
+                  </div>
+                  <div style={{
+                    display: 'grid',
+                    gridTemplateColumns: SC_IS_MOBILE ? 'repeat(2, minmax(0, 1fr))' : 'repeat(4, minmax(0, 1fr))',
+                    gap: DT.space.sm,
+                  }}>
+                    <label style={{ ...fieldLabelStyle, minWidth: 0 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('sharedContext.management.memoryWeightSimilarity')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryWeightSimilarity')}
+                        type="number"
+                        min={MEMORY_SCORING_WEIGHT_MIN}
+                        max={MEMORY_SCORING_WEIGHT_MAX}
+                        step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
+                        value={processingMemoryScoringWeights.similarity}
+                        onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
+                          const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
+                          return Number.isFinite(value)
+                            ? { ...prev, similarity: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
+                            : prev;
+                        })}
+                        style={{ ...numberInputStyle, width: '100%' }}
+                      />
+                    </label>
+                    <label style={{ ...fieldLabelStyle, minWidth: 0 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('sharedContext.management.memoryWeightRecency')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryWeightRecency')}
+                        type="number"
+                        min={MEMORY_SCORING_WEIGHT_MIN}
+                        max={MEMORY_SCORING_WEIGHT_MAX}
+                        step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
+                        value={processingMemoryScoringWeights.recency}
+                        onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
+                          const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
+                          return Number.isFinite(value)
+                            ? { ...prev, recency: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
+                            : prev;
+                        })}
+                        style={{ ...numberInputStyle, width: '100%' }}
+                      />
+                    </label>
+                    <label style={{ ...fieldLabelStyle, minWidth: 0 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('sharedContext.management.memoryWeightFrequency')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryWeightFrequency')}
+                        type="number"
+                        min={MEMORY_SCORING_WEIGHT_MIN}
+                        max={MEMORY_SCORING_WEIGHT_MAX}
+                        step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
+                        value={processingMemoryScoringWeights.frequency}
+                        onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
+                          const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
+                          return Number.isFinite(value)
+                            ? { ...prev, frequency: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
+                            : prev;
+                        })}
+                        style={{ ...numberInputStyle, width: '100%' }}
+                      />
+                    </label>
+                    <label style={{ ...fieldLabelStyle, minWidth: 0 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('sharedContext.management.memoryWeightProject')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryWeightProject')}
+                        type="number"
+                        min={MEMORY_SCORING_WEIGHT_MIN}
+                        max={MEMORY_SCORING_WEIGHT_MAX}
+                        step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
+                        value={processingMemoryScoringWeights.project}
+                        onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
+                          const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
+                          return Number.isFinite(value)
+                            ? { ...prev, project: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
+                            : prev;
+                        })}
+                        style={{ ...numberInputStyle, width: '100%' }}
+                      />
+                    </label>
+                  </div>
+                  <div style={rowStyle}>
+                    <button
+                      style={buttonStyle}
+                      disabled={processingSaving || processingLoading || !processingSnapshot?.persisted || !serverId}
+                      onClick={() => {
+                        const nextWeights = normalizeMemoryScoringWeights(processingMemoryScoringWeights);
+                        const payload = buildMemorySettingsConfigPayload({
+                          memoryScoringWeights: nextWeights,
+                        });
+                        if (!serverId || !processingSnapshot?.persisted || !payload) return;
+                        void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
+                          setProcessingSaving(true);
+                          try {
+                            const view = await patchSharedContextMemorySettings(
+                              serverId,
+                              { memoryScoringWeights: nextWeights },
+                              payload,
+                            );
+                            applyMemorySettingsSnapshot(view);
+                          } finally {
+                            setProcessingSaving(false);
+                          }
+                        });
+                      }}
+                    >
+                      {processingSaving ? t('sharedContext.management.processingSaving') : t('sharedContext.management.processingSave')}
+                    </button>
+                    <button
+                      type="button"
+                      style={subtleButtonStyle}
+                      onClick={() => setProcessingMemoryScoringWeights(normalizeMemoryScoringWeights(processingSnapshot?.persisted.memoryScoringWeights ?? DEFAULT_MEMORY_SCORING_WEIGHTS))}
+                    >
+                      {t('sharedContext.management.memoryAdvancedScoringReset')}
+                    </button>
+                  </div>
                 </div>
-              </>
-            ) : null}
+              ) : null}
+            </div>
           </div>
 
           <div style={memorySectionStyle}>
@@ -4444,17 +3706,17 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
                 cloud: cloudPersonalMemory.stats.totalRecords,
               })}
             </div>
-            <div style={memoryToolbarStyle}>
+            <div style={memoryQueryToolbarStyle}>
               <input
                 value={memoryQuery}
                 onInput={(e) => setMemoryQuery((e.currentTarget as HTMLInputElement).value)}
                 placeholder={t('sharedContext.management.memoryQueryPlaceholder')}
-                style={{ ...inputStyle, gridColumn: SC_IS_MOBILE ? undefined : 'span 2' }}
+                style={{ ...inputStyle, flex: '1 1 180px', minWidth: 0 }}
               />
               <select
                 value={memoryProjectionClass}
                 onChange={(e) => setMemoryProjectionClass((e.currentTarget as HTMLSelectElement).value as '' | 'recent_summary' | 'durable_memory_candidate')}
-                style={inputStyle}
+                style={{ ...inputStyle, flex: '0 1 150px', minWidth: 120, width: 'auto' }}
               >
                 <option value="">{t('sharedContext.management.memoryAllClasses')}</option>
                 <option value="recent_summary">{t('sharedContext.management.memoryRecentSummary')}</option>
@@ -5080,50 +4342,20 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
           <div style={{ ...memorySectionStyle, gap: DT.space.md }}>
             <div style={memoryTabStackStyle}>
               <div style={memoryToolTabBarStyle}>
-                {memoryTopTabs.map((tab) => (
+                {memoryPersonalSubTabs.map((tab) => (
                   <button
                     key={tab.id}
                     type="button"
-                    style={memoryTopTab === tab.id ? tabActiveStyle : tabStyle}
-                    onClick={() => setMemoryTopTab(tab.id)}
+                    style={memoryPersonalSubTab === tab.id ? tabActiveStyle : tabStyle}
+                    onClick={() => setMemoryPersonalSubTab(tab.id)}
                   >
                     {tab.label}{tab.count != null ? <span style={tabBadgeStyle}>{tab.count}</span> : null}
                   </button>
                 ))}
               </div>
-
-              {memoryTopTab === 'personal' ? (
-                <div style={memoryToolTabBarStyle}>
-                  {memoryPersonalSubTabs.map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      style={memoryPersonalSubTab === tab.id ? tabActiveStyle : tabStyle}
-                      onClick={() => setMemoryPersonalSubTab(tab.id)}
-                    >
-                      {tab.label}{tab.count != null ? <span style={tabBadgeStyle}>{tab.count}</span> : null}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-
-              {memoryTopTab === 'enterprise-memory' ? (
-                <div style={memoryToolTabBarStyle}>
-                  {memoryEnterpriseSubTabs.map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      style={memoryEnterpriseSubTab === tab.id ? tabActiveStyle : tabStyle}
-                      onClick={() => setMemoryEnterpriseSubTab(tab.id)}
-                    >
-                      {tab.label}{'count' in tab && tab.count != null ? <span style={tabBadgeStyle}>{tab.count}</span> : null}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
             </div>
 
-            {memoryTopTab === 'personal' && memoryPersonalSubTab === 'processed' ? (
+            {memoryPersonalSubTab === 'processed' ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <SectionHeading
                   title={t('sharedContext.management.memoryLocalTitle')}
@@ -5222,7 +4454,7 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
               </div>
             ) : null}
 
-            {memoryTopTab === 'personal' && memoryPersonalSubTab === 'unprocessed' ? (
+            {memoryPersonalSubTab === 'unprocessed' ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <SectionHeading
                   title={t('sharedContext.management.memoryPendingTitle')}
@@ -5277,7 +4509,7 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
               </div>
             ) : null}
 
-            {memoryTopTab === 'personal' && memoryPersonalSubTab === 'cloud' ? (
+            {memoryPersonalSubTab === 'cloud' ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <SectionHeading
                   title={t('sharedContext.management.memoryCloudTitle')}
@@ -5298,38 +4530,6 @@ export function SharedContextManagementPanel({ enterpriseId: initialEnterpriseId
               </div>
             ) : null}
 
-            {memoryTopTab === 'enterprise-memory' && memoryEnterpriseSubTab === 'shared-memory' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <SectionHeading
-                  title={t('sharedContext.management.memorySharedTitle')}
-                  description={t('sharedContext.management.memoryProcessedDescription')}
-                  action={<span style={pillStyle}>{sharedMemory.records.length}</span>}
-                />
-                <div style={statGridStyle}>
-                  <StatCard label={t('sharedContext.management.memoryStatTotal')} value={sharedMemory.stats.totalRecords} />
-                  {memoryQuery.trim() ? <StatCard label={t('sharedContext.management.memoryStatHits')} value={sharedMemory.stats.matchedRecords} /> : null}
-                  <StatCard label={t('sharedContext.management.memoryStatRecent')} value={sharedMemory.stats.recentSummaryCount} />
-                  <StatCard
-                    label={t('sharedContext.management.memoryStatDurable')}
-                    value={sharedMemory.stats.durableCandidateCount}
-                    detail={`${t('sharedContext.management.memoryStatProjects')}: ${sharedMemory.stats.projectCount}`}
-                  />
-                </div>
-                {renderProcessedMemoryRecords(sharedMemory, { allowDelete: team?.myRole === 'owner' || team?.myRole === 'admin', onDelete: handleEnterpriseMemoryDelete })}
-              </div>
-            ) : null}
-
-            {memoryTopTab === 'enterprise-memory' && memoryEnterpriseSubTab === 'authored-context' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <SectionHeading
-                  title={t('sharedContext.management.memoryAuthoredTitle')}
-                  description={t('sharedContext.management.memoryAuthoredDescription')}
-                />
-                <div style={helperTextStyle}>
-                  {t('sharedContext.management.memoryAuthoredSeeKnowledge')}
-                </div>
-              </div>
-            ) : null}
           </div>
         </>
       )}

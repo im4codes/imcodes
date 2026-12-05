@@ -25,6 +25,8 @@ public class AuthSessionPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        let prefersEphemeral = call.getBool("prefersEphemeral") ?? false
+
         DispatchQueue.main.async { [weak self] in
             guard let self = self else {
                 call.reject("AuthSessionPlugin deallocated")
@@ -54,7 +56,7 @@ public class AuthSessionPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             session.presentationContextProvider = self
-            session.prefersEphemeralWebBrowserSession = true
+            session.prefersEphemeralWebBrowserSession = prefersEphemeral
             self.session = session
             if !session.start() {
                 self.session = nil

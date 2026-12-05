@@ -15,6 +15,7 @@ import {
   failDownloadTransfer,
 } from './download-transfer-store.js';
 import {
+  DirectFileTransferFailure,
   selectPreviewDownloadDestination,
   isFileUploadCanceled,
   isFileSystemAbortError,
@@ -24,6 +25,8 @@ import {
   type DirectPreviewDownloadDestination,
   type FileSystemWritableFileStreamLike,
 } from './download-destination.js';
+import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
+import type { OfficeEngine } from '@shared/office-engine.js';
 import { savedDownloadFileHandle } from './download-file-actions.js';
 import { writeDownloadDestinationWithFallback } from './download-destination-write.js';
 // background-transfer-keepalive.ts has zero top-level @capacitor/core imports (preserve globalThis.Capacitor)
@@ -35,7 +38,20 @@ import {
   recoverUploadFromLifecycleIfNeeded,
 } from './upload-suspend-wait.js';
 import { FILE_RELAY_MODE, R2_RELAY_API, R2_RELAY_PHASE, R2_RELAY_ERROR, type R2RelayProgress, type R2RelayReady } from '@shared/r2-relay.js';
+import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
 import { isServerR2RelayEnabled, readFileRelayMode, setFileRelayUser } from './r2-relay-preference.js';
+import { executeResumableR2Upload, hasSavedR2MultipartUpload, type R2ResumableUploadDeps, type R2UploadPhase } from './r2-resumable-upload.js';
+import {
+  registerVoiceHotwordsSyncClient,
+  setVoiceHotwordsAuthScope,
+  type VoiceHotwordsSyncRequestOptions,
+} from './voice-hotwords.js';
+import {
+  VOICE_HOTWORDS_API_PATH,
+  type VoiceHotwordsPutRequest,
+  type VoiceHotwordsPutResponse,
+  type VoiceHotwordsSyncRecord,
+} from '@shared/voice-hotwords.js';
 /**
  * Fetch wrapper with cookie-based auth for the IM.codes API.
  * Credentials are sent automatically via HttpOnly cookie.
@@ -43,12 +59,21 @@ import { isServerR2RelayEnabled, readFileRelayMode, setFileRelayUser } from './r
  */
 
 import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '@shared/cookie-names.js';
-import { CLIENT_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER } from '@shared/http-header-names.js';
+import type { AccountsListResponse, SwitchAccountResponse } from '@shared/multi-account.js';
+import {
+  CLIENT_CAPABILITIES_HEADER,
+  CLIENT_TIMEZONE_HEADER,
+  DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY,
+  EXPECTED_USER_ID_HEADER,
+} from '@shared/http-header-names.js';
+import type { PasswordChangeRequest, PasswordChangeResponse } from '@shared/enterprise-contract.js';
 import { AUTH_IDENTITY_ERRORS } from '@shared/auth-identity.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
-import { CONTROLLED_NODE_MINT_ERRORS } from '@shared/controlled-node-artifacts.js';
+import {
+  CONTROLLED_NODE_MINT_ERRORS,
+  CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING,
+} from '@shared/controlled-node-artifacts.js';
 import { normalizeClientTimezone } from '@shared/client-timezone.js';
-import { PREVIEW_ACCESS_TOKEN_QUERY_PARAM } from '@shared/preview-types.js';
 import {
   FILE_TRANSFER_RESUMABLE_UPLOAD,
   FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD,
@@ -58,6 +83,11 @@ import {
   parseFileTransferContentRange,
 } from '@shared/transport/file-transfer.js';
 import { getSessionRuntimeType } from '@shared/agent-types.js';
+import type {
+  CliControlRuntimeStatus,
+  CliControlTeamOption,
+  HostCliControlPolicyResponse,
+} from '@shared/cli-control.js';
 import type {
   TimelineCursor,
   TimelineDetailRef,
@@ -109,25 +139,59 @@ import {
   type RemoteVoiceServerAsrServicePublic,
   type RemoteVoiceServerAsrServicesResponse,
 } from '@shared/remote-voice.js';
-import type {
-  CloudDocBlankType,
-  CloudDocFolder,
-  CloudDocItem,
-  CloudDocShareMode,
-  CloudDocShareRecord,
-  CloudDocShareRole,
-  CloudDocShareTargetKind,
-  CloudDocTeamOption,
-  RecentDocumentItem,
-  RecordRecentDocumentInput,
-  SharedCloudDocItem,
-  SharedCloudFolderItem,
+import {
+  CLOUD_DOCS_API_PATH,
+  CLOUD_DOCS_DOC_STATE_SUBPATH,
+  CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH,
+  CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH,
+  ONLYOFFICE_DOC_STATE_PATH,
+  ONLYOFFICE_DOC_WS_PATH,
+  ONLYOFFICE_DOC_WS_TICKET_PATH,
+  type CloudDocAiIndexMode,
+  type CloudDocBlankType,
+  type CloudDocDocStateResponse,
+  type CloudDocFolder,
+  type CloudDocFolderGenerateSummariesResponse,
+  type CloudDocGenerateSummaryResponse,
+  type CloudDocItem,
+  type CloudDocShareMode,
+  type CloudDocShareRecord,
+  type CloudDocShareRole,
+  type CloudDocShareTargetKind,
+  type CloudDocTeamOption,
+  type RecentDocumentItem,
+  type RecordRecentDocumentInput,
+  type ServerDocStateResponse,
+  type SharedCloudDocItem,
+  type SharedCloudFolderItem,
 } from '@shared/cloud-docs.js';
 
 let _baseUrl = '';
 let _onAuthExpired: ((reason?: string) => void) | null = null;
 let _apiKey: string | null = null;
 let _expectedUserId: string | null = null;
+let _authIdentityEpoch = 1;
+const _authIdentityListeners = new Set<() => void>();
+
+function notifyAuthIdentityChange(): void {
+  _authIdentityEpoch += 1;
+  for (const listener of [..._authIdentityListeners]) {
+    try {
+      listener();
+    } catch { /* ignore listener errors */ }
+  }
+}
+
+export function getAuthIdentityEpoch(): number {
+  return _authIdentityEpoch;
+}
+
+export function subscribeAuthIdentityChange(listener: () => void): () => void {
+  _authIdentityListeners.add(listener);
+  return () => {
+    _authIdentityListeners.delete(listener);
+  };
+}
 type AuthTelemetryHeaders = {
   'X-Platform': string;
   'X-App-Version': string;
@@ -173,10 +237,36 @@ export function clearApiKey(): void {
 
 export function resetRefreshStateForTesting(): void {
   refreshPromise = null;
+  _inLockRefreshPromise = null;
   _lastRefreshFailure = null;
   _refreshRetryAt = 0;
   _crossTabRefreshLocked = false;
   _crossTabRefreshStartedAt = 0;
+  _authCookieEpoch += 1;
+  _authCookieLockWaitMs = AUTH_COOKIE_LEASE_MS;
+  _authRefreshExecTimeoutMs = AUTH_REFRESH_EXEC_TIMEOUT_MS;
+  _authCookieQueue = Promise.resolve();
+  for (const abortFn of [..._activeCookieMutexAbortFns]) {
+    abortFn();
+  }
+  _activeCookieMutexAbortFns.clear();
+  for (const resolveWaiter of [..._crossTabRefreshWaiters]) {
+    resolveWaiter(false);
+  }
+  _crossTabRefreshWaiters.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(AUTH_COOKIE_ACTIVE_USER_KEY);
+    }
+  } catch { /* ignore */ }
+}
+
+export function setAuthCookieLockWaitMsForTesting(waitMs?: number): void {
+  _authCookieLockWaitMs = typeof waitMs === 'number' && waitMs > 0 ? waitMs : AUTH_COOKIE_LEASE_MS;
+}
+
+export function setAuthRefreshTimeoutMsForTesting(timeoutMs?: number): void {
+  _authRefreshExecTimeoutMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : AUTH_REFRESH_EXEC_TIMEOUT_MS;
 }
 
 /** Return the currently configured Bearer API key, if any. */
@@ -189,9 +279,22 @@ export function getApiKey(): string | null {
  * requests carry this snapshot so an origin-wide cookie changed by another tab
  * cannot silently execute work under a different account.
  */
+function syncVoiceHotwordsAuthScopeFromApi(): void {
+  if (_expectedUserId && (!isNative() || Boolean(_baseUrl))) {
+    const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+    setVoiceHotwordsAuthScope({ userId: _expectedUserId, baseUrl: _baseUrl || origin || null }, { sync: false });
+  } else if (!_expectedUserId) {
+    setVoiceHotwordsAuthScope(null, { sync: false });
+  }
+}
+
 export function configureExpectedUserId(userId: string | null): void {
-  _expectedUserId = typeof userId === 'string' ? (userId.trim() || null) : null;
+  const normalized = typeof userId === 'string' ? (userId.trim() || null) : null;
+  const changed = normalized !== _expectedUserId;
+  _expectedUserId = normalized;
   setFileRelayUser(_expectedUserId);
+  syncVoiceHotwordsAuthScopeFromApi();
+  if (changed) notifyAuthIdentityChange();
 }
 
 export function getExpectedUserId(): string | null {
@@ -243,7 +346,13 @@ async function getAuthTelemetryHeaders(): Promise<AuthTelemetryHeaders> {
 }
 
 export function configure(baseUrl: string): void {
-  _baseUrl = baseUrl.replace(/\/$/, '');
+  const normalized = baseUrl.replace(/\/$/, '');
+  const changed = normalized !== _baseUrl;
+  _baseUrl = normalized;
+  if (_expectedUserId) {
+    syncVoiceHotwordsAuthScopeFromApi();
+  }
+  if (changed) notifyAuthIdentityChange();
 }
 
 /** Return the configured API base URL, or the current origin when same-origin. */
@@ -284,18 +393,12 @@ export function normalizeLocalWebPreviewPath(path: string): string {
   }
 }
 
-/** Build the same-origin or absolute proxy URL for a local web preview. */
-export function buildLocalWebPreviewProxyUrl(serverId: string, previewId: string, path = '/', accessToken?: string): string {
-  return buildLocalWebPreviewProxyUrlWithToken(serverId, previewId, path, accessToken);
-}
-
-export function buildLocalWebPreviewProxyUrlWithToken(serverId: string, previewId: string, path = '/', accessToken?: string): string {
-  const base = getApiBaseUrl();
-  const normalizedPath = normalizeLocalWebPreviewPath(path);
-  const url = new URL(`${base}/api/server/${encodeURIComponent(serverId)}/local-web/${encodeURIComponent(previewId)}${normalizedPath}`);
-  if (accessToken) {
-    url.searchParams.set(PREVIEW_ACCESS_TOKEN_QUERY_PARAM, accessToken);
-  }
+/** Build the WebSocket URL for opening an L4 TCP tunnel on the server. */
+export function buildLocalTcpTunnelWsUrl(wsPath: string, ticket: string): string {
+  const base = getApiBaseUrl() || (typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
+  const url = new URL(wsPath, base);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('ticket', ticket);
   return url.toString();
 }
 
@@ -316,8 +419,174 @@ let refreshPromise: Promise<boolean> | null = null;
 let _lastRefreshFailure: { status: number; body: string } | null = null;
 let _refreshRetryAt = 0;
 
-// Cross-tab mutex: prevent multiple tabs from refreshing simultaneously.
-// Uses BroadcastChannel to coordinate — only one tab refreshes at a time.
+// Cross-tab mutex: serialize cookie-reading/writing auth operations (refresh,
+// switch-account, logout, accounts, web login/register/password-change/passkey)
+// across all same-origin tabs/windows from pre-request cookie read until response
+// headers take effect. Uses Web Locks when available, with a localStorage lease
+// + BroadcastChannel/storage wakeup fallback for legacy/test environments.
+let _authCookieQueue: Promise<unknown> = Promise.resolve();
+let _authCookieEpoch = 0;
+let _inLockRefreshPromise: Promise<boolean> | null = null;
+const AUTH_COOKIE_LOCK_NAME = 'imcodes-auth-cookie-mutex';
+const AUTH_COOKIE_ACTIVE_USER_KEY = 'imcodes_cookie_active_user_v1';
+const AUTH_COOKIE_LEASE_MS = 15_000;
+// Bounded strictly below AUTH_COOKIE_LEASE_MS so a stalled /api/auth/refresh or
+// /api/auth/user/me releases the cross-tab Web Lock before waiters hit 503 busy.
+const AUTH_REFRESH_EXEC_TIMEOUT_MS = 12_000;
+let _authCookieLockWaitMs = AUTH_COOKIE_LEASE_MS;
+let _authRefreshExecTimeoutMs = AUTH_REFRESH_EXEC_TIMEOUT_MS;
+const _activeCookieMutexAbortFns = new Set<() => void>();
+
+function readCookieActiveUserMarker(): { userId: string | null; tabId?: string } | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(AUTH_COOKIE_ACTIVE_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { userId?: unknown; tabId?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      userId: typeof parsed.userId === 'string' && parsed.userId.trim() ? parsed.userId : null,
+      tabId: typeof parsed.tabId === 'string' ? parsed.tabId : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCookieActiveUserMarker(userId: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined' || _apiKey) return;
+    localStorage.setItem(
+      AUTH_COOKIE_ACTIVE_USER_KEY,
+      JSON.stringify({ userId: userId && userId.trim() ? userId : null, tabId: _refreshTabId, seq: Date.now() }),
+    );
+  } catch { /* ignore storage errors */ }
+}
+
+function dispatchAccountChangedWindowEvent(userId: string | null): void {
+  stopProactiveRefresh();
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('imcodes:account-changed', {
+        detail: { userId },
+      }));
+    } catch { /* ignore */ }
+  }
+}
+
+type AuthCookieMutexOptions = {
+  expectedEpoch?: number;
+  forceUnwindOnEpochReset?: boolean;
+};
+
+async function withCrossTabCookieMutex<T>(
+  fn: () => Promise<T>,
+  options: AuthCookieMutexOptions = {},
+): Promise<T> {
+  const startEpoch = options.expectedEpoch ?? _authCookieEpoch;
+  if (_authCookieEpoch !== startEpoch) {
+    throw new ApiError(503, 'auth_cookie_mutex_aborted');
+  }
+  if (typeof window === 'undefined' || _apiKey) {
+    return fn();
+  }
+  if (typeof navigator === 'undefined' || typeof navigator.locks?.request !== 'function') {
+    throw new ApiError(503, 'auth_cookie_mutex_unavailable');
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let acquired = false;
+  let timedOut = false;
+  let epochAborted = false;
+  const abortAcquisition = () => {
+    if (!acquired) {
+      epochAborted = true;
+      controller?.abort();
+    }
+  };
+  _activeCookieMutexAbortFns.add(abortAcquisition);
+  const timer = controller
+    ? setTimeout(() => {
+        if (!acquired) {
+          timedOut = true;
+          controller.abort();
+        }
+      }, _authCookieLockWaitMs)
+    : null;
+  try {
+    return await (navigator.locks.request as (
+      name: string,
+      options: { signal?: AbortSignal },
+      callback: () => Promise<T>,
+    ) => Promise<T>)(
+      AUTH_COOKIE_LOCK_NAME,
+      controller ? { signal: controller.signal } : {},
+      async () => {
+        if (_authCookieEpoch !== startEpoch || epochAborted) {
+          throw new ApiError(503, 'auth_cookie_mutex_aborted');
+        }
+        if (timedOut) {
+          throw new ApiError(503, 'auth_cookie_mutex_busy');
+        }
+        acquired = true;
+        if (timer !== null) clearTimeout(timer);
+        if (!options.forceUnwindOnEpochReset) {
+          // Non-abortable generic auth mutations (login/logout/switch-account) must hold
+          // the exclusive Web Lock until settled so a replacement operation never overlaps
+          // an in-flight cookie mutation on the origin.
+          return await fn();
+        }
+        let releaseEpochRace!: (err: unknown) => void;
+        const epochPromise = new Promise<never>((_resolve, reject) => {
+          releaseEpochRace = reject;
+        });
+        epochPromise.catch(() => {});
+        const onEpochReset = () => {
+          epochAborted = true;
+          releaseEpochRace(new ApiError(503, 'auth_cookie_mutex_aborted'));
+        };
+        _activeCookieMutexAbortFns.add(onEpochReset);
+        try {
+          const opPromise = Promise.resolve().then(fn);
+          opPromise.catch(() => {});
+          return await Promise.race([opPromise, epochPromise]);
+        } finally {
+          _activeCookieMutexAbortFns.delete(onEpochReset);
+        }
+      },
+    );
+  } catch (err) {
+    if (epochAborted || (!acquired && _authCookieEpoch !== startEpoch)) {
+      throw new ApiError(503, 'auth_cookie_mutex_aborted');
+    }
+    if (timedOut || (!acquired && controller?.signal.aborted && err instanceof DOMException && err.name === 'AbortError')) {
+      throw new ApiError(503, 'auth_cookie_mutex_busy');
+    }
+    throw err;
+  } finally {
+    _activeCookieMutexAbortFns.delete(abortAcquisition);
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+function enqueueAuthCookieOp<T>(
+  fn: (enqueuedEpoch: number) => Promise<T>,
+  options: { forceUnwindOnEpochReset?: boolean } = {},
+): Promise<T> {
+  const enqueuedEpoch = _authCookieEpoch;
+  const run = () => {
+    if (_authCookieEpoch !== enqueuedEpoch) {
+      return Promise.reject(new ApiError(503, 'auth_cookie_mutex_aborted'));
+    }
+    return withCrossTabCookieMutex(() => fn(enqueuedEpoch), {
+      expectedEpoch: enqueuedEpoch,
+      forceUnwindOnEpochReset: options.forceUnwindOnEpochReset,
+    });
+  };
+  const next = _authCookieQueue.then(run, run);
+  _authCookieQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
+
 const _refreshChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('imcodes-auth-refresh') : null;
 const REFRESH_LOCK_WAIT_MS = 5_000;
 const REFRESH_LOCK_STALE_MS = 15_000;
@@ -327,7 +596,7 @@ let _crossTabRefreshLocked = false;
 let _crossTabRefreshStartedAt = 0;
 const _crossTabRefreshWaiters = new Set<(ok: boolean) => void>();
 _refreshChannel?.addEventListener('message', (e) => {
-  const message = e.data as { type?: unknown; owner?: unknown; startedAt?: unknown; ok?: unknown } | string;
+  const message = e.data as { type?: unknown; owner?: unknown; startedAt?: unknown; ok?: unknown; userId?: unknown } | string;
   const type = typeof message === 'string' ? message : message?.type;
   if (type === 'refresh-start') {
     if (typeof message !== 'string' && message.owner === _refreshTabId) return;
@@ -344,13 +613,40 @@ _refreshChannel?.addEventListener('message', (e) => {
     for (const resolve of _crossTabRefreshWaiters) resolve(ok);
     _crossTabRefreshWaiters.clear();
   }
+  if (type === 'account-changed') {
+    if (typeof message !== 'string' && message.owner === _refreshTabId) return;
+    dispatchAccountChangedWindowEvent(
+      typeof message !== 'string' ? (typeof message.userId === 'string' ? message.userId : null) : null,
+    );
+  }
 });
 
 // Track the last successful refresh timestamp to rate-limit proactive refreshes.
 let _lastRefreshAt = 0;
 
-function publishRefreshMessage(message: { type: 'refresh-start'; owner: string; startedAt: number } | { type: 'refresh-done'; owner: string; ok: boolean }): void {
+function publishRefreshMessage(
+  message:
+    | { type: 'refresh-start'; owner: string; startedAt: number }
+    | { type: 'refresh-done'; owner: string; ok: boolean }
+    | { type: 'account-changed'; owner: string; userId: string | null }
+    | { type: 'cookie-op-done'; owner: string },
+): void {
   try { _refreshChannel?.postMessage(message); } catch { /* a closed channel must not break auth */ }
+}
+
+/** Notify sibling tabs when a cookie auth change occurs via external/redirect flows (e.g. OAuth). */
+export function syncWebCookieUserMarker(userId: string | null, options?: { broadcastIfChanged?: boolean }): void {
+  if (typeof window === 'undefined' || _apiKey) return;
+  const prev = readCookieActiveUserMarker();
+  writeCookieActiveUserMarker(userId);
+  if (
+    options?.broadcastIfChanged
+    && prev
+    && prev.tabId !== _refreshTabId
+    && prev.userId !== userId
+  ) {
+    publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId });
+  }
 }
 
 async function waitForCrossTabRefresh(): Promise<boolean | null> {
@@ -371,8 +667,11 @@ async function waitForCrossTabRefresh(): Promise<boolean | null> {
   });
 }
 
-async function verifyCurrentSession(): Promise<boolean> {
-  const res = await rawFetch('/api/auth/user/me');
+async function verifyCurrentSession(signal?: AbortSignal, expectedEpoch?: number): Promise<boolean> {
+  const res = await rawFetch('/api/auth/user/me', { signal }, _baseUrl, expectedEpoch);
+  if (expectedEpoch !== undefined && _authCookieEpoch !== expectedEpoch) {
+    throw new ApiError(503, 'auth_cookie_mutex_aborted');
+  }
   if (res.ok) {
     _lastRefreshAt = Date.now();
     return true;
@@ -381,94 +680,196 @@ async function verifyCurrentSession(): Promise<boolean> {
   return false;
 }
 
-async function doRefresh(): Promise<boolean> {
-  // If another tab is refreshing, wait for its completion message instead of
-  // assuming success after a fixed delay. A stale lock is only taken over
-  // after a bounded wait and a failed /me confirmation.
-  if (_crossTabRefreshLocked) {
-    const waited = await waitForCrossTabRefresh();
-    if (waited !== null) {
-      if (waited) return verifyCurrentSession();
-      _crossTabRefreshLocked = false;
-      _crossTabRefreshStartedAt = 0;
-    } else {
-      const verified = await verifyCurrentSession();
-      if (verified) return true;
-      if (Date.now() - _crossTabRefreshStartedAt < REFRESH_LOCK_STALE_MS) {
-        _lastRefreshFailure = { status: 503, body: 'auth_refresh_coordination_pending' };
-        _refreshRetryAt = Date.now() + REFRESH_COORDINATION_RETRY_MS;
-        throw new ApiError(503, 'auth_refresh_coordination_pending');
-      }
-      _crossTabRefreshLocked = false;
-      _crossTabRefreshStartedAt = 0;
-    }
-  }
-  const refreshStartedAt = Date.now();
-  _crossTabRefreshLocked = true;
-  _crossTabRefreshStartedAt = refreshStartedAt;
-  publishRefreshMessage({ type: 'refresh-start', owner: _refreshTabId, startedAt: refreshStartedAt });
-  const hasCsrf = !!getCsrfToken();
-  const hasSession = document.cookie.includes(COOKIE_SESSION);
-  const hasRefresh = document.cookie.includes('rcc_refresh');
-  console.warn(`[auth] doRefresh: cookies present: session=${hasSession} refresh=${hasRefresh} csrf=${hasCsrf}`);
+async function performSingleRefreshHttp(): Promise<boolean> {
+  const startAuthEpoch = _authCookieEpoch;
+  const isSameEpoch = () => _authCookieEpoch === startAuthEpoch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  let rejectRace!: (err: unknown) => void;
+  const abortRace = new Promise<never>((_resolve, reject) => {
+    rejectRace = reject;
+  });
+  abortRace.catch(() => {});
 
-  // Use rawFetch so the CSRF token is automatically attached
+  const onEpochAbort = () => {
+    const err = new ApiError(503, 'auth_cookie_mutex_aborted');
+    controller?.abort(err);
+    rejectRace(err);
+  };
+  _activeCookieMutexAbortFns.add(onEpochAbort);
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    const timeoutErr = new ApiError(503, 'auth_refresh_timeout');
+    controller?.abort(timeoutErr);
+    rejectRace(timeoutErr);
+  }, _authRefreshExecTimeoutMs);
+
   let refreshOk = false;
-  try {
-    const res = await rawFetch('/api/auth/refresh', { method: 'POST' });
-  // 5xx means server is temporarily unavailable, not that the session expired.
-  // Throw so callers can distinguish "no session" (false) from "server down" (throws).
-  if (res.status >= 500) {
-    const body = await res.text().catch(() => '');
-    console.warn(`[auth] doRefresh: server error ${res.status}: ${body}`);
-    _lastRefreshFailure = { status: res.status, body };
-    _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
-    throw new ApiError(res.status, body);
-  }
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    console.warn(`[auth] doRefresh FAILED: ${res.status}: ${body}`);
-    if (res.status !== 401 && res.status !== 403) {
-      _lastRefreshFailure = { status: res.status, body };
-      let retryAfterMs = RETRY_REFRESH_MS;
-      try {
-        const parsed = JSON.parse(body) as { retryAfterMs?: unknown };
-        if (typeof parsed.retryAfterMs === 'number' && Number.isFinite(parsed.retryAfterMs)) {
-          retryAfterMs = Math.max(1000, parsed.retryAfterMs);
+
+  const execute = async (): Promise<boolean> => {
+    // If another tab is refreshing, wait for its completion message instead of
+    // assuming success after a fixed delay. A stale lock is only taken over
+    // after a bounded wait and a failed /me confirmation.
+    if (_crossTabRefreshLocked) {
+      const waited = await waitForCrossTabRefresh();
+      if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
+      if (waited !== null) {
+        if (waited) return verifyCurrentSession(controller?.signal, startAuthEpoch);
+        _crossTabRefreshLocked = false;
+        _crossTabRefreshStartedAt = 0;
+      } else {
+        const verified = await verifyCurrentSession(controller?.signal, startAuthEpoch);
+        if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
+        if (verified) return true;
+        if (Date.now() - _crossTabRefreshStartedAt < REFRESH_LOCK_STALE_MS) {
+          _lastRefreshFailure = { status: 503, body: 'auth_refresh_coordination_pending' };
+          _refreshRetryAt = Date.now() + REFRESH_COORDINATION_RETRY_MS;
+          throw new ApiError(503, 'auth_refresh_coordination_pending');
         }
-      } catch { /* body is not JSON */ }
-      _refreshRetryAt = Date.now() + retryAfterMs;
+        _crossTabRefreshLocked = false;
+        _crossTabRefreshStartedAt = 0;
+      }
+    }
+    const refreshStartedAt = Date.now();
+    _crossTabRefreshLocked = true;
+    _crossTabRefreshStartedAt = refreshStartedAt;
+    publishRefreshMessage({ type: 'refresh-start', owner: _refreshTabId, startedAt: refreshStartedAt });
+    const hasCsrf = !!getCsrfToken();
+    const hasSession = document.cookie.includes(COOKIE_SESSION);
+    const hasRefresh = document.cookie.includes('rcc_refresh');
+    console.warn(`[auth] doRefresh: cookies present: session=${hasSession} refresh=${hasRefresh} csrf=${hasCsrf}`);
+
+    // Use rawFetch so the CSRF token is automatically attached.
+    // Never bind this to any individual caller's AbortSignal: a canceled caller
+    // must never abort a shared in-flight refresh for concurrent callers.
+    const res = await rawFetch('/api/auth/refresh', { method: 'POST', signal: controller?.signal }, _baseUrl, startAuthEpoch);
+    if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
+    // 5xx means server is temporarily unavailable, not that the session expired.
+    // Throw so callers can distinguish "no session" (false) from "server down" (throws).
+    if (res.status >= 500) {
+      const body = await res.text().catch(() => '');
+      if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
+      console.warn(`[auth] doRefresh: server error ${res.status}: ${body}`);
+      _lastRefreshFailure = { status: res.status, body };
+      _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
+      throw new ApiError(res.status, body);
+    }
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
+      console.warn(`[auth] doRefresh FAILED: ${res.status}: ${body}`);
+      if (res.status !== 401 && res.status !== 403) {
+        _lastRefreshFailure = { status: res.status, body };
+        let retryAfterMs = RETRY_REFRESH_MS;
+        try {
+          const parsed = JSON.parse(body) as { retryAfterMs?: unknown };
+          if (typeof parsed.retryAfterMs === 'number' && Number.isFinite(parsed.retryAfterMs)) {
+            retryAfterMs = Math.max(1000, parsed.retryAfterMs);
+          }
+        } catch { /* body is not JSON */ }
+        _refreshRetryAt = Date.now() + retryAfterMs;
+      } else {
+        _lastRefreshFailure = null;
+        _refreshRetryAt = 0;
+      }
     } else {
       _lastRefreshFailure = null;
       _refreshRetryAt = 0;
+      _lastRefreshAt = Date.now();
+      console.warn(`[auth] doRefresh OK — token refreshed`);
+      refreshOk = true;
     }
-  } else {
-    _lastRefreshFailure = null;
-    _refreshRetryAt = 0;
-    _lastRefreshAt = Date.now();
-    console.warn(`[auth] doRefresh OK — token refreshed`);
-    refreshOk = true;
-  }
-  return res.ok;
+    return res.ok;
+  };
+
+  try {
+    const execPromise = execute();
+    execPromise.catch(() => {});
+    return await Promise.race([execPromise, abortRace]);
   } catch (error) {
+    if (!isSameEpoch()) {
+      throw new ApiError(503, 'auth_cookie_mutex_aborted');
+    }
+    if (timedOut) {
+      _lastRefreshFailure = { status: 503, body: 'auth_refresh_timeout' };
+      _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
+      throw new ApiError(503, 'auth_refresh_timeout');
+    }
     if (error instanceof ApiError && error.status >= 500) throw error;
     const body = error instanceof Error ? error.message : 'server_unavailable';
     _lastRefreshFailure = { status: 503, body };
     _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
     throw error;
   } finally {
-    _crossTabRefreshLocked = false;
-    _crossTabRefreshStartedAt = 0;
-    publishRefreshMessage({ type: 'refresh-done', owner: _refreshTabId, ok: refreshOk });
+    clearTimeout(timer);
+    _activeCookieMutexAbortFns.delete(onEpochAbort);
+    if (isSameEpoch()) {
+      _crossTabRefreshLocked = false;
+      _crossTabRefreshStartedAt = 0;
+      publishRefreshMessage({ type: 'refresh-done', owner: _refreshTabId, ok: refreshOk });
+    }
   }
+}
+
+async function doRefresh(): Promise<boolean> {
+  const startExpectedUserId = _expectedUserId;
+  const startAuthEpoch = _authIdentityEpoch;
+  const startCookieUser = readCookieActiveUserMarker()?.userId ?? null;
+  return enqueueAuthCookieOp(async (enqueuedEpoch) => {
+    if (_authCookieEpoch !== enqueuedEpoch) {
+      throw new ApiError(503, 'auth_cookie_mutex_aborted');
+    }
+    const currentCookieMarker = readCookieActiveUserMarker();
+    const currentCookieUser = currentCookieMarker?.userId ?? null;
+    const expectedMismatch = Boolean(startExpectedUserId && _expectedUserId !== startExpectedUserId);
+    const cookieUserChanged = Boolean(
+      currentCookieMarker
+      && currentCookieMarker.tabId !== _refreshTabId
+      && (
+        (startExpectedUserId && currentCookieUser !== startExpectedUserId)
+        || (startCookieUser && currentCookieUser !== startCookieUser)
+      ),
+    );
+    if (_authIdentityEpoch !== startAuthEpoch || expectedMismatch || cookieUserChanged) {
+      _lastRefreshFailure = { status: 409, body: AUTH_IDENTITY_ERRORS.CHANGED };
+      _refreshRetryAt = 0;
+      if (cookieUserChanged) {
+        dispatchAccountChangedWindowEvent(currentCookieUser);
+      }
+      return false;
+    }
+    return performSingleRefreshHttp();
+  }, { forceUnwindOnEpochReset: true });
 }
 
 /** Attempt a token refresh. Returns true if successful. Exported for use by WsClient. */
 export async function refreshSession(): Promise<boolean> {
   if (!refreshPromise) {
-    refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
+    const p = doRefresh().finally(() => {
+      if (refreshPromise === p) refreshPromise = null;
+    });
+    refreshPromise = p;
   }
   return refreshPromise;
+}
+
+/**
+ * Resolve refresh for an apiFetch 401/CSRF retry.
+ * Callers already inside `enqueueAuthCookieOp` (`heldLock=true`) MUST never await an
+ * externally queued `refreshPromise` (which waits behind this very lock) or the queue deadlocks.
+ */
+function triggerRefreshForFetch(heldLock: boolean): Promise<boolean> {
+  if (heldLock) {
+    if (!_inLockRefreshPromise) {
+      const p = performSingleRefreshHttp().finally(() => {
+        if (_inLockRefreshPromise === p) _inLockRefreshPromise = null;
+      });
+      _inLockRefreshPromise = p;
+    }
+    return _inLockRefreshPromise;
+  }
+  return refreshSession();
 }
 
 /**
@@ -622,11 +1023,20 @@ function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise<void>
   });
 }
 
-async function rawFetch(path: string, opts: RequestInit = {}, baseUrl = _baseUrl): Promise<Response> {
-  const signal = opts.signal;
+type ApiRequestInit = RequestInit & {
+  bearerToken?: string;
+  expectedUserId?: string | null;
+  skipAuthExpired?: boolean;
+};
+
+async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl, cookieEpoch?: number): Promise<Response> {
+  const { bearerToken, expectedUserId: explicitExpectedUserId, skipAuthExpired: _skipAuthExpired, ...fetchOpts } = opts;
+  const effectiveBearer = bearerToken?.trim() || _apiKey;
+  const signal = fetchOpts.signal;
   throwIfAborted(signal);
-  const headers = new Headers(opts.headers);
-  if (!headers.has('Content-Type') && opts.body && !(opts.body instanceof FormData)) {
+  assertCookieEpoch(cookieEpoch);
+  const headers = new Headers(fetchOpts.headers);
+  if (!headers.has('Content-Type') && fetchOpts.body && !(fetchOpts.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
   if (!headers.has(CLIENT_TIMEZONE_HEADER)) {
@@ -635,8 +1045,9 @@ async function rawFetch(path: string, opts: RequestInit = {}, baseUrl = _baseUrl
       if (timezone) headers.set(CLIENT_TIMEZONE_HEADER, timezone);
     } catch { /* restricted or incomplete Intl runtime — cron writes still carry their explicit body value */ }
   }
-  if (_expectedUserId && !headers.has(EXPECTED_USER_ID_HEADER)) {
-    headers.set(EXPECTED_USER_ID_HEADER, _expectedUserId);
+  const effectiveExpectedUserId = explicitExpectedUserId !== undefined ? explicitExpectedUserId : _expectedUserId;
+  if (effectiveExpectedUserId && !headers.has(EXPECTED_USER_ID_HEADER)) {
+    headers.set(EXPECTED_USER_ID_HEADER, effectiveExpectedUserId);
   }
   if (path.startsWith('/api/auth/') && !path.includes('ws-ticket')) {
     try {
@@ -649,23 +1060,25 @@ async function rawFetch(path: string, opts: RequestInit = {}, baseUrl = _baseUrl
       /* telemetry headers are best-effort — don't block auth requests */
     }
     throwIfAborted(signal);
+    assertCookieEpoch(cookieEpoch);
   }
-  if (_apiKey) {
-    // Native: Bearer token auth (CSRF middleware skips Bearer auth requests)
-    headers.set('Authorization', `Bearer ${_apiKey}`);
+  if (effectiveBearer) {
+    // Native / explicit bearer token auth (CSRF middleware skips Bearer auth requests)
+    headers.set('Authorization', `Bearer ${effectiveBearer}`);
   } else {
     // Web: cookie auth + CSRF token
-    const method = (opts.method ?? 'GET').toUpperCase();
+    const method = (fetchOpts.method ?? 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
       const csrf = getCsrfToken();
       if (csrf) headers.set(HEADER_CSRF, csrf);
     }
   }
   throwIfAborted(signal);
-  // Native (Bearer auth): omit credentials — no cookies needed, and 'include' would
+  assertCookieEpoch(cookieEpoch);
+  // Native / explicit Bearer auth: omit credentials — no cookies needed, and 'include' would
   // require Access-Control-Allow-Credentials from the server (cross-origin from capacitor://).
   // Web (cookie auth): include credentials so HttpOnly cookies are sent.
-  const fetchPromise = fetch(`${baseUrl}${path}`, { ...opts, headers, credentials: _apiKey ? 'omit' : 'include' });
+  const fetchPromise = fetch(`${baseUrl}${path}`, { ...fetchOpts, headers, credentials: effectiveBearer ? 'omit' : 'include' });
   return waitForPromiseWithSignal(fetchPromise, signal);
 }
 
@@ -680,38 +1093,13 @@ async function rawFetchUrl(url: string, opts: RequestInit = {}): Promise<Respons
   return rawFetch(`${resolved.pathname}${resolved.search}`, opts, resolved.origin);
 }
 
-export interface LocalWebPreviewCreateResponse {
-  previewId: string;
-  previewUrl?: string;
-  previewAccessToken?: string;
-  serverId?: string;
+export interface LocalTcpTunnelTicketResponse {
+  ok: boolean;
+  ticket: string;
+  serverId: string;
   port: number;
-  path: string;
-  expiresAt?: string | number | null;
-}
-
-interface RawLocalWebPreviewCreateResponse {
-  ok?: boolean;
-  preview?: {
-    id: string;
-    url?: string;
-    accessToken?: string;
-    serverId?: string;
-    port: number;
-    path: string;
-    expiresAt?: string | number | null;
-  };
-  previewId?: string;
-  previewUrl?: string;
-  previewAccessToken?: string;
-  serverId?: string;
-  port?: number;
-  path?: string;
-  expiresAt?: string | number | null;
-}
-
-export interface LocalWebPreviewCloseResponse {
-  ok: true;
+  wsPath: string;
+  expiresAt: number;
 }
 
 export interface NativeAuthExchangeResponse {
@@ -720,47 +1108,17 @@ export interface NativeAuthExchangeResponse {
   keyId: string;
 }
 
-export async function createLocalWebPreview(
+export async function requestLocalTcpTunnelTicket(
   serverId: string,
   port: number,
-  path = '/',
-): Promise<LocalWebPreviewCreateResponse> {
-  const response = await apiFetch<RawLocalWebPreviewCreateResponse>(`/api/server/${encodeURIComponent(serverId)}/local-web-preview`, {
-    method: 'POST',
-    body: JSON.stringify({ port, path: normalizeLocalWebPreviewPath(path) }),
-  });
-
-  if (response.preview) {
-    return {
-      previewId: response.preview.id,
-      previewUrl: response.preview.url,
-      previewAccessToken: response.preview.accessToken,
-      serverId: response.preview.serverId,
-      port: response.preview.port,
-      path: response.preview.path,
-      expiresAt: response.preview.expiresAt,
-    };
-  }
-
-  if (response.previewId && typeof response.port === 'number' && typeof response.path === 'string') {
-    return {
-      previewId: response.previewId,
-      previewUrl: response.previewUrl,
-      previewAccessToken: response.previewAccessToken,
-      serverId: response.serverId,
-      port: response.port,
-      path: response.path,
-      expiresAt: response.expiresAt,
-    };
-  }
-
-  throw new Error('Invalid preview create response');
-}
-
-export async function closeLocalWebPreview(serverId: string, previewId: string): Promise<LocalWebPreviewCloseResponse> {
-  return apiFetch(`/api/server/${encodeURIComponent(serverId)}/local-web-preview/${encodeURIComponent(previewId)}`, {
-    method: 'DELETE',
-  });
+): Promise<LocalTcpTunnelTicketResponse> {
+  return apiFetch<LocalTcpTunnelTicketResponse>(
+    `/api/server/${encodeURIComponent(serverId)}/tcp-tunnel/ticket`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ port }),
+    },
+  );
 }
 
 export interface SessionIdentityAccessContext {
@@ -843,11 +1201,15 @@ export async function clearSessionIdentityProfile(
 const NON_SESSION_AUTH_PATHS = new Set([
   '/api/auth/refresh',
   '/api/auth/register',
+  '/api/auth/email/config',
   '/api/auth/password/login',
   '/api/auth/password/register',
+  '/api/auth/password/reset',
   '/api/auth/token-exchange',
   '/api/auth/logout',
+  '/api/auth/switch-account',
   '/api/auth/passkey/native',
+  '/api/auth/passkey/desktop/exchange',
 ]);
 
 const NON_SESSION_AUTH_PREFIXES = [
@@ -900,76 +1262,258 @@ async function read401BodyBounded(
   }
 }
 
+export function isAuthIdentityChangedBody(body: string): boolean {
+  const trimmed = body.trim();
+  if (!trimmed) return false;
+  if (trimmed === AUTH_IDENTITY_ERRORS.CHANGED || trimmed === 'expected_user_id_mismatch') {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: unknown; code?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const topCode = typeof parsed.error === 'string'
+      ? parsed.error
+      : typeof parsed.code === 'string'
+        ? parsed.code
+        : '';
+    return topCode === AUTH_IDENTITY_ERRORS.CHANGED || topCode === 'expected_user_id_mismatch';
+  } catch {
+    return false;
+  }
+}
+
+function isStaleRequestBinding(
+  startBaseUrl: string,
+  startExpectedUserId: string | null,
+  startAuthEpoch: number,
+  explicitExpectedUserId?: string | null,
+): boolean {
+  if (_baseUrl !== startBaseUrl || _authIdentityEpoch !== startAuthEpoch) return true;
+  if (explicitExpectedUserId === undefined && startExpectedUserId !== null && _expectedUserId !== startExpectedUserId) {
+    return true;
+  }
+  return false;
+}
+
+function assertCookieEpoch(cookieEpoch?: number): void {
+  if (cookieEpoch !== undefined && _authCookieEpoch !== cookieEpoch) {
+    throw new ApiError(503, 'auth_cookie_mutex_aborted');
+  }
+}
+
+async function throw409ApiError(
+  res: Response,
+  signal: AbortSignal | null | undefined,
+  startBaseUrl: string,
+  startExpectedUserId: string | null,
+  startAuthEpoch: number,
+  explicitExpectedUserId?: string | null,
+  cookieEpoch?: number,
+): Promise<never> {
+  const body = await readResponseTextWithSignal(res, signal);
+  throwIfAborted(signal);
+  assertCookieEpoch(cookieEpoch);
+  if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, explicitExpectedUserId)) {
+    throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+  }
+  if (isAuthIdentityChangedBody(body)) {
+    _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
+  }
+  throw new ApiError(res.status, body);
+}
+
+function assertSameRequestBinding(
+  startBaseUrl: string,
+  startExpectedUserId: string | null,
+  startAuthEpoch: number,
+  cookieEpoch?: number,
+): void {
+  assertCookieEpoch(cookieEpoch);
+  if (_baseUrl !== startBaseUrl || _expectedUserId !== startExpectedUserId || _authIdentityEpoch !== startAuthEpoch) {
+    throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+  }
+}
+
+const COOKIE_MUTATING_AUTH_PATHS = new Set([
+  '/api/auth/switch-account',
+  '/api/auth/logout',
+  '/api/auth/accounts',
+  '/api/auth/password/login',
+  '/api/auth/password/register',
+  '/api/auth/password/change',
+  '/api/auth/passkey/login/complete',
+  '/api/auth/passkey/register/complete',
+  '/api/auth/passkey/desktop/exchange',
+  '/api/auth/passkey/password/setup',
+]);
+
+function isNativeAuthRequestBody(body: BodyInit | null | undefined): boolean {
+  if (typeof body !== 'string') return false;
+  try {
+    const parsed = JSON.parse(body) as { native?: unknown } | null;
+    return parsed?.native === true;
+  } catch {
+    return false;
+  }
+}
+
+function parseLogoutBodyUserId(body: BodyInit | null | undefined): { all?: boolean; userId?: string } | null {
+  if (typeof body !== 'string') return null;
+  try {
+    const parsed = JSON.parse(body) as { all?: unknown; userId?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      all: parsed.all === true,
+      userId: typeof parsed.userId === 'string' ? parsed.userId : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
-  opts: RequestInit = {},
+  opts: ApiRequestInit = {},
 ): Promise<T> {
-  throwIfAborted(opts.signal);
+  const normalizedPath = normalizeApiPath(path);
+  const isNativeQuery = path.includes('native=1') || isNativeAuthRequestBody(opts.body);
+  const isCookieAccountMutation =
+    COOKIE_MUTATING_AUTH_PATHS.has(normalizedPath)
+    && !(opts.bearerToken?.trim() || _apiKey || isNativeQuery);
+  if (isCookieAccountMutation) {
+    if (normalizedPath === '/api/auth/switch-account' || normalizedPath === '/api/auth/logout') {
+      stopProactiveRefresh();
+    }
+    return enqueueAuthCookieOp(async (enqueuedEpoch) => {
+      if (_authCookieEpoch !== enqueuedEpoch) {
+        throw new ApiError(503, 'auth_cookie_mutex_aborted');
+      }
+      const result = await apiFetchInner<T>(path, opts, { heldAuthCookieQueue: true, cookieEpoch: enqueuedEpoch });
+      if (_authCookieEpoch !== enqueuedEpoch) {
+        throw new ApiError(503, 'auth_cookie_mutex_aborted');
+      }
+      if (normalizedPath === '/api/auth/switch-account') {
+        const switchedUserId = (result as { user?: { id?: string } } | null)?.user?.id ?? null;
+        writeCookieActiveUserMarker(switchedUserId);
+        publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: switchedUserId });
+      } else if (normalizedPath === '/api/auth/logout') {
+        const logoutBody = parseLogoutBodyUserId(opts.body);
+        const remaining = (result as { remainingAccounts?: unknown } | null)?.remainingAccounts;
+        const affectedActive = !logoutBody?.userId || logoutBody.all || logoutBody.userId === _expectedUserId || remaining === 0;
+        if (affectedActive) {
+          writeCookieActiveUserMarker(null);
+          publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: null });
+        }
+      } else if (normalizedPath !== '/api/auth/accounts') {
+        const payload = result as {
+          passwordMustChange?: boolean;
+          pending?: boolean;
+          userId?: string;
+          user?: { id?: string };
+        } | null;
+        if (!payload?.passwordMustChange && !payload?.pending) {
+          const nextUserId = payload?.userId ?? payload?.user?.id ?? null;
+          writeCookieActiveUserMarker(nextUserId);
+          publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: nextUserId });
+        }
+      }
+      return result;
+    });
+  }
+  return apiFetchInner<T>(path, opts, { heldAuthCookieQueue: false });
+}
 
-  const res = await rawFetch(path, opts);
+async function apiFetchInner<T = unknown>(
+  path: string,
+  opts: ApiRequestInit = {},
+  internalOpts: { heldAuthCookieQueue: boolean; cookieEpoch?: number },
+): Promise<T> {
+  const startBaseUrl = _baseUrl;
+  const startExpectedUserId = opts.expectedUserId !== undefined ? opts.expectedUserId : _expectedUserId;
+  const startAuthEpoch = _authIdentityEpoch;
+  const cookieEpoch = internalOpts.cookieEpoch;
+  throwIfAborted(opts.signal);
+  assertCookieEpoch(cookieEpoch);
+
+  const res = await rawFetch(path, opts, _baseUrl, cookieEpoch);
 
   throwIfAborted(opts.signal);
+  assertCookieEpoch(cookieEpoch);
 
   if (res.status === 409) {
-    const body = await readResponseTextWithSignal(res, opts.signal);
-    throwIfAborted(opts.signal);
-    if (body.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
-      _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
-    }
-    throw new ApiError(res.status, body);
+    return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
   }
 
   if (res.status === 401) {
-    if (isNonSessionAuthPath(path)) {
+    if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
+      throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+    if (opts.skipAuthExpired || isNonSessionAuthPath(path)) {
       const body = await readResponseTextWithSignal(res, opts.signal);
+      assertCookieEpoch(cookieEpoch);
       throw new ApiError(res.status, body);
     }
     if (isCredentialVerification401Path(path)) {
       const body = await read401BodyBounded(res, opts.signal);
+      assertCookieEpoch(cookieEpoch);
       const errorCode = body === null ? null : parseApiErrorCode(body);
       if (body !== null && errorCode !== null && CREDENTIAL_VERIFICATION_401_ERRORS.has(errorCode)) {
         throw new ApiError(res.status, body);
       }
+    }
+    // Request-scoped bearer token (such as temporary forced password-change handover) must fail
+    // closed without mutating global API key state or falling back to cookie refresh.
+    if (opts.bearerToken?.trim()) {
+      const body = await readResponseTextWithSignal(res, opts.signal);
+      assertCookieEpoch(cookieEpoch);
+      throw new ApiError(res.status, body);
     }
     // Native mobile auth is a long-lived Bearer API key, not a refresh-cookie
     // session. An endpoint-specific 401 (for example, a newly added route that
     // has not yet accepted API keys) must never erase a still-valid app login.
     if (_apiKey) {
       throwIfAborted(opts.signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       console.warn(`[auth] bearer 401 on ${path} — verifying account before changing login state`);
       let verifyRes: Response;
       try {
-        verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal });
+        verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal }, _baseUrl, cookieEpoch);
       } catch (err) {
         if (opts.signal?.aborted) throw err;
+        assertCookieEpoch(cookieEpoch);
         throw new ApiError(503, 'server_unavailable');
       }
       throwIfAborted(opts.signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       if (verifyRes.ok) {
         if (path === '/api/auth/user/me') {
-          return await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+          const json = await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+          assertCookieEpoch(cookieEpoch);
+          return json;
         }
-        const retryRes = await rawFetch(path, opts);
+        const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
         throwIfAborted(opts.signal);
+        assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          const body = await readResponseTextWithSignal(retryRes, opts.signal);
-          throwIfAborted(opts.signal);
-          if (body.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
-            _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
-          }
-          throw new ApiError(retryRes.status, body);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          assertCookieEpoch(cookieEpoch);
           throw new ApiError(retryRes.status, body);
         }
-        return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        return json;
       }
       if (verifyRes.status >= 500) {
         const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
+        assertCookieEpoch(cookieEpoch);
         throw new ApiError(verifyRes.status, body || 'server_unavailable');
       }
       throwIfAborted(opts.signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       _onAuthExpired?.(`401 on ${path} — bearer account verification failed`);
       throw new ApiError(401, 'session_expired');
     }
@@ -979,41 +1523,54 @@ export async function apiFetch<T = unknown>(
     // A single failure might be transient (e.g., CSRF mismatch after cookie rotation).
     for (let attempt = 0; attempt < 2; attempt++) {
       throwIfAborted(opts.signal);
-      if (!refreshPromise) {
-        refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
-      }
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+      const refreshAttemptPromise = triggerRefreshForFetch(Boolean(internalOpts.heldAuthCookieQueue));
       let ok: boolean;
       try {
-        ok = await waitForPromiseWithSignal(refreshPromise, opts.signal);
+        ok = await waitForPromiseWithSignal(refreshAttemptPromise, opts.signal);
       } catch (err) {
         if (opts.signal?.aborted) throw err;
+        assertCookieEpoch(cookieEpoch);
+        if (err instanceof ApiError && err.status === 409) throw err;
+        if (err instanceof ApiError && err.status === 503 && err.body === 'auth_cookie_mutex_aborted') throw err;
         // Refresh threw (5xx or network error) — server unavailable, not session expired.
         throw new ApiError(503, 'server_unavailable');
       }
       throwIfAborted(opts.signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+      if (_lastRefreshFailure?.status === 409) {
+        throw new ApiError(409, _lastRefreshFailure.body || AUTH_IDENTITY_ERRORS.CHANGED);
+      }
       if (ok) {
-        const retryRes = await rawFetch(path, opts);
+        const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
         throwIfAborted(opts.signal);
+        assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          const body = await readResponseTextWithSignal(retryRes, opts.signal);
-          throwIfAborted(opts.signal);
-          if (body.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
-            _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
-          }
-          throw new ApiError(retryRes.status, body);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          assertCookieEpoch(cookieEpoch);
           throw new ApiError(retryRes.status, body);
         }
-        return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        if (
+          (opts.expectedUserId === undefined && startExpectedUserId !== null)
+          || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
+        ) {
+          assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+        }
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        return json;
       }
       // First attempt failed — wait briefly and retry once (cookies may have been updated)
       if (attempt === 0) {
         await sleepWithSignal(1000, opts.signal);
+        assertCookieEpoch(cookieEpoch);
       }
     }
     throwIfAborted(opts.signal);
+    assertCookieEpoch(cookieEpoch);
     // 429 and other non-auth refresh failures are transient. Do not verify
     // /me and call onAuthExpired: the current session may still be valid.
     if (_lastRefreshFailure && _lastRefreshFailure.status !== 401 && _lastRefreshFailure.status !== 403) {
@@ -1021,97 +1578,145 @@ export async function apiFetch<T = unknown>(
     }
     // Both refresh attempts failed — but verify session is truly expired before logout.
     // Another tab may have refreshed successfully and our cookies are now valid.
+    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
     let verifyRes: Response;
     try {
-      verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal });
+      verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal }, _baseUrl, cookieEpoch);
     } catch (err) {
       if (opts.signal?.aborted) throw err;
+      assertCookieEpoch(cookieEpoch);
       throw new ApiError(503, 'server_unavailable');
     }
     throwIfAborted(opts.signal);
+    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
     if (verifyRes.ok) {
       console.warn(`[auth] refresh failed but /me succeeded — session still valid, retrying original request`);
       _lastRefreshAt = Date.now();
       if (path === '/api/auth/user/me') {
-        return await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+        const json = await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        return json;
       }
-      const retryRes = await rawFetch(path, opts);
+      const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
       throwIfAborted(opts.signal);
-      if (retryRes.status === 409) {
-        const body = await readResponseTextWithSignal(retryRes, opts.signal);
-        throwIfAborted(opts.signal);
-        if (body.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
-          _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
-        }
-        throw new ApiError(retryRes.status, body);
-      }
-      if (!retryRes.ok) {
-        const body = await readResponseTextWithSignal(retryRes, opts.signal);
-        throw new ApiError(retryRes.status, body);
-      }
-      return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
-    }
-    if (verifyRes.status >= 500) {
-      const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
-      throw new ApiError(verifyRes.status, body || 'server_unavailable');
-    }
-    throwIfAborted(opts.signal);
-    console.warn(`[auth] LOGOUT: refresh failed twice + /me failed for ${path}, triggering onAuthExpired`);
-    _onAuthExpired?.(`401 on ${path} — refresh failed twice`);
-    throw new ApiError(401, 'session_expired');
-  }
-
-  // CSRF token mismatch (cookie expired) — refresh session to get new CSRF cookie, then retry
-  if (res.status === 403) {
-    const body = await readResponseTextWithSignal(res, opts.signal);
-    throwIfAborted(opts.signal);
-    if (body.includes('csrf_rejected')) {
-      console.warn(`[auth] CSRF rejected on ${path} — refreshing session for new CSRF cookie`);
-      if (!refreshPromise) {
-        refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
-      }
-      try {
-        const ok = await waitForPromiseWithSignal(refreshPromise, opts.signal);
-        throwIfAborted(opts.signal);
-        if (ok) {
-          const retryRes = await rawFetch(path, opts);
+      assertCookieEpoch(cookieEpoch);
+        if (retryRes.status === 409) {
+          const body = await readResponseTextWithSignal(retryRes, opts.signal);
           throwIfAborted(opts.signal);
-          if (retryRes.status === 409) {
-            const retryBody = await readResponseTextWithSignal(retryRes, opts.signal);
-            throwIfAborted(opts.signal);
-            if (retryBody.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
-              _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
-            }
-            throw new ApiError(retryRes.status, retryBody);
+          assertCookieEpoch(cookieEpoch);
+          if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
+            throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
           }
-          if (!retryRes.ok) {
-            const retryBody = await readResponseTextWithSignal(retryRes, opts.signal);
-            throw new ApiError(retryRes.status, retryBody);
+          if (body.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
+            _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
           }
-          return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+          throw new ApiError(retryRes.status, body);
         }
-      } catch (err) {
-        if (opts.signal?.aborted) throw err;
-        /* refresh failed */
+        if (!retryRes.ok) {
+          const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          assertCookieEpoch(cookieEpoch);
+          throw new ApiError(retryRes.status, body);
+        }
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        return json;
+      }
+      if (verifyRes.status >= 500) {
+        const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
+        assertCookieEpoch(cookieEpoch);
+        throw new ApiError(verifyRes.status, body || 'server_unavailable');
       }
       throwIfAborted(opts.signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+      console.warn(`[auth] LOGOUT: refresh failed twice + /me failed for ${path}, triggering onAuthExpired`);
+      _onAuthExpired?.(`401 on ${path} — refresh failed twice`);
+      throw new ApiError(401, 'session_expired');
+    }
+
+    // CSRF token mismatch (cookie expired) — refresh session to get new CSRF cookie, then retry
+    if (res.status === 403) {
+      const body = await readResponseTextWithSignal(res, opts.signal);
+      throwIfAborted(opts.signal);
+      assertCookieEpoch(cookieEpoch);
+      if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
+        throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+      }
+      if (body.includes('csrf_rejected')) {
+        console.warn(`[auth] CSRF rejected on ${path} — refreshing session for new CSRF cookie`);
+        if (opts.expectedUserId === undefined) {
+          assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+        }
+        const csrfRefreshPromise = triggerRefreshForFetch(Boolean(internalOpts.heldAuthCookieQueue));
+        try {
+          const ok = await waitForPromiseWithSignal(csrfRefreshPromise, opts.signal);
+          throwIfAborted(opts.signal);
+          assertCookieEpoch(cookieEpoch);
+          if (opts.expectedUserId === undefined) {
+            assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+          }
+          if (ok) {
+            const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
+            throwIfAborted(opts.signal);
+            assertCookieEpoch(cookieEpoch);
+            if (retryRes.status === 409) {
+              return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
+            }
+            if (!retryRes.ok) {
+              const retryBody = await readResponseTextWithSignal(retryRes, opts.signal);
+              assertCookieEpoch(cookieEpoch);
+              throw new ApiError(retryRes.status, retryBody);
+            }
+            if (opts.expectedUserId === undefined) {
+              assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+            }
+            const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+            assertCookieEpoch(cookieEpoch);
+            return json;
+          }
+        } catch (err) {
+          if (opts.signal?.aborted) throw err;
+          assertCookieEpoch(cookieEpoch);
+          if (err instanceof ApiError && err.status === 409) throw err;
+          if (err instanceof ApiError && err.status === 503 && err.body === 'auth_cookie_mutex_aborted') throw err;
+          /* refresh failed */
+        }
+        throwIfAborted(opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        throw new ApiError(403, body);
+      }
+      throwIfAborted(opts.signal);
+      // The ACCOUNT was disabled (or is pending) while this session was open: the server refuses every credential of it with these codes.
+      // Never fire global logout when probing another target account (skipAuthExpired / NON_SESSION_AUTH_PATHS)
+      // or when a stale response arrives after the client already switched accounts.
+      if (
+        !opts.skipAuthExpired
+        && !isNonSessionAuthPath(path)
+        && !isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)
+        && (body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING))
+      ) {
+        _onAuthExpired?.(body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING) ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
+      }
       throw new ApiError(403, body);
     }
-    throwIfAborted(opts.signal);
-    // The ACCOUNT was disabled (or is pending) while this session was open: the server refuses every credential of it with these codes.
-    // That is the end of the login, not a failure of this one request.
-    if (body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING)) {
-      _onAuthExpired?.(body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING) ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
-    }
-    throw new ApiError(403, body);
-  }
 
   if (!res.ok) {
     const body = await readResponseTextWithSignal(res, opts.signal);
+    assertCookieEpoch(cookieEpoch);
     throw new ApiError(res.status, body);
   }
 
-  return await readResponseJsonWithSignal<T>(res, opts.signal);
+  assertCookieEpoch(cookieEpoch);
+  if (
+    (opts.expectedUserId === undefined && startExpectedUserId !== null)
+    || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
+  ) {
+    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+  }
+
+  const json = await readResponseJsonWithSignal<T>(res, opts.signal);
+  assertCookieEpoch(cookieEpoch);
+  return json;
 }
 
 export async function sendSessionViaHttp(
@@ -1296,6 +1901,54 @@ export async function revokeShare(serverId: string, shareId: string): Promise<Sh
   return normalizeShareGrantSummary(res.share);
 }
 
+export type { CliControlRuntimeStatus, CliControlTeamOption, HostCliControlPolicyResponse };
+
+export async function getServerCliControl(serverId: string): Promise<HostCliControlPolicyResponse> {
+  return apiFetch<HostCliControlPolicyResponse>(
+    `/api/server/${encodeURIComponent(serverId)}/cli-control`,
+    { method: 'GET' },
+  );
+}
+
+export async function updateServerCliControl(
+  serverId: string,
+  payload: { enabled: boolean; teamIds?: string[] },
+): Promise<HostCliControlPolicyResponse> {
+  return apiFetch<HostCliControlPolicyResponse>(
+    `/api/server/${encodeURIComponent(serverId)}/cli-control`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export interface MyPrivateDevicePolicyResponse {
+  ok: boolean;
+  serverId: string;
+  blockPrivateDevices: boolean;
+}
+
+export async function getMyServerPrivateDevicePolicy(serverId: string): Promise<MyPrivateDevicePolicyResponse> {
+  return apiFetch<MyPrivateDevicePolicyResponse>(
+    `/api/server/${encodeURIComponent(serverId)}/my-private-device-policy`,
+    { method: 'GET' },
+  );
+}
+
+export async function updateMyServerPrivateDevicePolicy(
+  serverId: string,
+  blockPrivateDevices: boolean,
+): Promise<MyPrivateDevicePolicyResponse> {
+  return apiFetch<MyPrivateDevicePolicyResponse>(
+    `/api/server/${encodeURIComponent(serverId)}/my-private-device-policy`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ blockPrivateDevices }),
+    },
+  );
+}
+
 export interface SharedEntrySummary {
   id: string;
   serverId: string;
@@ -1307,6 +1960,10 @@ export interface SharedEntrySummary {
   serverStatus?: string | null;
   lastHeartbeatAt?: number | null;
   statusObservedAt?: number | null;
+  blockMyPrivateDevices?: boolean;
+  sessionState?: string | null;
+  agentType?: string | null;
+  parentSessionName?: string | null;
 }
 
 function shareTargetFallbackLabel(target: ShareTarget): string {
@@ -1327,6 +1984,15 @@ export function normalizeSharedEntrySummary(value: unknown): SharedEntrySummary 
   const targetLabel = typeof raw.targetLabel === 'string' && raw.targetLabel.trim()
     ? raw.targetLabel
     : shareTargetFallbackLabel(target);
+  const sessionState = typeof raw.sessionState === 'string' && raw.sessionState.trim()
+    ? raw.sessionState.trim()
+    : undefined;
+  const agentType = typeof raw.agentType === 'string' && raw.agentType.trim()
+    ? raw.agentType.trim()
+    : undefined;
+  const parentSessionName = typeof raw.parentSessionName === 'string' && raw.parentSessionName.trim()
+    ? raw.parentSessionName.trim()
+    : undefined;
   return {
     id: typeof raw.id === 'string' ? raw.id : '',
     serverId,
@@ -1340,6 +2006,10 @@ export function normalizeSharedEntrySummary(value: unknown): SharedEntrySummary 
     statusObservedAt: typeof raw.statusObservedAt === 'number' && Number.isFinite(raw.statusObservedAt)
       ? raw.statusObservedAt
       : (typeof raw.lastHeartbeatAt === 'number' && Number.isFinite(raw.lastHeartbeatAt) ? raw.lastHeartbeatAt : null),
+    ...(typeof raw.blockMyPrivateDevices === 'boolean' ? { blockMyPrivateDevices: raw.blockMyPrivateDevices } : {}),
+    ...(sessionState ? { sessionState } : {}),
+    ...(agentType ? { agentType } : {}),
+    ...(parentSessionName ? { parentSessionName } : {}),
   };
 }
 
@@ -1527,22 +2197,31 @@ export async function exchangeNonceWithRetry(serverUrl: string, nonce: string, m
 
 export class ApiError extends Error {
   public code: string | null;
+  public errorCode: string | null;
 
   constructor(public status: number, public body: string) {
-    const code = parseApiErrorCode(body);
+    const { code, errorCode } = parseApiErrorDetails(body);
     super(`API ${status}: ${code ?? body}`);
     this.name = 'ApiError';
     this.code = code;
+    this.errorCode = errorCode;
+  }
+}
+
+function parseApiErrorDetails(body: string): { code: string | null; errorCode: string | null } {
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown; errorCode?: unknown };
+    return {
+      code: typeof parsed.error === 'string' ? parsed.error : null,
+      errorCode: typeof parsed.errorCode === 'string' ? parsed.errorCode : null,
+    };
+  } catch {
+    return { code: null, errorCode: null };
   }
 }
 
 function parseApiErrorCode(body: string): string | null {
-  try {
-    const parsed = JSON.parse(body) as { error?: unknown };
-    return typeof parsed.error === 'string' ? parsed.error : null;
-  } catch {
-    return null;
-  }
+  return parseApiErrorDetails(body).code;
 }
 
 // ── Sub-session API ───────────────────────────────────────────────────────
@@ -1587,6 +2266,7 @@ export interface SubSessionData {
   contextNamespace?: import('../../shared/session-context-bootstrap.js').SessionContextBootstrapState['contextNamespace'] | null;
   contextNamespaceDiagnostics?: string[] | null;
   transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number | null;
   supervisionMode?: SupervisionMode | null;
   transportPendingMessages?: string[] | null;
   transportPendingMessageEntries?: Array<{ clientMessageId: string; text: string }> | null;
@@ -1634,8 +2314,13 @@ export async function listSubSessions(serverId: string): Promise<SubSessionData[
     transportConfig: (typeof s.transport_config === 'string'
       ? JSON.parse(s.transport_config)
       : (s.transport_config ?? null)) as Record<string, unknown> | null,
+    ...(typeof s.updated_at === 'number' && Number.isFinite(s.updated_at)
+      ? { transportConfigVersion: s.updated_at }
+      : {}),
   }));
 }
+
+export type AutoBootstrapStartDisposition = 'dispatched' | 'queued' | 'reused';
 
 export async function createSubSession(
   serverId: string,
@@ -1653,9 +2338,22 @@ export async function createSubSession(
     effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null;
     transportConfig?: Record<string, unknown> | null;
     incognito?: boolean;
+    autoBootstrap?: boolean;
   },
-): Promise<{ id: string; sessionName: string; subSession: SubSessionData }> {
-  const res = await apiFetch<{ id: string; sessionName: string; subSession: {
+): Promise<{
+  id: string;
+  sessionName: string;
+  subSession: SubSessionData;
+  reused?: boolean;
+  startDisposition?: AutoBootstrapStartDisposition;
+}> {
+  const { autoBootstrap, ...wireBody } = body;
+  const res = await apiFetch<{
+    id: string;
+    sessionName: string;
+    reused?: boolean;
+    startDisposition?: AutoBootstrapStartDisposition;
+    subSession: {
     id: string; server_id: string; type: string; shell_bin: string | null;
     runtime_type: 'process' | 'transport' | null; provider_id: string | null; provider_session_id: string | null;
     cwd: string | null; label: string | null; closed_at: number | null;
@@ -1667,20 +2365,23 @@ export async function createSubSession(
   } }>(`/api/server/${serverId}/sub-sessions`, {
     method: 'POST',
     body: JSON.stringify({
-      ...body,
-      cc_session_id: body.ccSessionId ?? null,
-      parent_session: body.parentSession ?? null,
-      cc_preset_id: body.ccPresetId ?? null,
-      requested_model: body.requestedModel ?? null,
-      active_model: body.activeModel ?? null,
-      effort: body.effort ?? null,
-      transport_config: body.transportConfig ?? null,
+      ...wireBody,
+      cc_session_id: wireBody.ccSessionId ?? null,
+      parent_session: wireBody.parentSession ?? null,
+      cc_preset_id: wireBody.ccPresetId ?? null,
+      requested_model: wireBody.requestedModel ?? null,
+      active_model: wireBody.activeModel ?? null,
+      effort: wireBody.effort ?? null,
+      transport_config: wireBody.transportConfig ?? null,
+      ...(autoBootstrap === true ? { auto_bootstrap: true } : {}),
     }),
   });
   const s = res.subSession;
   return {
     id: res.id,
     sessionName: res.sessionName,
+    ...(res.reused === true ? { reused: true } : {}),
+    ...(res.startDisposition ? { startDisposition: res.startDisposition } : {}),
     subSession: {
       id: s.id, serverId: s.server_id, type: s.type,
       runtimeType: s.runtime_type, providerId: s.provider_id, providerSessionId: s.provider_session_id,
@@ -1698,6 +2399,9 @@ export async function createSubSession(
       transportConfig: (typeof s.transport_config === 'string'
         ? JSON.parse(s.transport_config)
         : (s.transport_config ?? null)) as Record<string, unknown> | null,
+      ...(typeof s.updated_at === 'number' && Number.isFinite(s.updated_at)
+        ? { transportConfigVersion: s.updated_at }
+        : {}),
       ...(s.incognito === true ? { incognito: true } : {}),
     },
   };
@@ -1718,8 +2422,16 @@ export async function patchSubSession(
     effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null;
     transportConfig?: Record<string, unknown> | null;
   },
-): Promise<void> {
-  await apiFetch(`/api/server/${serverId}/sub-sessions/${subId}`, {
+): Promise<{
+  ok?: boolean;
+  pending?: boolean;
+  superseded?: boolean;
+  error?: string;
+  errorCode?: string;
+  requestId?: string;
+  applied?: import('../../shared/session-restart-contract.js').AppliedSessionRestartState | null;
+}> {
+  return apiFetch(`/api/server/${serverId}/sub-sessions/${subId}`, {
     method: 'PATCH',
     body: JSON.stringify(body),
   });
@@ -1733,13 +2445,22 @@ export async function patchSession(
     description?: string | null;
     cwd?: string | null;
     agentType?: string | null;
+    ccPreset?: string | null;
     requestedModel?: string | null;
     activeModel?: string | null;
     effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null;
     transportConfig?: Record<string, unknown> | null;
   },
-): Promise<void> {
-  await apiFetch(`/api/server/${serverId}/sessions/${sessionName}`, {
+): Promise<{
+  ok?: boolean;
+  pending?: boolean;
+  superseded?: boolean;
+  error?: string;
+  errorCode?: string;
+  requestId?: string;
+  applied?: import('../../shared/session-restart-contract.js').AppliedSessionRestartState | null;
+}> {
+  return apiFetch(`/api/server/${serverId}/sessions/${sessionName}`, {
     method: 'PATCH',
     body: JSON.stringify(body),
   });
@@ -1862,6 +2583,122 @@ export async function saveSessionSupervisorDefaults(
     },
   );
   return parseSupervisorDefaultConfig(response.defaults) ?? defaults;
+}
+
+export type SupervisionAutoResolveResult =
+  | {
+      ok: true;
+      defaults: SupervisorDefaultConfig;
+      transportConfig: Record<string, unknown> | null;
+      autoConfigured: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+      message: string;
+      status?: number;
+      transportConfig?: Record<string, unknown> | null;
+    };
+
+function parseAutoResolveApiError(err: unknown): SupervisionAutoResolveResult {
+  if (err instanceof ApiError) {
+    let parsedError = err.code ?? 'auto_resolve_failed';
+    let parsedMessage = err.message;
+    let parsedTransportConfig: Record<string, unknown> | null | undefined;
+    try {
+      const json = JSON.parse(err.body) as {
+        message?: unknown;
+        error?: unknown;
+        transportConfig?: unknown;
+      };
+      if (typeof json.error === 'string' && json.error.trim()) {
+        parsedError = json.error.trim();
+      }
+      if (typeof json.message === 'string' && json.message.trim()) {
+        parsedMessage = json.message.trim();
+      }
+      if (json.transportConfig && typeof json.transportConfig === 'object' && !Array.isArray(json.transportConfig)) {
+        parsedTransportConfig = json.transportConfig as Record<string, unknown>;
+      }
+    } catch { /* non-JSON body */ }
+    return {
+      ok: false,
+      error: parsedError,
+      message: parsedMessage,
+      status: err.status,
+      ...(parsedTransportConfig ? { transportConfig: parsedTransportConfig } : {}),
+    };
+  }
+  return {
+    ok: false,
+    error: 'auto_resolve_failed',
+    message: err instanceof Error ? err.message : String(err),
+  };
+}
+
+export async function autoResolveServerSupervision(
+  serverId: string,
+  options?: { agentType?: string; requestedModel?: string },
+): Promise<SupervisionAutoResolveResult> {
+  try {
+    const response = await apiFetch<{ ok: boolean; defaults?: unknown; autoConfigured?: boolean }>(
+      `/api/server/${encodeURIComponent(serverId)}/supervision/auto-resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(options?.agentType ? { agentType: options.agentType } : {}),
+          ...(options?.requestedModel ? { requestedModel: options.requestedModel } : {}),
+        }),
+      },
+    );
+    const defaults = parseSupervisorDefaultConfig(response.defaults);
+    if (!defaults) {
+      return { ok: false, error: 'invalid_defaults', message: 'Invalid supervision defaults returned by server.' };
+    }
+    return {
+      ok: true,
+      defaults,
+      transportConfig: null,
+      autoConfigured: response.autoConfigured === true,
+    };
+  } catch (err) {
+    return parseAutoResolveApiError(err);
+  }
+}
+
+export async function autoResolveSessionSupervision(
+  serverId: string,
+  sessionName: string,
+  options?: { enableOnSession?: boolean },
+): Promise<SupervisionAutoResolveResult> {
+  try {
+    const response = await apiFetch<{
+      ok: boolean;
+      defaults?: unknown;
+      transportConfig?: Record<string, unknown> | null;
+      autoConfigured?: boolean;
+    }>(
+      `/api/server/${encodeURIComponent(serverId)}/sessions/${encodeURIComponent(sessionName)}/supervision/auto-resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(options?.enableOnSession !== undefined ? { enableOnSession: options.enableOnSession } : {}),
+        }),
+      },
+    );
+    const defaults = parseSupervisorDefaultConfig(response.defaults);
+    if (!defaults) {
+      return { ok: false, error: 'invalid_defaults', message: 'Invalid supervision defaults returned by server.' };
+    }
+    return {
+      ok: true,
+      defaults,
+      transportConfig: response.transportConfig ?? null,
+      autoConfigured: response.autoConfigured === true,
+    };
+  } catch (err) {
+    return parseAutoResolveApiError(err);
+  }
 }
 
 export async function reorderSubSessions(serverId: string, ids: string[]): Promise<void> {
@@ -2039,6 +2876,8 @@ export interface MeResponse {
   id: string;
   username: string | null;
   display_name: string | null;
+  email?: string | null;
+  email_verified?: boolean;
   is_admin: boolean;
   status: string;
   has_password: boolean;
@@ -2098,6 +2937,32 @@ export async function updateAdminSettings(settings: AdminSettings): Promise<void
   await apiFetch('/api/admin/settings', {
     method: 'PUT',
     body: JSON.stringify(settings),
+  });
+}
+
+export interface ControlledNodeTargetGroupRolloutStatus {
+  targetGroupRedeemReady: boolean;
+  effectiveReady: boolean;
+  updatedAt: number;
+  activeGroupedTickets: number;
+}
+
+export interface UpdateControlledNodeTargetGroupRolloutResult extends ControlledNodeTargetGroupRolloutStatus {
+  ok: boolean;
+  revokedGroupedTickets: number;
+}
+
+export async function fetchControlledNodeTargetGroupRollout(): Promise<ControlledNodeTargetGroupRolloutStatus> {
+  return apiFetch<ControlledNodeTargetGroupRolloutStatus>('/api/admin/rollout/controlled-node-target-group');
+}
+
+export async function updateControlledNodeTargetGroupRollout(input: {
+  ready: boolean;
+  revokeGroupedTickets?: boolean;
+}): Promise<UpdateControlledNodeTargetGroupRolloutResult> {
+  return apiFetch<UpdateControlledNodeTargetGroupRolloutResult>('/api/admin/rollout/controlled-node-target-group', {
+    method: 'PUT',
+    body: JSON.stringify(input),
   });
 }
 
@@ -2176,6 +3041,53 @@ export async function saveUserPref(key: string, value: unknown, options: { signa
   emitUserPrefChanged(key, value);
 }
 
+export async function fetchVoiceHotwords(
+  options: { projectKey?: string; expectedUserId?: string; signal?: AbortSignal } = {},
+): Promise<VoiceHotwordsSyncRecord | null> {
+  const expected = options.expectedUserId ?? _expectedUserId;
+  if (!expected || expected !== _expectedUserId) {
+    throw new Error('voice_hotwords_unconfirmed_user');
+  }
+  const qs = options.projectKey ? `?projectKey=${encodeURIComponent(options.projectKey)}` : '';
+  try {
+    const res = await apiFetch<{ record?: VoiceHotwordsSyncRecord }>(`${VOICE_HOTWORDS_API_PATH}${qs}`, {
+      signal: options.signal,
+      headers: { [EXPECTED_USER_ID_HEADER]: expected },
+    });
+    return res?.record ?? null;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+export async function updateVoiceHotwords(
+  payload: VoiceHotwordsPutRequest,
+  options: { expectedUserId?: string; signal?: AbortSignal } = {},
+): Promise<VoiceHotwordsPutResponse | null> {
+  const expected = options.expectedUserId ?? _expectedUserId;
+  if (!expected || expected !== _expectedUserId) {
+    throw new Error('voice_hotwords_unconfirmed_user');
+  }
+  try {
+    const res = await apiFetch<VoiceHotwordsPutResponse>(VOICE_HOTWORDS_API_PATH, {
+      signal: options.signal,
+      headers: { [EXPECTED_USER_ID_HEADER]: expected },
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    return res?.record ? res : null;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+registerVoiceHotwordsSyncClient({
+  fetchRecord: (opts: VoiceHotwordsSyncRequestOptions) => fetchVoiceHotwords(opts),
+  updateRecord: (payload, opts: VoiceHotwordsSyncRequestOptions) => updateVoiceHotwords(payload, opts),
+});
+
 // ── Passkey (WebAuthn) API ─────────────────────────────────────────────────
 
 export interface PasskeyCredential {
@@ -2225,26 +3137,91 @@ export async function passkeyLoginCompleteNative(
   });
 }
 
-export async function passwordRegister(username: string, password: string, displayName?: string, native?: boolean): Promise<{ ok: boolean; pending?: boolean; apiKey?: string; keyId?: string; userId?: string }> {
-  return apiFetch('/api/auth/password/register', {
+/** Electron PC App: exchange single-use external-browser passkey nonce for web session cookies. */
+export async function passkeyDesktopExchange(
+  nonce: string,
+): Promise<{ ok: boolean; userId: string }> {
+  return apiFetch('/api/auth/passkey/desktop/exchange', {
     method: 'POST',
-    body: JSON.stringify({ username, password, ...(displayName ? { displayName } : {}), ...(native ? { native: true } : {}) }),
+    expectedUserId: null,
+    body: JSON.stringify({ nonce }),
   });
 }
 
-export async function passwordLogin(username: string, password: string, native?: boolean): Promise<{ ok: boolean; passwordMustChange?: boolean; apiKey?: string; keyId?: string; userId?: string }> {
+export async function passwordRegister(
+  username: string,
+  password: string,
+  displayName?: string,
+  native?: boolean,
+  email?: string,
+  emailCode?: string,
+): Promise<{ ok: boolean; pending?: boolean; apiKey?: string; keyId?: string; userId?: string }> {
+  return apiFetch('/api/auth/password/register', {
+    method: 'POST',
+    expectedUserId: null,
+    skipAuthExpired: true,
+    body: JSON.stringify({
+      username,
+      password,
+      ...(displayName ? { displayName } : {}),
+      ...(native ? { native: true } : {}),
+      ...(email ? { email } : {}),
+      ...(emailCode ? { emailCode } : {}),
+    }),
+  });
+}
+
+export async function passwordLogin(
+  username: string,
+  password: string,
+  native?: boolean,
+): Promise<{ ok: boolean; passwordMustChange?: boolean; accessToken?: string; apiKey?: string; keyId?: string; userId?: string }> {
   return apiFetch('/api/auth/password/login', {
     method: 'POST',
+    expectedUserId: null,
+    skipAuthExpired: true,
+    headers: native ? { [CLIENT_CAPABILITIES_HEADER]: DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY } : undefined,
     body: JSON.stringify({ username, password, ...(native ? { native: true } : {}) }),
   });
 }
 
-export async function passwordChange(oldPassword: string, newPassword: string): Promise<void> {
-  await apiFetch('/api/auth/password/change', {
+export interface PasswordChangeOptions {
+  emailCode?: string;
+  native?: boolean;
+  accessToken?: string;
+  expectedUserId?: string | null;
+}
+
+export async function passwordChange(
+  oldPassword: string,
+  newPassword: string,
+  emailCodeOrOptions?: string | PasswordChangeOptions,
+  extraOptions?: Omit<PasswordChangeOptions, 'emailCode'>,
+): Promise<PasswordChangeResponse> {
+  const opts: PasswordChangeOptions = typeof emailCodeOrOptions === 'string'
+    ? { emailCode: emailCodeOrOptions, ...extraOptions }
+    : { ...(emailCodeOrOptions ?? {}), ...extraOptions };
+  const body: PasswordChangeRequest = {
+    ...(oldPassword ? { oldPassword } : {}),
+    newPassword,
+    ...(opts.emailCode ? { emailCode: opts.emailCode } : {}),
+    ...(opts.native ? { native: true } : {}),
+  };
+  return apiFetch<PasswordChangeResponse>('/api/auth/password/change', {
     method: 'POST',
-    body: JSON.stringify({ oldPassword, newPassword }),
+    body: JSON.stringify(body),
+    ...(opts.accessToken ? { bearerToken: opts.accessToken, skipAuthExpired: true } : {}),
+    ...(opts.expectedUserId !== undefined ? { expectedUserId: opts.expectedUserId } : {}),
   });
 }
+
+export {
+  fetchEmailAuthConfig,
+  sendEmailVerificationCode,
+  bindUserEmail,
+  passwordResetWithEmail,
+  type EmailAuthConfigResponse,
+} from './api/email-auth.js';
 
 export async function passwordSetupWithPasskey(
   username: string,
@@ -2255,6 +3232,26 @@ export async function passwordSetupWithPasskey(
   return apiFetch('/api/auth/passkey/password/setup', {
     method: 'POST',
     body: JSON.stringify({ username, newPassword, challengeId, response }),
+  });
+}
+
+export async function fetchAuthAccounts(): Promise<AccountsListResponse> {
+  return apiFetch<AccountsListResponse>('/api/auth/accounts');
+}
+
+export async function switchAuthAccount(targetUserId: string): Promise<SwitchAccountResponse> {
+  return apiFetch<SwitchAccountResponse>('/api/auth/switch-account', {
+    method: 'POST',
+    body: JSON.stringify({ targetUserId }),
+  });
+}
+
+export async function logoutAuthAccount(
+  options?: { all?: boolean; userId?: string },
+): Promise<{ ok: boolean; remainingAccounts?: number }> {
+  return apiFetch<{ ok: boolean; remainingAccounts?: number }>('/api/auth/logout', {
+    method: 'POST',
+    ...(options ? { body: JSON.stringify(options) } : {}),
   });
 }
 
@@ -2310,11 +3307,30 @@ export async function uploadFile(
   signal?: AbortSignal,
   sessionName?: string,
   destinationDirectory?: string,
+  options?: { skipR2Fallback?: boolean; preferRelay?: boolean },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse }> {
   return withBackgroundTransferKeepAlive(async () => {
-    if (isR2RelaySelected() && !destinationDirectory) {
-      const relayResult = await tryUploadR2File(serverId, file, onProgress, clientUploadId, signal, sessionName, destinationDirectory);
-      if (relayResult) return relayResult;
+    const canUseR2 = !options?.skipR2Fallback && !destinationDirectory;
+    const preferR2 = canUseR2 && options?.preferRelay;
+    if (canUseR2 && (isServerR2RelayEnabled()
+      || (preferR2 && hasSavedR2MultipartUpload(getExpectedUserId(), serverId, file, clientUploadId, sessionName)))) {
+      throwIfAborted(signal);
+      try {
+        const relayResult = await tryUploadR2File(
+          serverId,
+          file,
+          onProgress,
+          clientUploadId,
+          signal,
+          sessionName,
+          destinationDirectory,
+          { allowServerR2: true },
+        );
+        if (relayResult) return relayResult;
+      } catch (error) {
+        if (preferR2 || isR2TerminalError(error, signal)) throw error;
+      }
+      if (preferR2) throw new ApiError(503, R2_RELAY_ERROR.FAILED);
     }
     let highestProgress = -1;
     const emitProgress = (pct: number) => {
@@ -2818,14 +3834,29 @@ async function triggerAttachmentBrowserAnchor(
   document.body.removeChild(anchor);
 }
 
+function isR2TerminalError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted || isFileSystemAbortError(error) || isFileUploadCanceled(error)) return true;
+  if (isQuotaOrCapacityError(error)) return true;
+  if (error instanceof DirectFileTransferFailure && !error.retryable) return true;
+  if (error instanceof ApiError && (
+    error.status === 403 || error.message.includes(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN)
+  )) {
+    return true;
+  }
+  return error instanceof Error && error.message.includes(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
+}
+
 export async function downloadAttachment(
   serverId: string,
   attachmentId: string,
   sessionName?: string,
   signal?: AbortSignal,
+  options?: { preferRelay?: boolean; skipR2Fallback?: boolean },
 ): Promise<void> {
   throwIfDownloadAborted(signal);
-  if (isR2RelaySelected()) {
+  const useR2 = !options?.skipR2Fallback
+    && Boolean(options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+  if (useR2) {
     let relayTransfer: string | undefined;
     let transferSignal: AbortSignal | undefined;
     const relayAbort = new AbortController();
@@ -2841,7 +3872,7 @@ export async function downloadAttachment(
           transferSignal.addEventListener('abort', abortRelay, { once: true });
         }
         reportR2Preparation(relayTransfer, progress);
-      });
+      }, { allowServerR2: Boolean(options?.preferRelay) });
       if (r2Url) {
         await handoffR2Download(r2Url, relaySignal);
         if (relayTransfer) completeDownloadTransfer(relayTransfer, true);
@@ -2849,7 +3880,10 @@ export async function downloadAttachment(
       }
     } catch (error) {
       if (relayTransfer) failDownloadTransfer(relayTransfer, relaySignal.aborted);
-      throw error;
+      if (isR2TerminalError(error, relaySignal)) {
+        throw error;
+      }
+      // Explicit relay or R2 toggle falls through to HTTP attachment download when R2 prep fails non-terminally.
     } finally {
       transferSignal?.removeEventListener('abort', abortRelay);
       signal?.removeEventListener('abort', abortRelay);
@@ -2875,6 +3909,7 @@ export async function downloadAttachmentToCenter(
   suggestedName?: string,
   sessionName?: string,
   preselectedDestination?: DirectPreviewDownloadDestination | null,
+  options?: { preferRelay?: boolean; skipR2Fallback?: boolean },
 ): Promise<void> {
   const displayName = suggestedName?.trim() || attachmentId;
   let destination = preselectedDestination;
@@ -2900,10 +3935,18 @@ export async function downloadAttachmentToCenter(
       return;
     }
     try {
-      if (isR2RelaySelected()) {
-        const r2Url = await prepareR2AttachmentDownload(serverId, attachmentId, sessionName, signal, (progress) => {
-          reportR2Preparation(transfer.id, progress, signal);
-        });
+      const useR2 = !options?.skipR2Fallback
+        && Boolean(options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+      if (useR2) {
+        let r2Url: string | null = null;
+        try {
+          r2Url = await prepareR2AttachmentDownload(serverId, attachmentId, sessionName, signal, (progress) => {
+            reportR2Preparation(transfer.id, progress, signal);
+          }, { allowServerR2: Boolean(options?.preferRelay) });
+        } catch (prepErr) {
+          if (isR2TerminalError(prepErr, signal) || isDownloadTransferPaused(transfer.id)) throw prepErr;
+          r2Url = null;
+        }
         if (r2Url) {
           if (!destination) {
             updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
@@ -2914,24 +3957,55 @@ export async function downloadAttachmentToCenter(
           // Switch from daemon->R2 preparation (R2 route) to browser R2 GET -> disk (HTTP route)
           // so the store resets preparation byte counters cleanly before actual disk progress begins.
           updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.HTTP, DOWNLOAD_TRANSFER_STATUS.TRANSFERRING, Date.now(), signal);
-          await writeDownloadDestinationWithFallback({
-            transferId: transfer.id,
-            destination,
-            signal,
-            writeTo: async (writer) => {
-              const r2Res = await fetch(r2Url, { signal, credentials: 'omit' });
-              if (!r2Res.ok) {
-                const body = await r2Res.text().catch(() => '');
-                throw new ApiError(r2Res.status, body);
-              }
-              const contentLength = r2Res.headers.get('content-length');
-              const parsedLength = contentLength === null ? Number.NaN : Number(contentLength);
-              const totalBytes = Number.isSafeInteger(parsedLength) && parsedLength >= 0 ? parsedLength : null;
-              return await streamCloudDocResponse(r2Res, signal, transfer.id, totalBytes, (chunk) => writer.write(chunk));
-            },
-            fallbackToBrowser: () => handoffR2Download(r2Url, signal),
-          });
-          return;
+          let r2SourceError: unknown = null;
+          let r2WriterAborted = true;
+          try {
+            const outcome = await writeDownloadDestinationWithFallback({
+              transferId: transfer.id,
+              destination,
+              signal,
+              writeTo: async (writer) => {
+                try {
+                  const r2Res = await fetch(r2Url, { signal, credentials: 'omit' });
+                  if (!r2Res.ok) {
+                    const body = await r2Res.text().catch(() => '');
+                    throw new ApiError(r2Res.status, body);
+                  }
+                  const contentLength = r2Res.headers.get('content-length');
+                  const parsedLength = contentLength === null ? Number.NaN : Number(contentLength);
+                  const totalBytes = Number.isSafeInteger(parsedLength) && parsedLength >= 0 ? parsedLength : null;
+                  let writtenBytes = 0;
+                  const completed = await streamCloudDocResponse(r2Res, signal, transfer.id, totalBytes, async (chunk) => {
+                    writtenBytes += chunk.byteLength;
+                    await writer.write(chunk);
+                  });
+                  if (completed && totalBytes !== null && writtenBytes !== totalBytes) {
+                    throw new DirectFileTransferFailure(DIRECT_FILE_TRANSFER_ERROR.CHECKSUM_MISMATCH, false, R2_RELAY_ERROR.FAILED);
+                  }
+                  return completed;
+                } catch (err) {
+                  if (!(err instanceof Error && err.name === 'DestinationSinkError')) {
+                    r2SourceError = err;
+                  }
+                  throw err;
+                }
+              },
+              fallbackToBrowser: () => handoffR2Download(r2Url, signal),
+              onAbortCleanup: (aborted) => {
+                r2WriterAborted = aborted;
+              },
+            });
+            if (outcome === 'completed' || outcome === 'canceled' || outcome === 'fallback') return;
+          } catch (r2Err) {
+            if (
+              !r2WriterAborted
+              || r2Err !== r2SourceError
+              || isR2TerminalError(r2Err, signal)
+              || isDownloadTransferPaused(transfer.id)
+            ) {
+              throw r2Err;
+            }
+          }
         }
       }
 
@@ -2998,6 +4072,8 @@ export function beginControlledNodeDesktopDownload(): Window {
 export interface ControlledNodeDownloadOptions {
   /** Desktop window opened synchronously at click time via {@link beginControlledNodeDesktopDownload}. */
   desktopWindow?: Window | null;
+  /** Optional machine group (`teams.id`) to auto-assign newly enrolled nodes into. */
+  teamId?: string;
 }
 
 /**
@@ -3030,6 +4106,8 @@ export function controlledNodeDownloadErrorKey(err: unknown): string {
         return 'controlled_nodes.auth_identity_expectation_required';
       case CONTROLLED_NODE_DESK_REQUIRED:
         return 'controlled_nodes.desk_required';
+      case CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING:
+        return 'controlled_nodes.auto_group_rollout_pending';
       default:
         break;
     }
@@ -3038,6 +4116,7 @@ export function controlledNodeDownloadErrorKey(err: unknown): string {
     if (err.body.includes('invalid_or_expired_ticket')) return 'controlled_nodes.ticket_expired';
     if (err.body.includes(CONTROLLED_NODE_MINT_ERRORS.AUTH_IDENTITY_CHANGED)) return 'controlled_nodes.auth_identity_changed';
     if (err.body.includes(CONTROLLED_NODE_MINT_ERRORS.AUTH_IDENTITY_EXPECTATION_REQUIRED)) return 'controlled_nodes.auth_identity_expectation_required';
+    if (err.body.includes(CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING)) return 'controlled_nodes.auto_group_rollout_pending';
   }
   return 'controlled_nodes.download_error';
 }
@@ -3054,7 +4133,10 @@ export async function downloadControlledNodeExecutable(
   if (!nativeRuntime && !desktopWindow) throw new Error('desktop_window_required');
 
   try {
-    const ticket = await mintControlledNodeExecutableTicket(selection, teamId);
+    const targetTeamId = opts.teamId?.trim() || undefined;
+    const ticket = targetTeamId
+      ? await mintControlledNodeExecutableTicket(selection, teamId, undefined, targetTeamId)
+      : await mintControlledNodeExecutableTicket(selection, teamId);
     const url = buildControlledNodeBootstrapUrl(ticket.ticket, ticket.abiProfile);
     if (nativeRuntime) {
       const { Browser } = await import('@capacitor/browser');
@@ -3080,25 +4162,47 @@ export async function downloadControlledNodeExecutable(
 export async function createControlledNodeRemoteInstallLink(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<{ url: string; expiresAt: number | null; ticketId: string }> {
   const { mintControlledNodeRemoteInstallLink } = await import('./api/machines.js');
-  return mintControlledNodeRemoteInstallLink(selection, hostServerId);
+  return teamId
+    ? mintControlledNodeRemoteInstallLink(selection, hostServerId, teamId)
+    : mintControlledNodeRemoteInstallLink(selection, hostServerId);
+}
+
+export type ControlledNodeRemoteLinkMetadata = import('./api/machines.js').ControlledNodeRemoteLinkMetadata;
+
+export async function listControlledNodeRemoteInstallLinks(
+  hostServerId?: string,
+): Promise<import('./api/machines.js').ControlledNodeRemoteLinkMetadata[]> {
+  const machines = await import('./api/machines.js');
+  return machines.listControlledNodeRemoteInstallLinks(hostServerId);
 }
 
 export async function revokeControlledNodeRemoteInstallLink(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
+  ticketId?: string,
 ): Promise<boolean> {
   const machines = await import('./api/machines.js');
-  return machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId);
+  if (ticketId) {
+    return machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId, undefined, ticketId);
+  }
+  return teamId
+    ? machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId, teamId)
+    : machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId);
 }
 
 export async function createControlledNodeInstallCommand(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<{ command: string; expiresAt: number; ticketId: string }> {
   const { mintControlledNodeInstallCommand } = await import('./api/machines.js');
-  return mintControlledNodeInstallCommand(selection, hostServerId);
+  return teamId
+    ? mintControlledNodeInstallCommand(selection, hostServerId, teamId)
+    : mintControlledNodeInstallCommand(selection, hostServerId);
 }
 
 export async function previewAttachment(serverId: string, attachmentId: string, sessionName?: string): Promise<void> {
@@ -3607,12 +4711,15 @@ export type DocShareTargetKind = 'file' | 'folder';
 
 export interface OnlyOfficeStatusResponse {
   enabled: boolean;
+  engine?: OfficeEngine;
   publicUrl?: string;
   scriptUrl?: string;
 }
 
 export interface OnlyOfficeConfigResponse {
   enabled: boolean;
+  engine?: OfficeEngine;
+  fallbackReason?: string;
   role: DocShareRole;
   allowDownload: boolean;
   canManageShare?: boolean;
@@ -3622,6 +4729,16 @@ export interface OnlyOfficeConfigResponse {
   scriptUrl?: string;
   docToken?: string;
   fileUrl?: string;
+  fileType?: string;
+  documentType?: 'word' | 'cell' | 'slide' | 'pdf';
+  wopiSrc?: string;
+  wopiAccessToken?: string;
+  wopiAccessTokenTtl?: number;
+  collaboraUrl?: string;
+  editorSessionKey?: string;
+  editorSessionToken?: string;
+  editorRoomId?: string;
+  l2Supported?: boolean;
   config?: {
     type?: 'desktop' | 'mobile' | 'embedded';
     documentType: 'word' | 'cell' | 'slide' | 'pdf';
@@ -3988,52 +5105,41 @@ async function runR2StepWithLifecycleRecovery<T>(
 
 export async function tryUploadR2File(serverId: string, file: File, onProgress?: (pct: number) => void,
   clientUploadId?: string, signal?: AbortSignal, sessionName?: string, destinationDirectory?: string,
+  options?: Pick<R2ResumableUploadDeps, 'partStallTimeoutMs' | 'fetchTimeoutMs' | 'commitStallTimeoutMs' | 'retryBaseDelayMs'> & { allowServerR2?: boolean; onPhase?: (phase: R2UploadPhase) => void },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> {
-  if (!isR2RelaySelected() || destinationDirectory) return null;
+  const allowed = options?.allowServerR2 ? isServerR2RelayEnabled() : isR2RelaySelected();
+  if (!allowed || destinationDirectory) return null;
   if (signal?.aborted) throw new DOMException('upload_canceled', 'AbortError');
   const lifecycleState = createUploadLifecycleRecoveryState();
-  const root = withSessionName(`/api/server/${encodeURIComponent(serverId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, sessionName);
-  const stage = await runR2StepWithLifecycleRecovery(lifecycleState, signal, async () => {
-    const response = await rawFetch(root, { method: 'POST', signal, body: JSON.stringify({
-      filename: file.name, size: file.size, clientUploadId, destinationDirectory,
-    }) });
-    if (response.status === 204 || response.status === 404) return null;
-    if (!response.ok) throw new ApiError(response.status, await response.text());
-    return await response.json() as { id: string; url: string };
+  return executeResumableR2Upload<AttachmentRefResponse>({
+    serverId,
+    file,
+    onProgress,
+    onPhase: options?.onPhase,
+    clientUploadId,
+    signal,
+    sessionName,
+    destinationDirectory,
+    deps: {
+      rawFetch,
+      withSessionName,
+      createError: (status, message) => new ApiError(status, message),
+      isRetryableError: isRetryableR2NetworkError,
+      runWithLifecycleRecovery: (stepSignal, run) => runR2StepWithLifecycleRecovery(lifecycleState, stepSignal, run),
+      getExpectedUserId,
+      partStallTimeoutMs: options?.partStallTimeoutMs,
+      fetchTimeoutMs: options?.fetchTimeoutMs,
+      commitStallTimeoutMs: options?.commitStallTimeoutMs,
+      retryBaseDelayMs: options?.retryBaseDelayMs,
+    },
   });
-  if (!stage) return null;
-  await runR2StepWithLifecycleRecovery(lifecycleState, signal, async () => {
-    await new Promise<void>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      const abort = () => { xhr.abort(); reject(new DOMException('upload_canceled', 'AbortError')); };
-      const cleanup = () => signal?.removeEventListener('abort', abort);
-      xhr.open('PUT', stage.url); // no app credentials or authorization headers on the R2 request
-      xhr.upload.onprogress = (event) => { if (event.lengthComputable) onProgress?.(event.loaded * 50 / event.total); };
-      xhr.onload = () => { cleanup(); if (xhr.status >= 200 && xhr.status < 300) resolve(); else reject(new ApiError(xhr.status, R2_RELAY_ERROR.FAILED)); };
-      xhr.onerror = () => { cleanup(); reject(new ApiError(0, R2_RELAY_ERROR.FAILED)); };
-      xhr.onabort = () => {
-        cleanup();
-        if (signal?.aborted) reject(new DOMException('upload_canceled', 'AbortError'));
-        else reject(new ApiError(0, R2_RELAY_ERROR.FAILED));
-      };
-      signal?.addEventListener('abort', abort, { once: true });
-      if (signal?.aborted) { abort(); return; }
-      xhr.send(file);
-    });
-  });
-  onProgress?.(50);
-  const commitUrl = withSessionName(`/api/server/${encodeURIComponent(serverId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/${encodeURIComponent(stage.id)}/commit`, sessionName);
-  const result = await runR2StepWithLifecycleRecovery(lifecycleState, signal, async () => {
-    const commit = await rawFetch(commitUrl, { method: 'POST', signal });
-    if (!commit.ok) throw new ApiError(commit.status, await commit.text());
-    return await commit.json() as { ok: boolean; attachment: AttachmentRefResponse };
-  });
-  onProgress?.(100);
-  return result;
 }
 export async function prepareR2AttachmentDownload(serverId: string, attachmentId: string, sessionName?: string,
-  signal?: AbortSignal, onProgress?: (progress: R2RelayProgress) => void): Promise<string | null> {
-  if (!isR2RelaySelected()) return null;
+  signal?: AbortSignal, onProgress?: (progress: R2RelayProgress) => void,
+  options?: { allowServerR2?: boolean },
+): Promise<string | null> {
+  const allowed = options?.allowServerR2 ? isServerR2RelayEnabled() : isR2RelaySelected();
+  if (!allowed) return null;
   const response = await rawFetch(withSessionName(`/api/server/${encodeURIComponent(serverId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/${encodeURIComponent(attachmentId)}`, sessionName), { method: 'POST', signal });
   if (response.status === 204 || response.status === 404) return null;
   if (!response.ok) throw new ApiError(response.status, await response.text());
@@ -4041,8 +5147,13 @@ export async function prepareR2AttachmentDownload(serverId: string, attachmentId
   const decoder = new TextDecoder(); let pending = ''; let url: string | null = null;
   const consume = (line: string) => {
     if (!line.trim()) return;
-    const event = JSON.parse(line) as R2RelayProgress | R2RelayReady | { phase: typeof R2_RELAY_PHASE.ERROR };
-    if (event.phase === R2_RELAY_PHASE.ERROR) throw new Error(R2_RELAY_ERROR.FAILED);
+    const event = JSON.parse(line) as R2RelayProgress | R2RelayReady | { phase: typeof R2_RELAY_PHASE.ERROR; error?: string };
+    if (event.phase === R2_RELAY_PHASE.ERROR) {
+      if (event.error === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN) {
+        throw new ApiError(403, FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
+      }
+      throw new Error(R2_RELAY_ERROR.FAILED);
+    }
     if (event.phase === R2_RELAY_PHASE.PREPARING) onProgress?.(event);
     if (event.phase === R2_RELAY_PHASE.READY && typeof event.url === 'string') url = event.url;
   };
@@ -4152,7 +5263,7 @@ export async function createCloudDocFolderApi(body: {
 
 export async function updateCloudDocFolderApi(
   folderId: string,
-  body: { name?: string; parentId?: string | null },
+  body: { name?: string; parentId?: string | null; aiIndexMode?: CloudDocAiIndexMode },
 ): Promise<{ folder: CloudDocFolder }> {
   return apiFetch<{ folder: CloudDocFolder }>(
     `/api/cloud-docs/folders/${encodeURIComponent(folderId)}`,
@@ -4195,12 +5306,38 @@ export async function uploadCloudDocApi(
 
 export async function updateCloudDocApi(
   docId: string,
-  body: { name?: string; folderId?: string | null },
+  body: { name?: string; folderId?: string | null; aiIndexMode?: CloudDocAiIndexMode; aiSummary?: string },
 ): Promise<{ doc: CloudDocItem }> {
   return apiFetch<{ doc: CloudDocItem }>(
     `/api/cloud-docs/${encodeURIComponent(docId)}`,
     { method: 'PATCH', body: JSON.stringify(body) },
   );
+}
+
+export async function generateCloudDocSummaryApi(
+  docId: string,
+): Promise<CloudDocGenerateSummaryResponse> {
+  return apiFetch<CloudDocGenerateSummaryResponse>(
+    `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH}`,
+    { method: 'POST' },
+  );
+}
+
+export async function generateCloudDocFolderSummariesApi(
+  folderId: string | null,
+  cursor?: string | null,
+): Promise<CloudDocFolderGenerateSummariesResponse> {
+  const path = folderId
+    ? `${CLOUD_DOCS_API_PATH}/folders/${encodeURIComponent(folderId)}${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`
+    : `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`;
+  const cleanCursor = typeof cursor === 'string' && cursor.trim() ? cursor.trim() : null;
+  const payload = folderId
+    ? (cleanCursor ? { cursor: cleanCursor } : null)
+    : { folderId: null, ...(cleanCursor ? { cursor: cleanCursor } : {}) };
+  return apiFetch<CloudDocFolderGenerateSummariesResponse>(path, {
+    method: 'POST',
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
+  });
 }
 
 export async function deleteCloudDocApi(docId: string): Promise<{ ok: boolean }> {
@@ -4265,11 +5402,15 @@ async function streamCloudDocResponse(
             ? (value as Uint8Array<ArrayBuffer>)
             : new Uint8Array(value);
           await onChunk(view);
+          if (signal.aborted) {
+            await reader.cancel().catch(() => undefined);
+            return false;
+          }
           loadedBytes += value.byteLength;
           reportDownloadTransferProgress(transferId, loadedBytes, totalBytes, Date.now(), signal);
         }
       }
-      return true;
+      return !signal.aborted;
     } catch (err) {
       await reader.cancel().catch(() => undefined);
       throw err;
@@ -4472,6 +5613,19 @@ export async function downloadCloudDocApi(docId: string, filename?: string): Pro
   await trackDownloadTransferAttempt(transfer.id, transfer.signal, runAttempt(transfer.signal));
 }
 
+export async function releaseCloudDocEditorSession(
+  cloudDocId: string,
+  editorSessionToken: string,
+  collaboraSaving = false,
+): Promise<void> {
+  await apiFetch(`/api/cloud-docs/${encodeURIComponent(cloudDocId)}/editor-session/release`, {
+    method: 'POST',
+    keepalive: true,
+    skipAuthExpired: true,
+    body: JSON.stringify({ editorSessionToken, ...(collaboraSaving ? { collaboraSaving: true } : {}) }),
+  });
+}
+
 export async function fetchCloudDocOnlyOfficeConfig(
   docId: string,
   params?: { mode?: 'view' | 'edit'; lang?: string; mobile?: boolean },
@@ -4485,6 +5639,63 @@ export async function fetchCloudDocOnlyOfficeConfig(
     `/api/cloud-docs/${encodeURIComponent(docId)}/onlyoffice/config${suffix}`,
     { method: 'GET' },
   );
+}
+
+export async function fetchCloudDocState(
+  docId: string,
+  options?: { signal?: AbortSignal },
+): Promise<CloudDocDocStateResponse> {
+  return apiFetch<CloudDocDocStateResponse>(
+    `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_DOC_STATE_SUBPATH}`,
+    { method: 'GET', signal: options?.signal },
+  );
+}
+
+export async function fetchServerDocState(
+  params: {
+    serverId: string;
+    path: string;
+    shareToken?: string;
+    deviceToken?: string;
+    sessionName?: string;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<ServerDocStateResponse> {
+  const qs = new URLSearchParams({
+    serverId: params.serverId,
+    path: params.path,
+  });
+  if (params.shareToken) qs.set('shareToken', params.shareToken);
+  if (params.deviceToken) qs.set('deviceToken', params.deviceToken);
+  if (params.sessionName) qs.set('sessionName', params.sessionName);
+  return apiFetch<ServerDocStateResponse>(
+    `${ONLYOFFICE_DOC_STATE_PATH}?${qs.toString()}`,
+    { method: 'GET', signal: options?.signal },
+  );
+}
+
+export async function requestOnlyOfficeDocWsTicket(params: {
+  serverId: string;
+  path: string;
+  shareToken?: string;
+  deviceToken?: string;
+  sessionName?: string;
+}): Promise<{ ticket: string }> {
+  return apiFetch<{ ticket: string }>(ONLYOFFICE_DOC_WS_TICKET_PATH, {
+    method: 'POST',
+    body: JSON.stringify({
+      serverId: params.serverId,
+      path: params.path,
+      ...(params.shareToken ? { shareToken: params.shareToken } : {}),
+      ...(params.deviceToken ? { deviceToken: params.deviceToken } : {}),
+      ...(params.sessionName ? { sessionName: params.sessionName } : {}),
+    }),
+  });
+}
+
+export function buildOnlyOfficeDocWsUrl(ticket: string): string {
+  const wsBase = getApiBaseUrl().replace(/^http/, 'ws').replace(/\/$/, '');
+  return `${wsBase}${ONLYOFFICE_DOC_WS_PATH}?ticket=${encodeURIComponent(ticket)}`;
 }
 
 export async function listRecentDocumentsApi(options?: {
@@ -4547,6 +5758,9 @@ export async function synthesizeServerTtsSpeech(
   body: TtsSpeechRequestBody,
   options: { signal?: AbortSignal } = {},
 ): Promise<Blob> {
+  const startBaseUrl = _baseUrl;
+  const startExpectedUserId = _expectedUserId;
+  const startAuthEpoch = _authIdentityEpoch;
   const signal = options.signal;
   const reqOpts: RequestInit = {
     method: 'POST',
@@ -4558,15 +5772,13 @@ export async function synthesizeServerTtsSpeech(
   throwIfAborted(signal);
 
   if (res.status === 409) {
-    const errBody = await readResponseTextWithSignal(res, signal);
-    throwIfAborted(signal);
-    if (errBody.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
-      _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
-    }
-    throw new ApiError(res.status, errBody);
+    return await throw409ApiError(res, signal, startBaseUrl, startExpectedUserId, startAuthEpoch);
   }
 
   if (res.status === 401) {
+    if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch)) {
+      throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
     if (_apiKey) {
       let verifyRes: Response;
       try {
@@ -4576,12 +5788,14 @@ export async function synthesizeServerTtsSpeech(
         throw new ApiError(503, 'server_unavailable');
       }
       throwIfAborted(signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
       if (verifyRes.ok) {
         res = await rawFetch(TTS_SPEECH_PATH, reqOpts);
       } else if (verifyRes.status >= 500) {
         const errBody = await readResponseTextWithSignal(verifyRes, signal).catch(() => 'server_unavailable');
         throw new ApiError(verifyRes.status, errBody || 'server_unavailable');
       } else {
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
         _onAuthExpired?.(`401 on ${TTS_SPEECH_PATH} — bearer account verification failed`);
         throw new ApiError(401, 'session_expired');
       }
@@ -4589,14 +5803,17 @@ export async function synthesizeServerTtsSpeech(
       let refreshed = false;
       for (let attempt = 0; attempt < 2; attempt++) {
         throwIfAborted(signal);
-        if (!refreshPromise) {
-          refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
-        }
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+        const refreshAttemptPromise = refreshSession();
         try {
-          refreshed = await waitForPromiseWithSignal(refreshPromise, signal);
+          refreshed = await waitForPromiseWithSignal(refreshAttemptPromise, signal);
         } catch (err) {
           if (signal?.aborted) throw err;
           throw new ApiError(503, 'server_unavailable');
+        }
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+        if (_lastRefreshFailure?.status === 409) {
+          throw new ApiError(409, _lastRefreshFailure.body || AUTH_IDENTITY_ERRORS.CHANGED);
         }
         if (refreshed) break;
         if (attempt === 0) await sleepWithSignal(1000, signal);
@@ -4610,11 +5827,13 @@ export async function synthesizeServerTtsSpeech(
   } else if (res.status === 403) {
     const errBody = await readResponseTextWithSignal(res, signal);
     throwIfAborted(signal);
+    if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch)) {
+      throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
     if (errBody.includes('csrf_rejected')) {
-      if (!refreshPromise) {
-        refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
-      }
-      const ok = await waitForPromiseWithSignal(refreshPromise, signal).catch(() => false);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      const ok = await waitForPromiseWithSignal(refreshSession(), signal).catch(() => false);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
       if (ok) {
         res = await rawFetch(TTS_SPEECH_PATH, reqOpts);
       } else {
@@ -4629,18 +5848,25 @@ export async function synthesizeServerTtsSpeech(
   }
 
   throwIfAborted(signal);
+  if (res.status === 409) {
+    return await throw409ApiError(res, signal, startBaseUrl, startExpectedUserId, startAuthEpoch);
+  }
   if (!res.ok) {
     const errBody = await readResponseTextWithSignal(res, signal);
     throw new ApiError(res.status, errBody);
   }
+  assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
   return readResponseBlobWithSignal(res, signal);
 }
 
 // ── Shared Remote Voice Recognition ──────────────────────────────────────────
 
-export async function fetchRemoteVoiceWsTicket(): Promise<{ ticket: string }> {
+export async function fetchRemoteVoiceWsTicket(
+  options: { signal?: AbortSignal } = {},
+): Promise<{ ticket: string }> {
   return apiFetch<{ ticket: string }>(`${REMOTE_VOICE_API_PREFIX}/ws-ticket`, {
     method: 'POST',
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 }
 

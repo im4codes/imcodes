@@ -14,7 +14,8 @@ import { ChatView } from './ChatView.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
 import { UsageFooter } from './UsageFooter.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
-import { findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
+import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitch.js';
+import { findPendingAsyncQuestions, findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
 import { recordCost } from '../cost-tracker.js';
@@ -33,6 +34,8 @@ import { resolveSessionInfoRuntimeType } from '../runtime-type.js';
 import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { loadLegacyCodexModelPreferenceForModelessSession } from '../codex-model-preference.js';
 import type { FileBrowserPreviewRequest } from './file-browser-lazy.js';
+import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
+import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
 import { isShareScopedState } from '../tab-sharing-ui.js';
 import { focusComposerElement } from '../keyboard-shortcuts.js';
@@ -40,6 +43,8 @@ import type { SessionSettingsOpenIntent } from '../session-settings-open-intent.
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
 import { usePendingTaskQuote, type PendingTaskQuotePayload } from '../hooks/usePendingTaskQuote.js';
+import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
+import type { MachineListItem } from '../api/machines.js';
 
 function isExecutionCloneTemplateLike(sub: { executionCloneKind?: string | null; parentRunId?: string | null }): boolean {
   return sub.executionCloneKind === EXECUTION_CLONE_KIND || typeof sub.parentRunId === 'string';
@@ -60,11 +65,13 @@ const IDLE_HISTORY_STATUS = {
 
 export interface SessionPaneProps {
   serverId: string;
+  serverName?: string | null;
+  onOpenRemoteDesktop?: (machine: MachineListItem) => void;
   /** Report the trailing pending ask.question (or null) so the app can
    *  re-surface it in the dedicated question dialog from history. */
   onPendingQuestion?: (sessionName: string, q: TrailingAskQuestion | null) => void;
   /** Submit an inline timeline answer for a trailing ask.question event. */
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   session: SessionInfo;
   sessions: SessionInfo[];
   subSessions: Array<{
@@ -99,7 +106,7 @@ export interface SessionPaneProps {
   /** Called with the terminal focus function. */
   onFocusFn?: (fn: () => void) => void;
   /** Called with the chat scroll-to-bottom function. */
-  onChatScrollFn?: (fn: () => void) => void;
+  onChatScrollFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void;
   /** Called with the chat input element ref so app.tsx can route keystrokes to it. */
   onInputRef?: (el: HTMLDivElement | null) => void;
   /** Called with the terminal diff applier for this session. */
@@ -119,6 +126,15 @@ export interface SessionPaneProps {
   onToggleSessionPin?: (sessionName: string) => void;
   onViewRepo?: () => void;
   onTransportConfigSaved?: (transportConfig: Record<string, unknown> | null) => void;
+  onSessionSaved?: (fields: { type?: string; requestedModel?: string | null; activeModel?: string | null; modelDisplay?: string | null; ccPreset?: string | null }) => void;
+  getLatestSession?: () => SessionSwitchComparable | null | undefined;
+  onSessionSwitchCommit?: (
+    sessionName: string,
+    baseline: SessionSwitchBaseline | null,
+    applied: AppliedSessionRestartState | null,
+  ) => void;
+  /** Open the standalone CC Preset manager dialog (undefined for restricted shared actors). */
+  onOpenCcPresetManager?: () => void;
   /** Called after shortcut/action button clicks — use to restore xterm focus. */
   onAfterAction?: () => void;
   /** Open a file preview in the shared floating preview host. */
@@ -149,12 +165,18 @@ export interface SessionPaneProps {
   onPendingSharedUploadConsumed?: (id: string) => void;
   /** Gate version-sensitive panels when the loaded frontend is stale. */
   onVersionSensitiveAction?: (featureLabel: string, action: () => void) => void;
+  /** Pass down task navigation overlay collapse intent to target session panel. */
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
+  /** Notified when target session panel consumes pending collapse intent. */
+  onPendingCollapseConsumed?: (nonce?: number) => void;
   /** Allow opening DocShare controls from embedded FileBrowser instances (false for shared-in callers). */
   canManageFileShares?: boolean;
 }
 
 export function SessionPane({
   serverId,
+  serverName,
+  onOpenRemoteDesktop,
   onPendingQuestion,
   onAskAnswer,
   session,
@@ -184,6 +206,10 @@ export function SessionPane({
   onToggleSessionPin,
   onViewRepo,
   onTransportConfigSaved,
+  onSessionSaved,
+  getLatestSession,
+  onSessionSwitchCommit,
+  onOpenCcPresetManager,
   onAfterAction,
   onPreviewFile,
   onOpenLocalWebPreview,
@@ -199,6 +225,8 @@ export function SessionPane({
   pendingSharedUpload,
   onPendingSharedUploadConsumed,
   onVersionSensitiveAction,
+  pendingCollapseOverlay,
+  onPendingCollapseConsumed,
   canManageFileShares = true,
 }: SessionPaneProps) {
   recordPerfRender(isActive ? 'SessionPane:active' : 'SessionPane:hidden');
@@ -253,6 +281,7 @@ export function SessionPane({
   useEffect(() => {
     if (!isActive || !onPendingQuestion) return;
     onPendingQuestion(sessionName, findTrailingAskQuestion(timelineEvents));
+    for (const question of findPendingAsyncQuestions(timelineEvents)) onPendingQuestion(sessionName, question);
   }, [isActive, onPendingQuestion, sessionName, timelineEvents]);
 
   // ── Quotes ────────────────────────────────────────────────────────────────
@@ -320,7 +349,12 @@ export function SessionPane({
   }, [markOptimisticFailed, retryOptimisticMessage, serverId, sessionName, ws]);
 
   // ── Usage & thinking state ──────────────────────────────────────────────────
-  const lastUsage = useMemo(() => extractLatestUsage(timelineEvents), [timelineEvents]);
+  const effectiveSession = usePendingDaemonModelSwitch(session, timelineEvents);
+  const matchingUsageEvents = useMemo(
+    () => timelineEvents.filter((e) => e.type === 'usage.update' && doesTimelineEventMatchSessionInstance(e, effectiveSession)),
+    [effectiveSession, timelineEvents],
+  );
+  const lastUsage = useMemo(() => extractLatestUsage(matchingUsageEvents), [matchingUsageEvents]);
 
   const lastCostEvent = useMemo(() => {
     for (let i = timelineEvents.length - 1; i >= 0; i--) {
@@ -380,13 +414,13 @@ export function SessionPane({
   const isTransportSession = effectiveRuntimeType === 'transport';
   const effectiveViewMode: ViewMode = isTransportSession ? 'chat' : viewMode;
   const controlsSession = useMemo<SessionInfo>(() => {
-    if (!isTransportSession || !liveSessionState || liveSessionState === session.state) return session;
-    return { ...session, state: liveSessionState as SessionInfo['state'] };
-  }, [isTransportSession, liveSessionState, session]);
+    if (!isTransportSession || !liveSessionState || liveSessionState === effectiveSession.state) return effectiveSession;
+    return { ...effectiveSession, state: liveSessionState as SessionInfo['state'] };
+  }, [effectiveSession, isTransportSession, liveSessionState]);
 
   // ── Chat scroll + input ref ─────────────────────────────────────────────────
-  const chatScrollFnRef = useRef<(() => void) | null>(null);
-  const setChatScrollFn = useCallback((fn: () => void) => {
+  const chatScrollFnRef = useRef<((opts?: { passive?: boolean }) => boolean | void) | null>(null);
+  const setChatScrollFn = useCallback((fn: (opts?: { passive?: boolean }) => boolean | void) => {
     chatScrollFnRef.current = fn;
     onChatScrollFn?.(fn);
   }, [onChatScrollFn]);
@@ -472,8 +506,12 @@ export function SessionPane({
 
   const terminalVisible = isActive && effectiveViewMode === 'terminal';
   const chatVisible = isActive && effectiveViewMode === 'chat';
-  const isShellTerminal = terminalVisible && (session.agentType === 'shell' || session.agentType === 'script');
-  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(session, detectedModel, lastUsage?.model);
+  const isShellLike = session.agentType === 'shell' || session.agentType === 'script';
+  const isShellTerminal = terminalVisible && isShellLike;
+  const isShareScopedSession = isShareScopedState(session.sharedState);
+  const terminalReadOnly = isShareScopedSession
+    && session.sharedState?.effectiveRole !== 'participant';
+  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSession, detectedModel, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? legacyCodexModel ?? undefined;
 
   useEffect(() => {
@@ -502,7 +540,8 @@ export function SessionPane({
             onFocusFn={onFocusFn}
             onFitFn={onFitFn}
             onScrollBottomFn={handleTermScrollFn}
-            mobileInput={session.agentType === 'shell'}
+            mobileInput={session.agentType === 'shell' && !terminalReadOnly}
+            readOnly={terminalReadOnly}
             onRestart={onRestart}
           />}
       </div>
@@ -541,6 +580,8 @@ export function SessionPane({
           onResendFailed={handleResendFailed}
           onAskAnswer={onAskAnswer}
           messagePinsEnabled
+          pendingCollapseOverlay={pendingCollapseOverlay}
+          onPendingCollapseConsumed={onPendingCollapseConsumed}
         />
       )}
 
@@ -553,7 +594,7 @@ export function SessionPane({
           agentType={session.agentType}
           wsClient={ws}
           connected={connected}
-          modelOverride={resolveEffectiveSessionModel(session, effectiveDetectedModel, lastUsage?.model)}
+          modelOverride={resolveEffectiveSessionModel(effectiveSession, effectiveDetectedModel, lastUsage?.model)}
           planLabel={session.planLabel}
           quotaLabel={session.quotaLabel}
           quotaUsageLabel={session.quotaUsageLabel}
@@ -634,6 +675,10 @@ export function SessionPane({
           stopBlockedByPinned={stopBlockedByPinned}
           onToggleSessionPin={onToggleSessionPin}
           onTransportConfigSaved={onTransportConfigSaved}
+          onSessionSaved={onSessionSaved}
+          getLatestSession={getLatestSession}
+          onSessionSwitchCommit={onSessionSwitchCommit}
+          onOpenCcPresetManager={onOpenCcPresetManager}
           sessionDisplayName={session.label ? formatLabel(session.label) : (session.project ?? null)}
           quickData={quickData}
           detectedModel={effectiveDetectedModel}
@@ -648,6 +693,8 @@ export function SessionPane({
           sessions={sessions}
           subSessions={subSessions}
           serverId={serverId}
+          serverName={serverName}
+          onOpenRemoteDesktop={onOpenRemoteDesktop}
           fileDropTargetRef={fileDropTargetRef}
           quotes={quotes}
           onRemoveQuote={removeQuote}

@@ -554,6 +554,137 @@ describe('MaterializationCoordinator', () => {
     }));
   });
 
+  it('archives an elided-only batch without calling the compressor', async () => {
+    const compressor = vi.fn(localOnlyCompressor);
+    const coordinator = new MaterializationCoordinator({ compressor, selfLearningEnabled: true });
+    const ref = '[event:evt-long — 8KB elided, retrievable via chat_get_event]';
+    await coordinator.ingestEvent({ id: 'evt-elided-user', target, eventType: 'user.turn', content: ref });
+    await coordinator.ingestEvent({ target, eventType: 'assistant.text', content: `  ${ref}\n${ref}  ` });
+    await coordinator.ingestEvent({ target, eventType: 'assistant.turn', content: '   ' });
+    const result = await coordinator.materializeTarget(target, 'manual');
+    expect(compressor).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ filteredOut: true, replicationQueued: false });
+    expect(listContextEvents(target)).toEqual([]);
+    expect(getArchivedEvent('evt-elided-user')?.content).toBe(ref);
+    expect(queryProcessedProjections({ projectId: namespace.projectId })).toEqual([]);
+    expect(getReplicationState(namespace)?.pendingProjectionIds ?? []).toEqual([]);
+  });
+
+  const sdkSummary = (summary: string) => ({
+    summary, model: 'test-model', backend: 'none' as const, usedBackup: false, fromSdk: true,
+  });
+
+  it.each([
+    '本轮仅提供两条被省略的时间线记录，无法确定具体请求或进展。',
+    'Only elided timeline records were provided; cannot determine the specific request or progress.',
+  ])('drops SDK summaries containing only missing-content stubs: %s', async (stub) => {
+    const coordinator = new MaterializationCoordinator({
+      compressor: async () => sdkSummary(`## Problem\n${stub}\n## Decisions\n- None.`),
+      selfLearningEnabled: true,
+    });
+    await coordinator.ingestEvent({ target, eventType: 'user.turn', content: 'Please diagnose the error.' });
+    const result = await coordinator.materializeTarget(target, 'manual');
+    expect(result).toMatchObject({ filteredOut: true, replicationQueued: false });
+    expect(result.summaryProjection).toBeUndefined();
+    expect(result.durableProjection).toBeUndefined();
+    expect(queryProcessedProjections({ projectId: namespace.projectId })).toEqual([]);
+    expect(getReplicationState(namespace)?.pendingProjectionIds ?? []).toEqual([]);
+  });
+
+  it('keeps real progress but rejects placeholder decisions and transient directives in summaries and events', async () => {
+    const placeholders = ['无新决策', '无', '暂无', '没有', '（无）', 'None', 'None new', 'None verbatim.', '*(none)*', 'N/A', 'None provided in this turn.*', 'No new decisions', 'No new decisions or constraints', 'None; 无新决策', '-'];
+    const directives = ['仅 F2 需返修 / 保持冻结', '不提前改代码', '等待审计结论', '不重跑全套', 'Do not alter current audit HEAD', 'Do not re-run full suite', 'not yet integrated', 'wait for READY_FOR_AUDIT', '本轮仅 F2 需返修', 'Round 2 rework pending', 'Only F2 needs rework', 'Keep current HEAD frozen until audit verdict'];
+    const coordinator = new MaterializationCoordinator({
+      compressor: async () => sdkSummary([
+        '## Problem', 'Fix elided timeline records in the serializer.',
+        '## Decisions', '- Key decisions: None.; 无新决策', '- Preferences: N/A',
+        '- **Constraints:** None provided in this turn.*', '1. **Preferences**: *(none)*', ...placeholders.map(x => '- ' + x),
+        ...directives.map(x => '- ' + x),
+      ].join('\n')),
+      selfLearningEnabled: true,
+    });
+    await coordinator.ingestEvent({ target, eventType: 'user.turn', content: 'Fix elided timeline records.' });
+    for (const eventType of ['decision', 'constraint', 'preference']) {
+      for (const content of [...placeholders, ...directives]) {
+        await coordinator.ingestEvent({ target, eventType, content });
+      }
+    }
+    const result = await coordinator.materializeTarget(target, 'manual');
+    expect(result.summaryProjection?.summary).toContain('Fix elided timeline records');
+    expect(result.durableProjection).toBeUndefined();
+    expect(queryProcessedProjections({ projectId: namespace.projectId, projectionClass: 'durable_memory_candidate' })).toEqual([]);
+  });
+
+  it('promotes substantive architecture decisions while discarding adjacent boilerplate', async () => {
+    const decision = 'Treat none as a valid state and preserve frozen audit HEADs in the timeline.';
+    const coordinator = new MaterializationCoordinator({
+      compressor: async () => sdkSummary([
+        '## Problem', 'Repair an elided conversation.',
+        '## Decisions', '- **Key decisions:** None.; ' + decision,
+        '- Only elided timeline records were provided.',
+        '- Preferences: N/A',
+        '- Constraints: Do not alter current audit HEAD',
+      ].join('\n')),
+      selfLearningEnabled: true,
+    });
+    await coordinator.ingestEvent({ target, eventType: 'user.turn', content: 'Fix the serialization bug.' });
+    const result = await coordinator.materializeTarget(target, 'manual');
+    expect(result.durableProjection?.content.durableSignals).toEqual({
+      decisions: [decision], constraints: [], preferences: [],
+    });
+  });
+
+  it('does not persist a non-personal summary that is empty after stripping personal pins', async () => {
+    const sharedTarget: ContextTargetRef = { ...target, namespace: { ...namespace, scope: 'project_shared' } };
+    const coordinator = new MaterializationCoordinator({
+      compressor: async () => sdkSummary('## User-Pinned Notes\n记住：个人提醒。\n## Decisions\nNone.'),
+      selfLearningEnabled: true,
+    });
+    await coordinator.ingestEvent({ target: sharedTarget, eventType: 'user.turn', content: '记住：个人提醒。' });
+    const result = await coordinator.materializeTarget(sharedTarget, 'manual');
+    expect(result).toMatchObject({ filteredOut: true, replicationQueued: false });
+    expect(result.summaryProjection).toBeUndefined();
+    expect(result.durableProjection).toBeUndefined();
+  });
+
+  it.each(['personal', 'project_shared'] as const)('limits sub-session promotion to explicit signals and personal pins (%s)', async (scope) => {
+    const childNamespace: ContextNamespace = { ...namespace, scope };
+    const childTarget: ContextTargetRef = { namespace: childNamespace, kind: 'session', sessionName: 'deck_sub_abcd1234' };
+    const decision = 'Keep audit records append-only; none is a valid result.';
+    const preference = 'Prefer raw timeline prose.';
+    const pin = '记住：保持完整的时间线原文。';
+    const coordinator = new MaterializationCoordinator({
+      compressor: async () => sdkSummary([
+        '## Problem', 'Review the current patch.',
+        '## Decisions', '- Preserve startup architecture notes', '- Constraints: Keep audit HEAD immutable.',
+        '- Preferences: Prefer fast tools', '## User-Pinned Notes', '- ' + pin,
+      ].join('\n')),
+      selfLearningEnabled: true,
+    });
+    await coordinator.ingestEvent({ target: childTarget, eventType: 'user.turn', content: pin });
+    await coordinator.ingestEvent({ target: childTarget, eventType: 'decision', content: decision });
+    await coordinator.ingestEvent({ target: childTarget, eventType: 'preference', content: preference });
+    const result = await coordinator.materializeTarget(childTarget, 'manual');
+    expect(result.summaryProjection).toBeDefined();
+    const signals = result.durableProjection?.content.durableSignals;
+    expect(signals).toEqual({
+      decisions: [decision], constraints: [], preferences: scope === 'personal' ? [pin, preference] : [],
+    });
+    expect(result.summaryProjection?.summary.includes(pin)).toBe(scope === 'personal');
+  });
+
+  it('creates only recent memory from a sub-session summary with inferred decisions', async () => {
+    const childTarget: ContextTargetRef = { ...target, sessionName: 'deck_sub_abcd1234' };
+    const coordinator = new MaterializationCoordinator({
+      compressor: async () => sdkSummary('## Problem\nReview patch.\n## Decisions\n- Preserve startup architecture notes'),
+      selfLearningEnabled: true,
+    });
+    await coordinator.ingestEvent({ target: childTarget, eventType: 'assistant.text', content: 'Review completed.' });
+    const result = await coordinator.materializeTarget(childTarget, 'manual');
+    expect(result.summaryProjection).toBeDefined();
+    expect(result.durableProjection).toBeUndefined();
+  });
+
   it('skips durable agent-learned projection writes when self-learning is disabled', async () => {
     const coordinator = new MaterializationCoordinator({
       compressor: localOnlyCompressor,

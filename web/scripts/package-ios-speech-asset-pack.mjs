@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const IOS_SPEECH_ASSET_PACK_ID = 'com.im.codes.speech.qwen3-asr-0.6b-mlx-4bit';
+export const IOS_SPEECH_ASSET_PACK_ID = 'imcodes-speech-qwen3-asr-0-6b-mlx-4bit';
+export const IOS_SPEECH_ASSET_PACK_ID_PATTERN = /^[A-Za-z0-9-]+$/;
 export const IOS_SPEECH_ASSET_PACK_DIR = 'ios-models';
 export const IOS_SPEECH_ASSET_PACK_REQUIRED_FILES = [
   'config.json',
@@ -23,17 +24,32 @@ const DEFAULT_OUTPUT_PATH = fileURLToPath(
 );
 
 /**
- * Builds an Apple-Hosted Background Assets manifest for on-demand delivery.
+ * Validates Apple App Store Connect's strict assetPackID character rule (alphanumerics and hyphens only).
+ */
+export function validateAssetPackID(assetPackID) {
+  if (typeof assetPackID !== 'string' || !IOS_SPEECH_ASSET_PACK_ID_PATTERN.test(assetPackID)) {
+    throw new Error(
+      `Invalid Apple-Hosted assetPackID "${String(assetPackID)}": must match /^[A-Za-z0-9-]+$/ (Apple App Store Connect forbids periods "." and underscores "_").`,
+    );
+  }
+  return assetPackID;
+}
+
+/**
+ * Builds an Apple-Hosted Background Assets manifest for Wi-Fi background prefetch delivery.
  * Deliberately omits `userInfo` per Apple's App Store Connect hosted pack schema.
  */
 export function buildIosSpeechAssetPackManifest({
   assetPackID = IOS_SPEECH_ASSET_PACK_ID,
   directory = IOS_SPEECH_ASSET_PACK_DIR,
 } = {}) {
+  const validatedID = validateAssetPackID(assetPackID);
   return {
-    assetPackID,
+    assetPackID: validatedID,
     downloadPolicy: {
-      onDemand: {},
+      prefetch: {
+        installationEventTypes: ['firstInstallation', 'subsequentUpdate'],
+      },
     },
     fileSelectors: [
       {
@@ -71,6 +87,7 @@ export function packageIosSpeechAssetPack({
   quiet = false,
   execRunner = execFileSync,
 } = {}) {
+  validateAssetPackID(assetPackID);
   const resolvedSource = resolve(sourceDir);
   const resolvedOutput = resolve(outputPath);
   if (!resolvedOutput.endsWith('.aar')) {

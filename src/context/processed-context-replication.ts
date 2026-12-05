@@ -10,16 +10,37 @@ import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { getContextModelConfig } from './context-model-config.js';
 import logger from '../util/logger.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
+import { redactSensitiveText } from '../util/redact-secrets.js';
+import { resolveDaemonServerAuthHeaders } from '../daemon/shared-machine-authority.js';
+import {
+  sanitizeNonPersonalContentObject,
+  sanitizeSharedText,
+} from '../../shared/shared-memory-sanitization.js';
+
+export function sanitizeNonPersonalProjection(projection: ReplicableProcessedProjection): ReplicableProcessedProjection {
+  if (projection.namespace.scope === 'personal') return projection;
+  const sanitizedSummary = sanitizeSharedText(projection.summary, { sanitizeText: redactSensitiveText });
+  const sanitizedContent = sanitizeNonPersonalContentObject(projection.content, { sanitizeText: redactSensitiveText });
+  return {
+    ...projection,
+    summary: sanitizedSummary,
+    content: sanitizedContent,
+  };
+}
 
 export interface ProcessedContextReplicationCredentials {
   workerUrl: string;
   serverId: string;
   token: string;
+  sharedMachineAuthority?: string | null;
+  loadSharedMachineAuthority?: () => Promise<string | null>;
 }
 
 export interface ProcessedContextReplicationResult {
   replicatedNamespaces: number;
   replicatedProjections: number;
+  acceptedIds?: string[];
+  retiredIds?: string[];
   failures: Array<{ namespace: ContextNamespace; error: string }>;
 }
 
@@ -28,8 +49,9 @@ type ReplicableProcessedProjection = Omit<ProcessedContextProjection, 'class'> &
 export async function replicatePendingProcessedContext(
   credentials: ProcessedContextReplicationCredentials,
   namespaces?: ContextNamespace[],
+  options?: { supersedeByProjectionId?: ReadonlyMap<string, string> | Record<string, string> },
 ): Promise<ProcessedContextReplicationResult> {
-  if (!isMemoryDaemonEnabled()) return { replicatedNamespaces: 0, replicatedProjections: 0, failures: [] };
+  if (!isMemoryDaemonEnabled()) return { replicatedNamespaces: 0, replicatedProjections: 0, acceptedIds: [], retiredIds: [], failures: [] };
   const config = getContextModelConfig();
   const personalSyncEnabled = config.enablePersonalMemorySync === true;
   const client = getContextStoreClient();
@@ -41,6 +63,8 @@ export async function replicatePendingProcessedContext(
   }
   let replicatedNamespaces = 0;
   let replicatedProjections = 0;
+  const acceptedIds: string[] = [];
+  const allRetiredIds: string[] = [];
   const failures: Array<{ namespace: ContextNamespace; error: string }> = [];
 
   for (const state of states) {
@@ -64,13 +88,37 @@ export async function replicatePendingProcessedContext(
       continue;
     }
 
+    const resolveSupersedeTarget = (projId: string): string | undefined => {
+      const map = options?.supersedeByProjectionId;
+      if (!map) return undefined;
+      return map instanceof Map ? map.get(projId) : (map as Record<string, string>)[projId];
+    };
+    const outboundProjections = processedProjections.map((projection) => {
+      const sanitized = sanitizeNonPersonalProjection(projection);
+      const supersedeTargetId = resolveSupersedeTarget(sanitized.id);
+      return supersedeTargetId ? { ...sanitized, supersedeTargetId } : sanitized;
+    });
     try {
-      await postProcessedContext(credentials, {
+      const ack = await postProcessedContext(credentials, {
         namespace: state.namespace,
-        projections: processedProjections,
+        projections: outboundProjections,
       });
+      const retiredIds = Array.isArray(ack.retiredIds)
+        ? ack.retiredIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : [];
+      if (retiredIds.length > 0) {
+        allRetiredIds.push(...retiredIds);
+        await client.run<number>('retireProcessedProjectionsByIds', [retiredIds]);
+      }
+      const retiredSet = new Set(retiredIds);
+      const batchAcceptedIds = Array.isArray(ack.acceptedIds)
+        ? ack.acceptedIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : (ack.projectionCount ?? outboundProjections.length) > 0
+          ? outboundProjections.filter((projection) => !retiredSet.has(projection.id)).map((projection) => projection.id)
+          : [];
+      acceptedIds.push(...batchAcceptedIds);
       replicatedNamespaces += 1;
-      replicatedProjections += processedProjections.length;
+      replicatedProjections += batchAcceptedIds.length;
       await updateReplState(state.namespace, {
         pendingProjectionIds: state.pendingProjectionIds.filter((id) => !processedProjections.some((projection) => projection.id === id)),
         lastReplicatedAt: Date.now(),
@@ -90,6 +138,8 @@ export async function replicatePendingProcessedContext(
   return {
     replicatedNamespaces,
     replicatedProjections,
+    acceptedIds,
+    retiredIds: allRetiredIds,
     failures,
   };
 }
@@ -157,8 +207,17 @@ function isReplicableProjection(projection: ProcessedContextProjection): project
 interface ReplicationAck {
   ok: boolean;
   projectionCount?: number;
+  acceptedIds?: string[];
   replicatedAt?: number;
+  retiredIds?: string[];
   error?: string;
+}
+
+function resolveReplicationAuthHeaders(credentials: ProcessedContextReplicationCredentials): Promise<Record<string, string>> {
+  return resolveDaemonServerAuthHeaders(credentials, {
+    loadSharedMachineAuthority: credentials.loadSharedMachineAuthority,
+    extraHeaders: { 'Content-Type': 'application/json' },
+  });
 }
 
 async function postProcessedContext(
@@ -166,12 +225,10 @@ async function postProcessedContext(
   body: ProcessedContextReplicationBody,
 ): Promise<ReplicationAck> {
   const sentCount = body.projections.length;
+  const headers = await resolveReplicationAuthHeaders(credentials);
   const response = await fetch(`${credentials.workerUrl}/api/server/${credentials.serverId}/shared-context/processed`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${credentials.token}`,
-    },
+    headers,
     body: JSON.stringify(body),
   });
   if (!response.ok) {
@@ -186,4 +243,72 @@ async function postProcessedContext(
   logger.info({ scope: body.namespace.scope, projectId: body.namespace.projectId, sentCount, ackCount: ack.projectionCount ?? 'unknown' },
     'Processed context replicated');
   return ack;
+}
+
+/**
+ * Send a single shared processed projection directly to `/shared-context/processed`
+ * without enqueueing into `pendingProjectionIds` or writing local SQLite first.
+ * Callers must persist the projection locally only after server confirmation.
+ */
+export async function replicateProcessedProjectionDirect(
+  credentials: ProcessedContextReplicationCredentials,
+  input: {
+    namespace: ContextNamespace;
+    projection: ReplicableProcessedProjection;
+  },
+): Promise<{ acceptedIds: string[]; retiredIds: string[] }> {
+  const sanitized = sanitizeNonPersonalProjection(input.projection);
+  const ack = await postProcessedContext(credentials, {
+    namespace: input.namespace,
+    projections: [sanitized],
+  });
+  const retiredIds = Array.isArray(ack.retiredIds)
+    ? ack.retiredIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  const retiredSet = new Set(retiredIds);
+  const acceptedIds = Array.isArray(ack.acceptedIds)
+    ? ack.acceptedIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : (ack.projectionCount ?? 1) > 0 && !retiredSet.has(sanitized.id)
+      ? [sanitized.id]
+      : [];
+  return { acceptedIds, retiredIds };
+}
+
+/**
+ * Send a single atomic shared supersede request directly to the dedicated
+ * `/shared-context/supersede` endpoint without enqueueing into `pendingProjectionIds`.
+ * Older servers without this endpoint fail closed with 404 before any mutation, and
+ * current servers perform upsert + target retirement inside one transaction and must
+ * confirm both `acceptedIds` and `retiredIds`.
+ */
+export async function replicateSupersedeProjectionDirect(
+  credentials: ProcessedContextReplicationCredentials,
+  input: {
+    namespace: ContextNamespace;
+    projection: ReplicableProcessedProjection;
+    supersedeTargetId: string;
+  },
+): Promise<{ acceptedIds: string[]; retiredIds: string[] }> {
+  const sanitized = sanitizeNonPersonalProjection(input.projection);
+  const headers = await resolveReplicationAuthHeaders(credentials);
+  const response = await fetch(`${credentials.workerUrl}/api/server/${credentials.serverId}/shared-context/supersede`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      namespace: input.namespace,
+      projection: sanitized,
+      supersedeTargetId: input.supersedeTargetId,
+    }),
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw new Error(`atomic_supersede_failed:${response.status}:${text}`);
+  }
+  const ack = await response.json().catch(() => ({})) as ReplicationAck;
+  const acceptedIds = Array.isArray(ack.acceptedIds) ? ack.acceptedIds : [];
+  const retiredIds = Array.isArray(ack.retiredIds) ? ack.retiredIds : [];
+  if (!acceptedIds.includes(sanitized.id) || !retiredIds.includes(input.supersedeTargetId)) {
+    throw new Error('atomic_supersede_incomplete_server_ack');
+  }
+  return { acceptedIds, retiredIds };
 }

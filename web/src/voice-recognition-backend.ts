@@ -17,11 +17,16 @@ export interface NativeTtsSpeakOptions {
   text: string;
   lang?: string;
   rate?: number;
+  playbackId?: string;
+  utteranceId?: string;
 }
 
 export interface NativeTtsStateEvent {
   status: StreamingSpeechTtsStatus;
   message?: string;
+  reason?: string;
+  playbackId?: string;
+  utteranceId?: string;
 }
 
 export interface NativeTtsVoiceQualityInfo {
@@ -54,6 +59,7 @@ export function getNativeTtsVoiceQualityLabelKey(info?: NativeTtsVoiceQualityInf
 
 export interface NativeSystemTts {
   speak: (options: NativeTtsSpeakOptions) => Promise<void>;
+  playAudio?: (options: { data: string; mimeType?: string; playbackId?: string; utteranceId?: string }) => Promise<void>;
   stopSpeaking: () => Promise<void>;
   isSpeaking?: () => Promise<{ speaking: boolean }>;
   getTtsVoiceQuality?: (options?: { lang?: string }) => Promise<NativeTtsVoiceQualityInfo>;
@@ -72,6 +78,7 @@ export interface NativeRawPcmCapture {
   checkPermissions?: () => Promise<NativePermissionStatus>;
   requestPermissions?: () => Promise<NativePermissionStatus>;
   startRawPcmCapture: () => Promise<void>;
+  startRawPcmCaptureWithoutPrompt?: () => Promise<void>;
   stopRawPcmCapture: () => Promise<void>;
   addListener: (
     eventName: typeof STREAMING_SPEECH_RAW_PCM_EVENT,
@@ -90,6 +97,8 @@ export interface NativeOfflineSpeechModelManager {
   ) => Promise<{ remove: () => Promise<void> }>;
 }
 
+export type HapticFeedbackStyle = 'light' | 'medium' | 'selection' | 'success' | 'warning';
+
 export type NativeSpeechRecognition = Omit<
   Pick<SpeechRecognitionPlugin, 'available' | 'checkPermissions' | 'requestPermissions' | 'start' | 'stop' | 'addListener'>,
   'start'
@@ -102,13 +111,16 @@ export type NativeSpeechRecognition = Omit<
     popup?: boolean;
     addPunctuation?: boolean;
     initialPcmBase64?: string;
+    hotwords?: string[];
   }) => Promise<{ matches?: string[] } | void>;
-  transcribePcm?: (options: { pcmBase64: string; language?: string }) => Promise<{ text?: string }>;
+  startWithoutPrompt?: NativeSpeechRecognition['start'];
+  transcribePcm?: (options: { pcmBase64: string; language?: string; hotwords?: string[] }) => Promise<{ text?: string }>;
   prewarm?: () => Promise<void>;
-  performHaptic?: () => Promise<void>;
+  performHaptic?: (options?: { style?: HapticFeedbackStyle }) => Promise<void>;
   startRawPcmCapture?: () => Promise<void>;
   stopRawPcmCapture?: () => Promise<void>;
   speak?: (options: NativeTtsSpeakOptions) => Promise<void>;
+  playAudio?: (options: { data: string; mimeType?: string; playbackId?: string; utteranceId?: string }) => Promise<void>;
   stopSpeaking?: () => Promise<void>;
   isSpeaking?: () => Promise<{ speaking: boolean }>;
   getTtsVoiceQuality?: (options?: { lang?: string }) => Promise<NativeTtsVoiceQualityInfo>;
@@ -157,6 +169,28 @@ export function setVoiceRecognitionEngine(engine: VoiceRecognitionEngine): void 
 export function getNativeSpeechRecognition(): NativeSpeechRecognition {
   if (!isStreamingSpeechAvailable()) return SpeechRecognition;
   return getVoiceRecognitionEngine() === 'system' ? SpeechRecognition : StreamingSpeech;
+}
+
+export interface NativeHapticFeedback {
+  performHaptic: (options?: { style?: HapticFeedbackStyle }) => Promise<void>;
+}
+
+const HAPTIC_FEEDBACK_PLUGIN_METHODS = ['performHaptic'] as const;
+
+/** Native haptic feedback bridge exposed by the StreamingSpeech plugin,
+ * independent of the user's selected speech recognition engine ('builtin' vs 'system'). */
+export function getNativeHapticFeedback(): NativeHapticFeedback | null {
+  if (!isStreamingSpeechAvailable()) return null;
+  const capacitor = (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor;
+  if (capacitor?.getPlatform?.() === 'web') return null;
+  const candidate = StreamingSpeech as unknown as Partial<NativeHapticFeedback> & Record<string, unknown>;
+  if (
+    !hasNativePluginMethods(STREAMING_SPEECH_PLUGIN_NAME, candidate, HAPTIC_FEEDBACK_PLUGIN_METHODS)
+    || typeof candidate.performHaptic !== 'function'
+  ) {
+    return null;
+  }
+  return candidate as NativeHapticFeedback;
 }
 
 /** Platform recognizer used as fallback when builtin StreamingSpeech is unavailable or fails to start. */
@@ -227,6 +261,12 @@ type CapacitorBridgeGlobal = {
   PluginHeaders?: CapacitorPluginHeader[];
 };
 
+function hasAdvertisedNativeStartMethod(methodName: string): boolean {
+  const headers = (globalThis as { Capacitor?: CapacitorBridgeGlobal }).Capacitor?.PluginHeaders;
+  return headers?.some((header) => header.name === STREAMING_SPEECH_PLUGIN_NAME
+    && header.methods?.some((method) => method.name === methodName)) === true;
+}
+
 function hasNativePluginMethods(
   pluginName: string,
   candidate: Record<string, unknown>,
@@ -244,6 +284,17 @@ function hasNativePluginMethods(
     }
   }
   return methodNames.every((name) => typeof candidate[name] === 'function');
+}
+
+/** Old shells may prompt in start(), even if their cached permission was granted. */
+export function supportsNativeSpeechStartWithoutPrompt(recognition: NativeSpeechRecognition): boolean {
+  return recognition === StreamingSpeech
+    && hasAdvertisedNativeStartMethod('startWithoutPrompt');
+}
+
+export function supportsNativeRawPcmStartWithoutPrompt(capture: NativeRawPcmCapture): boolean {
+  return hasAdvertisedNativeStartMethod('startRawPcmCaptureWithoutPrompt')
+    && typeof capture.startRawPcmCaptureWithoutPrompt === 'function';
 }
 
 export function isCapacitorUnimplementedError(err: unknown): boolean {
@@ -284,6 +335,7 @@ export function isNativeTranscribePcmSupported(): boolean {
 export async function transcribeNativePcm(options: {
   pcmBase64: string;
   language?: string;
+  hotwords?: string[];
 }): Promise<{ ok: true; text: string } | { ok: false; unimplemented?: boolean; error: string }> {
   if (!isNativeTranscribePcmSupported()) {
     return { ok: false, unimplemented: true, error: 'transcribePcm not supported' };
@@ -394,14 +446,18 @@ const REMOTE_VOICE_CLIENT_REASON_CODES = new Set<string>([
   'audio_context_unavailable',
   'ws_ticket_unavailable',
   'ws_ticket_failed',
+  'ws_ticket_timeout',
   'connect_failed',
   'remote_start_failed',
   'ws_open_timeout',
   'ready_timeout',
+  'ws_heartbeat_timeout',
+  'ws_send_stalled',
   'ws_send_failed',
   'ws_closed',
   'session_end',
   'ws_error',
+  'network_offline',
   'mic_unavailable',
   'audio_pipeline_failed',
   'invalid_session',

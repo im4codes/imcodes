@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
@@ -44,9 +44,21 @@ function report(payload: Record<string, unknown>): void {
   }
 }
 
-const STORE_VERSION = 1;
 const STORE_FILE = 'session-identities.json';
 const DB_FILE = 'session-identities.sqlite';
+const WAL_SIZE_LIMIT_BYTES = 8 * 1024 * 1024;
+const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+const INCREMENTAL_VACUUM_PAGE_BUDGET = 64;
+const WAL_TRUNCATE_RETRY_COOLDOWN_MS = 250;
+const WAL_TRUNCATE_INITIAL_DELAY_MS = 150;
+const WAL_TRUNCATE_STEADY_INTERVAL_MS = 5_000;
+
+export type SessionIdentityProfileMeta = Omit<SessionIdentityProfile, 'content'>;
+
+export interface SessionIdentityProfileKey {
+  scope: SessionIdentityScope;
+  scopeKey: string;
+}
 
 interface DiskProfile extends Omit<SessionIdentityProfile, 'content'> {
   content: string;
@@ -59,8 +71,44 @@ interface DiskStore {
   migratedAt?: number;
 }
 
-function key(scope: SessionIdentityScope, scopeKey: string): string {
-  return `${scope}\0${scopeKey}`;
+interface ProfileMetaRow {
+  scope: SessionIdentityScope;
+  scope_key: string;
+  content_hash: string;
+  revision: number;
+  updated_at: number;
+  source: 'web' | 'mcp';
+  source_file: string | null;
+}
+
+interface ProfileRow extends ProfileMetaRow {
+  content: string;
+}
+
+function rowToProfileMeta(row: ProfileMetaRow): SessionIdentityProfileMeta {
+  return {
+    scope: row.scope,
+    scopeKey: row.scope_key,
+    contentHash: row.content_hash,
+    revision: row.revision,
+    updatedAt: row.updated_at,
+    source: row.source,
+    ...(row.source_file ? { sourceFile: row.source_file } : {}),
+  };
+}
+
+function rowToProfile(row: ProfileRow): SessionIdentityProfile {
+  const sanitizedContent = stripProtectedCloudDocsFromUserIdentity(row.content).stripped;
+  const effectiveHash = sanitizedContent === row.content
+    ? row.content_hash
+    : contentHash(sanitizedContent);
+  return {
+    ...rowToProfileMeta({
+      ...row,
+      content_hash: effectiveHash,
+    }),
+    content: sanitizedContent,
+  };
 }
 
 export function localSessionIdentityStorePath(): string {
@@ -77,161 +125,144 @@ function contentHash(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
-function emptyStore(): DiskStore {
-  return { version: STORE_VERSION, profiles: {} };
-}
+import {
+  CLOUD_DOC_ID_ATTR_RE,
+  extractCloudDocIdsFromText,
+  PROTECTED_CLOUD_DOC_SECTION_HEADING_RE,
+  splitCloudDocXmlBlocks,
+  stripProtectedCloudDocsFromUserIdentity,
+} from '../../shared/session-identity-strip.js';
 
-interface StoreSnapshot {
-  signature: string;
-  bytes: number;
-  store: DiskStore;
-}
+export {
+  CLOUD_DOC_ID_ATTR_RE,
+  extractCloudDocIdsFromText,
+  PROTECTED_CLOUD_DOC_SECTION_HEADING_RE,
+  splitCloudDocXmlBlocks,
+  stripProtectedCloudDocsFromUserIdentity,
+};
+export const stripProtectedCloudDocsFromIdentity = stripProtectedCloudDocsFromUserIdentity;
 
-let cachedSnapshot: StoreSnapshot | null = null;
-let inFlightLoad: { signature: string; promise: Promise<StoreSnapshot | null> } | null = null;
-const readStats = { loads: 0, cacheHits: 0, sharedLoads: 0, inFlightLoads: 0 };
+const readStats = {
+  loads: 0,
+  cacheHits: 0,
+  sharedLoads: 0,
+  pkReads: 0,
+  listScans: 0,
+  metaScans: 0,
+  walCheckpoints: 0,
+};
 
 registerMemoryProbe('identityStore', () => ({
   loads: readStats.loads,
-  cacheHits: readStats.cacheHits,
-  sharedLoads: readStats.sharedLoads,
-  inFlightLoads: readStats.inFlightLoads,
-  cachedBytes: cachedSnapshot?.bytes ?? 0,
+  pkReads: readStats.pkReads,
+  listScans: readStats.listScans,
+  metaScans: readStats.metaScans,
+  walCheckpoints: readStats.walCheckpoints,
+  cachedBytes: 0,
 }));
 
 let activeDb: DatabaseSyncInstance | null = null;
 let activeDbPath: string | null = null;
-let lastSyncedJsonSignature = '';
+let pendingWalTruncatePath: string | null = null;
+let lastWalTruncateAttemptAt = 0;
+let walTruncateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let walTruncateTimerAttempts = 0;
 
-function formatJsonStatSignature(st: { ino: number | bigint; size: number | bigint; mtimeMs: number }): string {
-  return `${st.ino}:${st.size}:${st.mtimeMs}`;
+function clearWalMaintenanceTimer(): void {
+  if (walTruncateRetryTimer) {
+    clearTimeout(walTruncateRetryTimer);
+    walTruncateRetryTimer = null;
+  }
 }
 
-function currentJsonSignature(): string {
-  const jsonPath = localSessionIdentityStorePath();
-  if (!existsSync(jsonPath)) return '0:0:0';
-  try {
-    return formatJsonStatSignature(statSync(jsonPath));
-  } catch {
-    return '0:0:0';
-  }
+function clearWalMaintenanceState(): void {
+  pendingWalTruncatePath = null;
+  walTruncateTimerAttempts = 0;
+  clearWalMaintenanceTimer();
+}
+
+function isLegacyJsonMigrated(db: DatabaseSyncInstance): boolean {
+  const check = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'legacy_json_migrated'`).get() as { value: string } | undefined;
+  return check?.value === '1';
+}
+
+function markLegacyJsonMigrated(db: DatabaseSyncInstance): void {
+  db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('legacy_json_migrated', '1')`).run();
 }
 
 function migrateLegacyJson(db: DatabaseSyncInstance): void {
-  const check = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'legacy_json_migrated'`).get() as { value: string } | undefined;
-  if (check?.value === '1') return;
+  if (isLegacyJsonMigrated(db)) return;
 
   const jsonPath = localSessionIdentityStorePath();
   if (!existsSync(jsonPath)) {
-    db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('legacy_json_migrated', '1')`).run();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!isLegacyJsonMigrated(db)) {
+        markLegacyJsonMigrated(db);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
     return;
   }
 
+  let raw: string;
   try {
-    const raw = readFileSync(jsonPath, 'utf8');
-    let parsed: Partial<DiskStore>;
+    raw = readFileSync(jsonPath, 'utf8');
+  } catch (err) {
+    logger.warn({ err, jsonPath }, 'Could not read legacy session-identities.json for migration');
+    throw err;
+  }
+
+  readStats.loads += 1;
+
+  let parsed: Partial<DiskStore>;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    db.exec('BEGIN IMMEDIATE');
     try {
-      parsed = JSON.parse(raw);
-    } catch {
-      db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('legacy_json_migrated', '1')`).run();
+      if (!isLegacyJsonMigrated(db)) {
+        markLegacyJsonMigrated(db);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return;
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (isLegacyJsonMigrated(db)) {
+      db.exec('COMMIT');
       return;
     }
-
     if (parsed && typeof parsed === 'object' && parsed.profiles && typeof parsed.profiles === 'object') {
       const insert = db.prepare(`
         INSERT OR REPLACE INTO session_identity_profiles
           (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        for (const profile of Object.values(parsed.profiles)) {
-          if (!profile || typeof profile !== 'object') continue;
-          insert.run(
-            profile.scope,
-            profile.scopeKey,
-            profile.content,
-            profile.contentHash,
-            profile.revision,
-            profile.updatedAt,
-            profile.source,
-            profile.sourceFile ?? null,
-          );
-        }
-        if (typeof parsed.migratedAt === 'number') {
-          db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('migrated_at', ?)`).run(String(parsed.migratedAt));
-        }
-        db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('legacy_json_migrated', '1')`).run();
-        db.exec('COMMIT');
-        try {
-          lastSyncedJsonSignature = formatJsonStatSignature(statSync(jsonPath));
-        } catch {
-          lastSyncedJsonSignature = '';
-        }
-        logger.info({ profiles: Object.keys(parsed.profiles).length }, 'Migrated session-identities.json to SQLite');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
-    } else {
-      db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('legacy_json_migrated', '1')`).run();
-    }
-  } catch (err) {
-    logger.warn({ err, jsonPath }, 'Could not read legacy session-identities.json for migration');
-  }
-}
-
-function syncExternalJsonChangesIfAny(db: DatabaseSyncInstance): void {
-  const jsonPath = localSessionIdentityStorePath();
-  if (!existsSync(jsonPath)) return;
-  let st;
-  try {
-    st = statSync(jsonPath);
-  } catch {
-    return;
-  }
-  const jsonSignature = formatJsonStatSignature(st);
-  if (jsonSignature === lastSyncedJsonSignature) return;
-
-  let raw: string;
-  try {
-    raw = readFileSync(jsonPath, 'utf8');
-  } catch (err) {
-    throw err;
-  }
-
-  let parsed: Partial<DiskStore>;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    // A file that is not JSON reads as empty and is replaced by the next write
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.exec('DELETE FROM session_identity_profiles');
-      db.exec('COMMIT');
-      lastSyncedJsonSignature = jsonSignature;
-    } catch {
-      db.exec('ROLLBACK');
-    }
-    return;
-  }
-
-  if (parsed && typeof parsed === 'object' && parsed.profiles && typeof parsed.profiles === 'object') {
-    const insert = db.prepare(`
-      INSERT OR REPLACE INTO session_identity_profiles
-        (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.exec('DELETE FROM session_identity_profiles');
       for (const profile of Object.values(parsed.profiles)) {
         if (!profile || typeof profile !== 'object') continue;
+        const sanitizedContent = typeof profile.content === 'string'
+          ? stripProtectedCloudDocsFromUserIdentity(profile.content).stripped
+          : profile.content;
+        if (profile.scope !== 'user' && typeof sanitizedContent === 'string' && !sanitizedContent) {
+          continue;
+        }
+        const sanitizedHash = sanitizedContent === profile.content
+          ? profile.contentHash
+          : contentHash(sanitizedContent);
         insert.run(
           profile.scope,
           profile.scopeKey,
-          profile.content,
-          profile.contentHash,
+          sanitizedContent,
+          sanitizedHash,
           profile.revision,
           profile.updatedAt,
           profile.source,
@@ -240,85 +271,181 @@ function syncExternalJsonChangesIfAny(db: DatabaseSyncInstance): void {
       }
       if (typeof parsed.migratedAt === 'number') {
         db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('migrated_at', ?)`).run(String(parsed.migratedAt));
-      } else {
-        db.prepare(`DELETE FROM session_identity_meta WHERE key = 'migrated_at'`).run();
       }
+      markLegacyJsonMigrated(db);
       db.exec('COMMIT');
-      lastSyncedJsonSignature = jsonSignature;
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
+      logger.info({ profiles: Object.keys(parsed.profiles).length }, 'Migrated session-identities.json to SQLite');
+      return;
+    }
+    markLegacyJsonMigrated(db);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+function walFileSizeBytes(dbPath: string): number {
+  if (dbPath === ':memory:') return 0;
+  try {
+    const walPath = `${dbPath}-wal`;
+    return existsSync(walPath) ? statSync(walPath).size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function runWalCheckpoint(
+  db: DatabaseSyncInstance,
+  mode: 'PASSIVE' | 'TRUNCATE',
+): { busy: number; log: number; checkpointed: number } {
+  try {
+    if (mode === 'TRUNCATE') {
+      db.exec('PRAGMA busy_timeout = 0');
+    }
+    const row = db.prepare(`PRAGMA wal_checkpoint(${mode})`).get() as
+      | { busy?: number; log?: number; checkpointed?: number }
+      | undefined;
+    return {
+      busy: Number(row?.busy ?? 0),
+      log: Number(row?.log ?? 0),
+      checkpointed: Number(row?.checkpointed ?? 0),
+    };
+  } catch {
+    return { busy: 1, log: 0, checkpointed: 0 };
+  } finally {
+    if (mode === 'TRUNCATE') {
+      try {
+        db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS}`);
+      } catch {
+        // ignore if closing
+      }
     }
   }
 }
 
-function exportCompatJsonSync(db: DatabaseSyncInstance): void {
-  const jsonPath = localSessionIdentityStorePath();
-  assertNotRealImcodesPathInTests(jsonPath, STORE_FILE);
-  mkdirSync(dirname(jsonPath), { recursive: true });
+function scheduleWalTruncateMaintenance(dbPath: string): void {
+  if (dbPath === ':memory:' || walTruncateRetryTimer) return;
+  // Back off up to a low-frequency steady-state interval without ever permanently stopping while bloated WAL remains.
+  const delayMs = Math.min(
+    WAL_TRUNCATE_STEADY_INTERVAL_MS,
+    WAL_TRUNCATE_INITIAL_DELAY_MS * Math.pow(2, walTruncateTimerAttempts),
+  );
+  walTruncateTimerAttempts = Math.min(10, walTruncateTimerAttempts + 1);
+  walTruncateRetryTimer = setTimeout(() => {
+    walTruncateRetryTimer = null;
+    if (!activeDb || activeDbPath !== dbPath || pendingWalTruncatePath !== dbPath) return;
+    tryBoundedWalTruncate(activeDb, dbPath, true);
+  }, delayMs);
+  walTruncateRetryTimer.unref?.();
+}
 
-  const rows = db.prepare(`
-    SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
-    FROM session_identity_profiles
-    ORDER BY rowid ASC
-  `).all() as Array<{
-    scope: SessionIdentityScope;
-    scope_key: string;
-    content: string;
-    content_hash: string;
-    revision: number;
-    updated_at: number;
-    source: 'web' | 'mcp';
-    source_file: string | null;
-  }>;
-
-  const profiles: Record<string, DiskProfile> = {};
-  for (const row of rows) {
-    profiles[key(row.scope, row.scope_key)] = {
-      scope: row.scope,
-      scopeKey: row.scope_key,
-      content: row.content,
-      contentHash: row.content_hash,
-      revision: row.revision,
-      updatedAt: row.updated_at,
-      source: row.source,
-      ...(row.source_file ? { sourceFile: row.source_file } : {}),
-    };
+function tryBoundedWalTruncate(db: DatabaseSyncInstance, dbPath: string, forceNow = false): void {
+  if (dbPath === ':memory:') return;
+  const walBytes = walFileSizeBytes(dbPath);
+  if (walBytes <= WAL_SIZE_LIMIT_BYTES) {
+    if (pendingWalTruncatePath === dbPath) {
+      clearWalMaintenanceState();
+    }
+    return;
   }
 
-  const metaRow = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'migrated_at'`).get() as { value: string } | undefined;
-  const migratedAt = metaRow ? Number(metaRow.value) : undefined;
+  const now = Date.now();
+  if (!forceNow && now - lastWalTruncateAttemptAt < WAL_TRUNCATE_RETRY_COOLDOWN_MS) {
+    pendingWalTruncatePath = dbPath;
+    scheduleWalTruncateMaintenance(dbPath);
+    return;
+  }
 
-  const store: DiskStore = {
-    version: STORE_VERSION,
-    profiles,
-    ...(typeof migratedAt === 'number' && Number.isFinite(migratedAt) ? { migratedAt } : {}),
-  };
+  lastWalTruncateAttemptAt = now;
+  const result = runWalCheckpoint(db, 'TRUNCATE');
+  const remainingBytes = walFileSizeBytes(dbPath);
+  if (result.busy === 0 && remainingBytes <= WAL_SIZE_LIMIT_BYTES) {
+    clearWalMaintenanceState();
+    readStats.walCheckpoints += 1;
+    return;
+  }
 
-  const temporary = `${jsonPath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(store)}\n`, { mode: 0o600 });
-  renameSync(temporary, jsonPath);
+  pendingWalTruncatePath = dbPath;
+  scheduleWalTruncateMaintenance(dbPath);
+}
 
+function checkpointWal(db: DatabaseSyncInstance, dbPath: string, reason: 'startup' | 'write'): void {
+  if (dbPath === ':memory:') return;
+  if (reason === 'startup') {
+    tryBoundedWalTruncate(db, dbPath, true);
+    return;
+  }
+  if (walFileSizeBytes(dbPath) > WAL_SIZE_LIMIT_BYTES) {
+    tryBoundedWalTruncate(db, dbPath);
+    return;
+  }
+  const result = runWalCheckpoint(db, 'PASSIVE');
+  if (result.busy === 0 && pendingWalTruncatePath === dbPath && walFileSizeBytes(dbPath) <= WAL_SIZE_LIMIT_BYTES) {
+    clearWalMaintenanceState();
+  }
+  readStats.walCheckpoints += 1;
+}
+
+function sanitizeStoredProtectedCloudDocs(db: DatabaseSyncInstance): void {
+  db.exec('BEGIN IMMEDIATE');
   try {
-    lastSyncedJsonSignature = formatJsonStatSignature(statSync(jsonPath));
-  } catch {
-    lastSyncedJsonSignature = '';
+    const already = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'protected_clouddocs_sanitized_v2'`).get() as { value: string } | undefined;
+    if (already?.value === '1') {
+      db.exec('COMMIT');
+      return;
+    }
+
+    const rows = db.prepare(`
+      SELECT scope, scope_key, content, content_hash
+      FROM session_identity_profiles
+    `).all() as Array<{ scope: SessionIdentityScope; scope_key: string; content: string; content_hash: string }>;
+
+    const update = db.prepare(`
+      UPDATE session_identity_profiles
+      SET content = ?, content_hash = ?
+      WHERE scope = ? AND scope_key = ?
+    `);
+    const remove = db.prepare(`
+      DELETE FROM session_identity_profiles
+      WHERE scope = ? AND scope_key = ?
+    `);
+    for (const row of rows) {
+      const stripped = stripProtectedCloudDocsFromUserIdentity(row.content).stripped;
+      if (stripped !== row.content) {
+        if (row.scope !== 'user' && !stripped) {
+          remove.run(row.scope, row.scope_key);
+        } else {
+          update.run(stripped, contentHash(stripped), row.scope, row.scope_key);
+        }
+      }
+    }
+    db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('protected_clouddocs_sanitized_v1', '1')`).run();
+    db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('protected_clouddocs_sanitized_v2', '1')`).run();
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
 }
 
 function getDb(): DatabaseSyncInstance {
   const dbPath = localSessionIdentityDbPath();
   if (activeDb && activeDbPath === dbPath) {
-    if (!existsSync(dbPath)) {
+    if (dbPath !== ':memory:' && !existsSync(dbPath)) {
+      clearWalMaintenanceState();
       try { activeDb.close(); } catch { /* ignore */ }
       activeDb = null;
     } else {
-      syncExternalJsonChangesIfAny(activeDb);
+      if (pendingWalTruncatePath === dbPath) {
+        tryBoundedWalTruncate(activeDb, dbPath);
+      }
       return activeDb;
     }
   }
 
   if (activeDb) {
+    clearWalMaintenanceState();
     try { activeDb.close(); } catch { /* ignore */ }
     activeDb = null;
   }
@@ -329,149 +456,54 @@ function getDb(): DatabaseSyncInstance {
   }
 
   const db = new DatabaseSync(dbPath);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA busy_timeout = 5000;
-
-    CREATE TABLE IF NOT EXISTS session_identity_meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS session_identity_profiles (
-      scope TEXT NOT NULL,
-      scope_key TEXT NOT NULL,
-      content TEXT NOT NULL,
-      content_hash TEXT NOT NULL,
-      revision INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      source TEXT NOT NULL,
-      source_file TEXT,
-      PRIMARY KEY (scope, scope_key)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_session_identity_scope
-      ON session_identity_profiles(scope);
-  `);
-
-  activeDb = db;
-  activeDbPath = dbPath;
-
-  migrateLegacyJson(db);
-  syncExternalJsonChangesIfAny(db);
-
-  return db;
-}
-
-function fileSignature(): string {
-  const dbPath = localSessionIdentityDbPath();
-  return `${dbPath}:${currentJsonSignature()}`;
-}
-
-async function loadSnapshot(): Promise<StoreSnapshot | null> {
-  const jsonPath = localSessionIdentityStorePath();
-  if (existsSync(jsonPath)) {
-    try {
-      const fd = openSync(jsonPath, 'r');
-      closeSync(fd);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        // file absent
-      } else {
-        throw error;
-      }
+  try {
+    const existingTable = db.prepare(
+      `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_identity_profiles' LIMIT 1`,
+    ).get();
+    if (!existingTable) {
+      // Enable incremental vacuum only before first table creation; existing auto_vacuum=0 DBs must not run a blocking VACUUM on startup.
+      db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     }
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};
+      PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};
+
+      CREATE TABLE IF NOT EXISTS session_identity_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS session_identity_profiles (
+        scope TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        source_file TEXT,
+        PRIMARY KEY (scope, scope_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_identity_scope
+        ON session_identity_profiles(scope);
+
+      CREATE INDEX IF NOT EXISTS idx_session_identity_meta_covering
+        ON session_identity_profiles(scope, scope_key, content_hash, revision, updated_at, source, source_file);
+    `);
+
+    migrateLegacyJson(db);
+    sanitizeStoredProtectedCloudDocs(db);
+    checkpointWal(db, dbPath, 'startup');
+
+    activeDb = db;
+    activeDbPath = dbPath;
+    return db;
+  } catch (err) {
+    try { db.close(); } catch { /* ignore */ }
+    throw err;
   }
-
-  const db = getDb();
-  readStats.loads += 1;
-
-  const rows = db.prepare(`
-    SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
-    FROM session_identity_profiles
-    ORDER BY rowid ASC
-  `).all() as Array<{
-    scope: SessionIdentityScope;
-    scope_key: string;
-    content: string;
-    content_hash: string;
-    revision: number;
-    updated_at: number;
-    source: 'web' | 'mcp';
-    source_file: string | null;
-  }>;
-
-  const profiles: Record<string, DiskProfile> = {};
-  for (const row of rows) {
-    profiles[key(row.scope, row.scope_key)] = {
-      scope: row.scope,
-      scopeKey: row.scope_key,
-      content: row.content,
-      contentHash: row.content_hash,
-      revision: row.revision,
-      updatedAt: row.updated_at,
-      source: row.source,
-      ...(row.source_file ? { sourceFile: row.source_file } : {}),
-    };
-  }
-
-  const metaRow = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'migrated_at'`).get() as { value: string } | undefined;
-  const migratedAt = metaRow ? Number(metaRow.value) : undefined;
-
-  const store: DiskStore = {
-    version: STORE_VERSION,
-    profiles,
-    ...(typeof migratedAt === 'number' && Number.isFinite(migratedAt) ? { migratedAt } : {}),
-  };
-
-  return {
-    signature: fileSignature(),
-    bytes: Object.keys(profiles).length * 1024,
-    store,
-  };
-}
-
-async function readSnapshot(): Promise<StoreSnapshot | null> {
-  const signature = fileSignature();
-  if (cachedSnapshot && cachedSnapshot.signature === signature) {
-    readStats.cacheHits += 1;
-    return cachedSnapshot;
-  }
-
-  if (inFlightLoad && inFlightLoad.signature === signature) {
-    readStats.sharedLoads += 1;
-    return inFlightLoad.promise;
-  }
-
-  readStats.inFlightLoads += 1;
-  const entry = {
-    signature,
-    promise: loadSnapshot().then((snapshot) => {
-      cachedSnapshot = snapshot;
-      return snapshot;
-    }),
-  };
-  inFlightLoad = entry;
-  try {
-    return await entry.promise;
-  } finally {
-    readStats.inFlightLoads -= 1;
-    if (inFlightLoad === entry) inFlightLoad = null;
-  }
-}
-
-async function readStore(): Promise<DiskStore> {
-  try {
-    return (await readSnapshot())?.store ?? emptyStore();
-  } catch {
-    return emptyStore();
-  }
-}
-
-async function readStoreForUpdate(): Promise<DiskStore> {
-  const snapshot = await readSnapshot();
-  const store = snapshot?.store ?? emptyStore();
-  return { ...store, profiles: { ...store.profiles } };
 }
 
 export async function isSessionIdentityMigrated(): Promise<boolean> {
@@ -486,8 +518,7 @@ export async function markSessionIdentityMigrated(now = Date.now()): Promise<voi
     db.prepare(`
       INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('migrated_at', ?)
     `).run(String(now));
-    exportCompatJsonSync(db);
-    cachedSnapshot = null;
+    checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
   });
 }
 
@@ -508,50 +539,181 @@ export interface LocalIdentityWrite {
   sourceFile?: string;
 }
 
+/**
+ * Covering-index query for metadata-only reads:
+ * projects ONLY the 7 columns stored in `idx_session_identity_meta_covering` (never `content`),
+ * and orders by index leading keys `(scope, scope_key)` so SQLite uses
+ * `SCAN session_identity_profiles USING COVERING INDEX idx_session_identity_meta_covering`
+ * without touching table/overflow pages or running a temp B-tree sort.
+ */
+export const SESSION_IDENTITY_METADATA_COVERING_SELECT_SQL = `
+  SELECT scope, scope_key, content_hash, revision, updated_at, source, source_file
+  FROM session_identity_profiles INDEXED BY idx_session_identity_meta_covering
+  ORDER BY scope ASC, scope_key ASC
+`;
+
+const PROFILE_BY_KEY_SELECT_SQL = `
+  SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+  FROM session_identity_profiles
+  WHERE scope = ? AND scope_key = ?
+`;
+
+type StatementSync = ReturnType<DatabaseSyncInstance['prepare']>;
+
+function readProfilesByKeysWithStatement(
+  stmt: StatementSync,
+  keys: ReadonlyArray<SessionIdentityProfileKey>,
+): SessionIdentityProfile[] {
+  if (keys.length === 0) return [];
+  const unique: SessionIdentityProfileKey[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    const id = `${key.scope}\0${key.scopeKey}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    unique.push(key);
+  }
+  const profiles: SessionIdentityProfile[] = [];
+  for (const { scope, scopeKey } of unique) {
+    readStats.pkReads += 1;
+    const row = stmt.get(scope, scopeKey) as unknown as ProfileRow | undefined;
+    if (row) profiles.push(rowToProfile(row));
+  }
+  return profiles;
+}
+
+export interface LocalIdentitySnapshotReader {
+  listMetadata(): SessionIdentityProfileMeta[];
+  getProfilesByKeys(keys: ReadonlyArray<SessionIdentityProfileKey>): SessionIdentityProfile[];
+}
+
+/**
+ * Executes metadata covering scan and targeted PK content loads inside ONE synchronous
+ * SQLite WAL read transaction (zero `await` inside), guaranteeing snapshot consistency
+ * across metadata selection, cache comparison, and PK content retrieval.
+ */
+export function withLocalSessionIdentityReadSnapshot<T>(
+  fn: (reader: LocalIdentitySnapshotReader) => T,
+): T {
+  const db = getDb();
+  const metaStmt = db.prepare(SESSION_IDENTITY_METADATA_COVERING_SELECT_SQL);
+  const pkStmt = db.prepare(PROFILE_BY_KEY_SELECT_SQL);
+  db.exec('BEGIN DEFERRED');
+  try {
+    const reader: LocalIdentitySnapshotReader = {
+      listMetadata: () => {
+        readStats.metaScans += 1;
+        const rows = metaStmt.all() as unknown as ProfileMetaRow[];
+        return rows.map(rowToProfileMeta);
+      },
+      getProfilesByKeys: (keys) => readProfilesByKeysWithStatement(pkStmt, keys),
+    };
+    const result = fn(reader);
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
 export async function listLocalSessionIdentityProfiles(): Promise<SessionIdentityProfile[]> {
-  const store = await readStore();
-  return Object.values(store.profiles).map((profile) => ({ ...profile }));
+  try {
+    const db = getDb();
+    readStats.listScans += 1;
+    const rows = db.prepare(`
+      SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+      FROM session_identity_profiles
+      ORDER BY rowid ASC
+    `).all() as unknown as ProfileRow[];
+    return rows.map(rowToProfile);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Lightweight metadata-only scan via covering index (NEVER touches `content` or its overflow pages).
+ * Propagates SQLite read errors (fail-closed) so callers like sync never confuse
+ * a locked or unreadable store with an empty identity table.
+ */
+export async function listLocalSessionIdentityMetadata(): Promise<SessionIdentityProfileMeta[]> {
+  const db = getDb();
+  readStats.metaScans += 1;
+  const rows = db.prepare(SESSION_IDENTITY_METADATA_COVERING_SELECT_SQL).all() as unknown as ProfileMetaRow[];
+  return rows.map(rowToProfileMeta);
+}
+
+/**
+ * Batch-read full profiles (including `content`) strictly by primary key `(scope, scope_key)`.
+ * Deduplicates requested keys and propagates SQLite read errors (fail-closed).
+ */
+export async function getLocalSessionIdentityProfilesByKeys(
+  keys: ReadonlyArray<SessionIdentityProfileKey>,
+): Promise<SessionIdentityProfile[]> {
+  if (keys.length === 0) return [];
+  const db = getDb();
+  const stmt = db.prepare(PROFILE_BY_KEY_SELECT_SQL);
+  return readProfilesByKeysWithStatement(stmt, keys);
 }
 
 export async function getLocalSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
 ): Promise<SessionIdentityProfile | null> {
-  const store = await readStore();
-  const profile = store.profiles[key(scope, scopeKey)];
-  return profile ? { ...profile } : null;
+  try {
+    const db = getDb();
+    readStats.pkReads += 1;
+    const row = db.prepare(`
+      SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+      FROM session_identity_profiles
+      WHERE scope = ? AND scope_key = ?
+    `).get(scope, scopeKey) as unknown as ProfileRow | undefined;
+    return row ? rowToProfile(row) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite): Promise<SessionIdentityProfile> {
-  const content = normalizeSessionIdentityContent(input.content);
+  const diskRaw = stripProtectedCloudDocsFromUserIdentity(input.content).stripped;
+  const content = normalizeSessionIdentityContent(diskRaw);
   const error = sessionIdentityContentError(content, input.scope);
   if (error) throw new Error(error);
 
   const profile = await enqueueMutation(async () => {
-    const store = await readStoreForUpdate();
-    const previous = store.profiles[key(input.scope, input.scopeKey)];
-    const revision = Math.max(previous?.revision ?? 0, input.revision ?? 0) + 1;
     const hash = contentHash(content);
     const now = Date.now();
-
     const db = getDb();
-    db.prepare(`
-      INSERT OR REPLACE INTO session_identity_profiles
-        (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      input.scope,
-      input.scopeKey,
-      content,
-      hash,
-      revision,
-      now,
-      input.source,
-      input.sourceFile ?? null,
-    );
+    let revision = 1;
 
-    exportCompatJsonSync(db);
-    cachedSnapshot = null;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const previous = db.prepare(`
+        SELECT revision FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+      `).get(input.scope, input.scopeKey) as { revision: number } | undefined;
+      revision = Math.max(previous?.revision ?? 0, input.revision ?? 0) + 1;
+      db.prepare(`
+        INSERT OR REPLACE INTO session_identity_profiles
+          (scope, scope_key, content, content_hash, revision, updated_at, source, source_file)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.scope,
+        input.scopeKey,
+        content,
+        hash,
+        revision,
+        now,
+        input.source,
+        input.sourceFile ?? null,
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
 
     const next: DiskProfile = {
       scope: input.scope,
@@ -592,7 +754,9 @@ export async function putLocalSessionIdentityProfileExact(input: {
   source: 'web' | 'mcp';
   sourceFile?: string;
 }): Promise<SessionIdentityProfile> {
-  const content = normalizeSessionIdentityContent(input.content);
+  const normalizedOriginal = normalizeSessionIdentityContent(input.content);
+  const content = stripProtectedCloudDocsFromUserIdentity(normalizedOriginal).stripped;
+  const effectiveHash = content === normalizedOriginal ? input.contentHash : contentHash(content);
   return enqueueMutation(async () => {
     const db = getDb();
     db.prepare(`
@@ -603,27 +767,38 @@ export async function putLocalSessionIdentityProfileExact(input: {
       input.scope,
       input.scopeKey,
       content,
-      input.contentHash,
+      effectiveHash,
       input.revision,
       input.updatedAt,
       input.source,
       input.sourceFile ?? null,
     );
 
-    exportCompatJsonSync(db);
-    cachedSnapshot = null;
+    checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
 
     return {
       scope: input.scope,
       scopeKey: input.scopeKey,
       content,
-      contentHash: input.contentHash,
+      contentHash: effectiveHash,
       revision: input.revision,
       updatedAt: input.updatedAt,
       source: input.source,
       ...(input.sourceFile ? { sourceFile: input.sourceFile } : {}),
     };
   });
+}
+
+function maybeBoundedIncrementalVacuum(db: DatabaseSyncInstance): void {
+  try {
+    const avRow = db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number } | undefined;
+    if (Number(avRow?.auto_vacuum ?? 0) !== 2) return;
+    const flRow = db.prepare('PRAGMA freelist_count').get() as { freelist_count?: number } | undefined;
+    if (Number(flRow?.freelist_count ?? 0) <= 0) return;
+    db.exec(`PRAGMA incremental_vacuum(${INCREMENTAL_VACUUM_PAGE_BUDGET})`);
+  } catch {
+    // Best-effort bounded page reclaim after deletes; never fail the mutation.
+  }
 }
 
 export async function removeLocalSessionIdentityProfileQuiet(
@@ -637,8 +812,8 @@ export async function removeLocalSessionIdentityProfileQuiet(
     `).run(scope, scopeKey);
     const existed = Number(result.changes) > 0;
     if (existed) {
-      exportCompatJsonSync(db);
-      cachedSnapshot = null;
+      maybeBoundedIncrementalVacuum(db);
+      checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
     }
     return existed;
   });
@@ -673,8 +848,8 @@ export async function removeSessionIdentitiesForSession(sessionName: string): Pr
     `).run(name, name);
     const deleted = Number(result.changes);
     if (deleted > 0) {
-      exportCompatJsonSync(db);
-      cachedSnapshot = null;
+      maybeBoundedIncrementalVacuum(db);
+      checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
       logger.info({ sessionName: name, deleted }, 'Removed session-scoped identity profiles');
     }
     return deleted;
@@ -717,27 +892,45 @@ export async function pruneOrphanedSessionIdentityProfiles(
       throw err;
     }
 
-    exportCompatJsonSync(db);
-    cachedSnapshot = null;
+    maybeBoundedIncrementalVacuum(db);
+    checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
     return toDelete.length;
   });
 }
 
-export function identityStoreReadStatsForTests(): { loads: number; cacheHits: number; sharedLoads: number } {
-  return { loads: readStats.loads, cacheHits: readStats.cacheHits, sharedLoads: readStats.sharedLoads };
+export function identityStoreReadStatsForTests(): {
+  loads: number;
+  cacheHits: number;
+  sharedLoads: number;
+  pkReads: number;
+  listScans: number;
+  metaScans: number;
+  walCheckpoints: number;
+} {
+  return {
+    loads: readStats.loads,
+    cacheHits: readStats.cacheHits,
+    sharedLoads: readStats.sharedLoads,
+    pkReads: readStats.pkReads,
+    listScans: readStats.listScans,
+    metaScans: readStats.metaScans,
+    walCheckpoints: readStats.walCheckpoints,
+  };
 }
 
 export function resetIdentityStoreCacheForTests(): void {
+  clearWalMaintenanceState();
+  lastWalTruncateAttemptAt = 0;
   if (activeDb) {
     try { activeDb.close(); } catch { /* ignore */ }
     activeDb = null;
   }
   activeDbPath = null;
-  cachedSnapshot = null;
-  inFlightLoad = null;
-  lastSyncedJsonSignature = '';
   readStats.loads = 0;
   readStats.cacheHits = 0;
   readStats.sharedLoads = 0;
-  readStats.inFlightLoads = 0;
+  readStats.pkReads = 0;
+  readStats.listScans = 0;
+  readStats.metaScans = 0;
+  readStats.walCheckpoints = 0;
 }

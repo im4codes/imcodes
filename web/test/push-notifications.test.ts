@@ -751,4 +751,38 @@ describe('push device token registration', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('syncs native PushReplyAuth credentials with userId on init and clears them when missing userId or on logout / account switch', async () => {
+    const syncAuth = vi.fn().mockResolvedValue({ ok: true });
+    const clearAuth = vi.fn().mockResolvedValue({ ok: true });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        PushReplyAuth: { syncAuth, clearAuth },
+      },
+    };
+
+    const {
+      initPushNotifications,
+      stopAndroidBackgroundPushOnLogout,
+    } = await import('../src/push-notifications.js');
+
+    // Without userId (and no active account stored), fails closed by calling clearAuth instead of storing unbound creds
+    await initPushNotifications('  secret-api-key  ', 'https://app.im.codes/');
+    expect(syncAuth).not.toHaveBeenCalled();
+    expect(clearAuth).toHaveBeenCalledTimes(1);
+
+    // With explicit userId, binds PushReplyAuth to that exact receiving account
+    await initPushNotifications('  secret-api-key  ', 'https://app.im.codes/', 'user-a');
+    expect(syncAuth).toHaveBeenCalledTimes(1);
+    expect(syncAuth).toHaveBeenCalledWith({
+      serverUrl: 'https://app.im.codes',
+      apiKey: 'secret-api-key',
+      userId: 'user-a',
+    });
+
+    await stopAndroidBackgroundPushOnLogout();
+    expect(clearAuth).toHaveBeenCalledTimes(2);
+  });
 });

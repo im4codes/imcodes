@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildDefaultAskQuestionAnswer,
   canonicalAskQuestionToolName,
   extractAskQuestionsFromToolCallPayload,
   extractAskQuestionsFromToolName,
+  getAskQuestionSignature,
+  getDefaultAskQuestionSelections,
   isAskQuestionToolName,
+  isRecommendedAskOption,
   normalizeAskQuestionsPayload,
   parseAskQuestionAnswers,
 } from '../shared/ask-question-normalize.js';
@@ -131,5 +135,179 @@ describe('shared ask-question normalization', () => {
       ['Prod, US-East'],
       [],
     ]);
+  });
+
+  it('preserves explicit recommended flags and detects EN/ZH recommended option markers without negative false positives', () => {
+    expect(normalizeAskQuestionsPayload([
+      {
+        question: 'Deploy?',
+        options: [
+          { label: 'Proceed safely', recommended: true },
+          { label: 'Abort', isRecommended: false },
+          { label: 'Force', is_recommended: false },
+        ],
+      },
+    ])).toEqual([
+      {
+        question: 'Deploy?',
+        options: [
+          { label: 'Proceed safely', recommended: true },
+          { label: 'Abort', recommended: false },
+          { label: 'Force', recommended: false },
+        ],
+      },
+    ]);
+
+    for (const positive of [
+      { label: '(Recommended) Use SQLite' },
+      { label: '(recommended) Use SQLite' },
+      { label: 'Use SQLite (Recommended)' },
+      { label: '[Recommended] Staging' },
+      { label: 'Staging [Recommended]' },
+      { label: '（推荐）继续执行' },
+      { label: '继续执行（推荐）' },
+      { label: '(推荐) 方案 A' },
+      { label: '【推荐】默认模式' },
+      { label: '默认模式[推荐]' },
+      { label: 'Any label', recommended: true },
+    ]) {
+      expect(isRecommendedAskOption(positive), JSON.stringify(positive)).toBe(true);
+    }
+
+    for (const negative of [
+      { label: '(Not recommended) Delete everything' },
+      { label: 'Delete everything (Not recommended)' },
+      { label: '高风险（不推荐）' },
+      { label: '（不推荐）跳过检查' },
+      { label: 'Do not recommend this option' },
+      { label: 'Skip recommended setup' },
+      { label: 'Plain option' },
+      { label: 'Plain option', recommended: false },
+    ]) {
+      expect(isRecommendedAskOption(negative), JSON.stringify(negative)).toBe(false);
+    }
+  });
+
+  it('builds default selection sets respecting single-select, multi-select, non-recommended, and free-text boundaries', () => {
+    const defaults = getDefaultAskQuestionSelections([
+      {
+        header: 'Single',
+        question: 'Pick one',
+        options: [
+          { label: 'Not recommended' },
+          { label: '(Recommended) First safe' },
+          { label: 'Second (Recommended)' },
+        ],
+      },
+      {
+        header: 'Multi',
+        question: 'Pick many',
+        multiSelect: true,
+        options: [
+          { label: 'Lint (Recommended)' },
+          { label: 'Manual only' },
+          { label: '（推荐）Typecheck' },
+        ],
+      },
+      {
+        header: 'Plain',
+        question: 'No recommended choice here',
+        options: [{ label: 'Alpha' }, { label: 'Beta' }],
+      },
+      {
+        header: 'Free',
+        question: 'Enter details',
+      },
+    ]);
+
+    expect(defaults.map((s) => [...s])).toEqual([
+      [1],    // single-select picks only the first recommended option
+      [0, 2], // multi-select picks all recommended options
+      [],     // no recommended marker -> unselected
+      [],     // free-text -> empty set
+    ]);
+
+    const sigBase = getAskQuestionSignature([
+      { header: 'Env', question: 'Pick env', options: [{ label: '(Recommended) Staging' }, { label: 'Prod' }] },
+    ]);
+    const sigClone = getAskQuestionSignature([
+      { header: 'Env', question: 'Pick env', options: [{ label: '(Recommended) Staging' }, { label: 'Prod' }] },
+    ]);
+    const sigMovedRec = getAskQuestionSignature([
+      { header: 'Env', question: 'Pick env', options: [{ label: 'Staging' }, { label: '(Recommended) Prod' }] },
+    ]);
+    const sigBoolRec = getAskQuestionSignature([
+      { header: 'Env', question: 'Pick env', options: [{ label: 'Staging', recommended: true }, { label: 'Prod' }] },
+    ]);
+    expect(sigClone).toBe(sigBase);
+    expect(sigMovedRec).not.toBe(sigBase);
+    expect(sigBoolRec).not.toBe(sigMovedRec);
+  });
+
+  it('buildDefaultAskQuestionAnswer returns answer and label only when every question has a recommended option', () => {
+    expect(buildDefaultAskQuestionAnswer([])).toBeNull();
+
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        header: 'Deploy',
+        question: 'Proceed to staging?',
+        options: [{ label: 'Staging (Recommended)' }, { label: 'Abort' }],
+      },
+    ])).toEqual({
+      answer: '[Deploy] Staging (Recommended)',
+      summaryLabel: 'Staging (Recommended)',
+    });
+
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        header: 'Env',
+        question: 'Choose environment',
+        options: [{ label: 'Alpha' }, { label: 'Beta (推荐)' }],
+      },
+      {
+        header: 'Checks',
+        question: 'Which checks?',
+        multiSelect: true,
+        options: [
+          { label: 'Unit', recommended: true },
+          { label: 'Lint', recommended: true },
+          { label: 'Manual' },
+        ],
+      },
+    ])).toEqual({
+      answer: '[Env] Beta (推荐)\n[Checks] Unit, Lint',
+      summaryLabel: 'Beta (推荐) · Unit, Lint',
+    });
+
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        header: 'Env',
+        question: 'Choose environment',
+        options: [{ label: 'Staging (Recommended)' }, { label: 'Prod' }],
+      },
+      {
+        header: 'Branch',
+        question: 'Pick branch',
+        options: [{ label: 'main' }, { label: 'dev' }],
+      },
+    ])).toBeNull();
+
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        header: 'Reason',
+        question: 'Why?',
+      },
+    ])).toBeNull();
+
+    const longLabel = 'A'.repeat(75);
+    expect(buildDefaultAskQuestionAnswer([
+      {
+        question: 'Confirm?',
+        options: [{ label: longLabel, recommended: true }],
+      },
+    ])).toEqual({
+      answer: longLabel,
+      summaryLabel: `${'A'.repeat(57)}...`,
+    });
   });
 });

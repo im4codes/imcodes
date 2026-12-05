@@ -25,7 +25,7 @@ const OPERATION_ID = 'operation-id-1';
 const ATTEMPT_ID = 'attempt-id-1';
 const ATTEMPT_REQUEST = 'attempt-request-1';
 
-function fixture() {
+function fixture(nowFn?: () => number) {
   const browserA = {} as WebSocket;
   const browserB = {} as WebSocket;
   const browserMessages = new Map<WebSocket, Array<Record<string, unknown>>>();
@@ -56,6 +56,7 @@ function fixture() {
       identityChecks.push({ scope, scopeKey, sessionName });
       return identityAllowed;
     },
+    ...(nowFn ? { now: nowFn } : {}),
   });
   return {
     router,
@@ -1520,6 +1521,147 @@ describe('DirectFileTransferRouter v2', () => {
       error: DIRECT_FILE_TRANSFER_ERROR.CAPABILITY_UNAVAILABLE,
       retryable: true,
     });
+  });
+
+  it('refreshes authorityExpiresAt on keepalive renewal and initLease reuse past AUTHORITY_TTL_MS (2h+)', async () => {
+    vi.useFakeTimers();
+    try {
+      const startTime = 1_700_000_000_000;
+      vi.setSystemTime(startTime);
+      const f = fixture();
+      const lease = readyLease(f);
+
+      const renewIntervalMs = DIRECT_FILE_TRANSFER_LIMITS.LEASE_IDLE_TTL_MS - DIRECT_FILE_TRANSFER_LIMITS.LEASE_RENEW_LEAD_MS;
+      const cycles = Math.ceil((DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS + 15 * 60_000) / renewIntervalMs);
+      let handledPrepareCount = f.daemonMessages.length;
+
+      for (let i = 0; i < cycles; i++) {
+        await vi.advanceTimersByTimeAsync(renewIntervalMs);
+        while (handledPrepareCount < f.daemonMessages.length) {
+          const msg = f.daemonMessages[handledPrepareCount++]!;
+          if (msg.type === DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARE) {
+            f.router.handleDaemon({
+              type: DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARED,
+              protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+              requestId: msg.requestId,
+              serverId: SERVER_ID,
+              browserTabId: TAB_A,
+              leaseId: msg.leaseId,
+              leaseGeneration: msg.leaseGeneration,
+              daemonGeneration: msg.daemonGeneration,
+            }, msg.daemonGeneration as number);
+          }
+        }
+      }
+
+      const nowAfter2h = Date.now();
+      expect(nowAfter2h - startTime).toBeGreaterThan(DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS);
+
+      // 1) Download and upload on the keepalive-renewed warm lease MUST authorize with fresh authorityExpiresAt > now
+      f.router.handleBrowser(f.browserA, 'user-a', downloadInit(lease, {
+        requestId: 'req-after-2h-dl',
+        attemptId: 'att-after-2h-dl',
+        operationId: 'op-after-2h-dl',
+        clientDownloadId: 'op-after-2h-dl',
+      }));
+      const dlAuth = f.messages(f.browserA).at(-1)!;
+      expect(dlAuth.type).toBe(DIRECT_FILE_TRANSFER_MSG.AUTHORIZED);
+      expect(dlAuth.authorityExpiresAt as number).toBeGreaterThan(nowAfter2h + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS - 10_000);
+
+      // Cleanly complete/cancel the active attempt so we can also exercise initLease reuse on a warm lease >2h old
+      f.router.handleDaemon({
+        type: DIRECT_FILE_TRANSFER_MSG.TERMINAL,
+        protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+        requestId: 'req-after-2h-dl',
+        attemptId: 'att-after-2h-dl',
+        operationId: 'op-after-2h-dl',
+        direction: DIRECT_FILE_TRANSFER_DIRECTION.DOWNLOAD,
+        leaseId: lease.leaseId,
+        leaseGeneration: lease.leaseGeneration,
+        daemonGeneration: lease.daemonGeneration,
+        serverId: SERVER_ID,
+        browserTabId: TAB_A,
+        state: DIRECT_FILE_TRANSFER_OPERATION_STATE.COMPLETED,
+        terminalState: DIRECT_FILE_TRANSFER_TERMINAL_STATE.COMPLETED,
+      }, lease.daemonGeneration);
+
+      // Advance another 30m and reuse the warm lease via LEASE_INIT (simulates browser re-probing / reopening)
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      while (handledPrepareCount < f.daemonMessages.length) {
+        const msg = f.daemonMessages[handledPrepareCount++]!;
+        if (msg.type === DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARE) {
+          f.router.handleDaemon({
+            type: DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARED,
+            protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+            requestId: msg.requestId,
+            serverId: SERVER_ID,
+            browserTabId: TAB_A,
+            leaseId: msg.leaseId,
+            leaseGeneration: msg.leaseGeneration,
+            daemonGeneration: msg.daemonGeneration,
+          }, msg.daemonGeneration as number);
+        }
+      }
+      const beforeReuseNow = Date.now();
+      f.router.handleBrowser(f.browserA, 'user-a', leaseInit('lease-init-reuse-2h'));
+      const reusePrepare = f.daemonMessages.at(-1)!;
+      expect(reusePrepare.leaseId).toBe(lease.leaseId);
+      f.router.handleDaemon({
+        type: DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARED,
+        protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+        requestId: 'lease-init-reuse-2h',
+        serverId: SERVER_ID,
+        browserTabId: TAB_A,
+        leaseId: reusePrepare.leaseId,
+        leaseGeneration: reusePrepare.leaseGeneration,
+        daemonGeneration: reusePrepare.daemonGeneration,
+      }, reusePrepare.daemonGeneration as number);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      f.router.handleBrowser(f.browserA, 'user-a', uploadInit(lease, {
+        requestId: 'req-after-reuse-ul',
+        attemptId: 'att-after-reuse-ul',
+        operationId: 'op-after-reuse-ul',
+        clientUploadId: 'op-after-reuse-ul',
+      }));
+      const ulAuth = f.messages(f.browserA).at(-1)!;
+      expect(ulAuth.type).toBe(DIRECT_FILE_TRANSFER_MSG.AUTHORIZED);
+      expect(ulAuth.authorityExpiresAt as number).toBeGreaterThanOrEqual(
+        beforeReuseNow + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
+      );
+      expect(f.messages(f.browserA).some((m) => m.error === DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects OPERATION_INIT with retryable LEASE_EXPIRED and never emits expired PREPARE when lease authorityExpiresAt <= now', () => {
+    let clock = 1_700_000_000_000;
+    const f = fixture(() => clock);
+    const lease = readyLease(f);
+    const daemonBefore = f.daemonMessages.length;
+
+    // Jump clock past AUTHORITY_TTL_MS without keepalive/eviction timer firing yet
+    clock += DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS + 1;
+    f.router.handleBrowser(f.browserA, 'user-a', downloadInit(lease, {
+      requestId: 'req-expired-auth-guard',
+      attemptId: 'att-expired-auth-guard',
+    }));
+
+    expect(f.daemonMessages).toHaveLength(daemonBefore);
+    expect(f.messages(f.browserA).at(-1)).toMatchObject({
+      type: DIRECT_FILE_TRANSFER_MSG.ERROR,
+      scope: DIRECT_FILE_TRANSFER_ERROR_SCOPE.OPERATION,
+      requestId: 'req-expired-auth-guard',
+      error: DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED,
+      retryable: true,
+    });
+
+    // Stale lease was deleted so subsequent LEASE_INIT allocates a fresh lease
+    f.router.handleBrowser(f.browserA, 'user-a', leaseInit('lease-init-fresh-after-expired'));
+    const freshPrepare = f.daemonMessages.at(-1)!;
+    expect(freshPrepare.type).toBe(DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARE);
+    expect(freshPrepare.leaseId).not.toBe(lease.leaseId);
   });
 });
 

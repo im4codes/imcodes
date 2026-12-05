@@ -309,7 +309,7 @@ afterEach(async () => {
   resetProcessRoleForTests();
   if (origHome === undefined) delete process.env.IMCODES_HOME;
   else process.env.IMCODES_HOME = origHome;
-  if (tempHome) rmSync(tempHome, { recursive: true, force: true });
+  if (tempHome) rmSync(tempHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   tempHome = '';
 });
 

@@ -22,11 +22,33 @@ function parseMutedServerIds(values: string[] | undefined): string[] {
   return [...out];
 }
 
+function parseMutedProjectKeys(values: string[] | undefined): string[] {
+  if (!values || values.length === 0) return [];
+  const out = new Set<string>();
+  for (const raw of values) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim()) out.add(item.trim());
+        }
+        continue;
+      }
+    } catch {
+      // Fall back to literal single-key or comma-separated entries.
+    }
+    const trimmed = raw.trim();
+    if (trimmed) out.add(trimmed);
+  }
+  return [...out];
+}
+
 // GET /api/global-tasks — snapshot of all authorized unmuted FULL servers, tasks, and Brain sessions
 globalTasksRoutes.get('/', async (c) => {
   const userId = c.get('userId' as never) as string;
   const mutedServerIds = parseMutedServerIds(c.req.queries('mutedServerIds'));
-  const snapshot = await listGlobalTaskSnapshotForUser(c.env.DB, userId, mutedServerIds);
+  const mutedProjectKeys = parseMutedProjectKeys(c.req.queries('mutedProjectKeys'));
+  const snapshot = await listGlobalTaskSnapshotForUser(c.env.DB, userId, mutedServerIds, mutedProjectKeys);
   return c.json(snapshot);
 });
 

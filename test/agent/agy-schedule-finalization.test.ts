@@ -42,6 +42,7 @@ import {
 import { timelineEmitter } from '../../src/daemon/timeline-emitter.js';
 import { appendTransportEvent } from '../../src/daemon/transport-history.js';
 import { AgyAcpProvider } from '../../src/agent/providers/agy-acp.js';
+import { AgyForegroundOwnership } from '../../src/agent/agy-foreground-ownership.js';
 
 function createWiredSession(
   provider: AgyAcpProvider,
@@ -60,6 +61,8 @@ function createWiredSession(
   mkdirSync(path.dirname(transcriptFile), { recursive: true });
   writeFileSync(transcriptFile, '');
 
+  const owner = opts.authoritative ? new AgyForegroundOwnership() : undefined;
+  if (owner) owner.authoritative = true;
   const state: Record<string, any> = {
     routeId: opts.sessionId,
     acpSessionId: opts.nativeId,
@@ -78,7 +81,7 @@ function createWiredSession(
     toolCalls: new Map(),
     emittedToolSignatures: new Map(),
     lastStatusSignature: null,
-    agyForeground: opts.authoritative ? { authoritative: true, hasActiveLane: () => false, observe: () => false, releaseTurn: () => {}, hasBoundInput: () => false, release: () => {}, clear: () => {}, latest: undefined } : undefined,
+    agyForeground: owner,
   };
 
   (provider as any).sessions.set(opts.sessionId, state);

@@ -294,7 +294,7 @@ for (const sharpRoot of [
 //      - `postinstall` is force-set to invoke our bundled sharp self-heal
 //        (`dist/src/util/postinstall-sharp-repair.js`).
 //
-// Real-world failure on user@10.20.30.213 (npm 11.12.1, node v24.15.0,
+// Real-world failure on node-213 (npm 11.12.1, node v24.15.0,
 // fresh `npm i -g imcodes@dev`):
 //
 //   1. npm extracts imcodes from the registry. Bundle correctly omits

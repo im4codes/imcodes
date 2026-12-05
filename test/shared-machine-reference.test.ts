@@ -9,6 +9,8 @@ import {
   deriveDisplayName,
   normalizeMachineDisplayName,
   buildResolvedMachines,
+  sanitizeTargetMachineDisplayName,
+  buildTargetMachinePreamble,
   MACHINE_NAME_PATTERN,
   type MachineRef,
 } from '../shared/machine-reference.js';
@@ -91,5 +93,38 @@ describe('buildResolvedMachines', () => {
   it('isValidMachineName mirrors the pattern', () => {
     expect(isValidMachineName('ok-name_1')).toBe(true);
     expect(isValidMachineName('bad name')).toBe(false);
+  });
+});
+
+describe('target machine preamble & displayName sanitization', () => {
+  it('sanitizes control/bidi/quote/angle characters and truncates overlong display names', () => {
+    expect(sanitizeTargetMachineDisplayName('  My <Office> "PC"\n\r\u202eBox  ')).toBe('My Office PCBox');
+    expect(sanitizeTargetMachineDisplayName('<<<>>>""\r\n')).toBeUndefined();
+    expect(sanitizeTargetMachineDisplayName('x'.repeat(150))).toBe('x'.repeat(120));
+  });
+
+  it('builds XML preamble with nodeId and sanitized name, or omits name when empty', () => {
+    const withName = buildTargetMachinePreamble({ nodeId: '1234567890', displayName: 'Office <PC>"' });
+    expect(withName).toBe(
+      '<imcodes-target-machine nodeId="1234567890" name="Office PC">'
+      + 'User\'s selected "this/local computer" (may differ from daemon host). '
+      + 'For actions/files/GUI on the user\'s PC, route via exec_remote/computer_use_call/send_file_to_machine/fetch_file_from_machine with machine="1234567890".'
+      + '</imcodes-target-machine>',
+    );
+
+    const noName = buildTargetMachinePreamble({ nodeId: '1234567890', displayName: '<>"' });
+    expect(noName).toBe(
+      '<imcodes-target-machine nodeId="1234567890">'
+      + 'User\'s selected "this/local computer" (may differ from daemon host). '
+      + 'For actions/files/GUI on the user\'s PC, route via exec_remote/computer_use_call/send_file_to_machine/fetch_file_from_machine with machine="1234567890".'
+      + '</imcodes-target-machine>',
+    );
+  });
+
+  it('rejects missing, null, or non-10-digit nodeId', () => {
+    expect(buildTargetMachinePreamble(null)).toBeUndefined();
+    expect(buildTargetMachinePreamble(undefined)).toBeUndefined();
+    expect(buildTargetMachinePreamble({ nodeId: 'not-a-node' })).toBeUndefined();
+    expect(buildTargetMachinePreamble({ nodeId: '12345' })).toBeUndefined();
   });
 });

@@ -126,7 +126,11 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           setTimeout(respondNew, 10);
           return;
         }
-        ok(req.id, { sessionId, models });
+        const sessionModels = scenario === 'empty-catalog-always'
+          || (scenario === 'empty-catalog-once' && !(logPath && fs.existsSync(logPath + '.empty-catalog-retried')))
+          ? { availableModels: [] }
+          : models;
+        ok(req.id, { sessionId, models: sessionModels });
       };
       return setTimeout(respondNew, scenario === 'late-new' ? 150 : 0);
     }
@@ -143,7 +147,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         }
         if (scenario === 'resume-history') note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_ERROR from history' } });
         if (scenario === 'resume-empty-metadata') return ok(req.id, {});
-        return ok(req.id, { sessionId: p.sessionId, models });
+        const sessionModels = scenario === 'empty-catalog-always'
+          ? { availableModels: [] }
+          : models;
+        return ok(req.id, { sessionId: p.sessionId, models: sessionModels });
       };
       return respondResume();
     }
@@ -153,7 +160,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           ? (!fs.existsSync(logPath + '.model-failed') && (fs.writeFileSync(logPath + '.model-failed', 'failed'), true))
           : modelAttempts++ === 0
       );
+      const emptyCatalogOnce = scenario === 'empty-catalog-once' && (
+        logPath
+          ? (!fs.existsSync(logPath + '.empty-catalog-retried') && (fs.writeFileSync(logPath + '.empty-catalog-retried', '1'), true))
+          : modelAttempts++ === 0
+      );
       if (p.modelId === 'invalid' || (scenario === 'unsupported-carbon' && p.modelId === 'gemini-4-carbon-medium') || scenario === 'model-error'
+        || scenario === 'empty-catalog-always' || emptyCatalogOnce
         || modelErrorOnce) return error(req.id, 'Unknown model');
       if (scenario === 'model-unsupported') return error(req.id, 'Method unavailable');
       const respond = () => {
@@ -308,6 +321,24 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         },180);
         return;
       }
+      if (scenario.startsWith('cross-turn-ask-absorption')) {
+        const dir=`${process.env.HOME}/.gemini/antigravity-cli/brain/${p.sessionId}/.system_generated/logs`;fs.mkdirSync(dir,{recursive:true});
+        const file=dir+'/transcript_full.jsonl';
+        const row=(step_index,type,content,extra={})=>JSON.stringify({step_index,type,content,status:'DONE',source:type==='USER_INPUT'?'USER_EXPLICIT':'MODEL',...extra})+'\n';
+        const question=(step,content)=>row(step,'PLANNER_RESPONSE',content,{tool_calls:[{name:'ask_question'}]});
+        const pass=state.bridgePass=(state.bridgePass||0)+1;
+        const handoff=scenario==='cross-turn-ask-absorption-native-handoff';
+        if(pass===1){
+          fs.writeFileSync(file,row(15680,'USER_INPUT',text)+(handoff?'':row(15681,'PLANNER_RESPONSE','',{tool_calls:[{name:'invoke_subagent'}]})+row(15682,'GENERIC','child started'))+question(15683,'Question one')+row(15684,'GENERIC','',{status:'RUNNING'})+row(15685,'USER_INPUT','prior queued input'));
+        }else if(pass===2 && scenario==='cross-turn-ask-absorption-foreign'){
+          fs.appendFileSync(file,row(15686,'USER_INPUT','foreign prompt')+row(15687,'PLANNER_RESPONSE','FOREIGN OUTPUT'));
+        }else if(pass===2){
+          fs.appendFileSync(file,row(15684,'GENERIC','A1: '+text)+row(15686,'PLANNER_RESPONSE','',{tool_calls:[{name:handoff?'invoke_subagent':'read_file'}]})+row(15687,'GENERIC','tool complete')+question(15688,'Question two')+row(15689,'GENERIC','',{status:'RUNNING'}));
+        }else{
+          fs.appendFileSync(file,row(15689,'GENERIC','A1: '+text)+row(15690,'PLANNER_RESPONSE','Final answer'));
+        }
+        ok(req.id,{stopReason:'end_turn',usage:{inputTokens:100,outputTokens:2}});return;
+      }
       if (scenario.startsWith('native-child-')) {
         const dir = `${process.env.HOME}/.gemini/antigravity-cli/brain/${p.sessionId}/.system_generated/logs`;
         fs.mkdirSync(dir,{recursive:true});
@@ -374,6 +405,36 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       if (scenario==='stream-before-ack') {
         note(p.sessionId,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'direct '}});
         setTimeout(()=>{note(p.sessionId,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'stream'}});ok(req.id,{stopReason:'end_turn',usage:{inputTokens:40,outputTokens:2}});},300);return;
+      }
+      if (scenario === 'ask-question-hold') {
+        if (!state.askIssued) {
+          state.askIssued = true;
+          state.pending.push(req.id);
+          state.inputs.push(text);
+          note(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: 'ask-q-1', title: 'ask_question', kind: 'other', status: 'in_progress', rawInput: { question: 'Proceed?' } });
+          const pollAskHold = () => {
+            if (!sessions.has(p.sessionId) || !state.pending.includes(req.id)) return;
+            if (!state.askClosed && logPath && fs.existsSync(logPath + '.ask-close')) {
+              state.askClosed = true;
+              note(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'ask-q-1', status: 'completed', rawOutput: 'answered' });
+            }
+            if (logPath && fs.existsSync(logPath + '.ask-hold')) {
+              state.timer = setTimeout(pollAskHold, 10);
+              return;
+            }
+            if (!state.askClosed) {
+              state.askClosed = true;
+              note(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'ask-q-1', status: 'completed', rawOutput: 'answered' });
+            }
+            note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: state.inputs.join(' ') } });
+            for (const id of state.pending.splice(0)) ok(id, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } });
+            state.inputs = [];
+          };
+          state.timer = setTimeout(pollAskHold, 10);
+          return;
+        }
+        note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ACK:${text}` } });
+        return ok(req.id, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } });
       }
       if (text === 'B' && scenario === 'reject-b') return error(req.id, 'B was rejected');
       if (state.inAutoWakeup) {

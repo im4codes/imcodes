@@ -1,3 +1,5 @@
+import { createContext } from 'preact';
+
 // Decides whether a shown AskUserQuestion card has gone stale and should be
 // auto-dismissed.
 //
@@ -13,6 +15,28 @@ export interface PendingQuestionDismissRef {
   sessionName: string;
   /** epoch ms when the question card was shown */
   askedAt: number;
+}
+
+export type AskQuestionDisposition = 'dismissed' | 'answered';
+
+export const AskQuestionDismissContext = createContext<{
+  serverId: string;
+  closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined;
+  dismiss: (sessionName: string, toolUseId: string, eventId: string) => void;
+} | null>(null);
+
+/** Canonical per-session composite identity key for pending AskUserQuestion cards. */
+export function getPendingQuestionKey(sessionName: string, toolUseId: string, eventId?: string): string {
+  const trimmedToolId = toolUseId.trim();
+  if (trimmedToolId.length > 0) return `${sessionName}\0tool:${trimmedToolId}`;
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  if (trimmedEventId.length > 0) return `${sessionName}\0event:${trimmedEventId}`;
+  return `${sessionName}\0no-id`;
+}
+
+/** True when a pending question carries a specific toolUseId or eventId suitable for dismiss tracking. */
+export function hasPendingQuestionIdentity(toolUseId: string, eventId?: string): boolean {
+  return toolUseId.trim().length > 0 || (typeof eventId === 'string' && eventId.trim().length > 0);
 }
 
 /**

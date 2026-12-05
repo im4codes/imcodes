@@ -290,7 +290,7 @@ export async function prewarmOnlyOfficeComponents(): Promise<void> {
       const status = cachedStatus ?? await fetchOnlyOfficeStatus();
       if (seq !== prewarmSeq) return;
       cachedStatus = status;
-      if (!status.enabled || !status.scriptUrl) {
+      if (!status.enabled || status.engine === 'collabora' || !status.scriptUrl) {
         return;
       }
       const publicUrl =

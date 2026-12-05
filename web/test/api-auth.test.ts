@@ -350,10 +350,6 @@ describe('auth nonce exchange API', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
         sessionName: 'deck_proj_brain',
         epoch: 11,
@@ -373,16 +369,14 @@ describe('auth nonce exchange API', () => {
       }));
 
     const {
-      createLocalWebPreview,
-      closeLocalWebPreview,
+      requestLocalTcpTunnelTicket,
       sendSessionViaHttp,
       cancelSessionViaHttp,
       fetchTimelineHistoryHttp,
       fetchTimelineTextTailHttp,
     } = await import('../src/api.js');
 
-    await createLocalWebPreview('srv id/1', 5173, 'app');
-    await closeLocalWebPreview('srv id/1', 'preview id/2');
+    await requestLocalTcpTunnelTicket('srv id/1', 5173);
     await sendSessionViaHttp('srv id/1', { sessionName: 'deck_proj_brain', text: 'hello' });
     await cancelSessionViaHttp('srv id/1', { sessionName: 'deck_proj_brain' });
     await expect(fetchTimelineHistoryHttp('srv id/1', 'deck_proj_brain', { limit: 25 }))
@@ -398,24 +392,23 @@ describe('auth nonce exchange API', () => {
       });
 
     const urls = fetchMock.mock.calls.map(([url]) => String(url));
-    expect(urls[0]).toBe('/api/server/srv%20id%2F1/local-web-preview');
-    expect(urls[1]).toBe('/api/server/srv%20id%2F1/local-web-preview/preview%20id%2F2');
-    expect(urls[2]).toBe('/api/server/srv%20id%2F1/session/send');
-    expect(urls[3]).toBe('/api/server/srv%20id%2F1/session/cancel');
-    expect(urls[4]).toBe('/api/server/srv%20id%2F1/timeline/history/full?sessionName=deck_proj_brain&limit=25');
-    expect(urls[5]).toBe('/api/server/srv%20id%2F1/timeline/text-tail?sessionName=deck_proj_brain');
+    expect(urls[0]).toBe('/api/server/srv%20id%2F1/tcp-tunnel/ticket');
+    expect(urls[1]).toBe('/api/server/srv%20id%2F1/session/send');
+    expect(urls[2]).toBe('/api/server/srv%20id%2F1/session/cancel');
+    expect(urls[3]).toBe('/api/server/srv%20id%2F1/timeline/history/full?sessionName=deck_proj_brain&limit=25');
+    expect(urls[4]).toBe('/api/server/srv%20id%2F1/timeline/text-tail?sessionName=deck_proj_brain');
   });
 
-  it('builds encoded local web preview proxy URLs with optional access tokens', async () => {
+  it('builds encoded local TCP tunnel WebSocket URLs with ticket', async () => {
     const {
-      buildLocalWebPreviewProxyUrlWithToken,
+      buildLocalTcpTunnelWsUrl,
       configure,
     } = await import('../src/api.js');
 
     configure('https://server.example/');
 
-    expect(buildLocalWebPreviewProxyUrlWithToken('srv id/1', 'preview id/2', 'app?tab=one#top', 'token+value')).toBe(
-      'https://server.example/api/server/srv%20id%2F1/local-web/preview%20id%2F2/app?tab=one&preview_access_token=token%2Bvalue#top',
+    expect(buildLocalTcpTunnelWsUrl('/api/server/srv%20id%2F1/tcp-tunnel', 'ticket+value')).toBe(
+      'wss://server.example/api/server/srv%20id%2F1/tcp-tunnel?ticket=ticket%2Bvalue',
     );
   });
 
@@ -718,6 +711,60 @@ describe('auth nonce exchange API', () => {
       transport_config: { supervision: { enabled: false } },
     });
     expect(JSON.parse(String(requests[4].body))).toEqual({ ids: ['sub-2', 'sub-1'] });
+    expect(JSON.parse(String(requests[1].body))).not.toHaveProperty('auto_bootstrap');
+    expect(JSON.parse(String(requests[1].body))).not.toHaveProperty('autoBootstrap');
+  });
+
+  it('maps autoBootstrap to auto_bootstrap on createSubSession and preserves reused responses', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      id: 'sub-existing',
+      sessionName: 'deck_sub_sub-existing',
+      reused: true,
+      startDisposition: 'reused',
+      subSession: {
+        id: 'sub-existing',
+        server_id: 'srv-1',
+        type: 'codex-sdk',
+        runtime_type: 'transport',
+        provider_id: 'codex-sdk',
+        provider_session_id: null,
+        shell_bin: null,
+        cwd: null,
+        label: 'Existing',
+        closed_at: null,
+        created_at: 1,
+        updated_at: 2,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_proj_brain',
+        description: null,
+        cc_preset_id: null,
+        requested_model: null,
+        active_model: null,
+        effort: null,
+        transport_config: null,
+      },
+    }));
+
+    const { createSubSession } = await import('../src/api.js');
+    const result = await createSubSession('srv-1', {
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+      autoBootstrap: true,
+    });
+
+    const payload = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit | undefined)?.body));
+    expect(payload.auto_bootstrap).toBe(true);
+    expect(payload).not.toHaveProperty('autoBootstrap');
+    expect(result).toMatchObject({
+      id: 'sub-existing',
+      sessionName: 'deck_sub_sub-existing',
+      reused: true,
+      startDisposition: 'reused',
+      subSession: { id: 'sub-existing', type: 'codex-sdk' },
+    });
   });
 
   it('distinguishes failed preference reads from missing values for strict reconciliation', async () => {
@@ -1064,7 +1111,7 @@ describe('auth nonce exchange API', () => {
       .mockResolvedValueOnce(jsonResponse({ credentials: [] }));
     const { listPasskeys, passwordChange } = await import('../src/api.js');
 
-    await expect(passwordChange('old-pw', 'NewPassw0rd1!')).resolves.toBeUndefined();
+    await expect(passwordChange('old-pw', 'NewPassw0rd1!')).resolves.toEqual({ ok: true });
     await expect(listPasskeys()).resolves.toEqual({ credentials: [] });
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
       '/api/auth/password/change',
@@ -1200,7 +1247,7 @@ describe('auth nonce exchange API', () => {
     const request = passwordChange('old-pw', 'NewPassw0rd1!');
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     await vi.advanceTimersByTimeAsync(2_000);
-    await expect(request).resolves.toBeUndefined();
+    await expect(request).resolves.toEqual({ ok: true });
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
       '/api/auth/password/change',
       '/api/auth/refresh',

@@ -1,13 +1,15 @@
 import { Hono, type Context } from 'hono';
 import { TRANSPORT_STOP_QUEUE_FIELDS } from '../../../shared/transport-queue-types.js';
 import type { Env } from '../env.js';
-import { getServerById, getDbSessionByName, getDbSessionsByServer, getSubSessionById, getSubSessionsByServer, getUserPref, setUserPref, upsertDbSession, deleteDbSession, updateSessionLabel, updateProjectName, updateSession, updateSubSession } from '../db/queries.js';
+import type { Database } from '../db/client.js';
+import { getServerById, getDbSessionByName, getDbSessionsByServer, getSubSessionById, getSubSessionsByServer, getUserPref, setUserPref, upsertDbSession, deleteDbSession, updateSessionLabel, updateProjectName, updateSession, updateSessionTransportConfigCas, updateSubSession, type DbSession } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import type { ServerRole } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import logger from '../util/logger.js';
 import {
   deriveShareTransitionKey,
@@ -19,6 +21,7 @@ import {
   type ShareDenialReason,
   type ShareTarget,
 } from '../db/tab-sharing.js';
+import type { AppliedSessionRestartState, SessionRestartRelayResult } from '../../../shared/session-restart-contract.js';
 import {
   resolveHttpShareAccess,
   resolveHttpShareAccessForCoveredSession,
@@ -26,6 +29,8 @@ import {
   type HttpShareAccess,
 } from './share-http-auth.js';
 import { buildCoversSessionPredicate, resolveCoveredSessionNames } from '../share/covered-sessions.js';
+import { buildHttpSharedActor, isWholeServerShareAccess } from '../share/http-shared-actor.js';
+import { extractCommittedTransportConfigVersion } from './transport-config-version.js';
 import { evaluateP2pSendTargetScope } from '../share/p2p-send-scope.js';
 import { IMCODES_POD_HEADER } from '../../../shared/http-header-names.js';
 import {
@@ -54,6 +59,15 @@ import {
   normalizeSharedContextRuntimeBackend,
 } from '../../../shared/shared-context-runtime-config.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
+import {
+  ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_ACK_ERRORS,
+  ASK_ANSWER_COMMAND,
+  ASK_ANSWER_MAX_BYTES,
+  ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
+} from '../../../shared/ask-answer.js';
+import { COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID } from '../../../shared/ack-protocol.js';
+import { normalizeOriginUrl, verifyPushReplyBinding } from './push.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
 import {
@@ -63,9 +77,21 @@ import {
   type SessionGroupCloneErrorCode,
 } from '../../../shared/session-group-clone.js';
 import { GIT_REMOTE_CLONE_CAPABILITY_V1 } from '../../../shared/git-remote-url.js';
-import { shareCancelDispatchDenial, type SharedActorEnvelope } from '../../../shared/tab-sharing.js';
-import { OWNER_MACHINE_AUTHORITY_FIELD, SHARED_MACHINE_AUTHORITY_FIELD } from '../../../shared/shared-machine-authority.js';
-import { issueOwnerMachineAuthorityForSession, issueSharedMachineAuthorityForSession } from '../share/shared-machine-authority.js';
+import { shareCancelDispatchDenial } from '../../../shared/tab-sharing.js';
+import {
+  OWNER_MACHINE_AUTHORITY_FIELD,
+  SHARED_MACHINE_AUTHORITY_FIELD,
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+} from '../../../shared/shared-machine-authority.js';
+import {
+  issueOwnerMachineAuthorityForSession,
+  issueSharedMachineAuthorityForSession,
+  revokeTurnAuthorityGrantByToken,
+} from '../share/shared-machine-authority.js';
+import {
+  SUPERVISION_AUTO_RESOLVE_ERROR,
+  SUPERVISION_AUTO_RESOLVE_MSG,
+} from '../../../shared/supervision-auto-resolve.js';
 import {
   buildTransportConfigWithSupervision,
   canSessionRoleOwnAutomaticSupervision,
@@ -90,7 +116,7 @@ import {
 } from './session-identity-http.js';
 import { SESSION_IDENTITY_SCOPES, sessionIdentitySessionKey } from '../../../shared/session-identity.js';
 
-export const sessionMgmtRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+export const sessionMgmtRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string; keyId?: string } }>();
 
 /**
  * POST /api/server/:id/session/start
@@ -191,21 +217,55 @@ sessionMgmtRoutes.get('/:id/sessions', async (c) => {
   return c.json({ sessions });
 });
 
+async function resolveDaemonOrAdminMemberPersistAccess(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  serverId: string,
+  userId: string,
+): Promise<{ ok: true } | { ok: false; status: 403; reason: ShareDenialReason | 'not_authorized_for_server' | 'forbidden'; isShare: boolean }> {
+  if (c.get('authServerId' as never)) return { ok: true };
+  const access = await resolveHttpShareAccess(c.env.DB, {
+    serverId,
+    userId,
+    target: { kind: 'server', serverId },
+  });
+  if (access.actor.kind === 'share') {
+    return { ok: false, status: 403, reason: 'share-direct-surface-denied', isShare: true };
+  }
+  if (access.actor.kind !== 'server-member') {
+    return { ok: false, status: 403, reason: 'not_authorized_for_server', isShare: false };
+  }
+  if (access.membership !== 'owner' && access.membership !== 'admin') {
+    return { ok: false, status: 403, reason: 'forbidden', isShare: false };
+  }
+  return { ok: true };
+}
+
 /** PUT /api/server/:id/sessions/:name — upsert a session record (daemon → DB) */
 sessionMgmtRoutes.put('/:id/sessions/:name', async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('id')!;
   const sessionName = c.req.param('name')!;
-  const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
-  if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
-  const role = access.role;
-  if (role !== 'owner' && role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+  const persistAccess = await resolveDaemonOrAdminMemberPersistAccess(c, serverId, userId);
 
   let body: Record<string, unknown>;
   try {
     body = await c.req.json() as Record<string, string>;
   } catch {
+    if (!persistAccess.ok) {
+      return c.json(
+        persistAccess.reason === 'forbidden'
+          ? { error: 'forbidden' }
+          : { error: 'forbidden', reason: persistAccess.reason },
+        403,
+      );
+    }
     return c.json({ error: 'invalid_json' }, 400);
+  }
+  if (!persistAccess.ok) {
+    return c.json(
+      persistAccess.reason === 'forbidden' ? { error: 'forbidden' } : { error: 'forbidden', reason: persistAccess.reason },
+      403,
+    );
   }
 
   const {
@@ -259,6 +319,7 @@ sessionMgmtRoutes.put('/:id/sessions/:name', async (c) => {
     transportConfig && typeof transportConfig === 'object' ? transportConfig as Record<string, unknown> : null,
     typeof serviceTier === 'string' ? serviceTier : null,
   );
+  WsBridge.get(serverId).invalidateSessionAgentTypeCache?.(sessionName);
   return c.json({ ok: true });
 });
 
@@ -284,11 +345,22 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/label', async (c) => {
 
   const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : null;
   await updateSessionLabel(c.env.DB, serverId, sessionName, label);
+  const sharedActorNow = Date.now();
+  const sharedActor = access.actor.kind === 'share' && access.actor.coverage
+    ? await buildHttpSharedActor(c.env.DB, {
+        userId,
+        coverage: access.actor.coverage,
+        actionId: `session-label-${sharedActorNow}`,
+        now: sharedActorNow,
+        origin: isWholeServerShareAccess(access) ? 'shared-server' : 'shared-tab',
+      })
+    : null;
   try {
     WsBridge.get(serverId).sendToDaemon(JSON.stringify({
       type: 'session.relabel',
       sessionName,
       label,
+      ...(sharedActor ? { sharedActor } : {}),
     }));
   } catch (err) {
     logger.warn({ serverId, sessionName, err }, 'WsBridge session relabel relay failed');
@@ -304,7 +376,11 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
   const target = shareTargetFromSessionName(serverId, sessionName);
   if (!target || target.kind === 'server') return c.json({ error: 'invalid_session' }, 400);
 
-  let body: { supervision?: unknown; actionId?: unknown };
+  let body: {
+    supervision?: unknown;
+    actionId?: unknown;
+    nonDeveloperAutoCollaboration?: unknown;
+  };
   try {
     body = await c.req.json() as typeof body;
   } catch {
@@ -312,6 +388,23 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
   }
   const proposed = parseSessionSupervisionSnapshot(body.supervision);
   if (!proposed) return c.json({ error: 'invalid_supervision' }, 400);
+  if (
+    body.nonDeveloperAutoCollaboration != null
+    && body.nonDeveloperAutoCollaboration !== 'on'
+    && body.nonDeveloperAutoCollaboration !== 'off'
+  ) {
+    return c.json({ error: 'invalid_supervision' }, 400);
+  }
+  const rawNonDevIntent = body.nonDeveloperAutoCollaboration ?? proposed.nonDeveloperAutoCollaboration;
+  if (
+    (rawNonDevIntent === 'off' && proposed.mode !== SUPERVISION_MODE.OFF)
+    || (rawNonDevIntent === 'on' && proposed.mode === SUPERVISION_MODE.OFF)
+  ) {
+    return c.json({ error: 'invalid_supervision' }, 400);
+  }
+  const nonDevIntent: 'on' | 'off' | undefined = rawNonDevIntent === 'on' || rawNonDevIntent === 'off'
+    ? rawNonDevIntent
+    : undefined;
 
   const access = await resolveHttpShareAccessForCoveredSession(c.env.DB, { serverId, userId, target });
   if (access.actor.kind === 'none') {
@@ -360,9 +453,20 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
           auditTargetSessionName: _legacyTarget,
           auditTargetFingerprint: _legacyFingerprint,
           peerAuditPromptVersion: _legacyPrompt,
+          nonDeveloperAutoCollaboration: _previousNonDevIntent,
+          pairEngine: existingPairEngine,
           ...automaticSnapshot
         } = existingSnapshot;
-        return { ...automaticSnapshot, mode: proposed.mode };
+        // Preserve explicit Developer Mode `pairEngine` ('pairs' | 'legacy') unchanged.
+        // Non-Developer one-click toggle controls actual heartbeat via explicit
+        // `nonDeveloperAutoCollaboration`; Developer quick toggle omits it so
+        // explicit `pairEngine` and project settings resume authority.
+        return {
+          ...automaticSnapshot,
+          ...(existingPairEngine !== undefined ? { pairEngine: existingPairEngine } : {}),
+          ...(nonDevIntent !== undefined ? { nonDeveloperAutoCollaboration: nonDevIntent } : {}),
+          mode: proposed.mode,
+        };
       })()
     // A session-share participant authoring a fresh configuration may only
     // reach automatic audit through the pool-routed path validated below --
@@ -376,11 +480,21 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
             auditTargetSessionName: _forgedTarget,
             auditTargetFingerprint: _forgedFingerprint,
             peerAuditPromptVersion: _forgedPrompt,
+            nonDeveloperAutoCollaboration: _forgedNonDevIntent,
             ...automaticProposed
           } = proposed;
-          return automaticProposed as SessionSupervisionSnapshot;
+          return {
+            ...automaticProposed,
+            ...(nonDevIntent !== undefined ? { nonDeveloperAutoCollaboration: nonDevIntent } : {}),
+          } as SessionSupervisionSnapshot;
         })()
-      : proposed;
+      : (() => {
+          const { nonDeveloperAutoCollaboration: _proposedNonDevIntent, ...baseProposed } = proposed;
+          return {
+            ...baseProposed,
+            ...(nonDevIntent !== undefined ? { nonDeveloperAutoCollaboration: nonDevIntent } : {}),
+          };
+        })();
   if (nextSnapshot.mode !== SUPERVISION_MODE.OFF && !canOwnAutomaticSupervision) {
     return c.json({ error: 'forbidden', reason: 'brain_session_required' }, 403);
   }
@@ -404,10 +518,19 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
     ? embedSessionSupervisionSnapshot(existingTransportConfig, nextSnapshot)
     : buildTransportConfigWithSupervision(existingTransportConfig, nextSnapshot);
 
+  let configVersion: number | undefined;
+  const dbWithOptionalTx = c.env.DB as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> };
   if (target.kind === 'subsession') {
-    await updateSubSession(c.env.DB, target.subSessionId, serverId, { transport_config: nextTransportConfig });
+    const writeRes = await updateSubSession(c.env.DB, target.subSessionId, serverId, { transport_config: nextTransportConfig });
+    configVersion = extractCommittedTransportConfigVersion(writeRes);
+  } else if (typeof dbWithOptionalTx.transaction === 'function') {
+    configVersion = await dbWithOptionalTx.transaction(async (tx) => {
+      const writeRes = await updateSession(tx, serverId, target.sessionName, { transport_config: nextTransportConfig });
+      return extractCommittedTransportConfigVersion(writeRes);
+    });
   } else {
-    await updateSession(c.env.DB, serverId, target.sessionName, { transport_config: nextTransportConfig });
+    const writeRes = await updateSession(c.env.DB, serverId, target.sessionName, { transport_config: nextTransportConfig });
+    configVersion = extractCommittedTransportConfigVersion(writeRes);
   }
 
   try {
@@ -430,6 +553,7 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
         : DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
       sessionName,
       transportConfig: nextTransportConfig,
+      ...(configVersion !== undefined ? { configVersion } : {}),
       ...(sharedActor ? { sharedActor } : {}),
     }));
   } catch (err) {
@@ -576,6 +700,374 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
   return c.json({ ok: true, defaults });
 });
 
+async function resolveAndPersistOwnerSupervisionDefaults(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  params: {
+    serverId: string;
+    ownerUserId: string;
+    sessionName?: string;
+    agentType?: string;
+    requestedModel?: string;
+  },
+) {
+  if (WsBridge.get(params.serverId).isTaskPairEngineEnvDisabled?.() === true) {
+    return {
+      ok: false as const,
+      status: 422 as const,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.PAIR_ENGINE_DISABLED,
+      message: 'Automatic task pairs are disabled by deployment configuration.',
+    };
+  }
+  const existingRaw = await getUserPref(c.env.DB, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+  let existingDefaults: ReturnType<typeof parseSupervisorDefaultConfig> = null;
+  if (existingRaw) {
+    try {
+      existingDefaults = parseSupervisorDefaultConfig(JSON.parse(existingRaw));
+    } catch {
+      existingDefaults = null;
+    }
+  }
+  if (existingDefaults) {
+    const existingGate = evaluateAutomaticSupervisionEnablement({
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      executionPools: existingDefaults.executionPools,
+    });
+    if (existingGate.ok) {
+      return { ok: true as const, defaults: existingDefaults, autoConfigured: false };
+    }
+  }
+
+  let reply: Record<string, unknown>;
+  try {
+    reply = await WsBridge.get(params.serverId).sendMachineConfigRequest({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.REQUEST,
+      requestId: randomHex(12),
+      ...(params.sessionName ? { sessionName: params.sessionName } : {}),
+      ...(params.agentType ? { agentType: params.agentType } : {}),
+      ...(params.requestedModel ? { requestedModel: params.requestedModel } : {}),
+    }, 10_000);
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.message === 'timeout';
+    return {
+      ok: false as const,
+      status: 502 as const,
+      error: isTimeout ? SUPERVISION_AUTO_RESOLVE_ERROR.TIMEOUT : SUPERVISION_AUTO_RESOLVE_ERROR.DAEMON_OFFLINE,
+      message: isTimeout ? 'Timed out resolving AI provider models from daemon.' : 'Daemon is offline.',
+    };
+  }
+
+  if (reply.ok !== true) {
+    const errorCode = typeof reply.error === 'string' && reply.error.trim()
+      ? reply.error.trim()
+      : SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER;
+    const message = typeof reply.message === 'string' && reply.message.trim()
+      ? reply.message.trim()
+      : 'No logged-in AI provider is available. Please sign in to at least one AI provider.';
+    return {
+      ok: false as const,
+      status: 422 as const,
+      error: errorCode,
+      message,
+    };
+  }
+
+  const parsedResolved = parseSupervisorDefaultConfig(reply.defaults);
+  if (!parsedResolved) {
+    return {
+      ok: false as const,
+      status: 422 as const,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET,
+      message: 'No usable model preset was found from the logged-in AI providers.',
+    };
+  }
+  const mergedDefaults = normalizeSupervisorDefaultConfig({
+    ...existingDefaults,
+    backend: parsedResolved.backend,
+    model: parsedResolved.model,
+    ...(parsedResolved.preset ? { preset: parsedResolved.preset } : {}),
+    executionPools: parsedResolved.executionPools,
+    mode: parsedResolved.mode,
+    pairEngine: parsedResolved.pairEngine,
+  });
+  await setUserPref(
+    c.env.DB,
+    params.ownerUserId,
+    SUPERVISION_USER_DEFAULT_PREF_KEY,
+    JSON.stringify(mergedDefaults),
+  );
+  try {
+    WsBridge.get(params.serverId).sendToDaemon(JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
+    }));
+  } catch (err) {
+    logger.debug({ serverId: params.serverId, err }, 'supervisor defaults changed push failed');
+  }
+  return { ok: true as const, defaults: mergedDefaults, autoConfigured: true };
+}
+
+/**
+ * POST /api/server/:id/supervision/auto-resolve
+ * Zero-touch defaults resolution before creating a new session (owner or whole-server participant).
+ */
+sessionMgmtRoutes.post('/:id/supervision/auto-resolve', async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id')!;
+  const access = await resolveHttpShareAccess(c.env.DB, {
+    serverId,
+    userId,
+    target: { kind: 'server', serverId },
+  });
+  if (access.actor.kind === 'none') {
+    return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
+  }
+  if (access.actor.kind === 'share' && access.actor.effectiveActorRole !== 'participant') {
+    return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+  }
+  const server = await getServerById(c.env.DB, serverId);
+  if (!server) return c.json({ error: 'not_found' }, 404);
+
+  const body = await c.req.json().catch(() => ({})) as { agentType?: unknown; requestedModel?: unknown };
+  const resolved = await resolveAndPersistOwnerSupervisionDefaults(c, {
+    serverId,
+    ownerUserId: server.user_id,
+    agentType: typeof body.agentType === 'string' ? body.agentType.trim() : undefined,
+    requestedModel: typeof body.requestedModel === 'string' ? body.requestedModel.trim() : undefined,
+  });
+  if (!resolved.ok) {
+    return c.json({ ok: false, error: resolved.error, message: resolved.message }, resolved.status);
+  }
+  return c.json({ ok: true, defaults: resolved.defaults, autoConfigured: resolved.autoConfigured });
+});
+
+/**
+ * POST /api/server/:id/sessions/:name/supervision/auto-resolve
+ * Zero-touch enablement of supervised_audit on an existing Brain session: resolves
+ * and persists execution pools from logged-in SDKs when unconfigured, then applies
+ * supervised_audit to the session without requiring interactive pool settings.
+ */
+sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c) => {
+  const resolvedOwner = await resolveSupervisorDefaultsOwner(c);
+  if (!resolvedOwner.ok) return resolvedOwner.response;
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id')!;
+  const sessionName = c.req.param('name')!;
+  const target = resolvedOwner.target;
+  if (target.kind !== 'main') {
+    return c.json({ error: 'forbidden', reason: 'brain_session_required' }, 403);
+  }
+  const row = await getDbSessionByName(c.env.DB, serverId, target.sessionName);
+  if (!row) return c.json({ error: 'not_found' }, 404);
+  if (!canSessionRoleOwnAutomaticSupervision(row.role)) {
+    return c.json({ error: 'forbidden', reason: 'brain_session_required' }, 403);
+  }
+  if (!isSupportedSupervisionTargetSessionType(row.agent_type)) {
+    return c.json({ error: 'unsupported_session_type' }, 400);
+  }
+
+  const initialTransportConfig = parseStoredTransportConfig(row.transport_config);
+  const initialSupervisionJson = JSON.stringify(extractSessionSupervisionSnapshot(initialTransportConfig));
+
+  const body = await c.req.json().catch(() => ({})) as { enableOnSession?: unknown; actionId?: unknown };
+  const defaultsOutcome = await resolveAndPersistOwnerSupervisionDefaults(c, {
+    serverId,
+    ownerUserId: resolvedOwner.ownerUserId,
+    sessionName: target.sessionName,
+    agentType: row.agent_type,
+    requestedModel: row.active_model ?? row.requested_model ?? undefined,
+  });
+  if (!defaultsOutcome.ok) {
+    return c.json({ ok: false, error: defaultsOutcome.error, message: defaultsOutcome.message }, defaultsOutcome.status);
+  }
+  if (body.enableOnSession === false) {
+    return c.json({ ok: true, defaults: defaultsOutcome.defaults, autoConfigured: defaultsOutcome.autoConfigured });
+  }
+
+  const defaults = defaultsOutcome.defaults;
+  const isSessionShareParticipant = resolvedOwner.access.actor.kind === 'share'
+    && !isWholeServerShareAccess(resolvedOwner.access);
+
+  const buildNextSnapshot = (freshTransportConfig: Record<string, unknown> | null): SessionSupervisionSnapshot => {
+    const freshSnapshot = extractSessionSupervisionSnapshot(freshTransportConfig);
+    if (freshSnapshot) {
+      const {
+        auditTargetSessionName: _legacyTarget,
+        auditTargetFingerprint: _legacyFingerprint,
+        peerAuditPromptVersion: _legacyPrompt,
+        pairEngine: existingPairEngine,
+        ...automaticSnapshot
+      } = freshSnapshot;
+      const existingPoolValid = evaluateAutomaticSupervisionEnablement({
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        executionPools: automaticSnapshot.executionPools,
+      }).ok;
+      // Preserve explicit `pairEngine` ('pairs' | 'legacy') unchanged for Developer Mode,
+      // and stamp explicit Non-Developer ON intent so Non-Developer toggle controls the
+      // session's actual automatic heartbeat regardless of stored project settings.
+      return {
+        ...automaticSnapshot,
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        ...(existingPairEngine !== undefined ? { pairEngine: existingPairEngine } : {}),
+        nonDeveloperAutoCollaboration: 'on',
+        executionPools: existingPoolValid
+          ? automaticSnapshot.executionPools
+          : defaults.executionPools,
+        ...(!existingPoolValid
+          ? {
+              backend: defaults.backend,
+              model: defaults.model,
+              ...(defaults.preset ? { preset: defaults.preset } : {}),
+            }
+          : {}),
+      };
+    }
+    return parseSessionSupervisionSnapshot({
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      nonDeveloperAutoCollaboration: 'on',
+      backend: defaults.backend,
+      model: defaults.model,
+      timeoutMs: defaults.timeoutMs,
+      promptVersion: defaults.promptVersion,
+      maxAutoContinueStreak: defaults.maxAutoContinueStreak,
+      maxAutoContinueTotal: defaults.maxAutoContinueTotal,
+      executionPools: defaults.executionPools,
+    })!;
+  };
+
+  type CommitOutcome =
+    | { outcome: 'committed'; transportConfig: Record<string, unknown>; configVersion?: number }
+    | { outcome: 'conflict'; transportConfig: Record<string, unknown> | null }
+    | { outcome: 'retry_cas'; transportConfig: Record<string, unknown> | null }
+    | { outcome: 'not_found' }
+    | { outcome: 'invalid_preset'; guidance: string };
+
+  const attemptCommitWithRow = async (
+    dbOrTx: Database,
+    freshRow: DbSession | null,
+    allowCasCheck: boolean,
+  ): Promise<CommitOutcome> => {
+    if (!freshRow) return { outcome: 'not_found' };
+    const freshTransportConfig = parseStoredTransportConfig(freshRow.transport_config);
+    const freshSupervisionJson = JSON.stringify(extractSessionSupervisionSnapshot(freshTransportConfig));
+    if (freshSupervisionJson !== initialSupervisionJson) {
+      return { outcome: 'conflict', transportConfig: freshTransportConfig };
+    }
+    const nextSnapshot = buildNextSnapshot(freshTransportConfig);
+    const poolGate = evaluateAutomaticSupervisionEnablement(nextSnapshot);
+    if (!poolGate.ok) {
+      return { outcome: 'invalid_preset', guidance: poolGate.guidance };
+    }
+    const nextTransportConfig = (isSessionShareParticipant
+      ? embedSessionSupervisionSnapshot(freshTransportConfig, nextSnapshot)
+      : buildTransportConfigWithSupervision(freshTransportConfig, nextSnapshot))!;
+    if (
+      allowCasCheck
+      && typeof updateSessionTransportConfigCas === 'function'
+      && typeof freshRow.updated_at === 'number'
+    ) {
+      const casResult = await updateSessionTransportConfigCas(
+        dbOrTx,
+        serverId,
+        target.sessionName,
+        freshRow.updated_at,
+        freshTransportConfig,
+        nextTransportConfig,
+      );
+      const casUpdated = typeof casResult === 'boolean' ? casResult : Boolean(casResult?.updated);
+      if (!casUpdated) {
+        return { outcome: 'retry_cas', transportConfig: freshTransportConfig };
+      }
+      const configVersion = extractCommittedTransportConfigVersion(casResult);
+      return {
+        outcome: 'committed',
+        transportConfig: nextTransportConfig,
+        ...(configVersion !== undefined ? { configVersion } : {}),
+      };
+    }
+    const writeRes = await updateSession(dbOrTx, serverId, target.sessionName, { transport_config: nextTransportConfig });
+    const configVersion = extractCommittedTransportConfigVersion(writeRes);
+    return {
+      outcome: 'committed',
+      transportConfig: nextTransportConfig,
+      ...(configVersion !== undefined ? { configVersion } : {}),
+    };
+  };
+
+  let commitOutcome: CommitOutcome = { outcome: 'not_found' };
+  const dbWithOptionalTx = c.env.DB as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> };
+  if (typeof dbWithOptionalTx.transaction === 'function') {
+    commitOutcome = await dbWithOptionalTx.transaction(async (tx) => {
+      const lockedRow = await tx.queryOne<DbSession>(
+        'SELECT * FROM sessions WHERE server_id = $1 AND name = $2 FOR UPDATE',
+        [serverId, target.sessionName],
+      );
+      return attemptCommitWithRow(tx, lockedRow, false);
+    });
+  } else {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const freshRow = await getDbSessionByName(c.env.DB, serverId, target.sessionName);
+      commitOutcome = await attemptCommitWithRow(c.env.DB, freshRow, true);
+      if (commitOutcome.outcome !== 'retry_cas') break;
+    }
+  }
+
+  if (commitOutcome.outcome === 'not_found') {
+    return c.json({ error: 'not_found' }, 404);
+  }
+  if (commitOutcome.outcome === 'conflict' || commitOutcome.outcome === 'retry_cas') {
+    const latestRow = await getDbSessionByName(c.env.DB, serverId, target.sessionName).catch(() => null);
+    const latestTransportConfig = latestRow
+      ? parseStoredTransportConfig(latestRow.transport_config)
+      : commitOutcome.transportConfig;
+    return c.json({
+      ok: false,
+      error: 'stale_session_version',
+      message: 'Session supervision settings changed concurrently.',
+      transportConfig: latestTransportConfig,
+    }, 409);
+  }
+  if (commitOutcome.outcome === 'invalid_preset') {
+    return c.json({
+      ok: false,
+      error: SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET,
+      message: commitOutcome.guidance,
+    }, 422);
+  }
+  const nextTransportConfig = commitOutcome.transportConfig;
+  const configVersion = commitOutcome.configVersion;
+  try {
+    const now = Date.now();
+    const actionId = typeof body.actionId === 'string' && body.actionId.trim()
+      ? body.actionId.trim()
+      : `supervision-auto-resolve-${now}`;
+    const sharedActor = resolvedOwner.access.actor.kind === 'share'
+      ? await buildHttpSharedActor(c.env.DB, {
+          userId,
+          coverage: resolvedOwner.access.actor.coverage,
+          actionId,
+          now,
+          origin: isWholeServerShareAccess(resolvedOwner.access) ? 'shared-server' : 'shared-tab',
+        })
+      : null;
+    WsBridge.get(serverId).sendToDaemon(JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+      sessionName,
+      transportConfig: nextTransportConfig,
+      ...(configVersion !== undefined ? { configVersion } : {}),
+      ...(sharedActor ? { sharedActor } : {}),
+    }));
+  } catch (err) {
+    logger.error({ serverId, sessionName, err }, 'WsBridge auto-resolved session supervision relay failed');
+    return c.json({ error: 'relay_failed' }, 502);
+  }
+
+  return c.json({
+    ok: true,
+    defaults: defaultsOutcome.defaults,
+    transportConfig: nextTransportConfig,
+    autoConfigured: defaultsOutcome.autoConfigured,
+  });
+});
+
 /**
  * A participant edits the covered machine owner's identity profiles. Reading
  * or writing the participant account's same-named profile would acknowledge a
@@ -679,6 +1171,7 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
     description?: string | null;
     cwd?: string | null;
     agentType?: string | null;
+    ccPreset?: string | null;
     requestedModel?: string | null;
     activeModel?: string | null;
     effort?: string | null;
@@ -690,6 +1183,16 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
     return c.json({ error: 'invalid_json' }, 400);
   }
 
+  let existingSession = null as Awaited<ReturnType<typeof getDbSessionByName>> | null;
+  let loadedExistingSession = false;
+  const loadExistingSession = async () => {
+    if (!loadedExistingSession) {
+      loadedExistingSession = true;
+      existingSession = await getDbSessionByName(c.env.DB, serverId, sessionName);
+    }
+    return existingSession;
+  };
+
   // The dedicated supervision route is not the only way an owner can persist
   // transportConfig. Keep the generic settings route from becoming a bypass:
   // concrete-session participants may still edit their authorized presentation
@@ -698,9 +1201,7 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
   if (access.actor.kind === 'share'
     && !isWholeServerShareAccess(access)
     && (Object.prototype.hasOwnProperty.call(body, 'transportConfig')
-      || Object.prototype.hasOwnProperty.call(body, 'cwd')
-      || body.agentType === 'shell'
-      || body.agentType === 'script')) {
+      || Object.prototype.hasOwnProperty.call(body, 'cwd'))) {
     return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
   }
 
@@ -718,6 +1219,18 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
       return c.json({ error: 'invalid_agent_type' }, 400);
     }
   }
+  let hasCcPreset = false;
+  let normalizedCcPreset: string | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(body, 'ccPreset') && body.ccPreset !== undefined) {
+    hasCcPreset = true;
+    if (body.ccPreset === null) {
+      normalizedCcPreset = null;
+    } else if (typeof body.ccPreset === 'string') {
+      normalizedCcPreset = body.ccPreset.trim() || null;
+    } else {
+      return c.json({ error: 'invalid_cc_preset' }, 400);
+    }
+  }
   if ('label' in body) fields.label = body.label ?? null;
   if ('description' in body) fields.description = body.description ?? null;
   if ('cwd' in body) fields.project_dir = body.cwd ?? null;
@@ -731,13 +1244,11 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
   }
   const requestedSupervision = extractSessionSupervisionSnapshot(body.transportConfig ?? null);
   if (requestedSupervision && requestedSupervision.mode !== SUPERVISION_MODE.OFF) {
-    const current = await getDbSessionByName(c.env.DB, serverId, sessionName);
+    const current = await loadExistingSession();
     if (!current || !canSessionRoleOwnAutomaticSupervision(current.role)) {
       return c.json({ error: 'forbidden', reason: 'brain_session_required' }, 403);
     }
   }
-
-  await updateSession(c.env.DB, serverId, sessionName, fields);
 
   const sharedActorNow = Date.now();
   const sharedActor = access.actor.kind === 'share'
@@ -750,29 +1261,97 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
       })
     : null;
 
-  if (typeof body.agentType === 'string') {
-    try {
-      WsBridge.get(serverId).sendToDaemon(JSON.stringify({
-        type: 'session.restart',
-        sessionName,
-        agentType: body.agentType,
-        ...(body.label !== undefined ? { label: body.label } : {}),
-        ...(body.description !== undefined ? { description: body.description } : {}),
-        ...(body.cwd !== undefined ? { cwd: body.cwd } : {}),
-        ...(body.requestedModel !== undefined ? { requestedModel: body.requestedModel } : {}),
-        ...(body.activeModel !== undefined ? { activeModel: body.activeModel } : {}),
-        ...(body.effort !== undefined ? { effort: body.effort } : {}),
-        ...(body.transportConfig !== undefined ? { transportConfig: body.transportConfig } : {}),
-        ...(sharedActor ? { sharedActor } : {}),
-      }));
-    } catch (err) {
-      logger.error({ serverId, sessionName, err }, 'WsBridge session settings relay failed');
-      return c.json({ error: 'relay_failed' }, 502);
+  const bridge = WsBridge.get(serverId);
+  const shouldRestartSession = typeof body.agentType === 'string' || hasCcPreset;
+  let patchedTransportConfigVersion: number | undefined;
+  if (shouldRestartSession) {
+    const restartFrame = {
+      type: 'session.restart',
+      sessionName,
+      ...(typeof body.agentType === 'string' ? { agentType: body.agentType } : {}),
+      ...(hasCcPreset ? { ccPreset: normalizedCcPreset ?? null } : {}),
+      ...(body.label !== undefined ? { label: body.label } : {}),
+      ...(body.description !== undefined ? { description: body.description } : {}),
+      ...(body.cwd !== undefined ? { cwd: body.cwd } : {}),
+      ...(body.requestedModel !== undefined ? { requestedModel: body.requestedModel } : {}),
+      ...(body.activeModel !== undefined ? { activeModel: body.activeModel } : {}),
+      ...(body.effort !== undefined ? { effort: body.effort } : {}),
+      ...(body.transportConfig !== undefined ? { transportConfig: body.transportConfig } : {}),
+      ...(sharedActor ? { sharedActor } : {}),
+    };
+    if (hasCcPreset && typeof bridge.sendSessionRestartCommand === 'function') {
+      const persistApplied = async (applied: AppliedSessionRestartState) => {
+        await updateSession(c.env.DB, serverId, sessionName, {
+          ...fields,
+          requested_model: applied.requestedModel,
+          active_model: applied.activeModel,
+          ...('label' in body ? { label: applied.label } : {}),
+          ...('description' in body ? { description: applied.description } : {}),
+          ...('cwd' in body ? { project_dir: applied.cwd } : {}),
+          ...('effort' in body ? { effort: applied.effort } : {}),
+          ...('transportConfig' in body ? { transport_config: applied.transportConfig } : {}),
+        });
+        if (applied.agentType !== undefined) {
+          bridge.invalidateSessionAgentTypeCache?.(sessionName);
+        }
+      };
+      let restartResult: SessionRestartRelayResult | { status?: undefined; ok?: boolean; error?: string; errorCode?: string };
+      try {
+        restartResult = await bridge.sendSessionRestartCommand(restartFrame, { persistApplied }) as SessionRestartRelayResult | { status?: undefined; ok?: boolean; error?: string; errorCode?: string };
+      } catch (err) {
+        logger.error({ serverId, sessionName, err }, 'WsBridge session settings relay failed');
+        return c.json({ error: 'relay_failed' }, 502);
+      }
+      if (restartResult.status === 'pending') {
+        return c.json({ ok: false, pending: true, requestId: restartResult.requestId }, 202);
+      }
+      if (restartResult.status === 'superseded') {
+        return c.json({ ok: false, superseded: true }, 200);
+      }
+      if (restartResult.status === 'rejected' || (restartResult.status === undefined && restartResult.ok === false)) {
+        return c.json({
+          error: restartResult.error || 'relaunch_rejected',
+          ...(restartResult.errorCode ? { errorCode: restartResult.errorCode } : {}),
+        }, 422);
+      }
+      if (restartResult.status === 'committed') {
+        return c.json({ ok: true, ...(restartResult.applied ? { applied: restartResult.applied } : {}) });
+      }
+      // legacy_sent or minimal test mock returning { ok: true }
+      await updateSession(c.env.DB, serverId, sessionName, fields);
+      if ('agentType' in body && body.agentType != null) {
+        bridge.invalidateSessionAgentTypeCache?.(sessionName);
+      }
+    } else {
+      const writeRes = await updateSession(c.env.DB, serverId, sessionName, fields);
+      const restartConfigVersion = body.transportConfig !== undefined
+        ? extractCommittedTransportConfigVersion(writeRes)
+        : undefined;
+      if ('agentType' in body && body.agentType != null) {
+        bridge.invalidateSessionAgentTypeCache?.(sessionName);
+      }
+      try {
+        bridge.sendToDaemon(JSON.stringify({
+          ...restartFrame,
+          ...(restartConfigVersion !== undefined ? { configVersion: restartConfigVersion } : {}),
+        }));
+      } catch (err) {
+        logger.error({ serverId, sessionName, err }, 'WsBridge session settings relay failed');
+        return c.json({ error: 'relay_failed' }, 502);
+      }
+    }
+  } else {
+    const writeRes = await updateSession(c.env.DB, serverId, sessionName, fields);
+    if (body.transportConfig !== undefined) {
+      patchedTransportConfigVersion = extractCommittedTransportConfigVersion(writeRes);
+    }
+    if ('agentType' in body && body.agentType != null) {
+      bridge.invalidateSessionAgentTypeCache?.(sessionName);
     }
   }
-  if (body.agentType == null && body.label !== undefined) {
+  if (!shouldRestartSession && body.label !== undefined) {
     try {
-      WsBridge.get(serverId).sendToDaemon(JSON.stringify({
+      bridge.sendToDaemon(JSON.stringify({
         type: 'session.relabel',
         sessionName,
         label: body.label ?? null,
@@ -783,12 +1362,13 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
       return c.json({ error: 'relay_failed' }, 502);
     }
   }
-  if (body.agentType == null && body.transportConfig !== undefined) {
+  if (!shouldRestartSession && body.transportConfig !== undefined) {
     try {
       WsBridge.get(serverId).sendToDaemon(JSON.stringify({
         type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
         sessionName,
         transportConfig: body.transportConfig ?? null,
+        ...(patchedTransportConfigVersion !== undefined ? { configVersion: patchedTransportConfigVersion } : {}),
         ...(sharedActor ? { sharedActor } : {}),
       }));
     } catch (err) {
@@ -823,11 +1403,22 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/rename', async (c) => {
   if (!newName) return c.json({ error: 'name_required' }, 400);
 
   await updateProjectName(c.env.DB, serverId, sessionName, newName);
+  const sharedActorNow = Date.now();
+  const sharedActor = access.actor.kind === 'share' && access.actor.coverage
+    ? await buildHttpSharedActor(c.env.DB, {
+        userId,
+        coverage: access.actor.coverage,
+        actionId: `session-rename-${sharedActorNow}`,
+        now: sharedActorNow,
+        origin: isWholeServerShareAccess(access) ? 'shared-server' : 'shared-tab',
+      })
+    : null;
   try {
     WsBridge.get(serverId).sendToDaemon(JSON.stringify({
       type: 'session.rename',
       sessionName,
       projectName: newName,
+      ...(sharedActor ? { sharedActor } : {}),
     }));
   } catch (err) {
     logger.warn({ serverId, sessionName, err }, 'WsBridge session rename relay failed');
@@ -840,28 +1431,61 @@ sessionMgmtRoutes.delete('/:id/sessions/:name', async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('id')!;
   const sessionName = c.req.param('name')!;
-  const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
-  if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
-  const role = access.role;
-  if (role !== 'owner' && role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+  const persistAccess = await resolveDaemonOrAdminMemberPersistAccess(c, serverId, userId);
+  if (!persistAccess.ok) {
+    return c.json(
+      persistAccess.reason === 'forbidden'
+        ? { error: 'forbidden' }
+        : { error: 'forbidden', reason: persistAccess.reason },
+      403,
+    );
+  }
 
   await deleteDbSession(c.env.DB, serverId, sessionName);
+  WsBridge.get(serverId).invalidateSessionAgentTypeCache?.(sessionName);
   const target = shareTargetFromSessionName(serverId, sessionName);
   if (target) void WsBridge.get(serverId).revalidateShareSocketsForTarget(target);
   return c.json({ ok: true });
 });
 
+async function resolveServerTargetShareOrMemberAccess(
+  db: Env['DB'],
+  serverId: string,
+  userId: string,
+): Promise<
+  | { ok: true; access: HttpShareAccess }
+  | { ok: false; status: 403; reason: ShareDenialReason | 'not_authorized_for_server' | 'start requires admin or owner role'; membership?: ServerRole }
+> {
+  const access = await resolveHttpShareAccess(db, {
+    serverId,
+    userId,
+    target: { kind: 'server', serverId },
+  });
+  if (access.actor.kind === 'none') {
+    const shares = await listActiveSharesForUser(db, userId, Date.now());
+    const hasShareForServer = shares.some((share) => share.serverId === serverId);
+    return { ok: false, status: 403, reason: hasShareForServer ? 'share-direct-surface-denied' : 'not_authorized_for_server', membership: 'none' };
+  }
+  if (access.actor.kind === 'server-member') {
+    if (access.membership !== 'owner' && access.membership !== 'admin') {
+      return { ok: false, status: 403, reason: 'start requires admin or owner role', membership: access.membership };
+    }
+    return { ok: true, access };
+  }
+  if (access.actor.effectiveActorRole !== 'participant') {
+    return { ok: false, status: 403, reason: 'share-role-denied', membership: 'none' };
+  }
+  return { ok: true, access };
+}
+
 sessionMgmtRoutes.post('/:id/session/start', async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('id')!;
-  const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
-  if (!access.ok) {
-    return c.json({ error: 'forbidden', reason: access.reason }, 403);
+  const resolved = await resolveServerTargetShareOrMemberAccess(c.env.DB, serverId, userId);
+  if (!resolved.ok) {
+    return c.json({ error: 'forbidden', reason: resolved.reason }, resolved.status);
   }
-  const role = access.role;
-  if (role !== 'owner' && role !== 'admin') {
-    return c.json({ error: 'forbidden', reason: 'start requires admin or owner role' }, 403);
-  }
+  const { access } = resolved;
   let body: Record<string, unknown> = {};
   try {
     body = await c.req.json() as Record<string, unknown>;
@@ -870,22 +1494,38 @@ sessionMgmtRoutes.post('/:id/session/start', async (c) => {
   }
   const rawProject = typeof body.project === 'string' ? body.project : '';
   const projectDir = typeof body.dir === 'string' ? body.dir : '';
+  const projectName = rawProject ? sanitizeProjectName(rawProject) : '';
+  const targetSessionName = projectName ? `deck_${projectName}_brain` : '';
   if (rawProject) {
-    const projectName = sanitizeProjectName(rawProject);
-    const sessionName = `deck_${projectName}_brain`;
-    if (isKnownTestSessionLike({ name: sessionName, projectName: rawProject, projectDir })) {
+    if (isKnownTestSessionLike({ name: targetSessionName, projectName: rawProject, projectDir })) {
       return c.json({ error: 'test_session_blocked' }, 400);
     }
   }
-  return relayToDaemon(c, 'session.start', body);
+  const safeBody = stripBrowserShareFields(body);
+  if (access.actor.kind === 'share') {
+    const now = Date.now();
+    const sharedActor = await buildHttpSharedActor(c.env.DB, {
+      userId,
+      coverage: access.actor.coverage,
+      actionId: actionIdFromBody(body),
+      now,
+      origin: isWholeServerShareAccess(access) ? 'shared-server' : 'shared-tab',
+    });
+    return relayToDaemon(c, 'session.start', { ...safeBody, sharedActor });
+  }
+  return relayToDaemon(c, 'session.start', safeBody);
 });
 
 sessionMgmtRoutes.post('/:id/sessions/:rootSession/group-clone', async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('id')!;
   const sourceMainSessionName = c.req.param('rootSession')!;
-  const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
-  const role: ServerRole = access.ok ? access.role : 'none';
+  const resolved = await resolveServerTargetShareOrMemberAccess(c.env.DB, serverId, userId);
+  const role: ServerRole = !resolved.ok
+    ? (resolved.membership ?? 'none')
+    : resolved.access.actor.kind === 'share'
+      ? 'owner'
+      : resolved.access.membership;
 
   let body: Record<string, unknown>;
   try {
@@ -914,14 +1554,16 @@ sessionMgmtRoutes.post('/:id/sessions/:rootSession/group-clone', async (c) => {
     targetProjectName: targetProjectNameResult.ok ? targetProjectNameResult.value : undefined,
   };
 
-  if (!access.ok || (role !== 'owner' && role !== 'admin')) {
+  if (!resolved.ok) {
     await auditSessionGroupClone(c, {
       ...auditBase,
       outcome: 'forbidden',
       errorCode: 'forbidden',
     });
-    return c.json({ error: 'forbidden', ...(!access.ok ? { reason: access.reason } : {}) }, 403);
+    const isShareDenial = resolved.reason === 'share-role-denied' || resolved.reason === 'share-direct-surface-denied';
+    return c.json(isShareDenial ? { error: 'forbidden', reason: resolved.reason } : { error: 'forbidden' }, 403);
   }
+  const { access } = resolved;
 
   if (!idempotencyKey) {
     await auditSessionGroupClone(c, {
@@ -972,6 +1614,7 @@ sessionMgmtRoutes.post('/:id/sessions/:rootSession/group-clone', async (c) => {
   }
 
   if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     await auditSessionGroupClone(c, {
       ...auditBase,
       outcome: 'failed',
@@ -1012,6 +1655,15 @@ sessionMgmtRoutes.post('/:id/sessions/:rootSession/group-clone', async (c) => {
     sourceMainSessionName,
     idempotencyKey,
   };
+  if (access.actor.kind === 'share') {
+    payload.sharedActor = await buildHttpSharedActor(c.env.DB, {
+      userId,
+      coverage: access.actor.coverage,
+      actionId: idempotencyKey,
+      now: Date.now(),
+      origin: isWholeServerShareAccess(access) ? 'shared-server' : 'shared-tab',
+    });
+  }
   if (targetProjectNameResult.value !== undefined) {
     payload.targetProjectName = targetProjectNameResult.value;
   }
@@ -1139,8 +1791,6 @@ sessionMgmtRoutes.post('/:id/session/cancel', async (c) => {
 });
 
 sessionMgmtRoutes.post('/:id/session/send', async (c) => {
-  const userId = c.get('userId' as never) as string;
-  const serverId = c.req.param('id')!;
   let body: Record<string, unknown> = {};
   try {
     const parsed = await c.req.json();
@@ -1148,17 +1798,161 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
   } catch {
     // body is optional; daemon will validate required fields
   }
-  const targetSessionName = commandSessionName(body);
+  const safeBody = { ...stripBrowserShareFields(body), userId: c.get('userId') };
+  return relayAuthorizedSessionCommand(c, {
+    command: 'session.send',
+    rawBody: body,
+    payload: safeBody,
+    shareRateLimitCommand: 'session.send',
+  });
+});
+
+sessionMgmtRoutes.post('/:id/session/ask-answer', async (c) => {
+  let body: Record<string, unknown> = {};
+  try {
+    const parsed = await c.req.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return c.json({ error: 'invalid_json_body' }, 400);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return c.json({ error: 'invalid_json_body' }, 400);
+  }
+
+  const sessionName = commandSessionName(body);
+  if (!sessionName) {
+    return c.json({ error: 'session_name_required' }, 400);
+  }
+  const answer = typeof body.answer === 'string' ? body.answer : '';
+  if (!answer.trim()) {
+    return c.json({ error: ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER }, 400);
+  }
+  if (Buffer.byteLength(answer, 'utf8') > ASK_ANSWER_MAX_BYTES) {
+    return c.json({ error: 'answer_too_large' }, 400);
+  }
+  const toolUseIdField = readOptionalStringField(body, 'toolUseId');
+  if (!toolUseIdField.ok) {
+    return c.json({ error: 'invalid_tool_use_id' }, 400);
+  }
+  const toolUseId = typeof toolUseIdField.value === 'string' && toolUseIdField.value.trim()
+    ? toolUseIdField.value.trim()
+    : undefined;
+  if (!toolUseId) {
+    return c.json({ error: ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED }, 400);
+  }
+  const commandIdField = readOptionalStringField(body, 'commandId');
+  if (!commandIdField.ok) {
+    return c.json({ error: 'invalid_command_id' }, 400);
+  }
+  const commandId = typeof commandIdField.value === 'string' && commandIdField.value.trim()
+    ? commandIdField.value.trim()
+    : `ask-${randomHex(12)}`;
+
+  const expectedUserIdField = readOptionalStringField(body, 'expectedUserId');
+  if (!expectedUserIdField.ok) {
+    return c.json({ error: 'invalid_expected_user_id' }, 400);
+  }
+  const expectedServerOriginField = readOptionalStringField(body, 'expectedServerOrigin');
+  if (!expectedServerOriginField.ok) {
+    return c.json({ error: 'invalid_expected_server_origin' }, 400);
+  }
+  const replyAuthField = readOptionalStringField(body, 'replyAuth');
+  if (!replyAuthField.ok) {
+    return c.json({ error: 'invalid_reply_binding' }, 400);
+  }
+
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id')!;
+  const expectedUserId = typeof expectedUserIdField.value === 'string' ? expectedUserIdField.value.trim() : '';
+  if (!expectedUserId) {
+    return c.json({ error: 'notification_binding_required' }, 403);
+  }
+  if (expectedUserId !== userId) {
+    return c.json({ error: 'notification_account_mismatch' }, 403);
+  }
+
+  const expectedServerOriginRaw = typeof expectedServerOriginField.value === 'string' ? expectedServerOriginField.value.trim() : '';
+  if (!expectedServerOriginRaw) {
+    return c.json({ error: 'notification_binding_required' }, 403);
+  }
+  const configuredOrigin = normalizeOriginUrl(c.env.SERVER_URL) ?? normalizeOriginUrl(c.req.url);
+  const normalizedExpectedOrigin = normalizeOriginUrl(expectedServerOriginRaw);
+  if (!normalizedExpectedOrigin || !configuredOrigin || normalizedExpectedOrigin !== configuredOrigin) {
+    return c.json({ error: 'notification_server_mismatch' }, 403);
+  }
+
+  const replyAuth = typeof replyAuthField.value === 'string' ? replyAuthField.value.trim() : '';
+  const signingKey = typeof c.env.JWT_SIGNING_KEY === 'string' ? c.env.JWT_SIGNING_KEY.trim() : '';
+  if (!replyAuth || !signingKey) {
+    return c.json({ error: 'notification_binding_required' }, 403);
+  }
+  const keyId = c.get('keyId' as never) as string | undefined;
+  const rawSva = c.get('authSessionsValidAfter' as never) as number | undefined;
+  const sessionsValidAfterMs = typeof rawSva === 'number' && Number.isFinite(rawSva) ? rawSva : null;
+  let apiKeyCreatedAtMs: number | null = null;
+  if (keyId) {
+    const keyRow = await c.env.DB.queryOne<{ created_at?: number }>(
+      'SELECT created_at FROM api_keys WHERE id = $1 AND user_id = $2 LIMIT 1',
+      [keyId, userId],
+    ).catch(() => null);
+    if (typeof keyRow?.created_at === 'number') {
+      apiKeyCreatedAtMs = keyRow.created_at;
+    }
+  }
+  const verified = verifyPushReplyBinding(replyAuth, signingKey, {
+    userId,
+    serverId,
+    session: sessionName,
+    toolUseId,
+    serverOrigin: normalizedExpectedOrigin,
+    apiKeyCreatedAtMs,
+    sessionsValidAfterMs,
+  });
+  if (!verified.ok) {
+    return c.json({ error: verified.error }, 403);
+  }
+
+  return relayAuthorizedSessionCommand(c, {
+    command: ASK_ANSWER_COMMAND,
+    rawBody: body,
+    payload: {
+      sessionName,
+      answer,
+      toolUseId,
+      commandId,
+      requireToolUseId: true,
+    },
+    shareRateLimitCommand: 'session.send',
+    targetSessionOverride: sessionName,
+    awaitAskAck: true,
+  });
+});
+
+async function relayAuthorizedSessionCommand(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string; keyId?: string } }>,
+  input: {
+    command: string;
+    rawBody: Record<string, unknown>;
+    payload: Record<string, unknown>;
+    shareRateLimitCommand: string;
+    targetSessionOverride?: string;
+    awaitAskAck?: boolean;
+  },
+) {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id')!;
+  const targetSessionName = input.targetSessionOverride ?? commandSessionName(input.rawBody);
   const target = targetSessionName ? shareTargetFromSessionName(serverId, targetSessionName) : null;
   if (target) {
     const access = await resolveHttpShareAccess(c.env.DB, { serverId, userId, target });
     if (access.actor.kind === 'share') {
       const now = Date.now();
-      const actionId = actionIdFromBody(body);
+      const actionId = actionIdFromBody(input.rawBody);
       if (access.actor.effectiveActorRole !== 'participant') {
         await auditHttpShareCommand(c, { userId, target, coverage: access.actor.coverage, actionType: 'session.send', decision: 'rejected', reason: 'share-role-denied', actionId, now });
         return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
       }
+      const bridge = WsBridge.get(serverId);
       const p2pScopeTarget = await httpP2pScopeTarget(c.env.DB, {
         userId,
         serverId,
@@ -1168,7 +1962,7 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
       });
       const coveredSessionNames = await resolveCoveredSessionNames(c.env.DB, p2pScopeTarget);
       const p2pScopeReason = evaluateP2pSendTargetScope({
-        msg: body,
+        msg: input.rawBody,
         target: p2pScopeTarget,
         coversSession: buildCoversSessionPredicate(p2pScopeTarget, coveredSessionNames),
       });
@@ -1176,20 +1970,12 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
         await auditHttpShareCommand(c, { userId, target, coverage: access.actor.coverage, actionType: 'session.send', decision: 'rejected', reason: p2pScopeReason, actionId, now });
         return c.json({ error: 'forbidden', reason: p2pScopeReason }, 403);
       }
-      const rateLimitReason = evaluateHttpShareRateLimit({ bridge: WsBridge.get(serverId), userId, serverId, sessionName: targetSessionName ?? '', commandType: 'session.send', now });
+      const rateLimitReason = evaluateHttpShareRateLimit({ bridge, userId, serverId, sessionName: targetSessionName ?? '', commandType: input.shareRateLimitCommand, now });
       if (rateLimitReason) {
         await auditHttpShareCommand(c, { userId, target, coverage: access.actor.coverage, actionType: 'session.send', decision: 'rejected', reason: rateLimitReason, actionId, now });
         return c.json({ error: 'forbidden', reason: rateLimitReason }, 429);
       }
       await auditHttpShareCommand(c, { userId, target, coverage: access.actor.coverage, actionType: 'session.send', decision: 'accepted', actionId, now });
-      const { type: _ignoredType, sharedActor: _ignoredSharedActor, shareScope: _ignoredShareScope,
-        [SHARED_MACHINE_AUTHORITY_FIELD]: _ignoredMachineAuthority,
-        [OWNER_MACHINE_AUTHORITY_FIELD]: _ignoredOwnerAuthority, ...rest } = body;
-      void _ignoredType;
-      void _ignoredSharedActor;
-      void _ignoredShareScope;
-      void _ignoredMachineAuthority;
-      void _ignoredOwnerAuthority;
       const sharedActor = await buildHttpSharedActor(c.env.DB, {
         userId,
         coverage: access.actor.coverage,
@@ -1197,6 +1983,16 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
         now,
         origin: isWholeServerShareAccess(access) ? 'shared-server' : 'shared-tab',
       });
+      const isConnected = typeof bridge?.isDaemonConnected === 'function' ? bridge.isDaemonConnected() : false;
+      const supportsTurnAuthority = typeof bridge?.hasDaemonCapability === 'function'
+        ? bridge.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)
+        : false;
+      const expectedGen = typeof bridge?.daemonConnectionGeneration === 'function'
+        ? bridge.daemonConnectionGeneration()
+        : undefined;
+      if (!isConnected || !supportsTurnAuthority) {
+        return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
+      }
       const sharedMachineAuthority = await issueSharedMachineAuthorityForSession(c.env.DB, {
         actorUserId: userId,
         sourceServerId: serverId,
@@ -1206,11 +2002,22 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
         signingKey: c.env.JWT_SIGNING_KEY,
       });
       if (!sharedMachineAuthority) return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
-      return relayToDaemon(c, 'session.send', {
-        ...rest,
+      const currentGen = typeof bridge?.daemonConnectionGeneration === 'function'
+        ? bridge.daemonConnectionGeneration()
+        : undefined;
+      if (!bridge.isDaemonConnected() || currentGen !== expectedGen) {
+        revokeTurnAuthorityGrantByToken(serverId, sharedMachineAuthority);
+        return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
+      }
+      const relayPayload = {
+        ...input.payload,
         sharedActor,
         [SHARED_MACHINE_AUTHORITY_FIELD]: sharedMachineAuthority,
-      });
+      };
+      if (input.awaitAskAck) {
+        return relayAskAnswerWithAck(c, relayPayload);
+      }
+      return relayToDaemon(c, input.command, relayPayload);
     }
     if (access.actor.kind === 'none') {
       return c.json({ error: 'forbidden', reason: 'not_authorized_for_server' }, 403);
@@ -1219,22 +2026,111 @@ sessionMgmtRoutes.post('/:id/session/send', async (c) => {
     const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
     if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
   }
-  const safeBody = stripBrowserShareFields(body);
-  const ownerMachineAuthority = targetSessionName
+  const ownerBridge = WsBridge.get(serverId);
+  const isConnected = typeof ownerBridge?.isDaemonConnected === 'function' ? ownerBridge.isDaemonConnected() : false;
+  const expectedGen = typeof ownerBridge?.daemonConnectionGeneration === 'function'
+    ? ownerBridge.daemonConnectionGeneration()
+    : undefined;
+  const supportsTurnAuthority = typeof ownerBridge?.hasDaemonCapability === 'function'
+    ? ownerBridge.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1)
+    : false;
+  const canMintOwnerTurn = isConnected && supportsTurnAuthority;
+  let ownerMachineAuthority = (canMintOwnerTurn && targetSessionName)
     ? await issueOwnerMachineAuthorityForSession(c.env.DB, {
         actorUserId: userId,
         sourceServerId: serverId,
         sessionName: targetSessionName,
-        actionId: actionIdFromBody(body),
+        actionId: actionIdFromBody(input.rawBody),
         signingKey: c.env.JWT_SIGNING_KEY,
       })
     : null;
-  return relayToDaemon(
-    c,
-    'session.send',
-    ownerMachineAuthority ? { ...safeBody, [OWNER_MACHINE_AUTHORITY_FIELD]: ownerMachineAuthority } : safeBody,
-  );
-});
+  const currentGen = typeof ownerBridge?.daemonConnectionGeneration === 'function'
+    ? ownerBridge.daemonConnectionGeneration()
+    : undefined;
+  if (ownerMachineAuthority && (!ownerBridge.isDaemonConnected() || currentGen !== expectedGen)) {
+    revokeTurnAuthorityGrantByToken(serverId, ownerMachineAuthority);
+    ownerMachineAuthority = null;
+  }
+  const ownerPayload = ownerMachineAuthority
+    ? { ...input.payload, [OWNER_MACHINE_AUTHORITY_FIELD]: ownerMachineAuthority }
+    : input.payload;
+  if (input.awaitAskAck) {
+    return relayAskAnswerWithAck(c, ownerPayload);
+  }
+  return relayToDaemon(c, input.command, ownerPayload);
+}
+
+async function relayAskAnswerWithAck(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string; keyId?: string } }>,
+  payload: Record<string, unknown>,
+) {
+  const serverId = c.req.param('id')!;
+  const server = await getServerById(c.env.DB, serverId);
+  if (!server) return c.json({ error: 'not_found' }, 404);
+
+  const bridge = WsBridge.get(serverId);
+  if (typeof bridge.isDaemonConnected === 'function' && !bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    return c.json({ error: 'daemon_offline' }, 503);
+  }
+  if (
+    typeof bridge.hasDaemonCapability === 'function'
+    && (
+      !bridge.hasDaemonCapability(ASK_ANSWER_ACK_CAPABILITY_V1)
+      || !bridge.hasDaemonCapability(ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1)
+    )
+  ) {
+    return c.json({ error: ASK_ANSWER_ACK_ERRORS.CAPABILITY_UNSUPPORTED }, 422);
+  }
+
+  const userId = c.get('userId' as never) as string;
+  let ack: {
+    status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
+    error?: string;
+    delivery?: string;
+  };
+  if (typeof bridge.dispatchAskAnswerAndAwaitAck === 'function') {
+    ack = await bridge.dispatchAskAnswerAndAwaitAck(payload, { actorUserId: userId });
+  } else {
+    const sent = bridge.sendToDaemon(JSON.stringify({ type: ASK_ANSWER_COMMAND, ...payload }));
+    ack = sent === false ? { status: 'offline' } : { status: 'accepted' };
+  }
+
+  c.header(IMCODES_POD_HEADER, getPodIdentity());
+  if (ack.status === 'accepted') {
+    return c.json({
+      ok: true,
+      status: ack.status,
+      ...(ack.delivery ? { delivery: ack.delivery } : {}),
+    });
+  }
+  if (ack.status === 'offline') {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    return c.json({ error: 'daemon_offline' }, 503);
+  }
+  if (ack.status === 'send_failed') {
+    return c.json({ error: 'relay_failed' }, 502);
+  }
+  if (ack.status === 'timeout') {
+    return c.json({ error: 'ack_timeout', unconfirmed: true }, 504);
+  }
+  const errCode = ack.error || 'ask_answer_rejected';
+  if (errCode === ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED) {
+    return c.json({ error: errCode, unconfirmed: true }, 504);
+  }
+  const httpStatus = (
+    errCode === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED
+    || errCode === ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH
+    || errCode === ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT
+    || errCode === COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID
+    || errCode === 'conflict'
+  )
+    ? 409
+    : (errCode === ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER || errCode === ASK_ANSWER_ACK_ERRORS.TOOL_USE_ID_REQUIRED)
+      ? 400
+      : 422;
+  return c.json({ error: errCode }, httpStatus);
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -1297,42 +2193,6 @@ function normalizeTrustedRuntimeType(value: string | null): TrustedRuntimeType {
   if (value === 'transport') return 'transport';
   if (value === 'process') return 'process';
   return 'unknown';
-}
-
-async function buildHttpSharedActor(
-  db: Env['DB'],
-  params: {
-    userId: string;
-    coverage: EffectiveCoverage;
-    actionId: string;
-    now: number;
-    origin?: SharedActorEnvelope['origin'];
-  },
-): Promise<SharedActorEnvelope> {
-  const user = await db.queryOne<{ display_name: string | null; username: string | null }>(
-    'SELECT display_name, username FROM users WHERE id = $1',
-    [params.userId],
-  );
-  return {
-    actorUserId: params.userId,
-    actorDisplayName: user?.display_name ?? user?.username ?? params.userId,
-    snapshot: params.coverage,
-    primaryShareId: params.coverage.primaryShareId,
-    effectiveActorRole: params.coverage.effectiveRole,
-    actionId: params.actionId,
-    origin: params.origin ?? (params.coverage.target.kind === 'server' ? 'shared-server' : 'shared-tab'),
-    authorizedAt: params.coverage.authorizedAt,
-    queuedAt: params.now,
-  };
-}
-
-function isWholeServerShareAccess(access: HttpShareAccess): boolean {
-  if (access.actor.kind !== 'share') return false;
-  // Production resolvers always set shareProvenance from covering grant ids.
-  // The fallback preserves old internal test fixtures that model a server
-  // grant directly as a server-target coverage snapshot.
-  return access.shareProvenance === 'server'
-    || (access.shareProvenance === undefined && access.actor.coverage?.target?.kind === 'server');
 }
 
 async function httpP2pScopeTarget(
@@ -1475,8 +2335,12 @@ async function relayToDaemon(
   const rest = bodyOverride === undefined ? stripBrowserShareFields(rawBody) : rawBody;
   const payload = JSON.stringify({ type: command, ...rest });
 
+  const bridge = WsBridge.get(serverId);
+  if (typeof bridge.isDaemonConnected === 'function' && !bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+  }
   try {
-    WsBridge.get(serverId).sendToDaemon(payload);
+    bridge.sendToDaemon(payload);
   } catch (err) {
     logger.error({ serverId, command, err }, 'WsBridge relay failed');
     return c.json({ error: 'relay_failed' }, 502);

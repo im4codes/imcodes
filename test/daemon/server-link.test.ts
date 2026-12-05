@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resetConfigCache, setDaemonAutoUpgrade } from '../../src/config.js';
 
 const upgradeBlockedOutboxMock = vi.hoisted(() => ({
   flushOnReconnect: vi.fn(async () => false),
@@ -1019,5 +1023,175 @@ describe('ServerLink', () => {
     closeHandler!({ code: 1001, reason: 'going away' });
     vi.advanceTimersByTime(2_000);
     expect(link.__backoffMsForTests()).toBe(INITIAL * 2); // doubled for next attempt
+  });
+
+  it('closes the open socket via forceReconnect when TURN_AUTHORITY_REVOKE fails to send (e.g. socket throws/queue full)', () => {
+    vi.useFakeTimers();
+    link.connect();
+    const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+      | (() => void)
+      | undefined;
+    openHandler?.();
+    const initialGen = link.getConnectionGeneration();
+    mockWsInstance.send.mockImplementationOnce(() => {
+      throw new Error('core lane priority queue is full');
+    });
+
+    const ok = link.trySend({
+      type: DAEMON_MSG.TURN_AUTHORITY_REVOKE,
+      rootSessionName: 'deck_rev_brain',
+      tokenHash: 'hash-123',
+    });
+
+    expect(ok).toBe(false);
+    expect(mockWsInstance.close).toHaveBeenCalledTimes(1);
+    expect(link.isConnected()).toBe(false);
+
+    vi.advanceTimersByTime(2_000);
+    expect(link.getConnectionGeneration()).toBeGreaterThan(initialGen);
+  });
+
+  it('cleans up leased staged temp files owned by this ServerLink on socket close and disconnect()', async () => {
+    const fsPromises = await import('node:fs/promises');
+    const os = await import('node:os');
+    const nodePath = await import('node:path');
+    const { registerStagedTempFileLease, __resetStagedTempFileLeasesForTests } = await import('../../src/daemon/file-transfer-handler.js');
+
+    const tempDir = await fsPromises.mkdtemp(nodePath.join(os.tmpdir(), 'imcodes-sl-stage-'));
+    try {
+      const targetPath = nodePath.join(tempDir, 'keep.docx');
+      const closeStagePath = nodePath.join(tempDir, '.oo-stage-close-keep.docx');
+      const discStagePath = nodePath.join(tempDir, '.oo-stage-disc-keep.docx');
+      await fsPromises.writeFile(targetPath, 'keep-bytes');
+      await fsPromises.writeFile(closeStagePath, 'close-stage-bytes');
+      await fsPromises.writeFile(discStagePath, 'disc-stage-bytes');
+
+      link.connect();
+      const closeSt = await fsPromises.lstat(closeStagePath);
+      registerStagedTempFileLease({
+        paths: [closeStagePath],
+        owner: link,
+        dev: closeSt.dev,
+        ino: closeSt.ino,
+        leaseMs: 60_000,
+      });
+
+      const closeHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'close')?.[1] as
+        | ((e: { code: number; reason: string }) => void)
+        | undefined;
+      closeHandler?.({ code: 1006, reason: 'connection_dropped' });
+      for (let i = 0; i < 10; i += 1) {
+        const gone = await fsPromises.stat(closeStagePath).then(() => false, () => true);
+        if (gone) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await expect(fsPromises.stat(closeStagePath)).rejects.toThrow(/ENOENT/);
+      expect(await fsPromises.readFile(targetPath, 'utf-8')).toBe('keep-bytes');
+
+      const discSt = await fsPromises.lstat(discStagePath);
+      registerStagedTempFileLease({
+        paths: [discStagePath],
+        owner: link,
+        dev: discSt.dev,
+        ino: discSt.ino,
+        leaseMs: 60_000,
+      });
+      link.disconnect();
+      for (let i = 0; i < 10; i += 1) {
+        const gone = await fsPromises.stat(discStagePath).then(() => false, () => true);
+        if (gone) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await expect(fsPromises.stat(discStagePath)).rejects.toThrow(/ENOENT/);
+      expect(await fsPromises.readFile(targetPath, 'utf-8')).toBe('keep-bytes');
+    } finally {
+      __resetStagedTempFileLeasesForTests();
+      await fsPromises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('sendIfSameConnection delivers on matching OPEN generation and drops stale-generation responses across close/reconnect', () => {
+    mockWsInstance.readyState = 1;
+    link.connect();
+    const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as (() => void) | undefined;
+    const closeHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'close')?.[1] as
+      | ((e: { code: number; reason: string }) => void)
+      | undefined;
+    openHandler?.();
+    const gen1 = link.getConnectionGeneration();
+    mockWsInstance.send.mockClear();
+
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.list_response', requestId: 'r-ok', ok: true })).toBe(true);
+    expect(mockWsInstance.send).toHaveBeenCalledTimes(1);
+
+    // Socket closes (e.g. reconnecting to another/older server): gen advances immediately and send is refused.
+    mockWsInstance.send.mockClear();
+    closeHandler?.({ code: 1006, reason: 'reconnect' });
+    const genAfterClose = link.getConnectionGeneration();
+    expect(genAfterClose).toBeGreaterThan(gen1);
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.list_response', requestId: 'r-stale-close', ok: true })).toBe(false);
+    expect(mockWsInstance.send).not.toHaveBeenCalled();
+
+    // New socket opens on gen2: old gen1 reply is STILL rejected instead of sent over the new connection.
+    link.connect();
+    const openHandler2 = mockWsInstance.addEventListener.mock.calls
+      .filter(([type]) => type === 'open')
+      .pop()?.[1] as (() => void) | undefined;
+    mockWsInstance.readyState = 1;
+    openHandler2?.();
+    const gen2 = link.getConnectionGeneration();
+    expect(gen2).toBeGreaterThan(gen1);
+    mockWsInstance.send.mockClear();
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.consume_response', requestId: 'r-stale-reopen', ok: true })).toBe(false);
+    expect(mockWsInstance.send).not.toHaveBeenCalled();
+  });
+
+  it('reports live autoUpgradeEnabled changes in heartbeat and daemon.stats frames without restarting', async () => {
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const prevDisableEnv = process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    const isolatedHome = mkdtempSync(join(tmpdir(), 'imcodes-server-link-autoupgrade-'));
+    process.env.IMCODES_HOME = isolatedHome;
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    resetConfigCache();
+    vi.useFakeTimers();
+    try {
+      link.connect();
+      const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as
+        | (() => void)
+        | undefined;
+      openHandler?.();
+      mockWsInstance.send.mockClear();
+
+      setDaemonAutoUpgrade(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentOff = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      const hbOff = sentOff.find((frame) => frame.type === 'heartbeat');
+      const statsOff = sentOff.find((frame) => frame.type === 'daemon.stats');
+      expect(hbOff?.autoUpgradeEnabled).toBe(false);
+      expect(statsOff?.autoUpgradeEnabled).toBe(false);
+
+      mockWsInstance.send.mockClear();
+      setDaemonAutoUpgrade(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentOn = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      const hbOn = sentOn.find((frame) => frame.type === 'heartbeat');
+      const statsOn = sentOn.find((frame) => frame.type === 'daemon.stats');
+      expect(hbOn?.autoUpgradeEnabled).toBe(true);
+      expect(statsOn?.autoUpgradeEnabled).toBe(true);
+
+      mockWsInstance.send.mockClear();
+      process.env.IMCODES_DISABLE_AUTO_UPGRADE = '1';
+      await vi.advanceTimersByTimeAsync(5_000);
+      const sentEnvOff = mockWsInstance.send.mock.calls.map(([raw]) => JSON.parse(String(raw)) as Record<string, unknown>);
+      expect(sentEnvOff.find((frame) => frame.type === 'daemon.stats')?.autoUpgradeEnabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      if (prevDisableEnv === undefined) delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+      else process.env.IMCODES_DISABLE_AUTO_UPGRADE = prevDisableEnv;
+      resetConfigCache();
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
   });
 });

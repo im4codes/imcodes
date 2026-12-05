@@ -5,8 +5,8 @@ import {
   SHARED_MACHINE_AUTHORITY_TYPE,
   type SharedMachineAuthorityClaims,
 } from '../../../shared/shared-machine-authority.js';
-import { verifyJwt } from './crypto.js';
 import { resolveSharedMachineAuthority } from '../share/shared-machine-authority.js';
+import { isHostCliControlEnabled } from '../share/host-cli-control.js';
 import { isSharedOrContributedServer, isWholeServerShareUser } from './server-share-boundary.js';
 
 export { isSharedOrContributedServer, isWholeServerShareUser };
@@ -118,16 +118,15 @@ export async function resolveDaemonCallerAuthority<
         reason: 'daemon_cross_server_forbidden',
       };
     }
-    const rawClaims = rawHeader ? verifyJwt(rawHeader, c.env.JWT_SIGNING_KEY) : null;
-    const rawShareTarget = rawClaims?.shareTarget as SharedMachineAuthorityClaims['shareTarget'] | undefined;
     const claims: SharedMachineAuthorityClaims = {
       type: SHARED_MACHINE_AUTHORITY_TYPE,
       sub: delegated.actorUserId,
       sourceServerId: authServerId,
       sessionName: delegated.sessionName,
       projectName: delegated.projectName,
-      shareTarget: rawShareTarget ?? { kind: 'main', serverId: authServerId, sessionName: delegated.sessionName },
-      actionId: typeof rawClaims?.actionId === 'string' ? rawClaims.actionId : '',
+      shareTarget: delegated.shareTarget ?? { kind: 'main', serverId: authServerId, sessionName: delegated.sessionName },
+      actionId: delegated.actionId ?? '',
+      rootSessionName: delegated.rootSessionName,
     };
     return {
       ok: true,
@@ -141,7 +140,16 @@ export async function resolveDaemonCallerAuthority<
   }
 
   const restrictedSharedHost = await isSharedOrContributedServer(c.env.DB, authServerId, now);
-  if (delegated.kind === 'absent' && restrictedSharedHost && options.denySharedHostAbsentAuthority !== false) {
+  const hostCliControlEnabled = restrictedSharedHost
+    ? await isHostCliControlEnabled(
+        c.env.DB,
+        authServerId,
+        userId,
+        delegated.kind,
+      )
+    : false;
+  const effectiveRestrictedSharedHost = restrictedSharedHost && !hostCliControlEnabled;
+  if (delegated.kind === 'absent' && effectiveRestrictedSharedHost && options.denySharedHostAbsentAuthority !== false) {
     return {
       ok: false,
       status: 403,
@@ -153,7 +161,7 @@ export async function resolveDaemonCallerAuthority<
   if (
     options.targetServerId
     && options.targetServerId !== authServerId
-    && ((restrictedSharedHost && delegated.kind !== 'owner') || !options.allowOwnerCrossServer)
+    && ((effectiveRestrictedSharedHost && delegated.kind !== 'owner') || !options.allowOwnerCrossServer)
   ) {
     return {
       ok: false,
@@ -180,7 +188,7 @@ export function daemonScopeFailure<
   E extends { Bindings: Env; Variables?: any } = { Bindings: Env; Variables: any },
 >(
   c: Context<E>,
-  res: Extract<DaemonCallerAuthority, { ok: false }>,
+  res: Extract<DaemonCallerAuthority, { ok: false }> | { ok: false; status: 403; error: 'forbidden'; reason: string },
 ): Response {
   return c.json({ error: res.error, reason: res.reason }, res.status);
 }

@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act, render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
+import { ApiError, configureExpectedUserId } from '../src/api.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildControlledNodeDownloadTargets, type ControlledNodeAvailability, type MachineListItem } from '../src/api/machines.js';
 import {
@@ -17,28 +18,35 @@ import {
 } from '@shared/controlled-node-abi.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import { CONTROLLED_NODE_ID_MIN } from '@shared/controlled-node-identity.js';
+import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
 import { installClipboardStub, removeClipboardStub } from './support/clipboard-stub.js';
 import { stubDisplayMode } from './support/display-mode.js';
 import { RemoteDesktopWindowBlockedNotice } from '../src/components/RemoteDesktopWindowBlockedNotice.js';
 import { resetRemoteDesktopWindowNoticeForTests } from '../src/remote-desktop-window-notice.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '@shared/controlled-node-auto-unlock.js';
 import {
+  REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
   REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY,
 } from '@shared/remote-desktop-install.js';
-import { REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY } from '@shared/remote-desktop-access.js';
+import {
+  REMOTE_DESKTOP_INPUT_CAPABILITY,
+  REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+} from '@shared/remote-desktop-access.js';
 import {
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
 } from '@shared/remote-desktop-local-management.js';
 import {
+  REMOTE_DESKTOP_CAPTURE_CAPABILITY,
   REMOTE_DESKTOP_ENCODER_CAPABILITY,
   REMOTE_DESKTOP_PLATFORM_CAPABILITY,
   REMOTE_DESKTOP_SESSION_CAPABILITY,
 } from '@shared/remote-desktop-platform.js';
 
 const translate = (key: string, options?: Record<string, string>) =>
-  key === 'controlled_nodes.artifact_meta' && options?.detail ? options.detail : key;
+  key === 'controlled_nodes.artifact_meta' && options?.detail ? options.detail
+    : key.startsWith('controlled_nodes.presence_') && options?.value ? `${key}:${options.value}` : key;
 const testI18n = { language: 'en', changeLanguage: vi.fn() };
 vi.mock('react-i18next', () => ({
   // Keep these references stable across renders. A new `t` function on every
@@ -50,9 +58,15 @@ vi.mock('react-i18next', () => ({
 let machines: MachineListItem[] = [];
 let machinesLoaded = true;
 let machinesLoading = false;
+let freshEmptyMachinesPerCall = false;
+let useMachinesCallCount = 0;
 const refetch = vi.fn(async (): Promise<MachineListItem[] | null> => null);
 vi.mock('../src/hooks/useMachines.js', () => ({
-  useMachines: () => ({ machines, filtered: machines, loaded: machinesLoaded, loading: machinesLoading, error: null, stale: false, refetch }),
+  useMachines: () => {
+    useMachinesCallCount += 1;
+    const list = freshEmptyMachinesPerCall ? [] : machines;
+    return { machines: list, filtered: list, loaded: machinesLoaded, loading: machinesLoading, error: null, stale: false, refetch };
+  },
 }));
 
 const setMachineExecEnabled = vi.fn(async () => {});
@@ -129,7 +143,18 @@ const createControlledNodeRemoteInstallLink = vi.fn(async () => ({
   expiresAt: null,
   ticketId: 'tid-remote-1',
 }));
-const revokeControlledNodeRemoteInstallLink = vi.fn(async () => true);
+const revokeControlledNodeRemoteInstallLink = vi.fn(async (..._a: unknown[]) => true);
+const listControlledNodeRemoteInstallLinks = vi.fn(async () => [] as Array<{
+  ticketId: string;
+  os: string;
+  arch: string;
+  abiProfile: string;
+  hostServerId: string | null;
+  targetTeamId: string | null;
+  teamName: string | null;
+  teamStatus: 'ungrouped' | 'active' | 'deleted' | 'unauthorized';
+  createdAt: number;
+}>);
 // Platform-faithful: these tests click the Windows row, so the fixture must be
 // the command the server actually mints for Windows. A curl fixture behind a
 // Windows click would assert clipboard behaviour against a string that platform
@@ -144,6 +169,22 @@ const listSharesForTarget = vi.fn(async () => []);
 const createShare = vi.fn(async () => ({
   id: 'share-1', targetUserId: 'user-2', role: 'viewer' as const, status: 'active' as const,
 }));
+const updateControlledNodeTargetGroupRollout = vi.fn(async (input: { ready: boolean }) => ({
+  ok: true,
+  targetGroupRedeemReady: input.ready,
+  effectiveReady: input.ready,
+  updatedAt: 1778460000001,
+  activeGroupedTickets: 0,
+  revokedGroupedTickets: 0,
+}));
+const fetchControlledNodeTargetGroupRollout = vi.fn(async () => ({
+  targetGroupRedeemReady: false,
+  effectiveReady: false,
+  updatedAt: 0,
+  activeGroupedTickets: 0,
+}));
+const fetchAdminUsers = vi.fn(async () => []);
+const fetchAdminSettings = vi.fn(async () => ({ registration_enabled: 'true', require_approval: 'false' }));
 vi.mock('../src/api.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/api.js')>();
   return {
@@ -157,6 +198,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
     downloadControlledNodeExecutable: (...a: unknown[]) => downloadControlledNodeExecutable(...a),
     createControlledNodeRemoteInstallLink: (...a: unknown[]) => createControlledNodeRemoteInstallLink(...a),
     revokeControlledNodeRemoteInstallLink: (...a: unknown[]) => revokeControlledNodeRemoteInstallLink(...a),
+    listControlledNodeRemoteInstallLinks: () => listControlledNodeRemoteInstallLinks(),
     createControlledNodeInstallCommand: (...a: unknown[]) => createControlledNodeInstallCommand(...a),
     beginControlledNodeDesktopDownload: () => beginControlledNodeDesktopDownload(),
     listMintableDesks: () => listMintableDesks(),
@@ -169,6 +211,10 @@ vi.mock('../src/api.js', async (importOriginal) => {
     deleteTeam: (...a: unknown[]) => deleteTeam(...a),
     listSharesForTarget: (...a: unknown[]) => listSharesForTarget(...a),
     createShare: (...a: unknown[]) => createShare(...a),
+    updateControlledNodeTargetGroupRollout: (...a: unknown[]) => updateControlledNodeTargetGroupRollout(...a),
+    fetchControlledNodeTargetGroupRollout: () => fetchControlledNodeTargetGroupRollout(),
+    fetchAdminUsers: () => fetchAdminUsers(),
+    fetchAdminSettings: () => fetchAdminSettings(),
   };
 });
 
@@ -179,9 +225,14 @@ vi.mock('../src/components/RemoteDesktopOwnerAccess.js', () => ({
 }));
 
 import {
+  notifyControlledNodeTargetGroupRolloutChanged,
+  subscribeControlledNodeTargetGroupRolloutChanged,
+} from '../src/controlled-node-rollout-sync.js';
+import {
   CONTROLLED_NODE_PRESENCE_REFRESH_MS,
   ControlledNodesPanel,
 } from '../src/components/ControlledNodesPanel.js';
+import { AdminPage } from '../src/pages/AdminPage.js';
 import { MACHINE_GROUP_STORAGE_KEY } from '../src/machine-grouping.js';
 
 /** Set by the clipboard-denied test; `vi.unstubAllGlobals` does not cover
@@ -209,6 +260,10 @@ beforeEach(() => {
   localStorage.clear();
   savedRemoteDevices = [];
   listMintableDesks.mockResolvedValue([TEST_DESK]);
+  listControlledNodeRemoteInstallLinks.mockClear();
+  listControlledNodeRemoteInstallLinks.mockResolvedValue([]);
+  revokeControlledNodeRemoteInstallLink.mockClear();
+  revokeControlledNodeRemoteInstallLink.mockResolvedValue(true);
   createTeam.mockClear();
   listTeams.mockClear();
   listTeams.mockResolvedValue([]);
@@ -219,12 +274,31 @@ beforeEach(() => {
   deleteTeam.mockClear();
   getMachineUpgradeStatus.mockClear();
   requestMachineUpgrade.mockClear();
+  updateControlledNodeTargetGroupRollout.mockClear();
+  updateControlledNodeTargetGroupRollout.mockResolvedValue({
+    ok: true,
+    targetGroupRedeemReady: true,
+    effectiveReady: true,
+    updatedAt: 1778460000001,
+    activeGroupedTickets: 0,
+    revokedGroupedTickets: 0,
+  });
+  fetchControlledNodeTargetGroupRollout.mockClear();
+  fetchControlledNodeTargetGroupRollout.mockResolvedValue({
+    targetGroupRedeemReady: false,
+    effectiveReady: false,
+    updatedAt: 0,
+    activeGroupedTickets: 0,
+  });
+  fetchAdminUsers.mockClear();
+  fetchAdminSettings.mockClear();
   createTeam.mockResolvedValue({ id: 'desk-new', name: 'My AI Desk', role: 'owner' as const });
 });
 
 afterEach(() => {
   restoreExecCommand?.();
   cleanup();
+  configureExpectedUserId(null);
   vi.clearAllMocks();
   vi.unstubAllGlobals();
   machines = [];
@@ -438,8 +512,15 @@ describe('ControlledNodesPanel (12.3)', () => {
     await waitFor(() => expect(container.textContent).toContain('Capability says yes'));
 
     const rows = Array.from(container.querySelectorAll('.controlled-nodes-machine-row'));
-    expect(rows.map((row) => Boolean(row.querySelector('.controlled-nodes-auto-unlock'))))
-      .toEqual([true, true, false, false]);
+    const autoUnlockFlags = rows.map((row) => {
+      const trigger = row.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement | null;
+      if (!trigger) return false;
+      fireEvent.click(trigger);
+      const hasAutoUnlock = Boolean(row.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-auto-unlock'));
+      fireEvent.click(trigger);
+      return hasAutoUnlock;
+    });
+    expect(autoUnlockFlags).toEqual([true, true, false, false]);
   });
 
   it('offers one download button per canonical (os, arch) artifact', async () => {
@@ -788,6 +869,57 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(refetch).toHaveBeenCalled();
   });
 
+  it('renders bound time and mutually exclusive active durations, including missing and future timestamps', async () => {
+    vi.useFakeTimers();
+    const now = Date.UTC(2026, 11, 5, 4);
+    vi.setSystemTime(now);
+    try {
+      const bound = now - 3 * 86400_000;
+      const priorOffline = now - 2 * 86400_000;
+      machines = [
+        machine({ serverId: 'online', displayName: 'Online node', boundAtMs: bound, onlineSinceMs: now - 59_000, lastOfflineAtMs: priorOffline }),
+        machine({ serverId: 'offline', displayName: 'Offline node', online: false, boundAtMs: bound, lastOfflineAtMs: now - 3660_000 }),
+        machine({ serverId: 'first', displayName: 'First connection', boundAtMs: bound, onlineSinceMs: now + 50_000 }),
+        machine({ serverId: 'never', displayName: 'Never connected', online: false, boundAtMs: bound }),
+      ];
+      const rendered = render(<ControlledNodesPanel />);
+      const values = () => [...rendered.container.querySelectorAll('.controlled-nodes-machine-presence')].map(row =>
+        [...row.querySelectorAll('dd')].map(dd => dd.textContent),
+      );
+      const formatter = new Intl.DateTimeFormat('en', { dateStyle: 'short', timeStyle: 'short' });
+      const expectedDate = formatter.format(bound);
+      expect(values()).toEqual([
+        [expectedDate, 'controlled_nodes.presence_less_minute', formatter.format(priorOffline), '—'],
+        [expectedDate, '—', formatter.format(now - 3660_000), 'controlled_nodes.presence_hours:1 controlled_nodes.presence_minutes:1'],
+        [expectedDate, 'controlled_nodes.presence_less_minute', '—', '—'],
+        [expectedDate, '—', '—', '—'],
+      ]);
+      expect([...rendered.container.querySelectorAll('.controlled-nodes-machine-presence dt')].slice(0, 4).map(dt => dt.textContent)).toEqual([
+        'controlled_nodes.bound_time', 'controlled_nodes.online_duration', 'controlled_nodes.last_offline_time', 'controlled_nodes.offline_duration',
+      ]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(values()[0][1]).toBe('controlled_nodes.presence_minutes:1');
+      fireEvent.click(rendered.container.querySelector('[data-testid="controlled-nodes-tab-install"]')!);
+      expect(values()).toEqual([]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      fireEvent.click(rendered.container.querySelector('[data-testid="controlled-nodes-tab-machines"]')!);
+      expect(values()[0][1]).toBe('controlled_nodes.presence_minutes:3');
+      rendered.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('formats compact presence duration boundaries without negative or invalid values', async () => {
+    const { formatPresenceDuration } = await import('../src/components/ControlledNodesPanel.js');
+    expect(formatPresenceDuration(-10, translate)).toBe('controlled_nodes.presence_less_minute');
+    expect(formatPresenceDuration(0, translate)).toBe('controlled_nodes.presence_less_minute');
+    expect(formatPresenceDuration(60_000, translate)).toBe('controlled_nodes.presence_minutes:1');
+    expect(formatPresenceDuration(7200_000, translate)).toBe('controlled_nodes.presence_hours:2');
+    expect(formatPresenceDuration(25 * 3600_000, translate)).toBe('controlled_nodes.presence_days:1 controlled_nodes.presence_hours:1');
+    expect(formatPresenceDuration(NaN, translate)).toBe('—');
+  });
+
   it('keeps only Remote Desktop and one menu trigger visible on a mobile owner card', async () => {
     setViewportSize(390, 944);
     machines = [machine({
@@ -798,24 +930,36 @@ describe('ControlledNodesPanel (12.3)', () => {
       execEnabled: true,
       capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY],
     })];
-    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={vi.fn()} />);
+    const onOpenRemoteDesktop = vi.fn();
+    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={onOpenRemoteDesktop} />);
     const card = await waitFor(() => {
       const candidate = container.querySelector('.controlled-nodes-machine-row');
       if (!(candidate instanceof HTMLLIElement)) throw new Error('mobile machine card not found');
       return candidate;
     });
 
-    expect(card.querySelector('.controlled-nodes-remote-desktop')).not.toBeNull();
+    const remoteDesktop = card.querySelector<HTMLButtonElement>('.controlled-nodes-remote-desktop')!;
+    expect(remoteDesktop.textContent).toBe('');
+    expect(remoteDesktop.querySelector('svg[aria-hidden="true"][width="16"]')).not.toBeNull();
+    expect(remoteDesktop.getAttribute('aria-label')).toBe('remote_desktop.open');
+    expect(remoteDesktop.title).toBe('remote_desktop.open');
+    fireEvent.click(remoteDesktop);
+    expect(onOpenRemoteDesktop).toHaveBeenCalledWith(machines[0]);
+    expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-exec-toggle')).not.toBeNull();
+    expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-control-toggle')).not.toBeNull();
     expect(card.querySelector('.controlled-nodes-machine-actions')?.classList.contains('is-owner')).toBe(true);
     const trigger = card.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement;
     expect(trigger).not.toBeNull();
     expect(trigger.getAttribute('aria-label')).toBe('controlled_nodes.more_actions');
-    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(2);
+    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(4);
     expect(card.querySelector('.share-revoke-btn')).toBeNull();
     expect(card.querySelector('.controlled-nodes-rename')).toBeNull();
-    expect(card.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
     expect(card.querySelector('.controlled-nodes-auto-unlock')).toBeNull();
     expect(card.querySelector('.controlled-nodes-revoke')).toBeNull();
+
+    // Owner can toggle execution directly in the mobile card action bar without opening the menu.
+    fireEvent.click(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-exec-toggle')!);
+    expect(setMachineExecEnabled).toHaveBeenCalledWith('mobile-owner', false);
 
     fireEvent.click(trigger);
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
@@ -823,7 +967,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(menu?.getAttribute('role')).toBe('dialog');
     expect(menu?.querySelector('.share-revoke-btn')).not.toBeNull();
     expect(menu?.querySelector('.controlled-nodes-rename')).not.toBeNull();
-    expect(menu?.querySelector('.controlled-nodes-exec-toggle')).not.toBeNull();
+    expect(menu?.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
     expect(menu?.querySelector('.controlled-nodes-auto-unlock')).not.toBeNull();
     expect(menu?.querySelector('.controlled-nodes-revoke')).not.toBeNull();
 
@@ -864,8 +1008,10 @@ describe('ControlledNodesPanel (12.3)', () => {
     });
 
     const setButtonIn = (row: Element): HTMLButtonElement => {
+      const trigger = row.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement | null;
+      if (trigger && trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger);
       const button = Array.from(row.querySelectorAll('button'))
-        .find((b) => b.textContent === 'controlled_nodes.auto_unlock_set');
+        .find((b) => b.textContent?.includes('controlled_nodes.auto_unlock_set'));
       if (!button) throw new Error('missing auto_unlock_set button');
       return button as HTMLButtonElement;
     };
@@ -891,7 +1037,8 @@ describe('ControlledNodesPanel (12.3)', () => {
       execEnabled: true,
       capabilities: [REMOTE_DESKTOP_CAPABILITY],
     })];
-    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={vi.fn()} />);
+    const onOpenRemoteDesktop = vi.fn();
+    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={onOpenRemoteDesktop} />);
     const card = await waitFor(() => {
       const candidate = container.querySelector('.controlled-nodes-machine-row');
       if (!(candidate instanceof HTMLLIElement)) throw new Error('mobile participant card not found');
@@ -904,7 +1051,13 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(actions.classList.contains('is-mobile')).toBe(true);
     expect(actions.classList.contains('is-participant')).toBe(true);
     expect(actions.classList.contains('is-owner')).toBe(false);
-    expect(actions.querySelector('.controlled-nodes-remote-desktop')).not.toBeNull();
+    const remoteDesktop = actions.querySelector<HTMLButtonElement>('.controlled-nodes-remote-desktop')!;
+    expect(remoteDesktop.textContent).toBe('');
+    expect(remoteDesktop.querySelector('svg[aria-hidden="true"][width="16"]')).not.toBeNull();
+    expect(remoteDesktop.getAttribute('aria-label')).toBe('remote_desktop.open');
+    expect(remoteDesktop.title).toBe('remote_desktop.open');
+    fireEvent.click(remoteDesktop);
+    expect(onOpenRemoteDesktop).toHaveBeenCalledWith(machines[0]);
     expect(actions.querySelector('.controlled-nodes-muted')?.textContent).toBe('controlled_nodes.exec_on');
     expect(actions.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
 
@@ -919,7 +1072,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(css).toContain('.controlled-nodes-machine-actions.is-mobile.is-owner {');
     expect(css).not.toMatch(/\.controlled-nodes-machine-actions\.is-mobile\s*\{[^}]*grid-template-columns/);
 
-    const remoteRuleStart = css.indexOf('.controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-remote-desktop {');
+    const remoteRuleStart = css.indexOf('.controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-remote-desktop.is-permission-required {');
     const remoteRule = css.slice(remoteRuleStart, css.indexOf('}', remoteRuleStart));
     expect(remoteRule).toContain('width: auto');
     expect(remoteRule).toContain('flex: 0 0 auto');
@@ -930,7 +1083,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(statusRule).toContain('white-space: nowrap');
   });
 
-  it('puts worker installation inside the mobile menu instead of adding another card button', async () => {
+  it('keeps conditional worker installation in the mobile primary action bar without duplicating it in the overflow menu', async () => {
     setViewportWidth(390);
     machines = [machine({
       serverId: 'mobile-install',
@@ -946,14 +1099,14 @@ describe('ControlledNodesPanel (12.3)', () => {
       return candidate;
     });
 
-    expect(card.querySelector('.controlled-nodes-install-worker')).toBeNull();
+    expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-install-worker')).not.toBeNull();
     const trigger = card.querySelector('.controlled-nodes-mobile-menu-trigger')!;
-    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(1);
+    expect(card.querySelectorAll('.controlled-nodes-machine-actions button')).toHaveLength(4);
     fireEvent.click(trigger);
-    expect(card.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-worker')).not.toBeNull();
+    expect(card.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-worker')).toBeNull();
   });
 
-  it('keeps the full machine action row directly visible on desktop', async () => {
+  it('keeps primary actions inline on desktop and moves secondary management actions into the unified overflow menu', async () => {
     setViewportWidth(1024);
     machines = [machine({
       serverId: 'desktop-owner',
@@ -961,18 +1114,34 @@ describe('ControlledNodesPanel (12.3)', () => {
       os: 'win',
       accessRole: 'owner',
       execEnabled: true,
+      remoteDesktopHostId: 'host-desktop-1',
       capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY],
     })];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Desktop Owner'));
 
-    expect(container.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
     expect(container.querySelector('.controlled-nodes-remote-desktop')).not.toBeNull();
-    expect(container.querySelector('.share-revoke-btn')).not.toBeNull();
-    expect(container.querySelector('.controlled-nodes-rename')).not.toBeNull();
     expect(container.querySelector('.controlled-nodes-exec-toggle')).not.toBeNull();
-    expect(container.querySelector('.controlled-nodes-auto-unlock')).not.toBeNull();
-    expect(container.querySelector('.controlled-nodes-revoke')).not.toBeNull();
+    expect(container.querySelector('.controlled-nodes-machine-actions .controlled-nodes-control-toggle')).not.toBeNull();
+    const trigger = container.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement | null;
+    expect(trigger).not.toBeNull();
+
+    // Secondary items stay collapsed until ⋯ is opened.
+    expect(container.querySelector('.share-revoke-btn')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-rename')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-auto-unlock')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-revoke')).toBeNull();
+
+    fireEvent.click(trigger!);
+    const menu = container.querySelector('.controlled-nodes-mobile-menu-panel.is-desktop') as HTMLElement | null;
+    expect(menu).not.toBeNull();
+    expect(menu?.querySelector('.controlled-nodes-rename')).not.toBeNull();
+    expect(menu?.querySelectorAll('.controlled-nodes-share')).toHaveLength(2);
+    expect(menu?.querySelector('.controlled-nodes-auto-unlock')).not.toBeNull();
+    expect(menu?.querySelector('.controlled-nodes-menu-divider')).not.toBeNull();
+    expect(menu?.querySelector('.controlled-nodes-revoke')).not.toBeNull();
+    // Exec toggle is already in the desktop action bar, not duplicated in the desktop menu.
+    expect(menu?.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
   });
 
   it('removes aiDesk.to branding from the Remote Desktop button in every locale', () => {
@@ -1005,6 +1174,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     machines = [machine({ serverId: 'shared-machine', displayName: 'Office Node', accessRole: 'owner' })];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Office Node'));
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.share-revoke-btn')!);
 
     await waitFor(() => expect(container.textContent).toContain('controlled_nodes.share.title'));
@@ -1020,6 +1190,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     machines = [machine({ serverId: 'share-refresh', displayName: 'Share Refresh', accessRole: 'owner' })];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Share Refresh'));
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.share-revoke-btn')!);
 
     const recipient = await waitFor(() => {
@@ -1083,6 +1254,9 @@ describe('ControlledNodesPanel (12.3)', () => {
     const split = container.querySelector('.controlled-nodes-rd-split') as HTMLElement;
     const main = split.querySelector('.controlled-nodes-rd-main') as HTMLButtonElement;
     const windowButton = split.querySelector('.controlled-nodes-rd-window') as HTMLButtonElement;
+    expect(main.querySelector('svg[aria-hidden="true"][width="15"]')).not.toBeNull();
+    expect(main.textContent).toBe('remote_desktop.open');
+    expect(main.title).toBe('remote_desktop.open');
     expect(main.nextElementSibling).toBe(windowButton);
     expect(windowButton.getAttribute('aria-label')).toBe('remote_desktop.open_new_window');
 
@@ -1136,28 +1310,28 @@ describe('ControlledNodesPanel (12.3)', () => {
     }
   });
 
-  it('lays an owner\'s actions out as two aligned rows of three, keeping an empty slot for an action a machine lacks', async () => {
+  it('keeps a uniform single-row desktop action bar across Windows and Linux owner cards while gating capability items inside the menu', async () => {
     machines = [
-      // Windows can hold an auto-unlock secret; Linux cannot, and must leave its slot empty rather than shift Revoke.
       machine({ serverId: 'win-node', displayName: 'Win Node', os: 'win', accessRole: 'owner', execEnabled: true, capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY] }),
       machine({ serverId: 'linux-node', displayName: 'Linux Node', os: 'linux', accessRole: 'owner', execEnabled: true, capabilities: [REMOTE_DESKTOP_CAPABILITY] }),
     ];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner')).toHaveLength(2));
 
-    for (const actions of Array.from(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner'))) {
+    const actionBars = Array.from(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner'));
+    for (const actions of actionBars) {
       const cells = Array.from(actions.children);
-      expect(cells).toHaveLength(6);
+      expect(cells).toHaveLength(4);
       expect(cells[0]?.classList.contains('controlled-nodes-rd-split')).toBe(true);
-      expect(cells[1]?.classList.contains('controlled-nodes-share')).toBe(true);
-      expect(cells[2]?.classList.contains('controlled-nodes-rename')).toBe(true);
-      expect(cells[3]?.classList.contains('controlled-nodes-exec-toggle')).toBe(true);
-      expect(cells[5]?.classList.contains('controlled-nodes-revoke')).toBe(true);
+      expect(cells[1]?.classList.contains('controlled-nodes-exec-toggle')).toBe(true);
+      expect(cells[2]?.classList.contains('controlled-nodes-control-toggle')).toBe(true);
+      expect(cells[3]?.classList.contains('controlled-nodes-mobile-menu-trigger')).toBe(true);
     }
-    const linuxCells = Array.from(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner')[1]?.children ?? []);
-    expect(linuxCells[4]?.classList.contains('controlled-nodes-action-slot')).toBe(true);
-    const winCells = Array.from(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner')[0]?.children ?? []);
-    expect(winCells[4]?.classList.contains('controlled-nodes-auto-unlock')).toBe(true);
+
+    fireEvent.click(actionBars[0]!.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-auto-unlock')).not.toBeNull();
+    fireEvent.click(actionBars[1]!.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-auto-unlock')).toBeNull();
   });
 
   it('offers worker installation from explicit capability evidence, never OS metadata', async () => {
@@ -1264,7 +1438,8 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(container.querySelector('.remote-desktop-panel')).toBeNull();
   });
 
-  it('explains macOS Screen Recording readiness from capabilities without trusting OS metadata', async () => {
+  it.each([390, 1280])('explains missing Screen Recording permission at %ipx even with conflicting OS metadata', async (width) => {
+    setViewportWidth(width);
     machines = [
       machine({
         serverId: 'mac-capture-missing',
@@ -1306,6 +1481,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const permission = missing.querySelector('.controlled-nodes-remote-desktop.is-permission-required');
     expect(permission).not.toBeNull();
     expect(permission!.textContent).toBe('remote_desktop.request_permission');
+    expect(permission!.querySelector('svg')).toBeNull();
     expect(missing.querySelector(
       '.controlled-nodes-remote-desktop:not(.is-permission-required)',
     )).toBeNull();
@@ -1344,7 +1520,8 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(container.querySelector('.controlled-nodes-remote-desktop-access')).toBeNull();
     const ownerCard = [...container.querySelectorAll('.controlled-nodes-machine-row')]
       .find((card) => card.textContent?.includes('Owner Desktop'))!;
-    const shareButton = ownerCard.querySelector('.controlled-nodes-machine-actions > .share-revoke-btn');
+    fireEvent.click(ownerCard.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    const shareButton = ownerCard.querySelector('.controlled-nodes-mobile-menu-panel .share-revoke-btn');
     expect(shareButton).not.toBeNull();
     fireEvent.click(shareButton!);
 
@@ -1363,6 +1540,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Old name'));
 
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.controlled-nodes-rename')!);
     const input = container.querySelector('.controlled-nodes-rename-input') as HTMLInputElement;
     expect(input.value).toBe('Old name');
@@ -1380,6 +1558,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Old refresh name'));
 
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.controlled-nodes-rename')!);
     fireEvent.input(container.querySelector('.controlled-nodes-rename-input')!, { target: { value: 'New refresh name' } });
     fireEvent.click(container.querySelector('.controlled-nodes-rename-save')!);
@@ -1393,6 +1572,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     machines = [machine({ serverId: 'srv-invalid', displayName: 'Old name' })];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Old name'));
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.controlled-nodes-rename')!);
     fireEvent.input(container.querySelector('.controlled-nodes-rename-input')!, { target: { value: '   ' } });
     fireEvent.click(container.querySelector('.controlled-nodes-rename-save')!);
@@ -1406,13 +1586,15 @@ describe('ControlledNodesPanel (12.3)', () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Mac'));
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     const revoke = container.querySelector('.controlled-nodes-revoke');
     expect(revoke).toBeTruthy();
     fireEvent.click(revoke!);
     expect(confirmSpy).toHaveBeenCalled();
     expect(revokeMachine).not.toHaveBeenCalled(); // declined
     confirmSpy.mockReturnValue(true);
-    fireEvent.click(revoke!);
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
     await waitFor(() => expect(revokeMachine).toHaveBeenCalledWith('srv2'));
     confirmSpy.mockRestore();
   });
@@ -1424,6 +1606,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Revoke Refresh'));
 
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
 
     await waitFor(() => expect(revokeMachine).toHaveBeenCalledWith('revoke-refresh'));
@@ -2074,11 +2257,16 @@ describe('group label management is not device control', () => {
     machines = [machine({serverId:'group-device',displayName:'Group device',accessRole:'participant',canRename,execEnabled:true})];
     const {container} = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Group device'));
-    expect(container.querySelector('.controlled-nodes-rename') !== null).toBe(canRename);
+    const trigger = container.querySelector('.controlled-nodes-mobile-menu-trigger');
+    expect(trigger !== null).toBe(canRename);
     for (const selector of ['.controlled-nodes-exec-toggle','.controlled-nodes-revoke','.controlled-nodes-auto-unlock','.share-revoke-btn']) expect(container.querySelector(selector)).toBeNull();
     if (canRename) {
+      fireEvent.click(trigger!);
+      const menu = container.querySelector('.controlled-nodes-mobile-menu-panel')!;
+      expect(menu.querySelector('.controlled-nodes-rename')).not.toBeNull();
+      for (const selector of ['.controlled-nodes-exec-toggle','.controlled-nodes-revoke','.controlled-nodes-auto-unlock','.share-revoke-btn']) expect(menu.querySelector(selector)).toBeNull();
       renameMachine.mockClear();
-      fireEvent.click(container.querySelector('.controlled-nodes-rename')!);
+      fireEvent.click(menu.querySelector('.controlled-nodes-rename')!);
       fireEvent.input(container.querySelector('.controlled-nodes-rename-input')!, {target:{value:'Group renamed'}});
       fireEvent.click(container.querySelector('.controlled-nodes-rename-save')!);
       await waitFor(() => expect(renameMachine).toHaveBeenCalledWith('group-device','Group renamed'));
@@ -2170,4 +2358,1352 @@ it('renders distinct Linux modern and glibc217 compat cards with separate sizes 
   const daemonTargets = buildControlledNodeDownloadTargets(availability)
     .filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN);
   expect(daemonTargets).toEqual([{ os: 'linux', arch: 'x64' }]);
+});
+
+it('respects initialTab on mount and switches tabs when initialTab or initialTabNonce updates', async () => {
+  const view = render(<ControlledNodesPanel initialTab="install" initialTabNonce={1} />);
+  expect(view.getByTestId('controlled-nodes-tab-install').getAttribute('aria-selected')).toBe('true');
+  expect(view.getByTestId('controlled-nodes-tab-machines').getAttribute('aria-selected')).toBe('false');
+
+  // User manually switches to teams tab while panel remains open
+  fireEvent.click(view.getByTestId('controlled-nodes-tab-teams'));
+  expect(view.getByTestId('controlled-nodes-tab-teams').getAttribute('aria-selected')).toBe('true');
+
+  // Re-opening with the same initialTab="install" and incremented initialTabNonce switches back to install
+  view.rerender(<ControlledNodesPanel initialTab="install" initialTabNonce={2} />);
+  await waitFor(() => {
+    expect(view.getByTestId('controlled-nodes-tab-install').getAttribute('aria-selected')).toBe('true');
+  });
+
+  // Changing initialTab directly also switches tabs immediately
+  view.rerender(<ControlledNodesPanel initialTab="verification" initialTabNonce={2} />);
+  await waitFor(() => {
+    expect(view.getByTestId('controlled-nodes-tab-verification').getAttribute('aria-selected')).toBe('true');
+  });
+});
+
+it('keeps explicit initialTab install after delayed machine load even when initialNodeId is present, while preserving deep-link without explicit tab', async () => {
+  machines = [{
+    serverId: 'srv-deep-1',
+    refName: 'deep-1',
+    displayName: 'Deep Node 1',
+    os: 'linux',
+    online: true,
+    execEnabled: true,
+    accessRole: 'owner',
+    nodeId: 'node-deep-1',
+    capabilities: [],
+  }];
+  machinesLoaded = false;
+
+  // 1. With explicit initialTab='install' + initialTabNonce, delayed machine load MUST NOT snap back to 'machines'.
+  const explicitView = render(
+    <ControlledNodesPanel
+      initialNodeId="node-deep-1"
+      initialTab="install"
+      initialTabNonce={1}
+    />,
+  );
+  expect(explicitView.getByTestId('controlled-nodes-tab-install').getAttribute('aria-selected')).toBe('true');
+
+  machinesLoaded = true;
+  explicitView.rerender(
+    <ControlledNodesPanel
+      initialNodeId="node-deep-1"
+      initialTab="install"
+      initialTabNonce={1}
+    />,
+  );
+  await waitFor(() => {
+    expect(explicitView.getByTestId('controlled-nodes-tab-install').getAttribute('aria-selected')).toBe('true');
+  });
+  explicitView.unmount();
+
+  // 2. Without explicit tab (initialTab=undefined, no nonce), page deep-link still selects 'machines' once loaded.
+  machinesLoaded = false;
+  const deepLinkView = render(<ControlledNodesPanel initialNodeId="node-deep-1" />);
+  machinesLoaded = true;
+  deepLinkView.rerender(<ControlledNodesPanel initialNodeId="node-deep-1" />);
+  await waitFor(() => {
+    expect(deepLinkView.getByTestId('controlled-nodes-tab-machines').getAttribute('aria-selected')).toBe('true');
+  });
+});
+
+it('shows upgrading status instead of plain offline during reconnect window, expires when stale, and lets newer list state override stale push events', async () => {
+  const now = Date.now();
+  machines = [
+    machine({
+      serverId: 'srv-upg',
+      displayName: 'Upgrading Node',
+      online: false,
+      updateAvailable: false,
+      upgradeStatus: 'upgrading',
+      lastSeenMs: now - 30_000,
+    }),
+    machine({
+      serverId: 'srv-wref',
+      displayName: 'Worker Refresh Node',
+      online: false,
+      workerRefresh: { attemptId: 'att-wref-1', phase: 'started', recordedAt: now - 30_000 },
+    }),
+    machine({
+      serverId: 'srv-stale-upg',
+      displayName: 'Stale Upgrading Node',
+      online: false,
+      updateAvailable: false,
+      upgradeStatus: 'upgrading',
+      lastSeenMs: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+    }),
+    machine({
+      serverId: 'srv-stale-wref',
+      displayName: 'Stale Refresh Node',
+      online: false,
+      workerRefresh: {
+        attemptId: 'att-wref-stale',
+        phase: 'started',
+        recordedAt: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+      },
+    }),
+    machine({ serverId: 'srv-off', displayName: 'Offline Node', online: false }),
+  ];
+  machinesLoaded = true;
+  const view = render(<ControlledNodesPanel />);
+  await waitFor(() => {
+    expect(view.container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(5);
+  });
+  const rows = [...view.container.querySelectorAll('.controlled-nodes-machine-row')];
+  expect(rows[0]!.className).toContain('is-upgrading');
+  expect(rows[0]!.querySelector('.controlled-nodes-status.upgrading')?.textContent).toContain('controlled_nodes.status_upgrading');
+  expect(rows[0]!.textContent).toContain('controlled_nodes.upgrade_status_upgrading');
+
+  expect(rows[1]!.className).toContain('is-upgrading');
+  expect(rows[1]!.querySelector('.controlled-nodes-status.upgrading')?.textContent).toContain('controlled_nodes.status_upgrading');
+
+  // Expired reconnect window converges permanently offline nodes back to plain offline.
+  expect(rows[2]!.className).not.toContain('is-upgrading');
+  expect(rows[2]!.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+  expect(rows[2]!.textContent).not.toContain('controlled_nodes.upgrade_status_upgrading');
+
+  expect(rows[3]!.className).not.toContain('is-upgrading');
+  expect(rows[3]!.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+
+  expect(rows[4]!.className).not.toContain('is-upgrading');
+  expect(rows[4]!.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+
+  // A live WS 'started' push updates srv-off to upgrading within the window, then a newer terminal
+  // list item overrides the cached push even without another WS event (and late stale started cannot revert it).
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('controlled-node-worker-refresh-status', {
+      detail: {
+        serverId: 'srv-off',
+        attemptId: 'att-push-1',
+        phase: 'started',
+        recordedAt: now - 10_000,
+      },
+    }));
+  });
+  await waitFor(() => {
+    expect(view.container.querySelectorAll('.controlled-nodes-machine-row')[4]!.querySelector('.controlled-nodes-status.upgrading')).toBeTruthy();
+  });
+
+  machines = machines.map((item) => item.serverId === 'srv-off'
+    ? {
+        ...item,
+        workerRefresh: {
+          attemptId: 'att-push-1',
+          phase: 'failed',
+          reason: 'worker_checksum_mismatch',
+          recordedAt: now - 5_000,
+        },
+      }
+    : item);
+  view.rerender(<ControlledNodesPanel />);
+  await waitFor(() => {
+    const offRow = view.container.querySelectorAll('.controlled-nodes-machine-row')[4]!;
+    expect(offRow.className).not.toContain('is-upgrading');
+    expect(offRow.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+  });
+
+  // Late arriving older 'started' push must not clobber the newer terminal phase.
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('controlled-node-worker-refresh-status', {
+      detail: {
+        serverId: 'srv-off',
+        attemptId: 'att-push-1',
+        phase: 'started',
+        recordedAt: now - 8_000,
+      },
+    }));
+  });
+  const offRowAfterLatePush = view.container.querySelectorAll('.controlled-nodes-machine-row')[4]!;
+  expect(offRowAfterLatePush.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+
+  // Authoritative newer server upgrade terminal status supersedes recent lastSeenMs.
+  getMachineUpgradeStatus.mockImplementationOnce(async () => ({
+    currentVersion: '2026.4.904-dev.876',
+    latestVersion: '2026.4.905-dev.877',
+    upgrade: {
+      upgradeId: 'upgrade-term',
+      targetVersion: '2026.4.905-dev.877',
+      source: 'manual' as const,
+      status: 'terminal_blocked' as const,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+      lastSentAt: now - 10_000,
+    },
+  }));
+  machines = machines.map((item) => ({ ...item }));
+  view.rerender(<ControlledNodesPanel />);
+  await waitFor(() => {
+    const firstRow = view.container.querySelectorAll('.controlled-nodes-machine-row')[0]!;
+    expect(firstRow.className).not.toContain('is-upgrading');
+    expect(firstRow.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+  });
+});
+
+it('automatically transitions idle ControlledNodesPanel reconnecting row back to offline on window expiry', async () => {
+  vi.useFakeTimers();
+  try {
+    const t0 = 1_700_000_000_000;
+    vi.setSystemTime(t0);
+    machines = [
+      machine({
+        serverId: 'srv-idle-exp',
+        displayName: 'Idle Exp Node',
+        online: false,
+        updateAvailable: false,
+        upgradeStatus: 'upgrading',
+        lastSeenMs: t0 - 30_000,
+      }),
+    ];
+    machinesLoaded = true;
+    const view = render(<ControlledNodesPanel />);
+    expect(view.container.querySelector('.controlled-nodes-status.upgrading')).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS + 1_000);
+    });
+
+    const row = view.container.querySelector('.controlled-nodes-machine-row')!;
+    expect(row.className).not.toContain('is-upgrading');
+    expect(row.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+describe('ControlledNodesPanel progressive disclosure, upward flip, and filter bar', () => {
+  it('places the control toggle in the action bar and expands the control panel as a full-width direct row child', async () => {
+    machines = [machine({ serverId: 'ctrl-full', displayName: 'Full Width Ctrl', online: true })];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Full Width Ctrl'));
+
+    const row = container.querySelector('.controlled-nodes-machine-row')!;
+    const info = row.querySelector('.controlled-nodes-machine-info')!;
+    const actions = row.querySelector('.controlled-nodes-machine-actions')!;
+    const toggle = actions.querySelector('.controlled-nodes-control-toggle') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    expect(info.querySelector('.controlled-nodes-control-toggle')).toBeNull();
+
+    fireEvent.click(toggle!);
+    const panel = row.querySelector('.controlled-nodes-control-panel');
+    expect(panel).not.toBeNull();
+    expect(panel?.parentElement).toBe(row);
+    expect(info.querySelector('.controlled-nodes-control-panel')).toBeNull();
+    expect(row.classList.contains('is-expanded')).toBe(true);
+
+    fireEvent.click(toggle!);
+    expect(row.querySelector('.controlled-nodes-control-panel')).toBeNull();
+  });
+
+  it('closes the desktop overflow menu on Escape (clearing auto-unlock draft), outside click, and flips upward near the bottom viewport edge', async () => {
+    setViewportSize(1280, 720);
+    machines = [
+      machine({ serverId: 'top-node', displayName: 'Top Node', capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY] }),
+      machine({ serverId: 'bottom-node', displayName: 'Bottom Node', capabilities: [REMOTE_DESKTOP_CAPABILITY] }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Bottom Node'));
+
+    const triggers = Array.from(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')) as HTMLButtonElement[];
+    expect(triggers).toHaveLength(2);
+
+    // Open top menu, open auto-unlock form, then Escape closes & clears draft.
+    fireEvent.click(triggers[0]!);
+    fireEvent.click(container.querySelector('.controlled-nodes-auto-unlock')!);
+    expect(container.querySelector('.controlled-nodes-auto-unlock-form')).not.toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeNull();
+    fireEvent.click(triggers[0]!);
+    expect(container.querySelector('.controlled-nodes-auto-unlock-form')).toBeNull();
+
+    // Opening second row's trigger flips upward when near bottom viewport edge and switches active menu.
+    vi.spyOn(triggers[1]!, 'getBoundingClientRect').mockReturnValue({
+      top: 600, bottom: 632, left: 1180, right: 1212, width: 32, height: 32, x: 1180, y: 600, toJSON: () => ({}),
+    });
+    fireEvent.click(triggers[1]!);
+    const openMenus = container.querySelectorAll('.controlled-nodes-mobile-menu-panel');
+    expect(openMenus).toHaveLength(1);
+    expect(openMenus[0]?.classList.contains('is-upward')).toBe(true);
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')[1]?.classList.contains('is-menu-open')).toBe(true);
+
+    // Outside pointerdown closes cleanly.
+    fireEvent(document.body, new Event('pointerdown', { bubbles: true }));
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeNull();
+  });
+
+  it('filters machines client-side by search query and online-only toggle without showing group tabs when ungrouped', async () => {
+    machines = [
+      machine({ serverId: 'win-on', nodeId: '1000000001', displayName: 'Alpha Windows', os: 'win', online: true }),
+      machine({ serverId: 'mac-off', nodeId: '2000000002', displayName: 'Beta Mac', os: 'mac', online: false }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Alpha Windows'));
+
+    expect(container.querySelector('.controlled-nodes-group-filter')).toBeNull();
+    const search = container.querySelector('.controlled-nodes-search-input') as HTMLInputElement;
+    expect(search).not.toBeNull();
+
+    // Online-only toggle filters out offline Beta Mac.
+    const filterButtons = Array.from(container.querySelectorAll('.controlled-nodes-filter-pill')) as HTMLButtonElement[];
+    fireEvent.click(filterButtons[1]!);
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('Alpha Windows');
+    expect(container.textContent).not.toContain('Beta Mac');
+
+    // Switch back to All, search by Node ID, then clear with × and test empty-search state.
+    fireEvent.click(filterButtons[0]!);
+    fireEvent.input(search, { target: { value: '2000000002' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('Beta Mac');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-search-clear')!);
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(2);
+
+    fireEvent.input(search, { target: { value: 'non-existent-host' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
+    expect(container.querySelector('.controlled-nodes-empty-filtered')?.textContent).toContain('controlled_nodes.no_matching_machines');
+  });
+
+  it('does not loop state updates or re-render repeatedly when initial machines list is empty', async () => {
+    machines = [];
+    machinesLoaded = false;
+    freshEmptyMachinesPerCall = true;
+    useMachinesCallCount = 0;
+
+    try {
+      render(<ControlledNodesPanel />);
+      await act(async () => {
+        for (let i = 0; i < 10; i += 1) {
+          await Promise.resolve();
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      expect(getMachineUpgradeStatus).not.toHaveBeenCalled();
+      expect(useMachinesCallCount).toBeLessThanOrEqual(5);
+    } finally {
+      freshEmptyMachinesPerCall = false;
+      machinesLoaded = true;
+    }
+  });
+
+  it.each([390, 320])('renders primary owner exec toggle directly on %ipx mobile while keeping participant and viewer read-only', async (width) => {
+    setViewportSize(width, 844);
+    machines = [
+      machine({ serverId: 'm-owner', displayName: 'Owner Node', accessRole: 'owner', execEnabled: false, updateAvailable: true }),
+      machine({ serverId: 'm-part', displayName: 'Participant Node', accessRole: 'participant', execEnabled: true, canRename: false }),
+      machine({ serverId: 'm-view', displayName: 'Viewer Node', accessRole: 'viewer', execEnabled: false }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(3));
+
+    const rows = Array.from(container.querySelectorAll('.controlled-nodes-machine-row'));
+    const ownerToggle = rows[0]!.querySelector('.controlled-nodes-machine-actions > .controlled-nodes-exec-toggle') as HTMLButtonElement | null;
+    expect(ownerToggle).not.toBeNull();
+    expect(rows[0]!.querySelector('.controlled-nodes-machine-actions .controlled-nodes-upgrade')).not.toBeNull();
+    expect(ownerToggle?.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(ownerToggle!);
+    expect(setMachineExecEnabled).toHaveBeenCalledWith('m-owner', true);
+
+    expect(rows[1]!.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
+    expect(rows[1]!.querySelector('.controlled-nodes-role-status')?.textContent).toBe('controlled_nodes.exec_on');
+    expect(rows[1]!.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
+
+    expect(rows[2]!.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
+    expect(rows[2]!.querySelector('.controlled-nodes-role-status')?.textContent).toBe('controlled_nodes.share.view_only');
+    expect(rows[2]!.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
+  });
+
+  it('measures mobile menu against the scroll container intersection, flips upward at the bottom, and re-measures on auto-unlock expand', async () => {
+    setViewportSize(390, 1024);
+    machines = [
+      machine({ serverId: 'scroll-bottom-node', displayName: 'Bottom Scroll Node', capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY] }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Bottom Scroll Node'));
+
+    const panel = container.querySelector('.controlled-nodes-panel') as HTMLDivElement;
+    const trigger = container.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement;
+    // Simulate a scrollable panel shorter than window height (bottom at y=520 inside a 1024px window).
+    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
+      top: 100, bottom: 520, left: 0, right: 390, width: 390, height: 420, x: 0, y: 100, toJSON: () => ({}),
+    });
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+      top: 470, bottom: 500, left: 330, right: 364, width: 34, height: 30, x: 330, y: 470, toJSON: () => ({}),
+    });
+
+    fireEvent.click(trigger);
+    const menu = container.querySelector('.controlled-nodes-mobile-menu-panel.is-mobile') as HTMLDivElement;
+    expect(menu).not.toBeNull();
+    expect(menu.classList.contains('is-upward')).toBe(true);
+    expect(menu.style.getPropertyValue('--controlled-nodes-menu-max-h')).toBe('360px');
+
+    // Expanding auto-unlock triggers layout re-measurement while remaining upward within panel bounds.
+    Object.defineProperty(menu, 'scrollHeight', { configurable: true, value: 320 });
+    fireEvent.click(menu.querySelector('.controlled-nodes-auto-unlock')!);
+    expect(menu.querySelector('.controlled-nodes-auto-unlock-form')).not.toBeNull();
+    expect(menu.classList.contains('is-upward')).toBe(true);
+    expect(menu.style.getPropertyValue('--controlled-nodes-menu-max-h')).toBe('360px');
+  });
+
+  it('moves upgrade status out of the action bar into machine metadata and preserves full accessible names on mobile action buttons', async () => {
+    setViewportSize(390, 844);
+    machines = [
+      machine({
+        serverId: 'update-node',
+        displayName: 'Update Node',
+        online: true,
+        execEnabled: true,
+        updateAvailable: true,
+        upgradeStatus: 'deferred',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      }),
+    ];
+    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={vi.fn()} />);
+    await waitFor(() => expect(container.textContent).toContain('Update Node'));
+
+    expect(container.querySelector('.controlled-nodes-machine-meta .controlled-nodes-upgrade-status')?.textContent)
+      .toBe('controlled_nodes.upgrade_status_deferred');
+    const actions = container.querySelector('.controlled-nodes-machine-actions')!;
+    expect(actions.querySelector('.controlled-nodes-upgrade-status')).toBeNull();
+
+    const upgradeBtn = actions.querySelector('.controlled-nodes-upgrade') as HTMLButtonElement | null;
+    const execBtn = actions.querySelector('.controlled-nodes-exec-toggle') as HTMLButtonElement | null;
+    const controlBtn = actions.querySelector('.controlled-nodes-control-toggle') as HTMLButtonElement | null;
+    expect(upgradeBtn?.getAttribute('aria-label')).toBe('controlled_nodes.upgrade_retry');
+    expect(execBtn?.getAttribute('aria-label')).toBe('controlled_nodes.exec_on');
+    expect(execBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(controlBtn?.getAttribute('aria-label')).toBe('controlled_nodes.show_controls');
+  });
+
+  it('moves Linux secondary manual install fallback into owner overflow menu while keeping primary install and sudo-required single manual entry on the card bar', async () => {
+    setViewportSize(390, 844);
+    machines = [
+      machine({
+        serverId: 'linux-auto',
+        displayName: 'Linux Auto+Manual',
+        os: 'linux',
+        online: true,
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+      }),
+      machine({
+        serverId: 'linux-sudo',
+        displayName: 'Linux Sudo Manual',
+        os: 'linux',
+        online: true,
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY],
+      }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(2));
+
+    const rows = Array.from(container.querySelectorAll('.controlled-nodes-machine-row'));
+    const autoActions = rows[0]!.querySelector('.controlled-nodes-machine-actions')!;
+    expect(autoActions.querySelector('.controlled-nodes-install-worker')?.getAttribute('aria-label'))
+      .toBe('remote_desktop.install_worker');
+    expect(autoActions.querySelector('.controlled-nodes-install-manual-btn')).toBeNull();
+
+    // Opening ⋯ exposes the Linux manual command fallback cleanly and opens the manual dialog.
+    fireEvent.click(autoActions.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    const manualMenuItem = rows[0]!.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-manual-btn') as HTMLButtonElement | null;
+    expect(manualMenuItem).not.toBeNull();
+    fireEvent.click(manualMenuItem!);
+    await waitFor(() => expect(container.querySelector('[data-testid="linux-desktop-manual-install-dialog"]')).not.toBeNull());
+
+    // Sudo-required Linux keeps its unique manual install entry on the card bar and does not duplicate it in ⋯.
+    const sudoActions = rows[1]!.querySelector('.controlled-nodes-machine-actions')!;
+    expect(sudoActions.querySelector('.controlled-nodes-install-worker')?.getAttribute('aria-label'))
+      .toBe('remote_desktop.linux_manual_command');
+    fireEvent.click(sudoActions.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    expect(rows[1]!.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-manual-btn')).toBeNull();
+  });
+
+  it('defaults install auto-assign group to none and forwards selected teamId to download, link, install command, and revoke', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    const { container } = renderInstallTab();
+    const select = await waitFor(() => {
+      const el = container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el) throw new Error('auto-group select not rendered');
+      return el;
+    });
+    expect(select.value).toBe('');
+    expect(Array.from(select.querySelectorAll('option')).map((o) => ({ value: o.value, text: o.textContent }))).toEqual([
+      { value: '', text: 'controlled_nodes.auto_group_none' },
+      { value: 'desk-1', text: 'Ops Desk' },
+    ]);
+
+    // Default (none) omits teamId across download, copy link, copy command, and revoke
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-download-btn')!);
+    await waitFor(() => expect(downloadControlledNodeExecutable).toHaveBeenCalledTimes(1));
+    expect(downloadControlledNodeExecutable).toHaveBeenLastCalledWith(
+      { os: 'win', arch: 'x64' },
+      '',
+      { desktopWindow: expect.any(Object) },
+    );
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-link-btn')!);
+    await waitFor(() => expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
+    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => expect(createControlledNodeInstallCommand).toHaveBeenCalledTimes(1));
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
+    await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
+    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' });
+
+    // Select a manageable group -> teamId is forwarded across all four actions
+    await act(async () => {
+      fireEvent.change(select, { target: { value: 'desk-1' } });
+    });
+    expect(select.value).toBe('desk-1');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-download-btn')!);
+    await waitFor(() => expect(downloadControlledNodeExecutable).toHaveBeenCalledTimes(2));
+    expect(downloadControlledNodeExecutable).toHaveBeenLastCalledWith(
+      { os: 'win', arch: 'x64' },
+      '',
+      { desktopWindow: expect.any(Object), teamId: 'desk-1' },
+    );
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-link-btn')!);
+    await waitFor(() => expect(createControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
+    expect(createControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => expect(createControlledNodeInstallCommand).toHaveBeenCalledTimes(2));
+    expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
+    await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
+    expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64' }, undefined, 'desk-1');
+  });
+
+  it('hides the install auto-assign group selector when the user has no manageable groups', async () => {
+    listMintableDesks.mockResolvedValueOnce([]);
+    const { container } = renderInstallTab();
+    await waitFor(() => expect(listMintableDesks).toHaveBeenCalled());
+    await waitFor(() => expect(container.querySelector('.controlled-nodes-download-item.is-win')).toBeTruthy());
+    expect(container.querySelector('#controlled-nodes-auto-group-select')).toBeNull();
+  });
+
+  it('shows honest error when revoke returns false instead of claiming Link revoked', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    revokeControlledNodeRemoteInstallLink.mockResolvedValueOnce(false);
+    const { container } = renderInstallTab();
+    const btn = await waitFor(() => {
+      const found = container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn');
+      if (!found) throw new Error('revoke btn not rendered');
+      return found;
+    });
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(container.querySelector('.controlled-nodes-error')?.textContent).toContain('controlled_nodes.revoke_install_link_none');
+    });
+    expect(btn.textContent).not.toContain('controlled_nodes.revoke_install_link_done');
+  });
+
+  it('lists surviving deleted/unauthorized group remote links and lets issuer revoke by ticketId', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    listControlledNodeRemoteInstallLinks.mockResolvedValue([
+      {
+        ticketId: '11111111-1111-4111-8111-111111111111',
+        os: 'win',
+        arch: 'x64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: null,
+        teamName: null,
+        teamStatus: 'deleted',
+        createdAt: 1700000000000,
+      },
+      {
+        ticketId: '22222222-2222-4222-8222-222222222222',
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: null,
+        teamName: null,
+        teamStatus: 'unauthorized',
+        createdAt: 1700000001000,
+      },
+      {
+        ticketId: '33333333-3333-4333-8333-333333333333',
+        os: 'mac',
+        arch: 'arm64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: null,
+        teamName: null,
+        teamStatus: 'ungrouped',
+        createdAt: 1700000002000,
+      },
+    ]);
+    const { container } = renderInstallTab();
+    const staleBox = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-nodes-stale-links"]');
+      if (!el) throw new Error('stale links box not rendered');
+      return el;
+    });
+    expect(staleBox.textContent).toContain('controlled_nodes.stale_link_deleted');
+    expect(staleBox.textContent).toContain('controlled_nodes.stale_link_unauthorized');
+    expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-33333333-3333-4333-8333-333333333333"]')).toBeNull();
+
+    const revokeDeletedBtn = container.querySelector(
+      '[data-testid="controlled-nodes-revoke-stale-link-11111111-1111-4111-8111-111111111111"]',
+    ) as HTMLButtonElement;
+    listControlledNodeRemoteInstallLinks.mockResolvedValue([
+      {
+        ticketId: '22222222-2222-4222-8222-222222222222',
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: null,
+        teamName: null,
+        teamStatus: 'unauthorized',
+        createdAt: 1700000001000,
+      },
+    ]);
+    fireEvent.click(revokeDeletedBtn);
+    await waitFor(() => {
+      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
+        { os: 'win', arch: 'x64', abiProfile: 'modern' },
+        undefined,
+        undefined,
+        '11111111-1111-4111-8111-111111111111',
+      );
+    });
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-11111111-1111-4111-8111-111111111111"]')).toBeNull();
+    });
+    expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-22222222-2222-4222-8222-222222222222"]')).toBeTruthy();
+  });
+
+  it('disables auto-group selection and omits teamId when availability reports targetGroupReady=false, and maps rollout pending errors', async () => {
+    listAvailableExecutables.mockResolvedValueOnce({
+      available: ['linux'],
+      artifacts: [
+        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+      ],
+      targetGroupReady: false,
+    });
+    const { container } = renderInstallTab();
+    const select = await waitFor(() => {
+      const el = container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el) throw new Error('auto-group select not rendered');
+      return el;
+    });
+    await waitFor(() => {
+      expect(select.disabled).toBe(true);
+    });
+    expect(container.textContent).toContain('controlled_nodes.auto_group_rollout_pending');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64' });
+    });
+    expect(createControlledNodeInstallCommand).not.toHaveBeenCalledWith(expect.anything(), undefined, 'desk-1');
+
+    // If rollout status flips server-side before UI refreshes, 503 maps to a clear rollout pending message.
+    cleanup();
+    listAvailableExecutables.mockResolvedValueOnce({
+      available: ['linux'],
+      artifacts: [
+        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+      ],
+      targetGroupReady: true,
+    });
+    createControlledNodeInstallCommand.mockRejectedValueOnce(new ApiError(503, JSON.stringify({ error: 'controlled_node_target_group_rollout_pending' })));
+    const readyRender = renderInstallTab();
+    const readySelect = await waitFor(() => {
+      const el = readyRender.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el || el.disabled) throw new Error('ready auto-group select not enabled');
+      return el;
+    });
+    await act(async () => {
+      fireEvent.change(readySelect, { target: { value: 'desk-1' } });
+    });
+    fireEvent.click(readyRender.container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => {
+      expect(readyRender.container.textContent).toContain('controlled_nodes.auto_group_rollout_pending');
+    });
+  });
+
+  it('renders unboxed auto-group hint, hides admin rollout unlock from non-admins, and unlocks dropdown in-place for admins', async () => {
+    listAvailableExecutables.mockResolvedValue({
+      available: ['linux'],
+      artifacts: [
+        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+      ],
+      targetGroupReady: false,
+    });
+
+    // Non-admin user: disabled select has tooltip, hint has no pill box class, zero admin button or calls.
+    const nonAdmin = render(<ControlledNodesPanel initialTab="install" isAdmin={false} />);
+    const nonAdminSelect = await waitFor(() => {
+      const el = nonAdmin.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el || !el.disabled) throw new Error('disabled auto-group select not rendered');
+      return el;
+    });
+    expect(nonAdminSelect.getAttribute('title')).toBe('controlled_nodes.auto_group_rollout_pending');
+    const hint = nonAdmin.container.querySelector('.controlled-nodes-auto-group-hint');
+    expect(hint?.textContent).toBe('controlled_nodes.auto_group_rollout_pending');
+    expect(hint?.classList.contains('controlled-nodes-muted')).toBe(false);
+    expect(nonAdmin.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]')).toBeNull();
+    expect(updateControlledNodeTargetGroupRollout).not.toHaveBeenCalled();
+
+    // Admin user with env-kill-switch blocking effectiveReady shows env-blocked error and keeps select disabled.
+    cleanup();
+    updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: true,
+      effectiveReady: false,
+      updatedAt: 1778460000001,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    const adminBlocked = render(<ControlledNodesPanel initialTab="install" isAdmin={true} />);
+    const enableBlockedBtn = await waitFor(() => {
+      const btn = adminBlocked.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('admin rollout enable button not rendered');
+      return btn;
+    });
+    fireEvent.click(enableBlockedBtn);
+    await waitFor(() => {
+      expect(updateControlledNodeTargetGroupRollout).toHaveBeenCalledWith({ ready: true });
+      expect(adminBlocked.container.querySelector('.controlled-nodes-auto-group-error')?.textContent)
+        .toBe('controlled_nodes.auto_group_rollout_env_blocked');
+    });
+    expect((adminBlocked.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(true);
+
+    // Admin user normal 1-click unlock enables select immediately and refreshes availability.
+    cleanup();
+    updateControlledNodeTargetGroupRollout.mockClear();
+    listAvailableExecutables.mockClear();
+    listAvailableExecutables
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [
+          { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+        ],
+        targetGroupReady: false,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [
+          { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+        ],
+        targetGroupReady: true,
+      });
+    const admin = render(<ControlledNodesPanel initialTab="install" isAdmin={true} />);
+    const enableBtn = await waitFor(() => {
+      const btn = admin.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('admin rollout enable button not rendered');
+      return btn;
+    });
+    fireEvent.click(enableBtn);
+    await waitFor(() => {
+      expect(updateControlledNodeTargetGroupRollout).toHaveBeenCalledWith({ ready: true });
+      const selectAfter = admin.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      expect(selectAfter?.disabled).toBe(false);
+    });
+    expect(admin.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]')).toBeNull();
+    expect(listAvailableExecutables).toHaveBeenCalledTimes(2);
+  });
+
+  it('synchronizes rollout enable and disable across mounted AdminPage and ControlledNodesPanel without stale availability overwrites', async () => {
+    let resolveStaleAvail!: (value: ControlledNodeAvailability) => void;
+    const staleAvailPromise = new Promise<ControlledNodeAvailability>((resolve) => {
+      resolveStaleAvail = resolve;
+    });
+    listAvailableExecutables
+      .mockImplementationOnce(() => staleAvailPromise)
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: true,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: false,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: true,
+      });
+
+    fetchControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 0,
+      activeGroupedTickets: 0,
+    });
+
+    const { container } = render(
+      <>
+        <ControlledNodesPanel initialTab="install" isAdmin={true} />
+        <AdminPage onBack={vi.fn()} />
+      </>,
+    );
+
+    const adminToggle = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('admin rollout toggle not mounted');
+      return btn;
+    });
+    expect(adminToggle.getAttribute('aria-pressed')).toBe('false');
+
+    // 1. AdminPage enables rollout while initial availability fetch (#1) is still in flight
+    fireEvent.click(adminToggle);
+    const select = await waitFor(() => {
+      const el = container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el || el.disabled) throw new Error('auto-group select did not unlock from AdminPage toggle');
+      return el;
+    });
+    expect(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
+
+    // Resolve stale #1 availability response (targetGroupReady: false) AFTER post-toggle #2 settled -> must NOT revert select!
+    await act(async () => {
+      resolveStaleAvail({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: false,
+      });
+    });
+    expect(select.disabled).toBe(false);
+
+    // Select group while enabled
+    await act(async () => {
+      fireEvent.change(select, { target: { value: 'desk-1' } });
+    });
+
+    // 2. AdminPage disables rollout -> mounted ControlledNodesPanel disables select immediately and omits teamId
+    updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 1778460000002,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    fireEvent.click(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')!);
+    await waitFor(() => {
+      expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(true);
+    });
+    expect(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'linux', arch: 'x64' });
+    });
+
+    // 3. Reverse direction: clicking enable button inside ControlledNodesPanel syncs open AdminPage toggle back to active
+    const panelEnableBtn = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('panel enable button not visible');
+      return btn;
+    });
+    fireEvent.click(panelEnableBtn);
+    await waitFor(() => {
+      expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(false);
+      expect(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
+    });
+  });
+
+  it('prevents stale AdminPage GET or PUT error rollback from overwriting confirmed cross-entry rollout updates', async () => {
+    let resolveAdminUsers!: (users: unknown[]) => void;
+    let resolveStaleRolloutGet!: (status: { targetGroupRedeemReady: boolean; effectiveReady: boolean; updatedAt: number; activeGroupedTickets: number }) => void;
+
+    listAvailableExecutables
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: false,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: true,
+      });
+
+    fetchAdminUsers.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveAdminUsers = resolve;
+    }));
+    fetchControlledNodeTargetGroupRollout.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveStaleRolloutGet = resolve;
+    }));
+
+    const { container } = render(
+      <>
+        <ControlledNodesPanel initialTab="install" isAdmin={true} />
+        <AdminPage onBack={vi.fn()} />
+      </>,
+    );
+
+    // ControlledNodesPanel enables rollout BEFORE AdminPage's in-flight loadData GET settles
+    const panelEnableBtn = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('panel enable button not rendered');
+      return btn;
+    });
+    fireEvent.click(panelEnableBtn);
+    await waitFor(() => {
+      expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(false);
+    });
+
+    // Now resolve AdminPage's stale GET (false) and pending users list -> AdminPage toggle MUST remain ON ('true')
+    await act(async () => {
+      resolveStaleRolloutGet({
+        targetGroupRedeemReady: false,
+        effectiveReady: false,
+        updatedAt: 0,
+        activeGroupedTickets: 0,
+      });
+      resolveAdminUsers([]);
+    });
+
+    const toggleAfterStaleLoad = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('admin toggle not rendered after loadData');
+      return btn;
+    });
+    expect(toggleAfterStaleLoad.getAttribute('aria-pressed')).toBe('true');
+
+    // Second counterexample: AdminPage starts a failing PUT while panel concurrently commits an enable;
+    // AdminPage's error handler must NOT revert over the newer confirmed state.
+    cleanup();
+    let rejectAdminPut: ((err: Error) => void) | null = null;
+    let resolveAdminRolloutLoad!: (status: { targetGroupRedeemReady: boolean; effectiveReady: boolean; updatedAt: number; activeGroupedTickets: number }) => void;
+    fetchAdminUsers.mockResolvedValueOnce([]);
+    fetchControlledNodeTargetGroupRollout.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveAdminRolloutLoad = resolve;
+    }));
+    listAvailableExecutables
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: false,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: true,
+      });
+
+    const secondRender = render(
+      <>
+        <ControlledNodesPanel initialTab="install" isAdmin={true} />
+        <AdminPage onBack={vi.fn()} />
+      </>,
+    );
+    await act(async () => {
+      resolveAdminRolloutLoad({
+        targetGroupRedeemReady: false,
+        effectiveReady: false,
+        updatedAt: 0,
+        activeGroupedTickets: 0,
+      });
+    });
+
+    const secondToggle = await waitFor(() => {
+      const btn = secondRender.container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('second admin toggle not mounted');
+      return btn;
+    });
+    const secondPanelBtn = secondRender.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement;
+    expect(secondToggle.getAttribute('aria-pressed')).toBe('false');
+
+    updateControlledNodeTargetGroupRollout
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectAdminPut = reject;
+      }))
+      .mockResolvedValueOnce({
+        ok: true,
+        targetGroupRedeemReady: true,
+        effectiveReady: true,
+        updatedAt: 1778460000010,
+        activeGroupedTickets: 0,
+        revokedGroupedTickets: 0,
+      });
+
+    // Trigger AdminPage PUT (queued #1, will reject), then wait for it to enter flight.
+    fireEvent.click(secondToggle);
+    await waitFor(() => expect(rejectAdminPut).toBeTypeOf('function'));
+
+    // Queue ControlledNodesPanel PUT #2 behind #1, AND simulate an external confirmed rollout update arriving while #1 is in flight.
+    fireEvent.click(secondPanelBtn);
+    await act(async () => {
+      notifyControlledNodeTargetGroupRolloutChanged({
+        targetGroupRedeemReady: true,
+        effectiveReady: true,
+        updatedAt: 1778460000009,
+        activeGroupedTickets: 0,
+      });
+    });
+
+    await act(async () => {
+      rejectAdminPut?.(new Error('network_timeout'));
+    });
+
+    await waitFor(() => {
+      expect(secondRender.container.textContent).toContain('admin.action_error');
+      expect((secondRender.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(false);
+      expect(secondRender.container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
+    });
+  });
+
+  it('cancels queued rollout mutations and drops stale completions when auth identity changes mid-flight', async () => {
+    configureExpectedUserId('admin-a');
+
+    listAvailableExecutables.mockResolvedValue({
+      available: ['linux'],
+      artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+      targetGroupReady: false,
+    });
+    fetchControlledNodeTargetGroupRollout.mockResolvedValue({
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 0,
+      activeGroupedTickets: 0,
+    });
+
+    const publishedAfterSwitch: Array<unknown> = [];
+    const unsubscribe = subscribeControlledNodeTargetGroupRolloutChanged((status) => {
+      publishedAfterSwitch.push(status);
+    });
+
+    try {
+      const { container } = render(
+        <>
+          <ControlledNodesPanel initialTab="install" isAdmin={true} />
+          <AdminPage onBack={vi.fn()} />
+        </>,
+      );
+
+      const adminToggle = await waitFor(() => {
+        const btn = container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+        if (!btn) throw new Error('admin rollout toggle not mounted');
+        return btn;
+      });
+      const panelEnableBtn = container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement;
+
+      let resolveFirstPut: ((value: {
+        ok: boolean;
+        targetGroupRedeemReady: boolean;
+        effectiveReady: boolean;
+        updatedAt: number;
+        activeGroupedTickets: number;
+        revokedGroupedTickets: number;
+      }) => void) | null = null;
+      updateControlledNodeTargetGroupRollout.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFirstPut = resolve;
+      }));
+
+      // 1. AdminPage starts PUT #1 -> waits in flight; ControlledNodesPanel queues PUT #2 behind #1
+      fireEvent.click(adminToggle);
+      await waitFor(() => expect(resolveFirstPut).toBeTypeOf('function'));
+      fireEvent.click(panelEnableBtn);
+
+      // Account switches to a non-admin / different server before #1 settles or #2 executes
+      publishedAfterSwitch.length = 0;
+      configureExpectedUserId('non-admin-b');
+
+      await act(async () => {
+        resolveFirstPut?.({
+          ok: true,
+          targetGroupRedeemReady: true,
+          effectiveReady: true,
+          updatedAt: 1778460000020,
+          activeGroupedTickets: 0,
+          revokedGroupedTickets: 0,
+        });
+      });
+
+      // Flush queued promise turns: #2 must NOT call updateControlledNodeTargetGroupRollout, and #1 must NOT publish
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(updateControlledNodeTargetGroupRollout).toHaveBeenCalledTimes(1);
+      expect(publishedAfterSwitch).toEqual([]);
+      expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(true);
+
+      // 2. Symmetric direction: ControlledNodesPanel in-flight PUT #1, AdminPage PUT #2 queued -> switch account cancels #2 and suppresses #1 broadcast
+      cleanup();
+      updateControlledNodeTargetGroupRollout.mockClear();
+      configureExpectedUserId('admin-c');
+
+      const secondRender = render(
+        <>
+          <ControlledNodesPanel initialTab="install" isAdmin={true} />
+          <AdminPage onBack={vi.fn()} />
+        </>,
+      );
+
+      const secondToggle = await waitFor(() => {
+        const btn = secondRender.container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+        if (!btn) throw new Error('second admin toggle not mounted');
+        return btn;
+      });
+      const secondPanelBtn = secondRender.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement;
+
+      let resolvePanelFirstPut: ((value: {
+        ok: boolean;
+        targetGroupRedeemReady: boolean;
+        effectiveReady: boolean;
+        updatedAt: number;
+        activeGroupedTickets: number;
+        revokedGroupedTickets: number;
+      }) => void) | null = null;
+      updateControlledNodeTargetGroupRollout.mockImplementationOnce(() => new Promise((resolve) => {
+        resolvePanelFirstPut = resolve;
+      }));
+
+      fireEvent.click(secondPanelBtn);
+      await waitFor(() => expect(resolvePanelFirstPut).toBeTypeOf('function'));
+      fireEvent.click(secondToggle);
+
+      publishedAfterSwitch.length = 0;
+      configureExpectedUserId('other-admin-d');
+
+      await act(async () => {
+        resolvePanelFirstPut?.({
+          ok: true,
+          targetGroupRedeemReady: true,
+          effectiveReady: true,
+          updatedAt: 1778460000021,
+          activeGroupedTickets: 0,
+          revokedGroupedTickets: 0,
+        });
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(updateControlledNodeTargetGroupRollout).toHaveBeenCalledTimes(1);
+      expect(publishedAfterSwitch).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('renders visible configuring status chip without install button when node advertises REMOTE_DESKTOP_CONFIGURING_CAPABILITY and opens Remote Desktop when ready', async () => {
+    const baseMachine: MachineListItem = {
+      serverId: 'srv-configuring',
+      displayName: 'Datou Linux',
+      os: 'linux',
+      arch: 'x64',
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY],
+      createdAt: 1,
+      lastSeenAt: 1,
+    };
+    machines = [baseMachine];
+    const { container, rerender } = render(<ControlledNodesPanel />);
+
+    const badge = container.querySelector('.controlled-nodes-rd-configuring') as HTMLElement | null;
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toContain('remote_desktop.configuring');
+    expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-remote-desktop')).toBeNull();
+
+    // Non-owner viewer must not see the configuring status chip.
+    machines = [{ ...baseMachine, accessRole: 'viewer' }];
+    rerender(<ControlledNodesPanel />);
+    expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
+
+    // Once Linux X11 v3 ready profile arrives (configuring cleared), Remote Desktop opens.
+    machines = [{
+      ...baseMachine,
+      capabilities: [
+        REMOTE_DESKTOP_SESSION_CAPABILITY,
+        REMOTE_DESKTOP_PLATFORM_CAPABILITY.LINUX,
+        REMOTE_DESKTOP_CAPTURE_CAPABILITY.LINUX_X11,
+        REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+        REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+        REMOTE_DESKTOP_INPUT_CAPABILITY,
+      ],
+    }];
+    rerender(<ControlledNodesPanel />);
+    expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
+    const rdBtnAfter = container.querySelector('.controlled-nodes-remote-desktop') as HTMLButtonElement | null;
+    expect(rdBtnAfter).not.toBeNull();
+    expect(rdBtnAfter?.disabled).toBe(false);
+  });
+
+  it('keeps optimistic configuring after 202 across stale/offline reads, consumes optimistic when CONFIGURING arrives, and reverts immediately on fast failure', async () => {
+    vi.useFakeTimers();
+    try {
+      const installableMachine: MachineListItem = {
+        serverId: 'srv-opt-cfg',
+        displayName: 'Datou Headless',
+        os: 'linux',
+        arch: 'x64',
+        online: true,
+        execEnabled: true,
+        accessRole: 'owner',
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+        createdAt: 1,
+        lastSeenAt: 1,
+      };
+      machines = [installableMachine];
+      installMachineRemoteDesktopWorker.mockResolvedValueOnce(undefined);
+      refetch.mockResolvedValue(machines);
+
+      const rendered = render(<ControlledNodesPanel />);
+      const { container, rerender, unmount } = rendered;
+
+      const installBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement | null;
+      expect(installBtn).not.toBeNull();
+      expect(installBtn?.disabled).toBe(false);
+
+      await act(async () => {
+        fireEvent.click(installBtn!);
+      });
+      expect(installMachineRemoteDesktopWorker).toHaveBeenCalledWith('srv-opt-cfg');
+
+      // Stale snapshot right after 202 (even if immediate presence refetch fails transiently) still renders
+      // the visible configuring chip & hides install button.
+      expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+      expect(container.querySelector('.controlled-nodes-install-worker')).toBeNull();
+      expect(container.querySelector('.controlled-nodes-install-manual-btn')).toBeNull();
+      expect(container.textContent).not.toContain('remote_desktop.install_failed');
+
+      refetch.mockRejectedValueOnce(new Error('transient presence error'));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+      expect(container.textContent).not.toContain('remote_desktop.install_failed');
+      refetch.mockResolvedValue(machines);
+
+      // Fast poll runs while configuring.
+      const callsBeforeFastPoll = refetch.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+      });
+      expect(refetch.mock.calls.length).toBeGreaterThan(callsBeforeFastPoll);
+
+      // Once server confirms CONFIGURING and then fails back to INSTALLABLE inside 20s, optimistic grace is consumed immediately.
+      machines = [{ ...installableMachine, capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY] }];
+      rerender(<ControlledNodesPanel />);
+      expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+
+      machines = [installableMachine];
+      rerender(<ControlledNodesPanel />);
+      expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
+      const revertedBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement | null;
+      expect(revertedBtn).not.toBeNull();
+      expect(revertedBtn?.disabled).toBe(false);
+      expect(revertedBtn?.textContent).toContain('remote_desktop.install_worker');
+
+      // If unconfirmed 202 never sees CONFIGURING within 20s, it also expires cleanly.
+      installMachineRemoteDesktopWorker.mockResolvedValueOnce(undefined);
+      await act(async () => {
+        fireEvent.click(revertedBtn!);
+      });
+      expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
+      expect(container.querySelector('.controlled-nodes-install-worker')).not.toBeNull();
+
+      // Fast poll stops cleanly when unmounted.
+      installMachineRemoteDesktopWorker.mockResolvedValueOnce(undefined);
+      await act(async () => {
+        fireEvent.click(container.querySelector('.controlled-nodes-install-worker')!);
+      });
+      const callsAtUnmount = refetch.mock.calls.length;
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(12_000);
+      });
+      expect(refetch.mock.calls.length).toBe(callsAtUnmount);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not let a late 202 overwrite an already-observed CONFIGURING->INSTALLABLE cycle back to configuring', async () => {
+    const installableMachine: MachineListItem = {
+      serverId: 'srv-late-202',
+      displayName: 'Datou Late 202',
+      os: 'linux',
+      arch: 'x64',
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+      createdAt: 1,
+      lastSeenAt: 1,
+    };
+    machines = [installableMachine];
+
+    let resolvePost: (() => void) | null = null;
+    installMachineRemoteDesktopWorker.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolvePost = resolve; }),
+    );
+    refetch.mockResolvedValue(machines);
+
+    const { container, rerender, unmount } = render(<ControlledNodesPanel />);
+    const installBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement;
+    act(() => {
+      fireEvent.click(installBtn);
+    });
+
+    // Server reports CONFIGURING, then fails back to INSTALLABLE while POST 202 is still pending.
+    machines = [{ ...installableMachine, capabilities: [REMOTE_DESKTOP_CONFIGURING_CAPABILITY] }];
+    rerender(<ControlledNodesPanel />);
+    expect(container.querySelector('.controlled-nodes-rd-configuring')?.textContent).toContain('remote_desktop.configuring');
+
+    machines = [installableMachine];
+    rerender(<ControlledNodesPanel />);
+
+    // Late 202 resolves now — button MUST remain clickable install_worker with NO configuring chip!
+    await act(async () => {
+      resolvePost?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector('.controlled-nodes-rd-configuring')).toBeNull();
+      const retryBtn = container.querySelector('.controlled-nodes-install-worker') as HTMLButtonElement | null;
+      expect(retryBtn).not.toBeNull();
+      expect(retryBtn?.disabled).toBe(false);
+      expect(retryBtn?.textContent).toContain('remote_desktop.install_worker');
+    });
+    unmount();
+  });
 });

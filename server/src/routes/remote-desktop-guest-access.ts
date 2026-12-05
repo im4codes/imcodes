@@ -35,6 +35,7 @@ import {
 import {
   LINK_REFUSAL,
   LinkAuthorityError,
+  LinkPolicyDeniedError,
   createGuestLink,
   listOwnerLinks,
   mutateGuestLink,
@@ -43,7 +44,7 @@ import {
 import {
   type AccountSession,
 } from '../services/remote-desktop-account-auth.js';
-import { resolveRemoteDesktopAccountSession } from './remote-desktop-account-session.js';
+import { requireRemoteDesktopAccountSession } from './remote-desktop-account-session.js';
 import {
   OWNER_HOST_MANAGEMENT_ERROR,
   OwnerHostManagementError,
@@ -277,6 +278,9 @@ function presentOwnerLink(link: OwnerLinkView): Record<string, unknown> {
 }
 
 function mapOwnerError(c: Context<RouteEnv>, error: unknown): Response | null {
+  if (error instanceof LinkPolicyDeniedError) {
+    return c.json(error.reason ? { error: error.code, reason: error.reason } : { error: error.code }, error.status);
+  }
   if (error instanceof LinkAuthorityError) {
     if (error.refusal === LINK_REFUSAL.INVALID) return c.json({ error: 'request_invalid' }, 400);
     if (error.refusal === LINK_REFUSAL.UNAUTHORIZED || error.refusal === LINK_REFUSAL.NOT_FOUND) {
@@ -306,10 +310,10 @@ function mapOwnerError(c: Context<RouteEnv>, error: unknown): Response | null {
  */
 async function issueGuestClaimChallenge(c: Context<RouteEnv>): Promise<Response> {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) {
-    return c.json({ error: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED }, 401);
-  }
+  const auth = await requireRemoteDesktopAccountSession(c, {
+    unauthenticatedError: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED,
+  });
+  if (!auth.ok) return auth.response;
   const record = asExactRecord(await readJson(c), ['token']);
   const token = typeof record?.token === 'string' ? record.token : '';
   if (!isCanonicalRemoteDesktopLinkToken(token)) return c.json(PUBLIC_UNAVAILABLE);
@@ -324,10 +328,10 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/link/bootstrap', issu
 
 remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/resolve', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) {
-    return c.json({ error: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED }, 401);
-  }
+  const auth = await requireRemoteDesktopAccountSession(c, {
+    unauthenticatedError: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED,
+  });
+  if (!auth.ok) return auth.response;
   const parsed = validateRemoteDesktopClaimProof(await readJson(c));
   if (!parsed.ok) return c.json(PUBLIC_UNAVAILABLE);
 
@@ -335,6 +339,7 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/resolve', async (c) =
   const endpointEligible = createPostgresRemoteDesktopEndpointEligibility({ db: c.env.DB });
   const result = await resolveLinkProof(c.env.DB, {
     proof: parsed.value,
+    actorUserId: auth.session.userId,
     now: Date.now(),
     fullEndpointEligible: endpointEligible,
     endpointEligible,
@@ -372,16 +377,18 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/resolve', async (c) =
  */
 remoteDesktopGuestAccessRoutes.get('/remote-desktop/guest/saved-devices', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const devices = await listSavedRemoteDesktopDevices(c.env.DB, accountSession.userId, Date.now());
   return c.json({ devices: devices.map((device) => presentSavedDevice(device)) });
 });
 
 remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/saved-devices', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const parsed = parseSavedDeviceProof(await readJson(c));
   if (!parsed) return c.json({ error: 'not_found_or_unauthorized' }, 404);
   const device = await saveRemoteDesktopDevice(c.env.DB, {
@@ -395,8 +402,9 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/saved-devices', async
 
 remoteDesktopGuestAccessRoutes.delete('/remote-desktop/guest/saved-devices/:id', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const removed = await removeSavedRemoteDesktopDevice(c.env.DB, accountSession.userId, c.req.param('id'));
   return removed ? c.json({ ok: true }) : c.json({ error: 'not_found' }, 404);
 });
@@ -404,8 +412,9 @@ remoteDesktopGuestAccessRoutes.delete('/remote-desktop/guest/saved-devices/:id',
 /** Owner canonical-host summary. Public ID is non-secret but still Owner-scoped. */
 remoteDesktopGuestAccessRoutes.get('/remote-desktop/guest/host', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const hostId = c.req.query('hostId');
   if (!isRemoteDesktopId(hostId)) return c.json({ error: 'request_invalid' }, 400);
   try {
@@ -426,8 +435,9 @@ remoteDesktopGuestAccessRoutes.get('/remote-desktop/guest/host', async (c) => {
  */
 remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/begin', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const body = asExactRecord(
     await readJson(c),
     accountSession.kind === 'native' ? ['hostId', 'launchContext'] : ['hostId'],
@@ -517,8 +527,9 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/begin', async
 /** Clear only the exact no-route management-Web epoch after local secret UI is gone. */
 remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/end', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const body = asExactRecord(await readJson(c), ['hostId', 'epochId', 'revision']);
   if (!body || !isRemoteDesktopId(body.hostId) || !isRemoteDesktopId(body.epochId)
     || !Number.isSafeInteger(body.revision) || (body.revision as number) <= 0) {
@@ -558,10 +569,9 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/end', async (
 /** Native shell polls this bounded state before enabling or after clearing secret UI. */
 remoteDesktopGuestAccessRoutes.get('/remote-desktop/guest/privacy/status', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession || accountSession.kind !== 'native') {
-    return c.json({ error: 'unauthorized' }, 401);
-  }
+  const auth = await requireRemoteDesktopAccountSession(c, { nativeOnly: true });
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const hostId = c.req.query('hostId');
   const epochId = c.req.query('epochId');
   const revision = Number(c.req.query('revision'));
@@ -605,10 +615,9 @@ remoteDesktopGuestAccessRoutes.get('/remote-desktop/guest/privacy/status', async
  */
 remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/recovery', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession || accountSession.kind !== 'native') {
-    return c.json({ error: 'unauthorized' }, 401);
-  }
+  const auth = await requireRemoteDesktopAccountSession(c, { nativeOnly: true });
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const body = asExactRecord(
     await readJson(c),
     ['hostId', 'epochId', 'revision', 'endpointGeneration', 'reason'],
@@ -665,8 +674,9 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/privacy/recovery', as
 
 remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/host/rotate', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const body = asExactRecord(await readJson(c), ['hostId', 'requestId'], ['stepUpGrant']);
   if (!body || !isRemoteDesktopId(body.hostId)
     || !isCanonicalRemoteDesktopCreationRequestId(body.requestId)
@@ -695,8 +705,9 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/host/rotate', async (
 /** Owner inventory for one canonical host. Non-secret metadata only. */
 remoteDesktopGuestAccessRoutes.get('/remote-desktop/guest/links', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const hostId = c.req.query('hostId');
   if (!isRemoteDesktopId(hostId)) return c.json({ error: 'request_invalid' }, 400);
   try {
@@ -711,8 +722,9 @@ remoteDesktopGuestAccessRoutes.get('/remote-desktop/guest/links', async (c) => {
 
 remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/links', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const parsed = parseCreate(await readJson(c));
   if (!parsed || (accountSession.kind === 'native' && parsed.stepUpGrant === undefined)) {
     return c.json({ error: 'request_invalid' }, 400);
@@ -737,8 +749,9 @@ remoteDesktopGuestAccessRoutes.post('/remote-desktop/guest/links', async (c) => 
 
 remoteDesktopGuestAccessRoutes.patch('/remote-desktop/guest/links/:linkId', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const parsed = parseMutation(await readJson(c));
   const linkId = c.req.param('linkId');
   if (!parsed || !isRemoteDesktopId(linkId)) return c.json({ error: 'request_invalid' }, 400);
@@ -768,8 +781,9 @@ remoteDesktopGuestAccessRoutes.patch('/remote-desktop/guest/links/:linkId', asyn
 
 remoteDesktopGuestAccessRoutes.delete('/remote-desktop/guest/links/:linkId', async (c) => {
   c.header('Cache-Control', 'no-store');
-  const accountSession = await resolveRemoteDesktopAccountSession(c);
-  if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const accountSession = auth.session;
   const parsed = parseRevoke(await readJson(c));
   const linkId = c.req.param('linkId');
   if (!parsed || !isRemoteDesktopId(linkId)) return c.json({ error: 'request_invalid' }, 400);

@@ -13,6 +13,40 @@ const REMOTE_VOICE_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const REMOTE_VOICE_MAX_DEVICE_NAME_CHARS = 64;
 const GENERIC_PC_DEVICE_NAME_RE = /^(?:localhost(?:\.localdomain)?|127\.0\.0\.1|::1)$/i;
+const PC_VOICE_HOTWORDS_MAX_TERMS = 60;
+const PC_VOICE_HOTWORDS_MAX_TERM_CHARS = 64;
+const PC_VOICE_HOTWORDS_MAX_CONTEXT_CHARS = 1000;
+
+export function normalizePcAppVoiceHotwordsTerms(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  let totalChars = 0;
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    if (kept.length >= PC_VOICE_HOTWORDS_MAX_TERMS) break;
+    const clean = item
+      .replace(/[\u0000-\u001F\u007F]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, PC_VOICE_HOTWORDS_MAX_TERM_CHARS)
+      .trim();
+    if (!clean) continue;
+    const key = /^[\x20-\x7E]+$/.test(clean) ? clean.toLowerCase() : clean;
+    if (seen.has(key)) continue;
+    const sepLen = kept.length === 0 ? 0 : 2;
+    if (totalChars + sepLen + clean.length > PC_VOICE_HOTWORDS_MAX_CONTEXT_CHARS) continue;
+    seen.add(key);
+    kept.push(clean);
+    totalChars += sepLen + clean.length;
+  }
+  return kept.length > 0 ? kept : undefined;
+}
+
+export function normalizePcAppVoiceHotwordsContext(raw: unknown): string | undefined {
+  const kept = normalizePcAppVoiceHotwordsTerms(raw);
+  return kept ? kept.join(', ') : undefined;
+}
 
 export function normalizePcAppDeviceName(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -201,9 +235,20 @@ export type PcAppVoiceEvent =
   | { type: 'error'; code: string; target?: 'mic' | 'speech'; message?: string }
   | { type: 'end' };
 
+export interface PcAppIpcFrameLike {
+  url?: string;
+  origin?: string;
+  detached?: boolean;
+  parent?: PcAppIpcFrameLike | null;
+  top?: PcAppIpcFrameLike | null;
+  framesInSubtree?: readonly PcAppIpcFrameLike[];
+  isDestroyed?: () => boolean;
+  executeJavaScript?: (code: string, userGesture?: boolean) => Promise<unknown>;
+}
+
 export interface PcAppIpcInvokeEventLike {
   sender: unknown;
-  senderFrame?: { url?: string } | null;
+  senderFrame?: PcAppIpcFrameLike | null;
 }
 
 export interface PcAppIpcMainLike {
@@ -222,8 +267,10 @@ export interface PcAppVoiceControllerDeps {
   resourcesPath?: string;
   speechHelperPath?: string;
   winSpeechHelperPath?: string;
+  linuxSpeechHelperPath?: string;
   mlxHelperPath?: string;
   winProvider?: 'auto' | 'directml' | 'cpu';
+  linuxProvider?: 'auto' | 'cuda' | 'cpu';
   isMainWebContents: (sender: unknown) => boolean;
   getCurrentTrustedOrigin: () => string | null;
   getActiveOrigin: () => string | null;
@@ -357,6 +404,8 @@ function defaultBuildDevHelper(outPath: string, arch = process.arch === 'x64' ? 
 export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   const isDarwin = deps.platform === 'darwin';
   const isWin32 = deps.platform === 'win32';
+  const isLinux = deps.platform === 'linux';
+  const isOnnxPlatform = isWin32 || isLinux;
   let activeChild: ChildProcess | null = null;
   let activeChildIsMlx = false;
   let activeChildSource: 'in-app' | 'global' | undefined;
@@ -364,20 +413,27 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   let cachedDevHelperPath: string | null = null;
   let cachedMlxSupport: boolean | null =
     !isDarwin || (deps.arch ?? process.arch) !== 'arm64' ? false : null;
-  let cachedWinOnnxSupport: boolean | null = isWin32 ? null : false;
+  let cachedWinOnnxSupport: boolean | null = isOnnxPlatform ? null : false;
   let cachedWinGpuName: string | null = null;
   let cachedWinVramMb: number | null = null;
-  let cachedWinProvider: 'directml' | 'cpu' = deps.winProvider === 'directml' ? 'directml' : 'cpu';
+  const requestedProviderPolicy: 'auto' | 'directml' | 'cuda' | 'cpu' = isLinux
+    ? (deps.linuxProvider ?? 'auto')
+    : (deps.winProvider ?? 'auto');
+  let cachedWinProvider: 'directml' | 'cuda' | 'cpu' = isLinux
+    ? (deps.linuxProvider === 'cuda' ? 'cuda' : 'cpu')
+    : (deps.winProvider === 'directml' ? 'directml' : 'cpu');
+  let cachedWinAdapterIndex: number | null = null;
   let lastProgressNotifiedBucket = -1;
   let lastProgressNotifiedState: PcAppSpeechModelStatus['state'] | null = null;
   let lastProgressNotifiedDownloading: PcAppSpeechVariant | null = null;
-  let lastProgressNotifiedMlx: boolean | null = isWin32 ? cachedWinOnnxSupport : cachedMlxSupport;
+  let lastProgressNotifiedMlx: boolean | null = isOnnxPlatform ? cachedWinOnnxSupport : cachedMlxSupport;
   let lastProgressNotifiedAt = 0;
 
   interface ActiveWorkerUtterance {
     source?: 'in-app' | 'global' | 'remote';
     sessionId?: string;
     remoteEnded?: boolean;
+    stopRequested?: boolean;
     onEvent?: (event: PcAppVoiceEvent) => void;
     loggedFirstLevel: boolean;
     loggedFirstResult: boolean;
@@ -392,9 +448,20 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     stdoutBuffer: string;
     stderrBuffer: string;
     utterance: ActiveWorkerUtterance | null;
+    awaitingAbortedEnd?: boolean;
+    abortedEndWait: {
+      promise: Promise<boolean>;
+      resolve: (drained: boolean) => void;
+      timer: ReturnType<typeof setTimeout>;
+    } | null;
     killTimer: ReturnType<typeof setTimeout> | null;
   }
 
+  const SYSTEM_SPEECH_STOP_TIMEOUT_MS = 2_200;
+  // Local Qwen3-ASR trailing segment drain / CPU ONNX finalize safety timeout.
+  const QWEN_LOCAL_FINALIZE_TIMEOUT_MS = 45_000;
+  // Bounded wait for an aborted resident worker to emit its terminating `end` before isolating it cleanly.
+  const ABORT_END_DRAIN_TIMEOUT_MS = 250;
   const DEFAULT_REMOTE_SESSION_IDLE_TIMEOUT_MS = 30_000;
   const remoteSessionIdleTimeoutMs =
     typeof deps.remoteSessionIdleTimeoutMs === 'number'
@@ -405,12 +472,14 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   let mlxWorker: ResidentMlxWorker | null = null;
   let activeWorkerUtterance: ActiveWorkerUtterance | null = null;
   let startRequestSeq = 0;
-  let pendingStartRequest: {
+  interface PendingStartRequest {
     seq: number;
     source?: 'in-app' | 'global';
     finalizeOnly: boolean;
     aborted: boolean;
-  } | null = null;
+    wakeOnCancel?: () => void;
+  }
+  let pendingStartRequest: PendingStartRequest | null = null;
   let activeRemoteSession: { sessionId: string; utt: ActiveWorkerUtterance } | null = null;
   let remoteStopTimer: ReturnType<typeof setTimeout> | null = null;
   let remoteIdleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -458,7 +527,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     !controllerDisposed && !serveUnsupported && (deps.useResidentMlxWorker ?? (deps.spawnHelper === undefined));
 
   const modelStore = new PcAppSpeechModelStore(deps.userDataDir);
-  const loadedModel = modelStore.load(isWin32 ? 'qwen3-0.6b' : 'system');
+  const loadedModel = modelStore.load(isOnnxPlatform ? 'qwen3-0.6b' : 'system');
   let selectedModel: PcAppSpeechModelChoice = loadedModel;
   let pendingStartupModel: Exclude<PcAppSpeechModelChoice, 'system'> | null =
     loadedModel !== 'system' ? loadedModel : null;
@@ -546,6 +615,24 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     return candidates.find((p) => existsSync(p)) ?? null;
   };
 
+  const resolveLinuxSpeechHelperPath = (): string | null => {
+    if (!isLinux) return null;
+    if (deps.linuxSpeechHelperPath) return deps.linuxSpeechHelperPath;
+    if (deps.speechHelperPath && !deps.speechHelperPath.toLowerCase().endsWith('.exe')) {
+      return deps.speechHelperPath;
+    }
+    if (deps.resourcesPath) {
+      const packaged = join(deps.resourcesPath, 'imcodes-speech-linux');
+      if (existsSync(packaged)) return packaged;
+    }
+    const moduleDir = dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      resolve(moduleDir, '../../native/linux/build/imcodes-speech-linux'),
+      resolve(moduleDir, '../native/linux/build/imcodes-speech-linux'),
+    ];
+    return candidates.find((p) => existsSync(p)) ?? null;
+  };
+
   const resolveMlxHelperPath = (): string | null => {
     if (deps.platform !== 'darwin') return null;
     if ((deps.arch ?? process.arch) !== 'arm64') return null;
@@ -565,10 +652,22 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   };
 
   const resolveLocalBackendHelperPath = (): string | null =>
-    isWin32 ? resolveWinSpeechHelperPath() : resolveMlxHelperPath();
+    isWin32 ? resolveWinSpeechHelperPath() : isLinux ? resolveLinuxSpeechHelperPath() : resolveMlxHelperPath();
+
+  const buildOnnxLaunchProviderArgs = (): string[] => {
+    if (!isOnnxPlatform) return [];
+    if (cachedWinProvider === 'cpu' || requestedProviderPolicy === 'cpu') {
+      return ['--provider', 'cpu'];
+    }
+    const providerArgs = ['--provider', cachedWinProvider];
+    if (cachedWinAdapterIndex !== null) {
+      providerArgs.push('--device-id', String(cachedWinAdapterIndex));
+    }
+    return providerArgs;
+  };
 
   const isLocalAsrSupportedSync = (): boolean =>
-    isWin32 ? (cachedWinOnnxSupport ?? false) : (cachedMlxSupport ?? false);
+    isOnnxPlatform ? (cachedWinOnnxSupport ?? false) : (cachedMlxSupport ?? false);
 
   const variantManifestTotal = (variant: PcAppSpeechVariant): number =>
     downloader.getManifest(variant).files.reduce((sum, f) => sum + f.expectedSize, 0);
@@ -585,7 +684,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   const getVariantStatusSync = (variant: PcAppSpeechVariant) => {
     const totalBytes = variantMeta[variant].totalBytes || variantManifestTotal(variant);
     const modelDir = downloader.getModelDirectory(variant);
-    const cachedSupport = isWin32 ? cachedWinOnnxSupport : cachedMlxSupport;
+    const cachedSupport = isOnnxPlatform ? cachedWinOnnxSupport : cachedMlxSupport;
     if (cachedSupport === false) {
       return {
         state: 'unsupported' as const,
@@ -634,7 +733,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   };
 
   const getEffectiveSelectedModel = (): PcAppSpeechModelChoice => {
-    const cachedSupport = isWin32 ? cachedWinOnnxSupport : cachedMlxSupport;
+    const cachedSupport = isOnnxPlatform ? cachedWinOnnxSupport : cachedMlxSupport;
     if (cachedSupport === false) return 'system';
     const variant = choiceToSpeechVariant(selectedModel);
     if (!variant) return 'system';
@@ -653,16 +752,20 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     const downloadingModel = downloadingVariant ? variantToChoice(downloadingVariant) : null;
     const effectiveSelected = getEffectiveSelectedModel();
     const activeBackend: PcAppSpeechModelChoice = localAsrSupported ? effectiveSelected : 'system';
-    const winMeta = isWin32
+    const winMeta = isOnnxPlatform
       ? {
           localAsrSupported,
           executionProvider: activeBackend === 'system' ? ('system' as const) : cachedWinProvider,
           gpuName: cachedWinGpuName,
           vramMb: cachedWinVramMb,
-          lowVramWarning:
-            selectedModel === 'qwen3-1.7b' &&
-            cachedWinVramMb !== null &&
-            cachedWinVramMb < WIN32_GPU_MIN_VRAM_MB,
+          ...(isWin32
+            ? {
+                lowVramWarning:
+                  selectedModel === 'qwen3-1.7b' &&
+                  cachedWinVramMb !== null &&
+                  cachedWinVramMb < WIN32_GPU_MIN_VRAM_MB,
+              }
+            : {}),
         }
       : {
           localAsrSupported,
@@ -686,7 +789,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       };
     }
 
-    const cachedSupport = isWin32 ? cachedWinOnnxSupport : cachedMlxSupport;
+    const cachedSupport = isOnnxPlatform ? cachedWinOnnxSupport : cachedMlxSupport;
     if (cachedSupport === false && (selectedModel !== 'system' || lastStatusVariant !== null)) {
       const refVariant = choiceToSpeechVariant(selectedModel) ?? lastStatusVariant ?? '0.6b';
       const refStatus = refVariant === '0.6b' ? status06 : status17;
@@ -819,14 +922,14 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   }
 
   const checkMlxSupported = async (): Promise<boolean> => {
-    if (isWin32) {
+    if (isOnnxPlatform) {
       if (localBackendPermanentlyUnavailable || cachedWinOnnxSupport === false) {
         cachedWinOnnxSupport = false;
         return false;
       }
       if (cachedWinOnnxSupport !== null) return cachedWinOnnxSupport;
-      const winBin = resolveWinSpeechHelperPath();
-      if (!winBin) {
+      const onnxBin = resolveLocalBackendHelperPath();
+      if (!onnxBin) {
         cachedWinOnnxSupport = false;
         cachedWinGpuName = null;
         cachedWinVramMb = null;
@@ -835,8 +938,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
       try {
         const raw = deps.runHelperSync
-          ? deps.runHelperSync(winBin, ['probe'])
-          : await (deps.runHelperAsync ?? defaultRunHelperAsync)(winBin, ['probe']);
+          ? deps.runHelperSync(onnxBin, ['probe'])
+          : await (deps.runHelperAsync ?? defaultRunHelperAsync)(onnxBin, ['probe']);
         if (localBackendPermanentlyUnavailable || cachedWinOnnxSupport === false) {
           cachedWinOnnxSupport = false;
           return false;
@@ -845,23 +948,39 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           ok?: unknown;
           gpuName?: unknown;
           vramMb?: unknown;
+          adapterIndex?: unknown;
           provider?: unknown;
+          cudaEligible?: unknown;
           localAsrSupported?: unknown;
         };
         const vram = typeof parsed.vramMb === 'number' && Number.isFinite(parsed.vramMb)
           ? Math.max(0, Math.round(parsed.vramMb))
           : 0;
         const probeGpuName = typeof parsed.gpuName === 'string' && parsed.gpuName.trim() ? parsed.gpuName.trim() : null;
-        let probeProvider: 'cpu' | 'directml';
-        // Enforce benchmark policy: DirectML ONLY when dedicated VRAM >= 4096 MB; < 4 GB uses CPU.
-        if (deps.winProvider === 'cpu') {
-          probeProvider = 'cpu';
-        } else if (deps.winProvider === 'directml') {
-          probeProvider = vram >= WIN32_GPU_MIN_VRAM_MB ? 'directml' : 'cpu';
+        const probeAdapterIndex =
+          typeof parsed.adapterIndex === 'number' && Number.isInteger(parsed.adapterIndex) && parsed.adapterIndex >= 0
+            ? parsed.adapterIndex
+            : null;
+        let probeProvider: 'cpu' | 'directml' | 'cuda';
+        if (isLinux) {
+          if (deps.linuxProvider === 'cpu') {
+            probeProvider = 'cpu';
+          } else {
+            probeProvider = parsed.provider === 'cuda' || (deps.linuxProvider === 'cuda' && parsed.cudaEligible === true)
+              ? 'cuda'
+              : 'cpu';
+          }
         } else {
-          probeProvider = vram >= WIN32_GPU_MIN_VRAM_MB && parsed.provider === 'directml'
-            ? 'directml'
-            : 'cpu';
+          // Enforce benchmark policy: DirectML ONLY when dedicated VRAM >= 4096 MB; < 4 GB uses CPU.
+          if (deps.winProvider === 'cpu') {
+            probeProvider = 'cpu';
+          } else if (deps.winProvider === 'directml') {
+            probeProvider = vram >= WIN32_GPU_MIN_VRAM_MB ? 'directml' : 'cpu';
+          } else {
+            probeProvider = vram >= WIN32_GPU_MIN_VRAM_MB && parsed.provider === 'directml'
+              ? 'directml'
+              : 'cpu';
+          }
         }
         if (localBackendPermanentlyUnavailable || cachedWinOnnxSupport === false) {
           cachedWinOnnxSupport = false;
@@ -870,12 +989,14 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         cachedWinGpuName = probeGpuName;
         cachedWinVramMb = vram;
         cachedWinProvider = probeProvider;
+        cachedWinAdapterIndex = probeProvider === 'cpu' ? null : probeAdapterIndex;
         cachedWinOnnxSupport = parsed.ok === true && parsed.localAsrSupported === true;
       } catch {
         if (!localBackendPermanentlyUnavailable && cachedWinOnnxSupport !== false) {
           cachedWinGpuName = null;
           cachedWinVramMb = 0;
           cachedWinProvider = 'cpu';
+          cachedWinAdapterIndex = null;
         }
         cachedWinOnnxSupport = false;
       }
@@ -1006,6 +1127,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     if (isWin32) {
       return resolveWinSpeechHelperPath();
     }
+    if (isLinux) {
+      return resolveLinuxSpeechHelperPath();
+    }
     if (!isDarwin) return null;
     if (deps.speechHelperPath) return deps.speechHelperPath;
     if (deps.resourcesPath) {
@@ -1050,9 +1174,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   };
 
   const getPermissions = async (): Promise<PcAppVoicePermissions> => {
-    if (isWin32) {
-      const winBin = resolveWinSpeechHelperPath();
-      if (!winBin) {
+    if (isOnnxPlatform) {
+      const onnxBin = resolveLocalBackendHelperPath();
+      if (!onnxBin) {
         return {
           mic: 'unknown',
           speech: 'unavailable',
@@ -1202,9 +1326,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }
     const variant = choiceToSpeechVariant(selectedModel);
     const modelLabel = formatRemoteVoiceModelLabel(selectedModel);
-    const backendSupported = isWin32 ? cachedWinOnnxSupport === true : cachedMlxSupport === true;
+    const backendSupported = isOnnxPlatform ? cachedWinOnnxSupport === true : cachedMlxSupport === true;
     const ready = Boolean(
-      (isDarwin || isWin32)
+      (isDarwin || isOnnxPlatform)
       && variant
       && modelLabel
       && backendSupported
@@ -1321,7 +1445,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
 
   const markBackendUnavailable = (reasonCode: string): void => {
     serveUnsupported = true;
-    if (reasonCode === 'sherpa_onnx_unavailable' && isWin32) {
+    if ((reasonCode === 'onnxruntime_unavailable' || reasonCode === 'sherpa_onnx_unavailable') && isOnnxPlatform) {
       localBackendPermanentlyUnavailable = true;
       cachedWinOnnxSupport = false;
     }
@@ -1358,6 +1482,14 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     deps.sendToRenderer(PC_APP_VOICE_CHANNELS.event, payload);
   };
 
+  const resolveAbortedEndWait = (worker: ResidentMlxWorker, drained: boolean): void => {
+    const wait = worker.abortedEndWait;
+    if (!wait) return;
+    worker.abortedEndWait = null;
+    clearTimeout(wait.timer);
+    wait.resolve(drained);
+  };
+
   const shutdownMlxWorker = (target?: ResidentMlxWorker | null): void => {
     const worker = target ?? mlxWorker;
     if (!worker) return;
@@ -1367,6 +1499,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     if (workerSpawnInFlight && !target) {
       workerSpawnInFlight = null;
     }
+    worker.awaitingAbortedEnd = false;
+    resolveAbortedEndWait(worker, false);
     if (worker.state === 'stopping') return;
     worker.state = 'stopping';
 
@@ -1447,9 +1581,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
 
       const modelDir = downloader.getModelDirectory(variant);
-      const args = isWin32
-        ? ['serve', '--model-dir', modelDir, '--variant', variant, '--provider', cachedWinProvider]
-        : ['serve', '--model-dir', modelDir, '--variant', variant];
+      const args = ['serve', '--model-dir', modelDir, '--variant', variant, ...buildOnnxLaunchProviderArgs()];
       appendVoiceLog(`mlx serve spawn variant=${variant} bin=${mlxBin} args=${JSON.stringify(args)}`);
       const proc = (deps.spawnHelper ?? ((p, a) => spawn(p, a, { stdio: ['pipe', 'pipe', 'pipe'] })))(mlxBin, args);
       const worker: ResidentMlxWorker = {
@@ -1460,6 +1592,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         stdoutBuffer: '',
         stderrBuffer: '',
         utterance: null,
+        abortedEndWait: null,
         killTimer: null,
       };
       mlxWorker = worker;
@@ -1510,6 +1643,18 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             if (worker.state !== 'stopping') {
               worker.state = 'ready';
             }
+            const readyProvider = (parsed as { provider?: unknown }).provider;
+            if (
+              isOnnxPlatform
+              && (readyProvider === 'cpu' || readyProvider === 'directml' || readyProvider === 'cuda')
+              && readyProvider !== cachedWinProvider
+            ) {
+              cachedWinProvider = readyProvider;
+              if (readyProvider === 'cpu') {
+                cachedWinAdapterIndex = null;
+              }
+              notifyStatusChanged(true);
+            }
             if (worker.utterance && activeRemoteSession?.utt === worker.utterance) {
               refreshRemoteIdleTimer(worker.utterance);
             }
@@ -1518,9 +1663,30 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             continue;
           }
 
+          if (worker.awaitingAbortedEnd) {
+            if (parsed.type === 'end') {
+              worker.awaitingAbortedEnd = false;
+              resolveAbortedEndWait(worker, true);
+              continue;
+            }
+            if (parsed.type === 'error') {
+              if (
+                (parsed.code === 'unknown_command' && worker.state !== 'ready')
+                || parsed.code === 'onnxruntime_unavailable'
+                || parsed.code === 'sherpa_onnx_unavailable'
+              ) {
+                markBackendUnavailable(parsed.code);
+              }
+              appendVoiceLog(`mlx serve aborted background error code=${parsed.code} message=${parsed.message ?? '-'}`);
+            }
+            // Drop every queued pre-abort utterance frame (partial, result, level, start) until `end` confirms boundary.
+            continue;
+          }
+
           if (parsed.type === 'error') {
             if (
               (parsed.code === 'unknown_command' && worker.state !== 'ready')
+              || parsed.code === 'onnxruntime_unavailable'
               || parsed.code === 'sherpa_onnx_unavailable'
             ) {
               markBackendUnavailable(parsed.code);
@@ -1568,6 +1734,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         }
         const wasStopping = worker.state === 'stopping';
         worker.state = 'stopping';
+        worker.awaitingAbortedEnd = false;
+        resolveAbortedEndWait(worker, false);
         const utt = worker.utterance;
         if (utt) {
           worker.utterance = null;
@@ -1598,6 +1766,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         }
         const wasStopping = worker.state === 'stopping';
         worker.state = 'stopping';
+        worker.awaitingAbortedEnd = false;
+        resolveAbortedEndWait(worker, false);
         const utt = worker.utterance;
         if (utt) {
           worker.utterance = null;
@@ -1643,6 +1813,89 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }
   };
 
+  const isolateWorker = (worker: ResidentMlxWorker): void => {
+    worker.awaitingAbortedEnd = false;
+    resolveAbortedEndWait(worker, false);
+    shutdownMlxWorker(worker);
+    if (isOnnxPlatform) {
+      try {
+        worker.proc.kill('SIGTERM');
+      } catch { /* ignore */ }
+    }
+  };
+
+  const isResidentWorkerUsable = (candidate: ResidentMlxWorker | null): candidate is ResidentMlxWorker =>
+    Boolean(candidate && candidate === mlxWorker && candidate.state !== 'stopping' && !serveUnsupported);
+
+  const detachAndAbortWorker = (
+    worker: ResidentMlxWorker | null,
+    utt: ActiveWorkerUtterance,
+    options?: { shutdownIfNotReady?: boolean; writeAbort?: boolean },
+  ): void => {
+    if (!worker) return;
+    worker.utterance = null;
+    if (utt.stopRequested || (options?.shutdownIfNotReady && (worker.state === 'starting' || worker.state === 'loading'))) {
+      // Isolate & shut down any worker whose in-flight final decode is aborted or timed out
+      // (both macOS MLX and Windows Sherpa) so delayed result/end frames never hit a new utterance.
+      isolateWorker(worker);
+      return;
+    }
+    if (options?.writeAbort !== false) {
+      worker.awaitingAbortedEnd = true;
+      if (!worker.abortedEndWait) {
+        let resolveWait!: (drained: boolean) => void;
+        const promise = new Promise<boolean>((resolve) => {
+          resolveWait = resolve;
+        });
+        const timer = setTimeout(() => {
+          isolateWorker(worker);
+        }, ABORT_END_DRAIN_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') {
+          timer.unref();
+        }
+        worker.abortedEndWait = { promise, resolve: resolveWait, timer };
+      }
+      try {
+        worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'abort' })}\n`);
+      } catch {
+        isolateWorker(worker);
+      }
+    }
+  };
+
+  const waitForCleanResidentWorker = async (
+    initialWorker: ResidentMlxWorker | null,
+    variant: PcAppSpeechVariant,
+    isCancelled: () => boolean,
+    registerCancelWakeup?: (wake: () => void) => void,
+  ): Promise<ResidentMlxWorker | null> => {
+    let worker = initialWorker;
+    if (!worker || serveUnsupported) return null;
+    if (worker.awaitingAbortedEnd && worker.abortedEndWait) {
+      const drained = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolve(ok);
+        };
+        registerCancelWakeup?.(() => finish(false));
+        void worker!.abortedEndWait!.promise.then(finish);
+      });
+      if (isCancelled()) return null;
+      if (!drained || worker.awaitingAbortedEnd || !isResidentWorkerUsable(worker)) {
+        isolateWorker(worker);
+        worker = await ensureResidentMlxWorker(variant, { skipVerify: true });
+        if (isCancelled()) return null;
+      }
+    } else if (worker.awaitingAbortedEnd || !isResidentWorkerUsable(worker)) {
+      isolateWorker(worker);
+      worker = await ensureResidentMlxWorker(variant, { skipVerify: true });
+      if (isCancelled()) return null;
+    }
+    return isResidentWorkerUsable(worker) ? worker : null;
+  };
+
   const cleanupRemoteSession = (
     utt: ActiveWorkerUtterance,
     options: {
@@ -1662,18 +1915,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       activeWorkerUtterance = null;
     }
     const worker = mlxWorker && mlxWorker.utterance === utt ? mlxWorker : null;
-    if (worker) {
-      worker.utterance = null;
-      if (options.shutdownIfNotReady && (worker.state === 'starting' || worker.state === 'loading')) {
-        shutdownMlxWorker(worker);
-      } else if (options.sendWorkerAbort) {
-        try {
-          worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'abort' })}\n`);
-        } catch {
-          shutdownMlxWorker(worker);
-        }
-      }
-    }
+    detachAndAbortWorker(worker, utt, {
+      shutdownIfNotReady: options.shutdownIfNotReady,
+      writeAbort: options.sendWorkerAbort,
+    });
     resolveUtteranceWaiters(utt);
     emitRemoteProviderInfoChanged();
     if (options.errorCode && sessionId) {
@@ -1738,6 +1983,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       && (options?.abort || !pendingStartRequest.finalizeOnly)
     ) {
       pendingStartRequest.aborted = true;
+      pendingStartRequest.wakeOnCancel?.();
+      pendingStartRequest.wakeOnCancel = undefined;
       if (pendingStartRequest.source !== 'global') {
         notifyVoiceEvent({ type: 'end' });
       }
@@ -1755,16 +2002,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       const worker = mlxWorker && mlxWorker.utterance === utt ? mlxWorker : null;
       if (options?.abort) {
         activeWorkerUtterance = null;
-        if (worker) {
-          worker.utterance = null;
-          try {
-            worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'abort' })}\n`);
-          } catch {
-            shutdownMlxWorker(worker);
-          }
-        }
+        detachAndAbortWorker(worker, utt);
         resolveUtteranceWaiters(utt);
-        notifyVoiceEvent({ type: 'end' });
+        emitWorkerUtteranceEvent(utt, { type: 'end' });
         return;
       }
 
@@ -1772,10 +2012,11 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         activeWorkerUtterance = null;
         if (worker) worker.utterance = null;
         resolveUtteranceWaiters(utt);
-        notifyVoiceEvent({ type: 'end' });
+        emitWorkerUtteranceEvent(utt, { type: 'end' });
         return;
       }
 
+      utt.stopRequested = true;
       try {
         worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
       } catch {
@@ -1803,17 +2044,12 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             activeWorkerUtterance = null;
           }
           if (worker.utterance === utt) {
-            worker.utterance = null;
-            try {
-              worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'abort' })}\n`);
-            } catch {
-              shutdownMlxWorker(worker);
-            }
+            detachAndAbortWorker(worker, utt);
           }
-          notifyVoiceEvent({ type: 'end' });
+          emitWorkerUtteranceEvent(utt, { type: 'end' });
           resolveUtteranceWaiters(utt);
           done();
-        }, 12_000);
+        }, QWEN_LOCAL_FINALIZE_TIMEOUT_MS);
       });
       return;
     }
@@ -1841,7 +2077,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     } catch {
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
     }
-    const stopTimeoutMs = isMlxChild ? 12_000 : 2_200;
+    const stopTimeoutMs = isMlxChild ? QWEN_LOCAL_FINALIZE_TIMEOUT_MS : SYSTEM_SPEECH_STOP_TIMEOUT_MS;
     await new Promise<void>((resolveStop) => {
       let settled = false;
       const done = () => {
@@ -1870,11 +2106,12 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     locale?: string;
     initialPcmBase64?: string;
     finalizeOnly?: boolean;
+    hotwords?: string[];
     source?: 'in-app' | 'global';
     onEvent?: (event: PcAppVoiceEvent) => void;
   }): Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }> => {
     const isGlobalSource = options?.source === 'global';
-    if (!isDarwin && !isWin32) {
+    if (!isDarwin && !isOnnxPlatform) {
       return { ok: false, error: 'unsupported_platform' };
     }
     const finalizeOnly = options?.finalizeOnly === true;
@@ -1890,7 +2127,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       return { ok: false, error: 'empty_pcm' };
     }
     let perms: PcAppVoicePermissions | null = null;
-    const myStartReq = {
+    const myStartReq: PendingStartRequest = {
       seq: ++startRequestSeq,
       source: options?.source,
       finalizeOnly,
@@ -1898,6 +2135,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     };
     if (pendingStartRequest && (!options?.source || (pendingStartRequest.source ?? 'in-app') === options.source)) {
       pendingStartRequest.aborted = true;
+      pendingStartRequest.wakeOnCancel?.();
+      pendingStartRequest.wakeOnCancel = undefined;
     }
     pendingStartRequest = myStartReq;
     const isCancelledBeforeDispatch = (): boolean =>
@@ -1916,7 +2155,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
       if (perms.mic !== 'granted') {
         clearPendingStartIfCurrent();
-        if (isWin32) {
+        if (isOnnxPlatform) {
           return { ok: false, error: 'speech_helper_unavailable' };
         }
         appendVoiceLog(`startListening denied target=mic selectedModel=${selectedModel} device=${selectedInputDevice}`);
@@ -1950,17 +2189,28 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             notifyVoiceEvent({ type: 'loading', variant });
           }
         }
-        const worker = await ensureResidentMlxWorker(variant, { skipVerify: alreadyReady });
+        let worker = await ensureResidentMlxWorker(variant, { skipVerify: alreadyReady });
         if (isCancelledBeforeDispatch()) {
           clearPendingStartIfCurrent();
           return { ok: false, error: 'cancelled' };
         }
         if (worker && worker.state !== 'stopping' && !serveUnsupported) {
           await stopListening({ abort: true, exceptStartSeq: myStartReq.seq });
+          worker = await waitForCleanResidentWorker(
+            worker,
+            variant,
+            isCancelledBeforeDispatch,
+            (wake) => {
+              myStartReq.wakeOnCancel = wake;
+            },
+          );
+          myStartReq.wakeOnCancel = undefined;
           if (isCancelledBeforeDispatch()) {
             clearPendingStartIfCurrent();
             return { ok: false, error: 'cancelled' };
           }
+        }
+        if (worker && worker.state !== 'stopping' && !serveUnsupported) {
           if (worker.state !== 'ready') {
             if (isGlobalSource) {
               options?.onEvent?.({ type: 'loading', variant });
@@ -1979,12 +2229,17 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           activeWorkerUtterance = utterance;
           clearPendingStartIfCurrent();
           try {
+            const hotwordsTerms = normalizePcAppVoiceHotwordsTerms(options?.hotwords);
             if (finalizeOnly) {
-              const startPcmCmd: { cmd: 'start_pcm'; locale?: string } = { cmd: 'start_pcm' };
+              const startPcmCmd: { cmd: 'start_pcm'; locale?: string; hotwords?: string[] } = { cmd: 'start_pcm' };
               if (typeof options?.locale === 'string' && options.locale.trim()) {
                 startPcmCmd.locale = options.locale.trim();
               }
+              if (hotwordsTerms) {
+                startPcmCmd.hotwords = hotwordsTerms;
+              }
               appendVoiceLog(`mlx serve finalizeOnly variant=${variant} chunks=${prefillChunks.length}`);
+              utterance.stopRequested = true;
               worker.proc.stdin?.write(`${JSON.stringify(startPcmCmd)}\n`);
               for (const chunk of prefillChunks) {
                 worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'pcm', data: chunk })}\n`);
@@ -1992,9 +2247,12 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
               worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
               return { ok: true };
             }
-            const startCmd: { cmd: 'start'; locale?: string; device?: string } = { cmd: 'start' };
+            const startCmd: { cmd: 'start'; locale?: string; device?: string; hotwords?: string[] } = { cmd: 'start' };
             if (typeof options?.locale === 'string' && options.locale.trim()) {
               startCmd.locale = options.locale.trim();
+            }
+            if (hotwordsTerms) {
+              startCmd.hotwords = hotwordsTerms;
             }
             if (selectedInputDevice !== 'auto') {
               startCmd.device = selectedInputDevice;
@@ -2038,11 +2296,20 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       if (mlxBin && verified) {
         bin = mlxBin;
         isMlxHelper = true;
-        args = isWin32
-          ? ['listen', '--model-dir', downloader.getModelDirectory(variant), '--variant', variant, '--provider', cachedWinProvider]
-          : ['listen', '--model-dir', downloader.getModelDirectory(variant), '--variant', variant];
+        args = ['listen', '--model-dir', downloader.getModelDirectory(variant), '--variant', variant, ...buildOnnxLaunchProviderArgs()];
         if (typeof options?.locale === 'string' && options.locale.trim()) {
           args.push('--locale', options.locale.trim());
+        }
+        if (isOnnxPlatform) {
+          const hotwordsTerms = normalizePcAppVoiceHotwordsTerms(options?.hotwords);
+          const hotwordsArg = hotwordsTerms
+            ? (hotwordsTerms.some((t) => /[,\r\n]/.test(t))
+                ? JSON.stringify(hotwordsTerms)
+                : normalizePcAppVoiceHotwordsContext(hotwordsTerms))
+            : undefined;
+          if (hotwordsArg) {
+            args.push('--hotwords', hotwordsArg);
+          }
         }
         if (selectedInputDevice !== 'auto') {
           args.push('--device', selectedInputDevice);
@@ -2067,11 +2334,11 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }
 
     if (!bin) {
-      if (isWin32) {
+      if (isOnnxPlatform) {
         clearPendingStartIfCurrent();
         if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
         const errCode = variant ? 'speech_model_downloading' : 'speech_model_required';
-        appendVoiceLog(`startListening win32 unavailable reason=${errCode} selectedModel=${selectedModel}`);
+        appendVoiceLog(`startListening ${deps.platform} unavailable reason=${errCode} selectedModel=${selectedModel}`);
         return { ok: false, error: errCode };
       }
       if (!perms || perms.speech !== 'granted') {
@@ -2139,7 +2406,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         }
       } else if (payload.type === 'error') {
         appendVoiceLog(`helper error code=${payload.code} target=${payload.target ?? '-'} message=${payload.message ?? '-'}`);
-        if (payload.code === 'sherpa_onnx_unavailable') {
+        if (payload.code === 'onnxruntime_unavailable' || payload.code === 'sherpa_onnx_unavailable') {
           markBackendUnavailable(payload.code);
         }
       }
@@ -2226,11 +2493,11 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   const getSpeechModel = (): PcAppSpeechModelChoice => getEffectiveSelectedModel();
 
   const getSpeechModelStatus = async (): Promise<PcAppSpeechModelStatus> => {
-    const prevSupport = isWin32 ? cachedWinOnnxSupport : cachedMlxSupport;
+    const prevSupport = isOnnxPlatform ? cachedWinOnnxSupport : cachedMlxSupport;
     const prevProvider = cachedWinProvider;
     const prevVram = cachedWinVramMb;
     await checkMlxSupported();
-    const nextSupport = isWin32 ? cachedWinOnnxSupport : cachedMlxSupport;
+    const nextSupport = isOnnxPlatform ? cachedWinOnnxSupport : cachedMlxSupport;
     if (prevSupport !== nextSupport || prevProvider !== cachedWinProvider || prevVram !== cachedWinVramMb) {
       notifyStatusChanged(true);
     }
@@ -2311,7 +2578,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   };
 
   const getInputDevices = async (): Promise<PcAppInputDevice[]> => {
-    if (!isDarwin && !isWin32) {
+    if (!isDarwin && !isOnnxPlatform) {
       return [];
     }
     const bin = resolveSpeechHelperPath();
@@ -2362,6 +2629,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     const startRemoteSession = async (options: {
       sessionId: string;
       locale?: string;
+      hotwords?: string[];
     }): Promise<{ ok: boolean; error?: string }> => {
       const rawSessionId: unknown = options?.sessionId;
       if (!isValidRemoteVoiceId(rawSessionId)) {
@@ -2383,7 +2651,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         );
         return { ok: false, error: 'busy' };
       }
-      if (!isDarwin && !isWin32) {
+      if (!isDarwin && !isOnnxPlatform) {
         appendVoiceLog(`startRemoteSession rejected reason=not_ready detail=unsupported_platform sessionId=${sessionId}`);
         return { ok: false, error: 'not_ready' };
       }
@@ -2404,7 +2672,15 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         return { ok: false, error: 'not_ready' };
       }
       const alreadyReady = Boolean(mlxWorker && mlxWorker.variant === variant && mlxWorker.state === 'ready');
-      const worker = await ensureResidentMlxWorker(variant, { skipVerify: alreadyReady });
+      const initialWorker = await ensureResidentMlxWorker(variant, { skipVerify: alreadyReady });
+      const worker = await waitForCleanResidentWorker(
+        initialWorker,
+        variant,
+        () =>
+          controllerDisposed
+          || activeRemoteSession !== null
+          || Boolean(activeChild || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote')),
+      );
       const postWorkerLocalActive = Boolean(
         activeChild
         || (activeWorkerUtterance && activeWorkerUtterance.source !== 'remote'),
@@ -2470,9 +2746,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       activeWorkerUtterance = utt;
       activeRemoteSession = { sessionId, utt };
 
-      const startCmd: { cmd: 'start_pcm'; locale?: string } = { cmd: 'start_pcm' };
+      const startCmd: { cmd: 'start_pcm'; locale?: string; hotwords?: string[] } = { cmd: 'start_pcm' };
       if (typeof options.locale === 'string' && options.locale.trim()) {
         startCmd.locale = options.locale.trim();
+      }
+      const hotwordsTerms = normalizePcAppVoiceHotwordsTerms(options.hotwords);
+      if (hotwordsTerms) {
+        startCmd.hotwords = hotwordsTerms;
       }
       try {
         appendVoiceLog(`mlx serve start_pcm variant=${variant} sessionId=${sessionId}`);
@@ -2569,6 +2849,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         return { ok: true };
       }
 
+      utt.stopRequested = true;
       try {
         worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
       } catch {
@@ -2596,7 +2877,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             emitEnd: true,
           });
           done();
-        }, 12_000);
+        }, QWEN_LOCAL_FINALIZE_TIMEOUT_MS);
       });
       return { ok: true };
     };
@@ -2621,6 +2902,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         locale: typeof obj.locale === 'string' ? obj.locale : undefined,
         initialPcmBase64: typeof obj.initialPcmBase64 === 'string' ? obj.initialPcmBase64 : undefined,
         finalizeOnly: obj.finalizeOnly === true,
+        hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
       });
     });
     ipcMain.handle(PC_APP_VOICE_CHANNELS.stopListening, async (event, opts) => {
@@ -2635,6 +2917,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         locale: typeof obj.locale === 'string' ? obj.locale : undefined,
         initialPcmBase64: typeof obj.pcmBase64 === 'string' ? obj.pcmBase64 : undefined,
         finalizeOnly: true,
+        hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
       });
     });
     ipcMain.handle(PC_APP_VOICE_CHANNELS.getSpeechModel, async (event) => {
@@ -2673,6 +2956,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       return startRemoteSession({
         sessionId: typeof rec.sessionId === 'string' ? rec.sessionId : '',
         locale: typeof rec.locale === 'string' ? rec.locale : undefined,
+        hotwords: Array.isArray(rec.hotwords) ? rec.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
       });
     });
     ipcMain.handle(PC_APP_VOICE_CHANNELS.pushRemotePcm, async (event, opts) => {
@@ -2718,6 +3002,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
 
   return {
     isTrustedSender,
+    appendLog: appendVoiceLog,
     getSpeechHelperPath: resolveSpeechHelperPath,
     getPermissions,
     requestPermissions,

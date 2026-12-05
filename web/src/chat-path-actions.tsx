@@ -3,6 +3,7 @@ import { useState } from 'preact/hooks';
 import { isHtmlPreviewPath } from '@shared/html-preview.js';
 import {
   chatPathHasFileExtension,
+  findNonLocalReferenceRanges,
   isLikelyDomainPath,
   isLocalChatPath,
 } from '@shared/chat-local-path.js';
@@ -16,6 +17,7 @@ import {
   splitTextByRemoteDesktopCitations,
 } from '@shared/remote-desktop-reference.js';
 import { splitTextByHttpUrls } from './link-detection.js';
+import { formatCopyReference } from './util/dom-to-text.js';
 import {
   ChatLocalImagePreview,
   type ChatLocalImagePreviewLoader,
@@ -44,6 +46,7 @@ export interface ChatPathActionOptions {
   path: string;
   children?: ComponentChildren;
   content?: ComponentChildren;
+  copyLabel?: string;
   asCode?: boolean;
   code?: boolean;
   pathClass?: string;
@@ -77,7 +80,7 @@ const IMAGE_PREVIEW_EXTENSIONS = new Set([
   'webp',
 ]);
 
-export { chatPathHasFileExtension, isLikelyDomainPath, isLocalChatPath };
+export { chatPathHasFileExtension, findNonLocalReferenceRanges, isLikelyDomainPath, isLocalChatPath };
 
 export function isImagePreviewPath(path: string): boolean {
   const basename = path.split(/[/\\]/).pop() ?? '';
@@ -96,6 +99,7 @@ function ChatPathActions({
   path,
   children,
   content,
+  copyLabel,
   asCode = false,
   code,
   pathClass,
@@ -120,6 +124,8 @@ function ChatPathActions({
     htmlPreview: htmlPreviewLabel ?? '',
   };
   const nodeContent = children ?? content ?? (compactPathBadge ? chatPathBasename(path) : path);
+  const label = copyLabel ?? (typeof nodeContent === 'string' && !compactPathBadge ? nodeContent : undefined);
+  const copyText = badgePrefix ? `${badgePrefix}:(${path})` : formatCopyReference(path, label);
   const shouldRenderCode = asCode || code;
   const resolvedPathClass = pathClass ?? (shouldRenderCode ? 'chat-inline-code chat-path-link' : 'chat-path-link');
   const pathLabel = resolvedHandlers.onPathClick
@@ -139,7 +145,7 @@ function ChatPathActions({
 
   return (
     <>
-      <span class={actionsClass}>
+      <span class={actionsClass} data-copy-text={copyText}>
         {compactPathBadge && badgePrefix && (
           <span class="chat-path-badge-index">{badgePrefix}</span>
         )}
@@ -407,7 +413,7 @@ export function splitTextWithCloudDocsAndUrls(
           parts.push(
             <ChatLoopbackLink
               key={`u${urlBase}`}
-              href={urlChunk.value}
+              href={urlChunk.href ?? urlChunk.value}
               onOpenLocalWebPreview={options.onOpenLocalWebPreview}
               onUrlClick={options.onUrlClick}
             >

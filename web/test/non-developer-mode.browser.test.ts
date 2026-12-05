@@ -1,0 +1,533 @@
+/**
+ * @vitest-environment node
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const TEST_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;background:#0f172a;color:#e2e8f0;">
+  <div id="app" style="width:100vw;min-height:100vh;display:flex;flex-direction:column;"></div>
+  <div id="subwin-root"></div>
+</body>
+</html>`;
+
+function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chromium): string | null {
+  const bundled = chromiumPkg.executablePath();
+  if (existsSync(bundled)) return bundled;
+  if (process.platform === 'darwin') {
+    const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    if (existsSync(systemChrome)) return systemChrome;
+  }
+  return null;
+}
+
+describe('Non-Developer Mode layout & sub-session geometry in real Chromium', () => {
+  it('renders cleanly at 390px mobile and desktop sub-session window with zero overflow and zero control overlap', { timeout: 45000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium, devices } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const { build } = require('esbuild') as typeof import('esbuild');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const usageFooterPath = resolve(here, '../src/components/UsageFooter.tsx');
+    const sessionControlsPath = resolve(here, '../src/components/SessionControls.tsx');
+    const subSessionBarPath = resolve(here, '../src/components/SubSessionBar.tsx');
+    const subSessionWindowPath = resolve(here, '../src/components/SubSessionWindow.tsx');
+    const prefsPath = resolve(here, '../src/constants/prefs.ts');
+
+    const compiled = await build({
+      stdin: {
+        contents: `
+          import { render } from 'preact';
+          import { useState } from 'preact/hooks';
+          import { UsageFooter } from ${JSON.stringify(usageFooterPath)};
+          import { SessionControls } from ${JSON.stringify(sessionControlsPath)};
+          import { SubSessionBar } from ${JSON.stringify(subSessionBarPath)};
+          import { SubSessionWindow } from ${JSON.stringify(subSessionWindowPath)};
+          import { PREF_KEY_NON_DEVELOPER_MODE } from ${JSON.stringify(prefsPath)};
+
+          const prefMap = new Map();
+          window.__setNonDevPref = (val) => prefMap.set(PREF_KEY_NON_DEVELOPER_MODE, val);
+
+          window.fetch = async (url, init) => {
+            const path = String(url);
+            if (path.includes('/api/preferences')) {
+              const method = (init?.method || 'GET').toUpperCase();
+              const rawKey = decodeURIComponent(path.split('/api/preferences/')[1] || '');
+              const key = rawKey.split('?')[0];
+              if (method === 'PUT' || method === 'PATCH') {
+                const body = init?.body ? JSON.parse(String(init.body)) : {};
+                prefMap.set(key, body.value);
+                return new Response(JSON.stringify({ ok: true, value: body.value }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+              }
+              return new Response(JSON.stringify({ value: prefMap.has(key) ? prefMap.get(key) : null }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            if (path.includes('/supervision/auto-resolve')) {
+              const snap = {
+                mode: 'supervised_audit',
+                backend: 'claude-code-sdk',
+                model: 'sonnet',
+                timeoutMs: 30000,
+                promptVersion: 'supervision_decision_v1',
+                maxParseRetries: 2,
+                maxAutoContinueStreak: 3,
+                maxAutoContinueTotal: 10,
+                maxAuditLoops: 3,
+                taskRunPromptVersion: 'task_run_v1',
+                executionPools: {
+                  state: 'configured',
+                  primaryDevelopmentPool: {
+                    configs: [{
+                      capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:sonnet',
+                      agentType: 'claude-code-sdk',
+                      providerFamily: 'anthropic',
+                      runtimeType: 'transport',
+                      model: 'sonnet',
+                    }],
+                  },
+                  economyTaskPool: { configs: [] },
+                },
+              };
+              return new Response(JSON.stringify({
+                ok: true,
+                defaults: snap,
+                transportConfig: { supervision: snap },
+                autoConfigured: true,
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            if (path.includes('/supervision')) {
+              return new Response(JSON.stringify({ ok: true, transportConfig: { supervision: { mode: 'off' } } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            return new Response(JSON.stringify({ docs: [], machines: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          };
+
+          const fakeWs = {
+            connected: true,
+            sessionName: 'deck_app_brain',
+            send: () => {},
+            sendSessionCommand: () => {},
+            sendSessionCommandUrgent: () => {},
+            onMessage: () => () => {},
+            onDaemonCapabilitySnapshot: () => () => {},
+            getDaemonCapabilitySnapshot: () => ({ capabilities: [] }),
+            isDaemonCapabilityStale: () => false,
+            transportListModels: () => 'req-1',
+          };
+
+          const quickData = {
+            data: { history: [], sessionHistory: {}, commands: ['/review'], phrases: [] },
+            loaded: true,
+            recordHistory: () => {},
+            addCommand: () => {},
+            addPhrase: () => {},
+            removeCommand: () => {},
+            removePhrase: () => {},
+            removeHistory: () => {},
+            removeSessionHistory: () => {},
+            clearHistory: () => {},
+            clearSessionHistory: () => {},
+          };
+
+          const mainSession = {
+            name: 'deck_app_brain',
+            project: 'app',
+            role: 'brain',
+            agentType: 'claude-code-sdk',
+            runtimeType: 'transport',
+            state: 'idle',
+            projectDir: '/home/k/proj',
+            requestedModel: 'opus',
+            activeModel: 'opus',
+            transportConfig: null,
+          };
+
+          const subSession = {
+            id: 'sub-1',
+            sessionName: 'deck_sub_sub-1',
+            type: 'claude-code-sdk',
+            runtimeType: 'transport',
+            state: 'idle',
+            label: 'Helper Sub-Session',
+            cwd: '/home/k/proj',
+            parentSession: 'deck_app_brain',
+            requestedModel: 'sonnet',
+            activeModel: 'sonnet',
+          };
+
+          function MainHarness({ isMobile }) {
+            const [session, setSession] = useState(mainSession);
+            return (
+              <div class={isMobile ? 'layout layout-mobile' : 'layout'} style={{ width: '100%', height: '100vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                <main class="main" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                  <div style={{ flex: 1, minHeight: 0 }} />
+                  <SessionControls
+                    ws={fakeWs}
+                    connected={true}
+                    serverId="srv-1"
+                    activeSession={session}
+                    sessions={[session]}
+                    subSessions={[subSession]}
+                    quickData={quickData}
+                    onTransportConfigSaved={(transportConfig) => setSession((prev) => ({ ...prev, transportConfig }))}
+                  />
+                  <UsageFooter
+                    usage={{ inputTokens: 1200, cacheTokens: 300, contextWindow: 200000 }}
+                    sessionName={session.name}
+                    agentType={session.agentType}
+                    modelOverride="opus"
+                    showCost={true}
+                  />
+                  <SubSessionBar
+                    subSessions={[subSession]}
+                    openIds={new Set()}
+                    maximizedIds={new Set()}
+                    desktopLayoutCapable={!isMobile}
+                    collapsed={true}
+                    onOpen={() => {}}
+                    onFocus={() => {}}
+                    onClose={() => {}}
+                    onCloseAllOpen={() => {}}
+                    onRestoreQuickClosed={() => {}}
+                    onRestart={() => {}}
+                    onViewAutoDeliver={() => {}}
+                    onViewDiscussions={() => {}}
+                    onViewRepo={() => {}}
+                    openSpecAutoProjection={{
+                      runId: 'run-1',
+                      changeName: 'demo',
+                      phase: 'implementing',
+                      completedCount: 1,
+                      totalCount: 2,
+                      visibility: 'bar',
+                    }}
+                    onOpenSpecAutoStop={() => {}}
+                    discussions={[{
+                      id: 'disc-1',
+                      topic: 'Review',
+                      state: 'discussing',
+                      currentRound: 1,
+                      maxRounds: 2,
+                      completedHops: 0,
+                      totalHops: 2,
+                      activeAgent: 'codex',
+                      participants: [],
+                    }]}
+                    totalRunningDiscussions={1}
+                    onStopDiscussion={() => {}}
+                    ws={fakeWs}
+                    connected={true}
+                    onDiff={() => {}}
+                    onHistory={() => {}}
+                    serverId="srv-1"
+                    quickData={quickData}
+                    sessions={[session]}
+                    allSubSessions={[subSession]}
+                    daemonBadgeState="online"
+                  />
+                </main>
+              </div>
+            );
+          }
+
+          window.__mountMain = (isMobile) => {
+            render(<MainHarness isMobile={isMobile} />, document.getElementById('app'));
+          };
+
+          window.__mountSubWindow = (isMobile) => {
+            render(
+              <SubSessionWindow
+                sub={subSession}
+                ws={fakeWs}
+                connected={true}
+                active={true}
+                visible={true}
+                desktopLayoutCapable={!isMobile}
+                maximized={isMobile}
+                onViewModeChange={() => {}}
+                onDiff={() => {}}
+                onHistory={() => {}}
+                onMinimize={() => {}}
+                onClose={() => {}}
+                onRestart={() => {}}
+                onRename={() => {}}
+                sessions={[mainSession]}
+                subSessions={[subSession]}
+                serverId="srv-1"
+                quickData={quickData}
+                zIndex={6000}
+              />,
+              document.getElementById('subwin-root'),
+            );
+          };
+        `,
+        resolveDir: resolve(here, '..'),
+        loader: 'tsx',
+      },
+      bundle: true,
+      write: false,
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      platform: 'browser',
+      loader: { '.css': 'empty' },
+      plugins: [{
+        name: 'mock-i18n',
+        setup(b) {
+          b.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'react-i18next', namespace: 'mock-i18n' }));
+          b.onLoad({ filter: /.*/, namespace: 'mock-i18n' }, () => ({
+            contents: `
+              export const initReactI18next = { type: '3rdParty', init: () => {} };
+              export function useTranslation() {
+                return {
+                  t: (k, o) => {
+                    const map = {
+                      'non_dev_mode.toggle_label': 'Non-Dev',
+                      'non_dev_mode.supervision_on': 'Co-pilot: On',
+                      'non_dev_mode.supervision_off': 'Co-pilot: Off',
+                      'non_dev_mode.stop_active_automation': 'Stop',
+                    };
+                    if (map[k]) return map[k];
+                    return typeof o === 'string' ? o : (o?.defaultValue ?? k);
+                  },
+                  i18n: { language: 'en', resolvedLanguage: 'en', changeLanguage: async () => {} },
+                };
+              }
+            `,
+            loader: 'js',
+          }));
+        },
+      }],
+    });
+    const bundleCode = compiled.outputFiles[0].text;
+
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const withCssInHead = (html: string) => html.replace('</head>', () => `<style>${css}</style></head>`);
+
+      // SubSessionWindow uses the user agent to select its mobile layout.
+      const mobilePage = await browser.newPage({ ...devices['Pixel 7'], viewport: { width: 390, height: 844 } });
+      await mobilePage.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: withCssInHead(TEST_HTML) }));
+      await mobilePage.goto('https://imcodes.test/');
+      await mobilePage.addScriptTag({ content: bundleCode });
+
+      // Render main view at 390px and flip Non-Developer Mode ON via the real toggle
+      await mobilePage.evaluate(() => { window.__mountMain(true); });
+      const mobileToggle = mobilePage.getByTestId('nondev-mode-toggle');
+      const mobileIcon = mobileToggle.locator('svg');
+      const mobileToggleRect = await mobileToggle.boundingBox();
+      const wrenchRect = await mobilePage.locator('.session-usage-footer .shortcut-btn-tools').boundingBox();
+      expect(wrenchRect).toMatchObject({ width: 26 });
+      expect(mobileToggleRect).toMatchObject({ width: 26, height: wrenchRect?.height, y: wrenchRect?.y });
+      expect(await mobileIcon.boundingBox()).toMatchObject({ width: 13, height: 13 });
+      const developerIcon = await mobileIcon.innerHTML();
+      const screenshotPath = process.env.NONDEV_BUTTON_SCREENSHOT_PATH;
+      const developerScreenshot = screenshotPath ? await mobileToggle.screenshot() : null;
+      await mobileToggle.tap();
+      await mobilePage.waitForSelector('[data-testid="nondev-supervision-toggle"]');
+      await mobilePage.waitForSelector('[data-testid="nondev-active-openspec-stop"]');
+      await mobilePage.waitForSelector('[data-testid="nondev-active-discussion-stop"]');
+      await mobilePage.waitForSelector('[data-testid="session-model-trigger"]');
+      expect(await mobileToggle.getAttribute('aria-pressed')).toBe('true');
+      expect(await mobileToggle.boundingBox()).toMatchObject({ width: 26, height: mobileToggleRect?.height });
+      expect(await mobileIcon.boundingBox()).toMatchObject({ width: 13, height: 13 });
+      const ordinaryIcon = await mobileIcon.innerHTML();
+      expect(ordinaryIcon).not.toBe(developerIcon);
+      if (screenshotPath && developerScreenshot) {
+        const ordinaryScreenshot = await mobileToggle.screenshot();
+        const comparison = await browser.newPage({ viewport: { width: 206, height: 82 }, deviceScaleFactor: 2 });
+        await comparison.setContent(`<body style="margin:0;display:flex;justify-content:space-evenly;align-items:center;height:100vh;background:#0f172a;color:#e2e8f0;font:12px system-ui">
+          <figure style="margin:0;text-align:center"><img width="26" src="data:image/png;base64,${developerScreenshot.toString('base64')}" alt=""><figcaption>开发者模式</figcaption></figure>
+          <figure style="margin:0;text-align:center"><img width="26" src="data:image/png;base64,${ordinaryScreenshot.toString('base64')}" alt=""><figcaption>普通模式</figcaption></figure>
+        </body>`);
+        await comparison.screenshot({ path: screenshotPath });
+        await comparison.close();
+      }
+
+      const mobileGeometry = await mobilePage.evaluate(() => {
+        const vw = window.innerWidth;
+        const docOverflow = document.documentElement.scrollWidth > vw;
+        const checkContainerNoOverlap = (selector: string) => {
+          const root = document.querySelector(selector) as HTMLElement | null;
+          if (!root) return { found: false, overflow: false, outOfBounds: [] as string[], overlaps: [] as string[] };
+          const buttons = Array.from(root.querySelectorAll('button')).filter((el) => {
+            const style = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          });
+          const rects = buttons.map((el) => ({
+            id: el.getAttribute('data-testid') || el.className || el.textContent?.trim() || 'btn',
+            r: el.getBoundingClientRect(),
+          }));
+          const outOfBounds = rects
+            .filter(({ r }) => r.left < -1 || r.right > vw + 1)
+            .map(({ id, r }) => `${id}[${Math.round(r.left)}..${Math.round(r.right)}]`);
+          const overlaps: string[] = [];
+          for (let i = 0; i < rects.length; i++) {
+            for (let j = i + 1; j < rects.length; j++) {
+              const a = rects[i]!.r;
+              const b = rects[j]!.r;
+              const intersectX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+              const intersectY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+              if (intersectX > 1 && intersectY > 1) {
+                overlaps.push(`${rects[i]!.id}<->${rects[j]!.id}`);
+              }
+            }
+          }
+          return {
+            found: true,
+            overflow: root.scrollWidth > root.clientWidth + 1,
+            outOfBounds,
+            overlaps,
+            count: rects.length,
+          };
+        };
+
+        return {
+          vw,
+          docOverflow,
+          hasToolsBtn: Boolean(document.querySelector('.shortcut-btn-tools-wrapper')),
+          hasModelBtn: Boolean(document.querySelector('[data-testid="session-model-trigger"]')),
+          hasTeamBtn: Boolean(document.querySelector('[data-testid="p2p-compact-toggle"]')),
+          controls: checkContainerNoOverlap('.shortcuts-row'),
+          composerControls: checkContainerNoOverlap('.controls'),
+          footer: checkContainerNoOverlap('.session-usage-footer'),
+          subbar: checkContainerNoOverlap('.subcard-bar'),
+        };
+      });
+
+      expect(mobileGeometry.vw).toBe(390);
+      expect(mobileGeometry.docOverflow).toBe(false);
+      expect(mobileGeometry.hasToolsBtn).toBe(false);
+      expect(mobileGeometry.hasModelBtn).toBe(true);
+      expect(mobileGeometry.hasTeamBtn).toBe(false);
+      expect(mobileGeometry.controls.found).toBe(true);
+      expect(mobileGeometry.controls.outOfBounds).toEqual([]);
+      expect(mobileGeometry.controls.overlaps).toEqual([]);
+      expect(mobileGeometry.composerControls.found).toBe(true);
+      expect(mobileGeometry.composerControls.outOfBounds).toEqual([]);
+      expect(mobileGeometry.composerControls.overlaps).toEqual([]);
+      expect(mobileGeometry.footer.found).toBe(true);
+      expect(mobileGeometry.footer.outOfBounds).toEqual([]);
+      expect(mobileGeometry.footer.overlaps).toEqual([]);
+      expect(mobileGeometry.subbar.found).toBe(true);
+      expect(mobileGeometry.subbar.outOfBounds).toEqual([]);
+      expect(mobileGeometry.subbar.overlaps).toEqual([]);
+
+      const mobileModelTrigger = mobilePage.getByTestId('session-model-trigger');
+      await mobileModelTrigger.tap();
+      await mobilePage.waitForSelector('.menu-dropdown [title="sonnet"]');
+      await mobileModelTrigger.tap();
+      await mobilePage.waitForSelector('.menu-dropdown [title="sonnet"]', { state: 'hidden' });
+
+      // Mount mobile SubSessionWindow at 390px with Non-Developer Mode enabled
+      await mobilePage.evaluate(() => {
+        document.getElementById('app')!.innerHTML = '';
+        window.__mountSubWindow(true);
+      });
+      await mobilePage.waitForSelector('[data-testid="nondev-mode-toggle"]');
+      await mobilePage.waitForSelector('.subsession-window [data-testid="session-model-trigger"]');
+
+      const subWinMobile = await mobilePage.evaluate(() => {
+        const vw = window.innerWidth;
+        const win = document.querySelector('.subsession-window') as HTMLElement | null;
+        if (!win) return { found: false, docOverflow: false, winOverflow: false, windowWidth: 0, outOfBounds: [] as string[], overlaps: [] as string[], hasTools: true, hasModel: true };
+        const shortcutRow = win.querySelector('.shortcuts-row') as HTMLElement | null;
+        const btns = shortcutRow
+          ? Array.from(shortcutRow.querySelectorAll('button')).filter((el) => {
+              const r = el.getBoundingClientRect();
+              return getComputedStyle(el).display !== 'none' && r.width > 0 && r.height > 0;
+            })
+          : [];
+        const rects = btns.map((el) => ({
+          id: el.getAttribute('data-testid') || el.className,
+          r: el.getBoundingClientRect(),
+        }));
+        const outOfBounds = rects
+          .filter(({ r }) => r.left < -1 || r.right > vw + 1)
+          .map(({ id, r }) => `${id}[${Math.round(r.left)}..${Math.round(r.right)}]`);
+        const overlaps: string[] = [];
+        for (let i = 0; i < rects.length; i++) {
+          for (let j = i + 1; j < rects.length; j++) {
+            const a = rects[i]!.r;
+            const b = rects[j]!.r;
+            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
+              && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+              overlaps.push(`${rects[i]!.id}<->${rects[j]!.id}`);
+            }
+          }
+        }
+        return {
+          found: true,
+          docOverflow: document.documentElement.scrollWidth > vw,
+          winOverflow: win.scrollWidth > win.clientWidth + 1,
+          windowWidth: win.getBoundingClientRect().width,
+          outOfBounds,
+          overlaps,
+          hasTools: Boolean(win.querySelector('.shortcut-btn-tools-wrapper')),
+          hasModel: Boolean(win.querySelector('[data-testid="session-model-trigger"]')),
+        };
+      });
+
+      expect(subWinMobile.found).toBe(true);
+      expect(subWinMobile.docOverflow).toBe(false);
+      expect(subWinMobile.winOverflow).toBe(false);
+      expect(subWinMobile.windowWidth).toBe(390);
+      expect(subWinMobile.outOfBounds).toEqual([]);
+      expect(subWinMobile.overlaps).toEqual([]);
+      expect(subWinMobile.hasTools).toBe(false);
+      expect(subWinMobile.hasModel).toBe(true);
+
+      // Desktop 1280x800 check with SubSessionWindow floating
+      const desktopPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      await desktopPage.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: withCssInHead(TEST_HTML) }));
+      await desktopPage.goto('https://imcodes.test/');
+      await desktopPage.addScriptTag({ content: bundleCode });
+      await desktopPage.evaluate(() => {
+        window.__setNonDevPref('non_developer');
+        window.__mountSubWindow(false);
+      });
+      await desktopPage.waitForSelector('.subsession-window [data-testid="session-model-trigger"]');
+
+      const desktopWin = await desktopPage.evaluate(() => {
+        const win = document.querySelector('.subsession-window') as HTMLElement | null;
+        if (!win) return { found: false, winOverflow: false, hasTools: true, hasTargetMachine: false, hasStop: false };
+        return {
+          found: true,
+          winOverflow: win.scrollWidth > win.clientWidth + 1,
+          hasTools: Boolean(win.querySelector('.shortcut-btn-tools-wrapper')),
+          hasTargetMachine: Boolean(win.querySelector('[data-testid="target-machine-btn"]')),
+          hasStop: Boolean(win.querySelector('.shortcut-btn-stop')),
+        };
+      });
+      expect(desktopWin.found).toBe(true);
+      expect(desktopWin.winOverflow).toBe(false);
+      expect(desktopWin.hasTools).toBe(false);
+      expect(desktopWin.hasTargetMachine).toBe(true);
+      expect(desktopWin.hasStop).toBe(true);
+      const desktopToggle = desktopPage.getByRole('button', { name: 'non_dev_mode.toggle_aria' });
+      const desktopIcon = desktopToggle.locator('svg');
+      const desktopRect = await desktopToggle.boundingBox();
+      expect(desktopRect).toMatchObject({ width: 28 });
+      expect(await desktopIcon.innerHTML()).toBe(ordinaryIcon);
+      await desktopToggle.press('Enter');
+      await expect.poll(() => desktopToggle.getAttribute('aria-pressed')).toBe('false');
+      expect(await desktopIcon.innerHTML()).toBe(developerIcon);
+      expect(await desktopToggle.boundingBox()).toMatchObject({ width: 28, height: desktopRect?.height });
+      const desktopWrench = desktopPage.locator('.subsession-window .shortcut-btn-tools');
+      const wrenchPressed = await desktopWrench.getAttribute('aria-pressed');
+      await desktopWrench.click();
+      await expect.poll(() => desktopWrench.getAttribute('aria-pressed')).toBe(wrenchPressed === 'true' ? 'false' : 'true');
+      await desktopToggle.press('Space');
+      await expect.poll(() => desktopToggle.getAttribute('aria-pressed')).toBe('true');
+      expect(await desktopIcon.innerHTML()).toBe(ordinaryIcon);
+    } finally {
+      await browser.close();
+    }
+  });
+});

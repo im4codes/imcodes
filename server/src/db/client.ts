@@ -61,12 +61,33 @@ export function resolveDatabasePoolConfig(
   };
 }
 
+export interface DatabaseConnectionOptions {
+  /** Destroy the underlying PoolClient instead of returning it to the pool when an error occurs. */
+  destroyOnError?: boolean;
+}
+
 /**
  * Lightweight database wrapper backed by pg.Pool.
  * All SQL uses native PostgreSQL $1,$2,... placeholders.
  */
 export class Database {
-  constructor(private queryable: Queryable, private pool?: pg.Pool) {}
+  private inTransaction = false;
+
+  constructor(
+    private queryable: Queryable,
+    private pool?: pg.Pool,
+    private singleConnection = false,
+  ) {}
+
+  /** True when this wrapper owns a pg.Pool capable of lending dedicated physical clients. */
+  hasPool(): boolean {
+    return Boolean(this.pool);
+  }
+
+  /** True when this wrapper is pinned to a single dedicated physical PoolClient. */
+  isDedicatedConnection(): boolean {
+    return this.singleConnection;
+  }
 
   /** Query returning all matching rows. */
   async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
@@ -91,25 +112,55 @@ export class Database {
     await this.queryable.query(sql);
   }
 
-  /** Execute multiple statements atomically on a single connection. */
-  async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+  /**
+   * Pin a single physical PoolClient for session-scoped operations (advisory locks,
+   * CONCURRENTLY statements outside transactions, per-statement session GUCs).
+   * Falls back to `fn(this)` for unpooled/mock Database instances.
+   */
+  async withConnection<T>(
+    fn: (conn: Database) => Promise<T>,
+    options?: DatabaseConnectionOptions,
+  ): Promise<T> {
     if (!this.pool) return fn(this);
     const client = await this.pool.connect();
-    const tx = new Database(client as unknown as Queryable);
+    const conn = new Database(client as unknown as Queryable, undefined, true);
+    let caughtError: unknown;
+    let failed = false;
     try {
-      await client.query('BEGIN');
-      const result = await fn(tx);
-      await client.query('COMMIT');
+      return await fn(conn);
+    } catch (err) {
+      failed = true;
+      caughtError = err;
+      throw err;
+    } finally {
+      const destroyArg = failed && options?.destroyOnError
+        ? (caughtError instanceof Error ? caughtError : new Error(String(caughtError)))
+        : undefined;
+      client.release(destroyArg);
+    }
+  }
+
+  /** Execute multiple statements atomically on a single connection. */
+  async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+    if (this.inTransaction || (!this.pool && !this.singleConnection)) return fn(this);
+    if (this.pool) {
+      return this.withConnection((conn) => conn.transaction(fn));
+    }
+    this.inTransaction = true;
+    try {
+      await this.queryable.query('BEGIN');
+      const result = await fn(this);
+      await this.queryable.query('COMMIT');
       return result;
     } catch (err) {
       try {
-        await client.query('ROLLBACK');
+        await this.queryable.query('ROLLBACK');
       } catch {
         // ignore rollback errors and rethrow original failure
       }
       throw err;
     } finally {
-      client.release();
+      this.inTransaction = false;
     }
   }
 

@@ -1,9 +1,10 @@
 import { afterAll, afterEach } from 'vitest';
-import { ensureJsdomStorage } from './memory-storage.js';
+import { ensureJsdomStorage, ensureJsdomWebLocks } from './memory-storage.js';
 import { resetWebSharedCachesForTests } from './reset-shared-caches.js';
 
 ensureJsdomStorage('localStorage');
 ensureJsdomStorage('sessionStorage');
+ensureJsdomWebLocks();
 
 if (typeof globalThis.requestAnimationFrame !== 'function') {
   Object.defineProperty(globalThis, 'requestAnimationFrame', {

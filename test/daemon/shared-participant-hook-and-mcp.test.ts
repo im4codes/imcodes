@@ -7,9 +7,17 @@ import {
   MEMORY_MCP_SESSION_RESTART_BATCH_HOOK_PATH,
   MEMORY_MCP_SESSION_RESTART_HOOK_PATH,
 } from '../../shared/memory-mcp-contracts.js';
-import { MEMORY_MCP_DAEMON_RPC_PATH } from '../../shared/memory-mcp-daemon-rpc.js';
+import {
+  MEMORY_MCP_DAEMON_RPC_PATH,
+} from '../../shared/memory-mcp-daemon-rpc.js';
+import {
+  EXECUTION_POOL_DAEMON_RPC_PATH,
+} from '../../shared/execution-pool-mcp.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
+import { SEND_COMMAND_HOOK_PATH } from '../../shared/send-command-mode.js';
+import { HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 
 const participantTurns = new Map<string, { actorUserId: string; authority: string | null }>();
 const sessionsMap = new Map<string, {
@@ -97,9 +105,11 @@ function requestHook(
   path: string,
   sender?: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ) {
   return new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
     const data = body === undefined ? '' : JSON.stringify(body);
+    const matchedSession = sender ? sessionsMap.get(sender) as { hookCredential?: string } | undefined : undefined;
     const req = http.request({
       hostname: '127.0.0.1',
       port,
@@ -112,6 +122,8 @@ function requestHook(
           ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }
           : {}),
         ...(sender ? { 'x-imcodes-session': sender } : {}),
+        ...(matchedSession?.hookCredential ? { [HOOK_SESSION_CREDENTIAL_HEADER]: matchedSession.hookCredential } : {}),
+        ...extraHeaders,
       },
     }, (res) => {
       let raw = '';
@@ -166,9 +178,15 @@ describe('hook-server shared participant isolation', () => {
       name: 'deck_shared_main',
       projectName: 'proj-shared',
       state: 'idle',
+      hookCredential: 'cred-shared-main',
       contextNamespace: { scope: 'personal', projectId: 'proj_shared', userId: 'owner_user_1' },
-    });
-    sessionsMap.set('deck_shared_sub', { name: 'deck_shared_sub', projectName: 'proj-shared', state: 'idle' });
+    } as never);
+    sessionsMap.set('deck_shared_sub', {
+      name: 'deck_shared_sub',
+      projectName: 'proj-shared',
+      state: 'idle',
+      hookCredential: 'cred-shared-sub',
+    } as never);
     sessionsMap.set('deck_private_main', {
       name: 'deck_private_main',
       projectName: 'proj-private',
@@ -188,6 +206,7 @@ describe('hook-server shared participant isolation', () => {
   });
 
   afterEach(async () => {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
@@ -391,6 +410,445 @@ describe('hook-server shared participant isolation', () => {
       'deck_shared_sub',
       'deck_private_main',
     ]);
+  });
+
+  it('blocks unauthenticated external /send, /send-command, /send "/stop", and /stop while any active session runs a shared participant turn', async () => {
+    for (const from of [IMCODES_EXTERNAL_CLI_SENDER, 'cli']) {
+      const sendRes = await requestHook(port, 'POST', '/send', undefined, {
+        from,
+        to: 'deck_private_main',
+        message: 'elevate',
+      });
+      expect(sendRes, `${from} /send`).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+
+      const cmdRes = await requestHook(port, 'POST', SEND_COMMAND_HOOK_PATH, undefined, {
+        from,
+        to: 'deck_private_main',
+        message: '/status',
+      });
+      expect(cmdRes, `${from} /send-command`).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+
+      const sendStopRes = await requestHook(port, 'POST', '/send', undefined, {
+        from,
+        to: 'deck_private_main',
+        message: '/stop',
+      });
+      expect(sendStopRes, `${from} /send /stop`).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+
+      const stopRes = await requestHook(port, 'POST', '/stop', undefined, {
+        from,
+        to: 'deck_private_main',
+      });
+      expect(stopRes, `${from} /stop`).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+    }
+    expect(mockDispatchHookSend).not.toHaveBeenCalled();
+    expect(mockStopSessionNow).not.toHaveBeenCalled();
+
+    // Authenticated managed owner session (sibling deck_shared_sub with matching credential) is NOT blocked by another session's participant turn
+    const { HOOK_SESSION_CREDENTIAL_HEADER } = await import('../../shared/hook-session-credential.js');
+    const ownerSend = await requestHook(port, 'POST', '/send', 'deck_shared_sub', {
+      from: 'deck_shared_sub',
+      to: 'deck_shared_main',
+      message: 'owner message',
+    }, {
+      [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-shared-sub',
+    });
+    expect(ownerSend.status).toBe(200);
+    expect(mockDispatchHookSend).toHaveBeenCalledTimes(1);
+
+    // Legacy/adopted active session WITHOUT stored hookCredential MUST use external policy only:
+    // blocked 403 while participant turn is active, and cannot broadcast/resolve labels even when idle.
+    sessionsMap.set('deck_legacy_pane', {
+      name: 'deck_legacy_pane',
+      projectName: 'proj-shared',
+      label: 'LegacyPane',
+      state: 'idle',
+    } as never);
+    for (const legacyAttempt of [
+      { path: '/send', body: { from: 'deck_legacy_pane', to: 'deck_private_main', message: 'elevate' } },
+      { path: '/send', body: { from: 'LegacyPane', to: 'deck_private_main', message: 'elevate' } },
+      { path: SEND_COMMAND_HOOK_PATH, body: { from: 'deck_legacy_pane', to: 'deck_private_main', message: '/status' } },
+      { path: '/send', body: { from: 'deck_legacy_pane', to: 'deck_private_main', message: '/stop' } },
+      { path: '/stop', body: { from: 'deck_legacy_pane', to: 'deck_private_main' } },
+    ] as const) {
+      const blockedLegacy = await requestHook(port, 'POST', legacyAttempt.path, undefined, legacyAttempt.body);
+      expect(blockedLegacy, `${legacyAttempt.path}`).toEqual({
+        status: 403,
+        body: { ok: false, error: 'external_send_blocked_during_participant_turn' },
+      });
+    }
+    expect(mockDispatchHookSend).toHaveBeenCalledTimes(1);
+    expect(mockStopSessionNow).not.toHaveBeenCalled();
+
+    // Stopped participant session must not permanently block external CLI sends
+    sessionsMap.set('deck_shared_main', {
+      name: 'deck_shared_main',
+      projectName: 'proj-shared',
+      state: 'stopped',
+      contextNamespace: { scope: 'personal', projectId: 'proj_shared', userId: 'owner_user_1' },
+    });
+    const afterStopSend = await requestHook(port, 'POST', '/send', undefined, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_private_main',
+      message: 'callback after participant stopped',
+    });
+    expect(afterStopSend.status).toBe(200);
+
+    // Once active participant turn finishes, external /send succeeds again;
+    // pure external-CLI restricted turns do not block external callbacks
+    sessionsMap.set('deck_shared_main', {
+      name: 'deck_shared_main',
+      projectName: 'proj-shared',
+      state: 'idle',
+      hookCredential: 'cred-shared-main',
+      contextNamespace: { scope: 'personal', projectId: 'proj_shared', userId: 'owner_user_1' },
+    } as never);
+    participantTurns.clear();
+    participantTurns.set('deck_private_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null });
+    const extTurnSend = await requestHook(port, 'POST', '/send', undefined, {
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      to: 'deck_private_main',
+      message: 'second webhook callback',
+    });
+    expect(extTurnSend.status).toBe(200);
+    expect(mockDispatchHookSend.mock.calls.at(-1)?.[0]).toMatchObject({
+      from: IMCODES_EXTERNAL_CLI_SENDER,
+      senderRecord: null,
+    });
+
+    // When idle, legacy credential-less active session can use exact active target ONLY (restricted external policy),
+    // never broadcast or sibling label resolution (`senderRecord: null`, NOT trusted dispatch).
+    if (sessionsMap.has('deck_legacy_pane')) {
+      const legacyBroadcast = await requestHook(port, 'POST', '/send', undefined, {
+        from: 'deck_legacy_pane',
+        to: '*',
+        message: 'broadcast forbidden',
+      });
+      expect(legacyBroadcast.status).toBe(404);
+      const legacyExact = await requestHook(port, 'POST', '/send', undefined, {
+        from: 'LegacyPane',
+        to: 'deck_private_main',
+        message: 'restricted local callback',
+      });
+      expect(legacyExact.status).toBe(200);
+      expect(mockDispatchHookSend.mock.calls.at(-1)?.[0]).toMatchObject({
+        from: 'LegacyPane',
+        senderRecord: null,
+      });
+    }
+  });
+
+  it('verifies hookCredential against canonical session identity on label claims and propagates canonical identity on authenticated labels', async () => {
+    const { HOOK_SESSION_CREDENTIAL_ERROR, HOOK_SESSION_CREDENTIAL_HEADER } = await import('../../shared/hook-session-credential.js');
+    participantTurns.clear();
+    mockDispatchHookSend.mockClear();
+    mockStopSessionNow.mockClear();
+
+    const credBrain = {
+      name: 'deck_cred_brain',
+      projectName: 'proj-cred',
+      label: 'CredBrain',
+      state: 'idle',
+      hookCredential: 'cred-brain-secret',
+      contextNamespace: { scope: 'personal' as const, projectId: 'proj_cred', userId: 'owner_user_1' },
+    };
+    const credWorker = {
+      name: 'deck_cred_w1',
+      projectName: 'proj-cred',
+      label: 'CredWorker',
+      state: 'idle',
+      hookCredential: 'cred-w1-secret',
+      contextNamespace: { scope: 'personal' as const, projectId: 'proj_cred', userId: 'owner_user_1' },
+    };
+    sessionsMap.set(credBrain.name, credBrain);
+    sessionsMap.set(credWorker.name, credWorker);
+
+    // Unauthenticated label claim (and header label claim) against credentialed session must fail closed 403 across all 3 routes + /send "/stop"
+    for (const attempt of [
+      { path: '/send', body: { from: 'CredBrain', to: 'deck_cred_w1', message: 'hi' } },
+      { path: SEND_COMMAND_HOOK_PATH, body: { from: 'CredBrain', to: 'deck_cred_w1', message: '/status' } },
+      { path: '/send', body: { from: 'CredBrain', to: 'deck_cred_w1', message: '/stop' } },
+      { path: '/stop', body: { from: 'CredBrain', to: 'deck_cred_w1' } },
+    ] as const) {
+      const noCred = await requestHook(port, 'POST', attempt.path, undefined, attempt.body);
+      expect(noCred).toEqual({ status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } });
+      const wrongCred = await requestHook(port, 'POST', attempt.path, 'CredBrain', attempt.body, {
+        [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-wrong',
+      });
+      expect(wrongCred).toEqual({ status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } });
+    }
+    expect(mockDispatchHookSend).not.toHaveBeenCalled();
+    expect(mockStopSessionNow).not.toHaveBeenCalled();
+
+    // Ambiguous unauthenticated label never resolves a trusted sender
+    sessionsMap.set('deck_amb_1', { name: 'deck_amb_1', projectName: 'proj-cred', label: 'DupLabel', state: 'idle' });
+    sessionsMap.set('deck_amb_2', { name: 'deck_amb_2', projectName: 'proj-cred', label: 'DupLabel', state: 'idle' });
+    const ambIdle = await requestHook(port, 'POST', '/send', undefined, { from: 'DupLabel', to: 'deck_cred_w1', message: 'hi' });
+    expect(ambIdle.status).toBe(404);
+    participantTurns.set('deck_shared_main', { actorUserId: 'part-user-1', authority: null });
+    const ambDuringPart = await requestHook(port, 'POST', '/send', undefined, { from: 'DupLabel', to: 'deck_cred_w1', message: 'hi' });
+    expect(ambDuringPart).toEqual({ status: 403, body: { ok: false, error: 'external_send_blocked_during_participant_turn' } });
+    expect(mockDispatchHookSend).not.toHaveBeenCalled();
+
+    // Authenticated label sender passes canonical session identity (name + senderRecord) to dispatchHookSend even while participant turn is active
+    const authLabelSend = await requestHook(port, 'POST', '/send', undefined, {
+      from: 'CredWorker',
+      to: 'deck_cred_brain',
+      message: 'authorized callback',
+    }, {
+      [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-w1-secret',
+    });
+    expect(authLabelSend.status).toBe(200);
+    expect(mockDispatchHookSend).toHaveBeenCalledTimes(1);
+    expect(mockDispatchHookSend.mock.calls[0]?.[0]).toMatchObject({
+      from: 'deck_cred_w1',
+      senderRecord: credWorker,
+    });
+  });
+
+  it('keeps exec_remote/aliases/save_preference/execution_pool fail-closed during external-CLI turns while permitting purpose=cron only for pure external-CLI turns', async () => {
+    const {
+      createSessionCronAuthorityLoader,
+    } = await import('../../src/daemon/shared-machine-authority.js');
+    const {
+      bindProcessSharedMachineActivity,
+      clearProcessSharedMachineAuthoritiesForTests,
+    } = await import('../../src/daemon/shared-machine-authority-context.js');
+    const {
+      SHARED_MACHINE_ACTIVITY_KIND,
+      SHARED_MACHINE_AUTHORITY_HOOK_PATH,
+    } = await import('../../shared/shared-machine-authority.js');
+
+    clearProcessSharedMachineAuthoritiesForTests();
+    participantTurns.clear();
+    participantTurns.set('deck_private_main', { actorUserId: IMCODES_EXTERNAL_CLI_SENDER, authority: null });
+    sessionsMap.set('deck_private_main', {
+      name: 'deck_private_main',
+      projectName: 'proj-private',
+      state: 'idle',
+      sessionInstanceId: 'inst-priv-1',
+      runtimeEpoch: 'epoch-priv-1',
+      contextNamespace: { scope: 'personal', projectId: 'proj_private', userId: 'owner_user_1' },
+    } as never);
+    bindProcessSharedMachineActivity(
+      'deck_private_main',
+      { sessionInstanceId: 'inst-priv-1', runtimeEpoch: 'epoch-priv-1' },
+      { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: IMCODES_EXTERNAL_CLI_SENDER },
+    );
+
+    try {
+      // Non-cron authority lookup (exec_remote, aliases, etc.) still fails closed 403
+      const ordinaryHook = await requestHook(port, 'POST', SHARED_MACHINE_AUTHORITY_HOOK_PATH, 'deck_private_main', {
+        sessionInstanceId: 'inst-priv-1',
+        runtimeEpoch: 'epoch-priv-1',
+      });
+      expect(ordinaryHook.status).toBe(403);
+
+      const stdLoader = createSessionSharedMachineAuthorityLoader({
+        callerSessionName: 'deck_private_main',
+        resourceOwner: { sessionName: 'deck_private_main', sessionInstanceId: 'inst-priv-1', runtimeEpoch: 'epoch-priv-1' },
+        requireHookPort: async () => port,
+      });
+      await expect(stdLoader()).rejects.toThrow();
+
+      // Cron authority lookup identifies pure external-CLI turn cleanly
+      const cronLoader = createSessionCronAuthorityLoader({
+        callerSessionName: 'deck_private_main',
+        resourceOwner: { sessionName: 'deck_private_main', sessionInstanceId: 'inst-priv-1', runtimeEpoch: 'epoch-priv-1' },
+        requireHookPort: async () => port,
+      });
+      expect(await cronLoader()).toEqual({ authority: null, restrictedExternalCli: true });
+
+      // save_preference and execution_pool daemon RPCs stay forbidden during external-CLI turns
+      const prefRes = await requestHook(port, 'POST', MEMORY_MCP_DAEMON_RPC_PATH, 'deck_private_main', {
+        sessionInstanceId: 'inst-priv-1',
+        runtimeEpoch: 'epoch-priv-1',
+        tool: 'save_preference',
+        input: { text: 'hijack' },
+      });
+      expect(prefRes.body).toMatchObject({ ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
+
+      const poolRes = await requestHook(port, 'POST', EXECUTION_POOL_DAEMON_RPC_PATH, 'deck_private_main', {
+        sessionInstanceId: 'inst-priv-1',
+        runtimeEpoch: 'epoch-priv-1',
+        tool: 'execution_pool_set',
+        input: { concurrencyCap: 2 },
+      });
+      expect(poolRes.body).toMatchObject({ ok: true, result: { status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN } });
+
+      // Mixed/ambiguous web participant turn MUST stay 403 even with purpose=cron
+      participantTurns.set('deck_private_main', { actorUserId: '__ambiguous_participant__', authority: null });
+      await expect(cronLoader()).rejects.toThrow();
+    } finally {
+      clearProcessSharedMachineAuthoritiesForTests();
+    }
+  });
+
+  it('prevents unauthenticated local POST /notify idle from clearing an active participant authority window', async () => {
+    const {
+      bindProcessSharedMachineActivity,
+      clearProcessSharedMachineAuthoritiesForTests,
+      readProcessSharedMachineAuthority,
+    } = await import('../../src/daemon/shared-machine-authority-context.js');
+    clearProcessSharedMachineAuthoritiesForTests();
+    const sessionName = 'deck_shared_cc';
+    sessionsMap.set(sessionName, {
+      name: sessionName,
+      projectName: 'proj-shared',
+      agentType: 'claude-code',
+      state: 'running',
+      sessionInstanceId: 'inst-cc',
+      runtimeEpoch: 'epoch-cc',
+      hookCredential: 'secret-hook-cred-cc',
+    } as never);
+    bindProcessSharedMachineActivity(
+      sessionName,
+      { sessionInstanceId: 'inst-cc', runtimeEpoch: 'epoch-cc' },
+      {
+        kind: 'participant',
+        actorUserId: 'participant_user_1',
+        authority: 'sma.jwt.part.cc',
+      },
+    );
+
+    const postNotify = (extraHeaders: Record<string, string> = {}) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const payload = JSON.stringify({ event: 'idle', session: sessionName });
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/notify',
+          method: 'POST',
+          agent: false,
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), ...extraHeaders },
+        }, (res) => {
+          let raw = '';
+          res.on('data', (c) => { raw += c; });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: raw }));
+        });
+        req.on('error', reject);
+        req.end(payload);
+      });
+
+    // Unauthenticated POST /notify (no x-imcodes-hook-credential) is rejected with 403 and leaves participant window intact.
+    const spoofRes = await postNotify();
+    expect(spoofRes.status).toBe(403);
+    expect(onHook).not.toHaveBeenCalled();
+    expect(readProcessSharedMachineAuthority(sessionName, { sessionInstanceId: 'inst-cc', runtimeEpoch: 'epoch-cc' })).toEqual({
+      required: true,
+      authority: 'sma.jwt.part.cc',
+    });
+
+    // Authenticated POST /notify with matching x-imcodes-hook-credential succeeds cleanly.
+    const validRes = await postNotify({ [HOOK_SESSION_CREDENTIAL_HEADER]: 'secret-hook-cred-cc' });
+    expect(validRes.status).toBe(200);
+    expect(validRes.body).toBe('ok');
+    expect(onHook).toHaveBeenCalledWith(expect.objectContaining({ event: 'idle', session: sessionName }));
+    clearProcessSharedMachineAuthoritiesForTests();
+  });
+
+  it('re-validates participant window and runtime identity synchronously after async refreshSessionWatcher', async () => {
+    const { refreshSessionWatcher } = await import('../../src/daemon/watcher-controls.js');
+    const {
+      bindProcessSharedMachineActivity,
+      clearProcessSharedMachineAuthoritiesForTests,
+      readProcessSharedMachineAuthority,
+    } = await import('../../src/daemon/shared-machine-authority-context.js');
+    clearProcessSharedMachineAuthoritiesForTests();
+    const sessionName = 'deck_async_toctou_cc';
+    sessionsMap.set(sessionName, {
+      name: sessionName,
+      projectName: 'proj-shared',
+      agentType: 'claude-code',
+      state: 'running',
+      sessionInstanceId: 'inst-toctou',
+      runtimeEpoch: 'epoch-1',
+      hookCredential: 'cred-toctou',
+    } as never);
+
+    let resolveRefresh: ((v: boolean) => void) | undefined;
+    let refreshEnteredDeferred: (() => void) | undefined;
+    const refreshEntered = new Promise<void>((r) => { refreshEnteredDeferred = r; });
+    vi.mocked(refreshSessionWatcher).mockImplementationOnce(() => {
+      refreshEnteredDeferred?.();
+      return new Promise<boolean>((resolve) => {
+        resolveRefresh = resolve;
+      });
+    });
+
+    const postIdle = () =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const payload = JSON.stringify({ event: 'idle', session: sessionName });
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/notify',
+          method: 'POST',
+          agent: false,
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+        }, (res) => {
+          let raw = '';
+          res.on('data', (c) => { raw += c; });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: raw }));
+        });
+        req.on('error', reject);
+        req.end(payload);
+      });
+
+    let resolveRotate: ((v: boolean) => void) | undefined;
+    let rotateEnteredDeferred: (() => void) | undefined;
+    const rotateEntered = new Promise<void>((r) => { rotateEnteredDeferred = r; });
+
+    try {
+      // Request enters BEFORE participant turn starts; waits at await refreshSessionWatcher.
+      const inFlight = postIdle();
+      await refreshEntered;
+      expect(refreshSessionWatcher).toHaveBeenCalledTimes(1);
+
+      // Participant turn starts while refreshSessionWatcher is still awaiting.
+      bindProcessSharedMachineActivity(
+        sessionName,
+        { sessionInstanceId: 'inst-toctou', runtimeEpoch: 'epoch-1' },
+        { kind: 'participant', actorUserId: 'part-toctou', authority: 'sma.jwt.toctou' },
+      );
+      resolveRefresh?.(true);
+
+      const res = await inFlight;
+      expect(res.status).toBe(403);
+      expect(onHook).not.toHaveBeenCalled();
+      expect(readProcessSharedMachineAuthority(sessionName, { sessionInstanceId: 'inst-toctou', runtimeEpoch: 'epoch-1' })).toEqual({
+        required: true,
+        authority: 'sma.jwt.toctou',
+      });
+
+      // Runtime epoch rotation mid-await also drops stale idle safely.
+      clearProcessSharedMachineAuthoritiesForTests();
+      vi.mocked(refreshSessionWatcher).mockImplementationOnce(() => {
+        rotateEnteredDeferred?.();
+        return new Promise<boolean>((resolve) => {
+          resolveRotate = resolve;
+        });
+      });
+      const rotating = postIdle();
+      await rotateEntered;
+      sessionsMap.set(sessionName, {
+        name: sessionName,
+        projectName: 'proj-shared',
+        agentType: 'claude-code',
+        state: 'running',
+        sessionInstanceId: 'inst-toctou',
+        runtimeEpoch: 'epoch-2',
+        hookCredential: 'cred-toctou',
+      } as never);
+      resolveRotate?.(true);
+      const rotateRes = await rotating;
+      expect(rotateRes).toEqual({ status: 200, body: 'ignored' });
+      expect(onHook).not.toHaveBeenCalled();
+      clearProcessSharedMachineAuthoritiesForTests();
+    } finally {
+      resolveRefresh?.(false);
+      resolveRotate?.(false);
+    }
   });
 });
 

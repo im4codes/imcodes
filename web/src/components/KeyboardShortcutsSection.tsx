@@ -7,6 +7,7 @@ import {
   SHORTCUT_MODIFIER_KEYS,
   SHORTCUT_SLOTS,
   applyMacVoiceInlineModifier,
+  applyMainTabQuickModifiers,
   applyShortcutSlotOverride,
   applySubSessionQuickModifiers,
   applyTaskPairSplitModifiers,
@@ -18,6 +19,7 @@ import {
   formatShortcutKeycaps,
   formatShortcutModifierKeycaps,
   formatSubSessionQuickModifierKeycaps,
+  getDefaultMainTabQuickModifiers,
   getDefaultSecondaryShortcuts,
   getDefaultShortcutForSlot,
   getDefaultShortcuts,
@@ -26,8 +28,10 @@ import {
   isMacPlatform,
   normalizeModifierToken,
   normalizeShortcutChordString,
+  parseModifierDigitChord,
   resolveKeyboardShortcutSlots,
   resolveMacVoiceInlineModifier,
+  resolveMainTabQuickModifiers,
   resolveSubSessionQuickModifiers,
   resolveTaskPairSplitModifiers,
   sanitizeShortcutOverrides,
@@ -74,9 +78,44 @@ const ACTION_LABELS: Record<ShortcutActionId, { titleKey: string; descKey: strin
     titleKey: 'settings.shortcuts.actions.toggle_task_mode.title',
     descKey: 'settings.shortcuts.actions.toggle_task_mode.desc',
   },
+  toggleRemoteDesktop: {
+    titleKey: 'settings.shortcuts.actions.toggle_remote_desktop.title',
+    descKey: 'settings.shortcuts.actions.toggle_remote_desktop.desc',
+  },
 };
 
-type ModifierGroupId = 'subsession' | 'taskPairSplit';
+type ModifierGroupId = 'subsession' | 'taskPairSplit' | 'mainTab';
+
+const MODIFIER_GROUP_IDS: readonly ModifierGroupId[] = ['subsession', 'taskPairSplit', 'mainTab'];
+
+const MODIFIER_GROUP_HANDLERS: Record<ModifierGroupId, {
+  titleKey: string;
+  getDefault: () => ShortcutModifierKey[];
+  resolve: (overrides: KeyboardShortcutOverrides | null | undefined) => ShortcutModifierKey[];
+  apply: (
+    overrides: KeyboardShortcutOverrides | null | undefined,
+    modifiers: readonly ShortcutModifierKey[],
+  ) => KeyboardShortcutOverrides;
+}> = {
+  subsession: {
+    titleKey: 'settings.shortcuts.subsession_quick.title',
+    getDefault: getDefaultSubSessionQuickModifiers,
+    resolve: resolveSubSessionQuickModifiers,
+    apply: applySubSessionQuickModifiers,
+  },
+  taskPairSplit: {
+    titleKey: 'settings.shortcuts.task_pair_split.title',
+    getDefault: getDefaultTaskPairSplitModifiers,
+    resolve: resolveTaskPairSplitModifiers,
+    apply: applyTaskPairSplitModifiers,
+  },
+  mainTab: {
+    titleKey: 'settings.shortcuts.main_tab_quick.title',
+    getDefault: getDefaultMainTabQuickModifiers,
+    resolve: resolveMainTabQuickModifiers,
+    apply: applyMainTabQuickModifiers,
+  },
+};
 
 const collectModifiersFromEvent = (e: KeyboardEvent): ShortcutModifierKey[] => {
   const active = new Set<ShortcutModifierKey>();
@@ -159,11 +198,82 @@ function KeyboardShortcutsSectionInner({
     [taskPairSplitModifiers, isMac, defaultTaskPairSplitModifiers],
   );
 
-  const hasModifierGroupConflict = areShortcutModifiersEqual(
-    subSessionModifiers,
-    taskPairSplitModifiers,
-    defaultSubSessionModifiers,
+  const mainTabModifiers = useMemo(
+    () => resolveMainTabQuickModifiers(cleanOverrides),
+    [cleanOverrides],
   );
+  const defaultMainTabModifiers = useMemo(() => getDefaultMainTabQuickModifiers(), []);
+  const isCustomMainTabModifiers = !areShortcutModifiersEqual(
+    mainTabModifiers,
+    defaultMainTabModifiers,
+    defaultMainTabModifiers,
+  );
+  const mainTabModifierCaps = useMemo(
+    () => formatShortcutModifierKeycaps(mainTabModifiers, isMac, defaultMainTabModifiers),
+    [mainTabModifiers, isMac, defaultMainTabModifiers],
+  );
+
+  const formatTargetLabel = (target: ShortcutSlotTarget) => {
+    const actionLabel = t(ACTION_LABELS[target.action].titleKey as 'settings.shortcuts.actions.server_prev.title');
+    const slotLabel = t(
+      target.slot === 'primary' ? 'settings.shortcuts.slot_primary' : 'settings.shortcuts.slot_secondary',
+    );
+    return `${actionLabel} (${slotLabel})`;
+  };
+
+  const { modifierGroupConflicts, actionDigitGroupConflicts } = useMemo(() => {
+    const resolvedByGroup: Record<ModifierGroupId, ShortcutModifierKey[]> = {
+      subsession: subSessionModifiers,
+      taskPairSplit: taskPairSplitModifiers,
+      mainTab: mainTabModifiers,
+    };
+    const groupConflictLists: Record<ModifierGroupId, string[]> = {
+      subsession: [],
+      taskPairSplit: [],
+      mainTab: [],
+    };
+    const actionLists = {} as Record<ShortcutActionId, string[]>;
+    for (const action of SHORTCUT_ACTION_IDS) {
+      actionLists[action] = [];
+    }
+
+    for (const id of MODIFIER_GROUP_IDS) {
+      for (const other of MODIFIER_GROUP_IDS) {
+        if (other !== id && areShortcutModifiersEqual(resolvedByGroup[id], resolvedByGroup[other], resolvedByGroup[id])) {
+          groupConflictLists[id].push(t(MODIFIER_GROUP_HANDLERS[other].titleKey));
+        }
+      }
+      for (const action of SHORTCUT_ACTION_IDS) {
+        for (const slot of SHORTCUT_SLOTS) {
+          const digitChord = parseModifierDigitChord(resolvedSlots[action][slot]);
+          if (
+            digitChord
+            && areShortcutModifiersEqual(digitChord.modifiers, resolvedByGroup[id], resolvedByGroup[id])
+          ) {
+            const slotLabel = formatTargetLabel({ action, slot });
+            if (!groupConflictLists[id].includes(slotLabel)) {
+              groupConflictLists[id].push(slotLabel);
+            }
+            const groupTitle = t(MODIFIER_GROUP_HANDLERS[id].titleKey);
+            if (!actionLists[action].includes(groupTitle)) {
+              actionLists[action].push(groupTitle);
+            }
+          }
+        }
+      }
+    }
+
+    const outGroups = {} as Record<ModifierGroupId, string | null>;
+    for (const id of MODIFIER_GROUP_IDS) {
+      outGroups[id] = groupConflictLists[id].length > 0
+        ? t('settings.shortcuts.conflict_warning', { actions: groupConflictLists[id].join(', ') })
+        : null;
+    }
+    return {
+      modifierGroupConflicts: outGroups,
+      actionDigitGroupConflicts: actionLists,
+    };
+  }, [subSessionModifiers, taskPairSplitModifiers, mainTabModifiers, resolvedSlots, t]);
 
   const macVoiceModifier = useMemo(
     () => resolveMacVoiceInlineModifier(cleanOverrides),
@@ -178,6 +288,7 @@ function KeyboardShortcutsSectionInner({
   const hasAnyOverride = useMemo(
     () => isCustomSubSessionModifiers
       || isCustomTaskPairSplitModifiers
+      || isCustomMainTabModifiers
       || isCustomMacVoiceModifier
       || SHORTCUT_ACTION_IDS.some(
         (id) => resolvedSlots[id].primary !== primaryDefaults[id]
@@ -186,6 +297,7 @@ function KeyboardShortcutsSectionInner({
     [
       isCustomSubSessionModifiers,
       isCustomTaskPairSplitModifiers,
+      isCustomMainTabModifiers,
       isCustomMacVoiceModifier,
       resolvedSlots,
       primaryDefaults,
@@ -213,21 +325,16 @@ function KeyboardShortcutsSectionInner({
     group: ModifierGroupId,
     nextModifiers: readonly ShortcutModifierKey[],
   ) => {
-    onChangeOverrides((prev) => (
-      group === 'subsession'
-        ? applySubSessionQuickModifiers(prev, nextModifiers)
-        : applyTaskPairSplitModifiers(prev, nextModifiers)
-    ));
+    onChangeOverrides((prev) => MODIFIER_GROUP_HANDLERS[group].apply(prev, nextModifiers));
   };
 
   const handleToggleModifierInGroup = (group: ModifierGroupId, mod: ShortcutModifierKey) => {
     setStatusNotice(null);
     cancelModifierRecording();
     setRecordingTarget(null);
+    const handler = MODIFIER_GROUP_HANDLERS[group];
     onChangeOverrides((prev) => {
-      const current = group === 'subsession'
-        ? resolveSubSessionQuickModifiers(prev)
-        : resolveTaskPairSplitModifiers(prev);
+      const current = handler.resolve(prev);
       const exists = current.includes(mod);
       if (exists && current.length <= 1) {
         return prev;
@@ -235,9 +342,7 @@ function KeyboardShortcutsSectionInner({
       const next = exists
         ? current.filter((item) => item !== mod)
         : [...current, mod];
-      return group === 'subsession'
-        ? applySubSessionQuickModifiers(prev, next)
-        : applyTaskPairSplitModifiers(prev, next);
+      return handler.apply(prev, next);
     });
   };
 
@@ -247,7 +352,7 @@ function KeyboardShortcutsSectionInner({
     setRecordingTarget(null);
     applyModifierGroupChange(
       group,
-      group === 'subsession' ? defaultSubSessionModifiers : defaultTaskPairSplitModifiers,
+      MODIFIER_GROUP_HANDLERS[group].getDefault(),
     );
   };
 
@@ -259,14 +364,6 @@ function KeyboardShortcutsSectionInner({
   const handleResetMacVoiceModifier = () => {
     setStatusNotice(null);
     onChangeOverrides((prev) => applyMacVoiceInlineModifier(prev, DEFAULT_MAC_VOICE_INLINE_MODIFIER));
-  };
-
-  const formatTargetLabel = (target: ShortcutSlotTarget) => {
-    const actionLabel = t(ACTION_LABELS[target.action].titleKey as 'settings.shortcuts.actions.server_prev.title');
-    const slotLabel = t(
-      target.slot === 'primary' ? 'settings.shortcuts.slot_primary' : 'settings.shortcuts.slot_secondary',
-    );
-    return `${actionLabel} (${slotLabel})`;
   };
 
   useEffect(() => {
@@ -681,16 +778,20 @@ function KeyboardShortcutsSectionInner({
           const actionTitle = t(labels.titleKey as 'settings.shortcuts.actions.server_prev.title');
           const actionDesc = t(labels.descKey as 'settings.shortcuts.actions.server_prev.desc');
           const isRowRecording = recordingTarget?.action === action;
-          const actionConflicts = [
+          const slotConflictLabels = [
             ...(conflicts[action]?.primary ?? []),
             ...(conflicts[action]?.secondary ?? []),
+          ].map((other) => formatTargetLabel(other));
+          const allConflictLabels = [
+            ...slotConflictLabels,
+            ...actionDigitGroupConflicts[action].filter((label) => !slotConflictLabels.includes(label)),
           ];
 
           return (
             <div
               key={action}
               ref={isRowRecording ? recorderContainerRef : undefined}
-              class={`settings-shortcut-row${isRowRecording ? ' is-recording' : ''}${actionConflicts.length > 0 ? ' has-conflict' : ''}`}
+              class={`settings-shortcut-row${isRowRecording ? ' is-recording' : ''}${allConflictLabels.length > 0 ? ' has-conflict' : ''}`}
               data-testid={`shortcut-row-${action}`}
               data-shortcut-recording={isRowRecording ? 'true' : undefined}
             >
@@ -701,12 +802,10 @@ function KeyboardShortcutsSectionInner({
                 <div class="settings-shortcut-desc">
                   {actionDesc}
                 </div>
-                {actionConflicts.length > 0 && (
+                {allConflictLabels.length > 0 && (
                   <div class="settings-shortcut-conflict" data-testid={`shortcut-conflict-${action}`}>
                     {t('settings.shortcuts.conflict_warning', {
-                      actions: actionConflicts
-                        .map((other) => formatTargetLabel(other))
-                        .join(', '),
+                      actions: allConflictLabels.join(', '),
                     })}
                   </div>
                 )}
@@ -840,12 +939,31 @@ function KeyboardShortcutsSectionInner({
         modifiersAriaKey: 'settings.shortcuts.subsession_quick.modifiers_aria',
         resetAriaKey: 'settings.shortcuts.subsession_quick.reset_aria',
         recordAriaKey: 'settings.shortcuts.subsession_quick.record_aria',
-        conflictText: hasModifierGroupConflict
-          ? t('settings.shortcuts.conflict_warning', { actions: t('settings.shortcuts.task_pair_split.title') })
-          : null,
+        conflictText: modifierGroupConflicts.subsession,
         modifiers: subSessionModifiers,
         caps: subSessionModifierCaps,
         isCustom: isCustomSubSessionModifiers,
+      })}
+
+      {renderModifierDigitSection({
+        group: 'mainTab',
+        sectionTestId: 'maintab-quick-shortcuts-section',
+        previewTestId: 'maintab-quick-preview',
+        modTestIdPrefix: 'maintab-mod',
+        recordTestId: 'maintab-mod-record',
+        cancelTestId: 'maintab-mod-cancel',
+        resetTestId: 'maintab-mod-reset',
+        conflictTestId: 'maintab-quick-conflict',
+        titleKey: 'settings.shortcuts.main_tab_quick.title',
+        descKey: 'settings.shortcuts.main_tab_quick.desc',
+        openLabelKey: 'settings.shortcuts.main_tab_quick.open_label',
+        modifiersAriaKey: 'settings.shortcuts.main_tab_quick.modifiers_aria',
+        resetAriaKey: 'settings.shortcuts.main_tab_quick.reset_aria',
+        recordAriaKey: 'settings.shortcuts.main_tab_quick.record_aria',
+        conflictText: modifierGroupConflicts.mainTab,
+        modifiers: mainTabModifiers,
+        caps: mainTabModifierCaps,
+        isCustom: isCustomMainTabModifiers,
       })}
 
       {renderModifierDigitSection({
@@ -863,9 +981,7 @@ function KeyboardShortcutsSectionInner({
         modifiersAriaKey: 'settings.shortcuts.task_pair_split.modifiers_aria',
         resetAriaKey: 'settings.shortcuts.task_pair_split.reset_aria',
         recordAriaKey: 'settings.shortcuts.task_pair_split.record_aria',
-        conflictText: hasModifierGroupConflict
-          ? t('settings.shortcuts.conflict_warning', { actions: t('settings.shortcuts.subsession_quick.title') })
-          : null,
+        conflictText: modifierGroupConflicts.taskPairSplit,
         modifiers: taskPairSplitModifiers,
         caps: taskPairSplitModifierCaps,
         isCustom: isCustomTaskPairSplitModifiers,

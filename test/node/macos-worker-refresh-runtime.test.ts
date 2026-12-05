@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { DAEMON_UPGRADE_BLOCK_REASON } from '../../shared/daemon-upgrade.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_MSG } from '../../shared/controlled-node-worker-refresh.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
@@ -399,6 +400,177 @@ describe('macOS worker refresh runtime', () => {
           reason: 'macos_remote_desktop_artifact_notarization_rejected',
         }));
       });
+      runtime.stop();
+    });
+  });
+
+  describe('busy-session protection and TOCTOU deferral', () => {
+    it('defers macOS worker install/refresh when RD is active at entry and replays after disconnect', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'imcodes-mac-busy-entry-'));
+      tempDirs.push(root);
+      const manifestPath = join(root, 'manifest.json');
+      await writeFile(manifestPath, JSON.stringify({ workerVersion: '2026.10.5371-dev.5816' }));
+      probeMacMetadata.mockResolvedValue({ status: 'ok', version: '2026.10.5371-dev.5816' });
+      downloadMacSet.mockResolvedValue({ componentDirectory: join(root, 'components'), manifestPath, artifactSha256: 'a'.repeat(64) });
+      selectMacSet.mockResolvedValue({ manifest: { workerVersion: '2026.9.5113-dev.5644' } });
+      promoteMacSet.mockResolvedValue({ setSha256: 'b'.repeat(64) });
+
+      let active = true;
+      const socket = new MockSocket();
+      const runtime = createControlledNodeRuntime({
+        serverUrl: 'https://im.example',
+        serverId: 'mac-busy-entry',
+        token: 'secret',
+        nodeRole: NODE_ROLE.CONTROLLED,
+      }, () => socket, {
+        platform: 'darwin',
+        arch: 'arm64',
+        remoteDesktopWorker: {
+          available: vi.fn(() => true),
+          sessionCapabilities: vi.fn(() => [REMOTE_DESKTOP_CAPABILITY]),
+          activeConnections: vi.fn(() => active ? [{}] : []),
+          close: vi.fn(),
+        },
+        macosRemoteDesktopComponentsInstalled: async () => true,
+        now: () => 10_000,
+      });
+      runtime.start();
+      socket.open();
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await vi.waitFor(() => {
+        const statuses = socket.sent.map((raw) => JSON.parse(raw)).filter((f) => f.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS);
+        expect(statuses.at(-1)).toEqual(expect.objectContaining({ phase: 'deferred', reason: 'worker_busy' }));
+      });
+      expect(downloadMacSet).not.toHaveBeenCalled();
+      expect(promoteMacSet).not.toHaveBeenCalled();
+
+      // When RD disconnects, pending macOS refresh replays automatically.
+      active = false;
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await vi.waitFor(() => expect(promoteMacSet).toHaveBeenCalledOnce());
+      runtime.stop();
+    });
+
+    it('defers macOS promotion without calling promoteMacosRemoteDesktopArtifact when RD becomes active mid-download, then replays', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'imcodes-mac-toctou-'));
+      tempDirs.push(root);
+      const manifestPath = join(root, 'manifest.json');
+      await writeFile(manifestPath, JSON.stringify({ workerVersion: '2026.10.5371-dev.5816' }));
+      probeMacMetadata.mockResolvedValue({ status: 'ok', version: '2026.10.5371-dev.5816' });
+      selectMacSet.mockResolvedValue({ manifest: { workerVersion: '2026.9.5113-dev.5644' } });
+      promoteMacSet.mockResolvedValue({ setSha256: 'b'.repeat(64) });
+
+      let active = false;
+      let releaseDownload!: () => void;
+      let finishDownload!: () => void;
+      const dlStarted = new Promise<void>((r) => { releaseDownload = r; });
+      const dlGate = new Promise<void>((r) => { finishDownload = r; });
+      let attempt = 0;
+      downloadMacSet.mockImplementation(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          releaseDownload();
+          await dlGate;
+        }
+        return { componentDirectory: join(root, 'components'), manifestPath, artifactSha256: 'a'.repeat(64) };
+      });
+
+      const socket = new MockSocket();
+      const runtime = createControlledNodeRuntime({
+        serverUrl: 'https://im.example',
+        serverId: 'mac-toctou',
+        token: 'secret',
+        nodeRole: NODE_ROLE.CONTROLLED,
+      }, () => socket, {
+        platform: 'darwin',
+        arch: 'arm64',
+        remoteDesktopWorker: {
+          available: vi.fn(() => true),
+          sessionCapabilities: vi.fn(() => [REMOTE_DESKTOP_CAPABILITY]),
+          activeConnections: vi.fn(() => active ? [{}] : []),
+          close: vi.fn(),
+        },
+        macosRemoteDesktopComponentsInstalled: async () => true,
+        now: () => 10_000,
+      });
+      runtime.start();
+      socket.open();
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await dlStarted;
+      active = true;
+      finishDownload();
+
+      await vi.waitFor(() => {
+        const statuses = socket.sent.map((raw) => JSON.parse(raw)).filter((f) => f.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS);
+        expect(statuses.at(-1)).toEqual(expect.objectContaining({ phase: 'deferred', reason: 'worker_busy' }));
+      });
+      expect(promoteMacSet).not.toHaveBeenCalled();
+
+      // When RD ends -> deferred refresh runs to completion and promotes!
+      active = false;
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await vi.waitFor(() => expect(promoteMacSet).toHaveBeenCalledOnce());
+      runtime.stop();
+    });
+
+    it('blocks daemon.upgrade (with SESSION_BUSY) while macOS commit fence is held during promote/startup and replays once on release', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'imcodes-mac-fence-upgrade-'));
+      tempDirs.push(root);
+      const manifestPath = join(root, 'manifest.json');
+      await writeFile(manifestPath, JSON.stringify({ workerVersion: '2026.10.5371-dev.5816' }));
+      probeMacMetadata.mockResolvedValue({ status: 'ok', version: '2026.10.5371-dev.5816' });
+      selectMacSet.mockResolvedValue({ manifest: { workerVersion: '2026.9.5113-dev.5644' } });
+      downloadMacSet.mockResolvedValue({ componentDirectory: join(root, 'components'), manifestPath, artifactSha256: 'a'.repeat(64) });
+
+      let releasePromote!: () => void;
+      let promoteEntered!: () => void;
+      const promoteStarted = new Promise<void>((r) => { promoteEntered = r; });
+      const promoteGate = new Promise<void>((r) => { releasePromote = r; });
+      promoteMacSet.mockImplementation(async () => {
+        promoteEntered();
+        await promoteGate;
+        return { setSha256: 'b'.repeat(64) };
+      });
+
+      const startSelfUpgrade = vi.fn(async () => ({ ok: true, targetVersion: '2026.11.1-test' }));
+      const socket = new MockSocket();
+      const runtime = createControlledNodeRuntime({
+        serverUrl: 'https://im.example',
+        serverId: 'mac-fence-upgrade',
+        token: 'secret',
+        nodeRole: NODE_ROLE.CONTROLLED,
+      }, () => socket, {
+        platform: 'darwin',
+        arch: 'arm64',
+        macosRemoteDesktopComponentsInstalled: async () => true,
+        startSelfUpgrade: startSelfUpgrade as never,
+        now: () => 10_000,
+      });
+
+      runtime.start();
+      socket.open();
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await promoteStarted;
+
+      // Promote now holds remoteDesktopCommitFence while RD itself has 0 active connections!
+      socket.emit('message', JSON.stringify({ type: 'daemon.upgrade', targetVersion: '2026.11.1-test' }));
+      await vi.waitFor(() => {
+        const blocked = socket.sent.map((raw) => JSON.parse(raw)).filter((f) => f.type === DAEMON_MSG.UPGRADE_BLOCKED);
+        expect(blocked.at(-1)).toEqual(expect.objectContaining({
+          reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+          targetVersion: '2026.11.1-test',
+        }));
+      });
+      expect(startSelfUpgrade).not.toHaveBeenCalled();
+
+      // Releasing promote finishes startup + releases fence -> pending upgrade replays exactly once!
+      releasePromote();
+      await vi.waitFor(() => expect(startSelfUpgrade).toHaveBeenCalledTimes(1));
+      expect(startSelfUpgrade).toHaveBeenCalledWith(
+        expect.anything(),
+        '2026.11.1-test',
+        expect.objectContaining({ canHandoff: expect.any(Function) }),
+      );
       runtime.stop();
     });
   });

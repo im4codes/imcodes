@@ -14,6 +14,7 @@ import {
 } from '../agy-incognito-isolation.js';
 import { inIncognitoContext, setSessionIncognito } from '../../../shared/session-incognito-context.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
+import { SharedContextDispatchError, getTurnPayloadSystemPromptRebuilder, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 
 const AGY_EMITTED_TEXT_STEP_LIMIT = 512;
 /**
@@ -60,13 +61,13 @@ const AGY_EMITTED_TEXT_STEP_LIMIT = 512;
 
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { realpathSync, statSync } from 'node:fs';
+import fs, { realpathSync, statSync } from 'node:fs';
 import { once } from 'node:events';
 import { homedir } from 'node:os';
 import { Readable, Writable } from 'node:stream';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ndJsonStream,
   RequestError,
@@ -98,9 +99,11 @@ import { acpPlanEntriesToInput } from './acp-plan.js';
 import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
   isSessionControlCommandText,
+  isSlashControlCommandText,
 } from '../../../shared/session-control-commands.js';
 import type {
   TransportProvider,
+  ProviderActiveWorkSnapshotOptions,
   ProviderCapabilities,
   ProviderConfig,
   ProviderError,
@@ -248,6 +251,10 @@ export interface AcpCliProviderProfile {
   strictModelSelection?: boolean;
   /** Preferred default model for brand-new sessions when supported by the catalogue. */
   defaultModel?: string;
+  /** Default timeout (ms) for session/new, session/load, and session/resume RPCs
+   *  when neither KimiSdkProviderOptions.sessionRpcTimeoutMs nor
+   *  IMCODES_ACP_SESSION_RPC_TIMEOUT_MS is set. */
+  defaultSessionRpcTimeoutMs?: number;
   runtimeSubagent?: {
     provider: SdkSubagentProvider;
     providerKind: SdkSubagentProviderKind;
@@ -314,6 +321,10 @@ interface KimiSdkSessionState {
   acpSessionId?: string;
   /** True once newSession or loadSession has returned successfully. */
   loaded: boolean;
+  /** True once newSession or loadSession for the active child has returned a non-empty availableModels catalog. */
+  sessionModelCatalogLoaded?: boolean;
+  /** Wakes a cold-start empty-catalog retry sleep immediately on cancel/disposal. */
+  coldStartRetryWake?: () => void;
   /** True once setSessionMode(default) has been accepted for this session. */
   modeApplied: boolean;
   /** Set while a `prompt` RPC is in flight. */
@@ -519,6 +530,7 @@ const DEFAULT_ACP_CANCEL_GRACE_MS = 3_000;
 const DEFAULT_ACP_SESSION_RPC_TIMEOUT_MS = 30_000;
 const DEFAULT_ACP_MODE_MODEL_RPC_TIMEOUT_MS = 15_000;
 const DEFAULT_ACP_WRITE_TIMEOUT_MS = 10_000;
+const DEFAULT_ACP_COLD_START_CATALOG_RETRY_DELAY_MS = 800;
 const ACP_RPC_TIMEOUT_MARKER = Symbol('acpRpcTimeout');
 
 export interface KimiSdkProviderOptions {
@@ -526,6 +538,19 @@ export interface KimiSdkProviderOptions {
   sessionRpcTimeoutMs?: number;
   modeModelRpcTimeoutMs?: number;
   acpWriteTimeoutMs?: number;
+  coldStartCatalogRetryDelayMs?: number;
+}
+
+function readAcpDelayOption(override: number | undefined, envKey: string, fallback: number): number {
+  if (typeof override === 'number' && Number.isFinite(override) && override >= 0) {
+    return Math.round(override);
+  }
+  const raw = process.env[envKey];
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return fallback;
 }
 
 function readAcpTimeoutOption(override: number | undefined, envKey: string, fallback: number): number {
@@ -538,6 +563,13 @@ function readAcpTimeoutOption(override: number | undefined, envKey: string, fall
     if (Number.isFinite(parsed) && parsed > 0) return Math.max(10, parsed);
   }
   return fallback;
+}
+
+export function resolveAcpSessionRpcTimeoutMs(
+  override?: number,
+  profileDefault = DEFAULT_ACP_SESSION_RPC_TIMEOUT_MS,
+): number {
+  return readAcpTimeoutOption(override, 'IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', profileDefault);
 }
 
 function isAcpRpcTimeoutError(err: unknown): boolean {
@@ -696,6 +728,37 @@ export class KimiSdkProvider implements TransportProvider {
       : this.systemPromptMetaAppendSupported;
   }
 
+  private async teardownIsolatedTransportSlot(transport: IsolatedAcpTransport): Promise<void> {
+    const isolatedChild = transport.child;
+    transport.child = null;
+    transport.connection = null;
+    transport.initPromise = null;
+    transport.sessionListSupported = false;
+    transport.systemPromptMetaAppendSupported = false;
+
+    if (isolatedChild) {
+      // Call killProcessTree even when the root ACP child already exited: same-group
+      // descendants/native workers can outlive the exited leader and must be reaped
+      // before deleting incognitoEnv.homeDir or hibernating a per-session process.
+      const alive = isolatedChild.exitCode === null && isolatedChild.signalCode === null;
+      const exitPromise = alive ? once(isolatedChild, 'exit').catch(() => {}) : null;
+      if (alive) {
+        try { isolatedChild.stdin?.end(); } catch { /* noop */ }
+      }
+      await killProcessTree(isolatedChild, { ownsProcessGroup: true, gracefulMs: 200 });
+      if (exitPromise && isolatedChild.exitCode === null && isolatedChild.signalCode === null) {
+        await Promise.race([
+          exitPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 500)),
+        ]);
+      }
+    }
+    if (transport.incognitoEnv) {
+      await transport.incognitoEnv.cleanup();
+      transport.incognitoEnv = undefined;
+    }
+  }
+
   private async disposeIsolatedSession(
     state: KimiSdkSessionState,
     opts?: { removeSession?: boolean; bestEffortCloseSession?: boolean; preserveResumeId?: boolean; hibernationReason?: string },
@@ -709,6 +772,9 @@ export class KimiSdkProvider implements TransportProvider {
     }
     const run = (async () => {
       this.clearCancelGraceTimer(state);
+      if (opts?.removeSession) state.cancelled = true;
+      state.coldStartRetryWake?.();
+      state.coldStartRetryWake = undefined;
       this.interruptAndCloseAgyBridges(state.routeId, state);
       if (state.incognito) state.disposed = true;
       const transport = state.isolatedTransport;
@@ -739,6 +805,7 @@ export class KimiSdkProvider implements TransportProvider {
         state.acpSessionId = undefined;
       }
       state.loaded = false;
+      state.sessionModelCatalogLoaded = false;
       state.modeApplied = false;
       state.confirmedModel = undefined;
       state.modelApplyRequest = undefined;
@@ -754,35 +821,8 @@ export class KimiSdkProvider implements TransportProvider {
       }
 
       if (!transport) return;
-      const isolatedChild = transport.child;
       state.isolatedTransport = undefined;
-      transport.child = null;
-      transport.connection = null;
-      transport.initPromise = null;
-      transport.sessionListSupported = false;
-      transport.systemPromptMetaAppendSupported = false;
-
-      if (isolatedChild) {
-        // Call killProcessTree even when the root ACP child already exited: same-group
-        // descendants/native workers can outlive the exited leader and must be reaped
-        // before deleting incognitoEnv.homeDir or hibernating a per-session process.
-        const alive = isolatedChild.exitCode === null && isolatedChild.signalCode === null;
-        const exitPromise = alive ? once(isolatedChild, 'exit').catch(() => {}) : null;
-        if (alive) {
-          try { isolatedChild.stdin?.end(); } catch { /* noop */ }
-        }
-        await killProcessTree(isolatedChild, { ownsProcessGroup: true, gracefulMs: 200 });
-        if (exitPromise && isolatedChild.exitCode === null && isolatedChild.signalCode === null) {
-          await Promise.race([
-            exitPromise,
-            new Promise<void>((resolve) => setTimeout(resolve, 500)),
-          ]);
-        }
-      }
-      if (transport.incognitoEnv) {
-        await transport.incognitoEnv.cleanup();
-        transport.incognitoEnv = undefined;
-      }
+      await this.teardownIsolatedTransportSlot(transport);
     })();
     state.isolatedDisposeInFlight = run;
     try {
@@ -833,16 +873,17 @@ export class KimiSdkProvider implements TransportProvider {
     };
   }
 
-  getActiveWorkSnapshot(sessionId: string): ProviderActiveWorkSnapshot | null {
+  getActiveWorkSnapshot(sessionId: string, options?: ProviderActiveWorkSnapshotOptions): ProviderActiveWorkSnapshot | null {
     const state = this.sessions.get(sessionId);
     if (!state) return null;
+    const nowMs = Date.now();
     if (
       this.id === AGY_SDK_PROVIDER_ID
       && state.agyReactive
       && !state.promptInFlight
     ) {
       const reactiveActivityAt = state.agyReactiveLastActivityAt ?? state.agyReactiveSinceMs ?? state.lastActivityAt ?? 0;
-      if (Date.now() - reactiveActivityAt >= AGY_STALE_REACTIVE_SILENCE_MS) {
+      if (nowMs - reactiveActivityAt >= AGY_STALE_REACTIVE_SILENCE_MS) {
         setAgyReactive(state, false);
         this.syncAgyStatusAfterTurn(sessionId, state);
         this.scheduleDeferredSharedRecycleIfDrained();
@@ -857,6 +898,13 @@ export class KimiSdkProvider implements TransportProvider {
       ? 1
       : 0;
     const backgroundStatusCount = backgroundTaskCount + reactiveWorkCount;
+    const lastBackgroundProgressAt = this.id === AGY_SDK_PROVIDER_ID && backgroundTaskCount > 0
+      ? (
+          options?.sampleBackgroundProgress
+            ? resolveAgyBackgroundTasksProgressAt(state.agyBackgroundTasks, nowMs)
+            : readCachedAgyBackgroundTasksProgressAt(state.agyBackgroundTasks)
+        )
+      : undefined;
     const acpActiveToolCount = [...state.toolCalls.values()]
       .filter((tool) => tool.status === 'pending' || tool.status === 'in_progress').length;
     const hasNativeRunningTool = this.id === AGY_SDK_PROVIDER_ID
@@ -878,11 +926,12 @@ export class KimiSdkProvider implements TransportProvider {
       ...(this.id === AGY_SDK_PROVIDER_ID ? {
         backgroundWorkCount: backgroundStatusCount,
         ...(backgroundStatusCount > 0 ? { backgroundSessionStatus: 'running' as const } : {}),
+        ...(lastBackgroundProgressAt !== undefined ? { lastBackgroundProgressAt } : {}),
       } : {}),
       activeToolCount,
       busyReasons,
       providerDiagnosticGeneration: state.acpSessionId ?? null,
-      updatedAt: Date.now(),
+      updatedAt: nowMs,
     };
   }
 
@@ -899,6 +948,8 @@ export class KimiSdkProvider implements TransportProvider {
       this.cancelPendingApprovals();
       const states = [...this.sessions.values()];
       for (const state of states) {
+        state.cancelled = true;
+        state.coldStartRetryWake?.();
         this.clearCancelGraceTimer(state);
         this.interruptAndCloseAgyBridges(state.routeId, state);
       }
@@ -948,7 +999,9 @@ export class KimiSdkProvider implements TransportProvider {
     );
     if (prior) {
       this.interruptAndCloseAgyBridges(prior.routeId, prior);
-      if (shouldDisposePrior) prior.cancelled = true;
+      if (shouldDisposePrior || config.fresh) {
+        prior.cancelled = true;
+      }
     }
     setSessionIncognito(routeId, incognito);
     if (config.sessionName && config.sessionName !== routeId) {
@@ -982,6 +1035,9 @@ export class KimiSdkProvider implements TransportProvider {
       beforeNativeSessionStart: config.beforeNativeSessionStart ?? existing?.beforeNativeSessionStart,
       acpSessionId: config.resumeId ?? existing?.acpSessionId,
       loaded: false,
+      sessionModelCatalogLoaded: (!config.fresh && existing?.isolatedTransport)
+        ? Boolean(existing.sessionModelCatalogLoaded)
+        : false,
       modeApplied: false,
       promptInFlight: false,
       promptSubmittedGeneration: null,
@@ -1030,6 +1086,13 @@ export class KimiSdkProvider implements TransportProvider {
       this.releaseAcpRoute(prior.acpSessionId, routeId);
     }
     this.sessions.set(routeId, state);
+    if (prior) {
+      // Unconditionally wake any sleeping cold-start retry on the superseded state
+      // after publishing `state` so the old ready loop observes ownership loss at once
+      // even when its isolatedTransport was already cleared before retry.
+      prior.coldStartRetryWake?.();
+      prior.coldStartRetryWake = undefined;
+    }
     if (state.acpSessionId) {
       this.registerAcpRoute(state.acpSessionId, routeId);
       this.emitSessionInfo(routeId, { resumeId: state.acpSessionId });
@@ -1043,6 +1106,8 @@ export class KimiSdkProvider implements TransportProvider {
   async endSession(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    state.cancelled = true;
+    state.coldStartRetryWake?.();
     this.clearCancelGraceTimer(state);
     this.cancelPendingApprovals(sessionId);
     if (this.usesIsolatedTransport(state)) {
@@ -1072,6 +1137,8 @@ export class KimiSdkProvider implements TransportProvider {
   async detachSession(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    state.cancelled = true;
+    state.coldStartRetryWake?.();
     this.clearCancelGraceTimer(state);
     this.cancelPendingApprovals(sessionId);
     if (this.usesIsolatedTransport(state)) {
@@ -1326,8 +1393,15 @@ export class KimiSdkProvider implements TransportProvider {
         && opts.toolStatus !== 'error'
         && isEligibleAgyBackgroundStartTool(opts.toolName, opts.toolInput)
       ) {
+        const logPath = extractAgyBackgroundTaskLogPath(text);
         for (const id of extractAgyBackgroundTaskStartIds(text)) {
-          if (tasks.has(id)) continue;
+          const existing = tasks.get(id);
+          if (existing) {
+            if (!existing.logPath && logPath) {
+              existing.logPath = logPath;
+            }
+            continue;
+          }
           while (tasks.size >= AGY_BACKGROUND_TASK_MAX_ACTIVE) {
             const oldestKey = tasks.keys().next().value;
             if (oldestKey === undefined) break;
@@ -1346,6 +1420,7 @@ export class KimiSdkProvider implements TransportProvider {
             description: extractAgyBackgroundTaskDescription(text, opts),
             startedAtMs: Date.now(),
             ...(opts.toolId ? { toolId: opts.toolId } : {}),
+            ...(logPath ? { logPath } : {}),
           };
           tasks.set(id, entry);
           this.emitAgyBackgroundTaskEvent(
@@ -1699,7 +1774,8 @@ export class KimiSdkProvider implements TransportProvider {
       );
       // Emit and finalize completed non-subagent PLANNER_RESPONSE text steps immediately
       // while promptInFlight stays open across long tool loops, schedule timers, or steering.
-      if ((state.promptInFlight || row.tool_calls?.length) && !hasSubagentToolCall) {
+      if ((state.promptInFlight || row.tool_calls?.length) && !hasSubagentToolCall
+        && !(state.promptInFlight && state.agyForeground?.suppressUnownedContinuationRow(row))) {
         const preserveForegroundBuffer = Boolean(!claimedByForeground && state.agyReactive && state.promptInFlight);
         this.emitAgyTranscriptStepText(sessionId, state, row, preserveForegroundBuffer);
       }
@@ -2188,8 +2264,15 @@ export class KimiSdkProvider implements TransportProvider {
     return readAcpTimeoutOption(this.acpTimeoutOptions.cancelGraceMs, 'IMCODES_ACP_CANCEL_GRACE_MS', DEFAULT_ACP_CANCEL_GRACE_MS);
   }
 
+  getSessionRpcTimeoutMs(): number {
+    return this.resolveSessionRpcTimeoutMs();
+  }
+
   private resolveSessionRpcTimeoutMs(): number {
-    return readAcpTimeoutOption(this.acpTimeoutOptions.sessionRpcTimeoutMs, 'IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', DEFAULT_ACP_SESSION_RPC_TIMEOUT_MS);
+    return resolveAcpSessionRpcTimeoutMs(
+      this.acpTimeoutOptions.sessionRpcTimeoutMs,
+      this.profile.defaultSessionRpcTimeoutMs,
+    );
   }
 
   private resolveModeModelRpcTimeoutMs(): number {
@@ -2297,6 +2380,7 @@ export class KimiSdkProvider implements TransportProvider {
     }
     state.modelRevision++;
     state.stoppedByCancel = true;
+    state.coldStartRetryWake?.();
     const hadBackgroundOrOpenTools = (state.agyBackgroundTasks?.size ?? 0) > 0
       || Boolean(state.agyReactive)
       || (state.agySubagents?.activeCount() ?? 0) > 0
@@ -2594,14 +2678,24 @@ export class KimiSdkProvider implements TransportProvider {
     return [...this.profile.args, ...extraFlags];
   }
 
-  private async startPerSessionAcpServer(sessionId: string, state: KimiSdkSessionState): Promise<void> {
+  private async startPerSessionAcpServer(
+    sessionId: string,
+    state: KimiSdkSessionState,
+    assertOwner?: () => void,
+  ): Promise<void> {
+    assertOwner?.();
     if (!this.config) {
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, `${this.profile.displayName} ACP server not connected`, false);
     }
     if (state.isolatedTransport) {
       await this.disposeIsolatedSession(state, { bestEffortCloseSession: true, preserveResumeId: true });
+      assertOwner?.();
     }
     await this.evictWarmPerSessionsIfNeeded(sessionId);
+    assertOwner?.();
+    if (!this.config) {
+      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, `${this.profile.displayName} ACP server not connected`, false);
+    }
     const transport: IsolatedAcpTransport = {
       child: null,
       connection: null,
@@ -2612,13 +2706,28 @@ export class KimiSdkProvider implements TransportProvider {
     state.isolatedTransport = transport;
     try {
       await this.startAcpServer(this.config, { sessionId, state, transport }, { refreshExecutable: true });
+      assertOwner?.();
     } catch (error) {
-      await this.disposeIsolatedSession(state, { preserveResumeId: true });
+      const currentOwner = this.sessions.get(sessionId);
+      const successorAdoptedTransport = Boolean(
+        currentOwner && currentOwner !== state && currentOwner.isolatedTransport === transport,
+      );
+      if (state.isolatedTransport === transport) {
+        state.isolatedTransport = undefined;
+      }
+      if (!successorAdoptedTransport) {
+        await this.teardownIsolatedTransportSlot(transport);
+      }
       throw error;
     }
   }
 
-  private async startIsolatedAcpServer(sessionId: string, state: KimiSdkSessionState): Promise<void> {
+  private async startIsolatedAcpServer(
+    sessionId: string,
+    state: KimiSdkSessionState,
+    assertOwner?: () => void,
+  ): Promise<void> {
+    assertOwner?.();
     if (!this.config) {
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, `${this.profile.displayName} ACP server not connected`, false);
     }
@@ -2629,9 +2738,14 @@ export class KimiSdkProvider implements TransportProvider {
       ?? resolveAgySourceHome(state.env, this.config.env as Record<string, string> | undefined);
     if (state.isolatedTransport) {
       await this.disposeIsolatedSession(state);
+      assertOwner?.();
       state.disposed = false;
     }
     await reclaimOrphanedAgyIncognitoHomes().catch(() => 0);
+    assertOwner?.();
+    if (!this.config) {
+      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, `${this.profile.displayName} ACP server not connected`, false);
+    }
     const incognitoEnv = createAgyIncognitoEnvSync(sourceHome, { skipReclaim: true });
     state.env = { ...(state.env ?? {}), ...incognitoEnv.env };
     const transport: IsolatedAcpTransport = {
@@ -2646,8 +2760,18 @@ export class KimiSdkProvider implements TransportProvider {
     state.isolatedTransport = transport;
     try {
       await this.startAcpServer(this.config, { sessionId, state, transport, incognitoEnv });
+      assertOwner?.();
     } catch (error) {
-      await this.disposeIsolatedSession(state);
+      const currentOwner = this.sessions.get(sessionId);
+      const successorAdoptedTransport = Boolean(
+        currentOwner && currentOwner !== state && currentOwner.isolatedTransport === transport,
+      );
+      if (state.isolatedTransport === transport) {
+        state.isolatedTransport = undefined;
+      }
+      if (!successorAdoptedTransport) {
+        await this.teardownIsolatedTransportSlot(transport);
+      }
       throw error;
     }
   }
@@ -3075,11 +3199,11 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnStartedAtMs = Date.now();
     state.promptSubmittedGeneration = null;
     (state.activePromptGenerations ??= new Set()).add(generation);
+    let promptDispatched = false;
     try {
-      const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
-      const sessionContractKey = sessionSystemContractKey(sessionSystemText);
+      const resolveSessionSystemText = () => getProviderSystemTextParts(rematerializeOutboundPayload(payload)).sessionSystemText;
       await this.ensureSessionReady(sessionId, state, {
-        sessionSystemText,
+        resolveSessionSystemText,
         syncMetaOnLoaded: true,
         expectedGeneration: generation,
       });
@@ -3088,6 +3212,23 @@ export class KimiSdkProvider implements TransportProvider {
       this.assertCurrentSession(sessionId, state, undefined, generation);
       await this.checkSessionCompaction(sessionId);
       this.assertCurrentSession(sessionId, state, undefined, generation);
+      if (state.agyForeground?.hasInteractiveContinuation()) {
+        // Process already-written input/peer boundaries before taking the new
+        // prompt cursor, including a read from a just-rotated transcript.
+        await state.agyBridges?.get(state.acpSessionId!)?.flush();
+        this.assertCurrentSession(sessionId, state, undefined, generation);
+      }
+      // Re-materialize outbound payload synchronously right before prompt construction so any
+      // revocation/actor shift during async session readiness/compaction drops protected identity.
+      const outboundRebuilder = getTurnPayloadSystemPromptRebuilder(payload);
+      if (outboundRebuilder) {
+        const rematerialized = outboundRebuilder.rematerializeOutbound();
+        if (rematerialized !== payload) {
+          payload = rematerialized;
+        }
+      }
+      const effectiveSessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
+      const effectiveContractKey = sessionSystemContractKey(effectiveSessionSystemText);
       // Start the turn's delta buffer clean. (During loadSession the replay
       // flag already suppresses accumulation; this belt-and-suspenders reset
       // also catches any stray state left by a prior turn that errored out
@@ -3099,15 +3240,17 @@ export class KimiSdkProvider implements TransportProvider {
       const deliveredViaMeta = Boolean(
         metaAppendSupported
         && (
-          sessionContractKey === undefined
+          effectiveContractKey === undefined
             ? !state.sessionSystemTextMetaDelivered
-            : state.sessionSystemTextMetaDelivered && state.sessionSystemTextInjected === sessionContractKey
+            : state.sessionSystemTextMetaDelivered && state.sessionSystemTextInjected === effectiveContractKey
         ),
       );
-      const isSlashControl = payload.userMessage?.trim().startsWith('/') === true;
+      payload = rematerializeOutboundPayload(payload);
+      const isSlashControl = isSlashControlCommandText(payload.userMessage);
+      const latestSessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
       const includeSessionSystemText = isSlashControl || deliveredViaMeta
         ? false
-        : shouldInjectSessionSystemContract(state.sessionSystemTextInjected, sessionSystemText);
+        : shouldInjectSessionSystemContract(state.sessionSystemTextInjected, latestSessionSystemText);
       const compactControl = isSessionControlCommandText(payload.userMessage, 'compact');
       if (this.id === AGY_SDK_PROVIDER_ID) {
         state.agyCompactControl = compactControl;
@@ -3122,8 +3265,8 @@ export class KimiSdkProvider implements TransportProvider {
             ? (payload.assembledMessage || payload.userMessage)
             : composeMessageSideProviderPrompt(payload, { includeSessionSystemText }),
         );
-        if (deliveredViaMeta && sessionSystemText && !state.agyContextUsageMetaSeeded) {
-          meter.addText(sessionSystemText);
+        if (deliveredViaMeta && effectiveSessionSystemText && !state.agyContextUsageMetaSeeded) {
+          meter.addText(effectiveSessionSystemText);
           state.agyContextUsageMetaSeeded = true;
         }
       }
@@ -3141,7 +3284,7 @@ export class KimiSdkProvider implements TransportProvider {
           generation,
           promptText,
           false,
-          undefined,
+          state.agyBridges?.get(state.acpSessionId!)?.currentCursor(),
           companionAliases,
         );
       }
@@ -3150,6 +3293,7 @@ export class KimiSdkProvider implements TransportProvider {
         prompt: promptBlocks,
         messageId: randomUUID(),
       }));
+      promptDispatched = true;
       this.promptTerminals.set(state, turn);
       this.trackPromptSettlement(
         connection!,
@@ -3159,7 +3303,7 @@ export class KimiSdkProvider implements TransportProvider {
         (result: PromptResponse) => {
           if (this.profile.steeringPrompts && !state.activePromptGenerations?.has(generation)) return;
           return this.settleOwnedAcpPrompt(sessionId, state, generation, result,
-            includeSessionSystemText ? sessionContractKey : undefined, compactControl);
+            includeSessionSystemText ? effectiveContractKey : undefined, compactControl);
         },
         (err: unknown) => {
           this.failTurn(sessionId, state, generation, err);
@@ -3187,6 +3331,10 @@ export class KimiSdkProvider implements TransportProvider {
         }
       }
     } catch (err) {
+      if (!promptDispatched && err instanceof SharedContextDispatchError) {
+        this.failTurn(sessionId, state, generation, err, { emitError: false });
+        throw err;
+      }
       this.failTurn(sessionId, state, generation, err);
       throw this.normalizeError(err);
     }
@@ -3200,6 +3348,13 @@ export class KimiSdkProvider implements TransportProvider {
       this.assertCurrentSession(sessionId,state);
       if (!state.activePromptGenerations?.has(generation)) return;
       let attributedRow: AgyTranscriptRow | undefined;
+      if (owner && !owner.authoritative && state.activePromptGenerations.size === 1
+        && result.stopReason !== 'cancelled' && !compactControl) {
+        // A question may settle while ACP is still the text authority, then
+        // its absorbed answer can invoke a native subagent. Remember the
+        // native interactive boundary without changing ACP's output path.
+        owner.settle(owner.resolveAggregateGeneration(generation));
+      }
       if (owner?.authoritative
         && state.activePromptGenerations.size === 1
         && result.stopReason !== 'cancelled'
@@ -3278,6 +3433,7 @@ export class KimiSdkProvider implements TransportProvider {
     state: KimiSdkSessionState,
     generation: number,
     error: unknown,
+    options?: { emitError?: boolean },
   ): void {
     if (this.sessions.get(sessionId) !== state) return;
     const run = this.steeringRunTerminals.get(state);
@@ -3305,7 +3461,7 @@ export class KimiSdkProvider implements TransportProvider {
     const previousTurnModel = state.turnModel;
     state.turnModel = undefined;
     state.cancelled = false;
-    state.stoppedByCancel = true;
+    state.stoppedByCancel = options?.emitError !== false;
     state.agyCompactControl = undefined;
     state.agyLastEmittedStepIndex = undefined;
     this.retireOpenToolCalls(sessionId, state, {
@@ -3313,7 +3469,7 @@ export class KimiSdkProvider implements TransportProvider {
       terminalReason: 'provider_error',
       decisionReason: 'turn_failed',
     });
-    if (!this.supportsSystemPromptMetaForState(state)) {
+    if (options?.emitError !== false && !this.supportsSystemPromptMetaForState(state)) {
       state.sessionSystemTextInjected = undefined;
     }
     this.cancelPendingApprovals(sessionId);
@@ -3323,7 +3479,9 @@ export class KimiSdkProvider implements TransportProvider {
     state.lastActivityAt = Date.now();
     this.refreshIdleHibernateTimer();
     if (this.isDisconnecting) return;
-    this.emitError(sessionId, this.normalizeError(error));
+    if (options?.emitError !== false) {
+      this.emitError(sessionId, this.normalizeError(error));
+    }
     this.reconcileStrictSessionModelOnIdle(sessionId, state, previousTurnModel);
     this.scheduleDeferredSharedRecycleIfDrained();
   }
@@ -3353,10 +3511,16 @@ export class KimiSdkProvider implements TransportProvider {
     state: KimiSdkSessionState,
     sessionSystemOptions?: {
       sessionSystemText?: string;
+      resolveSessionSystemText?: () => string | undefined;
       syncMetaOnLoaded?: boolean;
       expectedGeneration?: number;
     },
   ): Promise<void> {
+    const resolveFreshSystemText = (): string | undefined => (
+      sessionSystemOptions?.resolveSessionSystemText
+        ? sessionSystemOptions.resolveSessionSystemText()
+        : sessionSystemOptions?.sessionSystemText
+    )?.trim() || undefined;
     const expectedGeneration = sessionSystemOptions?.expectedGeneration;
     if (state.isolatedDisposeInFlight) {
       await state.isolatedDisposeInFlight;
@@ -3379,12 +3543,24 @@ export class KimiSdkProvider implements TransportProvider {
 
     let beforeNativeStartRan = false;
     let sharedRecycleRetried = false;
+    let emptyCatalogRetried = false;
+    const isReadyOwnerActive = (): boolean => (
+      this.sessions.get(sessionId) === state
+      && !state.cancelled
+      && (expectedGeneration === undefined || (state.turnGeneration === expectedGeneration && state.settledGeneration < expectedGeneration))
+    );
+    const assertReadyOwner = (): void => {
+      if (!isReadyOwnerActive()) {
+        throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
+      }
+    };
 
     while (true) {
+      assertReadyOwner();
       if (state.incognito) {
         const existingTransport = state.isolatedTransport;
         if (!existingTransport?.connection || !existingTransport.child || existingTransport.child.killed || existingTransport.child.exitCode !== null) {
-          await this.startIsolatedAcpServer(sessionId, state);
+          await this.startIsolatedAcpServer(sessionId, state, assertReadyOwner);
         }
       } else if (this.profile.perSessionTransport) {
         this.sharedSessionReadyInFlight.add(sessionId);
@@ -3403,6 +3579,7 @@ export class KimiSdkProvider implements TransportProvider {
         );
         if (alive && (this.hasExecutableFingerprintChanged(existingTransport?.executableFingerprint) || cwdChanged)) {
           await this.disposeIsolatedSession(state, { bestEffortCloseSession: true, preserveResumeId: true });
+          assertReadyOwner();
         }
         if (
           !state.isolatedTransport?.connection
@@ -3410,7 +3587,7 @@ export class KimiSdkProvider implements TransportProvider {
           || state.isolatedTransport.child.killed
           || state.isolatedTransport.child.exitCode !== null
         ) {
-          await this.startPerSessionAcpServer(sessionId, state);
+          await this.startPerSessionAcpServer(sessionId, state, assertReadyOwner);
         }
       } else {
         if (!state.loaded && (this.pendingSharedRecycle || this.hasSharedExecutableChanged())) {
@@ -3436,6 +3613,7 @@ export class KimiSdkProvider implements TransportProvider {
       if (!state.incognito) this.sharedSessionReadyInFlight.add(sessionId);
       const wasLoadedOnEntry = state.loaded;
       let coldStartModelConfigFailed = false;
+      let coldStartCatalogUnavailable = false;
       try {
         await this.initPromiseForState(state);
         this.assertCurrentSession(sessionId, state, connection, expectedGeneration);
@@ -3460,23 +3638,32 @@ export class KimiSdkProvider implements TransportProvider {
                 reconcilePersistedAgyWorkspace(effectiveHomeDir, state.acpSessionId, state.cwd);
               }
               const useMeta = this.supportsSystemPromptMetaForState(state);
-              const trimmedSystemText = sessionSystemOptions?.sessionSystemText?.trim() || undefined;
-              const plan = useMeta
-                ? resolveAgyResumeSystemPromptMeta({
-                    persistedPrompt: effectiveHomeDir
-                      ? readPersistedAgySystemPrompt(effectiveHomeDir, state.acpSessionId)
-                      : null,
-                    trimmedSystemText,
-                    hasDeliveredMeta: Boolean(state.sessionSystemTextMetaDelivered),
-                    activeSlotBOverride: state.agySlotBIdentityOverride,
-                  })
-                : undefined;
-              const metaToSend = plan?.metaToSend;
-              await this.resumeOrLoadAcpSession(sessionId, state, connection, metaToSend, expectedGeneration);
-              if (plan) {
-                state.sessionSystemTextInjected = plan.nextInjectedKey;
-                state.sessionSystemTextMetaDelivered = plan.nextMetaDelivered;
-                state.agySlotBIdentityOverride = plan.nextSlotBOverride;
+              const persistedPrompt = effectiveHomeDir
+                ? readPersistedAgySystemPrompt(effectiveHomeDir, state.acpSessionId)
+                : null;
+              let appliedPlan: ReturnType<typeof resolveAgyResumeSystemPromptMeta> | undefined;
+              await this.resumeOrLoadAcpSession(
+                sessionId,
+                state,
+                connection,
+                useMeta
+                  ? () => {
+                      const plan = resolveAgyResumeSystemPromptMeta({
+                        persistedPrompt,
+                        trimmedSystemText: resolveFreshSystemText(),
+                        hasDeliveredMeta: Boolean(state.sessionSystemTextMetaDelivered),
+                        activeSlotBOverride: state.agySlotBIdentityOverride,
+                      });
+                      appliedPlan = plan;
+                      return plan.metaToSend;
+                    }
+                  : undefined,
+                expectedGeneration,
+              );
+              if (appliedPlan) {
+                state.sessionSystemTextInjected = appliedPlan.nextInjectedKey;
+                state.sessionSystemTextMetaDelivered = appliedPlan.nextMetaDelivered;
+                state.agySlotBIdentityOverride = appliedPlan.nextSlotBOverride;
               }
             } catch (err) {
               if (isWorkerSpawnMissingExecutableError(err)) throw err;
@@ -3493,10 +3680,10 @@ export class KimiSdkProvider implements TransportProvider {
               );
               this.releaseAcpRoute(state.acpSessionId, state.routeId);
               state.acpSessionId = undefined;
-              await this.createFreshAcpSession(sessionId, state, sessionSystemOptions?.sessionSystemText, expectedGeneration);
+              await this.createFreshAcpSession(sessionId, state, resolveFreshSystemText, expectedGeneration);
             }
           } else {
-            await this.createFreshAcpSession(sessionId, state, sessionSystemOptions?.sessionSystemText, expectedGeneration);
+            await this.createFreshAcpSession(sessionId, state, resolveFreshSystemText, expectedGeneration);
           }
         } else if (
           sessionSystemOptions?.syncMetaOnLoaded
@@ -3508,25 +3695,41 @@ export class KimiSdkProvider implements TransportProvider {
           && state.promptSubmittedGeneration === null
           && (state.activePromptGenerations?.size ?? 0) <= 1
         ) {
-          const trimmedSystemText = sessionSystemOptions.sessionSystemText?.trim() || undefined;
-          const targetKey = sessionSystemContractKey(trimmedSystemText);
+          const initialTrimmedText = resolveFreshSystemText();
+          const targetKey = sessionSystemContractKey(initialTrimmedText);
           const needsSetOrRefresh = targetKey !== undefined && state.sessionSystemTextInjected !== targetKey;
           const needsClear = targetKey === undefined && Boolean(state.sessionSystemTextMetaDelivered);
           if (needsSetOrRefresh || needsClear) {
-            const plan = resolveAgyResumeSystemPromptMeta({
-              persistedPrompt: this.id === AGY_SDK_PROVIDER_ID && state.acpSessionId && !state.incognito
-                ? readPersistedAgySystemPrompt(this.resolveEffectiveHomeDir(state), state.acpSessionId)
-                : null,
-              trimmedSystemText,
+            const persistedPrompt = this.id === AGY_SDK_PROVIDER_ID && state.acpSessionId && !state.incognito
+              ? readPersistedAgySystemPrompt(this.resolveEffectiveHomeDir(state), state.acpSessionId)
+              : null;
+            const initialPlan = resolveAgyResumeSystemPromptMeta({
+              persistedPrompt,
+              trimmedSystemText: initialTrimmedText,
               hasDeliveredMeta: Boolean(state.sessionSystemTextMetaDelivered),
               activeSlotBOverride: state.agySlotBIdentityOverride,
             });
-            if (plan.shouldSendMeta) {
-              await this.resumeOrLoadAcpSession(sessionId, state, connection, plan.metaToSend, expectedGeneration);
+            let sentPlan = initialPlan;
+            if (initialPlan.shouldSendMeta) {
+              await this.resumeOrLoadAcpSession(
+                sessionId,
+                state,
+                connection,
+                () => {
+                  sentPlan = resolveAgyResumeSystemPromptMeta({
+                    persistedPrompt,
+                    trimmedSystemText: resolveFreshSystemText(),
+                    hasDeliveredMeta: Boolean(state.sessionSystemTextMetaDelivered),
+                    activeSlotBOverride: state.agySlotBIdentityOverride,
+                  });
+                  return sentPlan.metaToSend;
+                },
+                expectedGeneration,
+              );
             }
-            state.sessionSystemTextInjected = plan.nextInjectedKey;
-            state.sessionSystemTextMetaDelivered = plan.nextMetaDelivered;
-            state.agySlotBIdentityOverride = plan.nextSlotBOverride;
+            state.sessionSystemTextInjected = sentPlan.nextInjectedKey;
+            state.sessionSystemTextMetaDelivered = sentPlan.nextMetaDelivered;
+            state.agySlotBIdentityOverride = sentPlan.nextSlotBOverride;
           }
         }
 
@@ -3572,6 +3775,9 @@ export class KimiSdkProvider implements TransportProvider {
               && this.normalizeError(err).code === PROVIDER_ERROR_CODES.CONFIG_ERROR
             ) {
               coldStartModelConfigFailed = true;
+              if (!state.sessionModelCatalogLoaded) {
+                coldStartCatalogUnavailable = true;
+              }
             }
             throw err;
           }
@@ -3607,6 +3813,44 @@ export class KimiSdkProvider implements TransportProvider {
             this.sharedSessionReadyInFlight.delete(sessionId);
             continue;
           }
+          if (coldStartCatalogUnavailable) {
+            if (!emptyCatalogRetried) {
+              if (!isReadyOwnerActive()) {
+                throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
+              }
+              const retryDelayMs = readAcpDelayOption(
+                this.acpTimeoutOptions.coldStartCatalogRetryDelayMs,
+                'IMCODES_ACP_COLD_START_CATALOG_RETRY_DELAY_MS',
+                DEFAULT_ACP_COLD_START_CATALOG_RETRY_DELAY_MS,
+              );
+              if (retryDelayMs > 0) {
+                await new Promise<void>((resolve) => {
+                  const timer = setTimeout(() => {
+                    if (state.coldStartRetryWake === wake) state.coldStartRetryWake = undefined;
+                    resolve();
+                  }, retryDelayMs);
+                  timer.unref?.();
+                  const wake = () => {
+                    clearTimeout(timer);
+                    if (state.coldStartRetryWake === wake) state.coldStartRetryWake = undefined;
+                    resolve();
+                  };
+                  state.coldStartRetryWake = wake;
+                });
+              }
+              if (!isReadyOwnerActive()) {
+                throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
+              }
+              emptyCatalogRetried = true;
+              this.sharedSessionReadyInFlight.delete(sessionId);
+              continue;
+            }
+            throw this.makeError(
+              PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+              `${this.profile.displayName} could not load its model catalog; please retry.`,
+              true,
+            );
+          }
         } else if (!state.incognito && !state.loaded && isWorkerSpawnMissingExecutableError(err)) {
           if (this.hasActiveSharedSessionWork(sessionId)) {
             this.pendingSharedRecycle = true;
@@ -3640,7 +3884,7 @@ export class KimiSdkProvider implements TransportProvider {
     sessionId: string,
     state: KimiSdkSessionState,
     connection: AcpClientConnection,
-    metaSystemText?: string,
+    metaSystemTextOrResolver?: string | (() => string | undefined),
     expectedGeneration?: number,
   ): Promise<void> {
     const loader = this.profile.resumeWithoutReplay
@@ -3659,12 +3903,17 @@ export class KimiSdkProvider implements TransportProvider {
     state.replaying = true;
     let loadResult: LoadSessionResponse | void;
     try {
-      loadResult = await this.runAcpRpcWithTimeout(rpcLabel, sessionTimeoutMs, rpcPhase, () => loader.call(connection, {
-        sessionId: state.acpSessionId!,
-        cwd: state.cwd,
-        mcpServers: this.mcpServersForState(state),
-        ...(metaSystemText !== undefined ? { _meta: buildSystemPromptAppendMeta(metaSystemText) } : {}),
-      }));
+      loadResult = await this.runAcpRpcWithTimeout(rpcLabel, sessionTimeoutMs, rpcPhase, () => {
+        const metaSystemText = typeof metaSystemTextOrResolver === 'function'
+          ? metaSystemTextOrResolver()
+          : metaSystemTextOrResolver;
+        return loader.call(connection, {
+          sessionId: state.acpSessionId!,
+          cwd: state.cwd,
+          mcpServers: this.mcpServersForState(state),
+          ...(metaSystemText !== undefined ? { _meta: buildSystemPromptAppendMeta(metaSystemText) } : {}),
+        });
+      });
       if (state.wireOrderTail) {
         const tailOutcome = await withTimeoutOutcome(state.wireOrderTail, sessionTimeoutMs);
         if (tailOutcome.timedOut) {
@@ -3684,14 +3933,14 @@ export class KimiSdkProvider implements TransportProvider {
   private async createFreshAcpSession(
     sessionId: string,
     state: KimiSdkSessionState,
-    sessionSystemText?: string,
+    sessionSystemTextOrResolver?: string | (() => string | undefined),
     expectedGeneration?: number,
   ): Promise<void> {
     this.assertCurrentSession(sessionId, state, undefined, expectedGeneration);
     state.hibernatedByImcodes = undefined;
     const connection = this.connectionForState(state)!;
     const useMeta = this.supportsSystemPromptMetaForState(state);
-    const trimmedSystemText = useMeta ? sessionSystemText?.trim() || undefined : undefined;
+    let sentTrimmedSystemText: string | undefined;
     const sessionTimeoutMs = this.resolveSessionRpcTimeoutMs();
     let result: NewSessionResponse;
     try {
@@ -3699,11 +3948,17 @@ export class KimiSdkProvider implements TransportProvider {
         `${this.profile.displayName} ACP newSession`,
         sessionTimeoutMs,
         ACP_ERROR_PHASE.NEW_SESSION,
-        () => connection.newSession({
-          cwd: state.cwd,
-          mcpServers: this.mcpServersForState(state),
-          ...(trimmedSystemText ? { _meta: buildSystemPromptAppendMeta(trimmedSystemText) } : {}),
-        }),
+        () => {
+          const rawSystemText = typeof sessionSystemTextOrResolver === 'function'
+            ? sessionSystemTextOrResolver()
+            : sessionSystemTextOrResolver;
+          sentTrimmedSystemText = useMeta ? rawSystemText?.trim() || undefined : undefined;
+          return connection.newSession({
+            cwd: state.cwd,
+            mcpServers: this.mcpServersForState(state),
+            ...(sentTrimmedSystemText ? { _meta: buildSystemPromptAppendMeta(sentTrimmedSystemText) } : {}),
+          });
+        },
       );
     } catch (error) {
       // Even a clean RPC rejection need not mean the upstream did not persist
@@ -3735,8 +3990,8 @@ export class KimiSdkProvider implements TransportProvider {
     state.loaded = true;
     state.sessionLoadEpoch++;
     state.modeApplied = false;
-    state.sessionSystemTextInjected = trimmedSystemText ? sessionSystemContractKey(trimmedSystemText) : undefined;
-    state.sessionSystemTextMetaDelivered = Boolean(trimmedSystemText);
+    state.sessionSystemTextInjected = sentTrimmedSystemText ? sessionSystemContractKey(sentTrimmedSystemText) : undefined;
+    state.sessionSystemTextMetaDelivered = Boolean(sentTrimmedSystemText);
     state.agySlotBIdentityOverride = undefined;
     state.agyContextUsageMetaSeeded = false;
     this.registerAcpRoute(state.acpSessionId, sessionId);
@@ -3808,6 +4063,7 @@ export class KimiSdkProvider implements TransportProvider {
       sessionName: state.sessionName,
       projectName: state.projectName,
       serverId: state.serverId,
+      providerId: this.id,
       cwd: state.cwd,
       env: state.env,
       contextNamespace: state.contextNamespace,
@@ -3856,6 +4112,9 @@ export class KimiSdkProvider implements TransportProvider {
   ): void {
     const currentModel = info?.models?.currentModelId;
     const available = Array.isArray(info?.models?.availableModels) ? info.models.availableModels : [];
+    if (available.length > 0) {
+      state.sessionModelCatalogLoaded = true;
+    }
     if (state.modelIsDefault && state.model && available.length > 0) {
       const supported = available.some((m: Record<string, unknown>) => String((m as Record<string, unknown>).modelId ?? (m as Record<string, unknown>).id ?? '') === state.model);
       if (!supported) {
@@ -5212,11 +5471,17 @@ interface AgyBackgroundTaskEntry {
   description: string;
   startedAtMs: number;
   toolId?: string;
+  logPath?: string;
+  lastTrustedMtimeMs?: number;
+  lastObservedSize?: number;
+  lastProgressAtMs?: number;
 }
 
 const AGY_BACKGROUND_TASK_MAX_ACTIVE = 256;
+const AGY_BACKGROUND_CLOCK_SKEW_MS = 60_000;
 const AGY_BACKGROUND_TASKS_RESTART_RE = /All your subagents and background tasks have been stopped(?:\s+due to ([^.\n]+))?\.?/i;
 const AGY_BACKGROUND_TASK_START_RE = /^\s*Tool is running as a background task with task id:\s*([A-Za-z0-9._:/-]+)/i;
+const AGY_BACKGROUND_TASK_LOG_PATH_RE = /(?:^|\n)\s*Task logs are available at:\s*([^\r\n]+)/i;
 const AGY_SYNC_OUTPUT_ENVELOPE_RE = /(?:^|\n)\s*(?:Created At:|Completed At:|The tool's output was truncated\b|Command exited with code\s+-?\d+\b|Command output:)/i;
 const AGY_BACKGROUND_SPAWNING_TOOLS = new Set(['runcommand', 'schedule', 'runworkflow']);
 const AGY_BACKGROUND_TASK_DESCRIPTION_RE = /(?:^|\n)\s*Task Description:\s*(.+)/i;
@@ -5552,6 +5817,123 @@ function extractAgyBackgroundTaskStartIds(text: string): string[] {
   const envelopeHead = logStart >= 0 ? text.slice(0, logStart) : text;
   if (AGY_SYNC_OUTPUT_ENVELOPE_RE.test(envelopeHead)) return [];
   return [match[1]];
+}
+
+export function isLocalAgyLogPath(candidate: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (!candidate) return false;
+  if (platform === 'win32') {
+    // Only local drive root paths (`C:\...` or `C:/...`). Rejects UNC shares
+    // (`\\server\share`, `//server/share`), namespace/device paths (`\\?\UNC\...`, `\\.\...`),
+    // drive-relative paths (`C:foo`), and drive-less root paths (`/foo`, `\foo`).
+    return /^[A-Za-z]:[\\/]/.test(candidate);
+  }
+  return candidate.startsWith('/') && !candidate.startsWith('//') && !candidate.startsWith('\\\\');
+}
+
+/**
+ * Extracts a local filesystem log path from Antigravity background task start output
+ * (`Task logs are available at: file:///...` or plain local absolute path).
+ * Remote hosts and Windows UNC/network paths are rejected without I/O.
+ */
+export function extractAgyBackgroundTaskLogPath(
+  text: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const logStart = text.search(/(?:^|\n)\s*Log output:/i);
+  const envelopeHead = logStart >= 0 ? text.slice(0, logStart) : text;
+  if (AGY_SYNC_OUTPUT_ENVELOPE_RE.test(envelopeHead)) return undefined;
+  const match = AGY_BACKGROUND_TASK_LOG_PATH_RE.exec(envelopeHead);
+  const raw = match?.[1]?.trim();
+  if (!raw) return undefined;
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+        return undefined;
+      }
+      const fsPath = fileURLToPath(parsed, { windows: platform === 'win32' });
+      return isLocalAgyLogPath(fsPath, platform) ? fsPath : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    return undefined;
+  }
+  return isLocalAgyLogPath(raw, platform) ? raw : undefined;
+}
+
+function refreshAgyBackgroundTaskProgress(entry: AgyBackgroundTaskEntry, nowMs: number): number | undefined {
+  if (!entry.logPath) return entry.lastProgressAtMs;
+  try {
+    const st = fs.statSync(entry.logPath);
+    if (!st.isFile()) return entry.lastProgressAtMs;
+    const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : Number.NaN;
+    const size = Number.isFinite(st.size) ? st.size : 0;
+    const mtimeTrusted = Number.isFinite(mtimeMs) && mtimeMs <= nowMs + AGY_BACKGROUND_CLOCK_SKEW_MS;
+
+    let sizeChanged = false;
+    if (entry.lastObservedSize === undefined) {
+      entry.lastObservedSize = size;
+    } else if (size !== entry.lastObservedSize) {
+      entry.lastObservedSize = size;
+      sizeChanged = true;
+    }
+
+    let mtimeAdvanced = false;
+    if (mtimeTrusted) {
+      if (entry.lastTrustedMtimeMs === undefined) {
+        entry.lastTrustedMtimeMs = mtimeMs;
+        if (mtimeMs >= entry.startedAtMs - 1_000) {
+          entry.lastProgressAtMs = Math.max(entry.lastProgressAtMs ?? 0, Math.min(mtimeMs, nowMs));
+        }
+      } else if (mtimeMs > entry.lastTrustedMtimeMs) {
+        entry.lastTrustedMtimeMs = mtimeMs;
+        mtimeAdvanced = true;
+      }
+    }
+
+    if (sizeChanged || mtimeAdvanced) {
+      entry.lastProgressAtMs = Math.max(entry.lastProgressAtMs ?? 0, nowMs);
+    }
+  } catch {
+    // Missing, deleted, or unreadable log paths gracefully produce no live progress.
+  }
+  return entry.lastProgressAtMs;
+}
+
+function readCachedAgyBackgroundTasksProgressAt(
+  tasks: Map<string, AgyBackgroundTaskEntry> | undefined,
+): number | undefined {
+  if (!tasks || tasks.size === 0) return undefined;
+  let latestProgressAt: number | undefined;
+  let checked = 0;
+  for (const entry of tasks.values()) {
+    if (checked >= AGY_BACKGROUND_TASK_MAX_ACTIVE) break;
+    checked += 1;
+    if (entry.lastProgressAtMs !== undefined && (latestProgressAt === undefined || entry.lastProgressAtMs > latestProgressAt)) {
+      latestProgressAt = entry.lastProgressAtMs;
+    }
+  }
+  return latestProgressAt;
+}
+
+function resolveAgyBackgroundTasksProgressAt(
+  tasks: Map<string, AgyBackgroundTaskEntry> | undefined,
+  nowMs: number,
+): number | undefined {
+  if (!tasks || tasks.size === 0) return undefined;
+  let latestProgressAt: number | undefined;
+  let checked = 0;
+  for (const entry of tasks.values()) {
+    if (checked >= AGY_BACKGROUND_TASK_MAX_ACTIVE) break;
+    checked += 1;
+    const progressAt = refreshAgyBackgroundTaskProgress(entry, nowMs);
+    if (progressAt !== undefined && (latestProgressAt === undefined || progressAt > latestProgressAt)) {
+      latestProgressAt = progressAt;
+    }
+  }
+  return latestProgressAt;
 }
 
 function resolveAgyBackgroundSystemTerminalStatus(text: string): SdkSubagentNormalizedStatus {

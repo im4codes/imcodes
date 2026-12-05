@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildSupervisionExecutionCapabilityId, DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS } from '../../shared/supervision-execution-pool.js';
 import { normalizeSessionSupervisionSnapshot, normalizeSupervisorDefaultConfig, SUPERVISION_MODE } from '../../shared/supervision-config.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 
 const loadCredentialsMock = vi.fn();
 
@@ -16,6 +17,7 @@ const {
   getSupervisorDefaultsCacheAgeMs,
   overlayCachedExecutionPools,
   refreshSupervisorDefaultsCache,
+  SupervisorDefaultsAuthorityError,
   updateSupervisorDefaultsCache,
 } = await import('../../src/daemon/supervisor-defaults-cache.js');
 
@@ -58,7 +60,7 @@ describe('supervisor defaults cache', () => {
       'https://worker.example/api/server/server-1/supervision/user-defaults/daemon',
       expect.objectContaining({
         method: 'GET',
-        headers: { Authorization: 'Bearer server-token' },
+        headers: { Authorization: 'Bearer server-token', 'X-Server-Id': 'server-1' },
       }),
     );
     expect(getCachedSupervisorDefaults()).toMatchObject({
@@ -88,6 +90,84 @@ describe('supervisor defaults cache', () => {
     __setCachedSupervisorDefaultsForTests(null);
     __reloadSupervisorDefaultsCacheFromDiskForTests();
     expect(getCachedSupervisorDefaults()?.model).toBe('new');
+  });
+
+  it.each(['owner-authority', null])('uses the live authority on refresh and on mutation GET and PUT (%s)', async (authority) => {
+    const fetchMock = vi.fn(async (_url: unknown, _init: RequestInit) => Response.json({ defaults: { model: 'saved' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const options = { loadSharedMachineAuthority: vi.fn(async () => authority) };
+    await refreshSupervisorDefaultsCache(options);
+    await updateSupervisorDefaultsCache((current) => current, options);
+
+    const headers = {
+      Authorization: 'Bearer server-token',
+      'X-Server-Id': 'server-1',
+      ...(authority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: authority } : {}),
+    };
+    expect(fetchMock.mock.calls.map(([, init]) => init)).toEqual([
+      { method: 'GET', headers },
+      expect.objectContaining({ method: 'GET', headers }),
+      expect.objectContaining({ method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' } }),
+    ]);
+  });
+
+  it('keeps background polls best-effort while a stale foreground refusal still fails closed', async () => {
+    const writeResponse = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockReturnValueOnce(writeResponse.promise)
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    vi.stubGlobal('fetch', fetchMock);
+    __setCachedSupervisorDefaultsForTests({ model: 'cached' });
+    await refreshSupervisorDefaultsCache();
+    expect(getCachedSupervisorDefaults()?.model).toBe('cached');
+
+    const write = updateSupervisorDefaultsCache(normalizeSupervisorDefaultConfig({ model: 'saved' }));
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await expect(refreshSupervisorDefaultsCache({ loadSharedMachineAuthority: async () => null }))
+      .rejects.toBeInstanceOf(SupervisorDefaultsAuthorityError);
+    writeResponse.resolve(Response.json({ defaults: { model: 'saved' } }));
+    await write;
+    expect(getCachedSupervisorDefaults()?.model).toBe('saved');
+  });
+
+  it('does not send PUT after authority changes and releases the queue for the next mutation', async () => {
+    const oldPollResponse = Promise.withResolvers<Response>();
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(oldPollResponse.promise)
+      .mockResolvedValueOnce(Response.json({ defaults: { model: 'before' } }))
+      .mockResolvedValueOnce(Response.json({ defaults: { model: 'next' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const latePoll = refreshSupervisorDefaultsCache();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    const loadSharedMachineAuthority = vi.fn()
+      .mockResolvedValueOnce('owner-authority')
+      .mockRejectedValueOnce(new Error('shared_machine_authority_unavailable'));
+    const refused = updateSupervisorDefaultsCache((current) => current, { loadSharedMachineAuthority });
+    const next = updateSupervisorDefaultsCache(normalizeSupervisorDefaultConfig({ model: 'next' }));
+    await expect(refused).rejects.toBeInstanceOf(SupervisorDefaultsAuthorityError);
+    await expect(next).resolves.toMatchObject({ model: 'next' });
+    oldPollResponse.resolve(Response.json({ defaults: { model: 'old' } }));
+    await latePoll;
+    expect(getCachedSupervisorDefaults()?.model).toBe('next');
+    expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'PUT']);
+    expect(fetchMock.mock.calls[2]?.[1].headers).toEqual({
+      Authorization: 'Bearer server-token',
+      'X-Server-Id': 'server-1',
+      'Content-Type': 'application/json',
+    });
+  });
+
+  it.each(['GET', 'PUT'])('propagates HTTP refusal during mutation %s without changing the cache', async (method) => {
+    const fetchMock = vi.fn(async (_path: unknown, init: RequestInit) => init.method === method
+      ? new Response(null, { status: 403 })
+      : Response.json({ defaults: { model: 'before' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    __setCachedSupervisorDefaultsForTests({ model: 'cached' });
+    await expect(updateSupervisorDefaultsCache((current) => ({ ...current, model: 'unconfirmed' })))
+      .rejects.toBeInstanceOf(SupervisorDefaultsAuthorityError);
+    expect(fetchMock).toHaveBeenCalledTimes(method === 'GET' ? 1 : 2);
+    expect(getCachedSupervisorDefaults()?.model).toBe('cached');
   });
 
   it('does not poll a pre-commit snapshot during an outstanding write', async () => {

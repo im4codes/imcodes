@@ -27,8 +27,13 @@ import type { MemoryToolCaller } from '../context/memory-read-tools.js';
 import { memoryGetSources, type MemoryGetSourcesResult } from '../context/memory-read-tools.js';
 import { projectionOwnerCache } from './memory-projection-owner-cache.js';
 import { TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
 import logger from '../util/logger.js';
+import {
+  createSharedMemoryAclSignal,
+  getSharedMemoryAclEpoch,
+  isEnterpriseSharedScope,
+} from './shared-context-acl-state.js';
 
 export interface OrchestratorCredentials {
   workerUrl: string;
@@ -45,10 +50,14 @@ export interface OrchestratorDeps {
   cache?: typeof projectionOwnerCache;
   /** Replaces the default local memoryGetSources (for tests). */
   localGetSources?: typeof memoryGetSources;
+  /** Optional helper to inspect local projection scope before deciding cloud verification requirement. */
+  getLocalProjectionScope?: (projectionId: string) => Promise<string | undefined>;
   /** Used to short-circuit cloud lookups in tests that want to force local fallback. */
   skipCloudLookup?: boolean;
   /** Override the request timeout. */
   timeoutMs?: number;
+  /** Optional abort signal from caller. */
+  signal?: AbortSignal;
   loadSharedMachineAuthority?: () => Promise<string | null>;
 }
 
@@ -84,39 +93,151 @@ async function defaultLoadCredentials(): Promise<OrchestratorCredentials | null>
   }
 }
 
+interface CloudProjectionOwnerMeta {
+  originServerId: string;
+  hasScope: boolean;
+  scope: string | null;
+  hasEnterpriseId: boolean;
+  enterpriseId: string | null;
+  hasWorkspaceId: boolean;
+  workspaceId: string | null;
+  hasUserId: boolean;
+  userId: string | null;
+  hasProjectId: boolean;
+  projectId: string | null;
+}
+
+interface LocalProjectionMeta {
+  status?: string;
+  namespace?: {
+    scope?: string;
+    projectId?: string;
+    userId?: string;
+    enterpriseId?: string | null;
+    workspaceId?: string | null;
+  };
+}
+
+function normalizeNullableMetaId(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+type CloudOwnerLookupResult =
+  | { status: 'ok'; meta: CloudProjectionOwnerMeta }
+  | { status: 'not_found' }
+  | { status: 'unavailable' };
+
 async function resolveOwnerFromCloud(
   projectionId: string,
   projectId: string | undefined,
   credentials: OrchestratorCredentials,
   fetchImpl: typeof fetch,
   signal: AbortSignal,
-  sharedMachineAuthority?: string | null,
-): Promise<string | null> {
+  headers: Record<string, string>,
+): Promise<CloudOwnerLookupResult> {
   const params = new URLSearchParams({ projectionId });
   if (projectId) params.set('projectId', projectId);
   const url = `${cleanBaseUrl(credentials.workerUrl)}/api/memory/projection-owner?${params.toString()}`;
   try {
     const response = await fetchImpl(url, {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${credentials.token}`,
-        'X-Server-Id': credentials.serverId,
-        ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-      },
+      headers,
       signal,
     });
-    if (response.status === 404) return null;
+    if (response.status === 404) return { status: 'not_found' };
     if (!response.ok) {
       logger.debug({ projectionId, status: response.status }, 'projection-owner resolver returned non-OK');
-      return null;
+      return { status: 'unavailable' };
     }
-    const body = await response.json().catch(() => null) as { originServerId?: unknown } | null;
+    const body = await response.json().catch(() => null) as Record<string, unknown> | null;
     const value = body && typeof body.originServerId === 'string' ? body.originServerId.trim() : '';
-    return value || null;
+    if (!value) return { status: 'unavailable' };
+    const hasOwn = (k: string): boolean => Boolean(body && Object.prototype.hasOwnProperty.call(body, k));
+    return {
+      status: 'ok',
+      meta: {
+        originServerId: value,
+        hasScope: hasOwn('scope'),
+        scope: normalizeNullableMetaId(body?.scope),
+        hasEnterpriseId: hasOwn('enterpriseId'),
+        enterpriseId: normalizeNullableMetaId(body?.enterpriseId),
+        hasWorkspaceId: hasOwn('workspaceId'),
+        workspaceId: normalizeNullableMetaId(body?.workspaceId),
+        hasUserId: hasOwn('userId'),
+        userId: normalizeNullableMetaId(body?.userId),
+        hasProjectId: hasOwn('projectId'),
+        projectId: normalizeNullableMetaId(body?.projectId),
+      },
+    };
   } catch (err) {
     logger.debug({ projectionId, err: err instanceof Error ? err.message : String(err) }, 'projection-owner resolver request failed');
-    return null;
+    return { status: 'unavailable' };
   }
+}
+
+function isLocalProjectionInactive(localProj: LocalProjectionMeta | undefined): boolean {
+  const s = localProj?.status;
+  return s === 'archived' || s === 'archived_dedup' || s === 'deleted';
+}
+
+function metaMatchesLocalProjection(
+  meta: CloudProjectionOwnerMeta,
+  localProj: LocalProjectionMeta | undefined,
+): boolean {
+  if (!localProj) return true;
+  if (isLocalProjectionInactive(localProj)) return false;
+  const ns = localProj.namespace;
+  if (!ns) return true;
+  if (meta.hasScope && meta.scope !== normalizeNullableMetaId(ns.scope)) return false;
+  if (meta.hasProjectId && meta.projectId !== normalizeNullableMetaId(ns.projectId)) return false;
+  if (meta.hasEnterpriseId && meta.enterpriseId !== normalizeNullableMetaId(ns.enterpriseId)) return false;
+  if (meta.hasWorkspaceId && meta.workspaceId !== normalizeNullableMetaId(ns.workspaceId)) return false;
+  if (meta.hasUserId) {
+    const localUserId = normalizeNullableMetaId(ns.userId);
+    if (isEnterpriseSharedScope(ns.scope)) {
+      if (localUserId !== meta.userId) return false;
+    } else if (localUserId === 'daemon-local') {
+      if (meta.userId === null) return false;
+    } else if (localUserId !== meta.userId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasVerifiedSharedOwnerMetadata(meta: CloudProjectionOwnerMeta): boolean {
+  return (
+    meta.hasScope
+    && isEnterpriseSharedScope(meta.scope)
+    && meta.hasProjectId
+    && meta.projectId !== null
+    && meta.hasEnterpriseId
+    && meta.hasWorkspaceId
+    && meta.hasUserId
+  );
+}
+
+function metaMatchesCaller(
+  meta: CloudProjectionOwnerMeta,
+  caller: MemoryToolCaller,
+  isShared: boolean,
+): boolean {
+  // Shared raw-source reads must fail closed unless cloud returns full authoritative
+  // ownership/scope metadata (old minimal `{ originServerId }` responses cannot authorize).
+  if (isShared && !hasVerifiedSharedOwnerMetadata(meta)) {
+    return false;
+  }
+  if (meta.hasScope && meta.scope && meta.scope !== caller.namespace.scope) return false;
+  if (meta.hasProjectId && caller.namespace.projectId && meta.projectId !== normalizeNullableMetaId(caller.namespace.projectId)) return false;
+  if (meta.hasEnterpriseId && caller.namespace.enterpriseId && meta.enterpriseId !== normalizeNullableMetaId(caller.namespace.enterpriseId)) return false;
+  if (meta.hasWorkspaceId && caller.namespace.workspaceId && meta.workspaceId !== normalizeNullableMetaId(caller.namespace.workspaceId)) return false;
+  if (!isShared && meta.hasUserId) {
+    const callerUserId = normalizeNullableMetaId(caller.userId);
+    if (callerUserId && callerUserId !== 'daemon-local' && meta.userId !== callerUserId) {
+      return false;
+    }
+  }
+  return true;
 }
 
 interface RemoteSourcesEnvelope {
@@ -138,7 +259,7 @@ async function fetchRemoteSources(
   credentials: OrchestratorCredentials,
   fetchImpl: typeof fetch,
   signal: AbortSignal,
-  sharedMachineAuthority?: string | null,
+  headers: Record<string, string>,
 ): Promise<GetSourcesOrchestratorResult> {
   const params = new URLSearchParams({ serverId: ownerServerId, projectionId });
   if (projectId) params.set('projectId', projectId);
@@ -147,11 +268,7 @@ async function fetchRemoteSources(
   try {
     response = await fetchImpl(url, {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${credentials.token}`,
-        'X-Server-Id': credentials.serverId,
-        ...(sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: sharedMachineAuthority } : {}),
-      },
+      headers,
       signal,
     });
   } catch (err) {
@@ -235,67 +352,263 @@ export async function getMemorySourcesOrchestrated(
   // (or enforcing fail-closed session context when credentials exist for remote calls).
   // Pure local SQLite reads without credentials / remote HTTP must not be blocked
   // by standalone stdio MCP environments lacking daemon hook-port env.
-  let loadedSharedMachineAuthority: string | null | undefined;
-  const loadAuthorityOnce = async (): Promise<{ ok: true; authority: string | null } | { ok: false }> => {
-    if (!deps.loadSharedMachineAuthority) return { ok: true, authority: null };
-    if (loadedSharedMachineAuthority !== undefined) return { ok: true, authority: loadedSharedMachineAuthority };
+  let headersPromise: Promise<Record<string, string> | null> | undefined;
+  const loadHeadersOnce = (creds: OrchestratorCredentials) => (
+    headersPromise ??= resolveDaemonServerAuthHeaders(creds, deps).catch((err: unknown) => {
+      if (err instanceof DaemonSharedMachineAuthorityError) return null;
+      throw err;
+    })
+  );
+
+  let localProjMeta: LocalProjectionMeta | undefined;
+  let localProjectionScope: string | undefined;
+  if (deps.getLocalProjectionScope) {
+    localProjectionScope = await deps.getLocalProjectionScope(trimmed).catch(() => undefined);
+    if (localProjectionScope) {
+      localProjMeta = { namespace: { scope: localProjectionScope } };
+    }
+  } else {
     try {
-      loadedSharedMachineAuthority = await deps.loadSharedMachineAuthority();
-      return { ok: true, authority: loadedSharedMachineAuthority };
+      const { getContextStoreClient } = await import('../store/context-store-worker-client.js');
+      const localProj = await getContextStoreClient().run<LocalProjectionMeta | undefined>('getProcessedProjectionById', [trimmed]);
+      localProjMeta = localProj;
+      localProjectionScope = localProj?.namespace?.scope;
     } catch {
-      return { ok: false };
+      localProjMeta = undefined;
+      localProjectionScope = undefined;
+    }
+  }
+  const initialSharedCaller = isEnterpriseSharedScope(caller.namespace.scope) || isEnterpriseSharedScope(localProjectionScope);
+  if (initialSharedCaller && (deps.skipCloudLookup || !credentials)) {
+    return { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed };
+  }
+
+  const aclSelector = { actorUserId: caller.userId, scope: localProjectionScope ?? caller.namespace.scope };
+  const acl = initialSharedCaller ? createSharedMemoryAclSignal(deps.signal, aclSelector) : undefined;
+  const isAclInvalidated = (): boolean => Boolean(
+    acl && (acl.signal.aborted || getSharedMemoryAclEpoch(aclSelector) !== acl.epoch),
+  );
+  const createStepSignal = (timeoutMs: number): { signal: AbortSignal; cleanup: () => void } => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    const sources: AbortSignal[] = [controller.signal];
+    if (acl) sources.push(acl.signal);
+    else if (deps.signal) sources.push(deps.signal);
+    return {
+      signal: sources.length === 1 ? controller.signal : AbortSignal.any(sources),
+      cleanup: () => clearTimeout(timer),
+    };
+  };
+
+  const emptyIsomorphic = (origin?: string): GetSourcesOrchestratorResult => ({
+    status: 'ok',
+    projectionId: trimmed,
+    sourceEventCount: 0,
+    sources: [],
+    ...(origin ? { originServerId: origin } : {}),
+  });
+
+  const lookupCloudOwner = async (): Promise<
+    | { ok: true; lookup: CloudOwnerLookupResult }
+    | { ok: false; result: GetSourcesOrchestratorResult }
+  > => {
+    if (!credentials) {
+      return { ok: false, result: { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed } };
+    }
+    const headers = await loadHeadersOnce(credentials);
+    if (!headers) {
+      return { ok: false, result: { status: 'error', reason: 'scope_forbidden', projectionId: trimmed } };
+    }
+    const step = createStepSignal(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    try {
+      const lookup = await resolveOwnerFromCloud(trimmed, projectId, credentials, fetchImpl, step.signal, headers);
+      if (isAclInvalidated()) {
+        return { ok: false, result: { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed } };
+      }
+      return { ok: true, lookup };
+    } finally {
+      step.cleanup();
     }
   };
 
-  // Step 1: resolve owner.
-  let owner: string | null = cache.get(trimmed) ?? null;
-  if (!owner && credentials && !deps.skipCloudLookup) {
-    const authority = await loadAuthorityOnce();
-    if (!authority.ok) {
-      return { status: 'error', reason: 'scope_forbidden', projectionId: trimmed };
+  const dispatchRemote = async (targetOwner: string): Promise<{ result: GetSourcesOrchestratorResult; was404: boolean }> => {
+    if (!credentials) {
+      return {
+        result: { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed },
+        was404: false,
+      };
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-    timer.unref?.();
+    const headers = await loadHeadersOnce(credentials);
+    if (!headers) {
+      return { result: { status: 'error', reason: 'scope_forbidden', projectionId: trimmed }, was404: false };
+    }
+    const step = createStepSignal(deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     try {
-      owner = await resolveOwnerFromCloud(trimmed, projectId, credentials, fetchImpl, controller.signal, authority.authority);
+      const remoteResult = await fetchRemoteSources(trimmed, projectId, targetOwner, credentials, fetchImpl, step.signal, headers);
+      if (isAclInvalidated()) {
+        return { result: { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed }, was404: false };
+      }
+      const was404 = remoteResult.status === 'ok' && remoteResult.sourceEventCount === 0 && (remoteResult.sources?.length ?? 0) === 0 && remoteResult.originServerId === targetOwner;
+      return { result: remoteResult, was404 };
     } finally {
-      clearTimeout(timer);
+      step.cleanup();
     }
-    if (owner) cache.set(trimmed, owner);
-  }
+  };
 
-  // Step 2: dispatch.
-  //   - owner equals local serverId  → local SQLite path
-  //   - owner is something else      → remote pod-sticky path (when credentials exist)
-  //   - owner could not be resolved  → fall back to local (legacy behaviour)
-  const goLocal = !owner || !credentials || (localServerId && owner === localServerId);
-  if (goLocal) {
+  const dispatchLocal = async (effectiveShared: boolean, initialMeta: CloudProjectionOwnerMeta | null, usedCachedSelf: boolean, queriedInStep1: boolean): Promise<GetSourcesOrchestratorResult> => {
+    if (isLocalProjectionInactive(localProjMeta)) {
+      // Inactive local row cannot serve stale local sources; re-check cloud if online or return empty.
+      if (!effectiveShared && (!credentials || deps.skipCloudLookup)) {
+        return emptyIsomorphic(localServerId ?? undefined);
+      }
+    }
+
+    // Check cloud before returning local whenever credentials exist and either shared,
+    // Step 1 hit SELF cache (to detect personal owner migration), or Step 1 resolved cloud metadata.
+    let confirmedMeta: CloudProjectionOwnerMeta | null = null;
+    if (credentials && !deps.skipCloudLookup && (effectiveShared || usedCachedSelf || initialMeta !== null || !queriedInStep1)) {
+      if (effectiveShared) {
+        // Shared reads run localGetSources then re-verify cloud metadata post-read to detect mid-read revocation/migration.
+        let local: MemoryGetSourcesResult;
+        try {
+          local = await localGetSources(trimmed, caller, { verifiedSharedSourceRead: true });
+        } catch (err) {
+          logger.debug({ projectionId: trimmed, err: err instanceof Error ? err.message : String(err) }, 'local memoryGetSources failed');
+          return { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.INTERNAL_ERROR, projectionId: trimmed };
+        }
+        const reverify = await lookupCloudOwner();
+        if (!reverify.ok) return reverify.result;
+        if (reverify.lookup.status !== 'ok') {
+          cache.delete(trimmed);
+          return { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed };
+        }
+        confirmedMeta = reverify.lookup.meta;
+        if (!metaMatchesCaller(confirmedMeta, caller, true)) {
+          cache.delete(trimmed);
+          return emptyIsomorphic();
+        }
+        if (localServerId && confirmedMeta.originServerId !== localServerId) {
+          cache.set(trimmed, confirmedMeta.originServerId);
+          return (await dispatchRemote(confirmedMeta.originServerId)).result;
+        }
+        if (!metaMatchesLocalProjection(confirmedMeta, localProjMeta)) {
+          return emptyIsomorphic();
+        }
+        return {
+          status: 'ok',
+          ...local,
+          ...(localServerId ? { originServerId: localServerId } : {}),
+        };
+      }
+
+      // Personal / owner_only: verify cached/initial owner with cloud so a migrated ID re-routes instead of returning stale local rows.
+      const reverify = await lookupCloudOwner();
+      if (!reverify.ok) return reverify.result;
+      if (reverify.lookup.status === 'ok') {
+        confirmedMeta = reverify.lookup.meta;
+        const confirmedShared = isEnterpriseSharedScope(confirmedMeta.scope) || effectiveShared;
+        if (!metaMatchesCaller(confirmedMeta, caller, confirmedShared)) {
+          cache.delete(trimmed);
+          return emptyIsomorphic();
+        }
+        if (localServerId && confirmedMeta.originServerId !== localServerId) {
+          cache.set(trimmed, confirmedMeta.originServerId);
+          return (await dispatchRemote(confirmedMeta.originServerId)).result;
+        }
+        if (!metaMatchesLocalProjection(confirmedMeta, localProjMeta)) {
+          return emptyIsomorphic();
+        }
+      } else if (reverify.lookup.status === 'not_found' && (usedCachedSelf || initialMeta !== null)) {
+        // Projection was previously known to cloud under this ID and is now absent/unauthorized -> fail closed.
+        cache.delete(trimmed);
+        return emptyIsomorphic();
+      }
+    }
+
+    if (initialMeta) {
+      const targetShared = isEnterpriseSharedScope(initialMeta.scope) || effectiveShared;
+      if (!metaMatchesCaller(initialMeta, caller, targetShared) || !metaMatchesLocalProjection(initialMeta, localProjMeta)) {
+        return emptyIsomorphic();
+      }
+    }
+
     let local: MemoryGetSourcesResult;
     try {
-      local = await localGetSources(trimmed, caller);
+      local = await localGetSources(trimmed, caller, { verifiedSharedSourceRead: effectiveShared });
     } catch (err) {
       logger.debug({ projectionId: trimmed, err: err instanceof Error ? err.message : String(err) }, 'local memoryGetSources failed');
       return { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.INTERNAL_ERROR, projectionId: trimmed };
+    }
+    if (isAclInvalidated()) {
+      return { status: 'error', reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE, projectionId: trimmed };
     }
     return {
       status: 'ok',
       ...local,
       ...(localServerId ? { originServerId: localServerId } : {}),
     };
-  }
+  };
 
-  // Remote path. Both owner and credentials are non-null here.
-  const authority = await loadAuthorityOnce();
-  if (!authority.ok) {
-    return { status: 'error', reason: 'scope_forbidden', projectionId: trimmed };
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  timer.unref?.();
   try {
-    return await fetchRemoteSources(trimmed, projectId, owner!, credentials, fetchImpl, controller.signal, authority.authority);
+    // Step 1: resolve owner. Shared callers never rely on cache and always fail closed
+    // if cloud verification fails, is denied, or is invalidated by an aclEpoch bump mid-request.
+    const cachedOwner = !initialSharedCaller ? (cache.get(trimmed) ?? null) : null;
+    let owner: string | null = cachedOwner;
+    let initialMeta: CloudProjectionOwnerMeta | null = null;
+    let queriedInStep1 = false;
+
+    if (!owner && credentials && !deps.skipCloudLookup) {
+      queriedInStep1 = true;
+      const lookupRes = await lookupCloudOwner();
+      if (!lookupRes.ok) return lookupRes.result;
+      if (lookupRes.lookup.status === 'ok') {
+        initialMeta = lookupRes.lookup.meta;
+        const targetShared = initialSharedCaller || isEnterpriseSharedScope(initialMeta.scope);
+        if (!metaMatchesCaller(initialMeta, caller, targetShared)) {
+          return emptyIsomorphic();
+        }
+        owner = initialMeta.originServerId;
+        cache.set(trimmed, owner);
+      }
+    }
+
+    const effectiveShared = initialSharedCaller || isEnterpriseSharedScope(initialMeta?.scope);
+    if (effectiveShared && (!owner || isAclInvalidated())) {
+      // Cloud rejected / 404 / unverified / ACL invalidated for a shared scope: fail closed, never fall back to local SQLite.
+      return emptyIsomorphic();
+    }
+
+    // Step 2: dispatch.
+    const goLocal = !owner || !credentials || (localServerId && owner === localServerId);
+    if (goLocal) {
+      return await dispatchLocal(effectiveShared, initialMeta, Boolean(cachedOwner && localServerId && cachedOwner === localServerId), queriedInStep1);
+    }
+
+    // Remote path. Both owner and credentials are non-null here.
+    const remote = await dispatchRemote(owner!);
+    if (remote.was404 && cachedOwner) {
+      // Stale cached remote owner may point to pre-migration daemon; verify latest owner once and re-route if changed.
+      cache.delete(trimmed);
+      const refreshed = await lookupCloudOwner();
+      if (!refreshed.ok) return refreshed.result;
+      if (refreshed.lookup.status === 'ok') {
+        const refreshedMeta = refreshed.lookup.meta;
+        const refreshedShared = effectiveShared || isEnterpriseSharedScope(refreshedMeta.scope);
+        if (!metaMatchesCaller(refreshedMeta, caller, refreshedShared)) {
+          return emptyIsomorphic();
+        }
+        cache.set(trimmed, refreshedMeta.originServerId);
+        if (localServerId && refreshedMeta.originServerId === localServerId) {
+          return await dispatchLocal(refreshedShared, refreshedMeta, false, true);
+        }
+        if (refreshedMeta.originServerId !== owner) {
+          return (await dispatchRemote(refreshedMeta.originServerId)).result;
+        }
+      }
+    }
+    return remote.result;
   } finally {
-    clearTimeout(timer);
+    acl?.cleanup();
   }
 }

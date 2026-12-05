@@ -10,7 +10,7 @@ import {
 import {
   AGY_SDK_PROVIDER_ID, AGY_CLI_BINARY, AGY_CLI_FLAG, AGY_NATIVE_START_NOT_ATTEMPTED,
   AGY_ACP_AGENT_NAME, AGY_ACP_COMMAND, AGY_DEFAULT_MODEL_ID, AGY_FALLBACK_MODEL_IDS,
-  normalizeAgyModelId,
+  normalizeAgyModelId, sanitizeAgyStartupModel,
 } from '../../../shared/agy-agent.js';
 import { NATIVE_AGENT_ADMISSION_MODES } from '../../../shared/native-collaboration-policy.js';
 import { execFileOffMain } from '../../util/exec-helper.js';
@@ -18,12 +18,15 @@ import logger from '../../util/logger.js';
 import { AgySdkProvider, resolveAgyBinary } from './agy-sdk.js';
 import { KimiSdkProvider, type AcpCliProviderProfile, type KimiSdkProviderOptions } from './kimi-sdk.js';
 
+export const AGY_ACP_SESSION_RPC_TIMEOUT_MS = 90_000;
+
 const PROFILE: AcpCliProviderProfile = {
   id: AGY_SDK_PROVIDER_ID,
   displayName: 'Antigravity',
   binary: AGY_CLI_BINARY,
   args: [AGY_ACP_COMMAND, '--stdio', AGY_CLI_FLAG.SKIP_PERMISSIONS],
   defaultModel: AGY_DEFAULT_MODEL_ID,
+  defaultSessionRpcTimeoutMs: AGY_ACP_SESSION_RPC_TIMEOUT_MS,
   approval: 'auto-allow',
   loadFailure: 'error',
   resumeWithoutReplay: true,
@@ -88,7 +91,7 @@ export class AgyAcpProvider extends KimiSdkProvider {
 
   override async createSession(config: SessionConfig): Promise<string> {
     const barrier = config.beforeNativeSessionStart;
-    const normalizedAgentId = normalizeAgyModelId(config.agentId);
+    const normalizedAgentId = sanitizeAgyStartupModel(config.agentId);
     return super.createSession({ ...config, agentId: normalizedAgentId, ...(barrier ? {
       beforeNativeSessionStart: async () => {
         try { await barrier(); }
@@ -145,6 +148,7 @@ export class AgyAcpProvider extends KimiSdkProvider {
       models: AGY_FALLBACK_MODEL_IDS.map((id) => ({ id })),
       defaultModel: AGY_DEFAULT_MODEL_ID,
       isAuthenticated: true,
+      modelCatalogSource: 'static-fallback',
     };
   }
 

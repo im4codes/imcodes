@@ -1,9 +1,13 @@
 import { join, resolve } from 'node:path';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  verifyMacosComputerUseExecutable,
+} from '../../src/node/macos-computer-use.js';
+import {
   browserExecutableCandidatesForTest,
+  firstExistingBrowserForTest,
   browserAutomationEndpointForTest,
   browserAttachEndpointForTest,
   browserLaunchArgsForTest,
@@ -14,6 +18,7 @@ import {
   captureBrowserViewportForTest,
   evaluateBrowserExpressionForTest,
   isFastWindowsCoordinatePointerActionForTest,
+  isLinuxSnapBrowserWrapperForTest,
   normalizeBrowserUserAgent,
   normalizeComputerUseErrorForTest,
   normalizeOpenComputerUseParsedResult,
@@ -302,6 +307,79 @@ describe('computer use runner open-computer-use CLI', () => {
     expect(verify).toHaveBeenCalledTimes(2);
   });
 
+  it('rejects IMCODES_COMPUTER_USE_EXE direct Contents/Helpers bypasses and wrong-OS overrides while keeping aidesk-agent and Darwin >= 23 standalone app', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'imcodes-ocu-runner-override-'));
+    try {
+      const aiDeskApp = join(root, 'aiDesk.to by IM.codes.app');
+      const aiDeskAgent = join(aiDeskApp, 'Contents', 'MacOS', 'aidesk-agent');
+      const helperOfficial = join(aiDeskApp, 'Contents', 'Helpers', 'OpenComputerUse');
+      const helperLegacy = join(aiDeskApp, 'Contents', 'Helpers', 'OpenComputerUseLegacy');
+      const standaloneApp = join(root, 'Open Computer Use.app');
+      const standaloneBin = join(standaloneApp, 'Contents', 'MacOS', 'OpenComputerUse');
+      for (const dir of [join(aiDeskApp, 'Contents', 'MacOS'), join(aiDeskApp, 'Contents', 'Helpers'), join(standaloneApp, 'Contents', 'MacOS')]) {
+        mkdirSync(dir, { recursive: true });
+      }
+      for (const file of [aiDeskAgent, helperOfficial, helperLegacy, standaloneBin]) {
+        writeFileSync(file, 'bin');
+      }
+
+      const verifyForRelease = (darwinRelease: string) => async (candidate: string) => {
+        try {
+          await verifyMacosComputerUseExecutable(candidate, async () => {}, darwinRelease);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const common = {
+        platform: 'darwin' as const,
+        arch: 'arm64',
+        moduleFilePath: join(root, 'missing', 'computer-use-runner.js'),
+        entryFilePath: join(root, 'missing', 'imcodes'),
+        cwd: root,
+        fileExists: async (candidate: string) => candidate.startsWith(root) && existsSync(candidate),
+      };
+
+      // Direct Contents/Helpers/* overrides are rejected on both Darwin 21 and Darwin 23
+      await expect(resolveOpenComputerUseBinaryForTest({
+        ...common,
+        env: { IMCODES_COMPUTER_USE_EXE: helperOfficial, PATH: '/usr/bin' },
+        verifyTrustedArtifact: verifyForRelease('21.6.0'),
+      })).rejects.toThrow('signed_macos_open_computer_use_helper_unavailable');
+      await expect(resolveOpenComputerUseBinaryForTest({
+        ...common,
+        env: { IMCODES_COMPUTER_USE_EXE: helperLegacy, PATH: '/usr/bin' },
+        verifyTrustedArtifact: verifyForRelease('23.0.0'),
+      })).rejects.toThrow('signed_macos_open_computer_use_helper_unavailable');
+
+      // Standalone Open Computer Use.app is rejected on Darwin 21 but accepted on Darwin >= 23
+      await expect(resolveOpenComputerUseBinaryForTest({
+        ...common,
+        env: { IMCODES_COMPUTER_USE_EXE: standaloneBin, PATH: '/usr/bin' },
+        verifyTrustedArtifact: verifyForRelease('21.6.0'),
+      })).rejects.toThrow('signed_macos_open_computer_use_helper_unavailable');
+      await expect(resolveOpenComputerUseBinaryForTest({
+        ...common,
+        env: { IMCODES_COMPUTER_USE_EXE: standaloneBin, PATH: '/usr/bin' },
+        verifyTrustedArtifact: verifyForRelease('23.0.0'),
+      })).resolves.toBe(standaloneBin);
+
+      // Canonical aidesk-agent dispatcher succeeds on both Darwin 21 and Darwin 23
+      await expect(resolveOpenComputerUseBinaryForTest({
+        ...common,
+        env: { IMCODES_COMPUTER_USE_EXE: aiDeskAgent, PATH: '/usr/bin' },
+        verifyTrustedArtifact: verifyForRelease('21.6.0'),
+      })).resolves.toBe(aiDeskAgent);
+      await expect(resolveOpenComputerUseBinaryForTest({
+        ...common,
+        env: { IMCODES_COMPUTER_USE_EXE: aiDeskAgent, PATH: '/usr/bin' },
+        verifyTrustedArtifact: verifyForRelease('23.0.0'),
+      })).resolves.toBe(aiDeskAgent);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('production Windows selection rejects PATH and unsigned helpers before choosing the anchored candidate', async () => {
     const exists = vi.fn(async (path: string) => path !== 'C:\\missing.exe');
     const verify = vi.fn(async (path: string) => path === 'C:\\signed.exe');
@@ -417,6 +495,359 @@ describe('computer use runner open-computer-use CLI', () => {
     expect(browserExecutableCandidatesForTest({}, 'linux')).toEqual(expect.arrayContaining(['google-chrome', 'chromium', 'microsoft-edge']));
     expect(browserExecutableCandidatesForTest({ channel: 'chromium' }, 'linux')).toEqual(expect.arrayContaining(['chromium-browser', 'chromium']));
     expect(browserExecutableCandidatesForTest({ channel: 'chromium' }, 'linux')).not.toContain('google-chrome');
+  });
+
+  it('falls back to trusted same-UID Playwright Chromium on Linux and rejects untrusted caches and Snap wrappers', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'imcodes-pw-browser-'));
+    try {
+      const pwHome = join(sandbox, 'dev-home', '.cache', 'ms-playwright');
+      const customPw = join(sandbox, 'custom-pw');
+      const otherAccountPw = join(sandbox, 'other-account', '.cache', 'ms-playwright');
+
+      const rev999 = join(pwHome, 'chromium-999', 'chrome-linux64', 'chrome');
+      const rev1243Legacy = join(pwHome, 'chromium-1243', 'chrome-linux', 'chrome');
+      const rev1255 = join(pwHome, 'chromium-1255', 'chrome-linux64', 'chrome');
+      const rev1300NonExec = join(customPw, 'chromium-1300', 'chrome-linux64', 'chrome');
+      const rev1350EmptyDir = join(customPw, 'chromium-1350', 'chrome-linux64');
+      const rev1999OtherAccount = join(otherAccountPw, 'chromium-1999', 'chrome-linux64', 'chrome');
+
+      for (const file of [rev999, rev1243Legacy, rev1255, rev1300NonExec, rev1999OtherAccount]) {
+        mkdirSync(join(file, '..'), { recursive: true });
+        writeFileSync(file, '#!/bin/sh\nexit 0\n');
+      }
+      mkdirSync(rev1350EmptyDir, { recursive: true });
+      chmodSync(rev999, 0o755);
+      chmodSync(rev1243Legacy, 0o755);
+      chmodSync(rev1255, 0o755);
+      chmodSync(rev1300NonExec, 0o644); // Incomplete/non-executable must be skipped.
+      chmodSync(rev1999OtherAccount, 0o755);
+
+      const sysBinDir = join(sandbox, 'sys-bin');
+      mkdirSync(sysBinDir, { recursive: true });
+      const validNativeChrome = join(sysBinDir, 'google-chrome');
+      writeFileSync(validNativeChrome, '#!/bin/sh\nexit 0\n');
+      chmodSync(validNativeChrome, 0o755);
+      const nonExecChrome = join(sysBinDir, 'non-exec-chrome');
+      writeFileSync(nonExecChrome, '#!/bin/sh\nexit 0\n');
+      chmodSync(nonExecChrome, 0o644);
+      const dirAsBrowser = join(sysBinDir, 'dir-chrome');
+      mkdirSync(dirAsBrowser, { recursive: true });
+      const snapWrapper = join(sysBinDir, 'chromium-browser');
+      writeFileSync(snapWrapper, '#!/bin/sh\necho "Requires the chromium snap" >&2\nexec /snap/bin/chromium "$@"\n');
+      chmodSync(snapWrapper, 0o755);
+      const snapSymlink = join(sysBinDir, 'chromium-snap-link');
+      symlinkSync('/usr/bin/snap', snapSymlink);
+
+      // Hermetic in-sandbox executable Snap fixtures that run on both macOS and Linux:
+      // 1) single-hop symlink to an executable named `snap` (even without script markers),
+      // 2) multi-hop relative symlink passing through `snap` to a final binary whose basename is NOT `snap`.
+      const snapBinDir = join(sandbox, 'snap-bin');
+      const realSnapdDir = join(sandbox, 'real-bin');
+      mkdirSync(snapBinDir, { recursive: true });
+      mkdirSync(realSnapdDir, { recursive: true });
+      const standaloneSnapExe = join(realSnapdDir, 'snap');
+      writeFileSync(standaloneSnapExe, Buffer.alloc(40 * 1024, 0x41));
+      chmodSync(standaloneSnapExe, 0o755);
+      const singleHopSnapLink = join(sysBinDir, 'chromium-sandbox-snap-link');
+      symlinkSync(standaloneSnapExe, singleHopSnapLink);
+
+      const renamedSnapdTarget = join(realSnapdDir, 'renamed-snapd-bin');
+      writeFileSync(renamedSnapdTarget, Buffer.alloc(40 * 1024, 0x42));
+      chmodSync(renamedSnapdTarget, 0o755);
+      const intermediateSnapHop = join(snapBinDir, 'snap');
+      symlinkSync('../real-bin/renamed-snapd-bin', intermediateSnapHop);
+      const chainedSnapLink = join(sysBinDir, 'chromium-chained-snap-link');
+      symlinkSync('../snap-bin/snap', chainedSnapLink);
+
+      // Non-Snap browser reached via symlink (`opt/google/chrome/chrome`) must remain usable.
+      const realChromeDir = join(sandbox, 'opt', 'google', 'chrome');
+      mkdirSync(realChromeDir, { recursive: true });
+      const realChromeExe = join(realChromeDir, 'chrome');
+      writeFileSync(realChromeExe, '#!/bin/sh\nexit 0\n');
+      chmodSync(realChromeExe, 0o755);
+      const symlinkedRealChrome = join(sysBinDir, 'google-chrome-link');
+      symlinkSync('../opt/google/chrome/chrome', symlinkedRealChrome);
+
+      // Dangling symlink must be rejected cleanly without blocking fallback.
+      const danglingChrome = join(sysBinDir, 'dangling-chrome');
+      symlinkSync(join(sandbox, 'missing-chrome'), danglingChrome);
+
+      // Directory symlink alias + relative `../` target must resolve against the real parent directory:
+      // `bin -> pkg/bin`; `pkg/bin/chromium -> ../wrappers/chromium`; `pkg/wrappers/chromium -> snap -> renamed-binary`.
+      const pkgDir = join(sandbox, 'pkg');
+      const pkgBinDir = join(pkgDir, 'bin');
+      const pkgWrappersDir = join(pkgDir, 'wrappers');
+      mkdirSync(pkgBinDir, { recursive: true });
+      mkdirSync(pkgWrappersDir, { recursive: true });
+      const pkgRenamedBinary = join(pkgWrappersDir, 'renamed-binary');
+      writeFileSync(pkgRenamedBinary, Buffer.alloc(40 * 1024, 0x43));
+      chmodSync(pkgRenamedBinary, 0o755);
+      symlinkSync('renamed-binary', join(pkgWrappersDir, 'snap'));
+      symlinkSync('snap', join(pkgWrappersDir, 'chromium'));
+      const directPkgChromium = join(pkgBinDir, 'chromium');
+      symlinkSync('../wrappers/chromium', directPkgChromium);
+      const aliasedBinDir = join(sandbox, 'bin');
+      symlinkSync('pkg/bin', aliasedBinDir);
+      const aliasedPkgChromium = join(aliasedBinDir, 'chromium');
+
+      // Positive counterpart: directory alias + `../` target to a real non-Snap browser remains usable.
+      const pkgRealChrome = join(pkgWrappersDir, 'real-chrome');
+      writeFileSync(pkgRealChrome, '#!/bin/sh\nexit 0\n');
+      chmodSync(pkgRealChrome, 0o755);
+      symlinkSync('../wrappers/real-chrome', join(pkgBinDir, 'google-chrome'));
+      const aliasedRealChrome = join(aliasedBinDir, 'google-chrome');
+
+      // Internal directory symlink + `..` inside readlink target (and start path):
+      // `current-bin -> pkg/bin`; `via-internal-alias -> current-bin/../wrappers/chromium` -> `snap -> renamed-binary`.
+      symlinkSync('pkg/bin', join(sandbox, 'current-bin'));
+      const internalAliasSnapChromium = join(sandbox, 'via-internal-alias-chromium');
+      symlinkSync('current-bin/../wrappers/chromium', internalAliasSnapChromium);
+      const internalAliasStartPath = `${sandbox}/current-bin/../wrappers/chromium`;
+      const internalAliasRealChrome = join(sandbox, 'via-internal-alias-chrome');
+      symlinkSync('current-bin/../wrappers/real-chrome', internalAliasRealChrome);
+
+      const noSystem = {
+        platform: 'linux' as const,
+        homeDir: join(sandbox, 'dev-home'),
+        env: { PLAYWRIGHT_BROWSERS_PATH: customPw },
+        pathExists: async () => false,
+        whichCommand: async () => null,
+      };
+
+      // 1. Numeric revision comparison picks same-UID 1255 over 1243, 999, non-exec 1300, and empty 1350.
+      //    Unconfigured other-account /home/* dirs are never scanned or preferred even at higher revision 1999.
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(realpathSync(rev1255));
+      await expect(firstExistingBrowserForTest({ channel: 'chromium' }, noSystem)).resolves.toBe(realpathSync(rev1255));
+
+      // Older chrome-linux/chrome layout is supported when chrome-linux64 is absent.
+      rmSync(join(pwHome, 'chromium-1255'), { recursive: true, force: true });
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(realpathSync(rev1243Legacy));
+
+      // 2. Trust boundary checks: other-UID process (e.g. root UID 0) must reject files owned by current non-root UID.
+      if (process.getuid && process.getuid() !== 0) {
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          uid: 0,
+        })).rejects.toThrow('browser_executable_not_found');
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          uid: process.getuid() + 1,
+        })).rejects.toThrow('browser_executable_not_found');
+      }
+
+      // Writable ancestor / writable dir / escaping symlink in higher revision must be rejected in favor of valid lower revision.
+      const writableParent = join(sandbox, 'writable-parent');
+      const writableRoot = join(writableParent, 'ms-playwright');
+      const writableRev1500 = join(writableRoot, 'chromium-1500', 'chrome-linux64', 'chrome');
+      mkdirSync(join(writableRev1500, '..'), { recursive: true });
+      writeFileSync(writableRev1500, '#!/bin/sh\nexit 0\n');
+      chmodSync(writableRev1500, 0o755);
+      chmodSync(writableParent, 0o777);
+      try {
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
+        })).resolves.toBe(realpathSync(rev1243Legacy));
+
+        chmodSync(writableParent, 0o755);
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
+        })).resolves.toBe(realpathSync(writableRev1500));
+
+        chmodSync(writableRev1500, 0o777);
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
+        })).resolves.toBe(realpathSync(rev1243Legacy));
+      } finally {
+        chmodSync(writableParent, 0o755);
+      }
+
+      // Escaping symlink inside Playwright cache must be rejected.
+      const outsideExe = join(sandbox, 'outside-chrome');
+      writeFileSync(outsideExe, '#!/bin/sh\nexit 0\n');
+      chmodSync(outsideExe, 0o755);
+      const escapeDir = join(customPw, 'chromium-1600', 'chrome-linux64');
+      mkdirSync(escapeDir, { recursive: true });
+      symlinkSync(outsideExe, join(escapeDir, 'chrome'));
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(realpathSync(rev1243Legacy));
+
+      // Cache root symlink alias returns the verified canonical realpath (not unverified alias), and enforces trust on both.
+      const managedCache = join(sandbox, 'managed-cache');
+      const managedRev1700 = join(managedCache, 'chromium-1700', 'chrome-linux64', 'chrome');
+      mkdirSync(join(managedRev1700, '..'), { recursive: true });
+      writeFileSync(managedRev1700, '#!/bin/sh\nexit 0\n');
+      chmodSync(managedRev1700, 0o755);
+      const cacheLink = join(sandbox, 'cache-link');
+      symlinkSync(managedCache, cacheLink);
+      const canonicalManagedExe = realpathSync(managedRev1700);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        env: { PLAYWRIGHT_BROWSERS_PATH: cacheLink },
+      })).resolves.toBe(canonicalManagedExe);
+
+      // Relative PLAYWRIGHT_BROWSERS_PATH (e.g. ./managed-cache or ../untrusted) resolves against cwd and stays trust-checked.
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        cwd: sandbox,
+        env: { PLAYWRIGHT_BROWSERS_PATH: './managed-cache' },
+      })).resolves.toBe(canonicalManagedExe);
+      const untrustedRelRoot = join(sandbox, 'untrusted-rel');
+      const untrustedRelExe = join(untrustedRelRoot, 'chromium-1800', 'chrome-linux64', 'chrome');
+      mkdirSync(join(untrustedRelExe, '..'), { recursive: true });
+      writeFileSync(untrustedRelExe, '#!/bin/sh\nexit 0\n');
+      chmodSync(untrustedRelExe, 0o755);
+      chmodSync(untrustedRelRoot, 0o777);
+      try {
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          cwd: managedCache,
+          env: { PLAYWRIGHT_BROWSERS_PATH: '../untrusted-rel' },
+        })).resolves.toBe(realpathSync(rev1243Legacy));
+      } finally {
+        chmodSync(untrustedRelRoot, 0o755);
+      }
+      // Relative XDG_CACHE_HOME remains rejected (absolute only).
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        cwd: sandbox,
+        env: { XDG_CACHE_HOME: './rel-xdg' },
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+
+      // 3. Invalid system browser candidates (Snap wrapper, host/sandbox snap symlinks, chained snap symlink, non-executable, directory, dangling) must NOT block Playwright fallback.
+      await expect(isLinuxSnapBrowserWrapperForTest(singleHopSnapLink)).resolves.toBe(true);
+      await expect(isLinuxSnapBrowserWrapperForTest(chainedSnapLink)).resolves.toBe(true);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => {
+          if (cmd === 'google-chrome') return nonExecChrome;
+          if (cmd === 'google-chrome-stable') return dirAsBrowser;
+          if (cmd === 'chromium-browser') return snapWrapper;
+          if (cmd === 'chromium') return snapSymlink;
+          if (cmd === 'microsoft-edge') return chainedSnapLink;
+          if (cmd === 'microsoft-edge-stable') return danglingChrome;
+          return null;
+        },
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium' ? singleHopSnapLink : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+
+      await expect(isLinuxSnapBrowserWrapperForTest(directPkgChromium)).resolves.toBe(true);
+      await expect(isLinuxSnapBrowserWrapperForTest(aliasedPkgChromium)).resolves.toBe(true);
+      await expect(isLinuxSnapBrowserWrapperForTest(internalAliasSnapChromium)).resolves.toBe(true);
+      await expect(isLinuxSnapBrowserWrapperForTest(internalAliasStartPath)).resolves.toBe(true);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium' ? directPkgChromium : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium' ? aliasedPkgChromium : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium' ? internalAliasSnapChromium : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+
+      // 4. Real non-Snap native system browser (direct, symlinked, or via dir alias) wins over Playwright fallback.
+      await expect(isLinuxSnapBrowserWrapperForTest(symlinkedRealChrome)).resolves.toBe(false);
+      await expect(isLinuxSnapBrowserWrapperForTest(aliasedRealChrome)).resolves.toBe(false);
+      await expect(isLinuxSnapBrowserWrapperForTest(internalAliasRealChrome)).resolves.toBe(false);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'google-chrome' ? aliasedRealChrome : null),
+      })).resolves.toBe(aliasedRealChrome);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'google-chrome' ? internalAliasRealChrome : null),
+      })).resolves.toBe(internalAliasRealChrome);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => {
+          if (cmd === 'chromium-browser') return snapWrapper;
+          if (cmd === 'google-chrome') return validNativeChrome;
+          return null;
+        },
+      })).resolves.toBe(validNativeChrome);
+
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => {
+          if (cmd === 'chromium-browser') return chainedSnapLink;
+          if (cmd === 'google-chrome') return symlinkedRealChrome;
+          return null;
+        },
+      })).resolves.toBe(symlinkedRealChrome);
+
+      // 5. Boundary checks for Snap symlink detector: loops, deep chains (>16 hops), and non-Snap names terminate cleanly.
+      const loopA = join(sysBinDir, 'loop-a');
+      const loopB = join(sysBinDir, 'loop-b');
+      symlinkSync('loop-b', loopA);
+      symlinkSync('loop-a', loopB);
+      await expect(isLinuxSnapBrowserWrapperForTest(loopA)).resolves.toBe(false);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'google-chrome' ? loopA : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+
+      const chainDir = join(sandbox, 'deep-chain');
+      mkdirSync(chainDir, { recursive: true });
+      let prevTarget = realChromeExe;
+      for (let i = 18; i >= 1; i -= 1) {
+        const hop = join(chainDir, `hop-${i}`);
+        symlinkSync(prevTarget, hop);
+        prevTarget = hop;
+      }
+      await expect(isLinuxSnapBrowserWrapperForTest(prevTarget)).resolves.toBe(false);
+
+      for (const nonSnapName of ['chrome', 'google-chrome', 'chromium', 'msedge']) {
+        const aliasPath = join(sysBinDir, `alias-${nonSnapName}`);
+        const targetPath = join(realChromeDir, nonSnapName);
+        writeFileSync(targetPath, '#!/bin/sh\nexit 0\n');
+        chmodSync(targetPath, 0o755);
+        symlinkSync(targetPath, aliasPath);
+        await expect(isLinuxSnapBrowserWrapperForTest(aliasPath)).resolves.toBe(false);
+      }
+
+      // 5. Explicit executablePath / IMCODES_BROWSER_EXE and channel filtering stay preserved.
+      await expect(firstExistingBrowserForTest({ executablePath: '/opt/custom/chrome' }, {
+        ...noSystem,
+        pathExists: async (p) => p === '/opt/custom/chrome',
+      })).resolves.toBe('/opt/custom/chrome');
+      await expect(firstExistingBrowserForTest({ executablePath: '/opt/missing/chrome' }, noSystem))
+        .rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        env: { ...noSystem.env, IMCODES_BROWSER_EXE: '/opt/missing/env-chrome' },
+      })).rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({ channel: 'chrome' }, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium-browser' ? snapWrapper : null),
+      })).rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({ channel: 'msedge' }, noSystem))
+        .rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({}, { ...noSystem, platform: 'darwin' }))
+        .rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({}, { ...noSystem, platform: 'win32' }))
+        .rejects.toThrow('browser_executable_not_found');
+
+      // PLAYWRIGHT_BROWSERS_PATH='0' is ignored; valid custom PLAYWRIGHT_BROWSERS_PATH works when safe.
+      const rev1400 = join(customPw, 'chromium-1400', 'chrome-linux64', 'chrome');
+      mkdirSync(join(rev1400, '..'), { recursive: true });
+      writeFileSync(rev1400, '#!/bin/sh\nexit 0\n');
+      chmodSync(rev1400, 0o755);
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(realpathSync(rev1400));
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        env: { PLAYWRIGHT_BROWSERS_PATH: '0' },
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
   });
 
   it('turns a missing browser executable into an actionable install prompt without mentioning OCU', () => {

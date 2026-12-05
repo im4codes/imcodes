@@ -35,7 +35,9 @@ import {
 import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   SHARED_MACHINE_AUTHORITY_TYPE,
+  TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
 } from '../../shared/shared-machine-authority.js';
+import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { createDaemonMachineToolDeps } from '../../src/daemon/machine-mcp-deps.js';
 import { computerUseCall as daemonComputerUse } from '../../src/daemon/computer-use-client.js';
@@ -283,7 +285,7 @@ describe('controlled-node sharing reuses grants without becoming a shared Tab', 
     expect(promote.status).toBe(200);
     const participantList = await app.request('/api/machines', { headers: webAuth(recipientId) });
     expect(await participantList.json()).toEqual({
-      machines: [expect.objectContaining({ serverId, accessRole: 'participant', execEnabled: true })],
+      machines: [expect.objectContaining({ serverId, accessRole: 'participant', execEnabled: true, canExecute: true, execGranted: false })],
     });
 
     const nonOwnerManage = await app.request(`/api/server/${serverId}/shares`, {
@@ -344,10 +346,17 @@ describe('controlled-node version reporting', () => {
       [controlledId, JSON.stringify([REMOTE_DESKTOP_CAPABILITY])],
     );
 
+    const now = Date.now();
+    const heartbeat = now - 1000;
+    await db.execute("UPDATE servers SET status = 'online', last_heartbeat_at = $2, last_online_at = $3, last_offline_at = $4 WHERE id = $1", [controlledId, heartbeat, heartbeat - 1000, heartbeat - 2000]);
+
     const browser = await (await app.request('/api/machines', { headers: webAuth(ownerId) })).json() as {
       machines: { serverId: string; remoteDesktopHostId?: string }[];
     };
     const browserMachine = browser.machines.find((machine) => machine.serverId === controlledId);
+    expect(browserMachine).toMatchObject({
+      boundAtMs: expect.any(Number), onlineSinceMs: heartbeat - 1000, lastOfflineAtMs: heartbeat - 2000,
+    });
     expect(browserMachine?.remoteDesktopHostId).toMatch(/^[0-9a-f-]{36}$/);
     expect(await db.queryOne<{ public_id: string }>(
       `SELECT public_id FROM remote_desktop_public_ids
@@ -360,6 +369,11 @@ describe('controlled-node version reporting', () => {
     })).json() as { machines: Record<string, unknown>[] };
     expect(daemon.machines.find((machine) => machine.serverId === controlledId))
       .not.toHaveProperty('remoteDesktopHostId');
+    const daemonMachine = daemon.machines.find((machine) => machine.serverId === controlledId);
+    expect(daemonMachine).toBeDefined();
+    for (const key of ['boundAtMs', 'onlineSinceMs', 'lastOfflineAtMs']) {
+      expect(daemonMachine).not.toHaveProperty(key);
+    }
   });
 
   it('shows a parseable node version to browsers, flags stale ones, and hides both from daemons', async () => {
@@ -517,6 +531,14 @@ describe('controlled-node shared action admission', () => {
       type: 'auth', serverId: source.serverId, token: source.token,
     })), false);
     await waitFor(() => sourceBridge.isDaemonConnected());
+    sourceSocket.emit('message', Buffer.from(JSON.stringify({
+      type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+      daemonId: source.serverId,
+      helloEpoch: 1,
+      sentAt: Date.now(),
+      capabilities: [TURN_AUTHORITY_REVOKE_CAPABILITY_V1],
+    })), false);
+    await waitFor(() => sourceBridge.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1));
     const admission = await app.request(`/api/server/${source.serverId}/session/send`, {
       method: 'POST',
       headers: webAuth(participantId),
@@ -1060,8 +1082,10 @@ describe('a shared-session participant reaches only the machines shared with the
     expect(await listed(t.app, t.delegated)).toContain(node);
     expect((await computerUse(t.app, t.ownerTurn, node)).status).toBe(403);
     expect((await computerUse(t.app, t.delegated, node)).status).toBe(200);
+    // Group membership grants participant execute access when node exec_enabled is ON (no extra exec_granted flag needed).
     expect((await exec(t.app, t.delegated, node)).status).toBe(200);
     expect((await fileHandle(t.app, t.delegated, node)).status).toBe(503);
+    expect((await fileHandle(t.app, webAuth(t.participantId), node)).status).toBe(503);
     const browser = await (await t.app.request('/api/machines', { headers: webAuth(t.participantId) })).json();
     expect(browser.machines.find((m: {serverId: string}) => m.serverId === node)).toMatchObject({ accessRole: 'participant', canExecute: true, execEnabled: true, execGranted: false, accessSource: 'group' });
     expect(browser.machines.find((m: {serverId: string}) => m.serverId === node).canRename === true).toBe(role !== 'member');
@@ -1103,10 +1127,13 @@ describe('a shared-session participant reaches only the machines shared with the
       expect((await computerUse(t.app,t.delegated,node)).status).toBe(403);
       expect(await listed(t.app,t.delegated)).not.toContain(node);
       expect((await client.callTool({name:MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,arguments:{machine:nodeId,tool:'list_apps'}})).isError).toBe(true);
-      // An actor's explicit grant works without source-owner target authority, and ends live.
-      await createMachineGrant({ownerId:peer,recipientId:t.participantId,serverId:node,role:'participant'});
+      // Same DB user with direct participant share (default exec_granted=false): both interactive browser and delegated participant turn work until share revocation.
+      await createMachineGrant({ownerId:peer,recipientId:t.participantId,serverId:node,role:'participant',exec:false});
       expect((await computerUse(t.app,t.delegated,node)).status).toBe(200);
-      expect((await fileHandle(t.app,t.delegated,node)).status).toBe(503); // admitted, offline target, not an owner-fleet denial
+      expect((await fileHandle(t.app,webAuth(t.participantId),node)).status).toBe(503);
+      expect((await fileHandle(t.app,t.delegated,node)).status).toBe(503);
+      await db.execute('UPDATE server_shares SET exec_granted=true WHERE server_id=$1 AND target_user_id=$2',[node,t.participantId]);
+      expect((await fileHandle(t.app,t.delegated,node)).status).toBe(503);
       await db.execute('UPDATE server_shares SET revoked_at=$3 WHERE server_id=$1 AND target_user_id=$2',[node,t.participantId,Date.now()]);
       expect((await fileHandle(t.app,t.delegated,node)).status).toBe(403);
     } finally { await client.close(); await mcp.close(); }
@@ -1149,13 +1176,12 @@ describe('a shared-session participant reaches only the machines shared with the
     }
   });
 
-  it('participant-origin exec_remote follows group membership without an extra grant', async () => {
+  it('participant-origin exec_remote follows group membership and direct participant share without an extra grant', async () => {
     const t = await scene();
     for (const target of [t.participantShared, t.grouped]) {
       // Read-only computer use follows the participant's own access (a machine share, or the group)...
       expect((await computerUse(t.app, t.delegated, target)).status, `computer-use ${target}`).toBe(200);
-      // Both direct participant grant and group membership reach the offline
-      // node (503), not a policy refusal.
+      // Both direct participant grant and group membership reach execute (200) and offline file-handle (503), not a policy refusal.
       const execResult = await exec(t.app, t.delegated, target);
       expect(execResult.status, `exec ${target}`).toBe(200);
       expect((await fileHandle(t.app, t.delegated, target)).status, `file ${target}`).toBe(503);
@@ -1197,6 +1223,7 @@ describe('a shared-session participant reaches only the machines shared with the
     const t = await scene();
     const share = await createMachineGrant({ ownerId: t.ownerId, recipientId: t.participantId, serverId: t.grouped, role: 'participant' });
     expect((await computerUse(t.app, t.delegated, t.grouped)).status).toBe(200);
+    expect((await fileHandle(t.app, t.delegated, t.grouped)).status).toBe(503);
     expect(await listed(t.app, t.delegated)).toContain(t.grouped);
     for (const field of ['expires_at', 'revoked_at'] as const) {
       await db.execute(`UPDATE server_shares SET expires_at = $2, revoked_at = $3 WHERE id = $1`, [share.id, field === 'expires_at' ? Date.now() - 1 : null, field === 'revoked_at' ? Date.now() : null]);
@@ -1403,10 +1430,16 @@ describe('a shared-session participant reaches only the machines shared with the
     const otherId = `resume-${hex(4)}`;
     await createUser(db, otherId);
     await createMachineGrant({ ownerId: t.ownerId, recipientId: otherId, serverId: t.participantShared, role: 'participant' });
-    const shareTarget = { kind: 'main' as const, serverId: t.source.serverId, sessionName: t.sessionName };
+    const otherSessionName = `deck_actor2_${hex(4)}_brain`;
+    await db.execute(
+      `INSERT INTO sessions (id, server_id, name, project_name, role, agent_type, project_dir, state, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,'executor','codex-sdk','/tmp/shared2','idle',$5,$5)`,
+      [hex(16), t.source.serverId, otherSessionName, `actor2-proj-${hex(4)}`, Date.now()],
+    );
+    const shareTarget = { kind: 'main' as const, serverId: t.source.serverId, sessionName: otherSessionName };
     await createOrUpdateShare(db, { id: `share_${hex(8)}`, target: shareTarget, targetUserId: otherId, role: 'participant', createdBy: t.ownerId, expiresAt: null, now: Date.now() });
     const otherAuthority = await issueSharedMachineAuthorityForSession(db, { actorUserId: otherId, sourceServerId: t.source.serverId,
-      sessionName: t.sessionName, shareTarget, actionId: `action-${hex(4)}`, signingKey: JWT_KEY });
+      sessionName: otherSessionName, shareTarget, actionId: `action-${hex(4)}`, signingKey: JWT_KEY });
     const second = { ...t.delegated, [SHARED_MACHINE_AUTHORITY_HEADER]: otherAuthority! };
     const clientUploadId = hex(32);
     const chunk = async (headers: Record<string, string>, offset: number) => {

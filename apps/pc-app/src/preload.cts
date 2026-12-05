@@ -41,6 +41,29 @@ const UPDATER_CHANNELS = {
   event: 'imcodes:pc-updater:event',
 } as const;
 
+const CLIPBOARD_CHANNELS = {
+  writeText: 'imcodes:pc-clipboard:write-text',
+} as const;
+
+const AUTH_CHANNELS = {
+  startPasskey: 'imcodes:pc-auth:start-passkey',
+  cancelPasskey: 'imcodes:pc-auth:cancel-passkey',
+} as const;
+
+const TCP_TUNNEL_CHANNELS = {
+  open: 'imcodes:pc-tcp-tunnel:open',
+  close: 'imcodes:pc-tcp-tunnel:close',
+  closeAll: 'imcodes:pc-tcp-tunnel:close-all',
+  navigate: 'imcodes:pc-tcp-tunnel:navigate',
+  closedEvent: 'imcodes:pc-tcp-tunnel:closed',
+} as const;
+
+const LOCAL_NODE_CHANNELS = {
+  getStatus: 'imcodes:pc-local-node:get-status',
+  installThisComputer: 'imcodes:pc-local-node:install-this-computer',
+  changed: 'imcodes:pc-local-node:changed',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -51,10 +74,10 @@ if (isHttpContext) {
     requestPermissions: () => ipcRenderer.invoke(VOICE_CHANNELS.requestPermissions),
     openPrivacySettings: (target: 'microphone' | 'speech') =>
       ipcRenderer.invoke(VOICE_CHANNELS.openPrivacySettings, target),
-    startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean }) =>
+    startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.startListening, options ?? {}),
     supportsPcmFinalize: true,
-    finalizePcmListening: (options: { locale?: string; pcmBase64: string }) =>
+    finalizePcmListening: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.finalizePcmListening, options),
     stopListening: (options?: { abort?: boolean }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.stopListening, options ?? {}),
@@ -77,7 +100,7 @@ if (isHttpContext) {
       };
     },
     getRemoteProviderInfo: () => ipcRenderer.invoke(VOICE_CHANNELS.getRemoteProviderInfo),
-    startRemoteSession: (options: { sessionId: string; locale?: string }) =>
+    startRemoteSession: (options: { sessionId: string; locale?: string; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.startRemoteSession, options ?? {}),
     pushRemotePcm: (options: { sessionId: string; pcmBase64: string }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.pushRemotePcm, options ?? {}),
@@ -133,6 +156,60 @@ if (isHttpContext) {
     },
   });
 
+  const clipboardBridge = Object.freeze({
+    writeText: (text: string) => {
+      if (typeof text !== 'string' || text.length === 0) {
+        return Promise.resolve(false);
+      }
+      return ipcRenderer.invoke(CLIPBOARD_CHANNELS.writeText, text);
+    },
+  });
+
+  const authBridge = Object.freeze({
+    startPasskeyAuth: (options?: { action?: 'login' | 'register'; displayName?: string; deviceName?: string }) =>
+      ipcRenderer.invoke(AUTH_CHANNELS.startPasskey, options ?? {}),
+    cancelPasskeyAuth: () =>
+      ipcRenderer.invoke(AUTH_CHANNELS.cancelPasskey),
+  });
+
+  const localTunnelBridge = Object.freeze({
+    open: (options: { wsUrl: string }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.open, options ?? {}),
+    close: (options: { tunnelId: string }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.close, options ?? {}),
+    closeAll: () =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.closeAll),
+    navigate: (options: { tunnelId: string; delta: -1 | 1 }) =>
+      ipcRenderer.invoke(TCP_TUNNEL_CHANNELS.navigate, options ?? {}),
+    subscribeClosed: (listener: (event: { tunnelId: string; reason?: string }) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        if (payload && typeof payload === 'object') {
+          listener(payload as { tunnelId: string; reason?: string });
+        }
+      };
+      ipcRenderer.on(TCP_TUNNEL_CHANNELS.closedEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(TCP_TUNNEL_CHANNELS.closedEvent, handler);
+      };
+    },
+  });
+
+  const localNodeBridge = Object.freeze({
+    getStatus: () => ipcRenderer.invoke(LOCAL_NODE_CHANNELS.getStatus),
+    installThisComputer: () => ipcRenderer.invoke(LOCAL_NODE_CHANNELS.installThisComputer),
+    onChanged: (listener: (status: unknown) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on(LOCAL_NODE_CHANNELS.changed, handler);
+      return () => {
+        ipcRenderer.removeListener(LOCAL_NODE_CHANNELS.changed, handler);
+      };
+    },
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -144,5 +221,9 @@ if (isHttpContext) {
     voice: voiceBridge,
     downloads: downloadsBridge,
     updater: updaterBridge,
+    clipboard: clipboardBridge,
+    auth: authBridge,
+    localTunnel: localTunnelBridge,
+    localNode: localNodeBridge,
   }));
 }

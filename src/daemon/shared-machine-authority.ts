@@ -5,8 +5,12 @@ import { HOOK_SESSION_CREDENTIAL_ENV, hookCredentialHeaders } from '../../shared
 import { IMCODES_DAEMON_SESSION_NAME_ENV } from '../../shared/memory-mcp-env.js';
 import { IMCODES_SESSION_ENV } from '../../shared/imcodes-send.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
+import { daemonServerAuthHeaders, type DaemonServerAuthCredentials } from '../../shared/daemon-server-auth.js';
 import {
   SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
+  type SharedMachineAuthorityActorKind,
+  SHARED_MACHINE_AUTHORITY_CRON_PURPOSE,
+  SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND,
   SHARED_MACHINE_AUTHORITY_HOOK_PATH,
   SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR,
 } from '../../shared/shared-machine-authority.js';
@@ -37,6 +41,34 @@ export class HookRateLimitError extends Error {
     this.retryAfterMs = retryAfterMs;
     this.retryAt = retryAfterMs === undefined ? undefined : Date.now() + retryAfterMs;
   }
+}
+
+export class DaemonSharedMachineAuthorityError extends Error {
+  readonly name = 'DaemonSharedMachineAuthorityError';
+  readonly code = 'shared_machine_authority_unavailable';
+}
+
+export async function resolveDaemonSharedMachineAuthority(
+  loadSharedMachineAuthority?: () => Promise<string | null>,
+): Promise<string | null> {
+  try {
+    return await loadSharedMachineAuthority?.() ?? null;
+  } catch (cause) {
+    throw new DaemonSharedMachineAuthorityError('shared machine authority unavailable', { cause });
+  }
+}
+
+export async function resolveDaemonServerAuthHeaders(
+  credentials: DaemonServerAuthCredentials,
+  options: {
+    loadSharedMachineAuthority?: () => Promise<string | null>;
+    extraHeaders?: Record<string, string>;
+  } = {},
+): Promise<Record<string, string>> {
+  const sharedMachineAuthority = credentials.sharedMachineAuthority === undefined
+    ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
+    : credentials.sharedMachineAuthority;
+  return daemonServerAuthHeaders({ ...credentials, sharedMachineAuthority }, options.extraHeaders);
 }
 
 export async function postHookSend(
@@ -85,7 +117,9 @@ export async function postHookSend(
               reject(error);
               return;
             }
-            reject(new Error(typeof parsed.error === 'string' ? parsed.error : `hook send failed with status ${res.statusCode ?? 0}`));
+            const err = new Error(typeof parsed.error === 'string' ? parsed.error : `hook send failed with status ${res.statusCode ?? 0}`) as Error & { statusCode?: number };
+            err.statusCode = statusCode;
+            reject(err);
             return;
           }
           resolve(parsed);
@@ -110,7 +144,7 @@ async function readSessionRecordForHome(
   sessionName: string,
 ): Promise<Pick<SessionRecord, 'state' | 'sessionInstanceId' | 'runtimeEpoch'> | undefined> {
   if (homeDir === imcodesStateDir(process.env)) {
-    await loadStore();
+    await loadStore({ probe: false });
     return getSession(sessionName);
   }
   const dbFile = join(homeDir, SESSION_DB_FILE);
@@ -202,6 +236,53 @@ export function sharedMachineAuthorityFromHookResponse(answer: Record<string, un
   throw new Error('shared_machine_authority_invalid_response');
 }
 
+export interface CronAuthorityResolution {
+  authority: string | null;
+  restrictedExternalCli: boolean;
+}
+
+export interface TurnAuthorityState {
+  authority: string | null;
+  actorKind?: SharedMachineAuthorityActorKind;
+  actorUserId?: string;
+  isParticipantScoped: boolean;
+}
+
+export function turnAuthorityStateFromHookResponse(answer: Record<string, unknown>): TurnAuthorityState {
+  const authority = sharedMachineAuthorityFromHookResponse(answer);
+  const rawActorKind = answer.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER
+    || answer.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT
+    ? answer.actorKind
+    : undefined;
+  const isParticipantScoped = answer.required === true
+    || answer.isParticipantScoped === true
+    || rawActorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT;
+  const actorUserId = typeof answer.actorUserId === 'string' && answer.actorUserId.trim()
+    ? answer.actorUserId.trim()
+    : undefined;
+  return {
+    authority,
+    ...(rawActorKind ? { actorKind: rawActorKind } : {}),
+    ...(actorUserId ? { actorUserId } : {}),
+    isParticipantScoped,
+  };
+}
+
+export function cronAuthorityFromHookResponse(answer: Record<string, unknown>): CronAuthorityResolution {
+  if (
+    answer.ok === true
+    && answer.required === true
+    && answer.actorKind === SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND
+    && answer.authority == null
+  ) {
+    return { authority: null, restrictedExternalCli: true };
+  }
+  return {
+    authority: sharedMachineAuthorityFromHookResponse(answer),
+    restrictedExternalCli: false,
+  };
+}
+
 export function hasSessionContextEnv(env: Record<string, string | undefined> = process.env): boolean {
   return Boolean(
     env[IMCODES_SESSION_ENV]?.trim()
@@ -212,36 +293,25 @@ export function hasSessionContextEnv(env: Record<string, string | undefined> = p
   );
 }
 
-/**
- * Shared CLI + MCP default resolver for `X-IMCodes-Shared-Machine-Authority`.
- * - Outside any managed session context: returns `null` (explicit owner operation).
- * - Inside a session/delegation context: fails closed if sessionInstanceId/runtimeEpoch
- *   are missing, if daemon hook authority lookup fails, if the session is stopped, or
- *   if the daemon returns an invalid authority reply.
- */
-export function createSessionSharedMachineAuthorityLoader(options: {
+interface SessionAuthorityLoaderOptions {
   env?: Record<string, string | undefined>;
   callerSessionName?: string | null;
   resourceOwner?: SessionResourceOwner | null;
   resolveHookAuthority?: typeof resolveHookAuthority;
   requireHookPort?: (operation: string) => Promise<number>;
-} = {}): () => Promise<string | null> {
+}
+
+function resolveSessionAuthorityPostHook(
+  options: SessionAuthorityLoaderOptions,
+): ((body?: Record<string, unknown>) => Promise<Record<string, unknown>>) | 'outside' | 'incomplete' {
   const env = (options.env ?? process.env) as NodeJS.ProcessEnv;
   const effectiveOwner = options.resourceOwner !== undefined
     ? options.resourceOwner
     : sessionResourceOwnerFromEnv(env);
   const callerName = options.callerSessionName?.trim() || effectiveOwner?.sessionName || '';
   const inSessionContext = Boolean(effectiveOwner || callerName || hasSessionContextEnv(env));
-
-  if (!inSessionContext) {
-    return async () => null;
-  }
-
-  if (!effectiveOwner || !callerName) {
-    return async () => {
-      throw new Error('shared_machine_authority_incomplete_session_context');
-    };
-  }
+  if (!inSessionContext) return 'outside';
+  if (!effectiveOwner || !callerName) return 'incomplete';
 
   const resolveAuthority = options.resolveHookAuthority ?? resolveHookAuthority;
   const requireHookPort = options.requireHookPort ?? (async (operation: string): Promise<number> => {
@@ -250,7 +320,7 @@ export function createSessionSharedMachineAuthorityLoader(options: {
     throw new HookAuthorityUnavailableError(resolution.reason, operation, resolution.detail);
   });
 
-  const postHook = createResourceOwnerHookWithEpochRefresh({
+  return createResourceOwnerHookWithEpochRefresh({
     resourceOwner: effectiveOwner,
     callerSessionName: callerName,
     hookPath: SHARED_MACHINE_AUTHORITY_HOOK_PATH,
@@ -260,6 +330,60 @@ export function createSessionSharedMachineAuthorityLoader(options: {
     env,
     requireHookPort,
   });
+}
 
+/**
+ * Shared CLI + MCP default resolver for `X-IMCodes-Shared-Machine-Authority`.
+ * - Outside any managed session context: returns `null` (explicit owner operation).
+ * - Inside a session/delegation context: fails closed if sessionInstanceId/runtimeEpoch
+ *   are missing, if daemon hook authority lookup fails, if the session is stopped, or
+ *   if the daemon returns an invalid authority reply.
+ */
+export function createSessionSharedMachineAuthorityLoader(
+  options: SessionAuthorityLoaderOptions = {},
+): () => Promise<string | null> {
+  const postHook = resolveSessionAuthorityPostHook(options);
+  if (postHook === 'outside') return async () => null;
+  if (postHook === 'incomplete') {
+    return async () => {
+      throw new Error('shared_machine_authority_incomplete_session_context');
+    };
+  }
   return async () => sharedMachineAuthorityFromHookResponse(await postHook());
+}
+
+/**
+ * Cron-specific authority loader: preserves fail-closed denial for mixed/web-participant
+ * turns while recognizing pure external-CLI restricted turns so they can create
+ * restricted (non-owner) cron jobs.
+ */
+export function createSessionCronAuthorityLoader(
+  options: SessionAuthorityLoaderOptions = {},
+): () => Promise<CronAuthorityResolution> {
+  const postHook = resolveSessionAuthorityPostHook(options);
+  if (postHook === 'outside') return async () => ({ authority: null, restrictedExternalCli: false });
+  if (postHook === 'incomplete') {
+    return async () => {
+      throw new Error('shared_machine_authority_incomplete_session_context');
+    };
+  }
+  return async () => cronAuthorityFromHookResponse(await postHook({ purpose: SHARED_MACHINE_AUTHORITY_CRON_PURPOSE }));
+}
+
+/**
+ * Authoritative live turn actor + authority loader for daemon-hosted MCP proxies.
+ * Resolves both delegation token and current turn actorUserId from the daemon hook
+ * so long-lived stdio backends follow turn transitions rather than startup env.
+ */
+export function createSessionTurnAuthorityStateLoader(
+  options: SessionAuthorityLoaderOptions = {},
+): () => Promise<TurnAuthorityState> {
+  const postHook = resolveSessionAuthorityPostHook(options);
+  if (postHook === 'outside') return async () => ({ authority: null, isParticipantScoped: false });
+  if (postHook === 'incomplete') {
+    return async () => {
+      throw new Error('shared_machine_authority_incomplete_session_context');
+    };
+  }
+  return async () => turnAuthorityStateFromHookResponse(await postHook());
 }

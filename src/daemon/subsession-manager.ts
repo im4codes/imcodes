@@ -9,6 +9,7 @@ import { isTransportAgent } from '../agent/detect.js';
 import { timelineStore } from './timeline-store.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import { createRuntimeEpoch, upsertSession, getSession, removeSession, type SessionRecord } from '../store/session-store.js';
+import { authorizeClosedSessionRemoval } from '../store/session-removal-auth.js';
 import { EXECUTION_CLONE_KIND } from '../../shared/execution-clone.js';
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +18,7 @@ import type { TransportEffortLevel } from '../../shared/effort-levels.js';
 import { usesProviderResumeId } from '../agent/transport-resume-opts.js';
 import { isCodeBuddyProviderId } from '../../shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
-import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID, normalizeAgyModelId } from '../../shared/agy-agent.js';
+import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID, sanitizeAgyStartupModel } from '../../shared/agy-agent.js';
 import { isClaudeCodeSdkAgentType, isSessionAgentType, unsupportedAgentTypeError } from '../../shared/agent-types.js';
 
 import logger from '../util/logger.js';
@@ -42,10 +43,15 @@ import { getTransportQueueStore } from './transport-queue-store.js';
 import { getDefaultTimelineDetailStore } from './timeline-detail-store.js';
 import { hookCredentialEnv, mintHookCredential } from './hook-session-credential.js';
 import { registerTmuxSessionResource, releaseSessionResources, resourceOwnerEnv } from './session-resource-service.js';
+import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from '../agent/shell-history.js';
 import { markSessionLaunchIdentity } from '../../shared/session-resource-lifecycle.js';
 import { isNativeAgentFenceRequiredForLaunch } from './native-collaboration-guard.js';
+import { cleanupSessionSharedMachineAuthorityOnRemoval } from './shared-machine-authority-context.js';
 import { processLaunchFence } from '../agent/native-agent-fence.js';
-import { resolveEffectiveIdentityPrompt } from './session-identity-resolver.js';
+import { resolveVersionedTransportConfig } from '../../shared/supervision-config.js';
+import * as identityResolver from './session-identity-resolver.js';
+import type { IdentityAuthorizationSnapshot, IdentitySessionRef } from './session-identity-resolver.js';
+import { deliverProcessInitialContext } from './process-initial-context.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import type { TaskPairCreatedSessionMetadata } from '../../shared/task-pair.js';
 
@@ -71,6 +77,8 @@ export interface SubSessionRecord {
    *  carries qwenModel. */
   qwenModel?: string | null;
   transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number | null;
+  configVersion?: number | null;
   parentSession?: string | null;
   /** CC env preset name (e.g. "MiniMax", "DeepSeek"). Resolves to env vars at launch. */
   ccPreset?: string | null;
@@ -137,6 +145,21 @@ export function normalizeShellBinForHost(shellBin?: string | null): string | und
   return shellBin;
 }
 
+function resolveSubSessionRebuildTransport(
+  existing: SessionRecord | undefined,
+  sub: SubSessionRecord,
+  layerExistingOnUnversionedInit: boolean,
+) {
+  return resolveVersionedTransportConfig({
+    existingConfig: existing?.transportConfig,
+    existingVersion: existing?.transportConfigVersion,
+    hasIncomingConfig: Object.prototype.hasOwnProperty.call(sub, 'transportConfig') && sub.transportConfig !== undefined,
+    incomingConfig: sub.transportConfig,
+    incomingVersion: sub.transportConfigVersion ?? sub.configVersion,
+    layerExistingOnUnversionedInit,
+  });
+}
+
 export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   const sessionName = subSessionName(sub.id);
   const agentType = sub.type as AgentType;
@@ -172,6 +195,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     if (await getTransportRuntime(sessionName)) return;
     const providerResumeFamily = usesProviderResumeId(agentType);
     const providerResumeId = providerResumeFamily ? (sub.providerResumeId ?? undefined) : undefined;
+    const resolvedTransport = resolveSubSessionRebuildTransport(storedBeforeLaunch, sub, false);
     if (forceFresh) {
       // Forced fresh: never bind/resume an existing provider session. No
       // identity ids reach the launch layer for any transport family (qwen,
@@ -187,9 +211,14 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
         label: sub.label ?? undefined,
         description: sub.description ?? undefined,
         identityPrompt: sub.identityPrompt ?? undefined,
-        requestedModel: sub.requestedModel ?? undefined,
+        requestedModel: agentType === AGY_SDK_PROVIDER_ID
+          ? sanitizeAgyStartupModel(sub.requestedModel)
+          : (sub.requestedModel ?? undefined),
         qwenModel: sub.qwenModel ?? undefined,
-        transportConfig: sub.transportConfig ?? undefined,
+        transportConfig: resolvedTransport.transportConfig,
+        ...(resolvedTransport.transportConfigVersion !== undefined
+          ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
+          : {}),
         skipCreate: false,
         fresh: true,
         ...(isClaudeCodeSdkAgentType(agentType) ? { ccSessionId: randomUUID() } : {}),
@@ -210,9 +239,14 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       label: sub.label ?? undefined,
       description: sub.description ?? undefined,
       identityPrompt: sub.identityPrompt ?? undefined,
-      requestedModel: sub.requestedModel ?? undefined,
+      requestedModel: agentType === AGY_SDK_PROVIDER_ID
+        ? sanitizeAgyStartupModel(sub.requestedModel)
+        : (sub.requestedModel ?? undefined),
       qwenModel: sub.qwenModel ?? undefined,
-      transportConfig: sub.transportConfig ?? undefined,
+      transportConfig: resolvedTransport.transportConfig,
+      ...(resolvedTransport.transportConfigVersion !== undefined
+        ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
+        : {}),
       bindExistingKey: providerResumeFamily ? undefined : (sub.providerSessionId ?? undefined),
       skipCreate: providerResumeFamily ? !!providerResumeId : !!sub.providerSessionId,
       ...(providerResumeId
@@ -315,15 +349,14 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     knownOpenCodeSessionIds = (await listOpenCodeSessions(sub.cwd, 50)).map((session) => session.id);
   }
   const launchStart = Date.now();
-  const launchCmd = useResume
-    ? (driver.buildResumeCommand(sessionName, launchOpts) ?? driver.buildLaunchCommand(sessionName, launchOpts))
-    : driver.buildLaunchCommand(sessionName, launchOpts);
 
   // Resolve CC env preset if specified
   const resourceSessionInstanceId = storedBeforeLaunch?.sessionInstanceId ?? randomUUID();
   const resourceRuntimeEpoch = createRuntimeEpoch();
   // The pane launched below is always a new process, so it gets a new hook credential.
   const hookCredential = mintHookCredential();
+  const explicitSubProcessModel = sub.codexModel?.trim() || sub.requestedModel?.trim() || undefined;
+  let resolvedSubPresetModel = explicitSubProcessModel;
   const launchEnv: Record<string, string> = {
     IMCODES_SESSION: sessionName,
     ...resourceOwnerEnv({ sessionName, sessionInstanceId: resourceSessionInstanceId, runtimeEpoch: resourceRuntimeEpoch }),
@@ -331,24 +364,52 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   };
   let presetInitMessage: string | undefined;
   if (sub.ccPreset && (agentType === 'claude-code' || agentType === 'codex')) {
-    const { resolvePresetEnv, getPreset, getPresetInitMessage } = await import('./cc-presets.js');
-    const presetEnv = await resolvePresetEnv(sub.ccPreset, sub.ccSessionId ?? undefined);
-    Object.assign(launchEnv, presetEnv);
+    const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
+    const { CodexUnsupportedPresetProtocolError, resolvePresetEnv, getPreset, getPresetInitMessage, selectPresetModel, syncSessionContextWindow } = await import('./cc-presets.js');
     const preset = await getPreset(sub.ccPreset);
+    if (agentType === 'codex' && preset && !isCodexCompatibleCcPreset(preset)) {
+      throw new CodexUnsupportedPresetProtocolError(preset.name);
+    }
+    resolvedSubPresetModel = preset ? selectPresetModel(preset, explicitSubProcessModel) : explicitSubProcessModel;
+    const presetEnv = resolvedSubPresetModel
+      ? await resolvePresetEnv(sub.ccPreset, sub.ccSessionId ?? undefined, resolvedSubPresetModel)
+      : await resolvePresetEnv(sub.ccPreset, sub.ccSessionId ?? undefined);
+    Object.assign(launchEnv, presetEnv);
+    syncSessionContextWindow(sub.ccSessionId ?? undefined, preset?.contextWindow);
     if (preset) presetInitMessage = getPresetInitMessage(preset);
+  } else if (sub.ccSessionId) {
+    const { syncSessionContextWindow } = await import('./cc-presets.js');
+    syncSessionContextWindow(sub.ccSessionId, undefined);
   }
+  const effectiveLaunchOpts = {
+    ...launchOpts,
+    ...(agentType === 'codex' && resolvedSubPresetModel ? { codexModel: resolvedSubPresetModel } : {}),
+    ...(agentType === 'claude-code' && resolvedSubPresetModel ? { requestedModel: resolvedSubPresetModel } : {}),
+  };
+  const resolvedLaunchCmd = useResume
+    ? (driver.buildResumeCommand(sessionName, effectiveLaunchOpts) ?? driver.buildLaunchCommand(sessionName, effectiveLaunchOpts))
+    : driver.buildLaunchCommand(sessionName, effectiveLaunchOpts);
+  const winLaunch = useResume
+    ? (driver.buildWinResumeSpec?.(sessionName, effectiveLaunchOpts) ?? driver.buildWinLaunchSpec?.(sessionName, effectiveLaunchOpts))
+    : driver.buildWinLaunchSpec?.(sessionName, effectiveLaunchOpts);
   Object.assign(launchEnv, {
     IMCODES_SESSION: sessionName,
     ...resourceOwnerEnv({ sessionName, sessionInstanceId: resourceSessionInstanceId, runtimeEpoch: resourceRuntimeEpoch }),
     ...hookCredentialEnv(hookCredential),
+    ...shellHistoryEnv(sessionName, agentType, sub.shellBin),
   });
 
-  const releaseRecovery = (!sub.fresh && agentType !== 'shell' && agentType !== 'script')
+  const isShellLike = isShellLikeAgentType(agentType);
+  const releaseRecovery = (!sub.fresh && !isShellLike)
     ? claimProcessRestartContinuationRecovery(sessionName, resourceRuntimeEpoch)
     : undefined;
   let recoveryHandedOff = false;
   try {
-    await newSession(sessionName, launchCmd, { cwd: sub.cwd ?? undefined, env: launchEnv });
+    await newSession(sessionName, resolvedLaunchCmd, {
+      cwd: sub.cwd ?? undefined,
+      env: launchEnv,
+      ...(winLaunch ? { winLaunch } : {}),
+    });
     const paneId = await getPaneId(sessionName);
 
     if (agentType === 'opencode' && !sub.opencodeSessionId && sub.cwd) {
@@ -366,16 +427,42 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     const { terminalStreamer } = await import('./terminal-streamer.js');
     void terminalStreamer.rebindSession(sessionName);
 
-    // Auto-dismiss startup prompts, then inject init message
-    const initParts: string[] = [];
-    if (sub.description) initParts.push(sub.description);
-    const initIdentity = sub.identityPrompt ?? await resolveEffectiveIdentityPrompt({ name: sessionName, projectName });
-    if (initIdentity) initParts.push(initIdentity);
-    if (presetInitMessage) initParts.push(presetInitMessage);
-    if (sub.ccInitPrompt) initParts.push(sub.ccInitPrompt);
-    if (sub.fresh) {
-      retireRestartContinuation(sessionName);
-    }
+    // Auto-dismiss startup prompts, then resolve and inject init message (never for interactive shell/script panes)
+    const hasResolverExport = (exportName: string): boolean => Object.keys(identityResolver).includes(exportName);
+    const baselineSubIdentity = !isShellLike && sub.identityPrompt != null
+      ? (hasResolverExport('filterIdentityPromptForSession') && typeof identityResolver.filterIdentityPromptForSession === 'function'
+          ? identityResolver.filterIdentityPromptForSession(sub.identityPrompt, { name: sessionName, projectName })
+          : sub.identityPrompt)
+      : undefined;
+    const stripRuntimeFieldsForMock = (ref: IdentitySessionRef): IdentitySessionRef => ({
+      name: ref.name,
+      ...(ref.projectName !== undefined ? { projectName: ref.projectName } : {}),
+    });
+    const resolveSubIdentityWithGuard = async (
+      sessionRef: IdentitySessionRef,
+      explicitPrompt?: string,
+    ): Promise<{ prompt: string | undefined; plainPrompt: string | undefined; snapshot: IdentityAuthorizationSnapshot | null }> => {
+      if (explicitPrompt !== undefined) {
+        if (hasResolverExport('filterIdentityPromptForSessionWithSnapshotAsync')
+          && typeof identityResolver.filterIdentityPromptForSessionWithSnapshotAsync === 'function') {
+          const res = await identityResolver.filterIdentityPromptForSessionWithSnapshotAsync(explicitPrompt, sessionRef);
+          return { prompt: res.prompt, plainPrompt: res.plainPrompt, snapshot: res.snapshot };
+        }
+        if (hasResolverExport('filterIdentityPromptForSessionAsync')
+          && typeof identityResolver.filterIdentityPromptForSessionAsync === 'function') {
+          const prompt = await identityResolver.filterIdentityPromptForSessionAsync(explicitPrompt, stripRuntimeFieldsForMock(sessionRef));
+          return { prompt, plainPrompt: baselineSubIdentity, snapshot: null };
+        }
+        return { prompt: explicitPrompt, plainPrompt: explicitPrompt, snapshot: null };
+      }
+      if (hasResolverExport('resolveEffectiveIdentityPromptWithSnapshot')
+        && typeof identityResolver.resolveEffectiveIdentityPromptWithSnapshot === 'function') {
+        const res = await identityResolver.resolveEffectiveIdentityPromptWithSnapshot(sessionRef);
+        return { prompt: res.prompt, plainPrompt: res.plainPrompt, snapshot: res.snapshot };
+      }
+      const prompt = await identityResolver.resolveEffectiveIdentityPrompt(stripRuntimeFieldsForMock(sessionRef));
+      return { prompt, plainPrompt: prompt, snapshot: null };
+    };
     const injectInit = async () => {
       try {
         // Wait for CC to pass trust-folder / settings-error dialogs
@@ -386,12 +473,31 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
             (key: string) => sendKey(sessionName, key),
           ).catch(() => {});
         }
-        if (initParts.length > 0) {
-          const { sendKeys } = await import('../agent/tmux.js');
-          const initMsg = `[Context — absorb silently, do not respond to this message]\n${initParts.join('\n\n')}`;
-          try { await sendKeys(sessionName, initMsg); } catch { /* ignore */ }
+        if (isShellLike) return;
+        const subResolved = await resolveSubIdentityWithGuard(
+          {
+            name: sessionName,
+            projectName,
+            sessionInstanceId: resourceSessionInstanceId,
+            runtimeEpoch: resourceRuntimeEpoch,
+            state: 'idle',
+          },
+          sub.identityPrompt ?? undefined,
+        );
+        if (sub.fresh) {
+          retireRestartContinuation(sessionName);
         }
-        if (!sub.fresh && agentType !== 'shell' && agentType !== 'script') {
+        try {
+          await deliverProcessInitialContext({
+            sessionName,
+            expectedInstanceId: resourceSessionInstanceId,
+            expectedRuntimeEpoch: resourceRuntimeEpoch,
+            description: sub.description ?? undefined,
+            resolvedIdentity: subResolved,
+            extraPartsAfterIdentity: [presetInitMessage, sub.ccInitPrompt ?? undefined],
+          });
+        } catch { /* ignore */ }
+        if (!sub.fresh) {
           try {
             const { sendKeys } = await import('../agent/tmux.js');
             await dispatchProcessRestartContinuation({
@@ -409,10 +515,9 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
         releaseRecovery?.();
       }
     };
-    recoveryHandedOff = true;
-    void injectInit();
     timelineEmitter.emit(sessionName, 'session.state', { state: 'started' });
 
+    const resolvedProcessTransport = resolveSubSessionRebuildTransport(storedBeforeLaunch, sub, true);
     const record = markSessionLaunchIdentity<SessionRecord>({
       name: sessionName, projectName, agentType: sub.type, agentVersion, role: 'w1', state: 'idle',
       sessionInstanceId: resourceSessionInstanceId,
@@ -427,8 +532,13 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       opencodeSessionId: sub.opencodeSessionId ?? undefined,
       parentSession: sub.parentSession ?? undefined,
       ccPreset: sub.ccPreset ?? undefined,
+      ...((agentType === 'claude-code' || agentType === 'codex') && resolvedSubPresetModel ? {
+        requestedModel: resolvedSubPresetModel,
+        activeModel: resolvedSubPresetModel,
+        modelDisplay: resolvedSubPresetModel,
+      } : {}),
       description: sub.description ?? undefined,
-      ...(sub.identityPrompt ? { appliedIdentityHash: identityPromptHash(sub.identityPrompt) } : {}),
+      ...(baselineSubIdentity && !isShellLike ? { appliedIdentityHash: identityPromptHash(baselineSubIdentity) } : {}),
       provisionedIdentityHash: sub.provisionedIdentityHash ?? undefined,
       ...(sub.pairCreatedMetadata ? { pairCreatedMetadata: sub.pairCreatedMetadata } : {}),
       // shellBin (already host-normalized above) persisted for shell/script so a
@@ -436,6 +546,12 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       // not identity.
       ...((agentType === 'shell' || agentType === 'script') && sub.shellBin ? { shellBin: sub.shellBin } : {}),
       ...(sub.effort ? { effort: sub.effort } : {}),
+      ...(resolvedProcessTransport.transportConfig !== undefined
+        ? { transportConfig: resolvedProcessTransport.transportConfig }
+        : {}),
+      ...(resolvedProcessTransport.transportConfigVersion !== undefined
+        ? { transportConfigVersion: resolvedProcessTransport.transportConfigVersion }
+        : {}),
       nativeAgentLaunchFence: {
         fence: processLaunchFence(agentType, {
           nativeAgentsFenced,
@@ -455,6 +571,8 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       throw error;
     }
     upsertSession(record);
+    recoveryHandedOff = true;
+    void injectInit();
   } catch (error) {
     if (!recoveryHandedOff) releaseRecovery?.();
     throw error;
@@ -489,6 +607,7 @@ export async function stopSubSession(
     }
     clearResend(sessionName, 'session_removed');
     clearSessionRestartContinuation(sessionName);
+    cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
     timelineEmitter.forgetSession(sessionName);
     notifySessionTeardown(sessionName);
     getTransportQueueStore().discardSessionQueueState(sessionName);
@@ -558,7 +677,12 @@ export async function stopSubSession(
       }
       clearResend(sessionName, 'session_removed');
       clearSessionRestartContinuation(sessionName);
+      authorizeClosedSessionRemoval(sessionName);
       removeSession(sessionName);
+      cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
+      if (record.agentType === 'shell') {
+        cleanupShellHistoryFile(sessionName);
+      }
       timelineEmitter.forgetSession(sessionName);
       notifySessionTeardown(sessionName);
       if (isIncognitoSession(record) || isIncognitoSessionName(sessionName)) {
@@ -680,13 +804,17 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
       const now = Date.now();
       const targetAgentType = ownsLiveAgy ? existing.agentType : sub.type;
       const isAgySub = targetAgentType === AGY_SDK_PROVIDER_ID;
+      const inheritedRequestedModel = isAgySub && existing && existing.agentType !== AGY_SDK_PROVIDER_ID
+        ? undefined
+        : existing?.requestedModel;
       const rebuiltRequestedModel = isAgySub
-        ? normalizeAgyModelId(sub.requestedModel ?? existing?.requestedModel)
+        ? sanitizeAgyStartupModel(sub.requestedModel ?? inheritedRequestedModel)
         : (sub.requestedModel ?? existing?.requestedModel);
       const candidateActiveModel = sub.activeModel ?? existing?.activeModel;
       const rebuiltActiveModel = isAgySub && !ownsLiveAgy
         ? (rebuiltRequestedModel ?? AGY_DEFAULT_MODEL_ID)
         : (isAgySub && ownsLiveAgy ? (existing.activeModel ?? candidateActiveModel) : candidateActiveModel);
+      const resolvedTransport = resolveSubSessionRebuildTransport(existing, sub, false);
       const nextRecord: SessionRecord = {
         ...existing,
         name: sessionName,
@@ -713,7 +841,10 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         ccSessionId: sub.ccSessionId ?? existing?.ccSessionId,
         codexSessionId: sub.codexSessionId ?? existing?.codexSessionId,
         effort: sub.effort ?? existing?.effort,
-        transportConfig: sub.transportConfig ?? existing?.transportConfig,
+        transportConfig: resolvedTransport.transportConfig,
+        ...(resolvedTransport.transportConfigVersion !== undefined
+          ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
+          : {}),
         description: sub.description ?? existing?.description,
         ccPreset: rebuildCcPreset,
         ...(isIncognitoSession(existing) || isIncognitoSession(sub) ? { incognito: true } : {}),
@@ -805,6 +936,7 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
       const effectiveCodexSessionId = sub.codexSessionId ?? stored?.codexSessionId;
       const effectiveGeminiSessionId = sub.geminiSessionId ?? stored?.geminiSessionId;
       const effectiveOpenCodeSessionId = sub.opencodeSessionId ?? stored?.opencodeSessionId;
+      const resolvedTransport = resolveSubSessionRebuildTransport(stored, sub, true);
       upsertSession({
         name: sessionName, projectName, agentType: sub.type, agentVersion: stored?.agentVersion ?? await getAgentVersion(sub.type as AgentType, sub.shellBin ?? undefined), role: 'w1', state: rebuiltSessionState(stored),
         sessionInstanceId: stored?.sessionInstanceId,
@@ -829,11 +961,11 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         codexCreditsHasCredits: stored?.codexCreditsHasCredits,
         codexCreditsUnlimited: stored?.codexCreditsUnlimited,
         effort: sub.effort ?? stored?.effort,
-        // Layer existing under server-provided so supervision set locally survives
-        // a rebuild even when the server row still holds the default `{}`.
-        transportConfig: sub.transportConfig
-          ? { ...(stored?.transportConfig ?? {}), ...sub.transportConfig }
-          : stored?.transportConfig,
+        // Reconcile version + config together so unversioned/stale rebuilds never overwrite newer applied updates.
+        transportConfig: resolvedTransport.transportConfig,
+        ...(resolvedTransport.transportConfigVersion !== undefined
+          ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
+          : {}),
         // Preserve existing diagnostic fields instead of resetting
         restarts: stored?.restarts ?? 0,
         restartTimestamps: stored?.restartTimestamps ?? [],
@@ -847,6 +979,18 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         ...(sub.description ?? stored?.description ? { description: sub.description ?? stored?.description ?? undefined } : {}),
         ...(stored?.userCreated ? { userCreated: stored.userCreated } : {}),
         ...(stored?.startupMemoryInjected ? { startupMemoryInjected: true } : {}),
+        ...(stored?.cloudSkillDocsStartupDelivered ? {
+          cloudSkillDocsStartupDelivered: true,
+          ...(stored.cloudSkillDocsDeliveredEpoch ? { cloudSkillDocsDeliveredEpoch: stored.cloudSkillDocsDeliveredEpoch } : {}),
+          ...(stored.cloudSkillDocsDeliveredFingerprint ? { cloudSkillDocsDeliveredFingerprint: stored.cloudSkillDocsDeliveredFingerprint } : {}),
+          ...(stored.cloudSkillDocsLastVerifiedAt !== undefined ? { cloudSkillDocsLastVerifiedAt: stored.cloudSkillDocsLastVerifiedAt } : {}),
+          ...(stored.cloudSkillDocsDeliveredActorKey ? { cloudSkillDocsDeliveredActorKey: stored.cloudSkillDocsDeliveredActorKey } : {}),
+          ...(stored.cloudSkillDocsDeliveredHadNonEmpty !== undefined ? { cloudSkillDocsDeliveredHadNonEmpty: stored.cloudSkillDocsDeliveredHadNonEmpty } : {}),
+          ...(stored.cloudSkillDocsActorStates ? { cloudSkillDocsActorStates: stored.cloudSkillDocsActorStates } : {}),
+        } : {}),
+        ...(stored?.cloudSkillDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+        ...(stored?.cloudSkillDocsPrivateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+        ...(stored?.cloudSkillDocsThreadScope ? { cloudSkillDocsThreadScope: stored.cloudSkillDocsThreadScope } : {}),
         ...(stored?.recentInjectionHistory && stored.recentInjectionHistory.length > 0
           ? { recentInjectionHistory: stored.recentInjectionHistory }
           : {}),

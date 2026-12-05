@@ -76,7 +76,7 @@ describe('findMainCheckoutGitWrite: what counts as a write in the main checkout'
     expect(hit('git --git-dir=/somewhere/.git reset --hard', ROOT)).toBeUndefined();
     expect(hit('cd - && git reset --hard', ROOT)).toBeUndefined();
     expect(hit('cd ~/proj && git reset --hard', WS)).toBeUndefined(); // no home given: unresolved
-    expect(hit('cd ~/codes/proj && git reset --hard', WS, { home: '/Users/k' })).toMatchObject({ dir: ROOT });
+    expect(hit('cd ~/codes/proj && git reset --hard', WS, { home: '/Users/dev' })).toMatchObject({ dir: ROOT });
     expect(hit('git reset --hard', ROOT, { roots: [] })).toBeUndefined();
     expect(findMainCheckoutGitWrite({ command: undefined as never, cwd: ROOT, roots: [ROOT] })).toBeUndefined();
   });

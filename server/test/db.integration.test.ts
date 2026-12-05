@@ -878,6 +878,20 @@ describe('queries.ts', () => {
     expect(await getUserById(db, uid)).toBeNull();
   });
 
+  it('deleteUser does not prematurely commit when invoked inside an outer transaction that rolls back', async () => {
+    const uid = 'del-nested-rb-' + Math.random().toString(36).slice(2);
+    await createUser(db, uid);
+    await expect(db.transaction(async (tx) => {
+      await deleteUser(tx, uid);
+      expect(await getUserById(tx, uid)).toBeNull();
+      throw new Error('force_outer_rollback');
+    })).rejects.toThrow('force_outer_rollback');
+
+    expect(await getUserById(db, uid)).not.toBeNull();
+    await deleteUser(db, uid);
+    expect(await getUserById(db, uid)).toBeNull();
+  });
+
   it('countActiveAdmins returns correct count', async () => {
     const uid = 'admin-cnt-' + Math.random().toString(36).slice(2);
     await createUser(db, uid);

@@ -1,8 +1,10 @@
 import { Hono } from 'hono';
 import { randomBytes } from 'node:crypto';
 import type { Env } from '../env.js';
+import type { Database } from '../db/client.js';
 import { resolveAuth } from '../security/authorization.js';
 import { WsBridge } from '../ws/bridge.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
@@ -41,19 +43,26 @@ export type ComputerUseDispatcher = (
   deadlineMs: number,
 ) => Promise<{ online: boolean; result?: ComputerUseResult }>;
 
-const defaultDispatcher: ComputerUseDispatcher = async (targetServerId, frame, deadlineMs) => {
+async function defaultDispatcher(
+  db: Database,
+  ...[targetServerId, frame, deadlineMs]: Parameters<ComputerUseDispatcher>
+): ReturnType<ComputerUseDispatcher> {
   const bridge = WsBridge.get(targetServerId);
-  if (!bridge.isDaemonConnected()) return { online: false };
+  if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
+    return { online: false };
+  }
   const generation = bridge.daemonConnectionGeneration();
   const pending = registerPendingComputerUse(targetServerId, frame.correlationId, generation, deadlineMs);
   const sent = bridge.trySendComputerUse(JSON.stringify(frame), generation);
   if (sent !== 'sent') {
     cancelPendingComputerUse(frame.correlationId);
+    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
     return { online: false };
   }
   const result = await pending;
   return { online: true, ...(result ? { result } : {}) };
-};
+}
 
 function pre(reason: NonNullable<ComputerUseHttpEnvelope['reason']>) {
   return encodeComputerUseHttpEnvelope('not_dispatched', undefined, reason);
@@ -73,7 +82,7 @@ export function computerUseRelayDeadlineMs(frame: Pick<ComputerUseFrame, 'tool' 
   return nodeTimeout + DEFAULT_RELAY_DEADLINE_BUFFER_MS;
 }
 
-export function createMachineComputerUseRoutes(dispatcher: ComputerUseDispatcher = defaultDispatcher) {
+export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatcher) {
   const routes = new Hono<{ Bindings: Env }>();
 
   routes.post('/', async (c) => {
@@ -155,7 +164,8 @@ export function createMachineComputerUseRoutes(dispatcher: ComputerUseDispatcher
 
     let dispatch: { online: boolean; result?: ComputerUseResult };
     try {
-      dispatch = await dispatcher(targetId, v.value, computerUseRelayDeadlineMs(v.value));
+      const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
+      dispatch = await dispatchToTarget(targetId, v.value, computerUseRelayDeadlineMs(v.value));
     } catch {
       return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
     }

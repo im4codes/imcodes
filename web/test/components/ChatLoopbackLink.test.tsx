@@ -73,4 +73,43 @@ describe('ChatLoopbackLink', () => {
     fireEvent.click(container.querySelector('a') as HTMLAnchorElement);
     expect(onUrlClick).toHaveBeenCalledWith('https://example.test/docs');
   });
+
+  it.each([
+    ['javascript scheme without onUrlClick', 'javascript:alert(1)'],
+    ['leading whitespace javascript', '  javascript:alert(1)'],
+    ['newline control obfuscation', 'java\nscript:alert(1)'],
+    ['tab control obfuscation', 'java\tscript:alert(1)'],
+    ['percent-encoded javascript', '%6A%61%76%61%73%63%72%69%70%74%3Aalert(1)'],
+    ['DATA html URI', 'DATA:text/html,<script>alert(1)</script>'],
+    ['vbscript URI', 'vbscript:msgbox(1)'],
+    ['file URI', 'file:///etc/passwd'],
+    ['triple slash protocol-relative path', '///etc/passwd'],
+    ['bare double slash', '//'],
+    ['backslash in protocol-relative authority', '//\\evil.example/x'],
+    ['SVG data URI', 'data:image/svg+xml;base64,PHN2Zz4='],
+  ])('renders %s as inert span even when onUrlClick is omitted', (_label, unsafeHref) => {
+    const { container } = render(
+      <ChatLoopbackLink href={unsafeHref}>
+        click me
+      </ChatLoopbackLink>,
+    );
+
+    expect(container.querySelector('a')).toBeNull();
+    const span = container.querySelector('span.chat-unsafe-link');
+    expect(span?.textContent).toBe('click me');
+  });
+
+  it('upgrades valid protocol-relative links to https:// and invokes onUrlClick with canonical URL', () => {
+    const onUrlClick = vi.fn();
+    const { container } = render(
+      <ChatLoopbackLink href="//cdn.example.com/docs?q=1" onUrlClick={onUrlClick}>
+        cdn docs
+      </ChatLoopbackLink>,
+    );
+
+    const anchor = container.querySelector('a') as HTMLAnchorElement | null;
+    expect(anchor?.getAttribute('href')).toBe('https://cdn.example.com/docs?q=1');
+    fireEvent.click(anchor!);
+    expect(onUrlClick).toHaveBeenCalledWith('https://cdn.example.com/docs?q=1');
+  });
 });

@@ -1,4 +1,5 @@
 import { PROVIDER_QUOTA_GROUP_ID, PROVIDER_QUOTA_GROUP_LABEL } from './agy-agent.js';
+import { normalizeAgyBankedResets, type AgyBankedReset } from './agy-banked-resets.js';
 
 /** CLI arguments used to probe quota/usage from `agy`. */
 export const AGY_USAGE_CLI_ARGS = ['--output-format', 'json', '--print', '/usage'] as const;
@@ -77,3 +78,51 @@ export const AGY_USAGE_MAX_PERSISTED_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** File name for persisting quota snapshot on disk. */
 export const AGY_USAGE_CACHE_FILE_NAME = 'agy-usage-quota.json' as const;
+
+/**
+ * Extract `banked_resets` / `bankedResets` from parsed `/usage` JSON or
+ * `retrieveUserQuotaSummary` response objects. Returns `undefined` when omitted
+ * by backend or CLI (e.g. experiment disabled), or an array (possibly empty)
+ * when explicitly present.
+ */
+export function parseAgyBankedResetsFromPayload(parsed: unknown): AgyBankedReset[] | undefined {
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  const rec = parsed as Record<string, any>;
+  const candidates = [
+    rec?.command?.data?.banked_resets,
+    rec?.command?.data?.bankedResets,
+    rec?.data?.banked_resets,
+    rec?.data?.bankedResets,
+    rec?.banked_resets,
+    rec?.bankedResets,
+  ];
+  for (const raw of candidates) {
+    if (Array.isArray(raw)) return normalizeAgyBankedResets(raw);
+  }
+  return undefined;
+}
+
+/**
+ * Parse `banked_resets` / `bankedResets` from raw stdout produced by
+ * `agy --output-format json --print /usage` (tolerating leading/trailing logs).
+ */
+export function parseAgyUsageBankedResetsJson(raw: string | null | undefined): AgyBankedReset[] | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const firstBrace = raw.indexOf('{');
+    const lastBrace = raw.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        parsed = JSON.parse(raw.slice(firstBrace, lastBrace + 1));
+      } catch {
+        return undefined;
+      }
+    } else {
+      return undefined;
+    }
+  }
+  return parseAgyBankedResetsFromPayload(parsed);
+}

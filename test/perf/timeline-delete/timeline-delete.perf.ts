@@ -37,7 +37,6 @@ vi.mock('../../../src/daemon/p2p-orchestrator.js', () => ({ startP2pRun: vi.fn()
 vi.mock('../../../src/daemon/session-list.js', () => ({ buildSessionList: vi.fn(async () => []) }));
 vi.mock('../../../src/daemon/repo-handler.js', () => ({ handleRepoCommand: vi.fn() }));
 vi.mock('../../../src/daemon/file-transfer-handler.js', () => ({ handleFileUpload: vi.fn(), handleFileUploadFetch: vi.fn(), handleFileDownload: vi.fn(), createProjectFileHandle: vi.fn(), createProjectFileHandleFromValidatedPath: vi.fn(), tryCreateProjectFileHandle: vi.fn(), lookupAttachment: vi.fn(() => undefined) }));
-vi.mock('../../../src/daemon/preview-relay.js', () => ({ handlePreviewCommand: vi.fn() }));
 vi.mock('../../../src/daemon/provider-sessions.js', () => ({ listProviderSessions: vi.fn(() => []) }));
 vi.mock('../../../src/daemon/supervision-broker.js', () => ({ supervisionBroker: { decide: vi.fn() } }));
 vi.mock('../../../src/daemon/supervision-automation.js', () => ({ supervisionAutomation: { init: vi.fn(), setServerLink: vi.fn(), cancelSession: vi.fn(), queueTaskIntent: vi.fn(), updateQueuedTaskIntent: vi.fn(), removeQueuedTaskIntent: vi.fn(), registerTaskIntent: vi.fn(), applySnapshotUpdate: vi.fn() } }));

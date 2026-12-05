@@ -5,9 +5,10 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { createPortal } from 'preact/compat';
-import { useEffect, useRef } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
+import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { clearAllSupervisionTaskConsoleCaches } from '../src/supervision-task-console-cache.js';
 import { SUPERVISION_TASK_CONSOLE_PREFERENCES_STORAGE_KEY } from '../src/supervision-task-console-preferences.js';
 import {
@@ -21,6 +22,7 @@ import {
   TEAM_DISCUSSION_LAYOUT_STORAGE_KEY,
 } from '../src/team-discussion-layout-preference.js';
 import { serverSessionStorageKey } from '../src/server-tab-state.js';
+import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
 
 const {
   apiFetchMock,
@@ -49,13 +51,29 @@ const {
   loginAttemptState,
   loginState,
   syncedPrefs,
+  apiConfigState,
+  enterpriseMockState,
+  auditI18nKeys,
 } = vi.hoisted(() => ({
+  enterpriseMockState: {
+    enabled: false,
+    panelLabel: undefined as string | undefined,
+    panelLabelKey: undefined as string | undefined,
+    canAccessPanel: vi.fn((_me: unknown) => true),
+    EnterpriseConsole: (() => null) as any,
+  },
+  auditI18nKeys: {} as Record<string, string>,
+  apiConfigState: {
+    baseUrl: 'http://localhost',
+  },
   syncedPrefs: { enabled: false, get: vi.fn(), save: vi.fn() },
   apiFetchMock: vi.fn(),
   autoRegisterChatScrollState: {
     enabled: false,
     mainCalls: [] as string[],
     subCalls: [] as string[],
+    mainCallDetails: [] as Array<{ target: string; passive: boolean }>,
+    subCallDetails: [] as Array<{ target: string; passive: boolean }>,
     staleMainOnce: new Set<string>(),
     staleSubOnce: new Set<string>(),
     staleDelayMs: 25,
@@ -115,6 +133,9 @@ const {
     subSessions: [] as any[],
     visibleSubSessions: [] as any[],
     loadedServerId: null as string | null,
+    authoritativeLoadedServerId: undefined as string | null | undefined,
+    createMock: null as ((...args: any[]) => Promise<any>) | null,
+    enableReactiveHydrateShared: false,
   },
   updateSubLocalMock: vi.fn(),
   authExpiredState: {
@@ -136,10 +157,15 @@ function textComponent(name: string) {
 }
 
 const auditStableT = vi.hoisted(() => (key: string, opt?: { defaultValue?: string }) => {
+  if (auditI18nKeys[key] !== undefined) return auditI18nKeys[key];
+  if (key.startsWith('enterprise.')) return opt?.defaultValue ?? key;
   if (key === 'mobile_menu.change_server') return opt?.defaultValue ?? '⇄ Switch Cloud Server';
   if (key === 'mobile_menu.home') return opt?.defaultValue ?? '← Home';
   return key;
 });
+vi.mock('@enterprise', () => ({
+  enterprisePlugin: enterpriseMockState,
+}));
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
   useTranslation: () => ({
@@ -175,12 +201,14 @@ vi.mock('../src/api.js', () => {
     DEFAULT_SHARED_ENTRY_OPEN_TIMEOUT_MS: 15_000,
     apiFetch: (...args: unknown[]) => apiFetchMock(...args),
     clearApiKey: (...args: unknown[]) => clearApiKeyMock(...args),
-    configure: vi.fn(),
+    configure: vi.fn((baseUrl: string) => {
+      apiConfigState.baseUrl = (baseUrl || 'http://localhost').replace(/\/$/, '');
+    }),
     configureExpectedUserId: vi.fn(),
     configureApiKey: (...args: unknown[]) => configureApiKeyMock(...args),
     discoverSharedEntries: (...args: unknown[]) => discoverSharedEntriesMock(...args),
     fetchMe: (...args: unknown[]) => fetchMeMock(...args),
-    getApiBaseUrl: vi.fn(() => 'http://localhost'),
+    getApiBaseUrl: vi.fn(() => apiConfigState.baseUrl),
     getApiKey: vi.fn(() => 'api-key-1'),
     sendSessionViaHttp: vi.fn(async () => ({ ok: true })),
     listManagedSharesForServer: (...args: unknown[]) => listManagedSharesForServerMock(...args),
@@ -228,6 +256,8 @@ vi.mock('../src/biometric-auth.js', () => ({
 vi.mock('../src/push-notifications.js', () => ({
   initPushNotifications: vi.fn(async () => undefined),
   resetPushBadge: vi.fn(async () => undefined),
+  stopAndroidBackgroundPushOnLogout: vi.fn(async () => undefined),
+  clearNativePushReplyAuth: vi.fn(async () => undefined),
   getLocalPushEnabledServers: vi.fn(() => null),
   fetchPushNotificationSettings: vi.fn(async () => null),
   subscribePushEnabledServers: vi.fn(() => () => {}),
@@ -321,15 +351,50 @@ vi.mock('../src/ws-client.js', () => ({
 }));
 
 vi.mock('../src/hooks/useSubSessions.js', () => ({
-  useSubSessions: () => ({
-    ...useSubSessionsState,
-    create: vi.fn(async () => null),
-    close: vi.fn(),
-    hydrateShared: vi.fn(),
-    restart: vi.fn(),
-    rename: vi.fn(),
-    updateLocal: updateSubLocalMock,
-  }),
+  useSubSessions: () => {
+    const [hydrated, setHydrated] = useState<{ serverId: string; list: any[] } | null>(null);
+    const hydrateShared = useCallback((serverIdForShare: string, list: any[]) => {
+      if (!useSubSessionsState.enableReactiveHydrateShared) return;
+      const mapped = list.map((item) => ({
+        id: item.subSessionId,
+        serverId: serverIdForShare,
+        sessionName: item.sessionName ?? `deck_sub_${item.subSessionId}`,
+        type: item.type ?? 'shell',
+        runtimeType: 'process',
+        label: item.title ?? item.type ?? null,
+        parentSession: item.parentSessionName ?? null,
+        state: item.state ?? 'idle',
+        closedAt: null,
+        createdAt: 1,
+        updatedAt: 1,
+      }));
+      setHydrated({ serverId: serverIdForShare, list: mapped });
+    }, []);
+    if (useSubSessionsState.enableReactiveHydrateShared && hydrated) {
+      return {
+        subSessions: hydrated.list,
+        visibleSubSessions: hydrated.list,
+        loadedServerId: hydrated.serverId,
+        create: vi.fn(async () => null),
+        close: vi.fn(),
+        hydrateShared,
+        restart: vi.fn(),
+        rename: vi.fn(),
+        updateLocal: updateSubLocalMock,
+      };
+    }
+    return {
+      ...useSubSessionsState,
+      create: (...args: any[]) => (
+        useSubSessionsState.createMock ? useSubSessionsState.createMock(...args) : Promise.resolve(null)
+      ),
+      close: vi.fn(),
+      hydrateShared,
+      restart: vi.fn(),
+      rename: vi.fn(),
+      updateLocal: updateSubLocalMock,
+    };
+  },
 }));
 
 vi.mock('../src/hooks/useProviderStatus.js', () => ({
@@ -344,11 +409,39 @@ vi.mock('../src/hooks/useUnreadCounts.js', () => ({
   useUnreadCounts: () => new Map(),
 }));
 
-vi.mock('../src/hooks/usePref.js', () => ({
-  parseString: (value: unknown) => String(value),
-  parseBooleanish: (value: unknown) => value === true,
-  usePref: () => ({ loaded: true, value: '/bin/bash' }),
+const nonDevMockState = vi.hoisted(() => ({
+  value: 'developer',
+  listeners: new Set<(val: string) => void>(),
+  set(next: string) {
+    this.value = next;
+    for (const l of this.listeners) l(next);
+  },
 }));
+
+vi.mock('../src/hooks/usePref.js', async () => {
+  const { useState, useEffect } = await vi.importActual<typeof import('preact/hooks')>('preact/hooks');
+  return {
+    parseString: (value: unknown) => (typeof value === 'string' && value ? value : null),
+    parseBooleanish: (value: unknown) => value === true,
+    usePref: (key?: string) => {
+      const [nonDevVal, setNonDevVal] = useState(nonDevMockState.value);
+      useEffect(() => {
+        if (key !== 'non_developer_mode') return undefined;
+        setNonDevVal(nonDevMockState.value);
+        nonDevMockState.listeners.add(setNonDevVal);
+        return () => { nonDevMockState.listeners.delete(setNonDevVal); };
+      }, [key]);
+      if (key === 'non_developer_mode') {
+        return {
+          loaded: true,
+          value: nonDevVal,
+          save: async (next: string) => { nonDevMockState.set(next); },
+        };
+      }
+      return { loaded: true, value: '/bin/bash' };
+    },
+  };
+});
 
 vi.mock('../src/hooks/useSyncedPreference.js', async () => {
   const { useState } = await vi.importActual<typeof import('preact/hooks')>('preact/hooks');
@@ -535,11 +628,17 @@ vi.mock('../src/pages/SettingsPage.js', () => ({
       <button onClick={() => onChangeShortcutOverrides?.({ subSessionQuickModifiers: ['ctrl', 'shift'] })}>
         settings-subsession-ctrl-shift
       </button>
+      <button onClick={() => onChangeShortcutOverrides?.({ mainTabQuickModifiers: ['ctrl', 'alt'] })}>
+        settings-maintab-ctrl-alt
+      </button>
       <button onClick={() => onChangeShortcutOverrides?.({ subSessionCloseAll: 'Alt+Shift+x' })}>
         settings-close-all-alt-shift-x
       </button>
       <button onClick={() => onChangeShortcutOverrides?.({ toggleTaskMode: 'Alt+t' })}>
         settings-toggle-task-mode-alt-t
+      </button>
+      <button onClick={() => onChangeShortcutOverrides?.({ toggleRemoteDesktop: 'Alt+r' })}>
+        settings-toggle-remote-desktop-alt-r
       </button>
       <button onClick={onBack}>settings-back</button>
     </div>
@@ -561,7 +660,7 @@ vi.mock('../src/pages/CronManager.js', () => ({
 }));
 
 vi.mock('../src/components/ServerIconBar.js', () => ({
-  ServerIconBar: ({ servers, returnHintServerId, pinnedServerIds, onSelectServer, onOpenSharedEntry, onSettings, onAdmin, onHome, onToggleSidebar, onServerContextMenu }: any) => (
+  ServerIconBar: ({ servers, returnHintServerId, pinnedServerIds, foldedServerIds, foldedOpen, onToggleFolded, onSelectServer, onOpenSharedEntry, onSettings, onAdmin, onHome, onToggleSidebar, onServerContextMenu }: any) => (
     <div data-testid="server-icon-bar" data-return-hint-server-id={returnHintServerId ?? ''}>
       server-icon-bar
       <button onClick={onSettings}>server-settings</button>
@@ -569,7 +668,10 @@ vi.mock('../src/components/ServerIconBar.js', () => ({
       <button onClick={onHome}>server-home</button>
       <button onClick={onToggleSidebar}>server-toggle-sidebar</button>
       <button onClick={() => onSelectServer?.(servers?.[0]?.id, servers?.[0]?.name)}>server-select</button>
-      {servers?.map((server: any) => (
+      {servers?.some((server: any) => foldedServerIds?.has(server.id)) && (
+        <button data-testid="desktop-fold-toggle" onClick={onToggleFolded} />
+      )}
+      {servers?.filter((server: any) => foldedOpen || !foldedServerIds?.has(server.id)).map((server: any) => (
         <button
           key={server.id}
           data-testid={`server-icon-${server.id}`}
@@ -611,7 +713,7 @@ vi.mock('../src/components/Sidebar.js', () => ({
   saveSidebarCollapsed: vi.fn(),
 }));
 vi.mock('../src/components/SessionTree.js', () => ({
-  SessionTree: ({ sessions, subSessions, onSelectSession, onSelectSubSession, onNewSession, onNewSubSession }: any) => (
+  SessionTree: ({ sessions, subSessions, directSharedSubSessions, sharedSubSessionStates, onSelectSession, onSelectSubSession, onNewSession, onNewSubSession }: any) => (
     <div>
       session-tree
       <button onClick={() => onSelectSession?.(sessions?.[0]?.name)}>tree-select-session</button>
@@ -621,6 +723,28 @@ vi.mock('../src/components/SessionTree.js', () => ({
         </button>
       ))}
       <button onClick={() => onSelectSubSession?.(subSessions?.[0])}>tree-select-sub</button>
+      {subSessions?.map((sub: any) => (
+        <button
+          key={`tree-sub-${sub.id}`}
+          data-share-role={sharedSubSessionStates?.get(sub.id)?.effectiveRole ?? ''}
+          onClick={() => onSelectSubSession?.(sub)}
+        >
+          tree-select-sub-{sub.id}
+        </button>
+      ))}
+      {directSharedSubSessions?.length > 0 && (
+        <div data-testid="session-tree-direct-shared">
+          {directSharedSubSessions.map((sub: any) => (
+            <button
+              key={`tree-direct-sub-${sub.id}`}
+              data-share-role={sharedSubSessionStates?.get(sub.id)?.effectiveRole ?? ''}
+              onClick={() => onSelectSubSession?.(sub)}
+            >
+              tree-direct-sub-{sub.id}
+            </button>
+          ))}
+        </div>
+      )}
       <button onClick={onNewSession}>tree-new-session</button>
       <button onClick={onNewSubSession}>tree-new-sub</button>
     </div>
@@ -637,7 +761,13 @@ vi.mock('../src/components/SessionTabs.js', () => ({
       session-tabs
       <button onClick={() => onSelect?.(sessions?.[0]?.name)}>tabs-select</button>
       {sessions?.map((session: any) => (
-        <button key={session.name} onClick={() => onSelect?.(session.name)}>tabs-select-{session.name}</button>
+        <button
+          key={session.name}
+          data-share-role={session.sharedState?.effectiveRole ?? ''}
+          onClick={() => onSelect?.(session.name)}
+        >
+          tabs-select-{session.name}
+        </button>
       ))}
       <button onClick={() => onAlertDismiss?.(sessions?.[0]?.name)}>tabs-dismiss</button>
       <button onClick={onNewSession}>tabs-new-session</button>
@@ -650,9 +780,30 @@ vi.mock('../src/components/SessionTabs.js', () => ({
     </div>
   ),
 }));
+let inlineAskChatView: typeof import('../src/components/ChatView.js').ChatView | null = null;
+
+function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer }: {
+  serverId: string;
+  sessionId: string;
+  eventId: string;
+  onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
+}) {
+  const ChatView = inlineAskChatView;
+  if (!ChatView) return null;
+  return (
+    <div data-testid={`inline-ask-${sessionId}`}>
+      <ChatView serverId={serverId} sessionId={sessionId} loading={false} onAskAnswer={onAskAnswer} events={[{
+        eventId, sessionId, ts: 1_700_000_000_000, seq: 1, epoch: 1, source: 'daemon', confidence: 'high',
+        type: 'ask.question', payload: { toolUseId: '', questions: [{ question: 'Fixture question?' }] },
+      }]} />
+    </div>
+  );
+}
+
 vi.mock('../src/components/SessionPane.js', () => ({
   SessionPane: ({
     isActive,
+    serverId,
     session,
     mobileFileBrowserOpen,
     onAfterAction,
@@ -675,7 +826,9 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onShareSession,
     onStopProject,
     onTransportConfigSaved,
+    onPendingQuestion,
     onAskAnswer,
+    pendingCollapseOverlay,
   }: any) => {
     const composerRef = useRef<HTMLDivElement>(null);
     const onInputRefLatest = useRef(onInputRef);
@@ -689,8 +842,9 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onChatScrollFnLatest.current = onChatScrollFn;
     useEffect(() => {
       if (!autoRegisterChatScrollState.enabled) return;
-      onChatScrollFnLatest.current?.(() => {
+      onChatScrollFnLatest.current?.((opts?: { passive?: boolean }) => {
         autoRegisterChatScrollState.mainCalls.push(session.name);
+        autoRegisterChatScrollState.mainCallDetails.push({ target: session.name, passive: opts?.passive === true });
       });
     }, [session.name]);
     useEffect(() => {
@@ -699,8 +853,9 @@ vi.mock('../src/components/SessionPane.js', () => ({
       autoRegisterChatScrollState.staleMainOnce.delete(session.name);
       onChatScrollFnLatest.current?.(() => false);
       const timer = window.setTimeout(() => {
-        onChatScrollFnLatest.current?.(() => {
+        onChatScrollFnLatest.current?.((opts?: { passive?: boolean }) => {
           autoRegisterChatScrollState.mainCalls.push(session.name);
+          autoRegisterChatScrollState.mainCallDetails.push({ target: session.name, passive: opts?.passive === true });
           return true;
         });
       }, autoRegisterChatScrollState.staleDelayMs);
@@ -725,10 +880,12 @@ vi.mock('../src/components/SessionPane.js', () => ({
       data-session-state={session.state ?? ''}
       data-supervision-mode={session.supervisionMode ?? ''}
       data-share-target-kind={session.sharedState?.targetKind ?? ''}
+      data-share-role={session.sharedState?.effectiveRole ?? ''}
       data-can-share={String(Boolean(onShareSession))}
       data-requested-model={session.requestedModel ?? ''}
       data-active-model={session.activeModel ?? ''}
       data-model-display={session.modelDisplay ?? ''}
+      data-pending-collapse={String(Boolean(pendingCollapseOverlay))}
     >
       session-pane:{session.name}
       <div
@@ -748,9 +905,33 @@ vi.mock('../src/components/SessionPane.js', () => ({
       <button onClick={onStopProject}>pane-stop</button>
       <button onClick={onRenameSession}>pane-rename</button>
       {onAskAnswer && (
-        <button onClick={() => onAskAnswer('toolu_inline', 'inline answer')}>
-          pane-ask-inline-{session.name}
-        </button>
+        <>
+          <InlineAskFixture serverId={serverId} sessionId={session.name} eventId="evt-alpha-inline-a" onAskAnswer={onAskAnswer} />
+          <button onClick={() => onAskAnswer('toolu_inline', 'inline answer')}>
+            pane-ask-inline-{session.name}
+          </button>
+          <button onClick={() => onAskAnswer('', 'inline empty answer A', 'evt-alpha-inline-a')}>
+            pane-ask-inline-empty-a-{session.name}
+          </button>
+        </>
+      )}
+      {onPendingQuestion && (
+        <>
+          <button onClick={() => onPendingQuestion(session.name, {
+            toolUseId: '',
+            eventId: 'evt-alpha-inline-a',
+            questions: [{ question: 'Alpha inline A?', options: [{ label: 'Yes' }] }],
+          })}>
+            pane-history-ask-empty-a-{session.name}
+          </button>
+          <button onClick={() => onPendingQuestion(session.name, {
+            toolUseId: '',
+            eventId: 'evt-alpha-inline-b',
+            questions: [{ question: 'Alpha inline B?', options: [{ label: 'Yes' }] }],
+          })}>
+            pane-history-ask-empty-b-{session.name}
+          </button>
+        </>
       )}
       <button onClick={onSettings}>pane-settings</button>
       <button onClick={() => onTransportConfigSaved?.({ supervision: { mode: 'supervised' } })}>pane-config</button>
@@ -806,10 +987,17 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
     onTeamDiscussionLayoutChange,
     teamDiscussionRailHost,
     daemonBadgeState,
+    nonDevActiveAutoDeliverRuns = [],
+    onStopAutoDeliverRun,
+    nonDevActiveDiscussions = [],
+    nonDevStoppingDiscussionIds,
+    nonDevFailedStopDiscussionIds,
   }: any) => (
     <div
       data-testid="app-shell-subsession-bar"
       data-running-discussions={String(totalRunningDiscussions)}
+      data-nondev-discussions={JSON.stringify(nonDevActiveDiscussions.map((d: any) => d.id))}
+      data-nondev-auto-runs={JSON.stringify(nonDevActiveAutoDeliverRuns.map((r: any) => r.runId))}
       data-collapsed={String(collapsed)}
       data-desktop-layout={desktopLayout}
       data-desktop-dock-side={desktopDockSide}
@@ -902,6 +1090,9 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
       <button onClick={() => onRestoreQuickClosed?.(subSessions?.map((sub: any) => sub.id) ?? [])}>subbar-quick-restore</button>
       <button onClick={() => onVisualOrderChange?.([...(subSessions ?? [])].reverse().map((sub: any) => sub.id))}>subbar-reverse-order</button>
       <button onClick={() => onOpenMaximized?.(subSessions?.[0]?.id)}>subbar-open-max</button>
+      {subSessions?.map((sub: any) => (
+        <button key={`max-${sub.id}`} onClick={() => onOpenMaximized?.(sub.id)}>subbar-open-max-{sub.id}</button>
+      ))}
       <button onClick={onViewAutoDeliver}>subbar-auto-deliver</button>
       <button onClick={onViewCron}>subbar-cron</button>
       <button onClick={onViewDiscussions}>subbar-discussions</button>
@@ -909,11 +1100,33 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
       <button onClick={onViewRepo}>subbar-repo</button>
       <button onClick={() => onStopDiscussion?.('p2p_run-1')}>subbar-stop-p2p</button>
       <button onClick={() => onStopDiscussion?.('discussion-1')}>subbar-stop-discussion</button>
+      {nonDevActiveDiscussions?.map((d: any) => (
+        <button
+          key={`nd-d-${d.id}`}
+          data-testid={`mock-nd-stop-disc-${d.id}`}
+          data-stop-failed={nonDevFailedStopDiscussionIds?.has(d.id) ? 'true' : undefined}
+          disabled={nonDevStoppingDiscussionIds?.has(d.id) === true}
+          onClick={() => onStopDiscussion?.(d.id)}
+        >
+          stop-{d.id}
+        </button>
+      ))}
+      {nonDevActiveAutoDeliverRuns?.map((r: any) => (
+        <button
+          key={`nd-a-${r.runId}`}
+          data-testid={`mock-nd-stop-auto-${r.runId}`}
+          data-stop-failed={r.failed ? 'true' : undefined}
+          disabled={r.stopPending === true}
+          onClick={() => onStopAutoDeliverRun?.(r.runId)}
+        >
+          stop-{r.runId}
+        </button>
+      ))}
     </div>
   ),
 }));
 vi.mock('../src/components/SubSessionWindow.js', () => ({
-  SubSessionWindow: ({ sub, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit }: any) => {
+  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer }: any) => {
     const incomingViewer = !!sharedState
       && sharedState.outgoing !== true
       && sharedState.effectiveRole !== 'participant';
@@ -929,8 +1142,9 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
     onChatScrollFnLatest.current = onChatScrollFn;
     useEffect(() => {
       if (!autoRegisterChatScrollState.enabled || !sub?.id) return;
-      onChatScrollFnLatest.current?.(() => {
+      onChatScrollFnLatest.current?.((opts?: { passive?: boolean }) => {
         autoRegisterChatScrollState.subCalls.push(sub.id);
+        autoRegisterChatScrollState.subCallDetails.push({ target: sub.id, passive: opts?.passive === true });
       });
     }, [sub?.id]);
     useEffect(() => {
@@ -939,8 +1153,9 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
       autoRegisterChatScrollState.staleSubOnce.delete(sub.id);
       onChatScrollFnLatest.current?.(() => false);
       const timer = window.setTimeout(() => {
-        onChatScrollFnLatest.current?.(() => {
+        onChatScrollFnLatest.current?.((opts?: { passive?: boolean }) => {
           autoRegisterChatScrollState.subCalls.push(sub.id);
+          autoRegisterChatScrollState.subCallDetails.push({ target: sub.id, passive: opts?.passive === true });
           return true;
         });
       }, autoRegisterChatScrollState.staleDelayMs);
@@ -974,6 +1189,32 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
       <button onClick={onToggleMaximized}>sub-window-toggle-max-{sub?.id}</button>
       <button onClick={onViewRepo}>sub-window-repo-{sub?.id}</button>
       <button onClick={() => onSettings?.({ surface: 'session' })}>sub-window-settings-{sub?.id}</button>
+      {onAskAnswer && (
+        <>
+          <InlineAskFixture serverId={serverId} sessionId={sub.sessionName} eventId="evt-sub-inline-a" onAskAnswer={onAskAnswer} />
+          <button onClick={() => onAskAnswer('', 'sub inline empty A', 'evt-sub-inline-a')}>
+            sub-ask-inline-empty-a-{sub?.id}
+          </button>
+        </>
+      )}
+      {onPendingQuestion && (
+        <>
+          <button onClick={() => onPendingQuestion(sub.sessionName, {
+            toolUseId: '',
+            eventId: 'evt-sub-inline-a',
+            questions: [{ question: 'Sub inline A?', options: [{ label: 'Yes' }] }],
+          })}>
+            sub-history-ask-empty-a-{sub?.id}
+          </button>
+          <button onClick={() => onPendingQuestion(sub.sessionName, {
+            toolUseId: '',
+            eventId: 'evt-sub-inline-b',
+            questions: [{ question: 'Sub inline B?', options: [{ label: 'Yes' }] }],
+          })}>
+            sub-history-ask-empty-b-{sub?.id}
+          </button>
+        </>
+      )}
       <input aria-label={`sub-window-composer-${sub?.id}`} disabled={incomingViewer} />
       <button
         disabled={incomingViewer}
@@ -993,8 +1234,15 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
   },
 }));
 vi.mock('../src/components/ShareSessionDialog.js', () => ({
-  ShareSessionDialog: ({ onClose, onSharesChanged }: any) => (
-    <div>
+  ShareSessionDialog: ({ target, fixedTarget, onClose, onSharesChanged, existingServerShares, existingServerSharesLoaded }: any) => (
+    <div
+      data-testid="share-session-dialog"
+      data-server-id={target.serverId}
+      data-tab-label={target.tabLabel}
+      data-fixed-target={JSON.stringify(fixedTarget)}
+      data-shares-loaded={String(existingServerSharesLoaded)}
+      data-shares-count={String(existingServerShares?.length ?? 0)}
+    >
       share-session-dialog
       <button onClick={onSharesChanged}>share-session-refresh</button>
       <button onClick={onClose}>share-session-close</button>
@@ -1064,7 +1312,8 @@ vi.mock('../src/components/CloneSessionGroupDialog.js', () => ({
   ),
 }));
 vi.mock('../src/components/StartDiscussionDialog.js', () => ({ StartDiscussionDialog: textComponent('start-discussion-dialog') }));
-vi.mock('../src/components/AskQuestionDialog.js', () => ({
+vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/components/AskQuestionDialog.js')>(),
   resolveAskQuestionSource: (sessionName: string, sessions: any[], subSessions: any[]) => {
     if (sessionName.startsWith('deck_sub_')) {
       const sub = subSessions.find((s) => s.sessionName === sessionName);
@@ -1081,30 +1330,68 @@ vi.mock('../src/components/AskQuestionDialog.js', () => ({
       label: main?.label || main?.project || 'Brain',
     };
   },
-  AskQuestionDialog: ({ pending, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }: any) => (
-    <div
-      data-testid="ask-question-dialog"
-      data-source-label={sourceLabel ?? ''}
-      data-source-parent-label={sourceParentLabel ?? ''}
-      data-source-kind={sourceKind ?? ''}
-    >
-      ask-question-dialog
-      {pending?.questions?.map((question: any, index: number) => (
-        <div key={index}>
-          <span>{question.header}</span>
-          <span>{question.question}</span>
-          {question.options?.map((option: any, optionIndex: number) => (
-            <span key={optionIndex}>{option.label}</span>
+  AskQuestionDialog: ({ pending, pendingItems, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }: any) => {
+    const items = Array.isArray(pendingItems) && pendingItems.length > 0
+      ? pendingItems
+      : [{ pending, sourceLabel, sourceParentLabel, sourceKind, onJumpToSession, onDismiss, onSubmit }];
+    if (items.length === 1) {
+      const item = items[0];
+      return (
+        <div
+          data-testid="ask-question-dialog"
+          data-tool-use-id={item.pending?.toolUseId ?? ''}
+          data-source-label={item.sourceLabel ?? ''}
+          data-source-parent-label={item.sourceParentLabel ?? ''}
+          data-source-kind={item.sourceKind ?? ''}
+        >
+          ask-question-dialog
+          {item.pending?.questions?.map((question: any, index: number) => (
+            <div key={index}>
+              <span>{question.header}</span>
+              <span>{question.question}</span>
+              {question.options?.map((option: any, optionIndex: number) => (
+                <span key={optionIndex}>{option.label}</span>
+              ))}
+            </div>
           ))}
+          {item.onJumpToSession && <button onClick={item.onJumpToSession}>ask-jump</button>}
+          <button onClick={() => item.onSubmit?.('answer')}>ask-submit</button>
+          <button onClick={item.onDismiss}>ask-dismiss</button>
         </div>
-      ))}
-      {onJumpToSession && <button onClick={onJumpToSession}>ask-jump</button>}
-      <button onClick={() => onSubmit?.('answer')}>ask-submit</button>
-      <button onClick={onDismiss}>ask-dismiss</button>
-    </div>
-  ),
+      );
+    }
+    return (
+      <div data-testid="ask-question-deck">
+        {items.map((item: any) => (
+          <div
+            key={item.pending?.toolUseId ?? item.pending?.sessionName}
+            data-testid="ask-question-dialog"
+            data-tool-use-id={item.pending?.toolUseId ?? ''}
+            data-source-label={item.sourceLabel ?? ''}
+            data-source-parent-label={item.sourceParentLabel ?? ''}
+            data-source-kind={item.sourceKind ?? ''}
+          >
+            ask-question-dialog
+            {item.pending?.questions?.map((question: any, index: number) => (
+              <div key={index}>
+                <span>{question.header}</span>
+                <span>{question.question}</span>
+                {question.options?.map((option: any, optionIndex: number) => (
+                  <span key={optionIndex}>{option.label}</span>
+                ))}
+              </div>
+            ))}
+            {item.onJumpToSession && <button onClick={item.onJumpToSession}>ask-jump</button>}
+            <button onClick={() => item.onSubmit?.('answer')}>ask-submit</button>
+            <button onClick={item.onDismiss}>ask-dismiss</button>
+          </div>
+        ))}
+      </div>
+    );
+  },
 }));
-vi.mock('../src/components/ServerContextMenu.js', () => ({
+vi.mock('../src/components/ServerContextMenu.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/components/ServerContextMenu.js')>(),
   DeleteServerDialog: ({ onCancel, onConfirm }: any) => (
     <div>
       delete-server-dialog
@@ -1112,12 +1399,14 @@ vi.mock('../src/components/ServerContextMenu.js', () => ({
       <button onClick={onCancel}>delete-cancel</button>
     </div>
   ),
-  ServerContextMenu: ({ pinned, onClose, onDelete, onRename, onUpgrade, onUpgradeAll, onTogglePin, onTogglePushMute }: any) => (
+  ServerContextMenu: ({ pinned, folded, onClose, onDelete, onRename, onShare, onUpgrade, onUpgradeAll, onTogglePin, onToggleFold, onTogglePushMute }: any) => (
     <div>
       server-context-menu
       <button data-pinned={String(Boolean(pinned))} onClick={onTogglePin}>server-menu-pin</button>
+      {onToggleFold && <button onClick={() => { onClose(); onToggleFold(); }}>{folded ? 'server-menu-unfold' : 'server-menu-fold'}</button>}
       {onTogglePushMute && <button onClick={onTogglePushMute}>server-menu-push-mute</button>}
-      {onRename && <button onClick={onRename}>server-menu-rename</button>}
+      {onRename && <button onClick={() => { onClose(); onRename(); }}>server-menu-rename</button>}
+      {onShare && <button onClick={() => { onClose(); onShare(); }}>server-menu-share</button>}
       {onUpgrade && <button onClick={onUpgrade}>server-menu-upgrade</button>}
       {onUpgradeAll && <button onClick={onUpgradeAll}>server-menu-upgrade-all</button>}
       {onDelete && <button onClick={onDelete}>server-menu-delete</button>}
@@ -1143,8 +1432,12 @@ vi.mock('../src/components/SharedContextManagementPanel.js', () => ({
   ),
 }));
 vi.mock('../src/components/ControlledNodesPanel.js', () => ({
-  ControlledNodesPanel: ({ onOpenRemoteDesktop, onOpenRemoteDesktopWall, onConnectById }: any) => (
-    <div>
+  ControlledNodesPanel: ({ onOpenRemoteDesktop, onOpenRemoteDesktopWall, onConnectById, initialTab, initialTabNonce }: any) => (
+    <div
+      data-testid="controlled-nodes-mock"
+      data-initial-tab={initialTab ?? 'machines'}
+      data-initial-tab-nonce={initialTabNonce ?? 0}
+    >
       <button onClick={() => onOpenRemoteDesktop?.({
         serverId: 'desktop-1',
         refName: 'desktop-ref',
@@ -1196,8 +1489,14 @@ vi.mock('../src/components/RemoteDesktopPanel.js', () => ({
   ),
 }));
 vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({
-  RemoteDesktopWorkspace: ({ minimized, onCloseWorkspace, onMinimize, onRestore, zIndex, onFocus }: any) => (
-    <div data-testid="remote-desktop-workspace" style={{ zIndex }} onMouseDown={onFocus}>
+  RemoteDesktopWorkspace: ({ state, minimized, onCloseWorkspace, onMinimize, onRestore, zIndex, onFocus }: any) => (
+    <div
+      class="remote-desktop-workspace-window"
+      data-testid="remote-desktop-workspace"
+      data-active-tab={state?.activeTabId ?? ''}
+      style={{ zIndex }}
+      onMouseDown={onFocus}
+    >
       remote-desktop-workspace
       <span>remote-desktop-minimized:{String(Boolean(minimized))}</span>
       <button onClick={onMinimize}>remote-desktop-minimize</button>
@@ -1208,10 +1507,11 @@ vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({
 }));
 vi.mock('../src/components/RemoteDesktopWall.js', () => ({
   REMOTE_DESKTOP_WALL_WINDOW_ID: 'remote-desktop-wall',
-  RemoteDesktopWall: ({ minimized, zIndex, onFocus, onClose, onConnectById }: any) => (
-    <div data-testid="remote-desktop-wall" style={{ zIndex }} onMouseDown={onFocus}>
+  RemoteDesktopWall: ({ minimized, zIndex, onFocus, onClose, onConnectById, onHostKeysChange }: any) => (
+    <div class="remote-desktop-wall-window" data-testid="remote-desktop-wall" style={{ zIndex }} onMouseDown={onFocus}>
       remote-desktop-wall
       <span>remote-desktop-wall-minimized:{String(Boolean(minimized))}</span>
+      <button onClick={() => onHostKeysChange?.(['srv-1'])}>remote-desktop-wall-bind-srv1</button>
       <button onClick={() => onConnectById?.()}>remote-desktop-wall-connect-by-id</button>
       <button onClick={() => onClose?.([])}>remote-desktop-wall-close</button>
     </div>
@@ -1250,12 +1550,25 @@ vi.mock('../src/components/SidebarPinnedPanel.js', () => ({
       <button data-testid={`pinned-unpin-${panel?.id ?? 'unknown'}`} onClick={onUnpin}>pinned-unpin</button>
       <button data-testid={`pinned-quote-${panel?.id ?? 'unknown'}`} onClick={() => ctx?.onQuote?.('quoted from pinned')}>pinned-quote</button>
       {ctx?.onAskAnswer && panel?.props?.sessionName && (
-        <button
-          data-testid={`pinned-ask-inline-${String(panel.props.sessionName)}`}
-          onClick={() => ctx.onAskAnswer(String(panel.props.sessionName), 'toolu_pinned_inline', 'pinned inline answer')}
-        >
-          pinned-ask-inline
-        </button>
+        <>
+          {panel.props.sessionName === 'deck_sub_alpha_helper' && (
+            <InlineAskFixture serverId={ctx.serverId} sessionId={panel.props.sessionName} eventId="evt-pinned-inline-a"
+              onAskAnswer={(toolUseId, answer, eventId) => ctx.onAskAnswer(panel.props.sessionName, toolUseId, answer, eventId)}
+            />
+          )}
+          <button
+            data-testid={`pinned-ask-inline-${String(panel.props.sessionName)}`}
+            onClick={() => ctx.onAskAnswer(String(panel.props.sessionName), 'toolu_pinned_inline', 'pinned inline answer')}
+          >
+            pinned-ask-inline
+          </button>
+          <button
+            data-testid={`pinned-ask-inline-empty-${String(panel.props.sessionName)}`}
+            onClick={() => ctx.onAskAnswer(String(panel.props.sessionName), '', 'pinned empty answer A', 'evt-pinned-inline-a')}
+          >
+            pinned-ask-inline-empty
+          </button>
+        </>
       )}
     </div>
   ),
@@ -1360,6 +1673,7 @@ async function getActiveWsClient() {
 
 beforeEach(() => {
   vi.resetModules();
+  inlineAskChatView = null;
   syncedPrefs.enabled = false;
   syncedPrefs.get.mockReset().mockResolvedValue(null);
   syncedPrefs.save.mockReset().mockResolvedValue(undefined);
@@ -1370,6 +1684,9 @@ beforeEach(() => {
   useSubSessionsState.subSessions = [];
   useSubSessionsState.visibleSubSessions = [];
   useSubSessionsState.loadedServerId = 'srv-1';
+  useSubSessionsState.authoritativeLoadedServerId = undefined;
+  useSubSessionsState.createMock = null;
+  useSubSessionsState.enableReactiveHydrateShared = false;
   updateSubLocalMock.mockReset();
   authExpiredState.handler = null;
   loginAttemptState.pending = null;
@@ -1377,10 +1694,13 @@ beforeEach(() => {
   loginAttemptState.webReloads = 0;
   loginState.userId = 'user-1';
   loginState.baseUrl = 'http://localhost';
+  apiConfigState.baseUrl = 'http://localhost';
   nativeState.value = false;
   autoRegisterChatScrollState.enabled = false;
   autoRegisterChatScrollState.mainCalls = [];
   autoRegisterChatScrollState.subCalls = [];
+  autoRegisterChatScrollState.mainCallDetails = [];
+  autoRegisterChatScrollState.subCallDetails = [];
   autoRegisterChatScrollState.staleMainOnce.clear();
   autoRegisterChatScrollState.staleSubOnce.clear();
   autoRegisterChatScrollState.staleDelayMs = 25;
@@ -1423,6 +1743,12 @@ beforeEach(() => {
     return {};
   });
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+  enterpriseMockState.enabled = false;
+  enterpriseMockState.panelLabel = undefined;
+  enterpriseMockState.panelLabelKey = undefined;
+  enterpriseMockState.canAccessPanel = vi.fn((_me: unknown) => true);
+  enterpriseMockState.EnterpriseConsole = (() => null) as any;
+  for (const k in auditI18nKeys) delete auditI18nKeys[k];
 });
 
 afterEach(() => {
@@ -1438,6 +1764,68 @@ function ensureMobileSidebarServerListExpanded(container: Element): void {
 }
 
 describe('App shell', () => {
+  it('folding the selected server keeps its session open and shortcuts visit only unfolded servers', async () => {
+    syncedPrefs.enabled = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    const foldKey = 'rcc_sync_user-1:server_folded';
+    const pinKey = 'rcc_sync_user-1:server_pinned';
+    localStorage.setItem(foldKey, JSON.stringify({ v: ['unavailable'], t: 100 }));
+    localStorage.setItem(pinKey, JSON.stringify({ v: ['srv-1', 'offline-pin'], t: 100 }));
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        const base = serverList().servers[0];
+        return { servers: [base, { ...base, id: 'srv-2', name: 'Bravo' }, { ...base, id: 'srv-3', name: 'Charlie' }] };
+      }
+      if (/^\/api\/server\/srv-[123]\/sessions$/.test(path)) {
+        return { sessions: sessionList().sessions.map((session) => ({ ...session, runtime_type: 'transport' })) };
+      }
+      return {};
+    });
+    const { App } = await importApp();
+    const view = render(<App />);
+    await screen.findByTestId('session-pane-deck_alpha_brain');
+
+    fireEvent.contextMenu(screen.getByTestId('server-icon-srv-1'));
+    fireEvent.click(await screen.findByText('server-menu-fold'));
+    expect(JSON.parse(localStorage.getItem(foldKey)!).v).toEqual(['unavailable', 'srv-1']);
+    expect(JSON.parse(localStorage.getItem(pinKey)!).v).toEqual(['offline-pin']);
+    expect(syncedPrefs.save).toHaveBeenCalledWith('server_folded', expect.stringContaining('srv-1'), expect.anything());
+    expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+
+    const press = (key: 'i' | 'k') => {
+      const event = new KeyboardEvent('keydown', { key, code: key === 'i' ? 'KeyI' : 'KeyK', altKey: true, bubbles: true, cancelable: true });
+      act(() => { screen.getByTestId('pane-composer-deck_alpha_brain').dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(press('i')).toBe(true);
+    await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-3'));
+    expect(press('k')).toBe(true);
+    await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-2'));
+
+    // An account-sync update can fold every device, including the active one.
+    const allFolded = JSON.stringify({ v: ['srv-1', 'srv-2', 'srv-3', 'unavailable'], t: Date.now() + 1000 });
+    localStorage.setItem(foldKey, allFolded);
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: foldKey, newValue: allFolded })); });
+    expect(press('k')).toBe(false);
+    expect(localStorage.getItem('rcc_server')).toBe('srv-2');
+
+    // Pinning a folded device removes its fold without dropping unseen IDs.
+    fireEvent.click(view.getByTestId('desktop-fold-toggle'));
+    fireEvent.contextMenu(view.getByTestId('server-icon-srv-2'));
+    fireEvent.click(await screen.findByText('server-menu-pin'));
+    expect(JSON.parse(localStorage.getItem(foldKey)!).v).toEqual(['srv-1', 'srv-3', 'unavailable']);
+    expect(JSON.parse(localStorage.getItem(pinKey)!).v).toEqual(['offline-pin', 'srv-2']);
+    fireEvent.click(screen.getByText('server-menu-close'));
+    fireEvent.click(view.getByTestId('server-icon-srv-1'));
+    await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-1'));
+    expect(press('k')).toBe(true);
+    await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-2'));
+  }, 20_000);
+
   it.each(['partial', 'empty', 'error'])('pin persistence: retains absent IDs through %s inventory and reload', async (inventory) => {
     syncedPrefs.enabled = true;
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
@@ -2427,7 +2815,7 @@ describe('App shell', () => {
     ));
     await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith(
       '/api/auth/user/me/keys/active-key-id',
-      { method: 'DELETE' },
+      { method: 'DELETE', bearerToken: 'api-key-1', skipAuthExpired: true },
     ));
     expect(clearAuthKeyMock).toHaveBeenCalledWith('https://active-server.example');
     expect(clearAuthKeyIdMock).toHaveBeenCalledWith('https://active-server.example');
@@ -3459,17 +3847,21 @@ describe('App shell', () => {
   }, 20_000);
 
   it('offers remote control once in the desktop sidebar, beside AI Desk, while retaining the toolbar entry', async () => {
+    const { buildAccountScope, writeCachedDaemonCapabilities } = await import('../src/daemon-capability-cache.js');
+    const { REMOTE_DESKTOP_CAPABILITY } = await import('@shared/remote-desktop.js');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    writeCachedDaemonCapabilities('srv-1', [REMOTE_DESKTOP_CAPABILITY], { accountScope: buildAccountScope('http://localhost', 'user-1') });
 
     const { App } = await importApp();
     const view = render(<App />);
     const ws = await getActiveWsClient();
+    await act(async () => ws.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' }));
 
     const toolbar = () => view.container.querySelector('.desktop-view-toggle');
     await waitFor(() => expect(toolbar()).toBeTruthy());
-    // Nothing claimed yet, so nothing offered.
+    // Cached capabilities and a browser WebSocket cannot prove daemon liveness.
     expect(toolbar()!.querySelector('.daemon-remote-desktop-btn')).toBeNull();
 
     await act(async () => {
@@ -3497,7 +3889,11 @@ describe('App shell', () => {
     expect(aiDeskGroup!.compareDocumentPosition(sidebarButtons[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it('keeps remote control out of the mobile sidebar footer while retaining the toolbar entry', async () => {
+  it('opens the linked node from the mobile toolbar after daemon offline and keeps remote control out of the sidebar footer', async () => {
+    const { __resetMachinesForTests } = await import('../src/hooks/useMachines.js');
+    const { MSG_DAEMON_OFFLINE } = await import('@shared/ack-protocol.js');
+    const { REMOTE_DESKTOP_CAPABILITY } = await import('@shared/remote-desktop.js');
+    __resetMachinesForTests();
     const originalUserAgent = navigator.userAgent;
     const originalInnerWidth = window.innerWidth;
     Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'Android' });
@@ -3507,6 +3903,14 @@ describe('App shell', () => {
       localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      const loadDefault = apiFetchMock.getMockImplementation()!;
+      apiFetchMock.mockImplementation(async (path: string) => path === '/api/machines' ? {
+        machines: [{
+          serverId: 'node-mobile', nodeId: '1000000203', refName: 'mobile-node', displayName: 'Mobile Node',
+          online: true, execEnabled: true, accessRole: 'owner',
+          capabilities: [REMOTE_DESKTOP_CAPABILITY], hostServerId: 'srv-1',
+        }],
+      } : loadDefault(path));
 
       const { App } = await importApp();
       const view = render(<App />);
@@ -3547,7 +3951,14 @@ describe('App shell', () => {
         footer.querySelector('.mobile-sidebar-watch-sync')?.textContent,
       ).toBe('⌚'));
       expect(footer.querySelector('.mobile-sidebar-daemon-status')?.textContent).toContain('CPU 28% · Load 2.78');
+      fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
+      await act(async () => ws.emit({ type: MSG_DAEMON_OFFLINE }));
+      const linked = view.container.querySelector('.mobile-server-actions .daemon-remote-desktop-btn');
+      expect(linked?.getAttribute('title')).toBe('remote_desktop.daemon_control_linked');
+      fireEvent.click(linked!);
+      expect((await screen.findByTestId('remote-desktop-workspace')).getAttribute('data-active-tab')).toBe('node-mobile');
     } finally {
+      __resetMachinesForTests();
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth });
     }
@@ -3804,7 +4215,10 @@ describe('App shell', () => {
       }));
     }
 
-    function installApi(overrides: { sessions?: (serverId: string) => Promise<unknown> | undefined } = {}) {
+    function installApi(overrides: {
+      sessions?: (serverId: string) => Promise<unknown> | undefined;
+      rename?: (serverId: string) => Promise<unknown>;
+    } = {}) {
       apiFetchMock.mockImplementation(async (path: string, init?: { signal?: AbortSignal }) => {
         // A real page reload destroys the old document and aborts its requests;
         // honoring the signal keeps an unmounted instance from acting late.
@@ -3828,6 +4242,8 @@ describe('App shell', () => {
           if (custom) return settle(custom);
           return settle({ sessions: listFor(match[1]!) });
         }
+        const renameMatch = /^\/api\/server\/([^/]+)\/name$/.exec(path);
+        if (renameMatch && overrides.rename) return overrides.rename(renameMatch[1]!);
         if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
         return {};
       });
@@ -4132,6 +4548,84 @@ describe('App shell', () => {
       await expectActive('deck_alpha_notes');
     }, 30_000);
 
+    it('renames an owned sidebar server in-app when window.prompt is unavailable', async () => {
+      vi.stubGlobal('prompt', undefined);
+      try {
+        seedLogin('srv-1');
+        installApi();
+        const { App } = await importApp();
+        render(<App />);
+        await expectActive('deck_alpha_brain');
+
+        fireEvent.contextMenu(screen.getByTestId('server-icon-srv-1'));
+        fireEvent.click(screen.getByText('server-menu-rename'));
+        const dialog = screen.getByRole('dialog', { name: 'server.rename_title' });
+        const textbox = within(dialog).getByRole<HTMLInputElement>('textbox');
+        expect(textbox.value).toBe('Server srv-1');
+        fireEvent.input(textbox, { target: { value: '  Build host  ' } });
+        fireEvent.click(within(dialog).getByRole('button', { name: 'common.save' }));
+
+        await waitFor(() => {
+          expect(apiFetchMock).toHaveBeenCalledWith('/api/server/srv-1/name', {
+            method: 'PATCH',
+            body: JSON.stringify({ name: 'Build host' }),
+          });
+          expect(screen.getByTestId('server-icon-srv-1').textContent).toContain('Build host');
+          expect(localStorage.getItem('rcc_server_name')).toBe('Build host');
+          expect(screen.queryByRole('dialog', { name: 'server.rename_title' })).toBeNull();
+        });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }, 20_000);
+
+    it('keeps the newly selected server name when an earlier sidebar rename settles', async () => {
+      seedLogin('srv-1');
+      let finishRename!: (value: unknown) => void;
+      installApi({ rename: () => new Promise((resolve) => { finishRename = resolve; }) });
+      const { App } = await importApp();
+      render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      fireEvent.contextMenu(screen.getByTestId('server-icon-srv-1'));
+      fireEvent.click(screen.getByText('server-menu-rename'));
+      const dialog = screen.getByRole('dialog', { name: 'server.rename_title' });
+      fireEvent.input(within(dialog).getByRole('textbox'), { target: { value: 'Renamed host' } });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'common.save' }));
+
+      fireEvent.click(screen.getByTestId('server-icon-srv-2'));
+      await expectActive('deck_gamma_brain');
+      await act(async () => { finishRename({ ok: true }); });
+
+      expect(localStorage.getItem('rcc_server_name')).toBe('Server srv-2');
+      await waitFor(() => expect(screen.getByTestId('server-icon-srv-1').textContent).toContain('Renamed host'));
+    }, 20_000);
+
+    it('opens fixed server collaboration for the non-selected sidebar server', async () => {
+      seedLogin('srv-1');
+      installApi();
+      listManagedSharesForServerMock.mockResolvedValue([{
+        id: 'share-for-srv-1',
+        role: 'viewer',
+        status: 'active',
+        target: { kind: 'server', serverId: 'srv-1' },
+      }]);
+      const { App } = await importApp();
+      render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      fireEvent.contextMenu(screen.getByTestId('server-icon-srv-2'));
+      fireEvent.click(screen.getByText('server-menu-share'));
+      const dialog = screen.getByTestId('share-session-dialog');
+      expect(dialog.getAttribute('data-server-id')).toBe('srv-2');
+      expect(dialog.getAttribute('data-tab-label')).toBe('Server srv-2');
+      expect(JSON.parse(dialog.getAttribute('data-fixed-target')!)).toEqual({ kind: 'server', serverId: 'srv-2' });
+      expect(dialog.getAttribute('data-shares-loaded')).toBe('false');
+      expect(dialog.getAttribute('data-shares-count')).toBe('0');
+      expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+      expect(activePaneName()).toBe('deck_alpha_brain');
+    }, 20_000);
+
     it('resets subSessions, pendingQuestion, daemonStats, and context menu cleanly across server switch', async () => {
       seedLogin('srv-1');
       useSubSessionsState.loadedServerId = 'srv-1';
@@ -4274,6 +4768,164 @@ describe('App shell', () => {
       expect(screen.queryByTestId('app-shell-subsession-vertical-rail')).toBeNull();
     }, 30_000);
 
+    it('gates auto-shell bootstrap on authoritativeLoadedServerId, passes autoBootstrap, and avoids duplicate creates across rerenders and server roundtrips', async () => {
+      seedLogin('srv-1');
+      let resolveCreate!: (val: any) => void;
+      const pendingCreate = new Promise<any>((resolve) => { resolveCreate = resolve; });
+      const createMock = vi.fn().mockReturnValueOnce(pendingCreate);
+      useSubSessionsState.createMock = createMock;
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = null;
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      installApi();
+
+      const { App } = await importApp();
+      const view = render(<App />);
+
+      await expectActive('deck_alpha_brain');
+      const ws1 = await getActiveWsClient();
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      // Optimistic cache hit (loadedServerId === 'srv-1', authoritativeLoadedServerId === null) must NOT auto-create Sh1
+      expect(createMock).not.toHaveBeenCalled();
+
+      // Once authoritative load confirms empty visibleSubSessions on srv-1, auto-bootstrap fires once with autoBootstrap: true
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      view.rerender(<App />);
+      await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+      expect(createMock).toHaveBeenCalledWith('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true, rethrowRetryable: true });
+
+      // While first auto-create is still in-flight, rerendering App must not duplicate createSubSession
+      view.rerender(<App />);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      resolveCreate(null);
+      await act(async () => { await Promise.resolve(); });
+
+      // Switch to srv-2 (already has an existing worker sub-session -> no auto-create)
+      useSubSessionsState.loadedServerId = 'srv-2';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-2';
+      useSubSessionsState.subSessions = [{
+        id: 'gamma-sub-1',
+        sessionName: 'deck_sub_gamma_1',
+        parentSession: 'deck_gamma_brain',
+        label: 'Cx1',
+        type: 'codex-sdk',
+        state: 'running',
+      }];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+      fireEvent.click(screen.getByText('server-select-srv-2'));
+      await expectActive('deck_gamma_brain');
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(2));
+      const ws2 = await getActiveWsClient();
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      // Switch back to srv-1 with initially stale empty cache (authoritativeLoadedServerId: null), then resolve existing sub-session:
+      // must NOT create a duplicate shell while waiting or after resolving!
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = null;
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      await expectActive('deck_alpha_brain');
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(3));
+      const ws3 = await getActiveWsClient();
+      await act(async () => {
+        ws3.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      useSubSessionsState.subSessions = [{
+        id: 'alpha-sub-1',
+        sessionName: 'deck_sub_alpha_1',
+        parentSession: 'deck_alpha_brain',
+        label: 'Sh1',
+        type: 'shell',
+        state: 'running',
+      }];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+      view.rerender(<App />);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createMock).toHaveBeenCalledTimes(1);
+    }, 30_000);
+
+    it('recovers empty-session auto-shell on daemon.reconnected after retryable 503 failure without duplicating while waiting, and cancels pending retry on session switch', async () => {
+      seedLogin('srv-1');
+      const retryErr = Object.assign(new Error('subsession_start_unavailable'), { status: 503 });
+      const createdSub = {
+        id: 'alpha-sub-recovered',
+        sessionName: 'deck_sub_alpha_rec',
+        parentSession: 'deck_alpha_brain',
+        label: 'Sh1',
+        type: 'shell',
+        state: 'running',
+      };
+      const createMock = vi.fn()
+        .mockRejectedValueOnce(retryErr)
+        .mockResolvedValueOnce(createdSub);
+      useSubSessionsState.createMock = createMock;
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      installApi();
+
+      const { App } = await importApp();
+      const view = render(<App />);
+
+      await expectActive('deck_alpha_brain');
+      const ws1 = await getActiveWsClient();
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+
+      await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+
+      // Unrelated rerenders while waiting for retry timer or daemon.reconnected must not stampede
+      view.rerender(<App />);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      // Daemon reconnects while still on the empty alpha session -> retries cleanly and succeeds
+      await act(async () => {
+        ws1.emit({ type: 'daemon.reconnected' });
+      });
+      await waitFor(() => expect(createMock).toHaveBeenCalledTimes(2));
+
+      // Switch to server 2 (empty), let it fail with 503 -> schedules timer -> immediately switch back to srv-1
+      // before 1000ms timer fires; pending retry for srv-2 must be cancelled and never fire for srv-2!
+      createMock.mockRejectedValueOnce(retryErr);
+      useSubSessionsState.loadedServerId = 'srv-2';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-2';
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      fireEvent.click(screen.getByText('server-select-srv-2'));
+      await expectActive('deck_gamma_brain');
+      const ws2 = await getActiveWsClient();
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+      });
+      await waitFor(() => expect(createMock).toHaveBeenCalledTimes(3));
+
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      useSubSessionsState.subSessions = [createdSub];
+      useSubSessionsState.visibleSubSessions = [createdSub];
+      fireEvent.click(screen.getByText('server-select-srv-1'));
+      await expectActive('deck_alpha_brain');
+      await new Promise((r) => setTimeout(r, 1_150));
+      expect(createMock).toHaveBeenCalledTimes(3);
+    }, 30_000);
+
     it('closes mobile sidebar and mobile server menu immediately when switching servers on mobile', async () => {
       const originalUA = navigator.userAgent;
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
@@ -4309,6 +4961,77 @@ describe('App shell', () => {
         Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });
       }
     }, 30_000);
+
+    it.each([true, false])('resets the mobile folded drawer without changing the desktop preference (%s)', async (desktopOpen) => {
+      const originalUA = navigator.userAgent;
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+      try {
+        seedLogin('srv-1');
+        installApi();
+        syncedPrefs.enabled = true;
+        const desktopKey = 'rcc_sync_user-1:server_folded_open';
+        const membershipKey = 'rcc_sync_user-1:server_folded';
+        localStorage.setItem(desktopKey, JSON.stringify({ v: desktopOpen, t: 100 }));
+        localStorage.setItem(membershipKey, JSON.stringify({ v: ['srv-2'], t: 100 }));
+        localStorage.setItem('mobile_hide_server_bar', '0');
+        const { App } = await importApp();
+        const view = render(<App />);
+        await expectActive('deck_alpha_brain');
+
+        const menu = () => view.container.querySelector('.mobile-server-menu')!;
+        const sidebar = () => view.container.querySelector('.mobile-sidebar-overlay.open .mobile-sidebar-body')!;
+        const toggle = (surface: Element) => surface.querySelector('.server-folded-toggle')!;
+        const openMenu = () => fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+        const openSidebar = () => fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
+        const foldedMenuItem = () => menu().querySelector('.mobile-server-menu-folded [data-server-id="srv-2"]');
+
+        openMenu();
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
+        expect(foldedMenuItem()).toBeNull();
+        fireEvent.click(toggle(menu()));
+        expect(foldedMenuItem()).toBeTruthy();
+        fireEvent.click(view.container.querySelector('.mobile-server-backdrop')!);
+        openMenu();
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
+        expect(foldedMenuItem()).toBeNull();
+
+        fireEvent.click(toggle(menu()));
+        fireEvent.click(screen.getByTestId('mobile-menu-tab-remote'));
+        fireEvent.click(screen.getByTestId('mobile-menu-tab-servers'));
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
+        fireEvent.click(toggle(menu()));
+        fireEvent.click(foldedMenuItem()!);
+        await expectActive('deck_gamma_brain');
+        openMenu();
+        expect(toggle(menu()).getAttribute('aria-expanded')).toBe('false');
+        expect(toggle(menu()).classList.contains('server-folded-toggle-active')).toBe(true);
+        openMenu();
+
+        openSidebar();
+        expect(toggle(sidebar()).getAttribute('aria-expanded')).toBe('false');
+        expect(within(sidebar() as HTMLElement).queryByText('Server srv-2')).toBeNull();
+        fireEvent.click(toggle(sidebar()));
+        expect(within(sidebar() as HTMLElement).getByText('Server srv-2')).toBeTruthy();
+        fireEvent.click(view.container.querySelector('.mobile-sidebar-close')!);
+        openSidebar();
+        expect(toggle(sidebar()).getAttribute('aria-expanded')).toBe('false');
+        expect(within(sidebar() as HTMLElement).queryByText('Server srv-2')).toBeNull();
+        expect(toggle(view.container.querySelector('.sidebar .server-list')!).getAttribute('aria-expanded')).toBe('false');
+        expect(JSON.parse(localStorage.getItem(desktopKey)!).v).toBe(desktopOpen);
+        expect(JSON.parse(localStorage.getItem(membershipKey)!).v).toEqual(['srv-2']);
+
+        view.unmount();
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });
+        render(<App />);
+        const desktopToggle = await screen.findByTestId('desktop-fold-toggle');
+        expect(Boolean(screen.queryByTestId('server-icon-srv-2'))).toBe(desktopOpen);
+        fireEvent.click(desktopToggle);
+        expect(Boolean(screen.queryByTestId('server-icon-srv-2'))).toBe(!desktopOpen);
+        expect(JSON.parse(localStorage.getItem(desktopKey)!).v).toBe(!desktopOpen);
+      } finally {
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });
+      }
+    }, 20_000);
 
     it('hides mobile sidebar server list by default and persists explicit Server bar toggle across remount', async () => {
       const originalUA = navigator.userAgent;
@@ -4932,6 +5655,122 @@ describe('App shell', () => {
 
       await waitFor(() => expect(screen.queryByText('dashboard-page')).toBeNull());
       await expectActive('deck_alpha_notes');
+    }, 30_000);
+
+    it('deck:navigate with taskContext attaches task quote card in target session composer, and leaves ordinary navigation without taskContext unquoted', async () => {
+      seedLogin('srv-1');
+      installApi();
+
+      const { App } = await importApp();
+      render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      // 1) deck:navigate without taskContext: ordinary navigation, no task quote attached
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: { serverId: 'srv-1', session: 'deck_alpha_review' },
+        }));
+      });
+      await expectActive('deck_alpha_review');
+      const reviewPane = screen.getByTestId('session-pane-deck_alpha_review');
+      expect(JSON.parse(reviewPane.getAttribute('data-task-quotes') || '[]')).toEqual([]);
+
+      // 2) deck:navigate with taskContext: attaches task quote in composer
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: {
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            taskContext: {
+              taskId: 'tsk_retry',
+              title: 'Fix login retry',
+              status: 'rework',
+            },
+          },
+        }));
+      });
+      await expectActive('deck_alpha_brain');
+      const brainPane = screen.getByTestId('session-pane-deck_alpha_brain');
+      await waitFor(() => {
+        const quotes = JSON.parse(brainPane.getAttribute('data-task-quotes') || '[]');
+        expect(quotes.length).toBe(1);
+        expect(quotes[0]).toContain('Fix login retry');
+      });
+
+      // 3) deck:navigate to same session with a new taskContext updates task quote with new title
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: {
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            taskContext: {
+              taskId: 'tsk_audit_fix',
+              title: 'Fix audit convergence',
+              status: 'working',
+            },
+          },
+        }));
+      });
+      await waitFor(() => {
+        const quotes = JSON.parse(brainPane.getAttribute('data-task-quotes') || '[]');
+        expect(quotes.length).toBe(2);
+        expect(quotes[1]).toContain('Fix audit convergence');
+      });
+    }, 30_000);
+
+    it('cross-server jump with taskContext preserves pendingCollapseOverlay and taskQuote across delayed destination sessions hydration', async () => {
+      seedLogin('srv-1');
+      localStorage.setItem(serverSessionStorageKey('srv-2'), 'deck_gamma_brain');
+
+      let resolveSrv2!: (value: { sessions: ReturnType<typeof listFor> }) => void;
+      const srv2Promise = new Promise<{ sessions: ReturnType<typeof listFor> }>((resolve) => {
+        resolveSrv2 = resolve;
+      });
+      installApi({
+        sessions: (serverId) => (serverId === 'srv-2' ? srv2Promise : undefined),
+      });
+
+      const { App } = await importApp();
+      render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      // Dispatch deck:navigate with taskContext targeting srv-2 before srv-2 sessions are hydrated
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: {
+            serverId: 'srv-2',
+            session: 'deck_gamma_ops',
+            taskContext: {
+              taskId: 'tsk_delayed_cross',
+              title: 'Fix cross-server collapse',
+              status: 'working',
+            },
+          },
+        }));
+      });
+
+      // Switches server to srv-2
+      await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-2'));
+
+      // Hydrate destination server sessions
+      await act(async () => {
+        resolveSrv2({ sessions: listFor('srv-2') });
+        await Promise.resolve();
+      });
+
+      // Target tab is active
+      await expectActive('deck_gamma_ops');
+      const opsPane = screen.getByTestId('session-pane-deck_gamma_ops');
+
+      // taskQuote is delivered to composer
+      await waitFor(() => {
+        const quotes = JSON.parse(opsPane.getAttribute('data-task-quotes') || '[]');
+        expect(quotes.length).toBe(1);
+        expect(quotes[0]).toContain('Fix cross-server collapse');
+      });
+
+      // pendingCollapseOverlay is passed down to destination SessionPane
+      expect(opsPane.getAttribute('data-pending-collapse')).toBe('true');
     }, 30_000);
 
     it('Task Mode cross-server jump lands on the exact target tab instead of the server remembered tab', async () => {
@@ -6361,6 +7200,49 @@ describe('App shell', () => {
       return ws;
     }
 
+    it('keeps multiple async cards for the same session after idle and replay, closing only the chosen card', async () => {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_sub_alpha_hidden');
+      const { App } = await importApp();
+      const { watchProjectionStore } = await import('../src/watch-projection.js');
+      render(<App />);
+      expect(await screen.findByText('session-tabs')).toBeTruthy();
+      const ws = await getActiveWsClient();
+      const makeAsync = (id: string, question: string) => {
+        const toolUseId = 'codex-async-question:' + id;
+        const message = askEvent(toolUseId);
+        return { ...message, event: { ...message.event, payload: {
+          toolUseId, questions: [{ question }], nonBlocking: true,
+        } } };
+      };
+      const first = makeAsync('first', 'First optional question?');
+      const second = makeAsync('second', 'Second optional question?');
+      await act(async () => {
+        ws.emit(first);
+        ws.emit(second);
+        ws.emit(first);
+        ws.emit({ type: 'timeline.event', event: {
+          id: 'async-idle', ts: Date.now() + 10_000, sessionId: 'deck_alpha_brain',
+          type: 'session.state', payload: { state: 'idle' },
+        } });
+      });
+      expect(screen.getByText('First optional question?')).toBeTruthy();
+      expect(screen.getByText('Second optional question?')).toBeTruthy();
+      expect(vi.mocked(watchProjectionStore.pushDurableEvent).mock.calls
+        .filter(([event]) => event.type === 'ask.question' && event.message === 'First optional question?')).toHaveLength(1);
+      const firstCard = screen.getAllByTestId('ask-question-dialog')
+        .find(card => card.getAttribute('data-tool-use-id') === 'codex-async-question:first')!;
+      fireEvent.click(within(firstCard).getByText('ask-dismiss'));
+      expect(ws.askAnswer).not.toHaveBeenCalled();
+      expect(screen.queryByText('First optional question?')).toBeNull();
+      expect(screen.getByText('Second optional question?')).toBeTruthy();
+      await act(async () => ws.emit(first));
+      expect(screen.queryByText('First optional question?')).toBeNull();
+      fireEvent.click(screen.getByText('ask-submit'));
+      expect(ws.askAnswer).toHaveBeenCalledExactlyOnceWith('deck_alpha_brain', 'answer', { toolUseId: 'codex-async-question:second' });
+    }, 20_000);
+
     it('keeps the card open when the answer could not leave the browser', async () => {
       const ws = await openQuestion('toolu_offline');
       ws.askAnswer.mockReturnValue({ ok: false, reason: 'not_connected' });
@@ -6416,8 +7298,22 @@ describe('App shell', () => {
       expect(screen.queryByText('ask-question-dialog')).toBeNull();
     }, 20_000);
 
-    it("closes this device's card when the answer's timeline echo names the question (answered elsewhere)", async () => {
+    it("closes this device's card only when a human answer's timeline echo names the question", async () => {
       const ws = await openQuestion('toolu_elsewhere');
+
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-agent-message',
+            ts: Date.now(),
+            sessionId: 'deck_alpha_brain',
+            type: 'user.message',
+            payload: { text: 'Agent update', askToolUseId: 'toolu_elsewhere', messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT },
+          },
+        });
+      });
+      expect(screen.queryByText('ask-question-dialog')).toBeTruthy();
 
       await act(async () => {
         ws.emit({
@@ -6742,6 +7638,373 @@ describe('App shell', () => {
       // Closing Settings reveals deck_alpha_brain and must auto-close AskQuestionDialog
       fireEvent.click(screen.getByText('settings-back'));
       await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+    }, 20_000);
+
+    it('keeps concurrent AskQuestion prompts from multiple background sessions simultaneously and dismisses/answers each independently', async () => {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      useSubSessionsState.subSessions = [
+        {
+          id: 'sub-hidden',
+          sessionName: 'deck_sub_alpha_hidden',
+          parentSession: 'deck_alpha_brain',
+          label: 'Helper Worker',
+          description: 'Helper session',
+          cwd: '/work/alpha',
+          type: 'codex-sdk',
+          runtimeType: 'transport',
+          state: 'idle',
+          serverId: 'srv-1',
+        },
+      ];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      const ws = await getActiveWsClient();
+
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-1',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'shared-call-1',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta prompt?' }],
+            },
+          },
+        });
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-sub-1',
+            ts: Date.now(),
+            sessionId: 'deck_sub_alpha_hidden',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'shared-call-1',
+              waitMs: 60_000,
+              questions: [{ question: 'Sub prompt?' }],
+            },
+          },
+        });
+      });
+
+      expect(await screen.findByTestId('ask-question-deck')).toBeTruthy();
+      let cards = screen.getAllByTestId('ask-question-dialog');
+      expect(cards.length).toBe(2);
+      expect(screen.getByText('Beta prompt?')).toBeTruthy();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Cross-device user.message echo with shared toolUseId for Beta closes ONLY Beta card
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-echo',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'user.message',
+            payload: { text: 'answered elsewhere', askToolUseId: 'shared-call-1' },
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(screen.queryByText('Beta prompt?')).toBeNull();
+        expect(screen.getByText('Sub prompt?')).toBeTruthy();
+      });
+
+      // Tool.call arrives for Beta -> user dismisses -> canonical ask.question for same (Beta, call-tc-canon) must NOT reopen!
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-tc',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'tool.call',
+            payload: {
+              tool: 'Run ask_question',
+              toolCallId: 'call-tc-canon',
+              input: { question: 'Beta canon question?' },
+            },
+          },
+        });
+      });
+      expect(await screen.findByText('Beta canon question?')).toBeTruthy();
+      cards = screen.getAllByTestId('ask-question-dialog');
+      const betaCanonCard = cards.find((el) => el.getAttribute('data-tool-use-id') === 'call-tc-canon')!;
+      fireEvent.click(betaCanonCard.querySelector('button:last-child')!);
+      await waitFor(() => expect(screen.queryByText('Beta canon question?')).toBeNull());
+
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-canon-dup',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'call-tc-canon',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta canon question?' }],
+            },
+          },
+        });
+      });
+      expect(screen.queryByText('Beta canon question?')).toBeNull();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Empty toolUseId with distinct eventIds: dismissing event A keeps A dismissed,
+      // does NOT block a subsequent independent empty-toolUseId prompt B, and answering B
+      // forwards raw empty toolUseId while leaving subsequent event C unblocked.
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-beta-empty-a',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: '',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta empty A?' }],
+            },
+          },
+        });
+      });
+      expect(await screen.findByText('Beta empty A?')).toBeTruthy();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      const betaEmptyACard = screen
+        .getAllByTestId('ask-question-dialog')
+        .find((el) => el.textContent?.includes('Beta empty A?'))!;
+      fireEvent.click(betaEmptyACard.querySelector('button:last-child')!);
+      await waitFor(() => expect(screen.queryByText('Beta empty A?')).toBeNull());
+
+      // Replay of dismissed evt-beta-empty-a must NOT reopen
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-beta-empty-a',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: '',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta empty A?' }],
+            },
+          },
+        });
+      });
+      expect(screen.queryByText('Beta empty A?')).toBeNull();
+
+      // New independent empty-toolUseId event B DOES surface while Sub card remains visible
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-beta-empty-b',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: '',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta empty B?' }],
+            },
+          },
+        });
+      });
+      expect(await screen.findByText('Beta empty B?')).toBeTruthy();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Answering empty-toolUseId card B sends raw { toolUseId: '' } and closes only B
+      ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-beta-empty-b' });
+      const betaEmptyBCard = screen
+        .getAllByTestId('ask-question-dialog')
+        .find((el) => el.textContent?.includes('Beta empty B?'))!;
+      const betaEmptyBSubmit = Array.from(betaEmptyBCard.querySelectorAll('button')).find((b) => b.textContent === 'ask-submit')!;
+      fireEvent.click(betaEmptyBSubmit);
+      await waitFor(() => {
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_beta_brain', 'answer', { toolUseId: '' });
+        expect(screen.queryByText('Beta empty B?')).toBeNull();
+      });
+
+      // Third independent empty-toolUseId event C still surfaces cleanly
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-beta-empty-c',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: '',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta empty C?' }],
+            },
+          },
+        });
+      });
+      expect(await screen.findByText('Beta empty C?')).toBeTruthy();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Jump closes Sub card cleanly while Beta empty C stays open
+      const subCard = screen.getAllByTestId('ask-question-dialog').find((el) => el.textContent?.includes('Sub prompt?'))!;
+      fireEvent.click(subCard.querySelector('button:first-of-type')!);
+      await waitFor(() => expect(screen.queryByText('Sub prompt?')).toBeNull());
+      expect(screen.getByText('Beta empty C?')).toBeTruthy();
+    }, 20_000);
+
+    it.each(['answer', 'cancel'])('does not re-surface inline asks after %s with empty toolUseId across main, sub-session, and pinned views', async (action) => {
+      if (action === 'cancel') inlineAskChatView = (await import('../src/components/ChatView.js')).ChatView;
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'chat' }));
+      localStorage.setItem('rcc_open_subs_deck_alpha_brain', JSON.stringify(['sub-inline-1']));
+      useSubSessionsState.subSessions = [
+        {
+          id: 'sub-1',
+          sessionName: 'deck_sub_alpha_helper',
+          parentSession: 'deck_alpha_brain',
+          label: 'Helper',
+          description: 'Helper session',
+          cwd: '/work/alpha',
+          type: 'codex-sdk',
+          runtimeType: 'transport',
+          state: 'idle',
+          serverId: 'srv-1',
+        },
+        {
+          id: 'sub-inline-1',
+          sessionName: 'deck_sub_alpha_inline',
+          parentSession: 'deck_alpha_brain',
+          label: 'Inline Sub',
+          description: 'Inline Sub',
+          cwd: '/work/alpha',
+          type: 'codex-sdk',
+          runtimeType: 'transport',
+          state: 'idle',
+          serverId: 'srv-1',
+        },
+      ];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(await screen.findByTestId('sub-session-window-sub-inline-1')).toBeTruthy();
+      expect(await screen.findByText('sidebar-drop')).toBeTruthy();
+      fireEvent.click(screen.getByText('sidebar-drop'));
+      expect(await screen.findByTestId('pinned-ask-inline-empty-deck_sub_alpha_helper')).toBeTruthy();
+      const ws = await getActiveWsClient();
+      ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-inline-empty' });
+
+      // 1. Live empty-toolUseId ask arrives for visible main session, sub-session, and pinned panel -> suppressed as modal
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-alpha-inline-a',
+            ts: Date.now(),
+            sessionId: 'deck_alpha_brain',
+            type: 'ask.question',
+            payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Alpha inline A?' }] },
+          },
+        });
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-sub-inline-a',
+            ts: Date.now(),
+            sessionId: 'deck_sub_alpha_inline',
+            type: 'ask.question',
+            payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Sub inline A?' }] },
+          },
+        });
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-pinned-inline-a',
+            ts: Date.now(),
+            sessionId: 'deck_sub_alpha_helper',
+            type: 'ask.question',
+            payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Pinned inline A?' }] },
+          },
+        });
+      });
+      expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+
+      if (action === 'cancel') {
+        for (const sessionId of ['deck_alpha_brain', 'deck_sub_alpha_inline', 'deck_sub_alpha_helper']) {
+          const paneId = `inline-ask-${sessionId}`;
+          const [paneToCancel] = screen.getAllByTestId(paneId);
+          await act(async () => fireEvent.click(within(paneToCancel!).getByRole('button', { name: 'common.cancel' })));
+          for (const pane of screen.getAllByTestId(paneId)) {
+            expect(within(pane).queryByTestId('chat-pending-ask-dock')).toBeNull();
+            expect(within(pane).queryByRole('textbox')).toBeNull();
+          }
+        }
+        expect(ws.askAnswer).not.toHaveBeenCalled();
+      } else {
+        fireEvent.click(screen.getByText('pane-ask-inline-empty-a-deck_alpha_brain'));
+        fireEvent.click(screen.getByText('sub-ask-inline-empty-a-sub-inline-1'));
+        fireEvent.click(screen.getByTestId('pinned-ask-inline-empty-deck_sub_alpha_helper'));
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_alpha_brain', 'inline empty answer A', { toolUseId: '' });
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_sub_alpha_inline', 'sub inline empty A', { toolUseId: '' });
+        expect(ws.askAnswer).toHaveBeenCalledWith('deck_sub_alpha_helper', 'pinned empty answer A', { toolUseId: '' });
+      }
+
+      // 3. Open task-mode overlay so visible sessions become obscured by full-screen overlay,
+      // then re-project the same history events. The settled inline prompts stay closed.
+      fireEvent.click(screen.getByTestId('desktop-task-mode-btn'));
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('false');
+      });
+      fireEvent.click(screen.getByText('pane-history-ask-empty-a-deck_alpha_brain'));
+      fireEvent.click(screen.getByText('sub-history-ask-empty-a-sub-inline-1'));
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-pinned-inline-a',
+            ts: Date.now(),
+            sessionId: 'deck_sub_alpha_helper',
+            type: 'ask.question',
+            payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Pinned inline A?' }] },
+          },
+        });
+      });
+      expect(screen.queryByText('Alpha inline A?')).toBeNull();
+      expect(screen.queryByText('Sub inline A?')).toBeNull();
+      expect(screen.queryByText('Pinned inline A?')).toBeNull();
+      expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+
+      // 4. Subsequent independent empty-toolUseId events B MUST still surface when projected/emitted
+      fireEvent.click(screen.getByText('pane-history-ask-empty-b-deck_alpha_brain'));
+      fireEvent.click(screen.getByText('sub-history-ask-empty-b-sub-inline-1'));
+      expect(await screen.findByText('Alpha inline B?')).toBeTruthy();
+      expect(await screen.findByText('Sub inline B?')).toBeTruthy();
     }, 20_000);
   });
 
@@ -9026,7 +10289,7 @@ describe('App shell', () => {
     expect(screen.queryByText('server-select-srv-shared')).toBeNull();
   }, 20_000);
 
-  it('audit-owned-context-menu: mobile server dropdown opens full menu for owned server and pin-only menu for shared-in server (plus pin/unpin reorder & indicators)', async () => {
+  it('audit-owned-context-menu: mobile server dropdown opens full menu for owned server and pin and fold for shared-in server (plus pin/unpin reorder & indicators)', async () => {
     const originalUserAgent = navigator.userAgent;
     Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
     try {
@@ -9061,13 +10324,15 @@ describe('App shell', () => {
       fireEvent.contextMenu(alphaBtn);
       expect(await screen.findByText('server-context-menu')).toBeTruthy();
       expect(screen.getByText('server-menu-pin')).toBeTruthy();
+      expect(screen.getByText('server-menu-fold')).toBeTruthy();
       expect(screen.getByText('server-menu-rename')).toBeTruthy();
+      expect(screen.getByText('server-menu-share')).toBeTruthy();
       expect(screen.getByText('server-menu-upgrade')).toBeTruthy();
       expect(screen.getByText('server-menu-delete')).toBeTruthy();
       fireEvent.click(screen.getByText('server-menu-close'));
       expect(screen.queryByText('server-context-menu')).toBeNull();
 
-      // 3. Shared-in server contextmenu opens Pin-only menu without owner actions
+      // 3. Shared-in server contextmenu opens Pin and Fold without owner actions
       fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
       const menuAgain = view.container.querySelector('.mobile-server-menu')!;
       const sharedItemBtn = within(menuAgain as HTMLElement).getByText('Shared Server Ctx').closest('button')!;
@@ -9075,8 +10340,10 @@ describe('App shell', () => {
       expect(await screen.findByText('server-context-menu')).toBeTruthy();
       const pinBtn = screen.getByText('server-menu-pin');
       expect(pinBtn.getAttribute('data-pinned')).toBe('false');
+      expect(screen.getByText('server-menu-fold')).toBeTruthy();
       expect(screen.queryByText('server-menu-push-mute')).toBeNull();
       expect(screen.queryByText('server-menu-rename')).toBeNull();
+      expect(screen.queryByText('server-menu-share')).toBeNull();
       expect(screen.queryByText('server-menu-upgrade')).toBeNull();
       expect(screen.queryByText('server-menu-upgrade-all')).toBeNull();
       expect(screen.queryByText('server-menu-delete')).toBeNull();
@@ -9093,7 +10360,7 @@ describe('App shell', () => {
       });
       fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
 
-      // Check mobile sidebar drawer shows server-item-pin and pin-only context menu on shared-in item
+      // Check mobile sidebar drawer shows server-item-pin and context menu on shared-in item
       fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
       ensureMobileSidebarServerListExpanded(view.container);
       const sharedDrawerBtn = await waitFor(() => {
@@ -9109,25 +10376,33 @@ describe('App shell', () => {
       const unpinBtn = screen.getByText('server-menu-pin');
       expect(unpinBtn.getAttribute('data-pinned')).toBe('true');
       expect(screen.queryByText('server-menu-rename')).toBeNull();
+      expect(screen.queryByText('server-menu-share')).toBeNull();
 
-      // 5. Click Unpin -> restores original order
-      fireEvent.click(unpinBtn);
-      fireEvent.click(screen.getByText('server-menu-close'));
+      // Fold the pinned share from the drawer; reopen the switcher and unfold it.
+      fireEvent.click(screen.getByText('server-menu-fold'));
+      fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
+      const drawer = view.container.querySelector('.mobile-sidebar-body')!;
+      expect(drawer.querySelector('.server-folded-toggle')?.getAttribute('aria-expanded')).toBe('false');
+      expect(within(drawer as HTMLElement).queryByText('Shared Server Ctx')).toBeNull();
+
       fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
-      await waitFor(() => {
-        const restoredMenuItems = Array.from(view.container.querySelectorAll('.mobile-server-menu .mobile-server-menu-server'));
-        expect(restoredMenuItems.map((el) => el.textContent)).toEqual([
-          expect.stringContaining('Alpha Server'),
-          expect.stringContaining('Shared Server Ctx'),
-        ]);
-        expect(restoredMenuItems[1]?.classList.contains('pinned')).toBe(false);
-      });
+      const foldedMenu = view.container.querySelector('.mobile-server-menu')!;
+      expect(foldedMenu.querySelector('[data-server-id="srv-shared-ctx"]')).toBeNull();
+      fireEvent.click(foldedMenu.querySelector('.server-folded-toggle')!);
+      const foldedItem = foldedMenu.querySelector('.mobile-server-menu-folded [data-server-id="srv-shared-ctx"]')!;
+      expect(foldedItem).toBeTruthy();
+      expect(foldedItem.classList.contains('pinned')).toBe(false);
+      fireEvent.contextMenu(foldedItem);
+      fireEvent.click(await screen.findByText('server-menu-unfold'));
+      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+      expect(view.container.querySelector('.mobile-server-menu .server-folded-toggle')).toBeNull();
+      expect(view.container.querySelectorAll('.mobile-server-menu .mobile-server-menu-server')).toHaveLength(2);
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
     }
   }, 20_000);
 
-  it('desktop ServerIconBar opens pin-only context menu on shared-in server and moves it to top', async () => {
+  it('desktop ServerIconBar opens pin and fold context menu on shared-in server and moves it to top', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
@@ -9154,6 +10429,7 @@ describe('App shell', () => {
     expect(pinBtn.getAttribute('data-pinned')).toBe('false');
     expect(screen.queryByText('server-menu-push-mute')).toBeNull();
     expect(screen.queryByText('server-menu-rename')).toBeNull();
+    expect(screen.queryByText('server-menu-share')).toBeNull();
     expect(screen.queryByText('server-menu-upgrade')).toBeNull();
     expect(screen.queryByText('server-menu-upgrade-all')).toBeNull();
     expect(screen.queryByText('server-menu-delete')).toBeNull();
@@ -9206,7 +10482,10 @@ describe('App shell', () => {
       });
       fireEvent.contextMenu(sidebarServer);
       expect(await screen.findByText('server-context-menu')).toBeTruthy();
-      fireEvent.click(screen.getByText('server-menu-close'));
+      fireEvent.click(screen.getByText('server-menu-rename'));
+      const dialog = screen.getByRole('dialog', { name: 'server.rename_title' });
+      fireEvent.keyDown(within(dialog).getByRole('textbox'), { key: 'Escape' });
+      expect(screen.queryByRole('dialog', { name: 'server.rename_title' })).toBeNull();
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
     }
@@ -10115,22 +11394,28 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(emptyCloseEvt.defaultPrevented).toBe(true);
       expect(screen.queryByTestId('sub-session-window-sub-quick-1')).toBeNull();
 
-      // Ctrl+1 from main composer -> opens sub-quick-1 and auto-focuses sub-quick-1 composer
-      const open1Evt = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true });
+      // Alt+1 from main composer (including macOS Option glyph) -> opens sub-quick-1 and auto-focuses sub-quick-1 composer
+      const open1Evt = new KeyboardEvent('keydown', { key: '¡', code: 'Digit1', altKey: true, bubbles: true, cancelable: true });
       mainInput.dispatchEvent(open1Evt);
       expect(open1Evt.defaultPrevented).toBe(true);
       const sub1Input = await screen.findByTestId('sub-window-controls-input-sub-quick-1');
       await waitFor(() => expect(document.activeElement).toBe(sub1Input));
 
-      // Ctrl+2 while sub-quick-1 composer is focused -> opens sub-quick-2 and auto-focuses sub-quick-2 composer
-      const open2Evt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      // Out-of-bounds Alt+5 (macOS Option+5 = '∞') in active workspace MUST still be consumed without opening anything
+      const oobSubEvt = new KeyboardEvent('keydown', { key: '∞', code: 'Digit5', altKey: true, bubbles: true, cancelable: true });
+      mainInput.dispatchEvent(oobSubEvt);
+      expect(oobSubEvt.defaultPrevented).toBe(true);
+      expect(screen.queryByTestId('sub-session-window-sub-quick-2')).toBeNull();
+
+      // Alt+2 while sub-quick-1 composer is focused -> opens sub-quick-2 and auto-focuses sub-quick-2 composer
+      const open2Evt = new KeyboardEvent('keydown', { key: '™', code: 'Digit2', altKey: true, bubbles: true, cancelable: true });
       sub1Input.dispatchEvent(open2Evt);
       expect(open2Evt.defaultPrevented).toBe(true);
       const sub2Input = await screen.findByTestId('sub-window-controls-input-sub-quick-2');
       await waitFor(() => expect(document.activeElement).toBe(sub2Input));
 
-      // Re-pressing Ctrl+2 toggles sub-quick-2 closed (minimized) and returns focus to sub1Input
-      const toggleClose2Evt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      // Re-pressing Alt+2 toggles sub-quick-2 closed (minimized) and returns focus to sub1Input
+      const toggleClose2Evt = new KeyboardEvent('keydown', { key: '™', code: 'Digit2', altKey: true, bubbles: true, cancelable: true });
       sub2Input.dispatchEvent(toggleClose2Evt);
       expect(toggleClose2Evt.defaultPrevented).toBe(true);
       await waitFor(() => {
@@ -10139,8 +11424,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(document.activeElement).toBe(sub1Input);
       });
 
-      // Re-pressing Ctrl+2 opens & auto-focuses sub-quick-2 again
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }));
+      // Re-pressing Alt+2 opens & auto-focuses sub-quick-2 again
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', altKey: true, bubbles: true, cancelable: true }));
       const reopenedSub2Input = await screen.findByTestId('sub-window-controls-input-sub-quick-2');
       await waitFor(() => {
         expect(screen.getByTestId('sub-session-window-sub-quick-2').getAttribute('data-visible')).toBe('true');
@@ -10179,9 +11464,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       xterm.remove();
 
       // Re-open sub-quick-1 and sub-quick-2 before testing Ctrl+0 from sub-session composer
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true, cancelable: true }));
       await waitFor(() => expect(screen.getByTestId('sub-session-window-sub-quick-1').getAttribute('data-visible')).toBe('true'));
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', altKey: true, bubbles: true, cancelable: true }));
       const sub2Reopened = await screen.findByTestId('sub-window-controls-input-sub-quick-2');
       await waitFor(() => expect(screen.getByTestId('sub-session-window-sub-quick-2').getAttribute('data-visible')).toBe('true'));
 
@@ -10195,9 +11480,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-quick-2').getAttribute('data-visible')).toBe('false');
       });
 
-      // Reverse visual order -> Ctrl+1 now opens sub-quick-2 and focuses its input
+      // Reverse visual order -> Alt+1 now opens sub-quick-2 and focuses its input
       fireEvent.click(screen.getByText('subbar-reverse-order'));
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true, cancelable: true }));
       const reorderedFirstInput = await screen.findByTestId('sub-window-controls-input-sub-quick-2');
       await waitFor(() => {
         expect(screen.getByTestId('sub-session-window-sub-quick-2').getAttribute('data-visible')).toBe('true');
@@ -10266,7 +11551,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(document.activeElement).toBe(mainInput));
 
       // Open sub-session, ControlledNodes -> RemoteDesktopWorkspace + RemoteDesktopWall, and CloudDocs
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true, cancelable: true }));
       await waitFor(() => expect(screen.getByTestId('sub-session-window-sub-rd-1').getAttribute('data-visible')).toBe('true'));
 
       fireEvent.click(await screen.findByText('controlled_nodes.title'));
@@ -10282,7 +11567,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       fireEvent.click(screen.getByTestId('desktop-cloud-docs-btn'));
       expect(await screen.findByTestId('floating-panel-cloud-docs')).toBeTruthy();
 
-      // Inside Remote Desktop surface / fullscreen: Alt+k and Ctrl+1 remain blocked, while Ctrl+0 exits fullscreen, minimizes RD + Wall + sub-sessions, and closes CloudDocs + ControlledNodes
+      // Inside Remote Desktop surface / fullscreen: Alt+k and Alt+1 remain blocked, while Ctrl+0 exits fullscreen, minimizes RD + Wall + sub-sessions, and closes CloudDocs + ControlledNodes
       const rdSurface = document.createElement('canvas');
       rdSurface.className = 'remote-desktop-canvas';
       rdSurface.setAttribute('data-remote-desktop-surface', 'true');
@@ -10298,7 +11583,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       rdSurface.dispatchEvent(navInRdEvt);
       expect(navInRdEvt.defaultPrevented).toBe(false);
 
-      const quickSubInRdEvt = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true });
+      const quickSubInRdEvt = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true, cancelable: true });
       rdSurface.dispatchEvent(quickSubInRdEvt);
       expect(quickSubInRdEvt.defaultPrevented).toBe(false);
 
@@ -10436,9 +11721,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-2').getAttribute('data-visible')).toBe('false');
       });
 
-      // Plain Ctrl+1 still opens sub-session 1 cleanly without triggering split view
+      // Plain Alt+1 still opens sub-session 1 cleanly without triggering split view
       alphaComposer.focus();
-      const plainSub1 = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, shiftKey: false, bubbles: true, cancelable: true });
+      const plainSub1 = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, shiftKey: false, bubbles: true, cancelable: true });
       alphaComposer.dispatchEvent(plainSub1);
       expect(plainSub1.defaultPrevented).toBe(true);
       await waitFor(() => {
@@ -10553,6 +11838,298 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     window.dispatchEvent(customAltT);
     expect(customAltT.defaultPrevented).toBe(true);
     await waitFor(() => expect(screen.getByTestId('global-task-mode-overlay')).toBeTruthy());
+  }, 25000);
+
+  it('toggles current server Remote Desktop (linked node & daemon RD) with Ctrl+Shift+D, prevents keydown/keyup leaks, restores workbench focus, supports custom bindings, and toasts when unavailable', async () => {
+    const { __resetMachinesForTests, reloadMachines } = await import('../src/hooks/useMachines.js');
+    const { REMOTE_DESKTOP_CAPABILITY } = await import('@shared/remote-desktop.js');
+    __resetMachinesForTests();
+
+    const originalPlatform = navigator.platform;
+    const origFsEl = Object.getOwnPropertyDescriptor(document, 'fullscreenElement');
+    const origExitFs = Object.getOwnPropertyDescriptor(document, 'exitFullscreen');
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux x86_64' });
+
+    try {
+      let gammaNodeOnline = true;
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') {
+          return {
+            servers: [
+              { id: 'srv-1', name: 'Alpha', status: 'online', lastHeartbeatAt: Date.now() },
+              { id: 'srv-2', name: 'Beta', status: 'online', lastHeartbeatAt: Date.now() },
+              { id: 'srv-off', name: 'Gamma Offline', status: 'offline', lastHeartbeatAt: Date.now() - 120_000 },
+            ],
+          };
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return {
+            sessions: [
+              { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/alpha', state: 'idle' },
+            ],
+          };
+        }
+        if (path === '/api/server/srv-2/sessions') {
+          return {
+            sessions: [
+              { name: 'deck_beta_brain', project_name: 'beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/beta', state: 'idle' },
+            ],
+          };
+        }
+        if (path === '/api/server/srv-off/sessions') {
+          return {
+            sessions: [
+              { name: 'deck_gamma_brain', project_name: 'gamma', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/gamma', state: 'idle' },
+            ],
+          };
+        }
+        if (path === '/api/machines') {
+          return {
+            machines: [
+              {
+                serverId: 'node-linked-1',
+                nodeId: '1000000201',
+                refName: 'alpha-node',
+                displayName: 'Alpha Node',
+                os: 'win',
+                online: true,
+                execEnabled: true,
+                accessRole: 'owner',
+                capabilities: [REMOTE_DESKTOP_CAPABILITY],
+                hostServerId: 'srv-1',
+              },
+              {
+                serverId: 'node-off-linked',
+                nodeId: '1000000202',
+                refName: 'gamma-node',
+                displayName: 'Gamma Online Node',
+                os: 'win',
+                online: gammaNodeOnline,
+                execEnabled: true,
+                accessRole: 'owner',
+                capabilities: [REMOTE_DESKTOP_CAPABILITY],
+                hostServerId: 'srv-off',
+              },
+            ],
+          };
+        }
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+
+      const { App } = await importApp();
+      const view = render(<App />);
+      const mainInput = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(mainInput));
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        wsInstances[0]!.emitDaemonCapabilities([REMOTE_DESKTOP_CAPABILITY]);
+        wsInstances[0]!.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      // Wait for shared machine list fetch so linked node resolution is ready
+      await waitFor(() => {
+        expect(apiFetchMock).toHaveBeenCalledWith('/api/machines');
+      });
+
+      // 1. First Ctrl+Shift+D opens linked controlled node for srv-1
+      const openEvt = new KeyboardEvent('keydown', { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      mainInput.dispatchEvent(openEvt);
+      expect(openEvt.defaultPrevented).toBe(true);
+      const rdWorkspace = await screen.findByTestId('remote-desktop-workspace');
+      expect(rdWorkspace.getAttribute('data-active-tab')).toBe('node-linked-1');
+      expect(screen.getByText('remote-desktop-minimized:false')).toBeTruthy();
+
+      // 2. Inside RD canvas (+ fullscreen), keydown & keyup for Ctrl+Shift+D do NOT leak into canvas, exit fullscreen, minimize RD, and refocus workbench
+      const rdSurface = document.createElement('canvas');
+      rdSurface.className = 'remote-desktop-canvas';
+      rdSurface.setAttribute('data-remote-desktop-surface', 'true');
+      rdSurface.tabIndex = 0;
+      rdWorkspace.appendChild(rdSurface);
+      rdSurface.focus();
+
+      const canvasKeyDowns: string[] = [];
+      const canvasKeyUps: string[] = [];
+      rdSurface.addEventListener('keydown', (ev) => canvasKeyDowns.push(ev.code));
+      rdSurface.addEventListener('keyup', (ev) => canvasKeyUps.push(ev.code));
+
+      const exitFullscreen = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: rdWorkspace });
+      Object.defineProperty(document, 'exitFullscreen', { configurable: true, value: exitFullscreen });
+
+      const minKeyDown = new KeyboardEvent('keydown', { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      rdSurface.dispatchEvent(minKeyDown);
+      expect(minKeyDown.defaultPrevented).toBe(true);
+      expect(exitFullscreen).toHaveBeenCalledTimes(1);
+
+      const minKeyUp = new KeyboardEvent('keyup', { key: 'd', code: 'KeyD', ctrlKey: true, shiftKey: false, bubbles: true, cancelable: true });
+      rdSurface.dispatchEvent(minKeyUp);
+      expect(minKeyUp.defaultPrevented).toBe(true);
+      expect(canvasKeyDowns).toEqual([]);
+      expect(canvasKeyUps).toEqual([]);
+
+      await waitFor(() => {
+        expect(screen.getByText('remote-desktop-minimized:true')).toBeTruthy();
+        expect(document.activeElement).toBe(mainInput);
+      });
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: null });
+      rdSurface.remove();
+
+      // 3. Third Ctrl+Shift+D restores the minimized workspace
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByText('remote-desktop-minimized:false')).toBeTruthy());
+
+      // Close workspace cleanly, switch to srv-2 (daemon RD only, no linked node)
+      fireEvent.click(screen.getByText('remote-desktop-close'));
+      await waitFor(() => expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull());
+
+      fireEvent.click(screen.getByTestId('server-icon-srv-2'));
+      await screen.findByTestId('pane-composer-deck_beta_brain');
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(2));
+      await act(async () => {
+        wsInstances[wsInstances.length - 1]!.emitDaemonCapabilities([REMOTE_DESKTOP_CAPABILITY]);
+        wsInstances[wsInstances.length - 1]!.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_beta_brain', project: 'beta', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      // Custom recorded shortcut Alt+r overrides default Ctrl+Shift+D
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByText('settings-toggle-remote-desktop-alt-r'));
+      fireEvent.click(screen.getByText('settings-back'));
+
+      const oldCtrlShiftD = new KeyboardEvent('keydown', { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(oldCtrlShiftD);
+      expect(oldCtrlShiftD.defaultPrevented).toBe(false);
+      expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull();
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, bubbles: true, cancelable: true }));
+      const betaWorkspace = await screen.findByTestId('remote-desktop-workspace');
+      expect(betaWorkspace.getAttribute('data-active-tab')).toBe('srv-2');
+      expect(screen.getByText('remote-desktop-minimized:false')).toBeTruthy();
+
+      // The toolbar and custom shortcut still open Gamma's independent node.
+      fireEvent.click(screen.getByText('remote-desktop-close'));
+      await waitFor(() => expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull());
+      fireEvent.click(screen.getByTestId('server-icon-srv-off'));
+      await screen.findByTestId('pane-composer-deck_gamma_brain');
+      const gammaButton = view.container.querySelector('.desktop-view-toggle .daemon-remote-desktop-btn');
+      expect(gammaButton?.getAttribute('title')).toBe('remote_desktop.daemon_control_linked');
+      fireEvent.click(gammaButton!);
+      expect((await screen.findByTestId('remote-desktop-workspace')).getAttribute('data-active-tab')).toBe('node-off-linked');
+      fireEvent.click(screen.getByText('remote-desktop-close'));
+      await waitFor(() => expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull());
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, bubbles: true, cancelable: true }));
+      expect((await screen.findByTestId('remote-desktop-workspace')).getAttribute('data-active-tab')).toBe('node-off-linked');
+      fireEvent.click(screen.getByText('remote-desktop-close'));
+      await waitFor(() => expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull());
+
+      // Stale daemon capabilities and a now-offline machine cannot launch either target.
+      gammaNodeOnline = false;
+      await act(async () => {
+        wsInstances.at(-1)?.emitDaemonCapabilities([REMOTE_DESKTOP_CAPABILITY]);
+        await reloadMachines();
+      });
+      expect(view.container.querySelector('.desktop-view-toggle .daemon-remote-desktop-btn')).toBeNull();
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', code: 'KeyR', altKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => {
+        const errToast = view.container.querySelector('.toast.toast-error');
+        expect(errToast).toBeTruthy();
+        expect(errToast?.textContent).toContain('remote_desktop.citation_offline');
+      });
+      expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull();
+    } finally {
+      __resetMachinesForTests();
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+      if (origFsEl) Object.defineProperty(document, 'fullscreenElement', origFsEl);
+      else delete (document as { fullscreenElement?: Element | null }).fullscreenElement;
+      if (origExitFs) Object.defineProperty(document, 'exitFullscreen', origExitFs);
+      else delete (document as { exitFullscreen?: unknown }).exitFullscreen;
+    }
+  }, 25000);
+
+  it('toggles the same Remote Desktop Wall view when current server target resides only on the Wall', async () => {
+    const { __resetMachinesForTests } = await import('../src/hooks/useMachines.js');
+    const { REMOTE_DESKTOP_CAPABILITY } = await import('@shared/remote-desktop.js');
+    __resetMachinesForTests();
+
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux x86_64' });
+
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') {
+          return {
+            servers: [{ id: 'srv-1', name: 'Alpha', status: 'online', lastHeartbeatAt: Date.now() }],
+          };
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return {
+            sessions: [
+              { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/alpha', state: 'idle' },
+            ],
+          };
+        }
+        if (path === '/api/machines') return { machines: [] };
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+      const { App } = await importApp();
+      render(<App />);
+      const mainInput = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(mainInput));
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        wsInstances[0]!.emitDaemonCapabilities([REMOTE_DESKTOP_CAPABILITY]);
+        wsInstances[0]!.emit({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', agentType: 'codex-sdk', runtimeType: 'transport', state: 'idle' },
+          ],
+        });
+      });
+
+      // Open Wall and bind srv-1 as hosted only inside Wall (not Workspace)
+      fireEvent.click(await screen.findByText('controlled_nodes.title'));
+      fireEvent.click(await screen.findByText('controlled-nodes-wall'));
+      expect(await screen.findByTestId('remote-desktop-wall')).toBeTruthy();
+      fireEvent.click(screen.getByText('remote-desktop-wall-bind-srv1'));
+
+      // Minimize Wall first with Ctrl+0
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '0', code: 'Digit0', ctrlKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByText('remote-desktop-wall-minimized:true')).toBeTruthy());
+
+      // Press 1 of Ctrl+Shift+D restores the Wall (and does not open Workspace)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByText('remote-desktop-wall-minimized:false')).toBeTruthy());
+      expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull();
+
+      // Press 2 of Ctrl+Shift+D minimizes the same Wall view
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByText('remote-desktop-wall-minimized:true')).toBeTruthy());
+      expect(screen.queryByTestId('remote-desktop-workspace')).toBeNull();
+    } finally {
+      __resetMachinesForTests();
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
   }, 25000);
 
   it('blocks tab-switching shortcuts when terminal subwindow header chrome has focus, while preserving chat subwindow navigation', async () => {
@@ -10691,8 +12268,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'));
       expect(document.activeElement).toBe(fbCheckbox);
 
-      // 3) Quick sub-session Ctrl+2 and pair split Ctrl+Shift+1 work while FloatingPanel is open
-      const quickSub2 = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      // 3) Quick sub-session Alt+2 and pair split Ctrl+Shift+1 work while FloatingPanel is open
+      const quickSub2 = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', altKey: true, bubbles: true, cancelable: true });
       fbButton.focus();
       fbButton.dispatchEvent(quickSub2);
       expect(quickSub2.defaultPrevented).toBe(true);
@@ -11142,6 +12719,83 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
     expect(pane.getAttribute('data-is-active')).toBe('true');
   }, 15000);
+
+  it('localizes desktop enterprise console button label & title and mobile button title via App shell', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    enterpriseMockState.enabled = true;
+    enterpriseMockState.EnterpriseConsole = (() => <div data-testid="enterprise-console-root">Console</div>) as any;
+    enterpriseMockState.canAccessPanel = vi.fn(() => true);
+    auditI18nKeys['enterprise.navLabel'] = '企业';
+    auditI18nKeys['enterprise.title'] = '企业控制台';
+
+    const { App } = await importApp();
+    const desktopView = render(<App />);
+
+    const desktopBtn = await screen.findByTestId('desktop-enterprise-console-btn');
+    expect(desktopBtn.textContent).toBe('企业');
+    expect(desktopBtn.getAttribute('title')).toBe('企业控制台');
+    desktopView.unmount();
+    cleanup();
+
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      render(<App />);
+      const mobileBtn = await screen.findByTestId('mobile-enterprise-console-btn');
+      expect(mobileBtn.textContent).toBe('ENT');
+      expect(mobileBtn.getAttribute('title')).toBe('企业控制台');
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  });
+
+  it('falls back through navLabel -> title -> panelLabel -> Enterprise in App shell when translations vary', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    enterpriseMockState.enabled = true;
+    enterpriseMockState.EnterpriseConsole = (() => <div>Console</div>) as any;
+    enterpriseMockState.canAccessPanel = vi.fn(() => true);
+
+    // 1. Older plugin without navLabel: falls back to enterprise.title
+    auditI18nKeys['enterprise.title'] = '企业控制台';
+    const { App } = await importApp();
+    const view1 = render(<App />);
+
+    const desktopBtn = await screen.findByTestId('desktop-enterprise-console-btn');
+    expect(desktopBtn.textContent).toBe('企业控制台');
+    expect(desktopBtn.getAttribute('title')).toBe('企业控制台');
+    view1.unmount();
+    cleanup();
+
+    // 2. Custom panelLabelKey translation
+    delete auditI18nKeys['enterprise.title'];
+    auditI18nKeys['custom.enterprise.nav'] = '组织中心';
+    enterpriseMockState.panelLabelKey = 'custom.enterprise.nav';
+    const view2 = render(<App />);
+
+    const desktopBtnCustom = await screen.findByTestId('desktop-enterprise-console-btn');
+    expect(desktopBtnCustom.textContent).toBe('组织中心');
+    expect(desktopBtnCustom.getAttribute('title')).toBe('组织中心');
+    view2.unmount();
+    cleanup();
+
+    // 3. Mobile sidebar respects fallback title
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      render(<App />);
+      const mobileBtn = await screen.findByTestId('mobile-enterprise-console-btn');
+      expect(mobileBtn.textContent).toBe('ENT');
+      expect(mobileBtn.getAttribute('title')).toBe('组织中心');
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  });
 
   it('routes task context cleanly across a server switch from Task Mode Open session without attaching to the old server pane', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
@@ -12593,6 +14247,75 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
+  it('uses only unfolded servers for both mobile swipe previews and the actual switch', async () => {
+    syncedPrefs.enabled = true;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      const foldKey = 'rcc_sync_user-1:server_folded';
+      localStorage.setItem(foldKey, JSON.stringify({ v: ['srv-1'], t: 100 }));
+      discoverSharedEntriesMock.mockResolvedValue([{
+        id: 'share-swipe-folded',
+        serverId: 'srv-shared-swipe',
+        serverName: 'Shared Swipe Host',
+        role: 'participant',
+        status: 'active',
+        targetLabel: 'Shared Swipe Host',
+        target: { kind: 'server', serverId: 'srv-shared-swipe' },
+      }]);
+      const { App } = await importApp();
+      const view = render(<App />);
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+      await waitFor(() => expect(view.container.querySelector('.mobile-server-menu [data-server-id="srv-shared-swipe"]')).toBeTruthy());
+      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+
+      const touch = (type: string, y: number) => {
+        const point = { identifier: 1, clientX: 120, clientY: y };
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperties(event, {
+          touches: { value: type === 'touchend' ? [] : [point] },
+          changedTouches: { value: [point] },
+        });
+        view.container.querySelector('.main')!.dispatchEvent(event);
+      };
+      const swipe = async (expectPreview: boolean) => {
+        await act(async () => {
+          touch('touchstart', 160);
+          vi.advanceTimersByTime(400);
+          touch('touchmove', 246);
+        });
+        const preview = screen.queryByTestId('mobile-swipe-hud-dir-target-down');
+        if (expectPreview) {
+          expect(preview?.textContent).toBe('Server Two');
+          expect(screen.getByTestId('mobile-swipe-hud-dir-target-up').textContent).toBe('Shared Swipe Host');
+        } else {
+          expect(preview?.getAttribute('data-available')).toBe('false');
+        }
+        await act(async () => { touch('touchend', 246); });
+      };
+
+      await swipe(true);
+      await screen.findByTestId('session-pane-deck_delta_brain');
+      expect(localStorage.getItem('rcc_server')).toBe('srv-2');
+      expect(openSharedEntryMock).not.toHaveBeenCalled();
+
+      const onlyCurrentUnfolded = JSON.stringify({ v: ['srv-1', 'srv-shared-swipe'], t: 200 });
+      localStorage.setItem(foldKey, onlyCurrentUnfolded);
+      act(() => { window.dispatchEvent(new StorageEvent('storage', { key: foldKey, newValue: onlyCurrentUnfolded })); });
+      await swipe(false);
+      expect(localStorage.getItem('rcc_server')).toBe('srv-2');
+      expect(openSharedEntryMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  }, 15000);
+
   it('shows multi-level 4-direction MobileSwipeHud on 1-finger long-press, switches multi-step by distance, and ignores bottom drag/scroll surfaces', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const mkTouchEvent = (
@@ -13220,6 +14943,127 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(previewFb.getAttribute('data-can-share')).toBe('false');
   }, 20_000);
 
+  it('audit: retains group policy for group machine with overlapping viewer share and maintains direct participant policy after refresh', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    history.replaceState(null, '', '/#/srv-group');
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'My Server', status: 'online', lastHeartbeatAt: Date.now(), isOwner: true, blockMyPrivateDevices: false },
+            { id: 'srv-group', name: 'Group Server', status: 'online', lastHeartbeatAt: Date.now(), isOwner: false, blockMyPrivateDevices: true },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-group/sessions') {
+        return {
+          sessions: [{
+            name: 'deck_group_main',
+            project: 'group-proj',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            state: 'idle',
+            label: 'Group Main',
+          }],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') return { sessions: [] };
+      if (path === '/api/server/srv-direct/sessions') {
+        return {
+          sessions: [{
+            name: 'deck_direct_main',
+            project: 'direct-proj',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            state: 'idle',
+            label: 'Direct Main',
+          }],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    let directBlockPolicy = false;
+    discoverSharedEntriesMock.mockImplementation(async () => [
+      {
+        id: 'share-viewer-tab',
+        serverId: 'srv-group',
+        serverName: 'Group Server',
+        role: 'viewer',
+        status: 'active',
+        targetLabel: 'Group Viewer Tab',
+        target: { kind: 'main', serverId: 'srv-group', sessionName: 'deck_group_viewer' },
+      },
+      {
+        id: 'share-direct-part',
+        serverId: 'srv-direct',
+        serverName: 'Direct Server',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: directBlockPolicy,
+        targetLabel: 'Direct Server',
+        target: { kind: 'server', serverId: 'srv-direct' },
+      },
+    ]);
+
+    openSharedEntryMock.mockImplementation(async (target: any) => ({
+      server: { id: target.serverId, name: 'Direct Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-direct-part'],
+        primaryShareId: 'share-direct-part',
+        authorizedAt: Date.now(),
+      },
+      sessions: [{
+        sessionName: 'deck_direct_main',
+        title: 'Direct Main',
+        state: 'idle',
+        agentType: 'codex-sdk',
+      }],
+      subSessions: [],
+    }));
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await screen.findByTestId('session-pane-deck_group_main');
+
+    // 1. Group server has policy toggle despite overlapping viewer tab, and it is checked
+    const groupToggle = await screen.findByTestId('shared-private-policy-srv-group');
+    expect(groupToggle).toBeDefined();
+    const groupCheckbox = groupToggle.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(groupCheckbox.checked).toBe(true);
+
+    // 2. Open direct whole-server share
+    const directShareItem = await screen.findByTestId('server-icon-srv-direct');
+    fireEvent.click(directShareItem);
+    await screen.findByTestId('session-pane-deck_direct_main');
+
+    // Direct participant toggle is displayed, and initially unchecked
+    const directToggle = await screen.findByTestId('shared-private-policy-srv-direct');
+    expect(directToggle).toBeDefined();
+    const directCheckbox = directToggle.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(directCheckbox.checked).toBe(false);
+
+    // 3. Refresh shared entries where directBlockPolicy is updated to true
+    directBlockPolicy = true;
+    const refreshBtn = document.querySelector('.shared-entries-refresh') as HTMLButtonElement;
+    expect(refreshBtn).not.toBeNull();
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      const updatedToggle = screen.getByTestId('shared-private-policy-srv-direct');
+      const updatedCheckbox = updatedToggle.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      expect(updatedCheckbox.checked).toBe(true);
+    });
+  }, 20_000);
+
   it('keeps tab-share viewer file-preview scoped, readOnly, and without Share', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-tab-view');
@@ -13636,10 +15480,10 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'), { timeout: 5000 });
       await waitFor(() => expect(autoRegisterChatScrollState.mainCalls).toContain('deck_alpha_brain'), { timeout: 5000 });
 
-      // 2) Shortcut sub-session open/focus (Ctrl+1) -> sub-scroll-1 scrolls to bottom even with delayed (>100ms) registration; Ctrl+0 closes all and scrolls main back to bottom
+      // 2) Shortcut sub-session open/focus (Alt+1) -> sub-scroll-1 scrolls to bottom even with delayed (>100ms) registration; Ctrl+0 closes all and scrolls main back to bottom
       autoRegisterChatScrollState.subCalls = [];
       autoRegisterChatScrollState.staleSubOnce.add('sub-scroll-1');
-      alphaInput.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      alphaInput.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true, cancelable: true }));
       const sub1Input = await screen.findByTestId('sub-window-controls-input-sub-scroll-1', undefined, { timeout: 5000 });
       await waitFor(() => expect(autoRegisterChatScrollState.subCalls).toContain('sub-scroll-1'), { timeout: 5000 });
 
@@ -13778,6 +15622,36 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => {
         expect(autoRegisterChatScrollState.mainCalls).toContain('deck_srv3_brain');
         expect(autoRegisterChatScrollState.subCalls).toContain('sub-srv3-1');
+        expect(autoRegisterChatScrollState.mainCallDetails).toEqual(
+          expect.arrayContaining([
+            { target: 'deck_srv3_brain', passive: false },
+            { target: 'deck_srv3_brain', passive: true },
+          ]),
+        );
+        expect(autoRegisterChatScrollState.subCallDetails).toEqual(
+          expect.arrayContaining([
+            { target: 'sub-srv3-1', passive: false },
+            { target: 'sub-srv3-1', passive: true },
+          ]),
+        );
+      }, { timeout: 5000 });
+
+      // Complete A -> B -> C -> A cycle back to srv-1 via Alt+k (wrapping around).
+      autoRegisterChatScrollState.mainCalls = [];
+      autoRegisterChatScrollState.subCalls = [];
+      autoRegisterChatScrollState.mainCallDetails = [];
+      autoRegisterChatScrollState.subCallDetails = [];
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
+      const srv1ReturnPane = await screen.findByTestId('session-pane-deck_srv1_brain', undefined, { timeout: 5000 });
+      expect(srv1ReturnPane.getAttribute('data-is-active')).toBe('true');
+      await waitFor(() => {
+        expect(autoRegisterChatScrollState.mainCalls).toContain('deck_srv1_brain');
+        expect(autoRegisterChatScrollState.mainCallDetails).toEqual(
+          expect.arrayContaining([
+            { target: 'deck_srv1_brain', passive: false },
+            { target: 'deck_srv1_brain', passive: true },
+          ]),
+        );
       }, { timeout: 5000 });
     } finally {
       Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
@@ -13843,4 +15717,4207 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     });
     expect(screen.getByTestId('server-icon-srv-1').getAttribute('data-status')).toBe('offline');
   });
+
+  it('P0-3: stops native background push before hanging key-revocation I/O, on change_server, and fences deferred getAuthKey after logout', async () => {
+    const pushMod = await import('../src/push-notifications.js');
+    vi.mocked(pushMod.initPushNotifications).mockClear();
+    vi.mocked(pushMod.stopAndroidBackgroundPushOnLogout).mockClear();
+
+    let resolvePushAuthKey!: (key: string | null) => void;
+    let resolveDeleteKey!: () => void;
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('https://server-a.example');
+    let authKeyCalls = 0;
+    getAuthKeyMock.mockImplementation(() => {
+      authKeyCalls += 1;
+      if (authKeyCalls === 1) {
+        return Promise.resolve('initial-key-a');
+      }
+      return new Promise<string | null>((r) => {
+        resolvePushAuthKey = r;
+      });
+    });
+    getAuthKeyIdMock.mockResolvedValue('hanging-key-id');
+    apiFetchMock.mockImplementation(async (path: string, init?: { method?: string }) => {
+      if (path === '/api/auth/user/me') return { id: 'user-race' };
+      if (path === '/api/server') return { servers: [] };
+      if (path === '/api/auth/user/me/keys/hanging-key-id' && init?.method === 'DELETE') {
+        return new Promise<Record<string, unknown>>((r) => {
+          resolveDeleteKey = () => r({ ok: true });
+        });
+      }
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await waitFor(() => expect(authKeyCalls).toBeGreaterThanOrEqual(2));
+    fireEvent.click(await screen.findByText('Log Out'));
+
+    // stopAndroidBackgroundPushOnLogout runs BEFORE hanging DELETE key request settles
+    await waitFor(() => expect(pushMod.stopAndroidBackgroundPushOnLogout).toHaveBeenCalled());
+    // Resolve deferred getAuthKey after logout started -> initPushNotifications must NOT run with stale key
+    resolvePushAuthKey('stale-key-a');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pushMod.initPushNotifications).not.toHaveBeenCalled();
+
+    // Unblock hanging DELETE so logout finishes cleanly
+    await waitFor(() => expect(resolveDeleteKey).toBeTypeOf('function'));
+    resolveDeleteKey();
+    expect(await screen.findByRole('button', { name: 'login-page' })).toBeTruthy();
+
+    // Also verify clearAuthState via expired auth stops native background push
+    vi.mocked(pushMod.stopAndroidBackgroundPushOnLogout).mockClear();
+    authExpiredState.handler?.('token expired');
+    await waitFor(() => expect(pushMod.stopAndroidBackgroundPushOnLogout).toHaveBeenCalled());
+  });
+
+  it('App merged shared server: preserves sibling tabs across narrow session_list and cancels slow switch B on quick re-click of A', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const entryA = {
+      id: 'share-m-a',
+      serverId: 'srv-shared',
+      serverName: 'Partner Cloud',
+      role: 'participant',
+      status: 'active',
+      targetLabel: 'Proj A',
+      target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_proj_a_brain' },
+      sessionState: 'running',
+      agentType: 'claude-code',
+    } as const;
+    const entryB = {
+      id: 'share-m-b',
+      serverId: 'srv-shared',
+      serverName: 'Partner Cloud',
+      role: 'viewer',
+      status: 'active',
+      targetLabel: 'Proj B',
+      target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_proj_b_brain' },
+      sessionState: 'idle',
+      agentType: 'codex-sdk',
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([entryA, entryB]);
+
+    let resolveSlowB!: (value: unknown) => void;
+    let slowSignal: AbortSignal | undefined;
+    openSharedEntryOptionsMock.mockImplementation((_target: unknown, opts?: { signal?: AbortSignal }) => {
+      slowSignal = opts?.signal;
+    });
+    openSharedEntryMock.mockImplementation((target: { sessionName?: string }) => {
+      if (target.sessionName === 'deck_proj_b_brain') {
+        return new Promise((resolve) => { resolveSlowB = resolve; });
+      }
+      return Promise.resolve({
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: entryA.target,
+        coverage: {
+          effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [entryA.id], primaryShareId: entryA.id, authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_proj_a_brain', title: 'Proj A', state: 'running', agentType: 'claude-code', activeDispatchId: 'd-a' },
+        ],
+        subSessions: [],
+      });
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    // Open shared server via unified server icon
+    fireEvent.click(await screen.findByTestId('server-icon-srv-shared'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_proj_a_brain?shared=share-m-a'));
+
+    // Both sibling tabs exist despite open returning only A
+    expect(screen.getByText('tabs-select-deck_proj_a_brain')).toBeTruthy();
+    expect(screen.getByText('tabs-select-deck_proj_b_brain')).toBeTruthy();
+
+    // Narrow WS session_list returning only A must NOT drop sibling B
+    const sharedWs = wsInstances[wsInstances.length - 1]!;
+    await act(async () => {
+      sharedWs.emit({
+        type: 'session_list',
+        sessions: [{ name: 'deck_proj_a_brain', project: 'proj_a', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'Proj A' }],
+      });
+    });
+    expect(screen.getByText('tabs-select-deck_proj_b_brain')).toBeTruthy();
+
+    // Click sibling B (slow async open), then immediately re-click already-open A
+    fireEvent.click(screen.getByText('tabs-select-deck_proj_b_brain'));
+    expect(slowSignal?.aborted).toBe(false);
+    fireEvent.click(screen.getByText('tabs-select-deck_proj_a_brain'));
+    expect(slowSignal?.aborted).toBe(true);
+
+    // Late resolution of B must be ignored as superseded; A remains active
+    await act(async () => {
+      resolveSlowB({
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: entryB.target,
+        coverage: {
+          effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [entryB.id], primaryShareId: entryB.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_proj_b_brain', title: 'Proj B', state: 'idle', agentType: 'codex-sdk' }],
+        subSessions: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(window.location.hash).toBe('#/srv-shared/deck_proj_a_brain?shared=share-m-a');
+    expect(screen.getByTestId('session-pane-deck_proj_a_brain').getAttribute('data-is-active')).toBe('true');
+  }, 20_000);
+
+  it('App merged shared server: renders parentless & nested subsessions in direct group and awaits open before maximize', async () => {
+    useSubSessionsState.enableReactiveHydrateShared = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const subOne = {
+      id: 'share-sub-orphan',
+      serverId: 'srv-shared',
+      serverName: 'Partner Cloud',
+      role: 'viewer',
+      status: 'active',
+      targetLabel: 'Orphan Worker',
+      target: { kind: 'subsession', serverId: 'srv-shared', subSessionId: 'sub_orphan_1' },
+      agentType: 'shell',
+    } as const;
+    const subNested = {
+      id: 'share-sub-nested',
+      serverId: 'srv-shared',
+      serverName: 'Partner Cloud',
+      role: 'participant',
+      status: 'active',
+      targetLabel: 'Nested Worker',
+      target: { kind: 'subsession', serverId: 'srv-shared', subSessionId: 'sub_nested_2' },
+      agentType: 'codex-sdk',
+      parentSessionName: 'deck_sub_missing_parent',
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([subOne, subNested]);
+
+    openSharedEntryMock.mockImplementation((target: { kind: string; subSessionId?: string }) => {
+      if (target.subSessionId === 'sub_orphan_1') {
+        return Promise.resolve({
+          server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+          target: subOne.target,
+          coverage: {
+            effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+            coveringShareIds: [subOne.id], primaryShareId: subOne.id, authorizedAt: Date.now(),
+          },
+          sessions: [],
+          subSessions: [{ subSessionId: 'sub_orphan_1', sessionName: 'deck_sub_sub_orphan_1', title: 'Orphan Worker', type: 'shell', parentSessionName: null }],
+        });
+      }
+      return Promise.resolve({
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: subNested.target,
+        coverage: {
+          effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [subNested.id], primaryShareId: subNested.id, authorizedAt: Date.now(),
+        },
+        sessions: [],
+        subSessions: [{ subSessionId: 'sub_nested_2', sessionName: 'deck_sub_sub_nested_2', title: 'Nested Worker', type: 'codex-sdk', parentSessionName: 'deck_sub_missing_parent' }],
+      });
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    fireEvent.click(await screen.findByTestId('server-icon-srv-shared'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared?shared=share-sub-nested'));
+
+    // Both parentless and nested deck_sub_* sub-sessions are visible in SessionTree direct group & SubSessionBar
+    expect(screen.getByTestId('session-tree-direct-shared')).toBeTruthy();
+    expect(screen.getByText('tree-direct-sub-sub_orphan_1')).toBeTruthy();
+    expect(screen.getByText('tree-direct-sub-sub_nested_2')).toBeTruthy();
+
+    // Switch to orphan first, then trigger maximize on sibling nested sub-session via SubSessionBar
+    fireEvent.click(screen.getByText('tree-direct-sub-sub_orphan_1'));
+    await waitFor(() => expect(screen.getByTestId('sub-session-window-sub_orphan_1')).toBeTruthy());
+
+    let resolveSiblingMax!: (value: unknown) => void;
+    openSharedEntryMock.mockImplementationOnce(() => new Promise((resolve) => { resolveSiblingMax = resolve; }));
+    fireEvent.click(screen.getByText('subbar-open-max-sub_nested_2'));
+    // Window must NOT mount/maximize before open authorization resolves
+    expect(screen.queryByTestId('sub-session-window-sub_nested_2')).toBeNull();
+
+    await act(async () => {
+      resolveSiblingMax({
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: subNested.target,
+        coverage: {
+          effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [subNested.id], primaryShareId: subNested.id, authorizedAt: Date.now(),
+        },
+        sessions: [],
+        subSessions: [{ subSessionId: 'sub_nested_2', sessionName: 'deck_sub_sub_nested_2', title: 'Nested Worker', type: 'codex-sdk', parentSessionName: 'deck_sub_missing_parent' }],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const nestedWin = await screen.findByTestId('sub-session-window-sub_nested_2');
+    expect(nestedWin.getAttribute('data-maximized')).toBe('true');
+    expect(nestedWin.getAttribute('data-share-role')).toBe('participant');
+  }, 20_000);
+
+  it('App merged shared server: recovers across 403 revoked A -> unavailable B -> valid C and exits safely when all revoked', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const entryA = {
+      id: 'share-rec-a', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Rec A', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_rec_a_brain' },
+    } as const;
+    const entryB = {
+      id: 'share-rec-b', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Rec B', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_rec_b_brain' },
+    } as const;
+    const entryC = {
+      id: 'share-rec-c', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'viewer', status: 'active',
+      targetLabel: 'Rec C', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_rec_c_brain' },
+    } as const;
+
+    const { ApiError } = await import('../src/api.js');
+    discoverSharedEntriesMock.mockResolvedValue([entryA, entryB, entryC]);
+    openSharedEntryMock.mockImplementation(async (target: { sessionName?: string }) => {
+      if (target.sessionName === 'deck_rec_b_brain') {
+        throw new ApiError(403, JSON.stringify({ error: 'forbidden', reason: 'share-target-unavailable' }));
+      }
+      const idMap: Record<string, { id: string; role: 'participant' | 'viewer'; label: string }> = {
+        deck_rec_a_brain: { id: 'share-rec-a', role: 'participant', label: 'Rec A' },
+        deck_rec_c_brain: { id: 'share-rec-c', role: 'viewer', label: 'Rec C' },
+      };
+      const meta = idMap[target.sessionName ?? 'deck_rec_a_brain']!;
+      return {
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: { kind: 'main', serverId: 'srv-shared', sessionName: target.sessionName },
+        coverage: {
+          effectiveRole: meta.role, historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [meta.id], primaryShareId: meta.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: target.sessionName, title: meta.label, state: 'idle', agentType: 'codex-sdk' }],
+        subSessions: [],
+      };
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    fireEvent.click(await screen.findByTestId('server-icon-srv-shared'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_rec_a_brain?shared=share-rec-a'));
+
+    // Now revoke A on the server; B is still listed but returns 403 target-unavailable; C is valid
+    discoverSharedEntriesMock.mockResolvedValue([entryB, entryC]);
+    fireEvent.click(screen.getByTitle('share.sharedWithMe.refresh'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_rec_c_brain?shared=share-rec-c'));
+    expect(screen.queryByText('tabs-select-deck_rec_a_brain')).toBeNull();
+    expect(screen.queryByText('tabs-select-deck_rec_b_brain')).toBeNull();
+    expect(screen.getByText('tabs-select-deck_rec_c_brain')).toBeTruthy();
+
+    // Now revoke C too (0 grants left on srv-shared) -> safely exits shared server back to return server
+    discoverSharedEntriesMock.mockResolvedValue([]);
+    fireEvent.click(screen.getByTitle('share.sharedWithMe.refresh'));
+    await waitFor(() => expect(window.location.hash).not.toContain('srv-shared'));
+    await waitFor(() => expect(wsInstances.at(-1)?.options?.shareTarget ?? null).toBeNull());
+  }, 20_000);
+
+  it('App merged shared server: keeps authoritative participant coverage on overlapping server+main and locks parent SessionPane on subsession open', async () => {
+    useSubSessionsState.enableReactiveHydrateShared = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const mainViewer = {
+      id: 'share-main-v', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'viewer', status: 'active',
+      targetLabel: 'Main V', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_role_brain' },
+    } as const;
+    const subParticipant = {
+      id: 'share-sub-p', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Sub P', target: { kind: 'subsession', serverId: 'srv-shared', subSessionId: 'sub_role_1' },
+      agentType: 'codex-sdk', parentSessionName: 'deck_role_brain',
+    } as const;
+    const mainOverlap = {
+      id: 'share-overlap-v', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'viewer', status: 'active',
+      targetLabel: 'Overlap V', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_overlap_brain' },
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([mainViewer, subParticipant, mainOverlap]);
+
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; sessionName?: string; subSessionId?: string }) => {
+      if (target.kind === 'main' && target.sessionName === 'deck_overlap_brain') {
+        // Overlapping whole-server participant + narrow main viewer: open returns authoritative participant
+        return {
+          server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+          target: mainOverlap.target,
+          coverage: {
+            effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+            coveringShareIds: [mainOverlap.id], primaryShareId: mainOverlap.id, authorizedAt: Date.now(),
+          },
+          sessions: [{ sessionName: 'deck_overlap_brain', title: 'Overlap V', state: 'running', agentType: 'claude-code' }],
+          subSessions: [],
+        };
+      }
+      if (target.kind === 'main') {
+        return {
+          server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+          target: mainViewer.target,
+          coverage: {
+            effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+            coveringShareIds: [mainViewer.id], primaryShareId: mainViewer.id, authorizedAt: Date.now(),
+          },
+          sessions: [{ sessionName: 'deck_role_brain', title: 'Main V', state: 'running', agentType: 'claude-code' }],
+          subSessions: [],
+        };
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: subParticipant.target,
+        coverage: {
+          effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [subParticipant.id], primaryShareId: subParticipant.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_role_brain', title: 'Main V', state: 'running', agentType: 'claude-code' }],
+        subSessions: [{ subSessionId: 'sub_role_1', sessionName: 'deck_sub_sub_role_1', title: 'Sub P', type: 'codex-sdk', parentSessionName: 'deck_role_brain' }],
+      };
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    // Open mainOverlap where narrow discovery says viewer but server coverage returns participant
+    fireEvent.click((await screen.findAllByText('Overlap V'))[0]!.closest('button')!);
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_overlap_brain?shared=share-overlap-v'));
+    // Must preserve authoritative 'participant' on SessionPane (never downgraded to mainOverlap's 'viewer')
+    expect(screen.getByTestId('session-pane-deck_overlap_brain').getAttribute('data-share-role')).toBe('participant');
+
+    // Switch to mainViewer (viewer), then open child subsession participant grant: sub-window is participant, parent SessionPane MUST lock to viewer!
+    fireEvent.click(screen.getByText('tabs-select-deck_role_brain'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_role_brain?shared=share-main-v'));
+    expect(screen.getByTestId('session-pane-deck_role_brain').getAttribute('data-share-role')).toBe('viewer');
+
+    fireEvent.click(screen.getByText('tree-select-sub-sub_role_1'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_role_brain?shared=share-sub-p'));
+    const subWin = await screen.findByTestId('sub-session-window-sub_role_1');
+    expect(subWin.getAttribute('data-share-role')).toBe('participant');
+    expect(screen.getByTestId('session-pane-deck_role_brain').getAttribute('data-share-role')).toBe('viewer');
+  }, 20_000);
+
+  it('keeps cached tabs on early REST [] until authoritative WS session_list, and rejects late REST rollback after WS [A,C] and rapid A->B->A switch', async () => {
+    writeCachedServerSessions('srv-1', [
+      {
+        name: 'deck_a_brain',
+        project: 'a',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        runtimeType: 'transport',
+        modelDisplay: 'claude-opus-4-6',
+        activeModel: 'claude-opus-4-6',
+        quotaLabel: '5h 10% · 7d 20%',
+      },
+      {
+        name: 'deck_b_brain',
+        project: 'b',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        runtimeType: 'transport',
+        modelDisplay: 'claude-sonnet-4-6',
+        activeModel: 'claude-sonnet-4-6',
+      },
+    ]);
+    writeCachedServerSessions('srv-2', [
+      {
+        name: 'deck_srv2_brain',
+        project: 'srv2',
+        role: 'brain',
+        agentType: 'codex-sdk',
+        state: 'idle',
+        runtimeType: 'transport',
+        modelDisplay: 'gpt-5.5',
+        activeModel: 'gpt-5.5',
+      },
+    ]);
+
+    const srv1RestResolvers: Array<(data: { sessions: unknown[] }) => void> = [];
+    let resolveSrv2Rest!: (data: { sessions: unknown[] }) => void;
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+            { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now() },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return new Promise((resolve) => {
+          srv1RestResolvers.push(resolve as (data: { sessions: unknown[] }) => void);
+        });
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return new Promise((resolve) => {
+          resolveSrv2Rest = resolve as (data: { sessions: unknown[] }) => void;
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem(serverSessionStorageKey('srv-1'), 'deck_a_brain');
+
+    const { App } = await importApp();
+    render(<App />);
+
+    // Frame 1 from cache before REST or WS settles: both A and B tabs + modelDisplay must appear immediately
+    const initialTabs = await screen.findByTestId('app-shell-session-tabs');
+    expect(within(initialTabs).getByText('tabs-select-deck_a_brain')).toBeTruthy();
+    expect(within(initialTabs).getByText('tabs-select-deck_b_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_a_brain').getAttribute('data-model-display')).toBe('claude-opus-4-6');
+
+    await waitFor(() => expect(srv1RestResolvers.length).toBeGreaterThanOrEqual(1));
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+
+    // 1. Pre-authoritative REST [] must NOT clear cached [A, B]
+    await act(async () => {
+      srv1RestResolvers[0]!({ sessions: [] });
+    });
+    expect(within(screen.getByTestId('app-shell-session-tabs')).getByText('tabs-select-deck_a_brain')).toBeTruthy();
+    expect(within(screen.getByTestId('app-shell-session-tabs')).getByText('tabs-select-deck_b_brain')).toBeTruthy();
+
+    // 2. Rapid A -> B -> A switch while B and new A REST calls remain pending
+    const srv2Icon = await screen.findByTestId('server-icon-srv-2');
+    fireEvent.click(srv2Icon);
+    expect(within(screen.getByTestId('app-shell-session-tabs')).getByText('tabs-select-deck_srv2_brain')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('server-icon-srv-1'));
+    expect(within(screen.getByTestId('app-shell-session-tabs')).getByText('tabs-select-deck_a_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_a_brain').getAttribute('data-model-display')).toBe('claude-opus-4-6');
+
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(3));
+    await waitFor(() => expect(srv1RestResolvers.length).toBeGreaterThanOrEqual(2));
+    const srv1WsAfterReturn = wsInstances[wsInstances.length - 1]!;
+
+    // 3. Authoritative WS [A, C] arrives BEFORE late REST [A, B]
+    await act(async () => {
+      srv1WsAfterReturn.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'a', role: 'brain', agentType: 'claude-code-sdk', state: 'running', runtimeType: 'transport', modelDisplay: 'claude-opus-4-6', activeModel: 'claude-opus-4-6' },
+          { name: 'deck_c_brain', project: 'c', role: 'brain', agentType: 'claude-code-sdk', state: 'idle', runtimeType: 'transport', modelDisplay: 'claude-haiku-4-5', activeModel: 'claude-haiku-4-5' },
+        ],
+      });
+    });
+
+    const tabsAfterWs = screen.getByTestId('app-shell-session-tabs');
+    expect(within(tabsAfterWs).getByText('tabs-select-deck_a_brain')).toBeTruthy();
+    expect(within(tabsAfterWs).getByText('tabs-select-deck_c_brain')).toBeTruthy();
+    expect(within(tabsAfterWs).queryByText('tabs-select-deck_b_brain')).toBeNull();
+    expect(readCachedServerSessions('srv-1').map((s) => s.name)).toEqual(['deck_a_brain', 'deck_c_brain']);
+
+    // User switches to C on srv-1
+    fireEvent.click(within(tabsAfterWs).getByText('tabs-select-deck_c_brain'));
+    expect(screen.getByTestId('session-pane-deck_c_brain').getAttribute('data-is-active')).toBe('true');
+
+    // Late srv-2 REST and late srv-1 REST [A, B] arrive AFTER authoritative WS [A, C] — must NOT resurrect B, drop C, leak srv-2, or steal active tab
+    await act(async () => {
+      resolveSrv2Rest?.({
+        sessions: [
+          { name: 'deck_srv2_brain', project_name: 'srv2', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+        ],
+      });
+      srv1RestResolvers[1]!({
+        sessions: [
+          { name: 'deck_a_brain', project_name: 'a', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          { name: 'deck_b_brain', project_name: 'b', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+        ],
+      });
+    });
+
+    const finalTabs = screen.getByTestId('app-shell-session-tabs');
+    expect(within(finalTabs).getByText('tabs-select-deck_a_brain')).toBeTruthy();
+    expect(within(finalTabs).getByText('tabs-select-deck_c_brain')).toBeTruthy();
+    expect(within(finalTabs).queryByText('tabs-select-deck_b_brain')).toBeNull();
+    expect(within(finalTabs).queryByText('tabs-select-deck_srv2_brain')).toBeNull();
+    expect(screen.getByTestId('session-pane-deck_c_brain').getAttribute('data-is-active')).toBe('true');
+  }, 20_000);
+
+  it('App merged shared server: distinguishes same-grant child subsession switches (B/X -> B/Y) and normal->maximize layouts', async () => {
+    useSubSessionsState.enableReactiveHydrateShared = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const entryA = {
+      id: 'share-main-a', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Main A', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_a_brain' },
+    } as const;
+    const entryB = {
+      id: 'share-main-b', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'viewer', status: 'active',
+      targetLabel: 'Main B', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_b_brain' },
+    } as const;
+    const subXParticipant = {
+      id: 'share-sub-x', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Worker X', target: { kind: 'subsession', serverId: 'srv-shared', subSessionId: 'sub_x' },
+      agentType: 'shell', parentSessionName: 'deck_b_brain',
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([entryA, entryB, subXParticipant]);
+
+    const openResolvers: Array<{ resolve: (val: unknown) => void }> = [];
+    const deferredSignals: Array<AbortSignal | undefined> = [];
+    const buildBOpen = () => ({
+      server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+      target: entryB.target,
+      coverage: {
+        effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+        coveringShareIds: [entryB.id], primaryShareId: entryB.id, authorizedAt: Date.now(),
+      },
+      sessions: [{ sessionName: 'deck_b_brain', title: 'Main B', state: 'running', agentType: 'claude-code' }],
+      subSessions: [
+        { subSessionId: 'sub_x', sessionName: 'deck_sub_sub_x', title: 'Worker X', type: 'shell', parentSessionName: 'deck_b_brain' },
+        { subSessionId: 'sub_y', sessionName: 'deck_sub_sub_y', title: 'Worker Y', type: 'codex-sdk', parentSessionName: 'deck_b_brain' },
+        { subSessionId: 'sub_z', sessionName: 'deck_sub_sub_z', title: 'Worker Z', type: 'codex-sdk', parentSessionName: 'deck_b_brain' },
+      ],
+    });
+    const buildSubXOpen = () => ({
+      server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+      target: subXParticipant.target,
+      coverage: {
+        effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+        coveringShareIds: [subXParticipant.id], primaryShareId: subXParticipant.id, authorizedAt: Date.now(),
+      },
+      sessions: [{ sessionName: 'deck_b_brain', title: 'Main B', state: 'running', agentType: 'claude-code' }],
+      subSessions: [
+        { subSessionId: 'sub_x', sessionName: 'deck_sub_sub_x', title: 'Worker X', type: 'shell', parentSessionName: 'deck_b_brain' },
+      ],
+    });
+    let phase: 'initial' | 'deferred' = 'initial';
+    openSharedEntryOptionsMock.mockImplementation((target: { kind?: string; sessionName?: string; subSessionId?: string }, opts?: { signal?: AbortSignal }) => {
+      if ((target.sessionName === 'deck_b_brain' || target.subSessionId === 'sub_x') && phase === 'deferred') {
+        deferredSignals.push(opts?.signal);
+      }
+    });
+    openSharedEntryMock.mockImplementation((target: { kind?: string; sessionName?: string; subSessionId?: string }) => {
+      if ((target.sessionName === 'deck_b_brain' || target.subSessionId === 'sub_x') && phase === 'deferred') {
+        return new Promise((resolve) => {
+          openResolvers.push({ resolve });
+        });
+      }
+      if (target.subSessionId === 'sub_x') {
+        return Promise.resolve(buildSubXOpen());
+      }
+      if (target.sessionName === 'deck_b_brain') {
+        return Promise.resolve(buildBOpen());
+      }
+      return Promise.resolve({
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: entryA.target,
+        coverage: {
+          effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [entryA.id], primaryShareId: entryA.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_a_brain', title: 'Main A', state: 'running', agentType: 'claude-code' }],
+        subSessions: [],
+      });
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    // Open B once to populate cached subSessions X and Y, then return to A
+    fireEvent.click(await screen.findByTestId('server-icon-srv-shared'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_a_brain?shared=share-main-a'));
+    fireEvent.click(screen.getByText('tabs-select-deck_b_brain'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_b_brain?shared=share-main-b'));
+    await waitFor(() => expect(screen.getByText('tree-select-sub-sub_x')).toBeTruthy());
+    fireEvent.click(screen.getByText('tabs-select-deck_a_brain'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_a_brain?shared=share-main-a'));
+
+    // From A click B/sub_y (same grant entryB), then before resolve click B/sub_z (same grant entryB)
+    phase = 'deferred';
+    fireEvent.click(screen.getByText('tree-select-sub-sub_y'));
+    fireEvent.click(screen.getByText('tree-select-sub-sub_z'));
+    expect(openResolvers).toHaveLength(2);
+    expect(deferredSignals[0]?.aborted).toBe(true);
+    expect(deferredSignals[1]?.aborted).toBe(false);
+
+    // Resolve Z first then stale Y: Z opens, Y does NOT open
+    await act(async () => {
+      openResolvers[1]!.resolve(buildBOpen());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(await screen.findByTestId('sub-session-window-sub_z')).toBeTruthy();
+    expect(screen.queryByTestId('sub-session-window-sub_y')).toBeNull();
+
+    await act(async () => {
+      openResolvers[0]!.resolve(buildBOpen());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('sub-session-window-sub_y')).toBeNull();
+
+    // Now on B (viewer), sub_x (participant grant) is in SubSessionBar: click tree-select-sub-sub_x (normal) -> click subbar-open-max-sub_x (maximized)
+    openResolvers.length = 0;
+    deferredSignals.length = 0;
+    fireEvent.click(screen.getByText('tree-select-sub-sub_x'));
+    fireEvent.click(screen.getByText('subbar-open-max-sub_x'));
+    expect(openResolvers).toHaveLength(2);
+    expect(deferredSignals[0]?.aborted).toBe(true);
+
+    await act(async () => {
+      openResolvers[1]!.resolve(buildSubXOpen());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const xWin = await screen.findByTestId('sub-session-window-sub_x');
+    expect(xWin.getAttribute('data-maximized')).toBe('true');
+  }, 20_000);
+
+  it('App merged shared server: hides revoked tab during slow B fallback and resets shared snapshot before delayed owned server hydrate', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const entryA = {
+      id: 'share-rev-a', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Rev A', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_rev_a_brain' },
+    } as const;
+    const entryB = {
+      id: 'share-rev-b', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'viewer', status: 'active',
+      targetLabel: 'Rev B', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_rev_b_brain' },
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([entryA, entryB]);
+
+    let slowFallbackResolve: ((v: unknown) => void) | null = null;
+    let slowFallbackSignal: AbortSignal | undefined;
+    openSharedEntryOptionsMock.mockImplementation((target: { sessionName?: string }, opts?: { signal?: AbortSignal }) => {
+      if (target.sessionName === 'deck_rev_b_brain') {
+        slowFallbackSignal = opts?.signal;
+      }
+    });
+    openSharedEntryMock.mockImplementation((target: { sessionName?: string }) => {
+      if (target.sessionName === 'deck_rev_b_brain') {
+        return new Promise((resolve) => { slowFallbackResolve = resolve; });
+      }
+      return Promise.resolve({
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: entryA.target,
+        coverage: {
+          effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [entryA.id], primaryShareId: entryA.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_rev_a_brain', title: 'Rev A', state: 'idle', agentType: 'claude-code' }],
+        subSessions: [],
+      });
+    });
+
+    let deferOwnedSessions = false;
+    let resolveOwnedSessions!: (v: unknown) => void;
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') {
+        if (deferOwnedSessions) {
+          return new Promise((resolve) => { resolveOwnedSessions = resolve; });
+        }
+        return sessionList();
+      }
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    // Enter owned srv-1 first so sharedReturnServer captures srv-1, then click srv-shared
+    await screen.findByText('tabs-select-deck_alpha_brain');
+    fireEvent.click(await screen.findByTestId('server-icon-srv-shared'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_rev_a_brain?shared=share-rev-a'));
+
+    // Revoke A while B fallback open stays pending
+    discoverSharedEntriesMock.mockResolvedValue([entryB]);
+    fireEvent.click(screen.getByTitle('share.sharedWithMe.refresh'));
+    await waitFor(() => expect(slowFallbackResolve).not.toBeNull());
+    // Revoked tab A must disappear immediately while B is still loading
+    expect(screen.queryByText('tabs-select-deck_rev_a_brain')).toBeNull();
+    expect(slowFallbackSignal?.aborted).toBe(false);
+
+    // Resolve slow fallback B
+    await act(async () => {
+      slowFallbackResolve!({
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: entryB.target,
+        coverage: {
+          effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [entryB.id], primaryShareId: entryB.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_rev_b_brain', title: 'Rev B', state: 'idle', agentType: 'codex-sdk' }],
+        subSessions: [],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_rev_b_brain?shared=share-rev-b'));
+
+    // Now revoke B too (0 grants left) while owned srv-1 REST sessions are delayed
+    deferOwnedSessions = true;
+    discoverSharedEntriesMock.mockResolvedValue([]);
+    fireEvent.click(screen.getByTitle('share.sharedWithMe.refresh'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-1'));
+    // Must NEVER keep stale deck_rev_b_brain snapshot on srv-1 while srv-1 sessions are still loading
+    expect(screen.queryByText('tabs-select-deck_rev_b_brain')).toBeNull();
+    expect(screen.queryByTestId('session-pane-deck_rev_b_brain')).toBeNull();
+    await waitFor(() => expect(wsInstances.at(-1)?.options?.shareTarget ?? null).toBeNull());
+
+    // Delayed owned server response resolves -> owned tab hydrates cleanly
+    await act(async () => {
+      resolveOwnedSessions(sessionList());
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('tabs-select-deck_alpha_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('App merged shared server: enforces authoritative viewer coverage over stale participant summary and applies matching share.role_changed', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const stalePartEntry = {
+      id: 'share-stale-p', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Stale Part', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_stale_brain' },
+    } as const;
+    const downgradableEntry = {
+      id: 'share-live-p', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Live Role', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_live_brain' },
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([stalePartEntry, downgradableEntry]);
+
+    openSharedEntryMock.mockImplementation(async (target: { sessionName?: string }) => {
+      if (target.sessionName === 'deck_live_brain') {
+        return {
+          server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+          target: downgradableEntry.target,
+          coverage: {
+            effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+            coveringShareIds: [downgradableEntry.id], primaryShareId: downgradableEntry.id, authorizedAt: Date.now(),
+          },
+          sessions: [{ sessionName: 'deck_live_brain', title: 'Live Role', state: 'running', agentType: 'claude-code' }],
+          subSessions: [],
+        };
+      }
+      // Discovery entry says participant (stale), but open returns authoritative viewer!
+      return {
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: stalePartEntry.target,
+        coverage: {
+          effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [stalePartEntry.id], primaryShareId: stalePartEntry.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_stale_brain', title: 'Stale Part', state: 'running', agentType: 'claude-code' }],
+        subSessions: [],
+      };
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    fireEvent.click(await screen.findByTestId('server-icon-srv-shared'));
+    fireEvent.click(await screen.findByText('tabs-select-deck_stale_brain'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_stale_brain?shared=share-stale-p'));
+    // Must stay read-only viewer despite stale discovery entry claiming participant
+    expect(screen.getByTestId('session-pane-deck_stale_brain').getAttribute('data-share-role')).toBe('viewer');
+
+    // Switch to downgradable participant tab
+    fireEvent.click(screen.getByText('tabs-select-deck_live_brain'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_live_brain?shared=share-live-p'));
+    expect(screen.getByTestId('session-pane-deck_live_brain').getAttribute('data-share-role')).toBe('participant');
+
+    // Mismatched share.role_changed target must be ignored
+    const liveWs = wsInstances[wsInstances.length - 1]!;
+    await act(async () => {
+      liveWs.emit({
+        type: 'share.role_changed',
+        reason: 'share-role-changed',
+        effectiveRole: 'viewer',
+        target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_stale_brain' },
+      });
+    });
+    expect(screen.getByTestId('session-pane-deck_live_brain').getAttribute('data-share-role')).toBe('participant');
+
+    // Matching share.role_changed downgrades live pane immediately to viewer
+    await act(async () => {
+      liveWs.emit({
+        type: 'share.role_changed',
+        reason: 'share-role-changed',
+        effectiveRole: 'viewer',
+        target: downgradableEntry.target,
+      });
+    });
+    expect(screen.getByTestId('session-pane-deck_live_brain').getAttribute('data-share-role')).toBe('viewer');
+  }, 20_000);
+
+  it('App merged shared server: opens recursively covered nested subsession M->X->Y read-only without direct grant while keeping out-of-scope subs blocked', async () => {
+    useSubSessionsState.enableReactiveHydrateShared = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const mainM = {
+      id: 'share-main-m', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'viewer', status: 'active',
+      targetLabel: 'Main M', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_m_brain' },
+    } as const;
+    const outEntry = {
+      id: 'share-main-other', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'viewer', status: 'active',
+      targetLabel: 'Other Main', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_other_brain' },
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([mainM, outEntry]);
+
+    openSharedEntryMock.mockImplementation(async (target: { sessionName?: string }) => {
+      if (target.sessionName === 'deck_other_brain') {
+        return {
+          server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+          target: outEntry.target,
+          coverage: {
+            effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+            coveringShareIds: [outEntry.id], primaryShareId: outEntry.id, authorizedAt: Date.now(),
+          },
+          sessions: [{ sessionName: 'deck_other_brain', title: 'Other Main', state: 'idle', agentType: 'claude-code' }],
+          subSessions: [
+            { subSessionId: 'sub_other', sessionName: 'deck_sub_sub_other', title: 'Other Sub', type: 'shell', parentSessionName: 'deck_other_brain' },
+          ],
+        };
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: mainM.target,
+        coverage: {
+          effectiveRole: 'viewer', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [mainM.id], primaryShareId: mainM.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_m_brain', title: 'Main M', state: 'running', agentType: 'claude-code' }],
+        subSessions: [
+          { subSessionId: 'sub_x', sessionName: 'deck_sub_sub_x', title: 'Child X', type: 'shell', parentSessionName: 'deck_m_brain' },
+          { subSessionId: 'sub_y', sessionName: 'deck_sub_sub_y', title: 'Nested Y', type: 'codex-sdk', parentSessionName: 'deck_sub_sub_x' },
+        ],
+      };
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    // Visit Other Main once to cache sub_other, then revoke outEntry so sub_other is out-of-scope
+    fireEvent.click(await screen.findByTestId('server-icon-srv-shared'));
+    fireEvent.click(await screen.findByText('tabs-select-deck_other_brain'));
+    await waitFor(() => expect(screen.getByText('tree-select-sub-sub_other')).toBeTruthy());
+
+    // Revoke outEntry on refresh and switch to Main M (returns X under M and nested Y under deck_sub_sub_x)
+    discoverSharedEntriesMock.mockResolvedValue([mainM]);
+    fireEvent.click(screen.getByTitle('share.sharedWithMe.refresh'));
+    await waitFor(() => expect(screen.queryByText('tabs-select-deck_other_brain')).toBeNull());
+    fireEvent.click(screen.getByText('tabs-select-deck_m_brain'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_m_brain?shared=share-main-m'));
+
+    // Nested Y has parent deck_sub_sub_x (not in visibleMainSessions), so it appears in direct-shared group AND SubSessionBar
+    expect(await screen.findByText('tree-direct-sub-sub_y')).toBeTruthy();
+    expect(screen.queryByText('tree-select-sub-sub_other')).toBeNull();
+
+    // Clicking nested Y opens SubSessionWindow locally without another /shares/open call and locks role to viewer
+    const openCountBeforeY = openSharedEntryMock.mock.calls.length;
+    fireEvent.click(screen.getByText('tree-direct-sub-sub_y'));
+    const yWin = await screen.findByTestId('sub-session-window-sub_y');
+    expect(yWin.getAttribute('data-share-role')).toBe('viewer');
+    expect(openSharedEntryMock).toHaveBeenCalledTimes(openCountBeforeY);
+
+    // Maximizing nested Y also works smoothly
+    fireEvent.click(screen.getByText('subbar-open-max-sub_y'));
+    await waitFor(() => expect(screen.getByTestId('sub-session-window-sub_y').getAttribute('data-maximized')).toBe('true'));
+  }, 20_000);
+
+  it('App merged shared server: downgrades /open participant to viewer when ticket snapshot role is viewer', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const entry = {
+      id: 'share-ticket-down', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Ticket Down', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_t_brain' },
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([entry]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+      target: entry.target,
+      coverage: {
+        effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+        coveringShareIds: [entry.id], primaryShareId: entry.id, authorizedAt: Date.now(),
+      },
+      sessions: [{ sessionName: 'deck_t_brain', title: 'Ticket Down', state: 'running', agentType: 'claude-code' }],
+      subSessions: [],
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    fireEvent.click(await screen.findByTestId('server-icon-srv-shared'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_t_brain?shared=share-ticket-down'));
+    expect(screen.getByTestId('session-pane-deck_t_brain').getAttribute('data-share-role')).toBe('participant');
+
+    // WsClient delivers share-ticket-snapshot from /api/shares/ws-ticket claims on socket open/reconnect
+    await waitFor(() => expect(wsInstances.at(-1)?.options?.shareTarget).toEqual(entry.target));
+    const ws = wsInstances.at(-1)!;
+    await act(async () => {
+      ws.emit({
+        type: 'share.role_changed',
+        reason: 'share-ticket-snapshot',
+        effectiveRole: 'viewer',
+        target: entry.target,
+      });
+    });
+    expect(screen.getByTestId('session-pane-deck_t_brain').getAttribute('data-share-role')).toBe('viewer');
+  }, 20_000);
+
+  it('App merged shared server: locks already-open covered subsession on main participant->viewer downgrade until re-click opens independent participant grant', async () => {
+    useSubSessionsState.enableReactiveHydrateShared = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const mainPart = {
+      id: 'share-main-p', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Main P', target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_m_brain' },
+    } as const;
+    const indSubPart = {
+      id: 'share-sub-p', serverId: 'srv-shared', serverName: 'Partner Cloud', role: 'participant', status: 'active',
+      targetLabel: 'Sub P', target: { kind: 'subsession', serverId: 'srv-shared', subSessionId: 'sub_cov_p' },
+      agentType: 'shell', parentSessionName: 'deck_m_brain',
+    } as const;
+    discoverSharedEntriesMock.mockResolvedValue([mainPart, indSubPart]);
+
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; subSessionId?: string }) => {
+      if (target.kind === 'subsession') {
+        return {
+          server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+          target: indSubPart.target,
+          coverage: {
+            effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+            coveringShareIds: [indSubPart.id], primaryShareId: indSubPart.id, authorizedAt: Date.now(),
+          },
+          sessions: [{ sessionName: 'deck_m_brain', title: 'Main P', state: 'running', agentType: 'claude-code' }],
+          subSessions: [
+            { subSessionId: 'sub_cov_p', sessionName: 'deck_sub_sub_cov_p', title: 'Sub P', type: 'shell', parentSessionName: 'deck_m_brain' },
+          ],
+        };
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Partner Cloud', status: 'online', lastHeartbeatAt: Date.now() },
+        target: mainPart.target,
+        coverage: {
+          effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null,
+          coveringShareIds: [mainPart.id], primaryShareId: mainPart.id, authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_m_brain', title: 'Main P', state: 'running', agentType: 'claude-code' }],
+        subSessions: [
+          { subSessionId: 'sub_cov_p', sessionName: 'deck_sub_sub_cov_p', title: 'Sub P', type: 'shell', parentSessionName: 'deck_m_brain' },
+        ],
+      };
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path === '/api/server/srv-shared/sessions') return { sessions: [] };
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    // Open Main P (participant), then open covered sub_cov_p locally (no second /shares/open call)
+    fireEvent.click((await screen.findAllByText('Main P'))[0]!.closest('button')!);
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_m_brain?shared=share-main-p'));
+    const openCallsAfterMain = openSharedEntryMock.mock.calls.length;
+    fireEvent.click(await screen.findByText('tree-select-sub-sub_cov_p'));
+    const subWin = await screen.findByTestId('sub-session-window-sub_cov_p');
+    expect(subWin.getAttribute('data-share-role')).toBe('participant');
+    expect(openSharedEntryMock).toHaveBeenCalledTimes(openCallsAfterMain);
+
+    // Main connection downgrades to viewer while independent sub-session participant grant remains in sharedEntries
+    await waitFor(() => expect(wsInstances.at(-1)?.options?.shareTarget).toEqual(mainPart.target));
+    const mainWs = wsInstances.at(-1)!;
+    await act(async () => {
+      mainWs.emit({
+        type: 'share.role_changed',
+        reason: 'share-role-changed',
+        effectiveRole: 'viewer',
+        target: mainPart.target,
+      });
+    });
+
+    // Both parent pane AND already-open subsession window must drop to viewer (even with share-sub-p still listed)
+    expect(screen.getByTestId('session-pane-deck_m_brain').getAttribute('data-share-role')).toBe('viewer');
+    expect(screen.getByTestId('sub-session-window-sub_cov_p').getAttribute('data-share-role')).toBe('viewer');
+    // Tree navigation badge still shows switchable participant grant
+    expect(screen.getByText('tree-select-sub-sub_cov_p').getAttribute('data-share-role')).toBe('participant');
+
+    // Re-clicking the subsession switches via /api/shares/open to the independent sub-session participant grant
+    fireEvent.click(screen.getByText('tree-select-sub-sub_cov_p'));
+    await waitFor(() => expect(window.location.hash).toBe('#/srv-shared/deck_m_brain?shared=share-sub-p'));
+    expect(screen.getByTestId('sub-session-window-sub_cov_p').getAttribute('data-share-role')).toBe('participant');
+    expect(screen.getByTestId('session-pane-deck_m_brain').getAttribute('data-share-role')).toBe('viewer');
+  }, 20_000);
+
+  it('switches main session tabs with Ctrl+1..9, collapses floating sub-sessions on re-press, exits Task Mode, and respects recording/modal guards and custom modifiers (including macOS Option+Digit)', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      useSubSessionsState.subSessions = [
+        { id: 'sub-main-1', sessionName: 'deck_sub_main_1', parentSession: 'deck_beta_brain', label: 'Helper1', description: '', cwd: '/work/beta', type: 'claude-code-sdk', runtimeType: 'transport', state: 'idle', serverId: 'srv-1' },
+      ];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+      const { App } = await importApp();
+      render(<App />);
+
+      const alphaPane = await screen.findByTestId('session-pane-deck_alpha_brain');
+      await waitFor(() => expect(alphaPane.getAttribute('data-is-active')).toBe('true'));
+
+      const mainInput = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(mainInput));
+
+      // Blocking guards: IME composition, active shortcut recording, and dialogs must NOT trigger Ctrl+2
+      const imeEvt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true });
+      mainInput.dispatchEvent(imeEvt);
+      expect(imeEvt.defaultPrevented).toBe(false);
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+
+      const recorder = document.createElement('button');
+      recorder.setAttribute('data-shortcut-recording', 'true');
+      document.body.appendChild(recorder);
+      const recEvt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      recorder.dispatchEvent(recEvt);
+      expect(recEvt.defaultPrevented).toBe(false);
+      recorder.remove();
+
+      const modal = document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('aria-modal', 'true');
+      document.body.appendChild(modal);
+      const modalEvt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(modalEvt);
+      expect(modalEvt.defaultPrevented).toBe(false);
+      modal.remove();
+
+      // Out-of-bounds Ctrl+5 in workspace Composer MUST be consumed while staying a safe no-op!
+      const oobEvt = new KeyboardEvent('keydown', { key: '5', code: 'Digit5', ctrlKey: true, bubbles: true, cancelable: true });
+      mainInput.dispatchEvent(oobEvt);
+      expect(oobEvt.defaultPrevented).toBe(true);
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+
+      // Ctrl+2 switches cleanly to deck_beta_brain
+      const switchTo2Evt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      mainInput.dispatchEvent(switchTo2Evt);
+      expect(switchTo2Evt.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('false');
+      });
+
+      // Open floating sub-session on deck_beta_brain via Alt+1 (macOS Option+1 = '¡'), then press Ctrl+2 again to collapse it cleanly (never stops session!)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '¡', code: 'Digit1', altKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByTestId('sub-session-window-sub-main-1').getAttribute('data-visible')).toBe('true'));
+
+      const collapseOnActiveTabEvt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(collapseOnActiveTabEvt);
+      expect(collapseOnActiveTabEvt.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-main-1').getAttribute('data-visible')).toBe('false');
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+      });
+
+      // Open Task Mode via real desktop-task-mode-btn, verify global-task-mode-overlay is present,
+      // then press Ctrl+1 -> overlay disappears & switches to deck_alpha_brain
+      fireEvent.click(await screen.findByTestId('desktop-task-mode-btn'));
+      expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+      const backTo1FromTaskMode = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(backTo1FromTaskMode);
+      expect(backTo1FromTaskMode.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+      });
+
+      // Click real server-home entry -> enters Dashboard; verify workspace tabs unmounted,
+      // Ctrl+5 keeps Dashboard safely, and Ctrl+2 returns directly to srv-1 tab #2 (deck_beta_brain)!
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull());
+      const dashOobEvt = new KeyboardEvent('keydown', { key: '5', code: 'Digit5', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(dashOobEvt);
+      expect(dashOobEvt.defaultPrevented).toBe(true);
+      expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull();
+
+      const returnFromDashToTab2 = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(returnFromDashToTab2);
+      expect(returnFromDashToTab2.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.getByTestId('app-shell-session-tabs')).toBeTruthy();
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+      });
+
+      // Switch back to Tab #1 first, then customize mainTabQuickModifiers to ['ctrl', 'alt']:
+      // plain Ctrl+2 stops switching, Ctrl+Alt+2 (including macOS Option+2 glyph) switches!
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'));
+
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByText('settings-maintab-ctrl-alt'));
+      fireEvent.click(screen.getByText('settings-back'));
+
+      const ignoredCtrl2 = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ignoredCtrl2);
+      expect(ignoredCtrl2.defaultPrevented).toBe(false);
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+
+      const customCtrlAlt2 = new KeyboardEvent('keydown', { key: '™', code: 'Digit2', ctrlKey: true, altKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(customCtrlAlt2);
+      expect(customCtrlAlt2.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+      });
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 15_000);
+
+  it('keeps Ctrl+1..9 inert when no server/workspace has been entered (fresh Dashboard safe fallback)', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path.startsWith('/api/preferences')) return Promise.resolve({ preferences: {} });
+      return Promise.resolve({});
+    });
+    const { App } = await importApp();
+    render(<App />);
+    await waitFor(() => expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull());
+    const evt = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true });
+    window.dispatchEvent(evt);
+    expect(evt.defaultPrevented).toBe(false);
+    expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull();
+  }, 15_000);
+
+  it('returns from Dashboard to A / incognito B / C by original slot without cache renumbering, keeps incognito out of storage/URL, and refuses to pick replacement when target disappears', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+
+    const sessionA = { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' };
+    const sessionBIncog = { name: 'deck_incog_mid_brain', project: 'incog-mid', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running', incognito: true };
+    const sessionC = { name: 'deck_gamma_brain', project: 'gamma', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' };
+
+    const restResolvers: Array<(data: { sessions: unknown[] }) => void> = [];
+    try {
+      apiFetchMock.mockImplementation((path: string) => {
+        if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+        if (path === '/api/server') {
+          return Promise.resolve({
+            servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+          });
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return new Promise((resolve) => {
+            restResolvers.push(resolve as (data: { sessions: unknown[] }) => void);
+          });
+        }
+        if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+        return Promise.resolve({});
+      });
+
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const { App } = await importApp();
+      render(<App />);
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(restResolvers.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        restResolvers[0]!({
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_gamma_brain', project_name: 'gamma', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+      const ws1 = wsInstances[wsInstances.length - 1]!;
+      ws1.connected = true;
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected' });
+        ws1.emit({ type: 'session_list', sessions: [sessionA, sessionBIncog, sessionC] });
+      });
+
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_incog_mid_brain')).toBeTruthy());
+      // Persistent cache drops incognito B, retaining only [A, C]
+      expect(readCachedServerSessions('srv-1').map((s) => s.name)).toEqual(['deck_alpha_brain', 'deck_gamma_brain']);
+
+      // 1. Go to Dashboard -> Ctrl+2 selects incognito B (slot 2), NOT cached slot 2 (C),
+      // and MUST NOT activate B between REST resolve and delayed WS session_list!
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull());
+
+      const ctrl2ToIncog = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ctrl2ToIncog);
+      expect(ctrl2ToIncog.defaultPrevented).toBe(true);
+
+      await waitFor(() => expect(restResolvers.length).toBeGreaterThanOrEqual(2));
+      await act(async () => {
+        restResolvers[1]!({
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_gamma_brain', project_name: 'gamma', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+      // Window between REST and delayed WS: incognito candidate B is NOT yet confirmed or active
+      expect(screen.getByTestId('session-pane-deck_incog_mid_brain').getAttribute('data-is-active')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('false');
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(2));
+      const ws2 = wsInstances[wsInstances.length - 1]!;
+      ws2.connected = true;
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'connected' });
+        ws2.emit({ type: 'session_list', sessions: [sessionA, sessionBIncog, sessionC] });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_incog_mid_brain').getAttribute('data-is-active')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('false');
+      });
+      // Incognito active tab must never leak into URL hash, tab route, or localStorage
+      expect(window.location.hash).toBe('#/srv-1');
+      expect(localStorage.getItem('rcc_session')).toBeNull();
+      expect(JSON.stringify({ ...localStorage })).not.toContain('deck_incog_mid_brain');
+      expect(JSON.parse(sessionStorage.getItem('rcc_tab_route_v1')!).sessionName).toBeNull();
+
+      // 2. Return to Dashboard -> Ctrl+3 switches cleanly to C (REST confirms C directly)
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull());
+
+      const ctrl3ToC = new KeyboardEvent('keydown', { key: '3', code: 'Digit3', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ctrl3ToC);
+      expect(ctrl3ToC.defaultPrevented).toBe(true);
+
+      await waitFor(() => expect(restResolvers.length).toBeGreaterThanOrEqual(3));
+      await act(async () => {
+        restResolvers[2]!({
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_gamma_brain', project_name: 'gamma', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(3));
+      const ws3 = wsInstances[wsInstances.length - 1]!;
+      ws3.connected = true;
+      await act(async () => {
+        ws3.emit({ type: 'session.event', event: 'connected' });
+        ws3.emit({ type: 'session_list', sessions: [sessionA, sessionBIncog, sessionC] });
+      });
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('true'));
+
+      // 3. Switch to A first, go to Dashboard, then B disappears on srv-1 while C shifts to index 2:
+      // B must NOT activate between REST [A, C] and WS [A, C], and pressing Ctrl+2 must fall back to A (never C)!
+      fireEvent.click(within(screen.getByTestId('app-shell-session-tabs')).getByText('tabs-select-deck_alpha_brain'));
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'));
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull());
+
+      const ctrl2MissingIncog = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ctrl2MissingIncog);
+      expect(ctrl2MissingIncog.defaultPrevented).toBe(true);
+
+      await waitFor(() => expect(restResolvers.length).toBeGreaterThanOrEqual(4));
+      await act(async () => {
+        restResolvers[3]!({
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_gamma_brain', project_name: 'gamma', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+      expect(screen.getByTestId('session-pane-deck_incog_mid_brain').getAttribute('data-is-active')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('false');
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(4));
+      const ws4 = wsInstances[wsInstances.length - 1]!;
+      ws4.connected = true;
+      await act(async () => {
+        ws4.emit({ type: 'session.event', event: 'connected' });
+        ws4.emit({ type: 'session_list', sessions: [sessionA, sessionC] });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('false');
+      });
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 20_000);
+
+  it('never persists a single incognito tab name across Dashboard round-trip via Ctrl+1', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+
+    const soloIncog = { name: 'deck_solo_incog_brain', project: 'solo-incog', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running', incognito: true };
+
+    try {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') {
+          return { servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }] };
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return { sessions: [] };
+        }
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+
+      const { App } = await importApp();
+      render(<App />);
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      const ws1 = wsInstances[wsInstances.length - 1]!;
+      ws1.connected = true;
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected' });
+        ws1.emit({ type: 'session_list', sessions: [soloIncog] });
+      });
+
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_solo_incog_brain').getAttribute('data-is-active')).toBe('true'));
+      expect(readCachedServerSessions('srv-1')).toEqual([]);
+      expect(window.location.hash).toBe('#/srv-1');
+
+      // Leave to Dashboard and press Ctrl+1
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull());
+
+      const ctrl1SoloIncog = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ctrl1SoloIncog);
+      expect(ctrl1SoloIncog.defaultPrevented).toBe(true);
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(2));
+      const ws2 = wsInstances[wsInstances.length - 1]!;
+      ws2.connected = true;
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'connected' });
+        ws2.emit({ type: 'session_list', sessions: [soloIncog] });
+      });
+
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_solo_incog_brain').getAttribute('data-is-active')).toBe('true'));
+      expect(localStorage.getItem('rcc_session')).toBeNull();
+      expect(JSON.stringify({ ...localStorage })).not.toContain('deck_solo_incog_brain');
+      expect(JSON.parse(sessionStorage.getItem('rcc_tab_route_v1')!).sessionName).toBeNull();
+      expect(window.location.hash).toBe('#/srv-1');
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 15_000);
+
+  it('keeps Alt+1, Ctrl+Shift+1, and tab navigation guarded when Task Mode overlays a PTY terminal tab while allowing Ctrl+2 to exit and switch tabs', async () => {
+    useSubSessionsState.subSessions = [
+      {
+        id: 'sub-tm-pty',
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_tm_pty',
+        parentSession: 'deck_alpha_brain',
+        type: 'claude-code-sdk',
+        runtimeType: 'transport',
+        label: 'TM Sub',
+        state: 'idle',
+      },
+    ];
+    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+
+    try {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') {
+          return { servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }] };
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return {
+            sessions: [
+              // Desktop PTY main session -> viewMode defaults to 'terminal'
+              { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code', runtime_type: 'process', state: 'idle' },
+              { name: 'deck_beta_brain', project_name: 'beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+            ],
+          };
+        }
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const { App } = await importApp();
+      render(<App />);
+
+      const alphaPane = await screen.findByTestId('session-pane-deck_alpha_brain');
+      await waitFor(() => expect(alphaPane.getAttribute('data-is-active')).toBe('true'));
+
+      // Set up task-pair snapshot so Ctrl+Shift+1 would trigger if unguarded
+      (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+        authoritative: true,
+        serverId: 'srv-1',
+        tasks: [
+          { taskId: 'task-pty-1', title: 'PTY Pair', status: 'working', updatedAt: 10, pair: { status: 'working', executor: 'deck_sub_tm_pty', auditor: 'deck_sub_tm_pty' } },
+        ],
+      };
+
+      // Open real Task Mode overlay over PTY terminal tab & move focus onto an overlay button
+      fireEvent.click(await screen.findByTestId('desktop-task-mode-btn'));
+      const overlay = await screen.findByTestId('global-task-mode-overlay');
+      const overlayFocusable = document.createElement('button');
+      overlayFocusable.textContent = 'tm-focus-item';
+      overlay.appendChild(overlayFocusable);
+      overlayFocusable.focus();
+      expect(document.activeElement).toBe(overlayFocusable);
+
+      // Alt+1, Ctrl+Shift+1, and Alt+l MUST stay blocked by the underlying PTY terminal viewMode guard
+      const alt1Evt = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true, cancelable: true });
+      overlayFocusable.dispatchEvent(alt1Evt);
+      expect(alt1Evt.defaultPrevented).toBe(false);
+      expect(screen.queryByTestId('sub-session-window-sub-tm-pty')).toBeNull();
+
+      const ctrlShift1Evt = new KeyboardEvent('keydown', { key: '!', code: 'Digit1', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      overlayFocusable.dispatchEvent(ctrlShift1Evt);
+      expect(ctrlShift1Evt.defaultPrevented).toBe(false);
+      expect(screen.queryByTestId('sub-session-window-sub-tm-pty')).toBeNull();
+
+      const altLEvt = new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true });
+      overlayFocusable.dispatchEvent(altLEvt);
+      expect(altLEvt.defaultPrevented).toBe(false);
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('false');
+      expect(localStorage.getItem('rcc_session')).toBe('deck_alpha_brain');
+      expect(window.location.hash).toBe('#/srv-1/deck_alpha_brain');
+      expect(screen.getByTestId('global-task-mode-overlay')).toBeTruthy();
+
+      // Ctrl+2 (mainTabMatch) still exits Task Mode cleanly and switches to tab #2
+      const ctrl2ExitEvt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      overlayFocusable.dispatchEvent(ctrl2ExitEvt);
+      expect(ctrl2ExitEvt.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+        expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+      });
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 15_000);
+
+  it('keeps unconfirmed cached normal tab inactive between delayed REST and WS on Dashboard return, activating on WS confirmation or falling back on removal', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+
+    const sessionA = { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' };
+    const sessionC = { name: 'deck_cached_c_brain', project: 'cached-c', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' };
+    const sessionD = { name: 'deck_delta_brain', project: 'delta', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' };
+    const restResolvers: Array<(data: { sessions: unknown[] }) => void> = [];
+
+    try {
+      apiFetchMock.mockImplementation((path: string) => {
+        if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+        if (path === '/api/server') {
+          return Promise.resolve({
+            servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+          });
+        }
+        if (path === '/api/server/srv-1/sessions') {
+          return new Promise((resolve) => {
+            restResolvers.push(resolve as (data: { sessions: unknown[] }) => void);
+          });
+        }
+        if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+        return Promise.resolve({});
+      });
+
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const { App } = await importApp();
+      render(<App />);
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(restResolvers.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        restResolvers[0]!({
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_cached_c_brain', project_name: 'cached-c', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+      const ws1 = wsInstances[wsInstances.length - 1]!;
+      ws1.connected = true;
+      await act(async () => {
+        ws1.emit({ type: 'session.event', event: 'connected' });
+        ws1.emit({ type: 'session_list', sessions: [sessionA, sessionC] });
+      });
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'));
+      expect(readCachedServerSessions('srv-1').map((s) => s.name)).toEqual(['deck_alpha_brain', 'deck_cached_c_brain']);
+
+      // 1. Go to Dashboard, press Ctrl+2 (cached C), REST returns only [A] (omits C):
+      // C MUST remain inactive until WS confirms [A, C].
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull());
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }));
+
+      await waitFor(() => expect(restResolvers.length).toBeGreaterThanOrEqual(2));
+      await act(async () => {
+        restResolvers[1]!({
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+      expect(screen.getByTestId('session-pane-deck_cached_c_brain').getAttribute('data-is-active')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('false');
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(2));
+      const ws2 = wsInstances[wsInstances.length - 1]!;
+      ws2.connected = true;
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'connected' });
+        ws2.emit({ type: 'session_list', sessions: [sessionA, sessionC] });
+      });
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_cached_c_brain').getAttribute('data-is-active')).toBe('true'));
+
+      // 2. Switch back to A, return to Dashboard, press Ctrl+2 (cached C), REST returns only [A],
+      // and WS confirms C was removed and replaced in slot 2 by D: C stays inactive, falls back to A (never D!).
+      fireEvent.click(within(screen.getByTestId('app-shell-session-tabs')).getByText('tabs-select-deck_alpha_brain'));
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'));
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => expect(screen.queryByTestId('app-shell-session-tabs')).toBeNull());
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }));
+
+      await waitFor(() => expect(restResolvers.length).toBeGreaterThanOrEqual(3));
+      await act(async () => {
+        restResolvers[2]!({
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      });
+      expect(screen.getByTestId('session-pane-deck_cached_c_brain').getAttribute('data-is-active')).toBe('false');
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(3));
+      const ws3 = wsInstances[wsInstances.length - 1]!;
+      ws3.connected = true;
+      await act(async () => {
+        ws3.emit({ type: 'session.event', event: 'connected' });
+        ws3.emit({ type: 'session_list', sessions: [sessionA, sessionD] });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+        expect(screen.getByTestId('session-pane-deck_delta_brain').getAttribute('data-is-active')).toBe('false');
+      });
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 20_000);
+
+  it('does not treat another server incognito session with the same name as incognito on the target server', async () => {
+    const sharedName = 'deck_shared_x_brain';
+    writeCachedServerSessions('srv-2', [
+      {
+        name: 'deck_srv2_other_brain',
+        project: 'srv2-other',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        runtimeType: 'transport',
+      },
+      {
+        name: sharedName,
+        project: 'shared-x',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        runtimeType: 'transport',
+      },
+    ]);
+    localStorage.setItem(serverSessionStorageKey('srv-2'), sharedName);
+
+    let resolveSrv2Rest!: (data: { sessions: unknown[] }) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() },
+            { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now() },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return Promise.resolve({
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return new Promise((resolve) => {
+          resolveSrv2Rest = resolve as (data: { sessions: unknown[] }) => void;
+        });
+      }
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      return Promise.resolve({});
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(1));
+    const ws1 = wsInstances[wsInstances.length - 1]!;
+    ws1.connected = true;
+    await act(async () => {
+      ws1.emit({ type: 'session.event', event: 'connected' });
+      ws1.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+          { name: sharedName, project: 'shared-x', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'running', incognito: true },
+        ],
+      });
+    });
+
+    // Activate incognito deck_shared_x_brain on srv-1
+    await waitFor(() => expect(screen.getByTestId(`session-pane-${sharedName}`)).toBeTruthy());
+    fireEvent.click(within(screen.getByTestId('app-shell-session-tabs')).getByText(`tabs-select-${sharedName}`));
+    await waitFor(() => expect(screen.getByTestId(`session-pane-${sharedName}`).getAttribute('data-is-active')).toBe('true'));
+
+    // Switch to srv-2 where deck_shared_x_brain is a normal remembered session:
+    // sync restore MUST keep rcc_session and #/srv-2/deck_shared_x_brain intact!
+    fireEvent.click(await screen.findByTestId('server-icon-srv-2'));
+    await waitFor(() => {
+      expect(screen.getByTestId(`session-pane-${sharedName}`).getAttribute('data-is-active')).toBe('true');
+      expect(localStorage.getItem('rcc_session')).toBe(sharedName);
+      expect(window.location.hash).toBe(`#/srv-2/${sharedName}`);
+    });
+
+    // Delayed REST & WS on srv-2 arrive with another session listed first -> deck_shared_x_brain stays active!
+    await act(async () => {
+      resolveSrv2Rest?.({
+        sessions: [
+          { name: 'deck_srv2_other_brain', project_name: 'srv2-other', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+          { name: sharedName, project_name: 'shared-x', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+        ],
+      });
+    });
+    expect(screen.getByTestId(`session-pane-${sharedName}`).getAttribute('data-is-active')).toBe('true');
+    expect(window.location.hash).toBe(`#/srv-2/${sharedName}`);
+
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThanOrEqual(2));
+    const ws2 = wsInstances[wsInstances.length - 1]!;
+    ws2.connected = true;
+    await act(async () => {
+      ws2.emit({ type: 'session.event', event: 'connected' });
+      ws2.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_srv2_other_brain', project: 'srv2-other', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+          { name: sharedName, project: 'shared-x', role: 'brain', agentType: 'claude-code-sdk', runtimeType: 'transport', state: 'idle' },
+        ],
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId(`session-pane-${sharedName}`).getAttribute('data-is-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_srv2_other_brain').getAttribute('data-is-active')).toBe('false');
+    });
+    expect(localStorage.getItem('rcc_session')).toBe(sharedName);
+    expect(window.location.hash).toBe(`#/srv-2/${sharedName}`);
+  }, 15_000);
+
+  it('server presence foreground recovery: throttles focus/visibility, skips hidden, and discards out-of-order stale online responses', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const startTime = new Date('2026-05-31T12:00:00Z');
+    vi.setSystemTime(startTime);
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    let serverRequestCount = 0;
+    let readyForRaceTest = false;
+    let deferredOnlineResolve: ((value: any) => void) | null = null;
+    let deferredOfflineResolve: ((value: any) => void) | null = null;
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        serverRequestCount++;
+        if (!readyForRaceTest) {
+          return {
+            servers: [
+              { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 100 },
+              { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 200 },
+            ],
+          };
+        }
+        if (!deferredOnlineResolve) {
+          return new Promise((resolve) => {
+            deferredOnlineResolve = resolve;
+          });
+        }
+        if (!deferredOfflineResolve) {
+          return new Promise((resolve) => {
+            deferredOfflineResolve = resolve;
+          });
+        }
+        return { servers: [] };
+      }
+      if (path.startsWith('/api/server/')) return { sessions: [] };
+      return {};
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    const { App } = await importApp();
+    render(<App />);
+
+    // Allow initial auth and server requests to resolve
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+
+    // Initial load finishes
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('Server One');
+      expect(document.body.textContent).toContain('Server Two');
+    });
+    const initialRequests = serverRequestCount;
+    expect(initialRequests).toBeGreaterThanOrEqual(1);
+    expect(discoverSharedEntriesMock).toHaveBeenCalled();
+    const initialSharedCalls = discoverSharedEntriesMock.mock.calls.length;
+
+    // Both servers initially online
+    const onlineDots = document.querySelectorAll('.server-item-dot-online');
+    expect(onlineDots.length).toBe(2);
+
+    // 1. Hidden document when < 10s cooldown: visibilitychange must NOT trigger refresh
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000); // 2s < 10s
+      fireEvent(document, new Event('visibilitychange'));
+      fireEvent(window, new Event('focus'));
+    });
+    expect(serverRequestCount).toBe(initialRequests);
+    expect(discoverSharedEntriesMock.mock.calls.length).toBe(initialSharedCalls);
+
+    // 2. Visible document but < 10s cooldown: must NOT trigger refresh
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000); // 2s + 3s = 5s < 10s
+      fireEvent(document, new Event('visibilitychange'));
+      fireEvent(window, new Event('focus'));
+    });
+    expect(serverRequestCount).toBe(initialRequests);
+
+    // 3. Hidden document even when >= 10s cooldown: must NOT trigger refresh
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000); // 2s + 3s + 5s = 10s >= 10s
+      fireEvent(document, new Event('visibilitychange'));
+      fireEvent(window, new Event('focus'));
+    });
+    expect(serverRequestCount).toBe(initialRequests);
+
+    // Enable race test responses before next foreground refresh
+    readyForRaceTest = true;
+
+    // 4. Visible document and >= 10s cooldown: triggers refresh (race request 1, online response pending)
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    await act(async () => {
+      fireEvent(document, new Event('visibilitychange'));
+    });
+    expect(serverRequestCount).toBe(initialRequests + 1);
+    expect(discoverSharedEntriesMock.mock.calls.length).toBe(initialSharedCalls + 1);
+
+    // Immediate second focus within 10s: throttled
+    await act(async () => {
+      fireEvent(window, new Event('focus'));
+    });
+    expect(serverRequestCount).toBe(initialRequests + 1);
+    expect(discoverSharedEntriesMock.mock.calls.length).toBe(initialSharedCalls + 1);
+
+    // 5. Polling triggers next request (reaches 30s interval from mount) (race request 2, offline response pending)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(serverRequestCount).toBe(initialRequests + 2);
+    expect(discoverSharedEntriesMock.mock.calls.length).toBe(initialSharedCalls + 2);
+
+    // Focus immediately after polling (e.g. 20ms): throttled because polling updated lastServerRefreshAtRef!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      fireEvent(window, new Event('focus'));
+      fireEvent(document, new Event('visibilitychange'));
+    });
+    expect(serverRequestCount).toBe(initialRequests + 2);
+    expect(discoverSharedEntriesMock.mock.calls.length).toBe(initialSharedCalls + 2);
+
+    // 6. Out-of-order response resolution: the newer request (returning offline) resolves first
+    await act(async () => {
+      deferredOfflineResolve!({
+        servers: [
+          { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 100 },
+          { id: 'srv-2', name: 'Server Two', status: 'offline', lastHeartbeatAt: Date.now() - 50_000, createdAt: 200 },
+        ],
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    // Verify srv-2 is now offline
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('Server Two');
+      expect(document.querySelector('.server-item-dot-offline')).toBeTruthy();
+    });
+
+    // Older in-flight response returning online resolves later
+    // Must be discarded by requestSeq and not revive srv-2!
+    await act(async () => {
+      deferredOnlineResolve!({
+        servers: [
+          { id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 100 },
+          { id: 'srv-2', name: 'Server Two', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 200 },
+        ],
+      });
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    // Assert srv-2 remains offline!
+    expect(document.querySelector('.server-item-dot-offline')).toBeTruthy();
+    const onlineDotsAfterLateResponse = document.querySelectorAll('.server-item-dot-online');
+    expect(onlineDotsAfterLateResponse.length).toBe(1); // Only Server One is online
+  }, 20_000);
+
+  it('discards late in-flight server list response from previous auth context after logout and account switch', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let deferredUser1Resolve: ((value: any) => void) | null = null;
+    let currentUser = 'user-1';
+
+    loginState.userId = 'user-2';
+    loginState.baseUrl = 'http://localhost';
+    loginAttemptState.mode = 'native';
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: currentUser };
+      if (path === '/api/server') {
+        if (currentUser === 'user-1') {
+          return new Promise((resolve) => {
+            deferredUser1Resolve = resolve;
+          });
+        }
+        return {
+          servers: [
+            { id: 'srv-user-2', name: 'Server Two User 2', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 200 },
+          ],
+        };
+      }
+      if (path === '/api/auth/logout') return {};
+      if (path.startsWith('/api/server/')) return { sessions: [] };
+      return {};
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    const { App } = await importApp();
+    render(<App />);
+
+    // Allow user-1 mount to start loadServers
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(deferredUser1Resolve).toBeTruthy();
+
+    // User 1 logs out: authRef.current is cleared to null synchronously
+    currentUser = 'user-2';
+    fireEvent.click(screen.getByRole('button', { name: 'Log Out' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'login-page' })).toBeTruthy());
+
+    // Delayed User 1 server response arrives while logged out (authRef.current is null)
+    // Must be discarded immediately and not populate servers or crash
+    await act(async () => {
+      deferredUser1Resolve!({
+        servers: [
+          { id: 'srv-user-1', name: 'Server One User 1', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 100 },
+        ],
+      });
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    // Ensure User 1 server was NOT rendered/leaked
+    expect(document.body.textContent).not.toContain('Server One User 1');
+
+    // User 2 logs in via login-page
+    fireEvent.click(screen.getByRole('button', { name: 'login-page' }));
+
+    // Wait for User 2 servers to be loaded and rendered
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('Server Two User 2');
+    });
+
+    // Ensure User 1 server did NOT overwrite User 2 server
+    expect(document.body.textContent).toContain('Server Two User 2');
+    expect(document.body.textContent).not.toContain('Server One User 1');
+  }, 20_000);
+
+  it('discards late in-flight server list response from previous port when switching endpoints on same host for same user', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let deferredPort4100Resolve: ((value: any) => void) | null = null;
+    let deferredPort4200Resolve: ((value: any) => void) | null = null;
+    let currentEndpoint = 'http://localhost:4100';
+
+    loginState.userId = 'user-1';
+    loginState.baseUrl = 'http://localhost:4200';
+    loginAttemptState.mode = 'native';
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        if (currentEndpoint === 'http://localhost:4100') {
+          return new Promise((resolve) => {
+            deferredPort4100Resolve = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          deferredPort4200Resolve = resolve;
+        });
+      }
+      if (path === '/api/auth/logout') return {};
+      if (path.startsWith('/api/server/')) return { sessions: [] };
+      return {};
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost:4100' }));
+    apiConfigState.baseUrl = 'http://localhost:4100';
+    const { App } = await importApp();
+    render(<App />);
+
+    // Allow port 4100 mount to start loadServers
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(deferredPort4100Resolve).toBeTruthy();
+
+    // User switches to port 4200 on same host with same userId
+    currentEndpoint = 'http://localhost:4200';
+    fireEvent.click(screen.getByRole('button', { name: 'Log Out' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'login-page' })).toBeTruthy());
+
+    // Login to port 4200 as same user-1
+    fireEvent.click(screen.getByRole('button', { name: 'login-page' }));
+
+    // Wait for port 4200 loadServers to be initiated and held in-flight
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(deferredPort4200Resolve).toBeTruthy();
+
+    // Now release delayed port 4100 server response while 4200 is still pending
+    // sequence number (seq 1 >= applied 0) does not block it; only the endpoint guard blocks it!
+    await act(async () => {
+      deferredPort4100Resolve!({
+        servers: [
+          { id: 'srv-port-4100', name: 'Server Port 4100', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 100 },
+        ],
+      });
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    // Ensure port 4100 server was NOT rendered/applied because endpoint guard rejected it
+    expect(document.body.textContent).not.toContain('Server Port 4100');
+
+    // Finally, release port 4200 response
+    await act(async () => {
+      deferredPort4200Resolve!({
+        servers: [
+          { id: 'srv-port-4200', name: 'Server Port 4200', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 200 },
+        ],
+      });
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    // Verify port 4200 server loaded and rendered cleanly, while port 4100 server is absent
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('Server Port 4200');
+    });
+    expect(document.body.textContent).not.toContain('Server Port 4100');
+  }, 20_000);
+
+  it('wires ServerLatencyIndicator into real App shell for desktop (with and without active session) and mobile', async () => {
+    // 1. Desktop: without active session -> .desktop-view-toggle first child is .desktop-server-latency
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.removeItem('rcc_session');
+
+    const { App } = await importApp();
+    const { container: container1, unmount: unmount1 } = render(<App />);
+
+    await waitFor(() => {
+      const toggle = container1.querySelector('.desktop-view-toggle');
+      expect(toggle).not.toBeNull();
+      const firstChild = toggle?.firstElementChild;
+      expect(firstChild?.classList.contains('desktop-server-latency')).toBe(true);
+      expect(firstChild?.getAttribute('title')).toBe('Disconnected');
+    });
+
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    const activeWs1 = wsInstances[wsInstances.length - 1]!;
+    activeWs1.connected = true;
+    await act(async () => {
+      activeWs1.emit({ type: 'session.event', event: 'connected' });
+      activeWs1.emitLatency(36);
+    });
+
+    await waitFor(() => {
+      const latencyEl = container1.querySelector('.desktop-server-latency');
+      expect(latencyEl?.textContent).toBe('● 36ms');
+      expect(latencyEl?.getAttribute('title')).toBe('36ms');
+    });
+
+    unmount1();
+
+    // 2. Desktop: with active session -> .desktop-view-toggle first child is .desktop-server-latency
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { container: containerDesktopActive, unmount: unmountDesktopActive } = render(<App />);
+
+    await screen.findByTestId('session-pane-deck_alpha_brain');
+    await waitFor(() => {
+      const toggle = containerDesktopActive.querySelector('.desktop-view-toggle');
+      expect(toggle).not.toBeNull();
+      const firstChild = toggle?.firstElementChild;
+      expect(firstChild?.classList.contains('desktop-server-latency')).toBe(true);
+    });
+
+    unmountDesktopActive();
+
+    // 3. Mobile: .mobile-server-btn has .mobile-server-latency between name and chevron
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const { container: containerMobile, unmount: unmountMobile } = render(<App />);
+      await waitFor(() => {
+        const btn = containerMobile.querySelector('.mobile-server-btn');
+        expect(btn).not.toBeNull();
+        const latency = btn?.querySelector('.mobile-server-latency');
+        expect(latency).not.toBeNull();
+
+        const nameEl = btn?.querySelector('.mobile-server-btn-name');
+        const chevronEl = btn?.querySelector('.mobile-server-btn-chevron');
+        expect(nameEl).not.toBeNull();
+        expect(chevronEl).not.toBeNull();
+
+        const children = Array.from(btn!.children);
+        expect(children.indexOf(nameEl!)).toBeLessThan(children.indexOf(latency!));
+        expect(children.indexOf(latency!)).toBeLessThan(children.indexOf(chevronEl!));
+      });
+
+      await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+      const mobileWs = wsInstances[wsInstances.length - 1]!;
+      mobileWs.connected = true;
+      await act(async () => {
+        mobileWs.emit({ type: 'session.event', event: 'connected' });
+        mobileWs.emitLatency(48);
+      });
+
+      await waitFor(() => {
+        const latency = containerMobile.querySelector('.mobile-server-latency');
+        expect(latency?.textContent).toBe('● 48ms');
+        expect(latency?.getAttribute('title')).toBe('48ms');
+      });
+
+      unmountMobile();
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  }, 25_000);
+
+  it('requests session_list again when WebSocket reconnects with reason probe_recovered on a shared server', async () => {
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-srv-probe');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    const serverGrant = {
+      id: 'share-srv-probe',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([serverGrant]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target: serverGrant.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-srv-probe'],
+        primaryShareId: 'share-srv-probe',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+      ],
+      subSessions: [],
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await screen.findByTestId('session-pane-deck_beta_brain');
+    const sharedWs = await waitFor(() => {
+      const found = wsInstances.find((instance) => (instance.options?.shareTarget as { kind?: string } | undefined)?.kind === 'server');
+      if (!found) throw new Error('missing share ws');
+      return found;
+    });
+
+    sharedWs.requestSessionList.mockClear();
+    await act(async () => {
+      sharedWs.emit({ type: 'session.event', event: 'connected', reason: 'probe_recovered' });
+    });
+
+    expect(sharedWs.requestSessionList).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      sharedWs.emit({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_beta_brain', project: 'Beta', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+          { name: 'deck_gamma_brain', project: 'Control Center', role: 'brain', state: 'idle', agentType: 'claude-code-sdk' },
+        ],
+      });
+    });
+
+    expect(await screen.findByText('tabs-select-deck_gamma_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('upgrades a hash-fallback main share to the authoritative server share once discovery resolves', async () => {
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-srv-upgrade');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const serverGrant = {
+      id: 'share-srv-upgrade',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+
+    // First discovery is empty -> hash fallback initially opens kind: 'main'
+    discoverSharedEntriesMock.mockResolvedValueOnce([]);
+    discoverSharedEntriesMock.mockResolvedValue([serverGrant]);
+
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      if (target.kind === 'main') {
+        return {
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-srv-upgrade'],
+            primaryShareId: 'share-srv-upgrade',
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          ],
+          subSessions: [],
+        };
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: serverGrant.target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['share-srv-upgrade'],
+          primaryShareId: 'share-srv-upgrade',
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          { sessionName: 'deck_gamma_brain', title: 'Control Center', state: 'idle', agentType: 'claude-code-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith({
+      kind: 'main',
+      serverId: 'srv-shared',
+      sessionName: 'deck_beta_brain',
+    }));
+    expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+
+    // Trigger foreground refresh (advance Date.now past 10s throttle so handleForeground invokes refreshSharedEntries)
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith({
+      kind: 'server',
+      serverId: 'srv-shared',
+    }));
+    expect(await screen.findByText('tabs-select-deck_gamma_brain')).toBeTruthy();
+    expect(screen.getByText('tabs-select-deck_beta_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('coalesces duplicate focus refreshes against an active cold-start discovery and retries transient cold-start failure without clearing rcc_server', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-shared');
+    const serverGrant = {
+      id: 'share-srv-cold',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+
+    const signals: AbortSignal[] = [];
+    let attempt = 0;
+    let resolveFirstAttempt!: () => void;
+    const firstAttemptGate = new Promise<void>((resolve) => {
+      resolveFirstAttempt = resolve;
+    });
+    discoverSharedEntriesMock.mockImplementation(async (options?: { signal?: AbortSignal }) => {
+      attempt += 1;
+      if (options?.signal) signals.push(options.signal);
+      if (attempt === 1) {
+        await firstAttemptGate;
+        throw new Error('cold start network blip');
+      }
+      return [serverGrant];
+    });
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target: serverGrant.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-srv-cold'],
+        primaryShareId: 'share-srv-cold',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+        { sessionName: 'deck_gamma_brain', title: 'Control Center', state: 'idle', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [],
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await waitFor(() => expect(attempt).toBe(1));
+
+    // Focus while cold-start discovery is still in flight must NOT abort the active discovery
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    expect(signals[0]?.aborted).toBe(false);
+    expect(attempt).toBe(1);
+
+    // Let first attempt fail; rcc_server must stay intact and bounded retry must recover cleanly
+    await act(async () => {
+      resolveFirstAttempt();
+    });
+
+    await waitFor(() => expect(attempt).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+    expect(localStorage.getItem('rcc_server')).toBe('srv-shared');
+    await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith({
+      kind: 'server',
+      serverId: 'srv-shared',
+    }), { timeout: 5_000 });
+    expect(await screen.findByText('tabs-select-deck_gamma_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('retries upgrading a downgraded main share on the next discovery when the first upgrade POST fails transiently', async () => {
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-srv-upgrade-transient');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const serverGrant = {
+      id: 'share-srv-upgrade-transient',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+
+    discoverSharedEntriesMock.mockResolvedValueOnce([]);
+    discoverSharedEntriesMock.mockResolvedValue([serverGrant]);
+
+    let serverOpenAttempt = 0;
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      if (target.kind === 'main') {
+        return {
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-srv-upgrade-transient'],
+            primaryShareId: 'share-srv-upgrade-transient',
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          ],
+          subSessions: [],
+        };
+      }
+      serverOpenAttempt += 1;
+      if (serverOpenAttempt === 1) {
+        throw new Error('temporary 503 during upgrade');
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: serverGrant.target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['share-srv-upgrade-transient'],
+          primaryShareId: 'share-srv-upgrade-transient',
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          { sessionName: 'deck_gamma_brain', title: 'Control Center', state: 'idle', agentType: 'claude-code-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(serverOpenAttempt).toBe(1));
+      // Main scope stays open with active tab intact after transient upgrade error
+      expect(screen.getByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+      expect(screen.queryByText('tabs-select-deck_gamma_brain')).toBeNull();
+
+      fakeNow += 20_000;
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    await waitFor(() => expect(serverOpenAttempt).toBe(2));
+    expect(await screen.findByText('tabs-select-deck_gamma_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('recovers when initial hash-fallback POST fails transiently and discovery later resolves the server grant', async () => {
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-srv-fallback-fail');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const serverGrant = {
+      id: 'share-srv-fallback-fail',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+
+    discoverSharedEntriesMock.mockResolvedValueOnce([]);
+    discoverSharedEntriesMock.mockResolvedValue([serverGrant]);
+
+    let mainAttempts = 0;
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string }) => {
+      if (target.kind === 'main') {
+        mainAttempts += 1;
+        throw new Error('temporary fallback network timeout');
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: serverGrant.target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['share-srv-fallback-fail'],
+          primaryShareId: 'share-srv-fallback-fail',
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          { sessionName: 'deck_gamma_brain', title: 'Control Center', state: 'idle', agentType: 'claude-code-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await waitFor(() => expect(mainAttempts).toBe(1));
+    expect(await screen.findByText('temporary fallback network timeout')).toBeTruthy();
+
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith({
+      kind: 'server',
+      serverId: 'srv-shared',
+    }));
+    expect(await screen.findByText('tabs-select-deck_gamma_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('preserves backoff retry timer, retry budget cap, and rcc_server when focus fires inside a backoff window', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date('2026-06-01T10:00:00Z'));
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-shared');
+      const serverGrant = {
+        id: 'share-srv-backoff',
+        serverId: 'srv-shared',
+        serverName: 'Shared Server',
+        role: 'participant' as const,
+        status: 'active' as const,
+        targetLabel: 'Shared Server',
+        target: { kind: 'server' as const, serverId: 'srv-shared' },
+      };
+
+      const deferreds: Array<{ resolve: (v: any) => void; reject: (e: Error) => void }> = [];
+      discoverSharedEntriesMock.mockImplementation(() => new Promise((resolve, reject) => {
+        deferreds.push({ resolve, reject });
+      }));
+      openSharedEntryMock.mockResolvedValue({
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: serverGrant.target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['share-srv-backoff'],
+          primaryShareId: 'share-srv-backoff',
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          { sessionName: 'deck_gamma_brain', title: 'Control Center', state: 'idle', agentType: 'claude-code-sdk' },
+        ],
+        subSessions: [],
+      });
+
+      const { App } = await importApp();
+      render(<App />);
+
+      await waitFor(() => expect(deferreds.length).toBe(1));
+      // Advance past 10s foreground throttle while first discovery is still in flight (<15s timeout)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      await act(async () => {
+        deferreds[0]!.reject(new Error('attempt 1 network error'));
+        await Promise.resolve();
+      });
+
+      // Inside retry #1's 1500ms backoff window: dispatch focus (throttle elapsed)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        window.dispatchEvent(new Event('focus'));
+      });
+      expect(deferreds.length).toBe(1);
+      expect(localStorage.getItem('rcc_server')).toBe('srv-shared');
+
+      // Scheduled retry #1 fires at 1500ms (remaining 1000ms); fail it to enter retry #2's 3500ms window
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_100);
+      });
+      expect(deferreds.length).toBe(2);
+      await act(async () => {
+        deferreds[1]!.reject(new Error('attempt 2 network error'));
+        await Promise.resolve();
+      });
+
+      // Dispatch focus inside retry #2's 3500ms backoff window; must NOT reset budget or shorten backoff to 1500ms
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+        window.dispatchEvent(new Event('focus'));
+      });
+      expect(deferreds.length).toBe(2);
+      expect(localStorage.getItem('rcc_server')).toBe('srv-shared');
+
+      // At +1600ms (< 3500ms), retry #2 still hasn't fired (proving backoff stayed at tier 2 = 3500ms)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(deferreds.length).toBe(2);
+      expect(localStorage.getItem('rcc_server')).toBe('srv-shared');
+
+      // At >=3500ms, retry #2 fires and succeeds -> restores original shared server
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(deferreds.length).toBe(3);
+      await act(async () => {
+        deferreds[2]!.resolve([serverGrant]);
+        await Promise.resolve();
+      });
+
+      await waitFor(() => expect(openSharedEntryMock).toHaveBeenCalledWith({
+        kind: 'server',
+        serverId: 'srv-shared',
+      }));
+      expect(localStorage.getItem('rcc_server')).toBe('srv-shared');
+      expect(await screen.findByText('tabs-select-deck_gamma_brain')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 20_000);
+
+  it('keeps explicit same-server external route ahead of older transient recovery when discovery resolves while new POST is pending', async () => {
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-old-srv');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const oldServerGrant = {
+      id: 'share-old-srv',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'viewer' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server Old',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const altMainGrant = {
+      id: 'share-alt-main',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Alt Shared Tab',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_alt_brain' },
+    };
+
+    let discoveryCalls = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      discoveryCalls += 1;
+      if (discoveryCalls === 1) return [];
+      return [oldServerGrant, altMainGrant];
+    });
+
+    let serverUpgradeAttempts = 0;
+    let resolveAltPost!: (val: unknown) => void;
+    const altPostDeferred = new Promise((resolve) => {
+      resolveAltPost = resolve;
+    });
+    let altPostSignal: AbortSignal | undefined;
+
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      if (target.kind === 'main' && target.sessionName === 'deck_beta_brain') {
+        return {
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+          coverage: {
+            effectiveRole: 'viewer',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-old-srv'],
+            primaryShareId: 'share-old-srv',
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          ],
+          subSessions: [],
+        };
+      }
+      if (target.kind === 'server') {
+        serverUpgradeAttempts += 1;
+        throw new Error('transient 503 old server upgrade');
+      }
+      const lastCall = openSharedEntryOptionsMock.mock.calls.at(-1);
+      altPostSignal = (lastCall?.[1] as { signal?: AbortSignal } | undefined)?.signal;
+      return altPostDeferred;
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      // Discovery #2 finds oldServerGrant + altMainGrant; oldServerGrant upgrade fails transiently
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(serverUpgradeAttempts).toBe(1));
+
+      // User navigates to another discovered share link on the SAME server and keeps POST pending
+      await act(async () => {
+        window.location.hash = '#/srv-shared/deck_alt_brain?shared=share-alt-main';
+        window.dispatchEvent(new Event('hashchange'));
+      });
+      await waitFor(() => expect(altPostSignal).toBeDefined());
+      expect(altPostSignal?.aborted).toBe(false);
+
+      // Next foreground discovery completes while altMainGrant POST is still pending
+      fakeNow += 20_000;
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(discoveryCalls).toBe(3));
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    expect(altPostSignal?.aborted).toBe(false);
+    expect(serverUpgradeAttempts).toBe(1);
+
+    await act(async () => {
+      resolveAltPost({
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: altMainGrant.target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['share-alt-main'],
+          primaryShareId: 'share-alt-main',
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_alt_brain', title: 'Alt', state: 'running', agentType: 'codex-sdk' },
+        ],
+        subSessions: [],
+      });
+    });
+
+    expect(await screen.findByTestId('session-pane-deck_alt_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('keeps same-server UI click navigation (omitted source) ahead of older transient recovery when discovery resolves while POST is pending', async () => {
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-old-ui');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const oldServerGrant = {
+      id: 'share-old-ui',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server Old UI',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const altUiGrant = {
+      id: 'share-alt-ui',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Alt Shared Tab UI',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_alt_brain' },
+    };
+
+    let discoveryCalls = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      discoveryCalls += 1;
+      if (discoveryCalls === 1) return [];
+      return [oldServerGrant, altUiGrant];
+    });
+
+    let serverUpgradeAttempts = 0;
+    let resolveUiPost!: (val: unknown) => void;
+    const uiPostDeferred = new Promise((resolve) => {
+      resolveUiPost = resolve;
+    });
+    let uiPostSignal: AbortSignal | undefined;
+
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      if (target.kind === 'main' && target.sessionName === 'deck_beta_brain') {
+        return {
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-old-ui'],
+            primaryShareId: 'share-old-ui',
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          ],
+          subSessions: [],
+        };
+      }
+      if (target.kind === 'server') {
+        serverUpgradeAttempts += 1;
+        throw new Error('transient 503 old UI upgrade');
+      }
+      const lastCall = openSharedEntryOptionsMock.mock.calls.at(-1);
+      uiPostSignal = (lastCall?.[1] as { signal?: AbortSignal } | undefined)?.signal;
+      return uiPostDeferred;
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(serverUpgradeAttempts).toBe(1));
+
+      // Click the same-server sidebar entry (uses default omitted options.source -> 'ui')
+      const altBtn = (await screen.findByText('Alt Shared Tab UI')).closest('button')!;
+      fireEvent.click(altBtn);
+      await waitFor(() => expect(uiPostSignal).toBeDefined());
+      expect(uiPostSignal?.aborted).toBe(false);
+
+      fakeNow += 20_000;
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(discoveryCalls).toBe(3));
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    expect(uiPostSignal?.aborted).toBe(false);
+    expect(serverUpgradeAttempts).toBe(1);
+
+    await act(async () => {
+      resolveUiPost({
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: altUiGrant.target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['share-alt-ui'],
+          primaryShareId: 'share-alt-ui',
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_alt_brain', title: 'Alt', state: 'running', agentType: 'codex-sdk' },
+        ],
+        subSessions: [],
+      });
+    });
+
+    expect(await screen.findByTestId('session-pane-deck_alt_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('preserves the requested tab when an undiscovered same-server external route is opened after an older failed upgrade, and upgrades only on a newer matching discovery', async () => {
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-old-srv');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const oldServerGrant = {
+      id: 'share-old-srv',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'viewer' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server Old',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const altServerGrant = {
+      id: 'share-alt-new',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server Alt',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+
+    let discoveryCalls = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      discoveryCalls += 1;
+      if (discoveryCalls === 1) return [];
+      if (discoveryCalls === 2) return [oldServerGrant];
+      // Discovery #3 includes the newly granted server share matching share-alt-new
+      return [oldServerGrant, altServerGrant];
+    });
+
+    let serverOpenCount = 0;
+    let resolveAltFallback!: (val: unknown) => void;
+    const altFallbackDeferred = new Promise((resolve) => {
+      resolveAltFallback = resolve;
+    });
+    let altFallbackSignal: AbortSignal | undefined;
+
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      if (target.kind === 'main' && target.sessionName === 'deck_beta_brain') {
+        return {
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+          coverage: {
+            effectiveRole: 'viewer',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-old-srv'],
+            primaryShareId: 'share-old-srv',
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          ],
+          subSessions: [],
+        };
+      }
+      if (target.kind === 'main' && target.sessionName === 'deck_alt_brain') {
+        const lastCall = openSharedEntryOptionsMock.mock.calls.at(-1);
+        altFallbackSignal = (lastCall?.[1] as { signal?: AbortSignal } | undefined)?.signal;
+        return altFallbackDeferred;
+      }
+      serverOpenCount += 1;
+      if (serverOpenCount === 1) {
+        throw new Error('transient 503 old upgrade');
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: altServerGrant.target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['share-alt-new'],
+          primaryShareId: 'share-alt-new',
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'codex-sdk' },
+          { sessionName: 'deck_alt_brain', title: 'Alt', state: 'running', agentType: 'claude-code-sdk' },
+          { sessionName: 'deck_gamma_brain', title: 'Control Center', state: 'idle', agentType: 'codex-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      // Discovery #2 sees oldServerGrant; old upgrade fails transiently (seq=2)
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(serverOpenCount).toBe(1));
+
+      // Navigate to an undiscovered same-server external route (not in discovery #2's snapshot)
+      // Do NOT trigger a new discovery yet!
+      await act(async () => {
+        window.location.hash = '#/srv-shared/deck_alt_brain?shared=share-alt-new';
+        window.dispatchEvent(new Event('hashchange'));
+      });
+      await waitFor(() => expect(altFallbackSignal).toBeDefined());
+      // Stale snapshot from discovery #2 must NOT trigger an upgrade or abort altFallbackSignal
+      expect(altFallbackSignal?.aborted).toBe(false);
+      expect(serverOpenCount).toBe(1);
+
+      await act(async () => {
+        resolveAltFallback({
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_alt_brain' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-alt-new'],
+            primaryShareId: 'share-alt-new',
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_alt_brain', title: 'Alt', state: 'running', agentType: 'claude-code-sdk' },
+          ],
+          subSessions: [],
+        });
+      });
+
+      expect(await screen.findByTestId('session-pane-deck_alt_brain')).toBeTruthy();
+      expect(window.location.hash).toBe('#/srv-shared/deck_alt_brain?shared=share-alt-new');
+      expect(altFallbackSignal?.aborted).toBe(false);
+      expect(serverOpenCount).toBe(1);
+
+      // Subsequent discovery #3 resolves matching share-alt-new server grant -> upgrades keeping deck_alt_brain
+      fakeNow += 20_000;
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(serverOpenCount).toBe(2));
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    expect(await screen.findByTestId('session-pane-deck_alt_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_alt_brain').getAttribute('data-is-active')).toBe('true');
+    expect(screen.getByText('tabs-select-deck_gamma_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('startup hash and remembered-tab restore prefer covering server participant share over overlapping main share while selecting the requested tab and preserving viewer+participant boundary', async () => {
+    const serverPart = {
+      id: 'share-server-all',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const mainPart = {
+      id: 'share-main-rules',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Rules',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    };
+
+    history.replaceState(null, '', '/#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    sessionStorage.setItem('imcodes:shared-tab-restore:v1', JSON.stringify({
+      version: 1,
+      entryId: mainPart.id,
+      serverId: 'srv-shared',
+      targetKey: 'main:srv-shared:deck_soft_dev_rules_brain',
+    }));
+
+    discoverSharedEntriesMock.mockResolvedValue([mainPart, serverPart]);
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string }) => ({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: [serverPart.id, mainPart.id],
+        primaryShareId: serverPart.id,
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_alpha_other_brain', title: 'Other', state: 'idle', agentType: 'codex-sdk' },
+        { sessionName: 'deck_soft_dev_rules_brain', title: 'Rules', state: 'running', agentType: 'agy-sdk' },
+      ],
+      subSessions: [],
+    }));
+
+    const { App } = await importApp();
+    const { unmount } = render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(openSharedEntryMock).toHaveBeenCalledWith({ kind: 'server', serverId: 'srv-shared' });
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-is-active')).toBe('true');
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-share-role')).toBe('participant');
+    expect(screen.getByText('tabs-select-deck_alpha_other_brain')).toBeTruthy();
+    expect(window.location.hash).toBe('#/srv-shared/deck_soft_dev_rules_brain?shared=share-server-all');
+
+    unmount();
+    cleanup();
+
+    // Boundary check: whole-server viewer + main participant must keep main participant (no downgrade)
+    openSharedEntryMock.mockClear();
+    const serverViewer = { ...serverPart, id: 'share-server-viewer', role: 'viewer' as const };
+    history.replaceState(null, '', '/#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules');
+    discoverSharedEntriesMock.mockResolvedValue([mainPart, serverViewer]);
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => ({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target,
+      coverage: {
+        effectiveRole: target.kind === 'main' ? 'participant' : 'viewer',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: [mainPart.id],
+        primaryShareId: mainPart.id,
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_soft_dev_rules_brain', title: 'Rules', state: 'running', agentType: 'agy-sdk' },
+      ],
+      subSessions: [],
+    }));
+
+    render(<App />);
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(openSharedEntryMock).toHaveBeenCalledWith(mainPart.target);
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-share-role')).toBe('participant');
+  }, 20_000);
+
+  it('falls back to original valid main share when covering server share returns 403 share-revoked on startup and same-server external route', async () => {
+    const { ApiError } = await import('../src/api.js');
+    const serverPart = {
+      id: 'share-server-revoking',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const mainOther = {
+      id: 'share-main-other',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Other Main',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_alpha_other_brain' },
+    };
+    const mainRules = {
+      id: 'share-main-rules',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Rules',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    };
+
+    // 1. Startup restore: discovery returns [mainRules, serverPart], then [mainRules];
+    // serverPart returns 403 share-revoked, so startup retries mainRules cleanly.
+    history.replaceState(null, '', '/#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    let discoveryCall = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      discoveryCall += 1;
+      if (discoveryCall === 1) return [mainRules, serverPart];
+      return [mainRules];
+    });
+    const startupTargets: Array<{ kind: string; sessionName?: string }> = [];
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      startupTargets.push(target);
+      if (target.kind === 'server') {
+        throw new ApiError(403, JSON.stringify({ error: 'forbidden', reason: 'share-revoked' }));
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [mainRules.id],
+          primaryShareId: mainRules.id,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_soft_dev_rules_brain', title: 'Rules', state: 'running', agentType: 'agy-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App } = await importApp();
+    const { unmount } = render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(startupTargets).toEqual([
+      { kind: 'server', serverId: 'srv-shared' },
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    ]);
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-is-active')).toBe('true');
+    expect(window.location.hash).toBe('#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules');
+
+    unmount();
+    cleanup();
+
+    // 2. Same-server external hash navigation: open mainOther first, focus discovery later
+    // adds serverPart, and then navigating externally to mainRules while serverPart is
+    // revoked (403) retries mainRules cleanly and never picks denied serverPart again.
+    openSharedEntryMock.mockClear();
+    history.replaceState(null, '', '/#/srv-shared/deck_alpha_other_brain?shared=share-main-other');
+    let extDiscoveryCall = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      extDiscoveryCall += 1;
+      if (extDiscoveryCall === 1) return [mainOther, mainRules];
+      return [mainOther, mainRules, serverPart];
+    });
+    const externalTargets: Array<{ kind: string; sessionName?: string }> = [];
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      externalTargets.push(target);
+      if (target.kind === 'server') {
+        throw new ApiError(403, JSON.stringify({ error: 'forbidden', reason: 'share-revoked' }));
+      }
+      const sessName = target.sessionName ?? 'deck_alpha_other_brain';
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [sessName === 'deck_soft_dev_rules_brain' ? mainRules.id : mainOther.id],
+          primaryShareId: sessName === 'deck_soft_dev_rules_brain' ? mainRules.id : mainOther.id,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: sessName, title: sessName, state: 'running', agentType: 'agy-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    render(<App />);
+    expect(await screen.findByTestId('session-pane-deck_alpha_other_brain')).toBeTruthy();
+
+    const realDateNow = Date.now;
+    Date.now = () => realDateNow() + 20_000;
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(extDiscoveryCall).toBeGreaterThanOrEqual(2));
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    await act(async () => {
+      window.location.hash = '#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules';
+      window.dispatchEvent(new Event('hashchange'));
+    });
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(externalTargets).toEqual([
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_alpha_other_brain' },
+      { kind: 'server', serverId: 'srv-shared' },
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    ]);
+
+    // Denied serverPart stays excluded from findSharedEntryForHash / external route
+    externalTargets.length = 0;
+    await act(async () => {
+      window.location.hash = '#/srv-shared/deck_alpha_other_brain';
+      window.dispatchEvent(new Event('hashchange'));
+    });
+    expect(await screen.findByTestId('session-pane-deck_alpha_other_brain')).toBeTruthy();
+    expect(externalTargets).toEqual([
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_alpha_other_brain' },
+    ]);
+  }, 20_000);
+
+  it('direct main entry click without options preserves the clicked tab even when /shares/open returns widened server target with sibling first', async () => {
+    const mainRules = {
+      id: 'share-main-rules',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Clicked Rules Entry',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    };
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    discoverSharedEntriesMock.mockResolvedValue([mainRules]);
+    openSharedEntryMock.mockImplementation(async () => ({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target: { kind: 'server', serverId: 'srv-shared' },
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-server-all', mainRules.id],
+        primaryShareId: 'share-server-all',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_first_sibling_brain', title: 'First Sibling', state: 'idle', agentType: 'codex-sdk' },
+        { sessionName: 'deck_soft_dev_rules_brain', title: 'Rules', state: 'running', agentType: 'agy-sdk' },
+      ],
+      subSessions: [],
+    }));
+
+    const { App } = await importApp();
+    render(<App />);
+
+    const clickedBtn = (await screen.findByText('Clicked Rules Entry')).closest('button')!;
+    fireEvent.click(clickedBtn);
+
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-is-active')).toBe('true');
+    expect(screen.getByText('tabs-select-deck_first_sibling_brain')).toBeTruthy();
+    expect(screen.getByText('tabs-select-deck_soft_dev_rules_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('preserves active Beta tab when upgraded server grant is later revoked leaving Gamma first and Beta main, then falls back generically if Beta is also revoked', async () => {
+    const serverAll = {
+      id: 'share-server-all',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const gammaMain = {
+      id: 'share-main-gamma',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Gamma',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_gamma_brain' },
+    };
+    const betaMain = {
+      id: 'share-main-beta',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Beta',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+    };
+
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-main-beta');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    let discoveryStep = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      discoveryStep += 1;
+      if (discoveryStep === 1) return [gammaMain, betaMain, serverAll];
+      if (discoveryStep === 2) return [gammaMain, betaMain];
+      return [gammaMain];
+    });
+    const openCalls: Array<{ kind: string; sessionName?: string }> = [];
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      openCalls.push(target);
+      if (target.kind === 'server') {
+        return {
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target,
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: [serverAll.id, betaMain.id],
+            primaryShareId: serverAll.id,
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_gamma_brain', title: 'Gamma', state: 'idle', agentType: 'codex-sdk' },
+            { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'agy-sdk' },
+          ],
+          subSessions: [],
+        };
+      }
+      const sessName = target.sessionName ?? 'deck_gamma_brain';
+      const entryId = sessName === 'deck_beta_brain' ? betaMain.id : gammaMain.id;
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [entryId],
+          primaryShareId: entryId,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: sessName, title: sessName, state: 'running', agentType: 'agy-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+    expect(openCalls).toEqual([{ kind: 'server', serverId: 'srv-shared' }]);
+
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      // Discovery #2 removes serverAll while keeping [gammaMain, betaMain]:
+      // must retry betaMain directly, keep Beta active, and persist share-main-beta in URL hash.
+      openCalls.length = 0;
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(openCalls).toEqual([
+        { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+      ]));
+      expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-shared/deck_beta_brain?shared=share-main-beta');
+
+      // Discovery #3 removes betaMain too -> generic fallback opens remaining gammaMain.
+      fakeNow += 20_000;
+      openCalls.length = 0;
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(openCalls).toEqual([
+        { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_gamma_brain' },
+      ]));
+      expect(await screen.findByTestId('session-pane-deck_gamma_brain')).toBeTruthy();
+      expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-shared/deck_gamma_brain?shared=share-main-gamma');
+    } finally {
+      Date.now = realDateNow;
+    }
+  }, 20_000);
+
+  it('tracks existingServerSharesLoaded across deferred load and excludes expired managed shares from outgoing badge state', async () => {
+    const expiredServerGrant = {
+      id: 'srv-grant-exp',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: Date.now() - 30_000,
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+    const expiredSubGrant = {
+      id: 'sub-grant-exp',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'participant',
+      status: 'active',
+      expiresAt: Date.now() - 60_000,
+      target: { kind: 'subsession', serverId: 'srv-1', subSessionId: 'sub-exp' },
+    };
+    const activeServerGrant = {
+      id: 'srv-grant-1',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: Date.now() + 60_000,
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+
+    let resolveShares!: (value: any[]) => void;
+    listManagedSharesForServerMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveShares = resolve;
+    }));
+    useSubSessionsState.subSessions = [{
+      id: 'sub-exp',
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_alpha_exp',
+      parentSession: 'deck_alpha_brain',
+      label: 'Sub Exp',
+      type: 'claude-code',
+      state: 'idle',
+      runtimeType: 'process',
+    }];
+    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+    const { App } = await importApp();
+    render(<App />);
+    await waitFor(() => expect(listManagedSharesForServerMock).toHaveBeenCalledWith('srv-1'));
+
+    fireEvent.click(screen.getByText('subbar-open-sub-exp'));
+    fireEvent.click(await screen.findByText('sub-window-share-sub-exp'));
+
+    const dialog = screen.getByTestId('share-session-dialog');
+    expect(dialog.getAttribute('data-shares-loaded')).toBe('false');
+    expect(dialog.getAttribute('data-shares-count')).toBe('0');
+
+    resolveShares([expiredServerGrant, expiredSubGrant]);
+    await waitFor(() => {
+      expect(screen.getByTestId('share-session-dialog').getAttribute('data-shares-loaded')).toBe('true');
+      expect(screen.getByTestId('share-session-dialog').getAttribute('data-shares-count')).toBe('2');
+    });
+
+    // Expired active-status server & sub-session shares must NOT produce outgoing shared state.
+    expect(screen.getByTestId('sub-session-window-sub-exp').getAttribute('data-shared-outgoing')).toBe('false');
+
+    // Refreshing with a valid non-expired share activates outgoing shared state.
+    listManagedSharesForServerMock.mockResolvedValue([activeServerGrant]);
+    fireEvent.click(screen.getByText('share-session-refresh'));
+    await waitFor(() => {
+      expect(screen.getByTestId('sub-session-window-sub-exp').getAttribute('data-shared-outgoing')).toBe('true');
+    });
+  });
+
+  it('lets EnterpriseConsole open ControlledNodesPanel above overlay with initialTab and one-shot onClose', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const closeInstallSpy = vi.fn();
+    const closeTeamsSpy = vi.fn();
+    let activeInstallSpy = closeInstallSpy;
+    enterpriseMockState.enabled = true;
+    enterpriseMockState.canAccessPanel = vi.fn(() => true);
+    enterpriseMockState.EnterpriseConsole = (({ onBack, onOpenControlledNodes }: any) => (
+      <div data-testid="enterprise-console-root">
+        <button
+          data-testid="ee-open-install"
+          onClick={() => onOpenControlledNodes?.({ initialTab: 'install', onClose: activeInstallSpy })}
+        >
+          open-install
+        </button>
+        <button
+          data-testid="ee-open-teams"
+          onClick={() => onOpenControlledNodes?.({ initialTab: 'teams', onClose: closeTeamsSpy })}
+        >
+          open-teams
+        </button>
+        <button data-testid="ee-close" onClick={onBack}>
+          close-ee
+        </button>
+      </div>
+    )) as any;
+
+    const { App } = await importApp();
+    render(<App />);
+
+    fireEvent.click(await screen.findByTestId('desktop-enterprise-console-btn'));
+    const eeOverlay = await screen.findByTestId('enterprise-console-overlay');
+    const eeOverlayZ = Number(eeOverlay.style.zIndex);
+    expect(eeOverlayZ).toBe(9999);
+
+    // 1. Open ControlledNodesPanel on 'install' from Enterprise Console -> elevated zIndex > 9999, EE stays open.
+    fireEvent.click(await screen.findByTestId('ee-open-install'));
+    const cnFloating = await screen.findByTestId('floating-panel-controlled-nodes');
+    expect(Number(cnFloating.style.zIndex)).toBeGreaterThan(eeOverlayZ);
+    expect(screen.getByTestId('enterprise-console-overlay')).toBeTruthy();
+    expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('install');
+    const firstNonce = Number(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab-nonce'));
+    expect(firstNonce).toBeGreaterThan(0);
+
+    // 2. Re-open while open with a different tab and callback -> switches tab and replaces callback without firing old one prematurely.
+    fireEvent.click(screen.getByTestId('ee-open-teams'));
+    await waitFor(() => {
+      expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('teams');
+    });
+    expect(Number(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab-nonce'))).toBeGreaterThan(firstNonce);
+    expect(closeInstallSpy).not.toHaveBeenCalled();
+
+    // 3. Closing FloatingPanel invokes active onClose exactly once.
+    const closeBtn = cnFloating.querySelector('button')!; // floating-focus / pin / toggle-max / floating-close
+    const floatingCloseBtn = Array.from(cnFloating.querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!;
+    expect(closeBtn).toBeTruthy();
+    fireEvent.click(floatingCloseBtn);
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(closeTeamsSpy).toHaveBeenCalledTimes(1);
+    expect(closeInstallSpy).not.toHaveBeenCalled();
+
+    // 4. Close Enterprise Console, then trigger normal zero-arg open -> default 'machines', normal zIndex < 9999, stale callback never fires.
+    fireEvent.click(screen.getByTestId('ee-close'));
+    await waitFor(() => expect(screen.queryByTestId('enterprise-console-overlay')).toBeNull());
+
+    fireEvent.click(screen.getByTestId('sidebar-panel').querySelector('.controlled-nodes-shortcut-main')! as Element);
+    const normalCnFloating = await screen.findByTestId('floating-panel-controlled-nodes');
+    expect(Number(normalCnFloating.style.zIndex)).toBeLessThan(9999);
+    expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('machines');
+    fireEvent.click(Array.from(normalCnFloating.querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!);
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(closeTeamsSpy).toHaveBeenCalledTimes(1);
+
+    // 5. Closing via Ctrl+0 (returnToMainWindow) or deck:navigate while Enterprise Console stays open
+    // consumes and invokes onClose once, never firing stale callbacks on later normal closes or EE close.
+    fireEvent.click(await screen.findByTestId('desktop-enterprise-console-btn'));
+    expect(await screen.findByTestId('enterprise-console-overlay')).toBeTruthy();
+
+    const ctrlZeroSpy = vi.fn();
+    activeInstallSpy = ctrlZeroSpy;
+    fireEvent.click(screen.getByTestId('ee-open-install'));
+    expect(await screen.findByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '0', code: 'Digit0', ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(screen.getByTestId('enterprise-console-overlay')).toBeTruthy();
+    expect(ctrlZeroSpy).toHaveBeenCalledTimes(1);
+
+    // deck:navigate while Controlled Nodes is open from Enterprise Console also consumes onClose once.
+    const deckNavSpy = vi.fn();
+    activeInstallSpy = deckNavSpy;
+    fireEvent.click(screen.getByTestId('ee-open-install'));
+    expect(await screen.findByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { serverId: 'srv-1', session: 'deck_alpha_brain' } }));
+    });
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(screen.getByTestId('enterprise-console-overlay')).toBeTruthy();
+    expect(deckNavSpy).toHaveBeenCalledTimes(1);
+
+    // Leaving Enterprise Console via onBack clears any unconsumed onClose WITHOUT invoking it.
+    const unclosedSpy = vi.fn();
+    activeInstallSpy = unclosedSpy;
+    fireEvent.click(screen.getByTestId('ee-open-install'));
+    expect(await screen.findByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('ee-close'));
+    await waitFor(() => expect(screen.queryByTestId('enterprise-console-overlay')).toBeNull());
+    expect(unclosedSpy).not.toHaveBeenCalled();
+
+    // Closing the still-mounted normal panel afterwards never triggers the discarded callback.
+    const afterLeaveCn = await screen.findByTestId('floating-panel-controlled-nodes');
+    fireEvent.click(Array.from(afterLeaveCn.querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!);
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(unclosedSpy).not.toHaveBeenCalled();
+    expect(ctrlZeroSpy).toHaveBeenCalledTimes(1);
+    expect(deckNavSpy).toHaveBeenCalledTimes(1);
+
+    // 6. Also works on mobile viewports when opened from Enterprise Console (renders above 9999 overlay).
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      const mobileCloseSpy = vi.fn();
+      activeInstallSpy = mobileCloseSpy;
+      cleanup();
+      render(<App />);
+      fireEvent.click(await screen.findByTestId('mobile-enterprise-console-btn'));
+      expect(await screen.findByTestId('enterprise-console-overlay')).toBeTruthy();
+      fireEvent.click(await screen.findByTestId('ee-open-install'));
+      const mobileCn = await screen.findByTestId('floating-panel-controlled-nodes');
+      expect(Number(mobileCn.style.zIndex)).toBeGreaterThan(9999);
+      expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('install');
+      fireEvent.click(Array.from(mobileCn.querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!);
+      await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+      expect(mobileCloseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  }, 15000);
+
+  it('shows localized error toast for CODEX_UNSUPPORTED_PRESET_PROTOCOL session.error and keeps incognito session out of watch projection', async () => {
+    const { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } = await import('@shared/cc-presets.js');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    const { watchProjectionStore } = await import('../src/watch-projection.js');
+    const view = render(<App />);
+
+    expect(await screen.findByText('session-tabs')).toBeTruthy();
+    const ws = await getActiveWsClient();
+
+    vi.mocked(watchProjectionStore.pushDurableEvent).mockClear();
+    await act(async () => {
+      ws.emit({
+        type: 'session.error',
+        id: 'sub-stale-chat',
+        session: 'deck_sub_sub-stale-chat',
+        sessionName: 'deck_sub_sub-stale-chat',
+        project: 'deck_alpha_brain',
+        errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        message: 'Raw English fallback text',
+      });
+    });
+
+    await waitFor(() => {
+      const errToast = view.container.querySelector('.toast.toast-error');
+      expect(errToast?.textContent).toContain('ccPreset.codexChatIncompatible');
+    });
+    expect(vi.mocked(watchProjectionStore.pushDurableEvent)).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'session.error',
+      project: 'deck_alpha_brain',
+      message: 'ccPreset.codexChatIncompatible',
+    }));
+
+    vi.mocked(watchProjectionStore.pushDurableEvent).mockClear();
+    await act(async () => {
+      ws.emit({
+        type: 'session.error',
+        id: 'sub-stale-incog',
+        session: 'deck_sub_sub-stale-incog',
+        sessionName: 'deck_sub_sub-stale-incog',
+        project: 'deck_alpha_brain',
+        incognito: true,
+        errorCode: CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE,
+        message: 'Raw English fallback text',
+      });
+    });
+
+    await waitFor(() => {
+      const errToasts = Array.from(view.container.querySelectorAll('.toast.toast-error'));
+      expect(errToasts.some((el) => el.textContent?.includes('ccPreset.codexChatIncompatible'))).toBe(true);
+    });
+    expect(vi.mocked(watchProjectionStore.pushDurableEvent)).not.toHaveBeenCalled();
+  }, 15000);
+
+  it('closes open technical panels on entering Non-Developer Mode and exposes machine-wide cross-session stop buttons until terminal state', async () => {
+    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_beta_brain');
+
+    const { App } = await importApp();
+    const { UsageFooter } = await import('../src/components/UsageFooter.js');
+    const view = render(
+      <>
+        <App />
+        <UsageFooter
+          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
+          sessionName="deck_beta_brain"
+          agentType="claude-code-sdk"
+        />
+      </>,
+    );
+
+    expect(await screen.findByText('session-tabs')).toBeTruthy();
+    const ws = await getActiveWsClient();
+
+    // Session alpha runs both a P2P team discussion and an OpenSpec Auto-Deliver run, while UI is on session beta.
+    await act(async () => {
+      ws.emit({
+        type: P2P_WORKFLOW_MSG.RUN_UPDATE,
+        run: {
+          id: 'run-alpha',
+          initiatorSession: 'deck_alpha_brain',
+          mainSession: 'deck_alpha_brain',
+          state: 'running',
+          current_round: 1,
+          max_rounds: 2,
+          mode_key: 'brainstorm',
+        },
+      });
+    });
+
+    // Open technical Discussions panel in Developer Mode first
+    fireEvent.click(screen.getByText('subbar-discussions'));
+    expect(await screen.findByTestId('floating-panel-discussions')).toBeTruthy();
+
+    // Switch global Non-Developer Mode ON via UsageFooter toggle
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+
+    // Open detail panels close immediately and App requests machine-wide active Auto-Deliver runs
+    await waitFor(() => {
+      expect(screen.queryByTestId('floating-panel-discussions')).toBeNull();
+    });
+
+    await act(async () => {
+      ws.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        rows: [
+          {
+            visibility: 'full',
+            projectionVersion: 1,
+            runId: 'ad-run-alpha',
+            changeName: 'alpha-change',
+            presetId: 'standard',
+            status: 'implementation_task_loop',
+            stage: 'implementation_task_loop',
+            owningMainSessionName: 'deck_alpha_brain',
+            launchedFromSessionName: 'deck_alpha_brain',
+            targetImplementationSessionName: 'deck_alpha_brain',
+            elapsedMs: 1200,
+          },
+        ],
+      });
+    });
+
+    // Session beta in Non-Developer Mode exposes concise Stop buttons for BOTH of session alpha's active workflows
+    const discStopBtn = await screen.findByTestId('mock-nd-stop-disc-p2p_run-alpha');
+    const autoStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-run-alpha');
+
+    // Stopping sends daemon commands and keeps buttons visible until terminal ack/state
+    fireEvent.click(discStopBtn);
+    fireEvent.click(autoStopBtn);
+    await waitFor(() => {
+      expect(discStopBtn.hasAttribute('disabled')).toBe(true);
+      expect(autoStopBtn.hasAttribute('disabled')).toBe(true);
+    });
+
+    // Failure on stop ACK re-enables for retry and keeps the stop button present
+    await act(async () => {
+      ws.emit({ type: P2P_WORKFLOW_MSG.CANCEL_RESPONSE, ok: false, runId: 'run-alpha' });
+      ws.emit({ type: OPENSPEC_AUTO_DELIVER_MSG.STOP_ACK, ok: false, runId: 'ad-run-alpha' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('mock-nd-stop-disc-p2p_run-alpha').getAttribute('data-stop-failed')).toBe('true');
+      expect(screen.getByTestId('mock-nd-stop-auto-ad-run-alpha').getAttribute('data-stop-failed')).toBe('true');
+    });
+
+    // Terminal events remove both Stop buttons cleanly
+    await act(async () => {
+      ws.emit({ type: P2P_WORKFLOW_MSG.CANCEL_RESPONSE, ok: true, runId: 'run-alpha' });
+      ws.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.TERMINAL,
+        projection: {
+          visibility: 'full',
+          projectionVersion: 2,
+          runId: 'ad-run-alpha',
+          changeName: 'alpha-change',
+          presetId: 'standard',
+          status: 'stopped',
+          stage: 'stopped',
+          terminal: true,
+          owningMainSessionName: 'deck_alpha_brain',
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('mock-nd-stop-disc-p2p_run-alpha')).toBeNull();
+      expect(screen.queryByTestId('mock-nd-stop-auto-ad-run-alpha')).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    nonDevMockState.set('developer');
+    view.unmount();
+  }, 15000);
+
+  it('keeps cross-session Stop buttons for a shared participant switching into Non-Developer Mode on another session', async () => {
+    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-tab-b');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const shareBeta = {
+      id: 'share-tab-b',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Beta',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+    };
+    const shareAlpha = {
+      id: 'share-tab-a',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Alpha',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_alpha_brain' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([shareBeta, shareAlpha]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target: shareBeta.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-tab-b', 'share-tab-a'],
+        primaryShareId: 'share-tab-b',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_beta_brain', title: 'Beta', state: 'idle', agentType: 'claude-code-sdk' },
+        { sessionName: 'deck_alpha_brain', title: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [],
+    });
+
+    const { App } = await importApp();
+    const { UsageFooter } = await import('../src/components/UsageFooter.js');
+    const view = render(
+      <>
+        <App />
+        <UsageFooter
+          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
+          sessionName="deck_beta_brain"
+          agentType="claude-code-sdk"
+        />
+      </>,
+    );
+
+    await screen.findByTestId('session-pane-deck_beta_brain');
+    const sharedWs = await waitFor(() => {
+      const found = wsInstances.find((instance) => (instance.options?.shareTarget as { kind?: string } | undefined)?.kind === 'main');
+      if (!found) throw new Error('missing share ws');
+      return found;
+    });
+
+    // Participant receives active Auto-Deliver projection for authorized session alpha while viewing session beta
+    await act(async () => {
+      sharedWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
+        projection: {
+          visibility: 'full',
+          projectionVersion: 1,
+          runId: 'ad-shared-alpha',
+          changeName: 'alpha-shared-change',
+          presetId: 'standard',
+          status: 'implementation_task_loop',
+          stage: 'implementation_task_loop',
+          owningMainSessionName: 'deck_alpha_brain',
+          launchedFromSessionName: 'deck_alpha_brain',
+          targetImplementationSessionName: 'deck_alpha_brain',
+        },
+      });
+    });
+
+    // Enter Non-Developer Mode -> scoped share must NOT send targetless LIST_REQUEST that wipes alpha's run
+    sharedWs.send.mockClear();
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mock-nd-stop-auto-ad-shared-alpha')).toBeTruthy();
+    });
+    const listRequests = sharedWs.send.mock.calls
+      .map((c) => c[0] as { type?: string; sessionName?: string; requestId?: string })
+      .filter((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST);
+    expect(listRequests.every((r) => typeof r.sessionName === 'string' && r.sessionName.length > 0)).toBe(true);
+
+    // Even if a stale targetless empty LIST_RESPONSE arrives from an older server, alpha's Stop button stays intact
+    await act(async () => {
+      sharedWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        requestId: 'legacy-targetless',
+        rows: [],
+      });
+    });
+    const alphaStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-shared-alpha');
+    fireEvent.click(alphaStopBtn);
+    await waitFor(() => {
+      expect(sharedWs.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
+        sessionName: 'deck_alpha_brain',
+        runId: 'ad-shared-alpha',
+      }));
+    });
+
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    nonDevMockState.set('developer');
+    view.unmount();
+  }, 20000);
+
+  it('preserves active cross-session Stop buttons and queries participant sessions when an older server rejects a whole-server share targetless LIST_REQUEST with empty rows', async () => {
+    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
+    history.replaceState(null, '', '/#/srv-whole-old/deck_beta_brain?shared=share-srv-old');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const serverShare = {
+      id: 'share-srv-old',
+      serverId: 'srv-whole-old',
+      serverName: 'Whole Shared Old Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Server',
+      target: { kind: 'server' as const, serverId: 'srv-whole-old' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([serverShare]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-whole-old', name: 'Whole Shared Old Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target: serverShare.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-srv-old'],
+        primaryShareId: 'share-srv-old',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_beta_brain', title: 'Beta', state: 'idle', agentType: 'claude-code-sdk' },
+        { sessionName: 'deck_alpha_brain', title: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [],
+    });
+
+    const { App } = await importApp();
+    const { UsageFooter } = await import('../src/components/UsageFooter.js');
+    const view = render(
+      <>
+        <App />
+        <UsageFooter
+          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
+          sessionName="deck_beta_brain"
+          agentType="claude-code-sdk"
+        />
+      </>,
+    );
+
+    await screen.findByTestId('session-pane-deck_beta_brain');
+    const serverWs = await waitFor(() => {
+      const found = wsInstances.find((instance) => (instance.options?.shareTarget as { kind?: string } | undefined)?.kind === 'server' && instance.messageHandlers.length > 0);
+      if (!found) throw new Error('missing whole-server share ws');
+      return found;
+    });
+    await act(async () => {
+      serverWs.emit({ type: 'session.event', event: 'connected' });
+    });
+
+    // 1) Whole-server participant receives active Auto-Deliver projection for session A while on session B
+    await act(async () => {
+      serverWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
+        projection: {
+          visibility: 'full',
+          projectionVersion: 1,
+          runId: 'ad-whole-old-alpha',
+          changeName: 'alpha-change',
+          presetId: 'standard',
+          status: 'implementation_task_loop',
+          stage: 'implementation_task_loop',
+          owningMainSessionName: 'deck_alpha_brain',
+          launchedFromSessionName: 'deck_alpha_brain',
+          targetImplementationSessionName: 'deck_alpha_brain',
+        },
+      });
+    });
+
+    // 2) Switch mode on session B -> browser issues targetless LIST_REQUEST
+    serverWs.send.mockClear();
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+
+    const targetlessListReq = await waitFor(() => {
+      const req = serverWs.send.mock.calls
+        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
+        .find((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && !m.sessionName);
+      if (!req?.requestId) throw new Error('missing targetless list request');
+      return req;
+    });
+
+    // 3) Simulate older bridge (fc79e41a) returning empty rows WITHOUT `authoritative: true`
+    serverWs.send.mockClear();
+    await act(async () => {
+      serverWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        requestId: targetlessListReq.requestId,
+        rows: [],
+      });
+    });
+
+    // Active run A MUST stay visible, AND browser falls back to authorized participant-scoped LIST_REQUESTs
+    expect(await screen.findByTestId('mock-nd-stop-auto-ad-whole-old-alpha')).toBeTruthy();
+    const scopedReqs = await waitFor(() => {
+      const list = serverWs.send.mock.calls
+        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
+        .filter((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && typeof m.sessionName === 'string' && m.sessionName.length > 0);
+      if (!list.some((m) => m.sessionName === 'deck_alpha_brain') || !list.some((m) => m.sessionName === 'deck_beta_brain')) {
+        throw new Error('missing scoped fallback requests');
+      }
+      return list;
+    });
+
+    // 4) Scoped responses arrive: B has rows=[], A has [run-a]; A's Stop button stays interactive
+    const reqB = scopedReqs.find((r) => r.sessionName === 'deck_beta_brain')!;
+    const reqA = scopedReqs.find((r) => r.sessionName === 'deck_alpha_brain')!;
+    await act(async () => {
+      serverWs.emit({ type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE, requestId: reqB.requestId, rows: [] });
+      serverWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        requestId: reqA.requestId,
+        rows: [{
+          visibility: 'full',
+          projectionVersion: 1,
+          runId: 'ad-whole-old-alpha',
+          changeName: 'alpha-change',
+          presetId: 'standard',
+          status: 'implementation_task_loop',
+          stage: 'implementation_task_loop',
+          owningMainSessionName: 'deck_alpha_brain',
+          launchedFromSessionName: 'deck_alpha_brain',
+          targetImplementationSessionName: 'deck_alpha_brain',
+        }],
+      });
+    });
+
+    const alphaStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-whole-old-alpha');
+    fireEvent.click(alphaStopBtn);
+    await waitFor(() => {
+      expect(serverWs.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
+        sessionName: 'deck_alpha_brain',
+        runId: 'ad-whole-old-alpha',
+      }));
+    });
+
+    // 5) Conversely, an explicit `authoritative: true` empty full list from a new server clears completed runs
+    serverWs.send.mockClear();
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    const authTargetlessReq = await waitFor(() => {
+      const req = serverWs.send.mock.calls
+        .map((c) => c[0] as { type?: string; requestId?: string; sessionName?: string })
+        .find((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST && !m.sessionName);
+      if (!req?.requestId) throw new Error('missing second targetless list request');
+      return req;
+    });
+    await act(async () => {
+      serverWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        requestId: authTargetlessReq.requestId,
+        rows: [],
+        authoritative: true,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('mock-nd-stop-auto-ad-whole-old-alpha')).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    nonDevMockState.set('developer');
+    view.unmount();
+  }, 20000);
 });

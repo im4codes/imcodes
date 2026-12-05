@@ -239,22 +239,37 @@ export async function handleSessionIdentityPut<
     return c.json({ error: 'identity_source_file_invalid' }, 400);
   }
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
-    const result = await upsertSessionIdentityProfile(c.env.DB, {
-      userId: ownerUserId,
-      scope,
-      scopeKey,
-      content,
-      contentHash: createHash('sha256').update(content).digest('hex'),
-      source: 'web',
-      sourceFile: sourceFile || undefined,
+    const resolvedScopeKey = scopeKey;
+    const myOpSeq = WsBridge.nextUserIdentityOpSeq(ownerUserId);
+    const { result, committedSeq } = await WsBridge.withUserIdentityDbMutation(ownerUserId, async () => {
+      if (WsBridge.isUserIdentityOpSuperseded(ownerUserId, myOpSeq)) {
+        return { result: 'revision_conflict' as const, committedSeq: null as number | null };
+      }
+      const row = await upsertSessionIdentityProfile(c.env.DB, {
+        userId: ownerUserId,
+        scope,
+        scopeKey: resolvedScopeKey,
+        content,
+        contentHash: createHash('sha256').update(content).digest('hex'),
+        source: 'web',
+        sourceFile: sourceFile || undefined,
+      });
+      if (row === 'revision_conflict') {
+        return { result: row, committedSeq: null as number | null };
+      }
+      const committedSeq = WsBridge.commitUserIdentityMutation(ownerUserId, myOpSeq);
+      return { result: row, committedSeq };
     });
     // No expected revision is supplied: identity edits are explicit
     // last-write-wins operations. Keep the impossible defensive branch from
     // masquerading as an optimistic-lock conflict to the UI.
-    if (result === 'revision_conflict') return c.json({ error: 'identity_write_failed' }, 500);
+    if (result === 'revision_conflict' || committedSeq === null) return c.json({ error: 'identity_write_failed' }, 500);
     // Deliver to every online daemon of this account over WS -- never a
     // daemon-initiated HTTP poll (owner rule, tsk_cd_identity_daemon_storage).
-    void WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(ownerUserId, result).catch(() => {});
+    void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
+      preloadedPersonal: result,
+      expectedCommittedSeq: committedSeq,
+    }).catch(() => {});
     return c.json({ profile: result });
   }
   const daemon = await callDaemonLocal(c, serverId, {
@@ -322,8 +337,26 @@ export async function handleSessionIdentityDelete<
     }
   }
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
-    const result = await deleteSessionIdentityProfile(c.env.DB, ownerUserId, scope, scopeKey);
-    if (result === 'deleted') void WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(ownerUserId).catch(() => {});
+    const resolvedScopeKey = scopeKey;
+    const myOpSeq = WsBridge.nextUserIdentityOpSeq(ownerUserId);
+    const { result, committedSeq } = await WsBridge.withUserIdentityDbMutation(ownerUserId, async () => {
+      if (WsBridge.isUserIdentityOpSuperseded(ownerUserId, myOpSeq)) {
+        return { result: 'not_found' as const, committedSeq: null as number | null };
+      }
+      const outcome = await deleteSessionIdentityProfile(c.env.DB, ownerUserId, scope, resolvedScopeKey);
+      if (outcome === 'deleted') {
+        const committedSeq = WsBridge.commitUserIdentityMutation(ownerUserId, myOpSeq);
+        return { result: outcome, committedSeq };
+      }
+      WsBridge.markUserIdentityValidOp(ownerUserId, myOpSeq);
+      return { result: outcome, committedSeq: null as number | null };
+    });
+    if (result === 'deleted' && committedSeq !== null) {
+      void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
+        preloadedPersonal: null,
+        expectedCommittedSeq: committedSeq,
+      }).catch(() => {});
+    }
     return c.json({ deleted: result === 'deleted' });
   }
   const daemon = await callDaemonLocal(c, serverId, {

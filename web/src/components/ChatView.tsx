@@ -35,7 +35,13 @@ import { localizeDaemonUserNoticeEvent } from '../daemon-user-notice-i18n.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { localizeChatDownloadError } from '../chat-download-error.js';
 import { copyToClipboard } from '../util/clipboard.js';
+import {
+  clearTouchHapticTriggered,
+  markTouchHapticTriggered,
+  triggerHaptic,
+} from '../util/haptics.js';
 import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
+import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -62,7 +68,8 @@ import {
   wasMobileNavigationGestureRecentlyActive,
 } from '../mobile-navigation-gestures.js';
 import { h, type ComponentChildren } from 'preact';
-import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback, useContext } from 'preact/hooks';
+import { AskQuestionDismissContext, getPendingQuestionKey, hasPendingQuestionIdentity } from '../ask-question-dismiss.js';
 import { useCoalescedFrame } from '../hooks/useCoalescedFrame.js';
 import { memo, createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -82,7 +89,6 @@ import { getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
 import { getChatTopActionsReserve } from '../chat-top-actions-reserve.js';
 import { formatToolDuration } from '../util/tool-duration.js';
 import {
-  SDK_SUBAGENT_DETAIL_KIND,
   SDK_SUBAGENT_DIAGNOSTIC,
   SDK_SUBAGENT_PROVIDER_KINDS,
   SDK_SUBAGENT_PROVIDERS,
@@ -100,14 +106,15 @@ import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import { AgentTodoList } from './AgentTodoList.js';
 import { DelegationClaimBadge, readDelegationClaimMetadata } from './DelegationClaimBadge.js';
 import { DelegationReplyInstructionCardView, DelegationSenderCardView } from './DelegationProtocolCard.js';
-import { AskQuestionOption, buildAskQuestionAnswer, localizeAskQuestionItem, type AskQuestionItem } from './AskQuestionDialog.js';
+import { AskQuestionClearButton, AskQuestionOption, AskQuestionPagerControls, buildAskQuestionAnswer, localizeAskQuestionItem, useAskQuestionFormState, useHorizontalPager, type AskQuestionItem } from './AskQuestionDialog.js';
 import {
   extractAskQuestionsFromToolCallPayload,
+  getAskQuestionSignature,
   isAskQuestionToolName,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
-import { findTrailingAskQuestion, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
+import { isNonBlockingAskQuestion, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
 import { parseDelegationProtocolMessage } from '@shared/agent-delegation-markers.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
@@ -143,6 +150,7 @@ import {
 } from './ChatLocalImagePreview.js';
 import { HtmlFullscreenPreview, openHtmlPreviewInNewWindow, type HtmlFullscreenPreviewState } from './HtmlFullscreenPreview.js';
 import {
+  findNonLocalReferenceRanges,
   isImagePreviewPath,
   isLikelyDomainPath,
   isLocalChatPath,
@@ -157,6 +165,7 @@ import { shouldUseIosMacTextScale } from '../native-platform.js';
 import { subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { SessionRepoBranchSummary } from './SessionRepoBranchSummary.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { PREF_KEY_MESSAGE_PIN_PREVIEW_MODE, PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import type { TimelineHistoryStatus, TimelineHistoryStepKey } from '../hooks/useTimeline.js';
 import { positionChatActionMenu } from '../chat-action-menu-position.js';
@@ -187,6 +196,7 @@ import {
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
 import { TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
+import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
 import { TaskPairEventChip } from './TaskPairEventChip.js';
 import { parseTaskPairNotification, taskPairNotificationKey } from '@shared/task-pair-notification.js';
 import {
@@ -206,14 +216,16 @@ import {
 } from '../message-pin-navigation.js';
 import {
   deriveSdkSubagentStatusRows,
+  type SdkSubagentAggregationResult,
   type SdkSubagentDiagnostic,
   type SdkSubagentStatusRow,
 } from '../timeline/sdk-subagent-aggregator.js';
+import type { LiveAssignmentStatus } from '../timeline/supervision-assignment-status.js';
 import {
-  deriveLiveAssignmentStatuses,
-  liveAssignmentStatusesKey,
-  type LiveAssignmentStatus,
-} from '../timeline/supervision-assignment-status.js';
+  evaluateTimelineHistorySignals,
+  TIMELINE_TOOL_LIKE_EVENT_TYPES,
+  type TimelineHistorySignals,
+} from '../timeline/timeline-history-signals.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
 
 interface Props {
@@ -241,7 +253,7 @@ interface Props {
   /** Session labels used by task-pair status rows when the event omits one. */
   sessions?: readonly { name: string; label?: string | null; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
   /** Receives a function that forces the chat list to scroll to the bottom. */
-  onScrollBottomFn?: (fn: () => void) => void;
+  onScrollBottomFn?: (fn: (opts?: { passive?: boolean }) => boolean | void) => void;
   /** When true, render as a non-interactive preview (no scroll button, no status bar) */
   preview?: boolean;
   /** False for retained/collapsed windows: keep data cached but pause all chat timers. */
@@ -287,12 +299,32 @@ interface Props {
   hideFilePanel?: boolean;
   /** Compact floating mini chats hide the docked task-pair status bar. */
   hideTaskPairPanel?: boolean;
+  /** Pass down task navigation overlay collapse intent to target session panel. */
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
+  /** Notified when target session panel consumes pending collapse intent. */
+  onPendingCollapseConsumed?: (nonce?: number) => void;
   /** Submit an inline timeline answer for a trailing pending ask.question event. */
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
 }
 
 function parseMessagePinPreviewMode(raw: unknown): MessagePinPreviewMode | null {
   return raw === 'rendered' || raw === 'text' ? raw : null;
+}
+
+/**
+ * Invokes an upstream inline answer handler, forwarding `eventId` whenever `toolUseId` is empty
+ * while preserving the legacy 2-argument `(toolUseId, answer)` call shape for non-empty IDs.
+ */
+function forwardAskAnswer(
+  onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void,
+  toolUseId: string,
+  answer: string,
+  eventId?: string,
+): boolean | void {
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  return toolUseId.trim().length === 0 && trimmedEventId.length > 0
+    ? onAskAnswer(toolUseId, answer, trimmedEventId)
+    : onAskAnswer(toolUseId, answer);
 }
 
 const { projectAssistantEventForDisplay } = createTimelineDisplayProjectionCache(
@@ -559,9 +591,15 @@ function getLatestRecentMemoryProblemPreview(
   events: TimelineEvent[],
   sessionId: string | null | undefined,
   relatedToEventId: string | null | undefined,
+  minSearchIndex = 0,
+  maxSearchIndex?: number,
 ): string | null {
   if (!sessionId || !relatedToEventId) return null;
-  for (let i = events.length - 1; i >= 0; i--) {
+  const floorIndex = Math.max(0, minSearchIndex);
+  const startIndex = maxSearchIndex !== undefined
+    ? Math.min(events.length - 1, maxSearchIndex)
+    : events.length - 1;
+  for (let i = startIndex; i >= floorIndex; i--) {
     const event = events[i];
     if (event.type !== 'memory.context') continue;
     const payload = event.payload as unknown as Partial<MemoryContextTimelinePayload>;
@@ -999,13 +1037,7 @@ function ToolResultDetailPanel({ detail, payloadOutput }: { detail: unknown; pay
  *                                  defaults ON for undecided users, and a
  *                                  click turns these details off.
  */
-const TOOL_LIKE_EVENT_TYPES = new Set<string>([
-  'tool.call',
-  'tool.result',
-  'file.change',
-  'memory.context',
-  'assistant.thinking',
-]);
+const TOOL_LIKE_EVENT_TYPES = TIMELINE_TOOL_LIKE_EVENT_TYPES;
 
 /**
  * Types that reach `ChatEvent` and always come back as `null`:
@@ -1184,6 +1216,8 @@ interface DerivedViewTail {
   items: ViewItem[];
   /** Where the window started in `events`; 0 means the whole history. */
   windowStartIndex: number;
+  /** Sliced (and optionally localized) events for `windowStartIndex..events.length`. */
+  windowEvents: TimelineEvent[];
 }
 
 /** Extra items derived beyond what the caller shows, absorbing window-edge artefacts. */
@@ -1204,6 +1238,8 @@ function buildViewItemsTail(
   events: TimelineEvent[],
   showToolCalls: boolean,
   wantItems: number,
+  localizeEvent?: (event: TimelineEvent) => TimelineEvent,
+  nonDeveloperMode = false,
 ): DerivedViewTail {
   // Every exit below is a numeric comparison, and every comparison against NaN
   // is false — a non-finite want would therefore loop forever, on the main
@@ -1217,7 +1253,9 @@ function buildViewItemsTail(
   let windowSize = Math.min(events.length, Math.max(target * VIEW_TAIL_EVENTS_PER_ITEM, 200));
   for (let pass = 0; pass < VIEW_TAIL_MAX_WIDENING_PASSES; pass += 1) {
     const startIndex = Math.max(0, events.length - windowSize);
-    const items = buildViewItems(startIndex === 0 ? events : events.slice(startIndex), showToolCalls);
+    const rawSlice = startIndex === 0 ? events : events.slice(startIndex);
+    const windowEvents = localizeEvent ? rawSlice.map(localizeEvent) : rawSlice;
+    const items = buildViewItems(windowEvents, showToolCalls, nonDeveloperMode);
     // A folded run touching the left edge may have started before this window.
     // Widen until the first visible item is not foldable (or history begins),
     // otherwise a 700-row restored run would display only the last 200 count.
@@ -1226,13 +1264,14 @@ function buildViewItemsTail(
       && (items[0].type === 'supervision-status-run' || supervisionStatusCandidate(items[0]) !== null);
     // Enough, or there is nothing older to widen into.
     if ((items.length >= target && !foldRunTouchesWindowStart) || startIndex === 0) {
-      return { items, windowStartIndex: startIndex };
+      return { items, windowStartIndex: startIndex, windowEvents };
     }
     // A tool-heavy stretch can collapse hundreds of events into a handful of
     // items, so widening by a constant factor rather than a constant count.
     windowSize = Math.min(events.length, windowSize * 4);
   }
-  return { items: buildViewItems(events, showToolCalls), windowStartIndex: 0 };
+  const windowEvents = localizeEvent ? events.map(localizeEvent) : events;
+  return { items: buildViewItems(windowEvents, showToolCalls, nonDeveloperMode), windowStartIndex: 0, windowEvents };
 }
 
 /** Test seam for the windowed derivation; production goes through the memo. */
@@ -1240,14 +1279,20 @@ export function __buildViewItemsTailForTests(
   events: TimelineEvent[],
   showToolCalls: boolean,
   wantItems: number,
-): { items: ViewItem[]; windowStartIndex: number } {
-  return buildViewItemsTail(events, showToolCalls, wantItems);
+  localizeEvent?: (event: TimelineEvent) => TimelineEvent,
+  nonDeveloperMode = false,
+): { items: ViewItem[]; windowStartIndex: number; windowEvents: TimelineEvent[] } {
+  return buildViewItemsTail(events, showToolCalls, wantItems, localizeEvent, nonDeveloperMode);
 }
 
 
 
-export function __buildViewItemsForTests(events: TimelineEvent[], showToolCalls: boolean): ViewItem[] {
-  return buildViewItems(events, showToolCalls);
+export function __buildViewItemsForTests(
+  events: TimelineEvent[],
+  showToolCalls: boolean,
+  nonDeveloperMode = false,
+): ViewItem[] {
+  return buildViewItems(events, showToolCalls, nonDeveloperMode);
 }
 
 function deduplicateTaskPairTimelineEvents(events: TimelineEvent[]): TimelineEvent[] {
@@ -1316,14 +1361,17 @@ function parseTaskPairEventNotification(event: TimelineEvent) {
   return value;
 }
 
-function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewItem[] {
-  // Simple view still needs tool call/result events to build its compact live
-  // activity rail. Other developer details remain fully filtered.
+function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeveloperMode = false): ViewItem[] {
+  // Structured file.change counts apply ONLY in Non-Developer Mode (when showToolCalls is forced false).
+  // Developer Mode with the wrench preference turned OFF keeps file.change hidden.
+  const includeStructuredFileChanges = nonDeveloperMode && !showToolCalls;
   const visible = events.filter((event) => (
     isVisibleChatTimelineEvent(event, showToolCalls)
     || (!showToolCalls
       && !event.hidden
-      && (event.type === 'tool.call' || event.type === 'tool.result'))
+      && (event.type === 'tool.call'
+        || event.type === 'tool.result'
+        || (includeStructuredFileChanges && event.type === 'file.change')))
   ));
 
   // Pre-pass: merge tool.call+tool.result pairs, dedup session.state,
@@ -1643,7 +1691,9 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean): ViewIt
     } else if (event.type === 'tool.call' && isAskQuestionToolCallEvent(event) && canonicalAskQuestionToolUseIds.has(resolveAskQuestionEventToolUseId(event))) {
       // Canonical ask.question event already renders the interactive timeline card.
       continue;
-    } else if ((event.type === 'tool.call' && !isAskQuestionToolCallEvent(event)) || event.type === 'tool.result') {
+    } else if ((event.type === 'tool.call' && !isAskQuestionToolCallEvent(event))
+      || event.type === 'tool.result'
+      || (includeStructuredFileChanges && event.type === 'file.change')) {
       flushPending();
       pendingTools.push(event);
     } else if (event.type === 'assistant.thinking' && pendingTools.length > 0) {
@@ -1968,15 +2018,23 @@ function findEventElement(root: ParentNode, eventId: string): HTMLElement | null
 /** Center a message inside the chat's own scroll viewport. `scrollIntoView`
  * also scrolls every eligible ancestor, which can move a floating chat window
  * and push its titlebar (including the pin control) out of view. */
-function scrollEventWithinChat(container: HTMLElement, target: HTMLElement, behavior: ScrollBehavior): void {
+function computeLocateTargetTop(
+  container: HTMLElement,
+  target: HTMLElement,
+): { desiredTop: number; targetTopInContent: number; targetHeight: number } {
   const rectScale = getDomRectToLayoutScale(container);
   const containerRect = container.getBoundingClientRect();
   const targetRect = target.getBoundingClientRect();
-  const targetTop = container.scrollTop + (targetRect.top - containerRect.top) / rectScale;
+  const targetTopInContent = container.scrollTop + (targetRect.top - containerRect.top) / rectScale;
   const targetHeight = targetRect.height / rectScale;
   const centerOffset = Math.max(0, (container.clientHeight - targetHeight) / 2);
   const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-  const top = Math.min(maxTop, Math.max(0, targetTop - centerOffset));
+  const desiredTop = Math.min(maxTop, Math.max(0, targetTopInContent - centerOffset));
+  return { desiredTop, targetTopInContent, targetHeight };
+}
+
+function scrollEventWithinChat(container: HTMLElement, target: HTMLElement, behavior: ScrollBehavior): void {
+  const { desiredTop: top } = computeLocateTargetTop(container, target);
   if (typeof container.scrollTo === 'function') {
     container.scrollTo({ top, behavior });
   } else {
@@ -2171,15 +2229,6 @@ function SdkAgentsGlyph() {
       <path d="M9.1 20.4h5.8" />
     </svg>
   );
-}
-
-function hasSdkSubagentTimelineEvent(events: readonly TimelineEvent[]): boolean {
-  return events.some((event) => {
-    if (event.type !== 'tool.call' && event.type !== 'tool.result') return false;
-    const detail = event.payload?.detail;
-    return Boolean(detail && typeof detail === 'object' && !Array.isArray(detail)
-      && (detail as { kind?: unknown }).kind === SDK_SUBAGENT_DETAIL_KIND);
-  });
 }
 
 function SdkAgentsPanel({
@@ -3112,8 +3161,14 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
 }
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+const EMPTY_LIVE_ASSIGNMENT_STATUSES: ReadonlyMap<string, LiveAssignmentStatus> = new Map();
+const EMPTY_SDK_SUBAGENT_STATUS: SdkSubagentAggregationResult = {
+  rows: [],
+  runningCount: 0,
+  diagnostics: [],
+};
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, onAskAnswer }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -3125,7 +3180,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     () => (locallyDeletedIds.size === 0 ? eventsProp : eventsProp.filter((event) => !locallyDeletedIds.has(event.eventId))),
     [eventsProp, locallyDeletedIds],
   );
-  const trailingAskQuestion = useMemo(() => findTrailingAskQuestion(events), [events]);
+  const historySignalsRef = useRef<TimelineHistorySignals | null>(null);
+  const historySignals = useMemo(() => {
+    const next = evaluateTimelineHistorySignals(historySignalsRef.current, sessionId, events);
+    historySignalsRef.current = next;
+    return next;
+  }, [sessionId, events]);
+  const trailingAskQuestion = historySignals.trailingAskQuestion;
   const activeAskQuestionEvent = useMemo(() => {
     if (!trailingAskQuestion || !onAskAnswer || preview) return null;
     let fallbackToolCallEvent: TimelineEvent | null = null;
@@ -3133,6 +3194,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const ev = events[i];
       if (ev.hidden) continue;
       if (resolveAskQuestionEventToolUseId(ev) !== trailingAskQuestion.toolUseId) continue;
+      if (!trailingAskQuestion.toolUseId.trim() && trailingAskQuestion.eventId && ev.eventId !== trailingAskQuestion.eventId) continue;
       if (ev.type === 'ask.question' && normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
         return ev;
       }
@@ -3143,6 +3205,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return fallbackToolCallEvent;
   }, [events, trailingAskQuestion, onAskAnswer, preview]);
   const activeAskQuestionEventId = activeAskQuestionEvent?.eventId ?? null;
+  const askQuestionDismissal = useContext(AskQuestionDismissContext);
+  const closedQuestions = askQuestionDismissal?.serverId === serverId ? askQuestionDismissal?.closedQuestions : undefined;
+  const isDismissedAsk = activeAskQuestionEvent && closedQuestions?.has(getPendingQuestionKey(
+    activeAskQuestionEvent.sessionId,
+    resolveAskQuestionEventToolUseId(activeAskQuestionEvent),
+    activeAskQuestionEvent.eventId,
+  ));
   const [submittedAskEventId, setSubmittedAskEventId] = useState<string | null>(null);
   const [submittedAskAnswers, setSubmittedAskAnswers] = useState<Record<string, string>>({});
   useEffect(() => {
@@ -3157,6 +3226,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const isDockedPendingAsk = Boolean(
     activeAskQuestionEvent
     && activeAskQuestionEventId
+    && !isDismissedAsk
     && submittedAskEventId !== activeAskQuestionEventId,
   );
   const recordSubmittedAskAnswer = useCallback((eventId: string | undefined, toolUseId: string, answer: string) => {
@@ -3167,30 +3237,29 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return next;
     });
   }, []);
-  const handleDockedAskAnswer = useCallback((toolUseId: string, answer: string) => {
+  const handleDockedAskAnswer = useCallback((toolUseId: string, answer: string, eventId?: string) => {
     if (!onAskAnswer) return false;
-    const result = onAskAnswer(toolUseId, answer);
-    if (result !== false && activeAskQuestionEventId) {
-      recordSubmittedAskAnswer(activeAskQuestionEventId, toolUseId, answer);
-      setSubmittedAskEventId(activeAskQuestionEventId);
+    const resolvedEventId = eventId ?? activeAskQuestionEventId ?? undefined;
+    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, resolvedEventId);
+    if (result !== false && resolvedEventId) {
+      recordSubmittedAskAnswer(resolvedEventId, toolUseId, answer);
+      if (resolvedEventId === activeAskQuestionEventId) {
+        setSubmittedAskEventId(resolvedEventId);
+      }
     }
     return result;
   }, [onAskAnswer, activeAskQuestionEventId, recordSubmittedAskAnswer]);
   const handleTimelineAskAnswer = useMemo(() => (
     onAskAnswer
-      ? (toolUseId: string, answer: string) => {
-          const result = onAskAnswer(toolUseId, answer);
+      ? (toolUseId: string, answer: string, eventId?: string) => {
+          const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, eventId);
           if (result !== false) {
-            recordSubmittedAskAnswer(undefined, toolUseId, answer);
+            recordSubmittedAskAnswer(eventId, toolUseId, answer);
           }
           return result;
         }
       : undefined
   ), [onAskAnswer, recordSubmittedAskAnswer]);
-  const askAnswerMap = useMemo(
-    () => resolveAskQuestionAnswerMap(events, submittedAskAnswers),
-    [events, submittedAskAnswers],
-  );
   const dockedAskQuestionsOverride = useMemo(
     () => (activeAskQuestionEvent?.type === 'tool.call' && trailingAskQuestion?.questions
       ? normalizeAskQuestionsPayload(trailingAskQuestion.questions)
@@ -3349,23 +3418,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const chatTitlebarRef = useRef<HTMLDivElement>(null);
   const chatTopActionsRef = useRef<HTMLDivElement>(null);
   const lastSentUserMessage = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.type !== 'user.message') continue;
-      const p = e.payload as Record<string, unknown>;
-      if (p.pending === true || p.failed === true) continue;
-      // The banner pins what the human sent, not an agent delivery or injection.
-      if (classifyUserMessageOrigin(p) !== CHAT_MESSAGE_ORIGINS.USER) continue;
-      const text = typeof p.text === 'string' ? p.text : '';
-      if (!text.trim()) continue;
-      return { eventId: e.eventId, text, ts: e.ts, actorLabel: formatSharedActorLabel(t, p.sharedActor) };
-    }
-    return null;
-  }, [events, t]);
-  const recentMemoryProblemPreview = useMemo(
-    () => getLatestRecentMemoryProblemPreview(events, sessionId, lastSentUserMessage?.eventId),
-    [events, sessionId, lastSentUserMessage?.eventId],
-  );
+    const match = historySignals.lastUserMessage;
+    if (!match) return null;
+    const p = match.event.payload as Record<string, unknown>;
+    return {
+      eventId: match.event.eventId,
+      text: typeof p.text === 'string' ? p.text : '',
+      ts: match.event.ts,
+      index: match.index,
+      actorLabel: formatSharedActorLabel(t, p.sharedActor),
+    };
+  }, [historySignals.lastUserMessage, t]);
+  const recentMemoryProblemPreview = useMemo(() => {
+    const minIndex = lastSentUserMessage?.index ?? 0;
+    if (historySignals.latestMemoryContextIndex < minIndex) return null;
+    return getLatestRecentMemoryProblemPreview(
+      events,
+      sessionId,
+      lastSentUserMessage?.eventId,
+      minIndex,
+      historySignals.latestMemoryContextIndex,
+    );
+  }, [events, sessionId, lastSentUserMessage?.eventId, lastSentUserMessage?.index, historySignals.latestMemoryContextIndex]);
   const pinnedPreviewText = recentMemoryProblemPreview ?? lastSentUserMessage?.text ?? '';
   const pinnedCompactPreviewText = useMemo(() => {
     const compact = pinnedPreviewText.replace(/\s+/g, ' ').trim();
@@ -3384,18 +3458,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const [filePanelRefreshTrigger, setFilePanelRefreshTrigger] = useState(0);
   const lastToolCallTsRef = useRef(0);
   useEffect(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.type === 'tool.call' || e.type === 'file.change') {
-        if (e.ts > lastToolCallTsRef.current) {
-          lastToolCallTsRef.current = e.ts;
-          const id = setTimeout(() => setFilePanelRefreshTrigger((n) => n + 1), 1000);
-          return () => clearTimeout(id);
-        }
-        break;
-      }
+    if (historySignals.latestToolOrFileTs > lastToolCallTsRef.current) {
+      lastToolCallTsRef.current = historySignals.latestToolOrFileTs;
+      const id = setTimeout(() => setFilePanelRefreshTrigger((n) => n + 1), 1000);
+      return () => clearTimeout(id);
     }
-  }, [events]);
+  }, [historySignals.latestToolOrFileTs]);
 
   // Split-screen file panel — width and open state are per-session
   const [showFilePanel, setShowFilePanel] = useState(() => readPanelOpen(sessionId));
@@ -3665,8 +3733,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         sessionName: fileScopeSessionName,
         destination,
         httpFallback: () => (sessionId
-          ? downloadAttachment(serverId, downloadId, sessionId, signal)
-          : downloadAttachment(serverId, downloadId, undefined, signal)),
+          ? downloadAttachment(serverId, downloadId, sessionId, signal, { skipR2Fallback: true })
+          : downloadAttachment(serverId, downloadId, undefined, signal, { skipR2Fallback: true })),
         signal,
         onSaveReady: wiring.onSaveReady,
         onProgress: wiring.onProgress,
@@ -3686,11 +3754,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         throw error;
       }
     };
-    const isStaleHandle = (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      return isDirectFileTransferStaleHandleError(err)
-        || msg.includes('410') || msg.includes('expired') || msg.includes('not_found') || msg.includes('404');
-    };
+    const isStaleHandle = (err: unknown) => isPreviewHandleRefreshableFailure(err, isDirectFileTransferStaleHandleError);
     // A retry requests a fresh path handle, but keeps the same destination and
     // the direct/HTTP resume prefix owned by the transfer operation.
     setDownloadTransferRetry(transfer.id, async (signal) => {
@@ -3790,48 +3854,46 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   //   value === null  → undecided (first run); show by default and surface a
   //                     one-time chooser banner above the timeline if the
   //                     user has actually generated developer-detail events.
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const showToolCallsPref = usePref<boolean>(PREF_KEY_SHOW_TOOL_CALLS, { parse: parseBooleanish });
   const showToolCalls = showToolCallsPref.value !== false;
+  const effectiveShowToolCalls = nonDeveloperMode ? false : showToolCalls;
   const showToolCallsUndecided = showToolCallsPref.loaded && showToolCallsPref.value === null;
   // Only show the chooser banner when the user has events the toggle would
   // actually affect. If the timeline has no tool/file/memory rows, the
   // choice is hypothetical and the prompt would be confusing. Mirrors the
   // exact set the show_tool_calls preference governs in `buildViewItems`.
-  const hasToolEvents = useMemo(
-    () => events.some((e) => TOOL_LIKE_EVENT_TYPES.has(e.type)),
-    [events],
-  );
-  const showFirstTimeChooser = showToolCallsUndecided && hasToolEvents && !preview;
+  const hasToolEvents = showToolCallsUndecided && !preview ? historySignals.hasAnyToolEvent : false;
+  const showFirstTimeChooser = !nonDeveloperMode && showToolCallsUndecided && hasToolEvents && !preview;
   const handleChooserPickDeveloper = useCallback(() => {
     void showToolCallsPref.save(true);
   }, [showToolCallsPref]);
   const handleChooserPickSimple = useCallback(() => {
     void showToolCallsPref.save(false);
   }, [showToolCallsPref]);
-  const hasSdkAgentEvents = useMemo(() => hasSdkSubagentTimelineEvent(events), [events]);
+  const hasSdkAgentEvents = historySignals.hasSdkAgentEvents;
   // Keyed by content so assistant blocks re-render only when a status changes.
-  const liveAssignmentStatusesSignature = useMemo(
-    () => liveAssignmentStatusesKey(deriveLiveAssignmentStatuses(events)),
-    [events],
-  );
+  const liveAssignmentStatusesSignature = historySignals.assignmentStatusesSignature;
   const liveAssignmentStatuses = useMemo(
-    () => new Map<string, LiveAssignmentStatus>(JSON.parse(liveAssignmentStatusesSignature) as Array<[string, LiveAssignmentStatus]>),
-    [liveAssignmentStatusesSignature],
+    () => (historySignals.assignmentsMap && historySignals.assignmentsMap.size > 0
+      ? historySignals.assignmentsMap
+      : EMPTY_LIVE_ASSIGNMENT_STATUSES),
+    [liveAssignmentStatusesSignature, historySignals.assignmentsMap],
   );
   const [sdkAgentsTickActive, setSdkAgentsTickActive] = useState(false);
   const sdkAgentsTickerNow = useNowTicker(visible && sdkAgentsTickActive);
   const sdkAgentsEventNowRef = useRef(sdkAgentsTickerNow);
   const prevSdkEventsRef = useRef<readonly TimelineEvent[] | null>(null);
-  if (hasSdkAgentEvents && prevSdkEventsRef.current !== events) {
-    prevSdkEventsRef.current = events;
+  if (hasSdkAgentEvents && prevSdkEventsRef.current !== historySignals.sdkAgentEvents) {
+    prevSdkEventsRef.current = historySignals.sdkAgentEvents;
     sdkAgentsEventNowRef.current = Date.now();
   } else if (!hasSdkAgentEvents) {
-    prevSdkEventsRef.current = events;
+    prevSdkEventsRef.current = historySignals.sdkAgentEvents;
   }
   const sdkAgentsNow = visible && sdkAgentsTickActive ? sdkAgentsTickerNow : sdkAgentsEventNowRef.current;
   const sdkAgentsStatus = useMemo(
-    () => deriveSdkSubagentStatusRows(events, sdkAgentsNow),
-    [events, sdkAgentsNow],
+    () => (hasSdkAgentEvents ? deriveSdkSubagentStatusRows(historySignals.sdkAgentEvents, sdkAgentsNow) : EMPTY_SDK_SUBAGENT_STATUS),
+    [historySignals.sdkAgentEvents, hasSdkAgentEvents, sdkAgentsNow],
   );
   const runningAgentsCount = sdkAgentsStatus.runningCount;
   const hasAgentsStatusRows = sdkAgentsStatus.rows.length > 0 || sdkAgentsStatus.diagnostics.length > 0;
@@ -4043,20 +4105,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       : events),
     [preview, events],
   );
-  const sourceEvents = useMemo(
-    () => rawSourceEvents.map((event) => localizeDaemonUserNoticeEvent(event, t)),
-    [rawSourceEvents, t, i18n?.resolvedLanguage],
+  const localizeTimelineEvent = useCallback(
+    (event: TimelineEvent) => localizeDaemonUserNoticeEvent(event, t),
+    [t, i18n?.resolvedLanguage],
   );
   const effectiveRenderLimit = preview ? PREVIEW_RENDER_ITEM_LIMIT : renderItemLimit;
   // Derived from a window of recent events, not the whole session: the renderer
   // only ever shows `effectiveRenderLimit` items, and deriving thousands to
   // discard all but a hundred was the largest per-update cost in a long
-  // conversation. See `buildViewItemsTail`.
+  // conversation. See `buildViewItemsTail`. Daemon notices are localized only
+  // on the sliced window events rather than copying the full history on every chunk.
   const derivedTail = useMemo(
-    () => buildViewItemsTail(sourceEvents, showToolCalls, effectiveRenderLimit),
-    [sourceEvents, showToolCalls, effectiveRenderLimit],
+    () => buildViewItemsTail(rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent, nonDeveloperMode),
+    [rawSourceEvents, effectiveShowToolCalls, effectiveRenderLimit, localizeTimelineEvent, nonDeveloperMode],
   );
   const viewItems = derivedTail.items;
+  const windowEvents = derivedTail.windowEvents;
+  const askAnswerMap = useMemo(
+    () => resolveAskQuestionAnswerMap(windowEvents, submittedAskAnswers, closedQuestions && sessionId
+      ? (eventId, toolUseId) => closedQuestions.get(getPendingQuestionKey(sessionId, toolUseId, eventId)) === 'dismissed'
+      : undefined),
+    [windowEvents, submittedAskAnswers, closedQuestions, sessionId],
+  );
   const assistantBlockTextById = useMemo(() => {
     const map = new Map<string, string>();
     for (const item of viewItems) {
@@ -4114,18 +4184,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
     if (loading || loadingOlder || refreshing || !!historyGap) {
       for (const item of viewItems) recordSeenItem(item);
-      for (const ev of sourceEvents) recordSeenTaskPairEvent(ev);
+      for (const ev of historySignals.taskPairEvents) recordSeenTaskPairEvent(ev);
       return;
     }
     if (!autoReadStateRef.current.seeded) {
       for (const item of viewItems) recordSeenItem(item);
-      for (const ev of sourceEvents) recordSeenTaskPairEvent(ev);
+      for (const ev of historySignals.taskPairEvents) recordSeenTaskPairEvent(ev);
       autoReadStateRef.current.seeded = true;
       return;
     }
 
-    const sourceEventById = new Map<string, TimelineEvent>();
-    for (const ev of sourceEvents) sourceEventById.set(ev.eventId, ev);
+    const windowEventById = new Map<string, TimelineEvent>();
+    for (const ev of windowEvents) windowEventById.set(ev.eventId, ev);
 
     const previousMaxTs = autoReadStateRef.current.maxTs;
     let nextMaxTs = previousMaxTs;
@@ -4160,7 +4230,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (ts > nextMaxTs) nextMaxTs = ts;
       const rawText = hadSeenPrefix
         ? unseenIds
-          .map((eid) => sourceEventById.get(eid))
+          .map((eid) => windowEventById.get(eid))
           .filter((ev): ev is TimelineEvent => !!ev)
           .map((ev) => projectAssistantEventForDisplay(ev).text)
           .filter(Boolean)
@@ -4173,7 +4243,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
     }
 
-    for (const ev of sourceEvents) {
+    for (const ev of historySignals.taskPairEvents) {
       if (ev.type !== TASK_PAIR_TIMELINE_EVENT) continue;
       const announcement = formatTaskPairTtsAnnouncement(t, ev.payload);
       if (!announcement) continue;
@@ -4197,7 +4267,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         void speakText(entry.text, { messageId: entry.id, lang: locale, queue: true });
       }
     }
-  }, [viewItems, sourceEvents, sessionId, ttsAutoRead, ttsSupported, preview, loading, loadingOlder, refreshing, historyGap, visible, locale, t]);
+  }, [viewItems, windowEvents, historySignals.taskPairEvents, sessionId, ttsAutoRead, ttsSupported, preview, loading, loadingOlder, refreshing, historyGap, visible, locale, t]);
   /** Loaded history the derivation window left out entirely. */
   const hasOlderOutsideWindow = derivedTail.windowStartIndex > 0;
   /**
@@ -4212,13 +4282,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
    * the effect below absorbs them as already-counted instead.
    */
   const finalVisibleEventIds = useMemo(
-    () => getFinalVisibleEventIds(
-      derivedTail.windowStartIndex === 0
-        ? sourceEvents
-        : sourceEvents.slice(derivedTail.windowStartIndex),
-      showToolCalls,
-    ),
-    [sourceEvents, showToolCalls, derivedTail.windowStartIndex],
+    () => getFinalVisibleEventIds(windowEvents, effectiveShowToolCalls),
+    [windowEvents, effectiveShowToolCalls],
   );
   const previousWindowStartRef = useRef(derivedTail.windowStartIndex);
   useEffect(() => {
@@ -4260,8 +4325,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     [visibleScrollViewItems, historyGapPlacement],
   );
   const renderedRevision = useMemo(
-    () => getRenderedViewRevision(displayViewItems),
-    [displayViewItems],
+    () => `${getRenderedViewRevision(displayViewItems)}:${nonDeveloperMode ? 'nd' : 'dev'}:${showToolCalls ? 'tools' : 'notools'}`,
+    [displayViewItems, nonDeveloperMode, showToolCalls],
   );
   const viewItemsRef = useRef(viewItems);
   viewItemsRef.current = viewItems;
@@ -4337,6 +4402,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (pendingPinnedLocateIdRef.current === pin.id) return;
     pendingPinnedLocateIdRef.current = pin.id;
     pendingVisibleScrollToBottomRef.current = false;
+    pendingEngageFollowRef.current = false;
+    pendingGrowthRepinRef.current = false;
     setPinnedLocateError(false);
     setPendingPinnedLocate(pin);
   }, [sessionId]);
@@ -4354,9 +4421,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   useEffect(() => {
     if (!pendingPinnedLocate) return undefined;
     return revealEvent(pendingPinnedLocate.eventId, (root, target) => {
-      const reducedMotion = typeof window.matchMedia === 'function'
-        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      scrollEventWithinChat(root, target, reducedMotion ? 'auto' : 'smooth');
+      commitExplicitLocateScroll(root, target);
       target.classList.add('chat-pin-located');
       window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
       clearPendingMessagePin(pendingPinnedLocate.id);
@@ -4387,6 +4452,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   useEffect(() => () => {
     if (revealingOlderTimerRef.current) clearTimeout(revealingOlderTimerRef.current);
     if (pendingScrollFrameRef.current !== null) cancelAnimationFrame(pendingScrollFrameRef.current);
+    clearActiveLocateSmooth();
   }, []);
 
   const markProgrammaticScroll = () => {
@@ -4441,11 +4507,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // set state right after is unchanged.
   const pendingScrollFrameRef = useRef<number | null>(null);
   const pendingEngageFollowRef = useRef(false);
+  const pendingGrowthRepinRef = useRef(false);
   const pendingVisibleScrollToBottomRef = useRef(false);
+  const activeLocateSmoothRef = useRef<{
+    eventId: string | null;
+    destTop: number;
+    until: number;
+    cleanup?: () => void;
+  } | null>(null);
   const isMountedRef = useRef(true);
   const hasInitialPinCompletedRef = useRef(false);
   const loadingRef = useRef(loading);
   loadingRef.current = loading;
+  // Mirror `loadingOlder` into a ref so mount-settle and passive-pin guards read the CURRENT value.
+  const loadingOlderRef = useRef(loadingOlder);
+  loadingOlderRef.current = loadingOlder;
   const lastVisibleTsRef = useRef(0);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -4467,9 +4543,52 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     || Date.now() < userPointerOrKeyScrollUntilRef.current
     || pointerScrollActiveRef.current
   );
+  const hasActiveScrollAnchorLock = () => Boolean(
+    pendingPinnedLocateIdRef.current
+    || loadingOlderRef.current
+    || scrollAnchorRef.current,
+  );
+  const canPassiveBottomFollow = () => (
+    autoScrollRef.current
+    && !isTouchInteracting()
+    && !hasActiveUserScrollIntent()
+    && !hasActiveScrollAnchorLock()
+  );
+  const hasActiveLocateSmooth = () => Boolean(
+    activeLocateSmoothRef.current && Date.now() < activeLocateSmoothRef.current.until,
+  );
+  const clearActiveLocateSmooth = () => {
+    const current = activeLocateSmoothRef.current;
+    if (!current) return;
+    activeLocateSmoothRef.current = null;
+    current.cleanup?.();
+  };
+  const finishActiveLocateSmooth = (root: HTMLElement) => {
+    const current = activeLocateSmoothRef.current;
+    if (!current) return;
+    activeLocateSmoothRef.current = null;
+    current.cleanup?.();
+    if (!autoScrollRef.current && current.eventId) {
+      const target = findEventElement(root, current.eventId);
+      if (target) {
+        const { desiredTop, targetHeight } = computeLocateTargetTop(root, target);
+        if (targetHeight > 0 && Math.abs(root.scrollTop - desiredTop) > 1) {
+          markProgrammaticScroll();
+          scrollEventWithinChat(root, target, 'auto');
+          lastScrollTopRef.current = root.scrollTop;
+          lastScrollHeightRef.current = root.scrollHeight;
+          lastClientHeightRef.current = root.clientHeight;
+        }
+      }
+    }
+    if (!autoScrollRef.current) {
+      captureReaderAnchor();
+    }
+  };
 
   const pinScrollToBottomNow = (el: HTMLDivElement, clampToBottom = false) => {
     markProgrammaticScroll();
+    pendingGrowthRepinRef.current = false;
     el.scrollTop = clampToBottom && el.clientHeight > 0
       ? Math.max(0, el.scrollHeight - el.clientHeight)
       : el.scrollHeight;
@@ -4483,6 +4602,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   const scrollToBottom = (engageFollow: boolean = true) => {
     if (engageFollow) {
+      clearActiveLocateSmooth();
       userScrollUpUntilRef.current = 0;
       userPointerOrKeyScrollUntilRef.current = 0;
       pointerScrollActiveRef.current = false;
@@ -4499,6 +4619,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (!visibleRef.current) {
       if (engageFollow) {
         pendingVisibleScrollToBottomRef.current = true;
+      } else {
+        pendingGrowthRepinRef.current = false;
       }
       return undefined;
     }
@@ -4506,6 +4628,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (!el) {
       if (engageFollow) {
         pendingVisibleScrollToBottomRef.current = true;
+      } else {
+        pendingGrowthRepinRef.current = false;
       }
       return undefined;
     }
@@ -4517,6 +4641,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       pendingScrollFrameRef.current = null;
       const shouldEngage = pendingEngageFollowRef.current;
       pendingEngageFollowRef.current = false;
+      pendingGrowthRepinRef.current = false;
       if (!visibleRef.current) {
         if (shouldEngage) {
           pendingVisibleScrollToBottomRef.current = true;
@@ -4535,7 +4660,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // is never snapped back down by a pin that was queued before they moved.
       const maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
       if (!shouldEngage && !preview) {
-        if (!autoScrollRef.current || isTouchInteracting() || hasActiveUserScrollIntent()) return;
+        if (!canPassiveBottomFollow()) return;
         if (isVirtualizedChatRef.current && node.scrollTop >= maxTop - 1) return;
       }
       if (isVirtualizedChatRef.current && node.clientHeight > 0 && Math.abs(node.scrollTop - maxTop) <= 1) return;
@@ -4595,9 +4720,19 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     readerAnchorRef.current = pickReaderAnchor(rows, 0, root.scrollTop);
   };
   const restoreReaderAnchor = () => {
+    const activeLocate = activeLocateSmoothRef.current;
     const root = scrollRef.current;
+    if (!root) return;
+    if (activeLocate) {
+      // Never write scrollTop mid-smooth-scroll (browsers abort native smooth
+      // animations on programmatic scrollTop assignment); finishActiveLocateSmooth
+      // reconciles directly around the located target by eventId once settled.
+      if (Date.now() < activeLocate.until) return;
+      finishActiveLocateSmooth(root);
+      return;
+    }
     const anchor = readerAnchorRef.current;
-    if (!root || !anchor) return;
+    if (!anchor) return;
     // Attribute lookup by iteration: ids are opaque strings, and this avoids
     // building a selector from them (no escaping rules to get wrong).
     let node: HTMLElement | null = null;
@@ -4605,7 +4740,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (candidate.getAttribute('data-event-id') === anchor.id) { node = candidate; break; }
     }
     // The anchor row left the DOM (virtualized out): pick the row now in view.
-    if (!node) { captureReaderAnchor(); return; }
+    if (!node) {
+      captureReaderAnchor();
+      return;
+    }
     const rectScale = getDomRectToLayoutScale(root);
     const contentTop = ((node.getBoundingClientRect().top - root.getBoundingClientRect().top) / rectScale) + root.scrollTop;
     const delta = computeReaderAnchorDelta(anchor.contentTop, contentTop);
@@ -4641,13 +4779,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       restoreReaderAnchor();
       return;
     }
-    if (isTouchInteracting() || hasActiveUserScrollIntent()) {
+    if (isTouchInteracting() || hasActiveUserScrollIntent() || hasActiveScrollAnchorLock()) {
       return;
     }
     if (!hasInitialPinCompletedRef.current) {
       const targetTop = Math.max(0, root.scrollHeight - root.clientHeight);
       if (Math.abs(root.scrollTop - targetTop) > 1) {
         markProgrammaticScroll();
+        pendingGrowthRepinRef.current = false;
         root.scrollTop = targetTop;
         lastScrollTopRef.current = root.scrollTop;
         lastScrollHeightRef.current = root.scrollHeight;
@@ -4668,6 +4807,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     });
     if (correction?.kind === 'pin') {
       markProgrammaticScroll();
+      pendingGrowthRepinRef.current = false;
       root.scrollTop = correction.targetTop;
       lastScrollTopRef.current = root.scrollTop;
       lastScrollHeightRef.current = root.scrollHeight;
@@ -4692,7 +4832,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // Force scroll to bottom on server/tab switch — the auto-scroll effect may not fire
     // if no new events arrived while this tab was inactive.
     scheduleFollowFrame(() => {
-      if (hasActiveUserScrollIntent() || isTouchInteracting() || !autoScrollRef.current) return;
+      if (!canPassiveBottomFollow()) return;
       scrollToBottom(false);
     });
   }, [scrollScopeKey, scheduleFollowFrame]);
@@ -4748,10 +4888,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
 
   // Expose scroll-to-bottom fn to parent via stable ref delegate so retained/hidden
   // parents never invoke a stale closure after `visible` transitions false -> true.
+  // Delayed settle calls pass `{ passive: true }` so an upward scroll/touch/wheel
+  // landing between frames still wins over switch settle.
   useEffect(() => {
-    onScrollBottomFn?.(() => {
+    onScrollBottomFn?.((opts?: { passive?: boolean }) => {
       if (!isMountedRef.current) return false;
-      scrollToBottomRef.current(true);
+      const engageFollow = opts?.passive !== true;
+      if (!engageFollow && !preview && !canPassiveBottomFollow()) {
+        return true;
+      }
+      scrollToBottomRef.current(engageFollow);
       return true;
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4965,15 +5111,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Auto-scroll only on visible new events — agent.status / assistant.thinking / usage.update
   // events are filtered from the chat view but still part of `events`, so using the raw last ts
   // would trigger spurious scrolls while the agent is running without any new visible content.
-  const lastVisibleTs = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (!e.hidden && e.type !== 'agent.status' && e.type !== 'usage.update') {
-        return e.ts;
-      }
-    }
-    return 0;
-  }, [events]);
+  const lastVisibleTs = historySignals.lastVisibleTs;
   lastVisibleTsRef.current = lastVisibleTs;
   useEffect(() => {
     syncPinnedTargetRef.current?.(true);
@@ -4991,8 +5129,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const prevVisibleRef = useRef(visible);
 
   const resetFollowRefsForSwitch = (engageFollow: boolean) => {
+    clearActiveLocateSmooth();
     autoScrollRef.current = true;
     pendingEngageFollowRef.current = engageFollow;
+    pendingGrowthRepinRef.current = false;
     hasInitialScrolledRef.current = false;
     hasInitialPinCompletedRef.current = false;
     userScrollUpUntilRef.current = 0;
@@ -5024,7 +5164,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const renderBecameVisible = !preview && !renderVisibleRef.current && visible && !pendingPinnedLocateIdRef.current;
   renderVisibleRef.current = visible;
   if (renderBecameVisible) {
-    resetFollowRefsForSwitch(false);
+    resetFollowRefsForSwitch(pendingVisibleScrollToBottomRef.current);
   }
 
   // Clear React state + load-older timer synchronously in layout effect when (serverId, sessionId) changes.
@@ -5060,7 +5200,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       scrollToBottom(true);
     }
     if (preview) return;
-    if (becameVisible && !pendingPinnedLocateIdRef.current) {
+    if (becameVisible && !hasPendingVisibleScroll && !pendingPinnedLocateIdRef.current) {
       resetFollowRefsForSwitch(false);
       resetFollowUiStateForSwitch();
     }
@@ -5076,7 +5216,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // Pin synchronously before paint whenever initial content renders (both
       // pre-seeded and async-hydrated) so the first painted frame never sits
       // at scrollTop=0, and schedule a non-engaging rAF pass for post-paint settle.
-      if (autoScrollRef.current && !hasActiveUserScrollIntent() && !isTouchInteracting()) {
+      if (canPassiveBottomFollow()) {
         suppressLoadOlder();
         if (scrollRef.current) {
           pinScrollToBottomNow(scrollRef.current, true);
@@ -5090,12 +5230,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // engaged with auto-follow. Preview mode keeps its existing "always follow"
   // contract because it is a tiny live monitor, not a reading surface.
   // Skip while prepending older history so anchor restoration can preserve position.
+  const dockedAskKey = isDockedPendingAsk ? activeAskQuestionEventId : null;
+  const prevDockedAskKeyRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     const revisionChanged = renderedRevision !== prevRenderedRevisionRef.current;
     const contentBecameVisible = prevLoadingRef.current && !loading;
+    const dockedAskChanged = dockedAskKey !== prevDockedAskKeyRef.current && dockedAskKey !== null;
     prevRenderedRevisionRef.current = renderedRevision;
     prevLoadingRef.current = loading;
-    if (!revisionChanged && !contentBecameVisible) return;
+    prevDockedAskKeyRef.current = dockedAskKey;
+    if (!revisionChanged && !contentBecameVisible && !dockedAskChanged) return;
     if (loadingOlder || scrollAnchorRef.current) return;
     const shouldFollow = preview || autoScrollRef.current;
     if (!shouldFollow) {
@@ -5118,6 +5262,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       layoutHandledVisibleTsRef.current = lastVisibleTs;
       return;
     }
+    if (!preview && hasActiveScrollAnchorLock()) {
+      layoutHandledVisibleTsRef.current = lastVisibleTs;
+      return;
+    }
     if (contentBecameVisible) {
       suppressLoadOlder();
     }
@@ -5129,12 +5277,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       && el.scrollHeight > el.clientHeight
       && !hasExplicitUserScrollUp
       && !isTouchInteracting()
+      && !hasActiveScrollAnchorLock()
       && el.scrollTop < Math.max(0, el.scrollHeight - el.clientHeight) - 1
       && (
         !hasInitialPinCompletedRef.current
         || contentBecameVisible
+        || dockedAskChanged
         || el.scrollTop === 0
         || el.scrollHeight > lastScrollHeightRef.current
+        || (lastClientHeightRef.current > 0 && el.clientHeight < lastClientHeightRef.current)
       )
     ) {
       if (!hasInitialPinCompletedRef.current || contentBecameVisible || el.scrollTop === 0) {
@@ -5144,7 +5295,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     scrollToBottom(false);
     layoutHandledVisibleTsRef.current = lastVisibleTs;
-  }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, finalVisibleEventIds]);
+  }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, finalVisibleEventIds, dockedAskKey]);
 
   // Restore scroll position after Load Older prepends events
   useLayoutEffect(() => {
@@ -5168,7 +5319,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // Re-check inside the rAF callback so a state flip during the frame
       // window (e.g. a user scroll-up that lands between schedule and fire)
       // is honoured. Preview always follows by design.
-      if (preview || autoScrollRef.current) scrollToBottom(false);
+      if (preview || canPassiveBottomFollow()) scrollToBottom(false);
     });
   }, [lastVisibleTs, preview, scheduleFollowFrame]);
 
@@ -5186,18 +5337,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const lastLoadOlderAtRef = useRef(0);
   const LOAD_OLDER_COOLDOWN_MS = 1000;
 
-  // Mirror `loadingOlder` into a ref so the mount-settle interval can read the
-  // CURRENT value. Adding the prop to that effect's deps instead would restart
-  // the settle window every time a load-older starts or finishes, which is both
-  // wasteful and wrong (the window is meant to track the mount, not history
-  // fetches), and reading the captured prop would leave it permanently stale.
-  const loadingOlderRef = useRef(loadingOlder);
-  loadingOlderRef.current = loadingOlder;
-
   // Pause "stick to bottom" follow mode. Shared by handleScroll's distance
   // threshold and the explicit wheel/touch up-gesture handlers below.
   const disengageFollow = () => {
     pendingEngageFollowRef.current = false;
+    pendingGrowthRepinRef.current = false;
     if (!autoScrollRef.current) return;
     autoScrollRef.current = false;
     newSinceUnfollowRef.current = 0;
@@ -5206,6 +5350,73 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setShowScrollBtn(true);
     lastScrollActivityRef.current = Date.now();
     captureReaderAnchor();
+  };
+
+  // Explicit message locate (pinned message or last-sent jump) takes scroll
+  // ownership before native smooth scrolling begins: invalidate any queued
+  // passive bottom-pin frame, pause follow mode so pending/new measurements
+  // cannot snap back to the tail after pendingPinnedLocateIdRef clears, and
+  // re-anchor around the locate target rather than the pre-jump bottom row.
+  const commitExplicitLocateScroll = (root: HTMLElement, target: HTMLElement) => {
+    clearActiveLocateSmooth();
+    userScrollUpUntilRef.current = 0;
+    userPointerOrKeyScrollUntilRef.current = 0;
+    pointerScrollActiveRef.current = false;
+    pendingVisibleScrollToBottomRef.current = false;
+    pendingEngageFollowRef.current = false;
+    pendingGrowthRepinRef.current = false;
+    if (pendingScrollFrameRef.current !== null) {
+      cancelAnimationFrame(pendingScrollFrameRef.current);
+      pendingScrollFrameRef.current = null;
+    }
+    if (autoScrollRef.current) {
+      disengageFollow();
+    }
+    const reducedMotion = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const behavior: ScrollBehavior = reducedMotion ? 'auto' : 'smooth';
+    const { desiredTop, targetTopInContent } = computeLocateTargetTop(root, target);
+    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+    if (desiredTop < root.scrollTop && maxTop - desiredTop > 1) {
+      lastScrollTopRef.current = root.scrollTop;
+      lastScrollHeightRef.current = root.scrollHeight;
+      lastClientHeightRef.current = root.clientHeight;
+    }
+    const targetEventId = target.getAttribute('data-event-id')
+      ?? target.closest<HTMLElement>('[data-event-id]')?.getAttribute('data-event-id')
+      ?? null;
+    if (targetEventId) {
+      readerAnchorRef.current = { id: targetEventId, contentTop: targetTopInContent };
+    }
+    const asyncSmoothExpected = behavior === 'smooth'
+      && typeof root.scrollTo === 'function'
+      && Math.abs(root.scrollTop - desiredTop) > 1;
+    if (asyncSmoothExpected) {
+      const onScrollEnd = () => {
+        finishActiveLocateSmooth(root);
+      };
+      root.addEventListener('scrollend', onScrollEnd, { once: true });
+      const watchdogId = window.setTimeout(() => {
+        finishActiveLocateSmooth(root);
+      }, 900);
+      activeLocateSmoothRef.current = {
+        eventId: targetEventId,
+        destTop: desiredTop,
+        until: Date.now() + 900,
+        cleanup: () => {
+          root.removeEventListener('scrollend', onScrollEnd);
+          window.clearTimeout(watchdogId);
+        },
+      };
+    }
+    scrollEventWithinChat(root, target, behavior);
+    if (!asyncSmoothExpected) {
+      clearActiveLocateSmooth();
+      if (!targetEventId) {
+        captureReaderAnchor();
+      }
+    }
   };
 
   // An explicit upward wheel/touch gesture is unambiguous "stop following"
@@ -5229,6 +5440,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     disengageFollow();
   };
   const handleWheel = (e: WheelEvent) => {
+    clearActiveLocateSmooth();
     if (e.deltaY < 0) {
       handleUserScrollUpIntent();
     } else if (e.deltaY > 0) {
@@ -5273,9 +5485,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // Conversely, a non-reversed upward finger drag (clientY decreases) scrolls
     // content DOWN toward the bottom and clears any stale upward-scroll hold.
     if (y - touchMinYRef.current > 6) {
+      clearActiveLocateSmooth();
       touchScrollUpActiveRef.current = true;
       handleUserScrollUpIntent();
     } else if (!touchScrollUpActiveRef.current && touchStartYRef.current - y > 6) {
+      clearActiveLocateSmooth();
       userScrollUpUntilRef.current = 0;
       userPointerOrKeyScrollUntilRef.current = 0;
     }
@@ -5333,6 +5547,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const rectScale = getDomRectToLayoutScale(el);
     const onScrollbarTrack = e.clientX >= rect.left + el.clientWidth * rectScale;
     if (onScrollbarTrack || e.target === el) {
+      clearActiveLocateSmooth();
       pointerScrollActiveRef.current = true;
       userPointerOrKeyScrollUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
     }
@@ -5358,20 +5573,45 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const scrollTop = el.scrollTop;
     const scrollHeight = el.scrollHeight;
     const clientHeight = el.clientHeight;
-    const prevClientHeight = lastClientHeightRef.current > 0 ? lastClientHeightRef.current : clientHeight;
     const layoutGrew = scrollHeight > lastScrollHeightRef.current;
     const viewportShrank = lastClientHeightRef.current > 0 && clientHeight < lastClientHeightRef.current;
     const layoutChanged = layoutGrew || viewportShrank;
     const wasAutoFollowing = autoScrollRef.current;
     const hasExplicitUserScrollUp = hasActiveUserScrollIntent();
     const touchBusy = isTouchInteracting();
+    const distance = scrollHeight - scrollTop - clientHeight;
+    if (activeLocateSmoothRef.current) {
+      if (Date.now() >= activeLocateSmoothRef.current.until) {
+        finishActiveLocateSmooth(el);
+        return;
+      } else if (hasExplicitUserScrollUp || touchBusy) {
+        clearActiveLocateSmooth();
+      } else if (Math.abs(scrollTop - activeLocateSmoothRef.current.destTop) <= 2) {
+        finishActiveLocateSmooth(el);
+        return;
+      }
+    }
+    // Explicit upward scroll intent (wheel, touch drag, scrollbar pointer drag, or
+    // unmodified PageUp/ArrowUp/Home) with actual upward displacement disengages
+    // immediately regardless of distance threshold, and before any passive growth repin.
+    if (wasAutoFollowing && (hasExplicitUserScrollUp || touchBusy) && scrollTop < lastScrollTopRef.current && distance > 1) {
+      disengageFollow();
+      setShowScrollBtn(true);
+      lastScrollActivityRef.current = Date.now();
+      captureReaderAnchor();
+      lastScrollTopRef.current = scrollTop;
+      lastScrollHeightRef.current = scrollHeight;
+      lastClientHeightRef.current = clientHeight;
+      return;
+    }
+    const anchorLocked = hasActiveScrollAnchorLock();
     const awaitingInitialPin = !hasInitialPinCompletedRef.current
       || pendingEngageFollowRef.current
       || pendingScrollFrameRef.current !== null;
     const spuriousTopReset = wasAutoFollowing
       && !hasExplicitUserScrollUp
       && !touchBusy
-      && !pendingPinnedLocateIdRef.current
+      && !anchorLocked
       && scrollHeight > clientHeight
       && (
         scrollTop === 0
@@ -5383,34 +5623,35 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         && scrollTop < 100
         && !hasExplicitUserScrollUp
         && !touchBusy
+        && !anchorLocked
         && awaitingInitialPin
       );
-    // Before initial hydration/measurement finishes pinning (or when a short
-    // pre-overflow snippet grows into overflowing history, or when async image/footer/
-    // composer layout shifts change scrollHeight/clientHeight without user scroll-up),
-    // re-pin instead of misclassifying that lag as a manual scroll-away.
-    const wasPinnedBeforeLayoutShift = lastScrollHeightRef.current > 0
-      && (lastScrollHeightRef.current - lastScrollTopRef.current - prevClientHeight) < 24
-      && Math.abs(scrollTop - lastScrollTopRef.current) <= 2
-      && layoutChanged;
+    // Before initial hydration/measurement finishes pinning, or when content growth /
+    // virtualizer row measurement / viewport shrink shifts layout without user upward
+    // scroll intent (including browser clamping that lowers scrollTop before backfill),
+    // re-pin via coalesced frame instead of misclassifying as a scroll-away.
+    // Explicit coordinate jumps on unchanged geometry still disengage below.
+    const passiveLayoutShift = layoutChanged
+      || pendingGrowthRepinRef.current
+      || awaitingInitialPin;
     const hydrationGrowthLag = !preview
       && wasAutoFollowing
       && !hasExplicitUserScrollUp
       && !touchBusy
-      && !pendingPinnedLocateIdRef.current
-      && (scrollHeight - scrollTop - clientHeight) > 1
-      && (
-        (awaitingInitialPin && scrollTop >= lastScrollTopRef.current)
-        || (scrollTop === 0 && lastScrollTopRef.current === 0 && scrollHeight > lastScrollHeightRef.current)
-        || wasPinnedBeforeLayoutShift
-      );
+      && !anchorLocked
+      && distance > 1
+      && passiveLayoutShift;
     if (transientTopJump || hydrationGrowthLag) {
       lastScrollTopRef.current = scrollTop;
       lastScrollHeightRef.current = scrollHeight;
       lastClientHeightRef.current = clientHeight;
       setShowScrollBtn(false);
+      pendingGrowthRepinRef.current = true;
       scheduleFollowFrame(() => {
-        if (!autoScrollRef.current || hasActiveUserScrollIntent() || isTouchInteracting()) return;
+        if (!canPassiveBottomFollow()) {
+          pendingGrowthRepinRef.current = false;
+          return;
+        }
         scrollToBottom(false);
       });
       return;
@@ -5420,7 +5661,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     // follow-mode is always escapable by scrolling up even when the content
     // barely overflows the viewport. See chat-follow-thresholds.ts. This is the
     // secondary disengage path; the primary is the wheel/touch gesture handler.
-    const distance = scrollHeight - scrollTop - clientHeight;
     const { disengageThreshold, reengageThreshold } = computeFollowThresholds(clientHeight, scrollHeight);
     const previousDistance = lastScrollHeightRef.current > 0
       ? lastScrollHeightRef.current - lastScrollTopRef.current - clientHeight
@@ -5433,6 +5673,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       disengageFollow();
     } else if (
       !wasAutoFollowing
+      && !hasActiveLocateSmooth()
       && distance < reengageThreshold
       && !touchScrollUpActiveRef.current
       && (
@@ -5453,7 +5694,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setShowScrollBtn(!autoScrollRef.current);
     if (!autoScrollRef.current) {
       lastScrollActivityRef.current = Date.now();
-      captureReaderAnchor();
+      if (!hasActiveLocateSmooth()) {
+        captureReaderAnchor();
+      }
     }
     lastScrollTopRef.current = scrollTop;
     lastScrollHeightRef.current = scrollHeight;
@@ -5556,6 +5799,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const target = Math.max(0, el.scrollHeight - el.clientHeight);
       if (target - el.scrollTop <= 1) return;
       markProgrammaticScroll();
+      pendingGrowthRepinRef.current = false;
       el.scrollTop = target;
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
@@ -5771,7 +6015,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       // on what `Selection.toString()` does at block boundaries (Safari often
       // flattens), which is the bug that was dropping newlines from copied
       // multi-paragraph assistant messages.
-      const text = selectionToPlainText(sel) || sel.toString().trim();
+      const text = selectionToPlainText(sel);
       if (!text) { setSelMenu(null); return; }
       const selRect = typeof range.getBoundingClientRect === 'function'
         ? range.getBoundingClientRect()
@@ -5797,16 +6041,38 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return () => document.removeEventListener('selectionchange', onSelChange);
   }, [isTouchDevice]);
 
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (preview || !container) return;
+    const doc = container.ownerDocument;
+    const onCopy = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || !event.clipboardData) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+      const selection = doc.getSelection();
+      if (!selection || selection.isCollapsed || !selection.rangeCount
+        || !container.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+      const text = selectionToPlainText(selection);
+      if (!text) return;
+      event.clipboardData.setData('text/plain', text);
+      event.preventDefault();
+    };
+    // Native Copy may target the focused element (including the page body)
+    // while the range is in the chat, so scope it by the selection itself.
+    doc.addEventListener('copy', onCopy);
+    return () => doc.removeEventListener('copy', onCopy);
+  }, [preview]);
+
   // Show custom context menu (Copy/Quote) at given position for given target element.
-  const openCtxMenu = useCallback((target: HTMLElement, clientX: number, clientY: number) => {
+  const openCtxMenu = useCallback((target: HTMLElement, clientX: number, clientY: number): boolean => {
     if (highlightElRef.current) highlightElRef.current.classList.remove('chat-highlight');
     target.classList.add('chat-highlight');
     highlightElRef.current = target;
     setHighlightEl(target);
     const text = extractChatEventText(target);
-    if (!text) return;
+    if (!text) return false;
     const mainRect = getActionMenuContainerRect();
-    if (!mainRect) return;
+    if (!mainRect) return false;
     const position = positionChatActionMenu(clientX, clientY, mainRect);
     menuOpenedAtRef.current = Date.now();
     // Resolve the message this menu was opened on so we can offer "Delete message".
@@ -5821,13 +6087,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       text,
       eventId,
     });
+    return true;
   }, [getActionMenuContainerRect]);
 
   // Desktop: right-click → contextmenu event → custom menu
   const handleContextMenu = useCallback((e: Event) => {
     if (preview) return;
+    const rawTarget = e.target as HTMLElement | null;
+    if (rawTarget?.closest?.('.ask-question-timeline-card-interactive, input, textarea, select, [contenteditable="true"], [contenteditable=""]')) {
+      return;
+    }
     e.preventDefault();
-    const target = (e.target as HTMLElement)?.closest?.('.chat-event') as HTMLElement | null;
+    const target = rawTarget?.closest?.('.chat-event') as HTMLElement | null;
     if (!target) return;
     const me = e as MouseEvent;
     openCtxMenu(target, me.clientX ?? 0, me.clientY ?? 0);
@@ -5855,11 +6126,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     let timer: ReturnType<typeof setTimeout> | null = null;
     let startX = 0, startY = 0;
     let startTarget: HTMLElement | null = null;
+    let activeTouchId: number | null = null;
     let lastTapEventId = '';
     let lastTapTs = 0;
 
+    const clearEndedTouches = (e?: TouchEvent) => {
+      if (e?.changedTouches) {
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          clearTouchHapticTriggered(doc, e.changedTouches[i]?.identifier);
+        }
+      }
+      if (!e || e.touches.length === 0) {
+        clearTouchHapticTriggered(doc, activeTouchId);
+        activeTouchId = null;
+      }
+    };
+
     // Telegram pattern: eat the touchend + subsequent click after menu opens
-    const cancelEvent = (e: Event) => { e.preventDefault(); e.stopPropagation(); };
+    const cancelEvent = (e: Event) => {
+      clearEndedTouches(e as TouchEvent);
+      e.preventDefault();
+      e.stopPropagation();
+    };
 
     const clearPendingLongPress = () => {
       if (timer) {
@@ -5895,6 +6183,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         return;
       }
       const t = e.touches[0];
+      const touchId = t?.identifier ?? null;
+      activeTouchId = touchId;
+      clearTouchHapticTriggered(doc, touchId);
       startX = t.clientX; startY = t.clientY;
       startTarget = e.target as HTMLElement;
       clearPendingLongPress();
@@ -5905,7 +6196,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         if (startTarget?.closest?.('.ask-question-timeline-card-interactive')) return;
         const chatEvent = startTarget?.closest?.('.chat-event') as HTMLElement | null;
         if (!chatEvent) return;
-        openCtxMenu(chatEvent, startX, startY);
+        if (!openCtxMenu(chatEvent, startX, startY)) return;
+        markTouchHapticTriggered(doc, touchId);
+        triggerHaptic('medium', 20);
         // One-shot: eat the touchend that follows to prevent synthetic click from closing menu
         container.addEventListener('touchend', cancelEvent, { once: true, capture: true });
       }, LONG_PRESS_MS);
@@ -5923,10 +6216,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
     };
 
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
       // Long-press fired or finger moved? clear timer; double-tap pairing
       // is handled in onClick (which won't fire if cancelEvent ran).
       clearPendingLongPress();
+      clearEndedTouches(e);
     };
 
     const onClick = (e: MouseEvent) => {
@@ -5962,6 +6256,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     container.addEventListener('click', onClick);
     return () => {
       clearPendingLongPress();
+      clearEndedTouches();
       doc.removeEventListener(MOBILE_NAV_GESTURE_ACTIVE_EVENT, onNavGestureActive);
       container.removeEventListener('touchstart', onTouchStart);
       container.removeEventListener('touchmove', onTouchMove);
@@ -6131,13 +6426,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               onChange={setChatFontPrefs}
               variant="compact"
             />
-            <SessionRepoBranchSummary
-              sessionId={sessionId}
-              projectDir={workdir}
-              serverId={serverId}
-              onOpenRepo={onViewRepo}
-              className="session-repo-branch-summary-chat-titlebar"
-            />
+            {!nonDeveloperMode && (
+              <SessionRepoBranchSummary
+                sessionId={sessionId}
+                projectDir={workdir}
+                serverId={serverId}
+                onOpenRepo={onViewRepo}
+                className="session-repo-branch-summary-chat-titlebar"
+              />
+            )}
             {pinsEnabled && sessionId && (
               <MessagePinsBar
                 pins={messagePins.pins}
@@ -6159,7 +6456,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 }}
               />
             )}
-            {sessionId && (
+            {!nonDeveloperMode && sessionId && (
               <button
                 type="button"
                 class="chat-session-usage-btn"
@@ -6229,7 +6526,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             )}
           </div>
         )}
-        {!!sessionId && !hideTaskPairPanel && <TaskPairStatusPanelHost visible={visible} events={events} sessions={sessions} serverId={serverId} scopeSessionId={scopeTaskPairs ? sessionId : undefined} collapsedVisitKey={taskPairPanelVisitKey} mobileAnchorRef={chatTitlebarRef} canCloseTasks={canManageFileShares} />}
+        {!!sessionId && !hideTaskPairPanel && (
+          <TaskPairStatusPanelHost
+            visible={visible}
+            events={historySignals.taskPairEvents}
+            sessions={sessions}
+            serverId={serverId}
+            scopeSessionId={scopeTaskPairs ? sessionId : undefined}
+            collapsedVisitKey={taskPairPanelVisitKey}
+            mobileAnchorRef={chatTitlebarRef}
+            canCloseTasks={canManageFileShares}
+            sessionName={sessionId}
+            pendingCollapseOverlay={pendingCollapseOverlay}
+            onPendingCollapseConsumed={onPendingCollapseConsumed}
+          />
+        )}
         {showRefreshOverlay && (
           <div
             class={`chat-history-overlay${showHistoryProgress ? ' has-steps' : ''}`}
@@ -6277,10 +6588,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               // The last-sent bubble may be outside the virtualizer's mounted
               // range. Reveal it first, then perform the same centered jump.
               revealEvent(lastSentUserMessage.eventId, (root, target) => {
-                const reducedMotion = typeof window !== 'undefined'
-                  && window.matchMedia
-                  && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-                scrollEventWithinChat(root, target, reducedMotion ? 'auto' : 'smooth');
+                commitExplicitLocateScroll(root, target);
               });
             }}
           >
@@ -6313,12 +6621,27 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           // without inserting it into the natural tab order.
           tabIndex={preview ? undefined : -1}
           onKeyDown={preview ? undefined : (e: KeyboardEvent) => {
+            if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+            const target = e.target as HTMLElement | null;
+            if (
+              target
+              && (
+                target.tagName === 'INPUT'
+                || target.tagName === 'TEXTAREA'
+                || target.tagName === 'SELECT'
+                || target.isContentEditable
+                || Boolean(target.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]'))
+              )
+            ) return;
             if (e.key === 'End') {
+              clearActiveLocateSmooth();
               e.preventDefault();
               scrollToBottom(true);
             } else if (e.key === 'PageUp' || e.key === 'ArrowUp' || e.key === 'Home' || (e.key === ' ' && e.shiftKey)) {
+              clearActiveLocateSmooth();
               userPointerOrKeyScrollUntilRef.current = Date.now() + CHAT_USER_SCROLL_UP_HOLD_MS;
             } else if (e.key === 'PageDown' || e.key === 'ArrowDown' || (e.key === ' ' && !e.shiftKey)) {
+              clearActiveLocateSmooth();
               userScrollUpUntilRef.current = 0;
               userPointerOrKeyScrollUntilRef.current = 0;
             }
@@ -6331,7 +6654,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             setCtxMenu(null);
           } : undefined}
         >
-          {!preview && <AgentTodoList events={events} sessionState={sessionState} />}
+          {!preview && <AgentTodoList events={historySignals.todoCandidateEvents} sessionState={sessionState} />}
           {/* The spinner is for an EMPTY pane only. It used to be an exclusive
            *  branch on `loading` alone, which — together with the `!loading`
            *  guard on the message list below — blanked a pane whose cached
@@ -6439,10 +6762,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             absorbTopShiftRef={absorbTopShiftRef}
             resetKey={scrollScopeKey || undefined}
             isFollowing={() => autoScrollRef.current}
-            canPassivePin={() => !isTouchInteracting() && !hasActiveUserScrollIntent()}
+            canPassivePin={() => !isTouchInteracting() && !hasActiveUserScrollIntent() && !hasActiveScrollAnchorLock()}
             onProgrammaticScroll={markProgrammaticScroll}
             onRowsRendered={() => { syncPinnedTargetRef.current?.(); }}
-            onTopOffsetReconciled={() => { if (!autoScrollRef.current) captureReaderAnchor(); }}
+            onTopOffsetReconciled={() => { if (!autoScrollRef.current && !hasActiveLocateSmooth()) captureReaderAnchor(); }}
             renderItem={(item) => {
             if (item.type === 'history-gap') {
               return (
@@ -6489,15 +6812,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} />;
             }
             if (item.type === 'tool-activity') {
-              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
+              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
-              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
+              return <ChatEvent key={item.key} event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />;
             }
             return (
               <div key={item.key} class="chat-linked-event-group">
-                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
+                <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} onResendFailed={onResendFailed} isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === item.event!.eventId) || (!preview && isNonBlockingAskQuestion(item.event!) && !askAnswerMap.has(item.event!.eventId))} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} />
                 {linkedEvents.map((linkedEvent) => (
                   <ChatEvent
                     key={linkedEvent.eventId}
@@ -6516,7 +6839,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     onOpenLocalWebPreview={onOpenLocalWebPreview}
                     serverId={serverId}
                     onResendFailed={onResendFailed}
-                    isPendingAskQuestion={isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId}
+                    isPendingAskQuestion={(isDockedPendingAsk && activeAskQuestionEventId === linkedEvent.eventId) || (!preview && isNonBlockingAskQuestion(linkedEvent) && !askAnswerMap.has(linkedEvent.eventId))}
                     answeredText={askAnswerMap.get(linkedEvent.eventId)}
                     onAskAnswer={handleTimelineAskAnswer}
                   />
@@ -6525,6 +6848,23 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             );
             }}
           />
+          {isDockedPendingAsk && activeAskQuestionEvent && (
+            <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
+              <AskQuestionTimelineCard
+                event={activeAskQuestionEvent}
+                serverId={serverId}
+                showTime
+                isPending
+                onAskAnswer={handleDockedAskAnswer}
+                {...(activeAskQuestionEvent.type === 'tool.call'
+                  ? {
+                      questionsOverride: dockedAskQuestionsOverride,
+                      toolUseIdOverride: trailingAskQuestion?.toolUseId,
+                    }
+                  : {})}
+              />
+            </div>
+          )}
           {!loading && <div ref={bottomRef} />}
         </div>
         {!preview && showScrollBtn && (
@@ -6544,22 +6884,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           </button>
         )}
         </div>
-        {isDockedPendingAsk && activeAskQuestionEvent && (
-          <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
-            <AskQuestionTimelineCard
-              event={activeAskQuestionEvent}
-              showTime
-              isPending
-              onAskAnswer={handleDockedAskAnswer}
-              {...(activeAskQuestionEvent.type === 'tool.call'
-                ? {
-                    questionsOverride: dockedAskQuestionsOverride,
-                    toolUseIdOverride: trailingAskQuestion?.toolUseId,
-                  }
-                : {})}
-            />
-          </div>
-        )}
         {selMenu && !preview && (
           <div
             ref={selMenuRef}
@@ -6943,20 +7267,109 @@ function deriveToolCallDisplay(event: TimelineEvent): { toolName: string; toolIn
   return { toolName, toolInput: pickMergedToolInput(toolName, callInput, resultInput) };
 }
 
-function getToolActivityCounts(events: TimelineEvent[]) {
-  let terminal = 0;
-  let failed = 0;
+function extractFileChangeCountMeta(event: TimelineEvent): {
+  correlationIds: string[];
+  sourceKey: string;
+  failed: boolean;
+} {
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  const batch = getFileChangeBatch(event);
+  const ids = new Set<string>();
+  const addId = (val: unknown) => {
+    if (typeof val === 'string' && val.trim()) ids.add(val.trim());
+  };
+  addId(payload.toolCallId);
+  if (Array.isArray(batch?.sourceToolCallIds)) {
+    for (const id of batch.sourceToolCallIds) addId(id);
+  }
+  if (Array.isArray(batch?.patches)) {
+    for (const patch of batch.patches) addId(patch?.toolCallId);
+  }
+  const sourceKey = typeof batch?.sourceEventId === 'string' && batch.sourceEventId.trim()
+    ? `src:${batch.sourceEventId.trim()}`
+    : '';
+  const failed = Boolean(payload.error || payload._toolFailed === true);
+  return { correlationIds: [...ids], sourceKey, failed };
+}
+
+export function getToolActivityCounts(events: TimelineEvent[]) {
+  const unmergedCallsById = new Map<string, number>();
+  const countedToolCallIds = new Set<string>();
+  const countedFileSources = new Set<string>();
+  const entries: Array<{ completed: boolean; failed: boolean }> = [];
+
   for (const event of events) {
-    const isCompleted = event.type === 'tool.result' || event.payload._merged === true;
-    if (!isCompleted) continue;
-    terminal++;
-    if (event.payload.error || event.payload._toolFailed === true) failed++;
+    if (event.type === 'file.change') {
+      const { correlationIds, sourceKey, failed } = extractFileChangeCountMeta(event);
+      let matchedAnyExisting = false;
+      for (const id of correlationIds) {
+        if (unmergedCallsById.has(id)) {
+          const callIdx = unmergedCallsById.get(id)!;
+          unmergedCallsById.delete(id);
+          entries[callIdx] = { completed: true, failed: entries[callIdx].failed || failed };
+          matchedAnyExisting = true;
+        } else if (countedToolCallIds.has(id)) {
+          matchedAnyExisting = true;
+        }
+      }
+      if (sourceKey && countedFileSources.has(sourceKey)) {
+        matchedAnyExisting = true;
+      }
+      for (const id of correlationIds) countedToolCallIds.add(id);
+      if (sourceKey) countedFileSources.add(sourceKey);
+      if (!matchedAnyExisting) {
+        entries.push({ completed: true, failed });
+      }
+      continue;
+    }
+
+    const callId = typeof event.payload.toolCallId === 'string' && event.payload.toolCallId.trim()
+      ? event.payload.toolCallId.trim()
+      : '';
+    const isResult = event.type === 'tool.result';
+    const isCompleted = isResult || event.payload._merged === true;
+    const isFailed = isCompleted && Boolean(event.payload.error || event.payload._toolFailed === true);
+
+    if (isResult) {
+      if (callId && unmergedCallsById.has(callId)) {
+        const callIdx = unmergedCallsById.get(callId)!;
+        unmergedCallsById.delete(callId);
+        entries[callIdx] = { completed: true, failed: entries[callIdx].failed || isFailed };
+        countedToolCallIds.add(callId);
+        continue;
+      }
+      if (callId) countedToolCallIds.add(callId);
+      entries.push({ completed: true, failed: isFailed });
+      continue;
+    }
+
+    const idx = entries.length;
+    entries.push({ completed: isCompleted, failed: isFailed });
+    if (callId) {
+      countedToolCallIds.add(callId);
+      if (!isCompleted && !unmergedCallsById.has(callId)) {
+        unmergedCallsById.set(callId, idx);
+      }
+    }
+  }
+
+  let completed = 0;
+  let failed = 0;
+  let running = 0;
+  for (const entry of entries) {
+    if (!entry.completed) {
+      running++;
+    } else if (entry.failed) {
+      failed++;
+    } else {
+      completed++;
+    }
   }
   return {
-    total: events.length,
-    completed: Math.max(0, terminal - failed),
+    total: entries.length,
+    completed,
     failed,
-    running: Math.max(0, events.length - terminal),
+    running,
   };
 }
 
@@ -7161,6 +7574,7 @@ function ToolActivityPeek({
 function ToolActivitySummary({
   events,
   visible = true,
+  nonDeveloperMode = false,
   onPathClick,
   onCloudDocClick,
   onRemoteDesktopClick,
@@ -7175,6 +7589,7 @@ function ToolActivitySummary({
 }: {
   events: TimelineEvent[];
   visible?: boolean;
+  nonDeveloperMode?: boolean;
   onPathClick?: (p: string) => void;
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
@@ -7272,6 +7687,25 @@ function ToolActivitySummary({
   }, [!peekAnchor]);
 
   if (counts.total === 0) return null;
+
+  if (nonDeveloperMode) {
+    const nonDevText = counts.running > 0
+      ? t('chat.tool_activity_nondev_running', { count: counts.total })
+      : t('chat.tool_activity_nondev_done', { count: counts.total });
+    return (
+      <div class="chat-tool-activity-wrap is-nondev">
+        <div
+          class={`chat-tool-activity chat-tool-activity-nondev${counts.running > 0 ? ' is-running' : ''}`}
+          data-testid="chat-tool-nondev-summary"
+          role="status"
+          aria-live="polite"
+        >
+          <span class="chat-tool-activity-core" aria-hidden="true" />
+          <span class="chat-tool-activity-nondev-text">{nonDevText}</span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div class={`chat-tool-activity-wrap${expanded ? ' is-expanded' : ''}`}>
@@ -7537,12 +7971,14 @@ const AssistantBlock = memo(function AssistantBlock({
 
 function AttachmentDownloadButton({
   att,
+  copyReference,
   serverId,
   onPathClick,
   onHtmlPreview,
   sessionName,
 }: {
   att: { id?: string; originalName?: string; size?: number; daemonPath?: string };
+  copyReference?: string;
   serverId: string;
   onPathClick?: (p: string) => void;
   onHtmlPreview?: (p: string) => void;
@@ -7559,21 +7995,19 @@ function AttachmentDownloadButton({
     const msg = err instanceof Error ? err.message : String(err);
     if (isInsufficientCapacityError(msg)) setError(t('upload.insufficient_capacity'));
     else if (msg.includes('daemon_offline') || msg.includes('503')) setError(t('upload.daemon_offline'));
-    else if (msg.includes('410') || msg.includes('expired')) setError(t('upload.download_expired'));
-    else if (msg.includes('404')) setError(t('upload.download_expired'));
+    else if (isPreviewHandleRefreshableFailure(err, isDirectFileTransferStaleHandleError)) setError(t('upload.download_expired'));
     else setError(t('upload.upload_failed'));
     setTimeout(() => setError(null), 5000);
   };
 
   return (
-    <span class="chat-attachment-row" style={error ? { color: '#ef4444' } : undefined}>
+    <span class="chat-attachment-row" data-copy-text={copyReference || att.daemonPath || label} style={error ? { color: '#ef4444' } : undefined}>
       <button
         class="chat-attachment-dl"
         onClick={() => {
           setError(null);
           // Relative source references are still opened in the file browser.
-          // Uploaded attachments use their opaque download handle; never send
-          // a host absolute path to the browser or to the download route.
+          // Uploaded attachments use their opaque handle on the download route.
           if (!downloadId && att.daemonPath && !isAbsoluteAttachmentPath(att.daemonPath) && onPathClick) {
             onPathClick(att.daemonPath);
             return;
@@ -7949,7 +8383,7 @@ const ChatEvent = memo(function ChatEvent({
   showTime?: boolean;
   isPendingAskQuestion?: boolean;
   answeredText?: string;
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
 }) {
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -7987,20 +8421,19 @@ const ChatEvent = memo(function ChatEvent({
       }
       let userText = parseTimelineDisplayText(rawUserText);
       const attachments = event.payload.attachments as Array<{ id?: string; originalName?: string; mime?: string; size?: number; daemonPath?: string }> | undefined;
-      // Strip @path references from text when they're shown as attachment badges
-      if (attachments && attachments.length > 0) {
-        for (const att of attachments) {
-          if (att.daemonPath) {
-            const path = escapeRegExp(att.daemonPath);
-            // Attachment references are model-facing metadata.  Do not paint
-            // the daemon's absolute host path into the browser history.
-            userText = userText
-              .replace(new RegExp(`#\\d+:\\(${path}\\)`, 'g'), '')
-              .replace(new RegExp(`@${path}`, 'g'), '')
-              .trim();
-          }
+      // Move the original reference to the badge's copy text when the badge
+      // replaces it in the visible message.
+      const attachmentBadges = serverId ? attachments?.map((att) => {
+        const refs = new Set<string>();
+        if (att.daemonPath) {
+          const path = escapeRegExp(att.daemonPath);
+          userText = userText.replace(new RegExp(`#\\d+:\\(${path}\\)|@${path}(?=\\s|$|[,;!?)])`, 'g'), (ref) => {
+            refs.add(ref);
+            return '';
+          }).trim();
         }
-      }
+        return { att, copyReference: Array.from(refs).join(' ') };
+      }) : undefined;
       const isPending = !!event.payload.pending;
       const isFailed = !!event.payload.failed;
       const isQueued = event.payload.queued === true && !isFailed && !isPending;
@@ -8058,10 +8491,10 @@ const ChatEvent = memo(function ChatEvent({
               {sharedActorLabel}
             </div>
           )}
-          {attachments && serverId && attachments.length > 0 && (
+          {attachmentBadges && serverId && attachmentBadges.length > 0 && (
             <div class="chat-user-attachments">
-              {attachments.map((att) => (
-                <AttachmentDownloadButton key={att.id} att={att} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
+              {attachmentBadges.map(({ att, copyReference }) => (
+                <AttachmentDownloadButton key={att.id} att={att} copyReference={copyReference} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
               ))}
             </div>
           )}
@@ -8262,6 +8695,7 @@ const ChatEvent = memo(function ChatEvent({
           return (
             <AskQuestionTimelineCard
               event={event}
+              serverId={serverId}
               showTime={showTime}
               isPending={Boolean(isPendingAskQuestion)}
               answeredText={answeredText}
@@ -8416,6 +8850,7 @@ const ChatEvent = memo(function ChatEvent({
       return (
         <AskQuestionTimelineCard
           event={event}
+          serverId={serverId}
           showTime={showTime}
           isPending={Boolean(isPendingAskQuestion)}
           answeredText={answeredText}
@@ -8436,6 +8871,7 @@ function isAskQuestionToolCallEvent(event: TimelineEvent): boolean {
 
 const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   event,
+  serverId,
   showTime,
   isPending = false,
   answeredText,
@@ -8444,14 +8880,16 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   toolUseIdOverride,
 }: {
   event: TimelineEvent;
+  serverId?: string;
   showTime?: boolean;
   isPending?: boolean;
   answeredText?: string;
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   questionsOverride?: AskQuestionItem[];
   toolUseIdOverride?: string;
 }) {
   const { t } = useTranslation();
+  const dismissal = useContext(AskQuestionDismissContext);
   const rawQuestions = useMemo(
     () => questionsOverride ?? normalizeAskQuestionsPayload(event.payload?.questions),
     [questionsOverride, event.payload?.questions],
@@ -8460,99 +8898,137 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
     () => rawQuestions.map((q) => localizeAskQuestionItem(q, t)),
     [rawQuestions, t],
   );
-  const [selections, setSelections] = useState<Array<Set<number>>>(() =>
-    displayQuestions.map(() => new Set<number>()),
+  const questionsSignature = useMemo(
+    () => getAskQuestionSignature(displayQuestions),
+    [displayQuestions],
   );
-  const [texts, setTexts] = useState<string[]>(() => displayQuestions.map(() => ''));
-  const [submitted, setSubmitted] = useState(false);
-  const [submittedAnswer, setSubmittedAnswer] = useState<string | null>(null);
-
-  useEffect(() => {
-    setSelections(displayQuestions.map(() => new Set<number>()));
-    setTexts(displayQuestions.map(() => ''));
-    setSubmitted(false);
-    setSubmittedAnswer(null);
-  }, [event.eventId, displayQuestions.length]);
+  const resetKey = `${event.eventId}\0${questionsSignature}`;
+  const {
+    selections,
+    texts,
+    clearQuestionSelection,
+    selectSingleOption,
+    toggleMultiOption,
+    setQuestionText,
+  } = useAskQuestionFormState(resetKey, displayQuestions);
+  const questionKeys = useMemo(
+    () => displayQuestions.map((_, idx) => String(idx)),
+    [displayQuestions],
+  );
+  const questionPager = useHorizontalPager(questionKeys, resetKey);
+  const [submittedState, setSubmittedState] = useState<{ eventId: string; answer: string } | null>(null);
+  const submitted = submittedState?.eventId === event.eventId;
+  const submittedAnswer = submitted ? submittedState.answer : null;
 
   const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
-  const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0 && !submitted;
-  const toolUseId = toolUseIdOverride ?? (typeof event.payload?.toolUseId === 'string' ? event.payload.toolUseId : String(event.payload?.toolUseId ?? ''));
+  const isMultiQuestions = displayQuestions.length > 1;
+  const toolUseId = toolUseIdOverride ?? resolveAskQuestionEventToolUseId(event);
   const effectiveAnsweredText = answeredText?.trim() || submittedAnswer?.trim() || '';
+  const scopedDismissal = dismissal?.serverId === serverId ? dismissal : null;
+  const isUnansweredDismissal = !effectiveAnsweredText && scopedDismissal?.closedQuestions?.get(
+    getPendingQuestionKey(event.sessionId, toolUseId, event.eventId),
+  ) === 'dismissed';
+  const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0
+    && !submitted && !effectiveAnsweredText && !scopedDismissal?.closedQuestions?.has(
+      getPendingQuestionKey(event.sessionId, toolUseId, event.eventId),
+    );
 
   function submitInlineAnswer() {
     if (!onAskAnswer || !isInteractive) return;
     const answer = buildAskQuestionAnswer(displayQuestions, selections, texts);
-    const result = onAskAnswer(toolUseId, answer);
+    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, event.eventId);
     if (result !== false) {
-      setSubmittedAnswer(answer);
-      setSubmitted(true);
+      setSubmittedState({ eventId: event.eventId, answer });
     }
   }
 
   return (
     <div
-      class={`chat-event ask-question-timeline-card${isInteractive ? ' ask-question-timeline-card-interactive' : ' ask-question-timeline-card-compact ask-question-timeline-card-answered'}`}
+      class={`chat-event ask-question-timeline-card${isInteractive ? ' ask-question-timeline-card-interactive' : ' ask-question-timeline-card-compact'}${!isInteractive && !isUnansweredDismissal ? ' ask-question-timeline-card-answered' : ''}${isInteractive && isMultiQuestions ? ' is-multi-questions' : ''}`}
       data-event-id={event.eventId}
-      data-ask-state={isInteractive ? 'pending' : 'answered'}
+      data-ask-state={isInteractive ? 'pending' : isUnansweredDismissal ? 'unanswered' : 'answered'}
     >
+      {isInteractive && isNonBlockingAskQuestion(event) && (
+        <div class="ask-status ask-status-retained">{t('askQuestion.nonBlocking')}</div>
+      )}
       {displayQuestions.length === 0 ? (
         <div class="ask-question-timeline-empty">
           {t('askQuestion.timelineFallback', { defaultValue: 'Question asked' })}
         </div>
       ) : isInteractive ? (
-        <div class="ask-question-timeline-list">
-          {displayQuestions.map((q, qi) => (
-            <div class="ask-question-timeline-item" key={qi}>
-              {q.header && <div class="ask-header ask-question-timeline-header">{q.header}</div>}
-              <div class="ask-question ask-question-timeline-question">{q.question}</div>
-              {q.options && q.options.length > 0 && (
-                <div class="ask-options ask-question-timeline-options">
-                  {q.options.map((opt, oi) => (
-                    <AskQuestionOption
-                      key={oi}
-                      label={opt.label}
-                      description={opt.description}
-                      multiSelect={q.multiSelect}
-                      name={`ask-inline-${event.eventId}-${qi}`}
-                      selected={Boolean(selections[qi]?.has(oi))}
-                      optionClassName="ask-question-timeline-option"
-                      onChange={() => {
-                        setSelections((prev) => {
-                          const next = displayQuestions.map((_, idx) => new Set(prev[idx] ?? []));
-                          if (q.multiSelect) {
-                            if (next[qi].has(oi)) next[qi].delete(oi);
-                            else next[qi].add(oi);
-                          } else {
-                            next[qi] = new Set([oi]);
-                          }
-                          return next;
-                        });
-                      }}
+        <>
+          {isMultiQuestions && (
+            <AskQuestionPagerControls
+              className="ask-question-pager"
+              activeIndex={questionPager.activeIndex}
+              count={displayQuestions.length}
+              prevLabel={t('askQuestion.prevQuestion', { defaultValue: 'Previous question' })}
+              nextLabel={t('askQuestion.nextQuestion', { defaultValue: 'Next question' })}
+              pagerText={t('askQuestion.questionPager', {
+                current: questionPager.activeIndex + 1,
+                total: displayQuestions.length,
+                defaultValue: `${questionPager.activeIndex + 1} / ${displayQuestions.length}`,
+              })}
+              onSelect={questionPager.scrollToIndex}
+            />
+          )}
+          <div
+            class={`ask-question-timeline-list${isMultiQuestions ? ' ask-questions-grid is-multi' : ''}`}
+            ref={isMultiQuestions ? questionPager.trackRef : undefined}
+            data-active-index={isMultiQuestions ? questionPager.activeIndex : undefined}
+            onScroll={isMultiQuestions ? questionPager.handleTrackScroll : undefined}
+          >
+            {displayQuestions.map((q, qi) => (
+              <div class="ask-question-timeline-item" key={qi}>
+                {q.header && <div class="ask-header ask-question-timeline-header">{q.header}</div>}
+                <div class="ask-question ask-question-timeline-question">{q.question}</div>
+                {q.options && q.options.length > 0 && (
+                  <>
+                    <div class="ask-options ask-question-timeline-options">
+                      {q.options.map((opt, oi) => (
+                        <AskQuestionOption
+                          key={oi}
+                          label={opt.label}
+                          description={opt.description}
+                          multiSelect={q.multiSelect}
+                          name={`ask-inline-${event.eventId}-${qi}`}
+                          selected={Boolean(selections[qi]?.has(oi))}
+                          optionClassName="ask-question-timeline-option"
+                          onChange={() => {
+                            if (q.multiSelect) toggleMultiOption(qi, oi);
+                            else selectSingleOption(qi, oi);
+                          }}
+                        />
+                      ))}
+                    </div>
+                    <AskQuestionClearButton
+                      visible={!q.multiSelect && (selections[qi]?.size ?? 0) > 0}
+                      label={t('askQuestion.clearSelection', { defaultValue: 'Clear selection' })}
+                      onClear={() => clearQuestionSelection(qi)}
                     />
-                  ))}
-                </div>
-              )}
-              <input
-                class="ask-custom-input ask-question-timeline-input"
-                type="text"
-                placeholder={q.options && q.options.length > 0
-                  ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
-                  : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
-                value={texts[qi] ?? ''}
-                onInput={(e) => {
-                  const value = (e.target as HTMLInputElement).value;
-                  setTexts((prev) => displayQuestions.map((_, idx) => (idx === qi ? value : (prev[idx] ?? ''))));
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
-                    e.preventDefault();
-                    submitInlineAnswer();
-                  }
-                }}
-              />
-            </div>
-          ))}
-        </div>
+                  </>
+                )}
+                <input
+                  class="ask-custom-input ask-question-timeline-input"
+                  type="text"
+                  placeholder={q.options && q.options.length > 0
+                    ? t('askQuestion.customPlaceholder', { defaultValue: 'Custom / extra (optional)' })
+                    : t('askQuestion.answerPlaceholder', { defaultValue: 'Your answer' })}
+                  value={texts[qi] ?? ''}
+                  onInput={(e) => {
+                    setQuestionText(qi, (e.target as HTMLInputElement).value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+                      e.preventDefault();
+                      submitInlineAnswer();
+                    }
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        </>
       ) : (
         <div class="ask-question-compact-body">
           <div class="ask-question-compact-top">
@@ -8582,6 +9058,11 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
       )}
       {isInteractive && (
         <div class="ask-actions ask-question-timeline-actions">
+          {scopedDismissal && hasPendingQuestionIdentity(toolUseId, event.eventId) && (
+            <button type="button" class="ask-btn-cancel" onClick={() => scopedDismissal.dismiss(event.sessionId, toolUseId, event.eventId)}>
+              {t('common.cancel', { defaultValue: 'Cancel' })}
+            </button>
+          )}
           <button type="button" class="ask-btn-submit" onClick={submitInlineAnswer}>
             {t('askQuestion.answer', { defaultValue: 'Answer' })}
           </button>
@@ -9327,12 +9808,16 @@ function splitPathsAndUrlsCore(
       }
       const parts: h.JSX.Element[] = [];
       let pathLast = 0;
+      const nonLocalRanges = findNonLocalReferenceRanges(chunkText);
       PATH_REGEX.lastIndex = 0;
       let pm: RegExpExecArray | null;
       while ((pm = PATH_REGEX.exec(chunkText)) !== null) {
         const path = pm[1];
         if (path.length < 3) continue;
-        if (isLikelyDomainPath(path)) continue;
+        const matchStart = pm.index;
+        const matchEnd = matchStart + pm[0].length;
+        if (nonLocalRanges.some(([left, right]) => matchStart < right && matchEnd > left)) continue;
+        if (isLikelyDomainPath(path) || /^(?:\/\/|\\\\)/.test(path)) continue;
         const leadingSlice = chunkText.slice(pathLast, pm.index);
         const tagMatch = compactPathBadge ? /#(\d+):\($/.exec(leadingSlice) : null;
         const hasClosingParen = !!tagMatch && chunkText[pm.index + pm[0].length] === ')';

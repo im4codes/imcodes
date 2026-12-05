@@ -17,6 +17,8 @@ import {
 import {
   compareControlledNodeArtifactPairs,
   CONTROLLED_NODE_MINT_ERRORS,
+  CONTROLLED_NODE_REMOTE_LINKS_PATH,
+  CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS,
   CONTROLLED_NODE_TICKET_DELIVERY,
   controlledNodeArtifactKey,
   isCanonicalControlledNodePair,
@@ -28,6 +30,8 @@ import {
   type ControlledNodeArtifactArch,
   type ControlledNodeArtifactPair,
   type ControlledNodeOs,
+  type ControlledNodeRemoteLinkMetadata,
+  type ControlledNodeRemoteLinkTeamStatus,
   type ControlledNodeTicketDelivery,
 } from '@shared/controlled-node-artifacts.js';
 import {
@@ -90,6 +94,10 @@ export interface MachineListItem {
   displayName: string;
   os?: string;
   online: boolean;
+  lastSeenMs?: number;
+  boundAtMs?: number;
+  onlineSinceMs?: number;
+  lastOfflineAtMs?: number;
   execEnabled: boolean;
   accessRole?: MachineAccessRole;
   /** Browser-only label management. Legacy absence never grants a non-owner authority. */
@@ -152,6 +160,8 @@ export interface ControlledNodeArtifactMetadata extends ControlledNodeArtifactPa
 export interface ControlledNodeAvailability {
   available: ControlledNodeOs[];
   artifacts: ControlledNodeArtifactMetadata[];
+  /** Whether all server redeem replicas support grouped enrollment tickets (`target_team_id`). */
+  targetGroupReady?: boolean;
 }
 
 /** Minted download ticket from POST /api/enroll/v2/ticket. */
@@ -306,7 +316,8 @@ function normalizeAvailability(res: unknown): ControlledNodeAvailability {
   const artifacts = Array.isArray(res.artifacts)
     ? res.artifacts.map(normalizeArtifact).filter((a): a is ControlledNodeArtifactMetadata => a !== null)
     : [];
-  return { available, artifacts };
+  const targetGroupReady = typeof res.targetGroupReady === 'boolean' ? res.targetGroupReady : undefined;
+  return targetGroupReady === undefined ? { available, artifacts } : { available, artifacts, targetGroupReady };
 }
 
 function normalizeTicket(res: unknown, expectedOwnerUserId: string): ControlledNodeExecutableTicket {
@@ -387,6 +398,15 @@ function normalizeMachine(raw: unknown): MachineListItem | null {
     displayName: typeof raw.displayName === 'string' && raw.displayName ? raw.displayName : nodeId,
     ...(typeof raw.os === 'string' && raw.os ? { os: raw.os } : {}),
     online: raw.online === true,
+    ...(typeof raw.lastSeenMs === 'number' && Number.isFinite(raw.lastSeenMs) && raw.lastSeenMs >= 0
+      ? { lastSeenMs: raw.lastSeenMs }
+      : {}),
+    ...(typeof raw.boundAtMs === 'number' && Number.isFinite(raw.boundAtMs) && raw.boundAtMs >= 0
+      ? { boundAtMs: raw.boundAtMs } : {}),
+    ...(raw.online === true && typeof raw.onlineSinceMs === 'number' && Number.isFinite(raw.onlineSinceMs) && raw.onlineSinceMs >= 0
+      ? { onlineSinceMs: raw.onlineSinceMs } : {}),
+    ...(typeof raw.lastOfflineAtMs === 'number' && Number.isFinite(raw.lastOfflineAtMs) && raw.lastOfflineAtMs >= 0
+      ? { lastOfflineAtMs: raw.lastOfflineAtMs } : {}),
     execEnabled: raw.execEnabled === true,
     // Old Servers return owned machines only and omit this field. A present but
     // malformed role fails closed in the UI; Server-side action checks remain
@@ -479,7 +499,7 @@ export async function requestMachineUpgrade(serverId: string): Promise<MachineUp
 
 /** Enable/disable remote exec for a controlled machine (owner-scoped). */
 export async function setMachineExecEnabled(serverId: string, enabled: boolean): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/exec-enabled`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/exec-enabled?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ enabled }),
@@ -488,21 +508,21 @@ export async function setMachineExecEnabled(serverId: string, enabled: boolean):
 
 /** Retry a controlled-node upgrade after a terminal or deferred state. */
 export async function upgradeControlledMachine(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/upgrade`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/upgrade?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
   });
 }
 
 /** Ask a supported, online controlled node to fetch its missing signed worker bundle. */
 export async function installMachineRemoteDesktopWorker(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
   });
 }
 
 /** Ask an online controlled node to refresh its independently released worker. */
 export async function refreshMachineRemoteDesktopWorker(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker/refresh`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-worker/refresh?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
   });
 }
@@ -515,7 +535,7 @@ export async function refreshMachineRemoteDesktopWorker(serverId: string): Promi
  * human can answer it. This asks the machine to ask.
  */
 export async function requestMachineRemoteDesktopPermissions(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-permissions`, {
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/remote-desktop-permissions?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
   });
 }
@@ -530,7 +550,7 @@ export async function setMachineAutoUnlock(
   serverId: string,
   secret: string | null,
 ): Promise<{ autoUnlockConfigured: boolean }> {
-  const response = await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/auto-unlock`, {
+  const response = await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/auto-unlock?serverId=${encodeURIComponent(serverId)}`, {
     method: 'POST',
     body: JSON.stringify({ secret }),
   }) as { autoUnlockConfigured?: boolean };
@@ -547,7 +567,7 @@ export async function renameMachine(serverId: string, displayName: string): Prom
 
 /** Revoke a controlled machine (owner kill-switch): drops it and terminates its connection. */
 export async function revokeMachine(serverId: string): Promise<void> {
-  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/revoke`, { method: 'POST' });
+  await apiFetch(`${MACHINE_API_PATH}/${encodeURIComponent(serverId)}/revoke?serverId=${encodeURIComponent(serverId)}`, { method: 'POST' });
 }
 
 /**
@@ -615,6 +635,8 @@ export async function mintControlledNodeExecutableTicket(
    * operator will carry the link to a different machine and open it there.
    */
   delivery: ControlledNodeTicketDelivery = CONTROLLED_NODE_TICKET_DELIVERY.BROWSER,
+  /** Optional machine group (`teams.id`) to auto-assign newly enrolled nodes into. */
+  teamId?: string,
 ): Promise<ControlledNodeExecutableTicket> {
   if (!isCanonicalControlledNodePair(selection.os, selection.arch, selection.abiProfile)) {
     throw new Error('controlled_node_non_canonical_pair');
@@ -623,6 +645,7 @@ export async function mintControlledNodeExecutableTicket(
   if (!expectedOwnerUserId) {
     throw new Error(CONTROLLED_NODE_MINT_ERRORS.AUTH_IDENTITY_EXPECTATION_REQUIRED);
   }
+  const trimmedTeamId = teamId?.trim() || undefined;
   const res = await apiFetch<unknown>(ENROLL_V2_TICKET_PATH, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -633,6 +656,7 @@ export async function mintControlledNodeExecutableTicket(
       ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
         ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
       ...(hostServerId ? { hostServerId } : {}),
+      ...(trimmedTeamId ? { teamId: trimmedTeamId } : {}),
       // Omitted for the default so an older server, which rejects unknown keys
       // with its strict body schema, keeps working unchanged.
       ...(delivery === CONTROLLED_NODE_TICKET_DELIVERY.BROWSER ? {} : { delivery }),
@@ -663,15 +687,17 @@ export function buildControlledNodeBootstrapUrl(ticket: string, abiProfile?: Con
  * Solves the same deadlock as the remote link, for the case where the target
  * has a terminal but no browser — a headless Linux box, or a Windows machine
  * reached over RDP where pasting a URL into a browser is more work than pasting
- * a line into a shell. The command is long-lived and admits many downloads,
- * because it is meant to be kept and reused as machines are set up.
+ * a line into a shell. The command is long-lived and admits unlimited
+ * downloads over its 10-year lifetime, because it is meant to be kept and
+ * reused as machines are set up.
  */
 export async function mintControlledNodeInstallCommand(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<{ command: string; installCode?: string; expiresAt: number; ticketId: string }> {
   const minted = await mintControlledNodeExecutableTicket(
-    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND, teamId,
   );
   if (!minted.installCommand) throw new Error('install_command_unsupported');
   if (minted.expiresAt === null) throw new Error('invalid_ticket_response');
@@ -695,9 +721,10 @@ export async function mintControlledNodeInstallCommand(
 export async function mintControlledNodeRemoteInstallLink(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
 ): Promise<{ url: string; expiresAt: number | null; ticketId: string }> {
   const minted = await mintControlledNodeExecutableTicket(
-    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+    selection, hostServerId, CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK, teamId,
   );
   return {
     url: buildControlledNodeBootstrapUrl(minted.ticket, minted.abiProfile),
@@ -706,26 +733,77 @@ export async function mintControlledNodeRemoteInstallLink(
   };
 }
 
-/** Explicitly revoke the stable remote link for one owner/artifact/host binding. */
+const REMOTE_LINK_TEAM_STATUS_VALUES = new Set<string>(
+  Object.values(CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS),
+);
+
+function isRemoteLinkMetadata(value: unknown): value is ControlledNodeRemoteLinkMetadata {
+  return isRecord(value)
+    && typeof value.ticketId === 'string'
+    && typeof value.os === 'string'
+    && typeof value.arch === 'string'
+    && typeof value.abiProfile === 'string'
+    && (value.hostServerId === null || typeof value.hostServerId === 'string')
+    && (value.targetTeamId === null || typeof value.targetTeamId === 'string')
+    && (value.teamName === null || typeof value.teamName === 'string')
+    && typeof value.teamStatus === 'string'
+    && REMOTE_LINK_TEAM_STATUS_VALUES.has(value.teamStatus)
+    && typeof value.createdAt === 'number';
+}
+
+export async function listControlledNodeRemoteInstallLinks(
+  hostServerId?: string,
+): Promise<ControlledNodeRemoteLinkMetadata[]> {
+  const query = hostServerId?.trim()
+    ? `?hostServerId=${encodeURIComponent(hostServerId.trim())}`
+    : '';
+  const response = await apiFetch<unknown>(`${CONTROLLED_NODE_REMOTE_LINKS_PATH}${query}`, { method: 'GET' });
+  if (!isRecord(response) || !Array.isArray(response.links)) {
+    throw new Error('invalid_ticket_response');
+  }
+  return response.links.filter(isRemoteLinkMetadata) as ControlledNodeRemoteLinkMetadata[];
+}
+
+export type { ControlledNodeRemoteLinkMetadata, ControlledNodeRemoteLinkTeamStatus };
+
+/** Explicitly revoke the stable remote link for one owner/artifact/host binding or specific ticketId. */
 export async function revokeControlledNodeRemoteInstallLink(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
+  teamId?: string,
+  ticketId?: string,
 ): Promise<boolean> {
   if (!isCanonicalControlledNodePair(selection.os, selection.arch, selection.abiProfile)) {
     throw new Error('controlled_node_non_canonical_pair');
   }
+  const trimmedTicketId = ticketId?.trim() || undefined;
+  const trimmedTeamId = teamId?.trim() || undefined;
   const response = await apiFetch<unknown>(ENROLL_V2_TICKET_PATH, {
     method: 'DELETE',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      version: 2,
-      os: selection.os,
-      arch: selection.arch,
-      ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
-        ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
-      delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
-      ...(hostServerId ? { hostServerId } : {}),
-    }),
+    body: JSON.stringify(
+      trimmedTicketId
+        ? {
+          version: 2,
+          os: selection.os,
+          arch: selection.arch,
+          ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
+            ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ...(hostServerId ? { hostServerId } : {}),
+          ticketId: trimmedTicketId,
+        }
+        : {
+          version: 2,
+          os: selection.os,
+          arch: selection.arch,
+          ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
+            ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ...(hostServerId ? { hostServerId } : {}),
+          ...(trimmedTeamId ? { teamId: trimmedTeamId } : {}),
+        },
+    ),
   });
   if (!isRecord(response) || typeof response.revoked !== 'boolean') {
     throw new Error('invalid_ticket_response');

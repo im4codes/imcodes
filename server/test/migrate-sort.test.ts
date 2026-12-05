@@ -7,20 +7,10 @@ import { describe, it, expect } from 'vitest';
 import { readdir } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isMigrationFile } from '../src/db/migrate.js';
+import { isMigrationFile, sortMigrations } from '../src/db/migrate.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = join(__dirname, '../src/db/migrations');
-
-/** Same sort logic as migrate.ts — sort by numeric prefix. */
-function sortMigrations(files: string[]): string[] {
-  return files.sort((a, b) => {
-    const numA = parseInt(a, 10);
-    const numB = parseInt(b, 10);
-    if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-    return a.localeCompare(b);
-  });
-}
 
 describe('migration sort', () => {
   it('ignores archive metadata and non-canonical names', () => {

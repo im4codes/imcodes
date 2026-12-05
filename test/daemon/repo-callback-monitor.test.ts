@@ -9,6 +9,8 @@ import {
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import {
+  REPO_CALLBACK_DEFAULT_PROMPTS,
+  REPO_CALLBACK_MAX_PROMPT_CHARS,
   computeRepoCallbackSinceAtMs,
   createDefaultRepoCallbackConfig,
   renderRepoCallbackPrompt,
@@ -18,7 +20,11 @@ import {
 import { CallbackTaskStore } from '../../src/daemon/callback-task-store.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
-import { RepoCallbackMonitor, handleRepoCallbackCommand } from '../../src/daemon/repo-callback-monitor.js';
+import {
+  RepoCallbackMonitor,
+  handleRepoCallbackCommand,
+  selectProjectBrainSession,
+} from '../../src/daemon/repo-callback-monitor.js';
 import { REPO_MSG } from '../../shared/repo-types.js';
 import type { RepoProvider } from '../../src/repo/provider.js';
 import type {
@@ -1810,5 +1816,582 @@ describe('RepoCallbackMonitor background polling & delivery', () => {
 
     store.close();
     rmSync(tmpBase, { recursive: true, force: true });
+  });
+
+  describe('selectProjectBrainSession and multi-brain callback resolution', () => {
+    it('selectProjectBrainSession prioritizes healthy > error > stopped, non-incognito, and recency', () => {
+      // 1. Single brain unchanged
+      const b1 = makeSession({ name: 'b1' });
+      expect(selectProjectBrainSession([b1])).toBe(b1);
+      expect(selectProjectBrainSession([])).toBeUndefined();
+
+      // 2. Health tier: healthy beats error, error beats stopped
+      const errorBrain = makeSession({ name: 'deck_cd1_brain', state: 'error', updatedAt: 2000 });
+      const healthyBrain = makeSession({ name: 'deck_cd_brain', state: 'running', updatedAt: 1000 });
+      const stoppedBrain = makeSession({ name: 'deck_cd0_brain', state: 'stopped', updatedAt: 3000 });
+      expect(selectProjectBrainSession([errorBrain, healthyBrain])).toBe(healthyBrain);
+      expect(selectProjectBrainSession([stoppedBrain, errorBrain])).toBe(errorBrain);
+
+      // 3. Incognito tier: non-incognito beats incognito within healthy tier
+      const incognitoRecent = makeSession({ name: 'deck_incognito_brain', state: 'idle', incognito: true, updatedAt: 9000 });
+      const normalOlder = makeSession({ name: 'deck_normal_brain', state: 'idle', incognito: false, updatedAt: 1000 });
+      expect(selectProjectBrainSession([incognitoRecent, normalOlder])).toBe(normalOlder);
+
+      // 4. Incognito fallback: healthy incognito beats error non-incognito
+      expect(selectProjectBrainSession([incognitoRecent, errorBrain])).toBe(incognitoRecent);
+
+      // 5. Recency: updatedAt descending within same tier
+      const activeBrain = makeSession({ name: 'deck_active_brain', state: 'idle', updatedAt: 5000 });
+      const idleBrain = makeSession({ name: 'deck_idle_brain', state: 'idle', updatedAt: 2000 });
+      expect(selectProjectBrainSession([idleBrain, activeBrain])).toBe(activeBrain);
+
+      // 6. Deterministic tie-breaks with missing/NaN timestamps
+      const nan1 = makeSession({ name: 'b_nan', updatedAt: NaN as never, createdAt: 10 });
+      const nan2 = makeSession({ name: 'a_nan', updatedAt: undefined as never, createdAt: 10 });
+      expect(selectProjectBrainSession([nan1, nan2])?.name).toBe('a_nan');
+    });
+
+    it('counterexample 1: default target="brain" routes to healthy deck_cd_brain over earlier error/stopped deck_cd1_brain', async () => {
+      const store = new CallbackTaskStore(':memory:');
+      const nowMs = 1_700_900_000_000;
+      const sent: Array<{ sessionName: string; text: string }> = [];
+
+      const pr: RepoPR = {
+        number: 81,
+        title: 'Multi-brain PR',
+        author: 'alice',
+        state: 'open',
+        draft: false,
+        head: 'feat/mb',
+        base: 'main',
+        labels: [],
+        createdAt: nowMs + 1_000,
+        updatedAt: nowMs + 1_000,
+        url: 'https://github.com/acme/widget/pull/81',
+      };
+      const provider: RepoProvider = {
+        ...createMockProvider({}),
+        listPRs: vi.fn(async () => ({ items: [pr], page: 1, hasMore: false, projectDir: '/tmp/repo-multi' })),
+      };
+
+      const config = createDefaultRepoCallbackConfig('/tmp/repo-multi');
+      config.enabled = true;
+      config.target = 'brain';
+      config.sinceAtMs = nowMs;
+      config.events.pr_new.enabled = true;
+
+      // deck_cd1_brain is alphabetically first but in 'error' state
+      const cd1 = makeSession({ name: 'deck_cd1_brain', projectDir: '/tmp/repo-multi', state: 'error', updatedAt: 2000 });
+      const cd = makeSession({ name: 'deck_cd_brain', projectDir: '/tmp/repo-multi', state: 'running', updatedAt: 1000 });
+
+      const monitor = new RepoCallbackMonitor({
+        store,
+        detect: async () => createOkContext('/tmp/repo-multi'),
+        createProvider: () => provider,
+        listSessions: () => [cd1, cd],
+        sendToSession: async (sessionName, text) => {
+          sent.push({ sessionName, text });
+        },
+        now: () => nowMs + 2_000,
+      });
+      monitor.setConfigsForTesting({ repos: { '/tmp/repo-multi': config } });
+
+      const res = await monitor.checkProject('/tmp/repo-multi');
+      expect(res).toEqual({ checked: true, dispatched: 1 });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.sessionName).toBe('deck_cd_brain');
+
+      const callbacks = store.listCallbacks({ scopeKey: '/tmp/repo-multi' });
+      expect(callbacks).toHaveLength(1);
+      expect(callbacks[0]!.targetSession).toBe('deck_cd_brain');
+      expect(callbacks[0]!.status).toBe('pending');
+      store.close();
+    });
+
+    it('counterexample 2: prioritizes non-incognito, recently active healthy Brain', async () => {
+      const store = new CallbackTaskStore(':memory:');
+      const nowMs = 1_700_900_000_000;
+      const sent: Array<{ sessionName: string; text: string }> = [];
+
+      const pr: RepoPR = {
+        number: 82,
+        title: 'Incognito vs Normal PR',
+        author: 'bob',
+        state: 'open',
+        draft: false,
+        head: 'feat/incog',
+        base: 'main',
+        labels: [],
+        createdAt: nowMs + 1_000,
+        updatedAt: nowMs + 1_000,
+        url: 'https://github.com/acme/widget/pull/82',
+      };
+      const provider: RepoProvider = {
+        ...createMockProvider({}),
+        listPRs: vi.fn(async () => ({ items: [pr], page: 1, hasMore: false, projectDir: '/tmp/repo-multi-2' })),
+      };
+
+      const config = createDefaultRepoCallbackConfig('/tmp/repo-multi-2');
+      config.enabled = true;
+      config.target = 'brain';
+      config.sinceAtMs = nowMs;
+      config.events.pr_new.enabled = true;
+
+      // Temporary incognito brain has higher updatedAt, but normal brain should win
+      const incognitoBrain = makeSession({ name: 'deck_temp_brain', projectDir: '/tmp/repo-multi-2', state: 'idle', incognito: true, updatedAt: 9000 });
+      const normalBrain = makeSession({ name: 'deck_regular_brain', projectDir: '/tmp/repo-multi-2', state: 'idle', incognito: false, updatedAt: 1000 });
+
+      const monitor = new RepoCallbackMonitor({
+        store,
+        detect: async () => createOkContext('/tmp/repo-multi-2'),
+        createProvider: () => provider,
+        listSessions: () => [incognitoBrain, normalBrain],
+        sendToSession: async (sessionName, text) => {
+          sent.push({ sessionName, text });
+        },
+        now: () => nowMs + 2_000,
+      });
+      monitor.setConfigsForTesting({ repos: { '/tmp/repo-multi-2': config } });
+
+      const res = await monitor.checkProject('/tmp/repo-multi-2');
+      expect(res).toEqual({ checked: true, dispatched: 1 });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.sessionName).toBe('deck_regular_brain');
+
+      store.close();
+    });
+
+    it('boundary 3: temporary error brain does not exhaust retry budget over 5+ polls and delivers once when healthy', async () => {
+      const store = new CallbackTaskStore(':memory:');
+      const nowMs = 1_700_900_000_000;
+      const sent: Array<{ sessionName: string; text: string }> = [];
+      let brainState: SessionRecord['state'] = 'error';
+
+      const pr: RepoPR = {
+        number: 83,
+        title: 'Error Brain Retry PR',
+        author: 'charlie',
+        state: 'open',
+        draft: false,
+        head: 'feat/err-retry',
+        base: 'main',
+        labels: [],
+        createdAt: nowMs + 1_000,
+        updatedAt: nowMs + 1_000,
+        url: 'https://github.com/acme/widget/pull/83',
+      };
+      const provider: RepoProvider = {
+        ...createMockProvider({}),
+        listPRs: vi.fn(async () => ({ items: [pr], page: 1, hasMore: false, projectDir: '/tmp/repo-err' })),
+      };
+
+      const config = createDefaultRepoCallbackConfig('/tmp/repo-err');
+      config.enabled = true;
+      config.target = 'brain';
+      config.sinceAtMs = nowMs;
+      config.events.pr_new.enabled = true;
+
+      const monitor = new RepoCallbackMonitor({
+        store,
+        detect: async () => createOkContext('/tmp/repo-err'),
+        createProvider: () => provider,
+        listSessions: () => [makeSession({ name: 'deck_err_brain', projectDir: '/tmp/repo-err', state: brainState })],
+        sendToSession: async (sessionName, text) => {
+          sent.push({ sessionName, text });
+        },
+        now: () => nowMs + 2_000,
+      });
+      monitor.setConfigsForTesting({ repos: { '/tmp/repo-err': config } });
+
+      // Run 6 consecutive polls while brain is in error state: must NOT become exhausted
+      for (let i = 1; i <= 6; i++) {
+        const p = await monitor.checkProject('/tmp/repo-err');
+        expect(p).toEqual({ checked: true, dispatched: 0 });
+      }
+      expect(sent).toHaveLength(0);
+
+      let rows = store.listCallbacks({ scopeKey: '/tmp/repo-err' });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe('failed');
+      expect(rows[0]!.lastError).toContain('error');
+      const originalCallbackId = rows[0]!.callbackId;
+
+      // Poll 7: Brain recovers to idle -> dispatches successfully reusing callbackId
+      brainState = 'idle';
+      const p7 = await monitor.checkProject('/tmp/repo-err');
+      expect(p7).toEqual({ checked: true, dispatched: 1 });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.text).toContain(originalCallbackId);
+
+      rows = store.listCallbacks({ scopeKey: '/tmp/repo-err' });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.callbackId).toBe(originalCallbackId);
+      expect(rows[0]!.status).toBe('pending');
+      expect(rows[0]!.lastError).toBeUndefined();
+
+      store.close();
+    });
+
+    it('boundary 3b: stopped brain does not exhaust retry budget over 5+ polls and delivers once when recovered', async () => {
+      const store = new CallbackTaskStore(':memory:');
+      const nowMs = 1_700_900_000_000;
+      const sent: Array<{ sessionName: string; text: string }> = [];
+      let brainState: SessionRecord['state'] = 'stopped';
+
+      const pr: RepoPR = {
+        number: 831,
+        title: 'Stopped Brain Retry PR',
+        author: 'charlie',
+        state: 'open',
+        draft: false,
+        head: 'feat/stop-retry',
+        base: 'main',
+        labels: [],
+        createdAt: nowMs + 1_000,
+        updatedAt: nowMs + 1_000,
+        url: 'https://github.com/acme/widget/pull/831',
+      };
+      const provider: RepoProvider = {
+        ...createMockProvider({}),
+        listPRs: vi.fn(async () => ({ items: [pr], page: 1, hasMore: false, projectDir: '/tmp/repo-stop' })),
+      };
+
+      const config = createDefaultRepoCallbackConfig('/tmp/repo-stop');
+      config.enabled = true;
+      config.target = 'brain';
+      config.sinceAtMs = nowMs;
+      config.events.pr_new.enabled = true;
+
+      const monitor = new RepoCallbackMonitor({
+        store,
+        detect: async () => createOkContext('/tmp/repo-stop'),
+        createProvider: () => provider,
+        listSessions: () => [makeSession({ name: 'deck_stop_brain', projectDir: '/tmp/repo-stop', state: brainState })],
+        sendToSession: async (sessionName, text) => {
+          sent.push({ sessionName, text });
+        },
+        now: () => nowMs + 2_000,
+      });
+      monitor.setConfigsForTesting({ repos: { '/tmp/repo-stop': config } });
+
+      // Run 6 consecutive polls while brain is stopped: must NOT become exhausted
+      for (let i = 1; i <= 6; i++) {
+        const p = await monitor.checkProject('/tmp/repo-stop');
+        expect(p).toEqual({ checked: true, dispatched: 0 });
+      }
+      expect(sent).toHaveLength(0);
+
+      let rows = store.listCallbacks({ scopeKey: '/tmp/repo-stop' });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe('failed');
+      expect(rows[0]!.lastError).toContain('stopped');
+      const originalCallbackId = rows[0]!.callbackId;
+
+      // Poll 7: Brain recovers to idle
+      brainState = 'idle';
+      const p7 = await monitor.checkProject('/tmp/repo-stop');
+      expect(p7).toEqual({ checked: true, dispatched: 1 });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.text).toContain(originalCallbackId);
+
+      rows = store.listCallbacks({ scopeKey: '/tmp/repo-stop' });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.callbackId).toBe(originalCallbackId);
+      expect(rows[0]!.status).toBe('pending');
+      expect(rows[0]!.lastError).toBeUndefined();
+
+      store.close();
+    });
+
+    it('boundary 4: explicit config.target="deck_cd1_brain" strictly routes to requested session', async () => {
+      const store = new CallbackTaskStore(':memory:');
+      const nowMs = 1_700_900_000_000;
+      const sent: Array<{ sessionName: string; text: string }> = [];
+
+      const pr: RepoPR = {
+        number: 84,
+        title: 'Explicit Target PR',
+        author: 'dave',
+        state: 'open',
+        draft: false,
+        head: 'feat/explicit',
+        base: 'main',
+        labels: [],
+        createdAt: nowMs + 1_000,
+        updatedAt: nowMs + 1_000,
+        url: 'https://github.com/acme/widget/pull/84',
+      };
+      const provider: RepoProvider = {
+        ...createMockProvider({}),
+        listPRs: vi.fn(async () => ({ items: [pr], page: 1, hasMore: false, projectDir: '/tmp/repo-explicit' })),
+      };
+
+      const config = createDefaultRepoCallbackConfig('/tmp/repo-explicit');
+      config.enabled = true;
+      config.target = 'deck_cd1_brain'; // explicit target
+      config.sinceAtMs = nowMs;
+      config.events.pr_new.enabled = true;
+
+      const cd1 = makeSession({ name: 'deck_cd1_brain', projectDir: '/tmp/repo-explicit', state: 'running', updatedAt: 1000 });
+      const cd = makeSession({ name: 'deck_cd_brain', projectDir: '/tmp/repo-explicit', state: 'running', updatedAt: 9000 });
+
+      const monitor = new RepoCallbackMonitor({
+        store,
+        detect: async () => createOkContext('/tmp/repo-explicit'),
+        createProvider: () => provider,
+        listSessions: () => [cd1, cd],
+        sendToSession: async (sessionName, text) => {
+          sent.push({ sessionName, text });
+        },
+        now: () => nowMs + 2_000,
+      });
+      monitor.setConfigsForTesting({ repos: { '/tmp/repo-explicit': config } });
+
+      const res = await monitor.checkProject('/tmp/repo-explicit');
+      expect(res).toEqual({ checked: true, dispatched: 1 });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.sessionName).toBe('deck_cd1_brain');
+
+      store.close();
+    });
+
+    it('boundary 5: explicit target in different worktree/cwd resolves via project scope when repo has multiple brains with different project names', async () => {
+      const store = new CallbackTaskStore(':memory:');
+      const nowMs = 1_700_900_000_000;
+      const sent: Array<{ sessionName: string; text: string }> = [];
+
+      const pr: RepoPR = {
+        number: 85,
+        title: 'Cross-cwd Worktree PR',
+        author: 'eve',
+        state: 'open',
+        draft: false,
+        head: 'feat/cross-cwd',
+        base: 'main',
+        labels: [],
+        createdAt: nowMs + 1_000,
+        updatedAt: nowMs + 1_000,
+        url: 'https://github.com/acme/widget/pull/85',
+      };
+      const provider: RepoProvider = {
+        ...createMockProvider({}),
+        listPRs: vi.fn(async () => ({ items: [pr], page: 1, hasMore: false, projectDir: '/tmp/repo-shared' })),
+      };
+
+      const config = createDefaultRepoCallbackConfig('/tmp/repo-shared');
+      config.enabled = true;
+      config.target = 'deck_cd1_w1'; // Target session in a linked worktree
+      config.sinceAtMs = nowMs;
+      config.events.pr_new.enabled = true;
+
+      // In /tmp/repo-shared:
+      // deck_cd1_brain has projectName: 'cd1', state: 'error'
+      // deck_cd_brain has projectName: 'cd', state: 'running' (most recently updated)
+      const cd1Brain = makeSession({
+        name: 'deck_cd1_brain',
+        projectName: 'cd1',
+        projectDir: '/tmp/repo-shared',
+        role: 'brain',
+        state: 'error',
+        updatedAt: 1000,
+      });
+      const cdBrain = makeSession({
+        name: 'deck_cd_brain',
+        projectName: 'cd',
+        projectDir: '/tmp/repo-shared',
+        role: 'brain',
+        state: 'running',
+        updatedAt: 9000,
+      });
+      // Target worker is in a linked worktree with different projectDir, but matching projectName: 'cd1'
+      const cd1Worker = makeSession({
+        name: 'deck_cd1_w1',
+        projectName: 'cd1',
+        projectDir: '/tmp/linked-worktree',
+        role: 'w1',
+        state: 'running',
+        updatedAt: 5000,
+      });
+
+      const monitor = new RepoCallbackMonitor({
+        store,
+        detect: async () => createOkContext('/tmp/repo-shared'),
+        createProvider: () => provider,
+        listSessions: () => [cd1Brain, cdBrain, cd1Worker],
+        sendToSession: async (sessionName, text) => {
+          sent.push({ sessionName, text });
+        },
+        now: () => nowMs + 2_000,
+      });
+      monitor.setConfigsForTesting({ repos: { '/tmp/repo-shared': config } });
+
+      const res = await monitor.checkProject('/tmp/repo-shared');
+      expect(res).toEqual({ checked: true, dispatched: 1 });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.sessionName).toBe('deck_cd1_w1');
+
+      const callbacks = store.listCallbacks({ scopeKey: '/tmp/repo-shared' });
+      expect(callbacks).toHaveLength(1);
+      expect(callbacks[0]!.targetSession).toBe('deck_cd1_w1');
+      expect(callbacks[0]!.status).toBe('pending');
+
+      // Counterpart check: explicit target deck_cd_w1 (with projectName='cd' in different cwd)
+      // must NOT be matched by the cd1 project scope and must be rejected as unavailable
+      const cdWorker = makeSession({
+        name: 'deck_cd_w1',
+        projectName: 'cd',
+        projectDir: '/tmp/linked-worktree',
+        role: 'w1',
+        state: 'running',
+        updatedAt: 5000,
+      });
+      const prCd: RepoPR = {
+        number: 852,
+        title: 'Cross-cwd Worktree PR 2',
+        author: 'eve',
+        state: 'open',
+        draft: false,
+        head: 'feat/cross-cwd-2',
+        base: 'main',
+        labels: [],
+        createdAt: nowMs + 3_000,
+        updatedAt: nowMs + 3_000,
+        url: 'https://github.com/acme/widget/pull/852',
+      };
+      const providerCd: RepoProvider = {
+        ...createMockProvider({}),
+        listPRs: vi.fn(async () => ({ items: [prCd], page: 1, hasMore: false, projectDir: '/tmp/repo-shared' })),
+      };
+
+      const configCd = createDefaultRepoCallbackConfig('/tmp/repo-shared');
+      configCd.enabled = true;
+      configCd.target = 'deck_cd_w1';
+      configCd.sinceAtMs = nowMs;
+      configCd.events.pr_new.enabled = true;
+
+      const monitorCd = new RepoCallbackMonitor({
+        store,
+        detect: async () => createOkContext('/tmp/repo-shared'),
+        createProvider: () => providerCd,
+        listSessions: () => [cd1Brain, cdBrain, cd1Worker, cdWorker],
+        sendToSession: async (sessionName, text) => {
+          sent.push({ sessionName, text });
+        },
+        now: () => nowMs + 4_000,
+      });
+      monitorCd.setConfigsForTesting({ repos: { '/tmp/repo-shared': configCd } });
+
+      const resCd = await monitorCd.checkProject('/tmp/repo-shared');
+      expect(resCd).toEqual({ checked: true, dispatched: 0 });
+      const cdCallbacks = store.listCallbacks({ scopeKey: '/tmp/repo-shared' });
+      const failedCd = cdCallbacks.find((c) => c.targetSession === 'deck_cd_w1');
+      expect(failedCd).toBeTruthy();
+      expect(failedCd?.status).toBe('failed');
+      expect(failedCd?.lastError).toContain('unavailable');
+
+      store.close();
+    });
+
+    it('boundary 6: infers parent project scope via resolveEffectiveProjectName when repo has only child sessions', async () => {
+      const store = new CallbackTaskStore(':memory:');
+      const nowMs = 1_700_900_000_000;
+      const sent: Array<{ sessionName: string; text: string }> = [];
+
+      const pr: RepoPR = {
+        number: 86,
+        title: 'Parent Scope PR',
+        author: 'frank',
+        state: 'open',
+        draft: false,
+        head: 'feat/parent-scope',
+        base: 'main',
+        labels: [],
+        createdAt: nowMs + 1_000,
+        updatedAt: nowMs + 1_000,
+        url: 'https://github.com/acme/widget/pull/86',
+      };
+      const provider: RepoProvider = {
+        ...createMockProvider({}),
+        listPRs: vi.fn(async () => ({ items: [pr], page: 1, hasMore: false, projectDir: '/tmp/repo-child' })),
+      };
+
+      const config = createDefaultRepoCallbackConfig('/tmp/repo-child');
+      config.enabled = true;
+      config.target = 'brain';
+      config.sinceAtMs = nowMs;
+      config.events.pr_new.enabled = true;
+
+      // Child worker located in /tmp/repo-child with raw projectName != parent project
+      const childWorker = makeSession({
+        name: 'deck_child_w1',
+        projectName: 'child_raw',
+        projectDir: '/tmp/repo-child',
+        role: 'w1',
+        parentSession: 'deck_parent_proj_brain',
+        state: 'running',
+        updatedAt: 1000,
+      });
+      // Parent brain located elsewhere in /tmp/repo-parent with projectName: 'parent_proj'
+      const parentBrain = makeSession({
+        name: 'deck_parent_proj_brain',
+        projectName: 'parent_proj',
+        projectDir: '/tmp/repo-parent',
+        role: 'brain',
+        state: 'idle',
+        updatedAt: 2000,
+      });
+
+      const monitor = new RepoCallbackMonitor({
+        store,
+        detect: async () => createOkContext('/tmp/repo-child'),
+        createProvider: () => provider,
+        listSessions: () => [childWorker, parentBrain],
+        sendToSession: async (sessionName, text) => {
+          sent.push({ sessionName, text });
+        },
+        now: () => nowMs + 2_000,
+      });
+      monitor.setConfigsForTesting({ repos: { '/tmp/repo-child': config } });
+
+      const res = await monitor.checkProject('/tmp/repo-child');
+      expect(res).toEqual({ checked: true, dispatched: 1 });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.sessionName).toBe('deck_parent_proj_brain');
+
+      const callbacks = store.listCallbacks({ scopeKey: '/tmp/repo-child' });
+      expect(callbacks).toHaveLength(1);
+      expect(callbacks[0]!.targetSession).toBe('deck_parent_proj_brain');
+      expect(callbacks[0]!.status).toBe('pending');
+
+      store.close();
+    });
+
+    it('renders default ci_failed workflow prompt cleanly without unresolved tokens or length truncation', () => {
+      expect(REPO_CALLBACK_DEFAULT_PROMPTS.ci_failed.length).toBeLessThanOrEqual(REPO_CALLBACK_MAX_PROMPT_CHARS);
+
+      const rendered = renderRepoCallbackPrompt(REPO_CALLBACK_DEFAULT_PROMPTS.ci_failed, {
+        repo: 'acme/widget',
+        projectDir: '/tmp/repo-a',
+        event: 'ci_failed',
+        title: 'CI Suite',
+        number: '42',
+        url: 'https://github.com/acme/widget/actions/runs/987654321',
+        author: 'alice',
+        branch: 'dev',
+        status: 'completed',
+        conclusion: 'failure',
+        details: 'Commit: deadbeef\nFailed jobs: unit-tests (step: npm test)',
+        callbackId: 'cb_ci_default_test',
+      });
+
+      expect(rendered).not.toContain('{{');
+      expect(rendered).toContain('Repository CI failure detected in acme/widget (/tmp/repo-a).');
+      expect(rendered).toContain('Run: #42 — CI Suite');
+      expect(rendered).toContain('[Callback ID: cb_ci_default_test | source: repo]');
+      expect(rendered).toContain('callback_update');
+      expect(rendered).toContain('EVERY failed job');
+      expect(rendered).toContain('full unit suites');
+      expect(rendered).toContain('`gh run view <run-id> --log-failed`');
+    });
   });
 });

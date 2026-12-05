@@ -12,12 +12,28 @@ export const ASK_ANSWER_COMMAND = 'ask.answer' as const;
 /** Daemon advertises it acks `ask.answer` commands that carry a `commandId`. */
 export const ASK_ANSWER_ACK_CAPABILITY_V1 = 'ask-answer-ack:v1' as const;
 
+/**
+ * Daemon advertises strict `toolUseId` question-binding enforcement for REST/background
+ * `ask.answer` submissions (including surfaced/active question mismatch rejection).
+ */
+export const ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1 = 'ask-answer-question-binding:v1' as const;
+
 /** `command.ack.error` values for a refused `ask.answer`. */
 export const ASK_ANSWER_ACK_ERRORS = {
   EMPTY_ANSWER: 'ask_answer_empty',
   SESSION_NOT_FOUND: 'ask_answer_session_not_found',
   /** The same question (toolUseId) was already answered by another command. */
   ALREADY_ANSWERED: 'ask_answer_already_answered',
+  /** The answer's toolUseId does not match the session's active/latest question. */
+  QUESTION_MISMATCH: 'ask_answer_question_mismatch',
+  /** REST/notification ask.answer requires a non-empty toolUseId binding. */
+  TOOL_USE_ID_REQUIRED: 'ask_answer_tool_use_id_required',
+  /** Concurrent or settled request reused commandId with different target, actor, or answer. */
+  COMMAND_ID_CONFLICT: 'ask_answer_command_id_conflict',
+  /** Connected daemon lacks strict question-binding ack support. */
+  CAPABILITY_UNSUPPORTED: 'ask_answer_capability_unsupported',
+  /** Remote provider reply timed out locally; outcome unknown (question remains locked until resolved). */
+  DELIVERY_UNCONFIRMED: 'ask_answer_unconfirmed',
   DELIVERY_FAILED: 'ask_answer_delivery_failed',
 } as const;
 
@@ -43,3 +59,6 @@ export type AskAnswerDelivery = typeof ASK_ANSWER_DELIVERY[keyof typeof ASK_ANSW
  * (ACK_TIMEOUT_RETRY_LIMIT + 1) = 48s) so a slow-but-real ack always wins.
  */
 export const ASK_ANSWER_ACK_WAIT_MS = 60_000;
+
+/** Bounded UTF-8 size limit for `ask.answer` REST/command payloads. */
+export const ASK_ANSWER_MAX_BYTES = 16 * 1024;

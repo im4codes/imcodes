@@ -817,6 +817,220 @@ hash_file_sha256() {
   fi
 }
 
+run_as_target_unix_user() {
+  if [ "$(id -u)" -ne 0 ]; then
+    HOME="$EFF_HOME" "$@"
+    return $?
+  fi
+  t_user="$(resolve_target_unix_user 2>/dev/null || true)"
+  if [ "$EFF_HOME" = "/root" ]; then
+    if [ -z "$t_user" ] || [ "$t_user" = "root" ]; then
+      HOME="$EFF_HOME" "$@"
+      return $?
+    fi
+  fi
+  if [ -z "$t_user" ] || [ "$t_user" = "root" ]; then
+    echo "WARNING: unable to resolve non-root target user for $EFF_HOME; skipping OpenCode CLI install" >&2
+    return 2
+  fi
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$t_user" -- env HOME="$EFF_HOME" PATH="$PATH" "$@"
+    return $?
+  elif command -v su >/dev/null 2>&1; then
+    export IMCODES_SU_HOME="$EFF_HOME"
+    if [ "$PLATFORM" = "darwin" ]; then
+      su "$t_user" -c 'HOME="$IMCODES_SU_HOME" exec "$0" "$@"' "$@"
+    else
+      su -s /bin/sh "$t_user" -c 'HOME="$IMCODES_SU_HOME" exec "$0" "$@"' "$@"
+    fi
+    return $?
+  fi
+  echo "WARNING: neither runuser nor su is available to drop root privileges; skipping OpenCode CLI install" >&2
+  return 2
+}
+
+check_cli_paths_safe_posix() {
+  cli_label="$1"
+  shift
+  for chk_p in "$@"; do
+    if [ -L "$chk_p" ]; then
+      if [ "$cli_label" = "OpenCode" ]; then
+        echo "WARNING: refusing symlinked OpenCode target path ($chk_p) in $EFF_HOME; skipping OpenCode CLI install (non-blocking)" >&2
+      else
+        echo "WARNING: refusing symlinked agent CLI target path ($cli_label: $chk_p) in $EFF_HOME; skipping $cli_label install (non-blocking)" >&2
+      fi
+      return 1
+    fi
+  done
+  if [ -n "$ISOLATED_ROOT" ]; then
+    for chk_p in "$@"; do
+      if ! ( assert_safe_isolated_target "$chk_p" entry ) >/dev/null 2>&1; then
+        echo "WARNING: unsafe $cli_label target path ($chk_p) in isolated mode; skipping $cli_label install (non-blocking)" >&2
+        return 1
+      fi
+    done
+  fi
+  return 0
+}
+
+is_env_truthy_posix() {
+  case "\${1:-}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+install_default_agent_clis_best_effort() {
+  if is_env_truthy_posix "\${IMCODES_SKIP_AGENT_CLIS:-}"; then
+    return 0
+  fi
+  codex_flag=""
+  claude_flag=""
+  agy_flag=""
+  unsafe_any=0
+  if is_env_truthy_posix "\${IMCODES_SKIP_CODEX:-}"; then
+    codex_flag="--skip-codex"
+  elif ! check_cli_paths_safe_posix codex "$EFF_HOME/.codex" "$EFF_HOME/.codex/bin" "$EFF_HOME/.codex/bin/codex"; then
+    codex_flag="--skip-codex"
+    unsafe_any=1
+  elif [ -n "$ISOLATED_ROOT" ] && [ -z "\${IMCODES_DEFAULT_CLIS_INSTALL_HOOK:-}" ] && [ -z "\${IMCODES_NPM_REGISTRY:-}" ] && [ -z "\${IMCODES_CODEX_REGISTRY:-}" ]; then
+    codex_flag="--skip-codex"
+  fi
+  if is_env_truthy_posix "\${IMCODES_SKIP_CLAUDE:-}"; then
+    claude_flag="--skip-claude"
+  elif ! check_cli_paths_safe_posix claude "$EFF_HOME/.local" "$EFF_HOME/.local/bin" "$EFF_HOME/.local/bin/claude"; then
+    claude_flag="--skip-claude"
+    unsafe_any=1
+  elif [ -n "$ISOLATED_ROOT" ] && [ -z "\${IMCODES_DEFAULT_CLIS_INSTALL_HOOK:-}" ] && [ -z "\${IMCODES_NPM_REGISTRY:-}" ] && [ -z "\${IMCODES_CLAUDE_REGISTRY:-}" ]; then
+    claude_flag="--skip-claude"
+  fi
+  if is_env_truthy_posix "\${IMCODES_SKIP_AGY:-}"; then
+    agy_flag="--skip-agy"
+  elif ! check_cli_paths_safe_posix agy "$EFF_HOME/.local" "$EFF_HOME/.local/bin" "$EFF_HOME/.local/bin/agy"; then
+    agy_flag="--skip-agy"
+    unsafe_any=1
+  elif [ -n "$ISOLATED_ROOT" ] && [ -z "\${IMCODES_DEFAULT_CLIS_INSTALL_HOOK:-}" ] && [ -z "\${IMCODES_AGY_MANIFEST_BASE_URL:-}" ]; then
+    agy_flag="--skip-agy"
+  fi
+
+  if [ -n "\${IMCODES_DEFAULT_CLIS_INSTALL_HOOK:-}" ]; then
+    if [ "$unsafe_any" -eq 1 ]; then
+      return 0
+    fi
+    if ! run_as_target_unix_user "$IMCODES_DEFAULT_CLIS_INSTALL_HOOK" --home "$EFF_HOME" --skip-opencode $codex_flag $claude_flag $agy_flag; then
+      echo "WARNING: default agent CLI install hook failed (non-blocking)" >&2
+    fi
+  elif [ -n "$codex_flag" ] && [ -n "$claude_flag" ] && [ -n "$agy_flag" ]; then
+    return 0
+  elif [ -x "$CURRENT_LINK/bin/node" ] && [ -f "$CURRENT_LINK/package/dist/src/node/install-default-agent-clis.js" ]; then
+    set -- "$CURRENT_LINK/bin/node" "$CURRENT_LINK/package/dist/src/node/install-default-agent-clis.js" --home "$EFF_HOME" --skip-opencode
+    [ -n "$codex_flag" ] && set -- "$@" "$codex_flag"
+    [ -n "$claude_flag" ] && set -- "$@" "$claude_flag"
+    [ -n "$agy_flag" ] && set -- "$@" "$agy_flag"
+    if [ -n "$ISOLATED_ROOT" ]; then
+      if [ -n "\${IMCODES_NPM_REGISTRY:-}" ]; then
+        set -- "$@" --registry "\${IMCODES_NPM_REGISTRY}"
+      fi
+      if [ -n "\${IMCODES_AGY_MANIFEST_BASE_URL:-}" ]; then
+        set -- "$@" --agy-manifest-base-url "\${IMCODES_AGY_MANIFEST_BASE_URL}"
+      fi
+      set -- "$@" --no-fallback --isolated-test
+    fi
+    if ! run_as_target_unix_user "$@"; then
+      echo "WARNING: default agent CLI install failed (non-blocking)" >&2
+    fi
+  fi
+  return 0
+}
+
+install_opencode_cli_best_effort() {
+  if is_env_truthy_posix "\${IMCODES_SKIP_AGENT_CLIS:-}"; then
+    return 0
+  fi
+
+  oc_flag=""
+  if is_env_truthy_posix "\${IMCODES_SKIP_OPENCODE:-}" || ! check_cli_paths_safe_posix OpenCode "$EFF_HOME/.opencode" "$EFF_HOME/.opencode/bin" "$EFF_HOME/.opencode/bin/opencode"; then
+    oc_flag="--skip-opencode"
+  elif [ -n "$ISOLATED_ROOT" ] && [ -z "\${IMCODES_OPENCODE_INSTALL_HOOK:-}" ] && [ -z "\${IMCODES_OPENCODE_REGISTRY:-}" ] && [ -z "\${IMCODES_NPM_REGISTRY:-}" ]; then
+    oc_flag="--skip-opencode"
+  fi
+
+  # Concurrent unified path: when no explicit hook is configured and the unified JS installer exists,
+  # execute all 4 CLI installers in parallel inside one Node process with per-CLI safety/skip flags.
+  if [ -z "\${IMCODES_OPENCODE_INSTALL_HOOK:-}" ] && [ -z "\${IMCODES_DEFAULT_CLIS_INSTALL_HOOK:-}" ] \
+    && [ -x "$CURRENT_LINK/bin/node" ] && [ -f "$CURRENT_LINK/package/dist/src/node/install-default-agent-clis.js" ]; then
+    codex_flag=""
+    claude_flag=""
+    agy_flag=""
+    if is_env_truthy_posix "\${IMCODES_SKIP_CODEX:-}" || ! check_cli_paths_safe_posix codex "$EFF_HOME/.codex" "$EFF_HOME/.codex/bin" "$EFF_HOME/.codex/bin/codex"; then
+      codex_flag="--skip-codex"
+    elif [ -n "$ISOLATED_ROOT" ] && [ -z "\${IMCODES_NPM_REGISTRY:-}" ] && [ -z "\${IMCODES_CODEX_REGISTRY:-}" ]; then
+      codex_flag="--skip-codex"
+    fi
+    if is_env_truthy_posix "\${IMCODES_SKIP_CLAUDE:-}" || ! check_cli_paths_safe_posix claude "$EFF_HOME/.local" "$EFF_HOME/.local/bin" "$EFF_HOME/.local/bin/claude"; then
+      claude_flag="--skip-claude"
+    elif [ -n "$ISOLATED_ROOT" ] && [ -z "\${IMCODES_NPM_REGISTRY:-}" ] && [ -z "\${IMCODES_CLAUDE_REGISTRY:-}" ]; then
+      claude_flag="--skip-claude"
+    fi
+    if is_env_truthy_posix "\${IMCODES_SKIP_AGY:-}" || ! check_cli_paths_safe_posix agy "$EFF_HOME/.local" "$EFF_HOME/.local/bin" "$EFF_HOME/.local/bin/agy"; then
+      agy_flag="--skip-agy"
+    elif [ -n "$ISOLATED_ROOT" ] && [ -z "\${IMCODES_AGY_MANIFEST_BASE_URL:-}" ]; then
+      agy_flag="--skip-agy"
+    fi
+    if [ -n "$oc_flag" ] && [ -n "$codex_flag" ] && [ -n "$claude_flag" ] && [ -n "$agy_flag" ]; then
+      return 0
+    fi
+    set -- "$CURRENT_LINK/bin/node" "$CURRENT_LINK/package/dist/src/node/install-default-agent-clis.js" --home "$EFF_HOME"
+    [ -n "$oc_flag" ] && set -- "$@" "$oc_flag"
+    [ -n "$codex_flag" ] && set -- "$@" "$codex_flag"
+    [ -n "$claude_flag" ] && set -- "$@" "$claude_flag"
+    [ -n "$agy_flag" ] && set -- "$@" "$agy_flag"
+    if [ -n "$ISOLATED_ROOT" ]; then
+      if [ -n "\${IMCODES_NPM_REGISTRY:-}" ]; then
+        set -- "$@" --registry "\${IMCODES_NPM_REGISTRY}"
+      fi
+      if [ -n "\${IMCODES_AGY_MANIFEST_BASE_URL:-}" ]; then
+        set -- "$@" --agy-manifest-base-url "\${IMCODES_AGY_MANIFEST_BASE_URL}"
+      fi
+      set -- "$@" --no-fallback --isolated-test
+    fi
+    if ! run_as_target_unix_user "$@"; then
+      echo "WARNING: default agent CLI install failed (non-blocking)" >&2
+    fi
+    return 0
+  fi
+
+  # Fallback / explicit hook path: run OpenCode concurrently with default agent CLIs so a slow
+  # OpenCode install or hook never blocks Codex/Claude/Agy, then wait before finishing.
+  oc_bg_pid=""
+  if [ -z "$oc_flag" ]; then
+    if [ -n "\${IMCODES_OPENCODE_INSTALL_HOOK:-}" ]; then
+      (
+        if ! run_as_target_unix_user "$IMCODES_OPENCODE_INSTALL_HOOK" --home "$EFF_HOME"; then
+          echo "WARNING: OpenCode CLI install hook failed (non-blocking)" >&2
+        fi
+      ) &
+      oc_bg_pid="$!"
+    elif [ -x "$CURRENT_LINK/bin/node" ] && [ -f "$CURRENT_LINK/package/dist/src/node/install-opencode-cli.js" ]; then
+      (
+        set -- "$CURRENT_LINK/bin/node" "$CURRENT_LINK/package/dist/src/node/install-opencode-cli.js" --home "$EFF_HOME" --strict
+        if [ -n "$ISOLATED_ROOT" ]; then
+          set -- "$@" --registry "\${IMCODES_OPENCODE_REGISTRY:-\${IMCODES_NPM_REGISTRY:-}}" --no-fallback --isolated-test
+        fi
+        if ! run_as_target_unix_user "$@"; then
+          echo "WARNING: OpenCode CLI install failed (non-blocking)" >&2
+        fi
+      ) &
+      oc_bg_pid="$!"
+    fi
+  fi
+  install_default_agent_clis_best_effort
+  if [ -n "$oc_bg_pid" ]; then
+    wait "$oc_bg_pid" 2>/dev/null || true
+  fi
+  return 0
+}
+
 refresh_node_staged_receipt() {
   j_path="$NODE_ROOT/install-journal.json"
   n_exe="$NODE_ROOT/imcodes-node"
@@ -1788,6 +2002,8 @@ if [ -d "$RELEASE_DIR" ]; then
   ln -s "$RELEASE_DIR" "$CURRENT_LINK"
 fi
 
+install_opencode_cli_best_effort
+
 if [ "$CLEAN_EXPIRED_TMP" -eq 1 ]; then
   for scan_dir in "$USER_STATE_DIR" "$NODE_ROOT" "$RUNTIME_ROOT"; do
     [ -d "$scan_dir" ] || continue
@@ -1829,7 +2045,7 @@ if [ "$PRESERVE_AUTOSTART" -eq 0 ]; then
     <key>HOME</key>
     <string>$xml_eff_home</string>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$xml_eff_home/.opencode/bin</string>
   </dict>
   <key>ProgramArguments</key>
   <array>
@@ -1960,7 +2176,6 @@ EOF
 fi
 
 refresh_node_staged_receipt
-
 if [ "$APPLY_SERVICES" -eq 1 ]; then
   mark_services_applied_posix
   if [ "$PLATFORM" = "linux" ]; then

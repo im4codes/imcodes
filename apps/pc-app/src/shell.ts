@@ -39,12 +39,32 @@ import { WIN32_GPU_MIN_VRAM_MB } from './speech-models.js';
 import { TrustedOriginController, type TrustedWindowLike } from './trust.js';
 import type { PcAppAutoUpdaterController } from './auto-updater.js';
 import {
+  createPcAppAuthController,
+  type PcAppAuthController,
+} from './auth-ipc.js';
+import {
+  createPcAppLocalNodeController,
+  type PcAppLocalNodeController,
+  type PcAppLocalNodeControllerDeps,
+} from './local-node-ipc.js';
+import {
+  createPcAppClipboardController,
+  type PcAppClipboardController,
+} from './clipboard-ipc.js';
+import {
+  PC_APP_TCP_TUNNEL_CHANNELS,
+  appendLoopbackFrameSrcToCsp,
+  createPcAppTcpTunnelController,
+  type PcAppTcpTunnelController,
+} from './tcp-tunnel-ipc.js';
+import {
   createPcAppDownloadController,
   type PcAppDownloadController,
   type PcAppDownloadSaveDialogResult,
 } from './download-ipc.js';
 import {
   createPcAppVoiceController,
+  type PcAppIpcFrameLike,
   type PcAppIpcInvokeEventLike,
   type PcAppIpcMainLike,
   type PcAppVoiceControllerDeps,
@@ -60,9 +80,22 @@ export interface ShellWindowLike extends TrustedWindowLike {
   show?(): void;
   focus?(): void;
   webContents: TrustedWindowLike['webContents'] & SecurityWebContentsLike & {
+    mainFrame?: PcAppIpcFrameLike | null;
     session: SecuritySessionLike & {
       cookies?: CookiesChangeEventLike;
       clearStorageData?(options?: { origin?: string }): Promise<void>;
+      webRequest?: {
+        onHeadersReceived(
+          listener: (
+            details: {
+              url: string;
+              resourceType?: string;
+              responseHeaders?: Record<string, string | string[]>;
+            },
+            callback: (response: { responseHeaders?: Record<string, string | string[]> }) => void,
+          ) => void,
+        ): void;
+      };
     };
     on(event: 'did-navigate', listener: () => void): unknown;
     on(event: 'did-finish-load', listener: () => void): unknown;
@@ -82,6 +115,7 @@ export interface PcAppShellDeps {
   preloadPath?: string;
   ipcMain?: PcAppIpcMainLike;
   autoUpdater?: PcAppAutoUpdaterController | null;
+  writeClipboardText?: (text: string) => void;
   voiceDeps?: Partial<
     Pick<
       PcAppVoiceControllerDeps,
@@ -157,6 +191,12 @@ export interface PcAppShellDeps {
       | 'onStateChanged'
     >
   >;
+  localNodeDeps?: Partial<
+    Pick<
+      PcAppLocalNodeControllerDeps,
+      'arch' | 'env' | 'tempRoot' | 'identityPaths' | 'fetchImpl' | 'runCommand' | 'isRoot' | 'pollAttempts' | 'pollIntervalMs'
+    >
+  >;
   externalDocsHosts?: readonly string[];
 }
 
@@ -166,6 +206,10 @@ export interface PcAppShellInstance {
   bind: BindCoordinator;
   voice: ReturnType<typeof createPcAppVoiceController>;
   downloads: PcAppDownloadController;
+  clipboard: PcAppClipboardController;
+  auth: PcAppAuthController;
+  tcpTunnel: PcAppTcpTunnelController;
+  localNode: PcAppLocalNodeController;
   getLocale: () => PcAppLocale;
   getWindow: () => ShellWindowLike | null;
   getMainWindow: () => ShellWindowLike | null;
@@ -192,6 +236,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     lastPersistedLocale ?? normalizePcAppLocale(deps.welcomeLocale ?? Intl.DateTimeFormat().resolvedOptions().locale);
   let mainWindow: ShellWindowLike | null = null;
   const controller = new TrustedOriginController(store, () => mainWindow);
+  let localNodeControllerRef: PcAppLocalNodeController | null = null;
   const bind = new BindCoordinator({
     keptBindingStorePath: path.join(deps.userDataDir, 'kept-bindings.json'),
     ...(deps.bindDeps ?? {}),
@@ -204,7 +249,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       return deps.showMessageBox(win, options);
     },
     showNotification: deps.showNotification ?? (() => {}),
-    onStateChanged: () => rebuildMenu(),
+    onStateChanged: () => {
+      rebuildMenu();
+      localNodeControllerRef?.notifyChanged();
+    },
   });
 
   const openExternalSafely = (url: string) => {
@@ -238,10 +286,20 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
   };
 
+  const selectTrustedServer = async (origin: string): Promise<string> => {
+    localNodeControllerRef?.invalidateOriginContext();
+    try {
+      return await controller.selectServer(origin);
+    } finally {
+      localNodeControllerRef?.invalidateOriginContext();
+    }
+  };
+
   const loadWelcomeScreen = async (
     win: ShellWindowLike,
     extra?: Pick<WelcomeDataUrlOptions, 'initialUrl' | 'initialLabel' | 'errorMessage'>,
   ) => {
+    localNodeControllerRef?.invalidateOriginContext();
     controller.clearActiveOrigin();
     await win.loadURL(
       buildWelcomeDataUrl({
@@ -299,7 +357,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const loadWelcomeOrLastServer = async (win: ShellWindowLike) => {
     const lastOrigin = store.getLastOrigin();
     if (lastOrigin && store.trustedOrigins().has(lastOrigin)) {
-      await controller.selectServer(lastOrigin);
+      await selectTrustedServer(lastOrigin);
       return;
     }
     await loadWelcomeScreen(win);
@@ -319,14 +377,14 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     const input = await promptFn();
     if (!input) return;
     const saved = store.addServer(input.origin, input.label);
-    await controller.selectServer(saved.origin);
+    await selectTrustedServer(saved.origin);
     rebuildMenu();
     void win;
   };
 
   const handleSelectServer = async (origin: string): Promise<string> => {
     await ensureWindow();
-    const selected = await controller.selectServer(origin);
+    const selected = await selectTrustedServer(origin);
     rebuildMenu();
     return selected;
   };
@@ -355,7 +413,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (wasActive && mainWindow && !mainWindow.isDestroyed()) {
       const next = store.getLastOrigin();
       if (next && store.trustedOrigins().has(next)) {
-        await controller.selectServer(next);
+        await selectTrustedServer(next);
       } else {
         await loadWelcomeScreen(mainWindow);
       }
@@ -544,10 +602,102 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (wcUrl && !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return false;
     return true;
   };
+  const isTrustedMainWindowTopFrameSender = (event: PcAppIpcInvokeEventLike): boolean => {
+    if (!isTrustedMainWindowSender(event)) return false;
+    const senderFrame = event.senderFrame;
+    if (!senderFrame || typeof senderFrame !== 'object') return false;
+    if (senderFrame.detached === true) return false;
+    if (typeof senderFrame.isDestroyed === 'function' && senderFrame.isDestroyed()) return false;
+    const activeOrigin = controller.getActiveOrigin();
+    const trustedOrigins = store.trustedOrigins();
+    const frameUrl = typeof senderFrame.url === 'string' ? senderFrame.url : '';
+    if (!activeOrigin || !frameUrl || !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) {
+      return false;
+    }
+    if (senderFrame.parent != null) return false;
+    if (senderFrame.top !== undefined && senderFrame.top !== senderFrame) return false;
+    let mainFrame: PcAppIpcFrameLike | null | undefined;
+    try {
+      mainFrame = mainWindow?.webContents.mainFrame;
+    } catch {
+      return false;
+    }
+    if (!mainFrame || senderFrame !== mainFrame) return false;
+    return true;
+  };
+  const clipboardController = createPcAppClipboardController({
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    writeText: deps.writeClipboardText,
+  });
+  const authController = createPcAppAuthController({
+    isTrustedSender: (event, expectedOrigin) => {
+      if (!isTrustedMainWindowTopFrameSender(event)) return false;
+      if (expectedOrigin && controller.currentTrustedOrigin() !== expectedOrigin) return false;
+      return true;
+    },
+    getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
+    openExternal: openExternalSafely,
+    focusWindow: async () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized?.()) {
+        mainWindow.restore?.();
+      }
+      mainWindow.show?.();
+      mainWindow.focus?.();
+      deps.focusApp?.();
+    },
+    getLocale: () => activeLocale,
+  });
+  const tcpTunnelController = createPcAppTcpTunnelController({
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getActiveOrigin: () => controller.getActiveOrigin(),
+    getTrustedOrigins: () => store.trustedOrigins(),
+    onTunnelClosed: (payload) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (!controller.currentTrustedOrigin()) return;
+      try {
+        mainWindow.webContents.send?.(PC_APP_TCP_TUNNEL_CHANNELS.closedEvent, payload);
+      } catch {
+        // ignore destroyed webContents
+      }
+    },
+  });
+  const cspHookedSessions = new WeakSet<object>();
+  const localNodeController = createPcAppLocalNodeController({
+    platform: deps.platform,
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
+    getLocalBoundServerId: (origin) => bind.getBoundServerIdForOrigin(origin),
+    getSessionCookies: async (origin) => {
+      const cookiesApi = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.session.cookies : undefined;
+      if (!cookiesApi) return { sessionValue: null, csrfValue: null };
+      const [sessionList, csrfList] = await Promise.all([
+        cookiesApi.get({ url: origin, name: 'rcc_session' }),
+        cookiesApi.get({ url: origin, name: 'rcc_csrf' }),
+      ]);
+      const sessionCookie = sessionList.find((c) => c.name === 'rcc_session' && Boolean(c.value) && sameOriginNamedCookie(c, origin, 'rcc_session'));
+      const csrfCookie = csrfList.find((c) => c.name === 'rcc_csrf' && Boolean(c.value) && sameOriginNamedCookie(c, origin, 'rcc_csrf'));
+      return {
+        sessionValue: sessionCookie?.value ?? null,
+        csrfValue: csrfCookie?.value ?? null,
+      };
+    },
+    sendToRenderer: (channel, payload) => {
+      if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
+        mainWindow.webContents.send?.(channel, payload);
+      }
+    },
+    ...(deps.localNodeDeps ?? {}),
+  });
+  localNodeControllerRef = localNodeController;
   if (deps.ipcMain) {
     voice.registerIpc(deps.ipcMain);
     downloads.registerIpc(deps.ipcMain);
     deps.autoUpdater?.registerIpc(deps.ipcMain, isTrustedMainWindowSender);
+    clipboardController.registerIpc(deps.ipcMain);
+    authController.registerIpc(deps.ipcMain);
+    tcpTunnelController.registerIpc(deps.ipcMain);
+    localNodeController.registerIpc(deps.ipcMain);
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -596,7 +746,39 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       },
       preloadPath: deps.preloadPath,
       externalDocsHosts: deps.externalDocsHosts,
+      isAllowedSubframeUrl: (targetUrl) => tcpTunnelController.isAllowedLoopbackUrl(targetUrl),
     });
+
+    if (win.webContents.session.webRequest && !cspHookedSessions.has(win.webContents.session)) {
+      cspHookedSessions.add(win.webContents.session);
+      win.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+        const headers = details.responseHeaders;
+        const activeOrigin = controller.getActiveOrigin();
+        const trustedOrigins = store.trustedOrigins();
+        const isMainFrame = details.resourceType === undefined || details.resourceType === 'mainFrame';
+        if (
+          !headers
+          || !isMainFrame
+          || !isSameActiveOrigin(details.url, activeOrigin, trustedOrigins)
+        ) {
+          callback({});
+          return;
+        }
+        const nextHeaders: Record<string, string | string[]> = { ...headers };
+        let changed = false;
+        for (const [key, val] of Object.entries(nextHeaders)) {
+          if (key.toLowerCase() !== 'content-security-policy') continue;
+          if (typeof val === 'string') {
+            nextHeaders[key] = appendLoopbackFrameSrcToCsp(val);
+            changed = true;
+          } else if (Array.isArray(val) && val.length > 0) {
+            nextHeaders[key] = val.map((entry) => appendLoopbackFrameSrcToCsp(entry));
+            changed = true;
+          }
+        }
+        callback(changed ? { responseHeaders: nextHeaders } : {});
+      });
+    }
 
     win.webContents.on('will-navigate', (event, rawTarget) => {
       let parsed: URL;
@@ -624,7 +806,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
               const label = detected?.origin === origin ? detected.label : undefined;
               store.addServer(origin, label);
             }
-            await controller.selectServer(origin);
+            await selectTrustedServer(origin);
             rebuildMenu();
           } catch (err) {
             const errorMessage = err instanceof Error ? err.message : String(err);
@@ -642,7 +824,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
           try {
             const origin = normalizeServerOrigin(rawUrl);
             store.addServer(origin, cleanLabel);
-            await controller.selectServer(origin);
+            await selectTrustedServer(origin);
             rebuildMenu();
           } catch (err) {
             const errorMessage = err instanceof Error ? err.message : String(err);
@@ -680,11 +862,16 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         void voice.stopListening({ abort: true });
       }
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
+      void authController.dispose('navigation');
+      void tcpTunnelController.closeAll();
+      localNodeController.invalidateOriginContext();
       rebuildMenu();
     });
 
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
+      void authController.dispose('renderer_gone');
+      void tcpTunnelController.closeAll();
     });
 
     win.webContents.on('did-finish-load', () => {
@@ -692,6 +879,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (origin) {
         void syncLocaleFromOriginCookies(origin);
       }
+      localNodeController.notifyChanged();
     });
 
     win.webContents.on('focus', () => {
@@ -725,6 +913,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void downloads.cleanupOriginMismatch(null);
+      void authController.dispose();
+      void tcpTunnelController.closeAll();
       allowedDownloadWebContents.clear();
       if (mainWindow === win) {
         mainWindow = null;
@@ -759,11 +949,17 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         micTest.dispose(),
         voice.dispose(),
         downloads.dispose(),
+        authController.dispose(),
+        tcpTunnelController.dispose(),
       ]);
       if (deps.ipcMain) {
         voice.unregisterIpc(deps.ipcMain);
         downloads.unregisterIpc(deps.ipcMain);
         deps.autoUpdater?.unregisterIpc(deps.ipcMain);
+        clipboardController.unregisterIpc(deps.ipcMain);
+        authController.unregisterIpc(deps.ipcMain);
+        tcpTunnelController.unregisterIpc(deps.ipcMain);
+        localNodeController.unregisterIpc(deps.ipcMain);
       }
     })();
     return disposePromise;
@@ -775,6 +971,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     bind,
     voice,
     downloads,
+    clipboard: clipboardController,
+    auth: authController,
+    tcpTunnel: tcpTunnelController,
+    localNode: localNodeController,
     getLocale: () => activeLocale,
     getWindow: () => mainWindow,
     getMainWindow: () => mainWindow,

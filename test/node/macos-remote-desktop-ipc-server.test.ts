@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { lstat, mkdir, mkdtemp, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import net, { type Socket } from 'node:net';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   REMOTE_DESKTOP_ACCESS_MODE,
   REMOTE_DESKTOP_MODE_REASON,
@@ -734,14 +734,50 @@ describe('macOS remote-desktop bounded Unix IPC transport', () => {
   });
 
   it('bounds a trickled partial frame by an absolute frame deadline', async () => {
-    const fixture = await createFixture();
+    const accepted = deferred<Socket>();
+    const fixture = await createFixture({
+      inspectPeerUid: async (peer) => {
+        accepted.resolve(peer);
+        return currentUser().uid;
+      },
+    });
     const launch = await fixture.server.start();
     const socket = await authenticate(fixture.server, fixture.authenticated, launch);
-    socket.write('{');
-    await new Promise((resolveWait) => setTimeout(resolveWait, 60));
-    socket.write('"type"');
-    await once(socket, 'close');
-    await expect(fixture.disconnected.promise).resolves.toBe('frame_rejected');
+    const peer = await accepted.promise;
+    // Let the authenticated callback and its real-time deadline finish before
+    // switching timers. Socket I/O itself remains real.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const closed = new Promise<boolean>((resolve) => socket.once('close', resolve));
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const writeFragment = async (fragment: string) => {
+        const received = once(peer, 'data');
+        const written = new Promise<void>((resolve, reject) => {
+          socket.write(fragment, (error) => error ? reject(error) : resolve());
+        });
+        const [[chunk]] = await Promise.all([received, written]);
+        expect(chunk).toEqual(Buffer.from(fragment));
+      };
+
+      // Each one-byte fragment is received by the server before virtual time
+      // advances. A delayed real event loop cannot consume the deadline budget.
+      await writeFragment('{');
+      vi.advanceTimersByTime(60);
+      expect(peer.destroyed).toBe(false);
+      await writeFragment('"');
+      vi.advanceTimersByTime(39);
+      expect(peer.destroyed).toBe(false);
+
+      // The second fragment must not reset the first fragment's 100 ms timer.
+      vi.advanceTimersByTime(1);
+      expect(peer.destroyed).toBe(true);
+      await expect(closed).resolves.toBe(false);
+      await expect(fixture.disconnected.promise).resolves.toBe('frame_rejected');
+    } finally {
+      socket.destroy();
+      vi.useRealTimers();
+    }
   });
 
   it('applies callback deadlines and releases all route/session authority on disconnect', async () => {

@@ -501,6 +501,49 @@ describe('context-store', () => {
     expect(getProcessedProjectionStats({ scope: 'personal', projectId: 'repo' }).totalRecords).toBe(1);
   });
 
+  it('reclassifies old completed noise flags after the classifier changes', () => {
+    const now = Date.now();
+    const summaries = {
+      clean: 'Preserve timeline records even when a tool result is elided.',
+      stub: '## Problem\n本轮仅提供两条被省略的时间线记录，无法确定具体请求或进展。',
+      placeholder: '- Key decisions: None; 无新决策',
+      directive: '- Key decisions: Do not alter current audit HEAD',
+    };
+    for (const [id, summary] of Object.entries(summaries)) {
+      writeProcessedProjection({
+        id, namespace, class: id === 'stub' ? 'recent_summary' : 'durable_memory_candidate',
+        sourceEventIds: [], summary, content: {}, createdAt: now, updatedAt: now,
+      });
+    }
+    expect(queryProcessedProjections({ projectId: 'repo' }).map(row => row.id)).toEqual(['clean']);
+    const staleReplication = { pendingProjectionIds: Object.keys(summaries), lastReplicatedAt: 0 };
+    const database = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    database.prepare('UPDATE context_processed_local SET is_noise = 0').run();
+    database.prepare("DELETE FROM context_meta WHERE key = 'processed_noise_classifier_version'").run();
+    database.prepare("UPDATE context_meta SET value = '1' WHERE key = 'processed_noise_backfill_complete'").run();
+    // The old purge cursor already visited these rows, so the upgraded
+    // classifier must reclassify them even if the purge pass does nothing.
+    database.prepare("INSERT OR REPLACE INTO context_meta (key, value, updated_at) VALUES ('memory_noise_purge_rowid', (SELECT CAST(MAX(rowid) AS TEXT) FROM context_processed_local), ?)").run(now);
+    database.close();
+    // Simulate reopening a pre-upgrade DB whose original API-noise pass completed.
+    setReplicationState(namespace, staleReplication);
+    resetContextStoreForTests();
+    expect(listProcessedProjections(namespace).map(row => row.id)).toEqual(['clean']);
+    expect(queryProcessedProjections({ projectId: 'repo' })).toEqual([]);
+    expect(backfillProcessedNoiseBatch(2)).toMatchObject({ processed: 2, done: false });
+    expect(getReplicationState(namespace)?.pendingProjectionIds).toEqual(['clean', 'placeholder', 'directive']);
+    expect(queryProcessedProjections({ projectId: 'repo' }).map(row => row.id)).toEqual(['clean']);
+    expect(backfillProcessedNoiseBatch(3)).toMatchObject({ processed: 2, done: true });
+    expect(getReplicationState(namespace)?.pendingProjectionIds).toEqual(['clean']);
+    // A poller that started before the reclassification must not requeue noise.
+    expect(setReplicationState(namespace, staleReplication).pendingProjectionIds).toEqual(['clean']);
+    expect(queryProcessedProjections({ projectId: 'repo' }).map(row => row.id)).toEqual(['clean']);
+    expect(getProcessedProjectionStats({ projectId: 'repo' }).totalRecords).toBe(1);
+    resetContextStoreForTests();
+    expect(queryProcessedProjections({ projectId: 'repo' }).map(row => row.id)).toEqual(['clean']);
+    expect(backfillProcessedNoiseBatch(3)).toMatchObject({ processed: 0, done: true });
+  });
+
   it('queries pending staged events separately from processed memory', () => {
     recordContextEvent({ target, eventType: 'user.turn', content: 'raw pending question', createdAt: 10 });
     recordContextEvent({ target, eventType: 'assistant.turn', content: 'raw pending answer', createdAt: 20 });

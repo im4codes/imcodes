@@ -19,6 +19,7 @@ import {
   isValidRemoteVoiceModelRegistration,
   parseRemoteVoiceInboundFrame,
   resolveOpenAiTranscriptionEndpoint,
+  resolveSessionTranscriptResult,
   sanitizeCrossAccountOwnerLabel,
   sanitizeRemoteVoiceNickname,
   sanitizeRemoteVoiceProviderErrorCode,
@@ -547,7 +548,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       providers: unknown[];
     };
     expect(listB.canManageServerSharing).toBe(false);
-    expect(listB.canShareOwnProviderToServer).toBe(true);
+    expect(listB.canShareOwnProviderToServer).toBe(false);
     expect(listB.providers).toEqual([]);
 
     const clientB = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('user-b'));
@@ -837,7 +838,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       sessionId: 'leak-err-1',
       code: 'helper_error',
     });
-    expect(JSON.stringify(clientErr1)).not.toContain('/Users/k');
+    expect(JSON.stringify(clientErr1)).not.toContain('/Users/dev');
     expect(JSON.stringify(clientErr1)).not.toContain('k-studio.local');
     expect(JSON.stringify(clientErr1)).not.toContain('RTX4090');
 
@@ -1050,7 +1051,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       providers: Array<Record<string, unknown>>;
     };
     expect(nonAdminProvidersJson.canManageServerSharing).toBe(false);
-    expect(nonAdminProvidersJson.canShareOwnProviderToServer).toBe(true);
+    expect(nonAdminProvidersJson.canShareOwnProviderToServer).toBe(false);
     expect(nonAdminProvidersJson.providers).toEqual([
       {
         deviceId: createdJson.service.id,
@@ -1174,6 +1175,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       redirect?: RequestRedirect;
       model: string | null;
       language: string | null;
+      prompt: string | null;
       wavMagic: string;
       wavDataBytes: number;
       signal: AbortSignal;
@@ -1194,6 +1196,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
         redirect: init?.redirect,
         model: form.get('model') as string | null,
         language: form.get('language') as string | null,
+        prompt: form.get('prompt') as string | null,
         wavMagic: wavBuf.subarray(0, 4).toString('ascii'),
         wavDataBytes: wavBuf.readUInt32LE(40),
         signal,
@@ -1395,20 +1398,26 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       sessionId: 'pc-loop-1',
     }));
 
-    // Pure hallucination partial MUST NOT be forwarded to client
+    // Pure hallucination and empty control-tag partials MUST NOT be forwarded to client
     await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
       type: 'voice.session.result',
       sessionId: 'pc-loop-1',
       text: '想，他'.repeat(60),
       isFinal: false,
     }));
-    expect(clientSent.filter((f) => f.type === 'voice.session.result')).toHaveLength(0);
-
-    // Normal text stays intact; mixed trailing loop is truncated cleanly
     await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
       type: 'voice.session.result',
       sessionId: 'pc-loop-1',
-      text: '哈哈哈哈',
+      text: 'language None<asr_text>',
+      isFinal: false,
+    }));
+    expect(clientSent.filter((f) => f.type === 'voice.session.result')).toHaveLength(0);
+
+    // Normal text stays intact; control tag prefix is stripped; mixed trailing loop is truncated cleanly
+    await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-loop-1',
+      text: 'language Chinese<asr_text>哈哈哈哈',
       isFinal: false,
     }));
     await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
@@ -1448,19 +1457,82 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     await proto.handleRawMessage(httpWsB, 'u-http-2', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-loop-2' }));
     await new Promise((r) => setTimeout(r, 30));
     expect(httpSentB.some((f) => f.type === 'voice.session.result')).toBe(false);
+
+    // 3. Legacy helper tag-only final preserves prior non-empty partial and new sessions start clean
+    const tagSent: Array<Record<string, unknown>> = [];
+    const tagClientWs = { readyState: WebSocket.OPEN, send: (d: string) => tagSent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(tagClientWs, 'u-loop');
+    await proto.handleRawMessage(tagClientWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-tag-final-1',
+      targetDeviceId: 'mac-loop',
+      sampleRate: 16_000,
+    }));
+    await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.ready',
+      sessionId: 'pc-tag-final-1',
+    }));
+    await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-tag-final-1',
+      text: '第一段',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-tag-final-1',
+      text: 'language None<asr_text>',
+      isFinal: true,
+    }));
+    await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.end',
+      sessionId: 'pc-tag-final-1',
+    }));
+    const tagFinals = tagSent.filter((f) => f.type === 'voice.session.result' && f.isFinal === true);
+    expect(tagFinals).toEqual([
+      { type: 'voice.session.result', sessionId: 'pc-tag-final-1', text: '第一段', isFinal: true },
+    ]);
+
+    // Subsequent new session with only a tag-only final does NOT borrow prior session text
+    const freshSent: Array<Record<string, unknown>> = [];
+    const freshClientWs = { readyState: WebSocket.OPEN, send: (d: string) => freshSent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(freshClientWs, 'u-loop');
+    await proto.handleRawMessage(freshClientWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-tag-final-2',
+      targetDeviceId: 'mac-loop',
+      sampleRate: 16_000,
+    }));
+    await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.ready',
+      sessionId: 'pc-tag-final-2',
+    }));
+    await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-tag-final-2',
+      text: 'language\nNone<asr_text>',
+      isFinal: true,
+    }));
+    await proto.handleRawMessage(providerWs, 'u-loop', JSON.stringify({
+      type: 'voice.session.end',
+      sessionId: 'pc-tag-final-2',
+    }));
+    expect(freshSent.filter((f) => f.type === 'voice.session.result')).toEqual([
+      { type: 'voice.session.result', sessionId: 'pc-tag-final-2', text: '', isFinal: true },
+    ]);
     expect(httpSentB).toContainEqual({ type: 'voice.session.end', sessionId: 'http-loop-2' });
 
     hub.stop();
   });
 
-  it('allows active non-admin users to share own PC device server-wide with atomic FOR UPDATE writes, immediate revocation, and status/admin-ASR isolation', async () => {
-    memDb.seedUser({ id: 'user-c', username: 'charlie', displayName: 'Charlie', isAdmin: false, status: 'active' });
+  it('requires active admin for PUT /api/voice/server-shared-providers in OSS mode while supporting atomic FOR UPDATE writes, immediate revocation, and status/admin-ASR isolation', async () => {
+    memDb.seedUser({ id: 'admin-c', username: 'charlie', displayName: 'Charlie', isAdmin: true, status: 'active' });
     memDb.seedUser({ id: 'user-pending', username: 'pend', displayName: 'Pending', isAdmin: false, status: 'pending' });
     memDb.seedUser({ id: 'user-disabled', username: 'dis', displayName: 'Disabled', isAdmin: false, status: 'disabled' });
 
     const providerA = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('admin-a'));
     const providerB = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('user-b'));
-    const providerC = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('user-c'));
+    const providerC = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('admin-c'));
     openSockets.push(providerA.ws, providerB.ws, providerC.ws);
 
     providerA.ws.send(JSON.stringify({
@@ -1479,7 +1551,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     }));
     providerC.ws.send(JSON.stringify({
       type: 'voice.provider.register',
-      deviceId: 'userc-pc',
+      deviceId: 'adminc-pc',
       model: 'qwen3-0.6b',
       modelLabel: 'Qwen3-ASR 0.6B',
       ready: true,
@@ -1490,16 +1562,21 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       providerC.inbox.next((f) => f.type === 'voice.providers.updated' && (f.providers as unknown[]).length > 0),
     ]);
 
-    // Pending & disabled accounts are rejected with specific denial codes
-    for (const [uid, expectedCode] of [['user-pending', 'account_pending'], ['user-disabled', 'account_disabled']] as const) {
+    // Pending, disabled, AND active non-admin accounts are rejected from PUT /api/voice/server-shared-providers in OSS mode
+    for (const [uid, expectedCode] of [
+      ['user-pending', 'account_pending'],
+      ['user-disabled', 'account_disabled'],
+      ['user-b', 'forbidden'],
+    ] as const) {
       const deniedToggle = await fetch(`${baseUrl}/api/voice/server-shared-providers`, {
         method: 'PUT',
         headers: { Authorization: makeAuthHeader(uid), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: 'any-pc', shared: true }),
+        body: JSON.stringify({ deviceId: uid === 'user-b' ? 'userb-pc' : 'any-pc', shared: true }),
       });
       expect(deniedToggle.status).toBe(403);
       expect(await deniedToggle.json()).toEqual({ error: expectedCode });
-
+    }
+    for (const [uid, expectedCode] of [['user-pending', 'account_pending'], ['user-disabled', 'account_disabled']] as const) {
       const deniedSnapRes = await fetch(`${baseUrl}/api/voice/providers`, {
         headers: { Authorization: makeAuthHeader(uid) },
       });
@@ -1507,58 +1584,52 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       expect(await deniedSnapRes.json()).toEqual({ error: expectedCode });
     }
 
-    // Concurrent server-shared-providers toggles from two non-admins (starting from empty settings row) preserve BOTH entries
+    // Concurrent server-shared-providers toggles from two admins (starting from empty settings row) preserve BOTH entries
     memDb.queryLog.length = 0;
-    const [resB, resC] = await Promise.all([
+    const [resA, resC] = await Promise.all([
       fetch(`${baseUrl}/api/voice/server-shared-providers`, {
         method: 'PUT',
-        headers: { Authorization: makeAuthHeader('user-b'), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: 'userb-pc', shared: true, nickname: 'Bob Mac' }),
+        headers: { Authorization: makeAuthHeader('admin-a'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: 'admin-pc', shared: true, nickname: 'Admin Mac' }),
       }),
       fetch(`${baseUrl}/api/voice/server-shared-providers`, {
         method: 'PUT',
-        headers: { Authorization: makeAuthHeader('user-c'), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: 'userc-pc', shared: true, nickname: 'Charlie Mac' }),
+        headers: { Authorization: makeAuthHeader('admin-c'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: 'adminc-pc', shared: true, nickname: 'Charlie Mac' }),
       }),
     ]);
-    expect(resB.status).toBe(200);
+    expect(resA.status).toBe(200);
     expect(resC.status).toBe(200);
     expect(memDb.queryLog.some((q) => q.includes('for update'))).toBe(true);
     const storedAfterConcurrent = JSON.parse(memDb.settings.get(REMOTE_VOICE_SERVER_SHARED_SETTING_KEY)!) as Array<{
       ownerUserId: string; deviceId: string; nickname?: string;
     }>;
     expect(storedAfterConcurrent).toEqual(expect.arrayContaining([
-      { ownerUserId: 'user-b', deviceId: 'userb-pc', nickname: 'Bob Mac' },
-      { ownerUserId: 'user-c', deviceId: 'userc-pc', nickname: 'Charlie Mac' },
+      { ownerUserId: 'admin-a', deviceId: 'admin-pc', nickname: 'Admin Mac' },
+      { ownerUserId: 'admin-c', deviceId: 'adminc-pc', nickname: 'Charlie Mac' },
     ]));
     expect(storedAfterConcurrent).toHaveLength(2);
 
-    // Non-admin user-b cannot touch user-c's online device or open admin ASR routes
-    const stealAttempt = await fetch(`${baseUrl}/api/voice/server-shared-providers`, {
-      method: 'PUT',
-      headers: { Authorization: makeAuthHeader('user-b'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId: 'userc-pc', shared: true }),
-    });
-    expect(stealAttempt.status).toBe(403);
+    // Non-admin user-b cannot open admin ASR routes or toggle server sharing
     const nonAdminAsrList = await fetch(`${baseUrl}/api/voice/server-asr-services`, {
       headers: { Authorization: makeAuthHeader('user-b') },
     });
     expect(nonAdminAsrList.status).toBe(403);
 
-    // Admin A sees non-admin shared providers with zero sensitive leaks and can run a live session against userb-pc
-    const adminProvidersRes = await (await fetch(`${baseUrl}/api/voice/providers`, {
-      headers: { Authorization: makeAuthHeader('admin-a') },
+    // User B sees admin-shared providers with zero sensitive leaks and can run a live session against adminc-pc
+    const userBProvidersRes = await (await fetch(`${baseUrl}/api/voice/providers`, {
+      headers: { Authorization: makeAuthHeader('user-b') },
     })).json() as {
       canManageServerSharing: boolean;
       canShareOwnProviderToServer: boolean;
       providers: Array<Record<string, unknown>>;
     };
-    expect(adminProvidersRes.canManageServerSharing).toBe(true);
-    expect(adminProvidersRes.canShareOwnProviderToServer).toBe(true);
-    const sharedBForAdmin = adminProvidersRes.providers.find((p) => p.deviceId === 'userb-pc');
-    expect(sharedBForAdmin).toEqual({
-      deviceId: 'userb-pc',
-      displayName: 'Bob Mac',
+    expect(userBProvidersRes.canManageServerSharing).toBe(false);
+    expect(userBProvidersRes.canShareOwnProviderToServer).toBe(false);
+    const sharedCForB = userBProvidersRes.providers.find((p) => p.deviceId === 'adminc-pc');
+    expect(sharedCForB).toEqual({
+      deviceId: 'adminc-pc',
+      displayName: 'Charlie Mac',
       model: 'qwen3-0.6b',
       modelLabel: 'Qwen3-ASR 0.6B',
       ready: true,
@@ -1566,45 +1637,45 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       shareScope: 'server',
       isOwnDevice: false,
     });
-    expect(JSON.stringify(sharedBForAdmin)).not.toContain('user-b');
-    expect(JSON.stringify(sharedBForAdmin)).not.toContain('bob');
+    expect(JSON.stringify(sharedCForB)).not.toContain('admin-c');
+    expect(JSON.stringify(sharedCForB)).not.toContain('charlie');
 
-    // Nickname update on userb-pc syncs server-shared entry without dropping user-c's entry
+    // Nickname update on admin-pc syncs server-shared entry without dropping admin-c's entry
     const nickSyncRes = await fetch(`${baseUrl}/api/voice/provider-nickname`, {
       method: 'PUT',
-      headers: { Authorization: makeAuthHeader('user-b'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId: 'userb-pc', nickname: 'Bob Studio' }),
+      headers: { Authorization: makeAuthHeader('admin-a'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'admin-pc', nickname: 'Admin Studio' }),
     });
     expect(nickSyncRes.status).toBe(200);
     expect(JSON.parse(memDb.settings.get(REMOTE_VOICE_SERVER_SHARED_SETTING_KEY)!)).toEqual(expect.arrayContaining([
-      { ownerUserId: 'user-c', deviceId: 'userc-pc', nickname: 'Charlie Mac' },
-      { ownerUserId: 'user-b', deviceId: 'userb-pc', nickname: 'Bob Studio' },
+      { ownerUserId: 'admin-c', deviceId: 'adminc-pc', nickname: 'Charlie Mac' },
+      { ownerUserId: 'admin-a', deviceId: 'admin-pc', nickname: 'Admin Studio' },
     ]));
 
-    // Start live session from admin-a -> userb-pc, then user-b turns sharing off -> immediate abort + revocation
-    const clientA = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('admin-a'));
-    openSockets.push(clientA.ws);
-    clientA.ws.send(JSON.stringify({
+    // Start live session from user-b -> adminc-pc, then admin-c turns sharing off -> immediate abort + revocation
+    const clientB = await openVoiceWs(baseUrl, baseUrl, await issueWsTicket('user-b'));
+    openSockets.push(clientB.ws);
+    clientB.ws.send(JSON.stringify({
       type: 'voice.session.start',
-      sessionId: 'nonadmin-shared-1',
-      targetDeviceId: 'userb-pc',
+      sessionId: 'admin-shared-1',
+      targetDeviceId: 'adminc-pc',
       sampleRate: REMOTE_VOICE_SAMPLE_RATE,
     }));
-    await providerB.inbox.next((f) => f.type === 'voice.session.start' && f.sessionId === 'nonadmin-shared-1');
-    providerB.ws.send(JSON.stringify({ type: 'voice.session.ready', sessionId: 'nonadmin-shared-1' }));
-    await clientA.inbox.next((f) => f.type === 'voice.session.ready' && f.sessionId === 'nonadmin-shared-1');
+    await providerC.inbox.next((f) => f.type === 'voice.session.start' && f.sessionId === 'admin-shared-1');
+    providerC.ws.send(JSON.stringify({ type: 'voice.session.ready', sessionId: 'admin-shared-1' }));
+    await clientB.inbox.next((f) => f.type === 'voice.session.ready' && f.sessionId === 'admin-shared-1');
 
-    const disableB = await fetch(`${baseUrl}/api/voice/server-shared-providers`, {
+    const disableC = await fetch(`${baseUrl}/api/voice/server-shared-providers`, {
       method: 'PUT',
-      headers: { Authorization: makeAuthHeader('user-b'), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceId: 'userb-pc', shared: false }),
+      headers: { Authorization: makeAuthHeader('admin-c'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'adminc-pc', shared: false }),
     });
-    expect(disableB.status).toBe(200);
-    await providerB.inbox.next((f) => f.type === 'voice.session.abort' && f.sessionId === 'nonadmin-shared-1');
-    const revokedA = await clientA.inbox.next((f) => f.type === 'voice.session.error' && f.sessionId === 'nonadmin-shared-1');
-    expect(revokedA).toMatchObject({ sessionId: 'nonadmin-shared-1', code: 'provider_offline' });
+    expect(disableC.status).toBe(200);
+    await providerC.inbox.next((f) => f.type === 'voice.session.abort' && f.sessionId === 'admin-shared-1');
+    const revokedB = await clientB.inbox.next((f) => f.type === 'voice.session.error' && f.sessionId === 'admin-shared-1');
+    expect(revokedB).toMatchObject({ sessionId: 'admin-shared-1', code: 'provider_offline' });
     expect(JSON.parse(memDb.settings.get(REMOTE_VOICE_SERVER_SHARED_SETTING_KEY)!)).toEqual([
-      { ownerUserId: 'user-c', deviceId: 'userc-pc', nickname: 'Charlie Mac' },
+      { ownerUserId: 'admin-a', deviceId: 'admin-pc', nickname: 'Admin Studio' },
     ]);
   });
 
@@ -1887,8 +1958,8 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
 
   it('includes sanitized machine deviceName in own-device defaults, disambiguates colliding own devices without leaking cross-account, and stays backward-compatible', async () => {
     // 1. formatDefaultRemoteVoiceNickname and parseRemoteVoiceInboundFrame deviceName sanitization
-    expect(formatDefaultRemoteVoiceNickname('K', 'Qwen3-ASR 1.7B', 'KOCA’s MacBook Pro (1118)')).toBe(
-      'KOCA’s MacBook Pro (1118) · Qwen3-ASR 1.7B',
+    expect(formatDefaultRemoteVoiceNickname('K', 'Qwen3-ASR 1.7B', 'DEV’s MacBook Pro (1118)')).toBe(
+      'DEV’s MacBook Pro (1118) · Qwen3-ASR 1.7B',
     );
     expect(formatDefaultRemoteVoiceNickname('K', 'Qwen3-ASR 1.7B', 'localhost.local')).toBe('K · Qwen3-ASR 1.7B');
     expect(formatDefaultRemoteVoiceNickname('K', 'Qwen3-ASR 1.7B')).toBe('K · Qwen3-ASR 1.7B');
@@ -1960,7 +2031,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       user_id: 'owner-db',
       name: 'm3 (mac)',
       display_name: 'm3 (mac)',
-      ref_name: 'KOCAs-MacBook-Pro',
+      ref_name: 'DEVs-MacBook-Pro',
       host_server_id: 'srv-m3-host',
       token_hash: 'h2',
       node_role: 'controlled',
@@ -2074,7 +2145,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       await proto.handleRawMessage(macWs, 'owner-db', JSON.stringify({
         type: 'voice.provider.register',
         deviceId: '550e8400-e29b-41d4-a716-446655440001',
-        deviceName: 'KOCA’s MacBook Pro (1118)',
+        deviceName: 'DEV’s MacBook Pro (1118)',
         localServerId: 'srv-m3-host',
         model: 'qwen3-1.7b',
         modelLabel: 'Qwen3-ASR 1.7B',
@@ -2166,7 +2237,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       ]);
       const crossJson = JSON.stringify(crossList);
       expect(crossJson).not.toContain('M3 Studio Renamed');
-      expect(crossJson).not.toContain('KOCA');
+      expect(crossJson).not.toContain('DEV');
       expect(crossJson).not.toContain('srv-m3-host');
 
       // Custom nickname overrides DB machine name while retaining resolved deviceName metadata
@@ -2190,7 +2261,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
         execute: async () => ({ changes: 0 }),
       } as unknown as Database;
       const minimalList = await hub.listProvidersHydrated(minimalDb, 'owner-db');
-      expect(minimalList[0]!.displayName).toBe('KOCA’s MacBook Pro (1118) · Qwen3-ASR 1.7B');
+      expect(minimalList[0]!.displayName).toBe('DEV’s MacBook Pro (1118) · Qwen3-ASR 1.7B');
 
       // Two legacy own providers WITHOUT deviceName/hostname/localServerId (same prefix dev-legacy-...) are disambiguated
       db.settings.set(REMOTE_VOICE_SERVER_SHARED_SETTING_KEY, '[]');
@@ -2261,7 +2332,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     provM3.ws.send(JSON.stringify({
       type: 'voice.provider.register',
       deviceId: 'dev-put-m3',
-      deviceName: 'KOCAs-Mac',
+      deviceName: 'DEVs-Mac',
       localServerId: 'srv-put-m3',
       model: 'qwen3-1.7b',
       modelLabel: 'Qwen3-ASR 1.7B',
@@ -2419,5 +2490,587 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
         { hostname: 'mini', deviceName: 'localhost' },
       ),
     ).toBeNull();
+  });
+
+  it('validates, forwards, and isolates per-session hotwords across PC App and HTTP ASR sessions', async () => {
+    expect(parseRemoteVoiceInboundFrame(JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'hw-1',
+      targetDeviceId: 'mac-1',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['  IM.codes\u0000 ', 'im.codes', 'worktree', ''],
+    }))).toEqual({
+      ok: true,
+      frame: {
+        type: 'voice.session.start',
+        sessionId: 'hw-1',
+        targetDeviceId: 'mac-1',
+        sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+        hotwords: ['IM.codes', 'worktree'],
+      },
+    });
+
+    expect(parseRemoteVoiceInboundFrame(JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'hw-bad',
+      targetDeviceId: 'mac-1',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: 'not-an-array',
+    }))).toMatchObject({ ok: false, sessionId: 'hw-bad', code: 'invalid_frame' });
+
+    const fetchCalls: Array<{ prompt: string | null }> = [];
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const form = init?.body as FormData;
+      fetchCalls.push({ prompt: form.get('prompt') as string | null });
+      return new Response(JSON.stringify({ text: 'ok' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      readyTimeoutMs: 50,
+      idleTimeoutMs: 50,
+      httpAsrTimeoutMs: 500,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      {
+        id: 'asr_hw',
+        name: 'ASR Hotwords',
+        baseUrl: 'https://secret-asr.internal/v1',
+        apiKey: '',
+        model: 'whisper-1',
+        enabled: true,
+        source: 'admin',
+      },
+    ], false);
+
+    const providerSent: Array<Record<string, unknown>> = [];
+    const clientASent: Array<Record<string, unknown>> = [];
+    const clientBSent: Array<Record<string, unknown>> = [];
+    const providerWs = { readyState: WebSocket.OPEN, send: (d: string) => providerSent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    const clientAWs = { readyState: WebSocket.OPEN, send: (d: string) => clientASent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    const clientBWs = { readyState: WebSocket.OPEN, send: (d: string) => clientBSent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+
+    hub.handleConnection(providerWs, 'owner-1');
+    hub.handleConnection(clientAWs, 'owner-1');
+    hub.handleConnection(clientBWs, 'user-b');
+    hub.setServerSharedProviders([{ ownerUserId: 'owner-1', deviceId: 'mac-shared' }]);
+
+    const proto = hub as unknown as {
+      handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void>;
+    };
+    await proto.handleRawMessage(providerWs, 'owner-1', JSON.stringify({
+      type: 'voice.provider.register',
+      deviceId: 'mac-shared',
+      model: 'qwen3-1.7b',
+      modelLabel: 'Qwen3-ASR 1.7B',
+      ready: true,
+    }));
+
+    // Session 1 (User A) includes hotwords -> forwarded to PC App
+    await proto.handleRawMessage(clientAWs, 'owner-1', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-a',
+      targetDeviceId: 'mac-shared',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes', 'worktree'],
+    }));
+    expect(providerSent.at(-1)).toEqual({
+      type: 'voice.session.start',
+      sessionId: 'pc-a',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes', 'worktree'],
+    });
+    await proto.handleRawMessage(providerWs, 'owner-1', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-a' }));
+
+    // Session 2 (User B) on same PC App without hotwords -> zero leakage
+    await proto.handleRawMessage(clientBWs, 'user-b', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-b',
+      targetDeviceId: 'mac-shared',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    expect(providerSent.at(-1)).toEqual({
+      type: 'voice.session.start',
+      sessionId: 'pc-b',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    });
+    await proto.handleRawMessage(providerWs, 'owner-1', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-b' }));
+
+    // Cross-account privacy enforcement: even if client sends hotwords due to stale cache
+    // (assuming isOwnDevice=true) without allowSharedHotwords=true, hub MUST drop hotwords when
+    // resolved provider belongs to another user, and MUST forward when allowSharedHotwords=true.
+    await proto.handleRawMessage(clientBWs, 'user-b', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-b-stale-denied',
+      targetDeviceId: 'mac-shared',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['SecretProj', 'PrivateTerm'],
+    }));
+    expect(providerSent.at(-1)).toEqual({
+      type: 'voice.session.start',
+      sessionId: 'pc-b-stale-denied',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    });
+    expect(
+      (hub as unknown as { sessions: Map<string, { hotwords?: string[] }> }).sessions.get('pc-b-stale-denied')?.hotwords,
+    ).toBeUndefined();
+    await proto.handleRawMessage(providerWs, 'owner-1', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-b-stale-denied' }));
+
+    await proto.handleRawMessage(clientBWs, 'user-b', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-b-consented',
+      targetDeviceId: 'mac-shared',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['SharedOptIn'],
+      allowSharedHotwords: true,
+    }));
+    expect(providerSent.at(-1)).toEqual({
+      type: 'voice.session.start',
+      sessionId: 'pc-b-consented',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['SharedOptIn'],
+    });
+    await proto.handleRawMessage(providerWs, 'owner-1', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-b-consented' }));
+
+    // Concurrent HTTP ASR: User A sends hotwords -> prompt set; User B omits -> prompt absent
+    const pcm = Buffer.alloc(640, 1).toString('base64');
+    await proto.handleRawMessage(clientAWs, 'owner-1', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'http-hw-a',
+      targetDeviceId: 'asr_hw',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes', 'codex-sdk'],
+    }));
+    await proto.handleRawMessage(clientBWs, 'user-b', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'http-hw-b',
+      targetDeviceId: 'asr_hw',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+    }));
+    await proto.handleRawMessage(clientAWs, 'owner-1', JSON.stringify({ type: 'voice.session.audio', sessionId: 'http-hw-a', pcmBase64: pcm }));
+    await proto.handleRawMessage(clientBWs, 'user-b', JSON.stringify({ type: 'voice.session.audio', sessionId: 'http-hw-b', pcmBase64: pcm }));
+    await Promise.all([
+      proto.handleRawMessage(clientAWs, 'owner-1', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-hw-a' })),
+      proto.handleRawMessage(clientBWs, 'user-b', JSON.stringify({ type: 'voice.session.stop', sessionId: 'http-hw-b' })),
+    ]);
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(fetchCalls).toEqual([
+      { prompt: 'IM.codes, codex-sdk' },
+      { prompt: null },
+    ]);
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('skips upstream HTTP ASR on pure silence/faint noise and strips pure hotword hallucination loops without dropping normal speech', async () => {
+    let nextTranscript = 'IM.codes，IM.codes。IM.codes，IM.codes。';
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => {
+      return new Response(JSON.stringify({ text: nextTranscript }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      readyTimeoutMs: 50,
+      idleTimeoutMs: 50,
+      httpAsrTimeoutMs: 500,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      {
+        id: 'asr_guard',
+        name: 'ASR Guard',
+        baseUrl: 'https://secret-asr.internal/v1',
+        apiKey: '',
+        model: 'whisper-1',
+        enabled: true,
+        source: 'admin',
+      },
+    ], false);
+
+    const clientSent: Array<Record<string, unknown>> = [];
+    const clientWs = { readyState: WebSocket.OPEN, send: (d: string) => clientSent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(clientWs, 'owner-guard');
+
+    const proto = hub as unknown as {
+      handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void>;
+    };
+
+    // 1. Pure silence (zero PCM16) + faint noise floor (< 0.005 RMS, < 0.015 peak): skip HTTP ASR call completely
+    const silentPcm = Buffer.alloc(1600, 0).toString('base64');
+    const faintNoiseBuf = Buffer.alloc(3200);
+    for (let i = 0; i < 1600; i += 1) {
+      faintNoiseBuf.writeInt16LE(i % 2 === 0 ? 100 : -100, i * 2); // peak ~0.00305, rms ~0.00305
+    }
+    const faintNoisePcm = faintNoiseBuf.toString('base64');
+
+    for (const [sid, pcmPayload] of [['http-silent', silentPcm], ['http-faint', faintNoisePcm]] as const) {
+      await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+        type: 'voice.session.start',
+        sessionId: sid,
+        targetDeviceId: 'asr_guard',
+        sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+        hotwords: ['IM.codes', 'Codex'],
+      }));
+      await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+        type: 'voice.session.audio',
+        sessionId: sid,
+        pcmBase64: pcmPayload,
+      }));
+      await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+        type: 'voice.session.stop',
+        sessionId: sid,
+      }));
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(clientSent.filter((f) => f.type === 'voice.session.result')).toEqual([]);
+    expect(clientSent).toContainEqual({ type: 'voice.session.end', sessionId: 'http-silent' });
+    expect(clientSent).toContainEqual({ type: 'voice.session.end', sessionId: 'http-faint' });
+
+    // 2. Audible tap / noise triggers upstream ASR, which echoes "IM.codes，IM.codes。IM.codes，IM.codes。" -> stripped, no result emitted
+    const audibleBuf = Buffer.alloc(1600);
+    for (let i = 0; i < 800; i += 1) {
+      audibleBuf.writeInt16LE(1500, i * 2); // ~0.046 amplitude (real speech / tap)
+    }
+    const audiblePcm = audibleBuf.toString('base64');
+
+    nextTranscript = 'IM.codes，IM.codes。IM.codes，IM.codes。';
+    await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'http-echo',
+      targetDeviceId: 'asr_guard',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes', 'Codex'],
+    }));
+    await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 'http-echo',
+      pcmBase64: audiblePcm,
+    }));
+    await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+      type: 'voice.session.stop',
+      sessionId: 'http-echo',
+    }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(clientSent.filter((f) => f.sessionId === 'http-echo' && f.type === 'voice.session.result')).toEqual([]);
+    expect(clientSent).toContainEqual({ type: 'voice.session.end', sessionId: 'http-echo' });
+
+    // 3. Real sentence containing hotwords passes through intact
+    nextTranscript = '打开 IM.codes 再看看 Codex';
+    await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'http-real',
+      targetDeviceId: 'asr_guard',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes', 'Codex'],
+    }));
+    await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 'http-real',
+      pcmBase64: audiblePcm,
+    }));
+    await proto.handleRawMessage(clientWs, 'owner-guard', JSON.stringify({
+      type: 'voice.session.stop',
+      sessionId: 'http-real',
+    }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(clientSent).toContainEqual({
+      type: 'voice.session.result',
+      sessionId: 'http-real',
+      text: '打开 IM.codes 再看看 Codex',
+      isFinal: true,
+    });
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
+  });
+
+  it('sanitizes control tags before hotword hallucination check across HTTP ASR and PC provider relay while preserving prior real speech', async () => {
+    let nextTranscript = `Codex，${'IM.codes。'.repeat(6)}`;
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => {
+      return new Response(JSON.stringify({ text: nextTranscript }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const hub = new RemoteVoiceHub({
+      readyTimeoutMs: 50,
+      idleTimeoutMs: 50,
+      httpAsrTimeoutMs: 500,
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    hub.setServerAsrServices([
+      {
+        id: 'asr_order',
+        name: 'ASR Order',
+        baseUrl: 'https://secret-asr.internal/v1',
+        apiKey: '',
+        model: 'whisper-1',
+        enabled: true,
+        source: 'admin',
+      },
+    ], false);
+
+    const providerWs = { readyState: WebSocket.OPEN, send: () => {}, on: () => {}, close: () => {} } as unknown as WebSocket;
+    const clientSent: Array<Record<string, unknown>> = [];
+    const clientWs = { readyState: WebSocket.OPEN, send: (d: string) => clientSent.push(JSON.parse(d)), on: () => {}, close: () => {} } as unknown as WebSocket;
+    hub.handleConnection(providerWs, 'owner-order');
+    hub.handleConnection(clientWs, 'owner-order');
+
+    const proto = hub as unknown as {
+      handleRawMessage: (ws: WebSocket, u: string, raw: string) => Promise<void>;
+    };
+
+    const audibleBuf = Buffer.alloc(1600);
+    for (let i = 0; i < 800; i += 1) {
+      audibleBuf.writeInt16LE(1500, i * 2);
+    }
+    const audiblePcm = audibleBuf.toString('base64');
+
+    // 1. HTTP ASR: "Codex，" + 6x "IM.codes。" must NOT strip IM.codes first and leave "Codex，" behind
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'http-codex-loop',
+      targetDeviceId: 'asr_order',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['Codex', 'IM.codes'],
+    }));
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.audio',
+      sessionId: 'http-codex-loop',
+      pcmBase64: audiblePcm,
+    }));
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.stop',
+      sessionId: 'http-codex-loop',
+    }));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(clientSent.filter((f) => f.sessionId === 'http-codex-loop' && f.type === 'voice.session.result')).toEqual([]);
+    expect(clientSent).toContainEqual({ type: 'voice.session.end', sessionId: 'http-codex-loop' });
+
+    // 2. PC provider relay: control tag prefix before 4-repeat loop is stripped FIRST, then hotword guard catches loop
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.provider.register',
+      deviceId: 'mac-order',
+      model: 'qwen3-1.7b',
+      modelLabel: 'Qwen3-ASR 1.7B',
+      ready: true,
+    }));
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-tag-order',
+      targetDeviceId: 'mac-order',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['Codex', 'IM.codes'],
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.ready', sessionId: 'pc-tag-order' }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-tag-order',
+      text: 'language None<asr_text>IM.codes，IM.codes。IM.codes，IM.codes。',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-tag-order',
+      text: 'language Chinese<asr_text>打开 IM.codes',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-tag-order',
+      text: 'language None<asr_text>IM.codes，IM.codes。IM.codes，IM.codes。',
+      isFinal: true,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-tag-order' }));
+
+    const pcResults = clientSent.filter((f) => f.sessionId === 'pc-tag-order' && f.type === 'voice.session.result');
+    expect(pcResults).toEqual([
+      { type: 'voice.session.result', sessionId: 'pc-tag-order', text: '打开 IM.codes', isFinal: false },
+      { type: 'voice.session.result', sessionId: 'pc-tag-order', text: '打开 IM.codes', isFinal: true },
+    ]);
+
+    // 3. PC provider relay: isolated provisional single-hotword interim ("IM.codes") is held back at relay
+    //    so legacy clients (without hotwords) and end-only paths never receive or resurrect it.
+    for (const [sid, finalRaw] of [
+      ['pc-provisional-echo', 'IM.codes，IM.codes。'],
+      ['pc-provisional-empty', 'language None<asr_text>'],
+    ] as const) {
+      await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+        type: 'voice.session.start',
+        sessionId: sid,
+        targetDeviceId: 'mac-order',
+        sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+        hotwords: ['IM.codes'],
+      }));
+      await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.ready', sessionId: sid }));
+      await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+        type: 'voice.session.result',
+        sessionId: sid,
+        text: 'IM.codes',
+        isFinal: false,
+      }));
+      await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+        type: 'voice.session.result',
+        sessionId: sid,
+        text: finalRaw,
+        isFinal: true,
+      }));
+      await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.end', sessionId: sid }));
+      const relayed = clientSent.filter((f) => f.sessionId === sid && f.type === 'voice.session.result');
+      expect(relayed).toEqual([
+        { type: 'voice.session.result', sessionId: sid, text: '', isFinal: true },
+      ]);
+      // Simulate legacy consumer without hotwords:
+      let legacyLast = '';
+      for (const rf of relayed) {
+        const legacy = resolveSessionTranscriptResult(String(rf.text), Boolean(rf.isFinal), legacyLast);
+        legacyLast = legacy.nextLastNonEmptyText;
+        expect(legacy.text).toBe('');
+      }
+    }
+
+    // 4. PC provider relay: provisional single hotword -> echo interim -> end only -> zero result frames on wire
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-provisional-end-only',
+      targetDeviceId: 'mac-order',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes'],
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.ready', sessionId: 'pc-provisional-end-only' }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-provisional-end-only',
+      text: 'IM.codes',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-provisional-end-only',
+      text: 'IM.codes，IM.codes。',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-provisional-end-only' }));
+    expect(clientSent.filter((f) => f.sessionId === 'pc-provisional-end-only' && f.type === 'voice.session.result')).toEqual([]);
+    expect(clientSent).toContainEqual({ type: 'voice.session.end', sessionId: 'pc-provisional-end-only' });
+
+    // 5. Explicit single-hotword final passes through relay
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-explicit-single-final',
+      targetDeviceId: 'mac-order',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes'],
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.ready', sessionId: 'pc-explicit-single-final' }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-explicit-single-final',
+      text: 'IM.codes',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-explicit-single-final',
+      text: 'IM.codes',
+      isFinal: true,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-explicit-single-final' }));
+    expect(clientSent.filter((f) => f.sessionId === 'pc-explicit-single-final' && f.type === 'voice.session.result')).toEqual([
+      { type: 'voice.session.result', sessionId: 'pc-explicit-single-final', text: 'IM.codes', isFinal: true },
+    ]);
+
+    // 6. Edge repeated-hotword hallucinations around real speech are stripped on relay while preserving spoken speech & sentence period
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-edge-hallucination',
+      targetDeviceId: 'mac-order',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes', 'Claude'],
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.ready', sessionId: 'pc-edge-hallucination' }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-edge-hallucination',
+      text: 'IM.codes，IM.codes。你答的对，就这么来。',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-edge-hallucination',
+      text: '我们是桌面端，在乎那几十兆，不在乎的，我要的是速度。IM.codes，IM.codes。',
+      isFinal: true,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-edge-hallucination' }));
+    expect(clientSent.filter((f) => f.sessionId === 'pc-edge-hallucination' && f.type === 'voice.session.result')).toEqual([
+      { type: 'voice.session.result', sessionId: 'pc-edge-hallucination', text: '你答的对，就这么来。', isFinal: false },
+      { type: 'voice.session.result', sessionId: 'pc-edge-hallucination', text: '我们是桌面端，在乎那几十兆，不在乎的，我要的是速度。', isFinal: true },
+    ]);
+
+    // 7. Cross-sentence single hotwords around real body speech ("我常用 IM.codes。IM.codes", "IM.codes。IM.codes 很好用。")
+    //    stay intact across resolveSessionTranscriptResult relay while standalone "A。A。正文" / "正文。A。A。" still strip cleanly
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-cross-sentence-preserve',
+      targetDeviceId: 'mac-order',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes', 'Claude'],
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.ready', sessionId: 'pc-cross-sentence-preserve' }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-cross-sentence-preserve',
+      text: '我常用 IM.codes。',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-cross-sentence-preserve',
+      text: '我常用 IM.codes。IM.codes',
+      isFinal: true,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-cross-sentence-preserve' }));
+    expect(clientSent.filter((f) => f.sessionId === 'pc-cross-sentence-preserve' && f.type === 'voice.session.result')).toEqual([
+      { type: 'voice.session.result', sessionId: 'pc-cross-sentence-preserve', text: '我常用 IM.codes。', isFinal: false },
+      { type: 'voice.session.result', sessionId: 'pc-cross-sentence-preserve', text: '我常用 IM.codes。IM.codes', isFinal: true },
+    ]);
+
+    await proto.handleRawMessage(clientWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.start',
+      sessionId: 'pc-cross-sentence-standalone',
+      targetDeviceId: 'mac-order',
+      sampleRate: REMOTE_VOICE_SAMPLE_RATE,
+      hotwords: ['IM.codes'],
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.ready', sessionId: 'pc-cross-sentence-standalone' }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-cross-sentence-standalone',
+      text: 'IM.codes。IM.codes 很好用。',
+      isFinal: false,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({
+      type: 'voice.session.result',
+      sessionId: 'pc-cross-sentence-standalone',
+      text: '你好。IM.codes。IM.codes。',
+      isFinal: true,
+    }));
+    await proto.handleRawMessage(providerWs, 'owner-order', JSON.stringify({ type: 'voice.session.end', sessionId: 'pc-cross-sentence-standalone' }));
+    expect(clientSent.filter((f) => f.sessionId === 'pc-cross-sentence-standalone' && f.type === 'voice.session.result')).toEqual([
+      { type: 'voice.session.result', sessionId: 'pc-cross-sentence-standalone', text: 'IM.codes。IM.codes 很好用。', isFinal: false },
+      { type: 'voice.session.result', sessionId: 'pc-cross-sentence-standalone', text: '你好。', isFinal: true },
+    ]);
+
+    expect(hub.getActiveSessionCount()).toBe(0);
+    hub.stop();
   });
 });

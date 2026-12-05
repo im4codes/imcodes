@@ -19,7 +19,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { AIDESK_ICONSET_ENTRIES } from './aidesk-icon.mjs';
+import {
+  assertUniversalBinaryCompat,
+  compareMacosVersions,
+  loadUpstreamLock,
+} from './build-macos-legacy-open-computer-use.mjs';
 import { readMacosRemoteDesktopCodeIdentity } from './macos-remote-desktop-build.mjs';
+import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import product from '../shared/aidesk-product.json' with { type: 'json' };
 import fsDelegate from '../shared/macos-fs-delegate.json' with { type: 'json' };
 import agentBuild from '../native/macos-remote-desktop/aidesk-agent-build.json' with { type: 'json' };
@@ -31,6 +37,7 @@ export const AIDESK_APP_NAME = product.macosAppName;
 export const AIDESK_BUNDLE_ID = product.macosBundleId;
 export const AIDESK_MAIN_EXECUTABLE = 'aidesk-agent';
 export const AIDESK_COMPUTER_USE_EXECUTABLE = 'OpenComputerUse';
+export const AIDESK_COMPUTER_USE_LEGACY_EXECUTABLE = 'OpenComputerUseLegacy';
 export const AIDESK_LOCAL_UI_EXECUTABLE = product.localUiExecutableName;
 
 /**
@@ -132,6 +139,8 @@ ${body}
 export function aideskSigningOrder(bundlePath) {
   return Object.freeze([
     join(bundlePath, 'Contents', AIDESK_HELPERS_DIR, AIDESK_COMPUTER_USE_EXECUTABLE),
+    ...(existsSync(join(bundlePath, 'Contents', AIDESK_HELPERS_DIR, AIDESK_COMPUTER_USE_LEGACY_EXECUTABLE))
+      ? [join(bundlePath, 'Contents', AIDESK_HELPERS_DIR, AIDESK_COMPUTER_USE_LEGACY_EXECUTABLE)] : []),
     ...(existsSync(join(bundlePath, 'Contents', AIDESK_HELPERS_DIR, AIDESK_LOCAL_UI_EXECUTABLE))
       ? [join(bundlePath, 'Contents', AIDESK_HELPERS_DIR, AIDESK_LOCAL_UI_EXECUTABLE)] : []),
     join(bundlePath, 'Contents', 'MacOS', AIDESK_MAIN_EXECUTABLE),
@@ -197,12 +206,20 @@ export function copyComputerUseLicense(outPath) {
 }
 
 /**
- * The macOS release the bundle -- its Info.plist and its code -- must run on:
- * the remote-desktop components' declared floor, so one bundle cannot claim
- * support the helpers inside it lack, nor lack support they have.
+ * The macOS release the bundle -- its Info.plist and its dispatcher -- must
+ * run on: the lowest floor among its bundled helpers (macOS 12.0 when carrying
+ * the legacy OpenComputerUse helper, even while RD components keep 12.3).
  */
 export async function resolveAideskMinimumSystemVersion(requested) {
-  const version = requested ?? (await readMacosRemoteDesktopCodeIdentity()).minimumMacosVersion;
+  if (requested !== undefined) {
+    if (!/^\d+(\.\d+)*$/u.test(String(requested ?? ''))) {
+      throw new Error('aiDesk requires a numeric minimum system version');
+    }
+    return String(requested);
+  }
+  const rdFloor = (await readMacosRemoteDesktopCodeIdentity()).minimumMacosVersion;
+  const legacyFloor = loadUpstreamLock().minMacosVersion;
+  const version = compareMacosVersions(legacyFloor, rdFloor) < 0 ? legacyFloor : rdFloor;
   if (!/^\d+(\.\d+)*$/u.test(String(version ?? ''))) {
     throw new Error('aiDesk requires a numeric minimum system version');
   }
@@ -329,10 +346,11 @@ export function signAideskApp(bundlePath, options = {}) {
         throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
       }
       args.push('--timestamp', '--options', 'runtime', '--entitlements', entitlements, '--sign', identity);
+      runCodesignWithTimestampRetry('/usr/bin/codesign', [...args, target]);
     } else {
       args.push('--sign', '-');
+      sh('/usr/bin/codesign', [...args, target]);
     }
-    sh('/usr/bin/codesign', [...args, target]);
   }
   // `--deep` because the point of the order above is that the nested
   // signatures still describe what is there; verifying only the outer seal
@@ -376,25 +394,44 @@ export function publishAideskHelperSidecar(input) {
   return sidecarPath;
 }
 
-export function buildAideskDmg(input) {
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function buildAideskDmg(input, { runCommand = sh, sleep = sleepSync } = {}) {
   const { appPath, outPath, volumeName = product.displayName } = input;
   if (!existsSync(appPath)) throw new Error(`app bundle not found: ${appPath}`);
   const staging = mkdtempSync(join(tmpdir(), 'imcodes-aidesk-dmg-'));
   try {
     cpSync(appPath, join(staging, AIDESK_APP_NAME), { recursive: true, verbatimSymlinks: true });
-    sh('/bin/ln', ['-s', '/Applications', join(staging, 'Applications')]);
+    runCommand('/bin/ln', ['-s', '/Applications', join(staging, 'Applications')]);
     rmSync(outPath, { force: true });
     mkdirSync(dirname(outPath), { recursive: true });
     // UDZO is a UDIF image, which is the format `stapler` accepts; a raw or
     // sparse image would notarize and then refuse the ticket.
-    sh('/usr/bin/hdiutil', [
+    const args = [
       'create',
       '-volname', volumeName,
       '-srcfolder', staging,
       '-ov',
       '-format', 'UDZO',
       outPath,
-    ]);
+    ];
+    const maxAttempts = 4;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        // Capture stderr so hdiutil's failure reason is available to the retry check.
+        runCommand('/usr/bin/hdiutil', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        break;
+      } catch (error) {
+        const diagnostics = [error?.message, error?.stderr, error?.stdout].join('\n');
+        if (attempt === maxAttempts || !/(?:^| - )Resource busy[ \t]*$/imu.test(diagnostics)) {
+          throw error;
+        }
+        rmSync(outPath, { force: true });
+        sleep(2000 * attempt);
+      }
+    }
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
@@ -417,7 +454,7 @@ export function signAideskDmg(dmgPath, options = {}) {
   if (!/^[A-F0-9]{40}$/iu.test(identity)) {
     throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
   }
-  sh('/usr/bin/codesign', ['--force', '--timestamp', '--sign', identity, dmgPath]);
+  runCodesignWithTimestampRetry('/usr/bin/codesign', ['--force', '--timestamp', '--sign', identity, dmgPath]);
   sh('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', dmgPath]);
 }
 
@@ -437,6 +474,26 @@ export async function buildAideskApp(input) {
   buildAideskAgent(join(macos, AIDESK_MAIN_EXECUTABLE), minimumSystemVersion);
   // Into Helpers, which is where the dispatcher looks.
   extractComputerUseExecutable(computerUseArchive, join(helpers, AIDESK_COMPUTER_USE_EXECUTABLE));
+  const stagedLegacyBinary = join(
+    root,
+    'dist-node-exe',
+    'computer-use-helper',
+    'darwin-universal',
+    AIDESK_COMPUTER_USE_LEGACY_EXECUTABLE,
+  );
+  const legacyBinary = input.legacyComputerUseBinary
+    ?? process.env.IMCODES_MACOS_LEGACY_OCU_BINARY?.trim()
+    ?? (existsSync(stagedLegacyBinary) ? stagedLegacyBinary : '');
+  const requireLegacy = process.env.IMCODES_REQUIRE_MACOS_LEGACY_OCU === '1'
+    || process.env.IMCODES_REQUIRE_MACOS_LEGACY_OCU === 'true';
+  if (legacyBinary) {
+    assertUniversalBinaryCompat({ binaryPath: legacyBinary, maxMinos: '12.0' });
+    const legacyOut = join(helpers, AIDESK_COMPUTER_USE_LEGACY_EXECUTABLE);
+    cpSync(legacyBinary, legacyOut);
+    sh('/bin/chmod', ['755', legacyOut]);
+  } else if (requireLegacy) {
+    throw new Error('IMCODES_MACOS_LEGACY_OCU_BINARY is required when IMCODES_REQUIRE_MACOS_LEGACY_OCU=1');
+  }
   const localUiExecutable = input.localUiExecutable
     ?? process.env.AIDESK_LOCAL_UI_EXECUTABLE?.trim();
   if (localUiExecutable) {

@@ -59,6 +59,7 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
     })),
     { serverId: 'srv-offline', nodeId: CONTROLLED_NODE_ID_MAX, refName: '', displayName: 'Offline Node', os: 'windows', online: false, execEnabled: true },
   ];
+  const refetch = vi.fn(async () => machines);
   return {
     ...orig,
     useMachines: (query = '') => ({
@@ -68,7 +69,7 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
       loading: false,
       error: null,
       stale: false,
-      refetch: vi.fn(),
+      refetch,
     }),
   };
 });
@@ -502,17 +503,24 @@ describe('SessionControls quick input integration', () => {
     input.textContent = '^';
     fireEvent.input(input);
 
+    const pinnedAgent = container.querySelector('[data-testid="controls-machine-pinned-agent_node"]');
+    expect(pinnedAgent?.getAttribute('aria-selected')).toBe('true');
+
     const target = container.querySelector<HTMLElement>('[data-machine-node-id="1000000107"]')!;
     const scrollIntoView = vi.fn();
     target.scrollIntoView = scrollIntoView;
-    for (let index = 0; index < 8; index += 1) fireEvent.keyDown(input, { key: 'ArrowDown' });
+    // Index 0 is the pinned agent_node row, so 9 ArrowDown steps reach index 9 (1000000107).
+    for (let index = 0; index < 9; index += 1) fireEvent.keyDown(input, { key: 'ArrowDown' });
 
     await waitFor(() => expect(target.getAttribute('aria-selected')).toBe('true'));
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
 
     fireEvent.keyDown(input, { key: 'Home' });
+    expect(pinnedAgent?.getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(input, { key: 'ArrowUp' });
     expect(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MAX}"]`)?.getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(pinnedAgent?.getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(input, { key: 'ArrowDown' });
     expect(container.querySelector(`[data-machine-node-id="${CONTROLLED_NODE_ID_MIN}"]`)?.getAttribute('aria-selected')).toBe('true');
   });

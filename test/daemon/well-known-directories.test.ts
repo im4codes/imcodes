@@ -26,13 +26,13 @@ describe('Windows known folders', () => {
   it('follows a Downloads folder the user relocated off the system drive', async () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DOWNLOADS, {
       platform: 'win32',
-      homedir: () => 'C:\\Users\\k',
-      env: { USERPROFILE: 'C:\\Users\\k' },
+      homedir: () => 'C:\\Users\\dev',
+      env: { USERPROFILE: 'C:\\Users\\dev' },
       // Explorer records the redirect; the English join would miss it entirely.
       readWindowsShellFolder: async (valueName) => (
         valueName === '{374DE290-123F-4565-9164-39C4925E467B}' ? 'D:\\Downloads' : null
       ),
-      directoryExists: exists('D:\\Downloads', 'C:\\Users\\k'),
+      directoryExists: exists('D:\\Downloads', 'C:\\Users\\dev'),
     });
     expect(resolved).toBe('D:\\Downloads');
   });
@@ -42,7 +42,7 @@ describe('Windows known folders', () => {
     const seen: string[] = [];
     await wellKnownDirectoryCandidates(WELL_KNOWN_DIRECTORY.DOCUMENTS, {
       platform: 'win32',
-      homedir: () => 'C:\\Users\\k',
+      homedir: () => 'C:\\Users\\dev',
       env: {},
       readWindowsShellFolder: async (valueName) => { seen.push(valueName); return null; },
     });
@@ -57,10 +57,10 @@ describe('Windows known folders', () => {
     // is skipped and the fallback would answer instead.
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'win32',
-      homedir: () => 'C:\\Users\\k',
-      env: { USERPROFILE: 'C:\\Users\\k' },
+      homedir: () => 'C:\\Users\\dev',
+      env: { USERPROFILE: 'C:\\Users\\dev' },
       readWindowsShellFolder: async () => '%USERPROFILE%\\OneDrive\\Desktop',
-      directoryExists: exists('C:\\Users\\dev\\OneDrive\\Desktop', 'C:\\Users\\k'),
+      directoryExists: exists('C:\\Users\\dev\\OneDrive\\Desktop', 'C:\\Users\\dev'),
     });
     expect(resolved).toBe('C:\\Users\\dev\\OneDrive\\Desktop');
   });
@@ -129,7 +129,7 @@ describe('Windows known folders', () => {
   });
 
   it('expands case-insensitively, as the Windows environment is', () => {
-    expect(expandWindowsEnvironmentPath('%userprofile%\\Desktop', { USERPROFILE: 'C:\\Users\\k' }))
+    expect(expandWindowsEnvironmentPath('%userprofile%\\Desktop', { USERPROFILE: 'C:\\Users\\dev' }))
       .toBe('C:\\Users\\dev\\Desktop');
   });
 });
@@ -250,8 +250,8 @@ describe('running as a Windows service', () => {
     let hiveAsked = '';
     await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'win32',
-      homedir: () => 'C:\\Users\\k',
-      env: { USERPROFILE: 'C:\\Users\\k' },
+      homedir: () => 'C:\\Users\\dev',
+      env: { USERPROFILE: 'C:\\Users\\dev' },
       listWindowsRegistrySubkeys: async () => { throw new Error('must not probe HKU'); },
       readWindowsShellFolder: async (_v: string, hiveRoot: string) => {
         hiveAsked = hiveRoot; return 'C:\\Users\\dev\\Desktop';
@@ -266,14 +266,14 @@ describe('Linux XDG user dirs', () => {
   it('uses the localized directory name from user-dirs.dirs', async () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DOWNLOADS, {
       platform: 'linux',
-      homedir: () => '/home/k',
+      homedir: () => '/home/dev',
       env: {},
       // A French desktop: the English join finds nothing at all.
       readFile: async (filePath) => {
         expect(filePath).toBe('/home/dev/.config/user-dirs.dirs');
         return 'XDG_DOWNLOAD_DIR="$HOME/Téléchargements"\n';
       },
-      directoryExists: exists('/home/dev/Téléchargements', '/home/k'),
+      directoryExists: exists('/home/dev/Téléchargements', '/home/dev'),
     });
     expect(resolved).toBe('/home/dev/Téléchargements');
   });
@@ -282,7 +282,7 @@ describe('Linux XDG user dirs', () => {
     const seen: string[] = [];
     await wellKnownDirectoryCandidates(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'linux',
-      homedir: () => '/home/k',
+      homedir: () => '/home/dev',
       env: { XDG_CONFIG_HOME: '/custom/cfg' },
       readFile: async (filePath) => { seen.push(filePath); throw new Error('missing'); },
     });
@@ -292,10 +292,10 @@ describe('Linux XDG user dirs', () => {
   it('lets an explicit environment override beat the config file', async () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'linux',
-      homedir: () => '/home/k',
+      homedir: () => '/home/dev',
       env: { XDG_DESKTOP_DIR: '/mnt/desk' },
       readFile: async () => 'XDG_DESKTOP_DIR="$HOME/Desktop"\n',
-      directoryExists: exists('/mnt/desk', '/home/dev/Desktop', '/home/k'),
+      directoryExists: exists('/mnt/desk', '/home/dev/Desktop', '/home/dev'),
     });
     expect(resolved).toBe('/mnt/desk');
   });
@@ -360,11 +360,11 @@ describe('Linux XDG user dirs', () => {
       'XDG_DESKTOP_DIR="$HOME/First"',
       'XDG_DESKTOP_DIR="$HOME/Second"',
     ].join('\n');
-    expect(parseXdgUserDirs(contents, 'XDG_DESKTOP_DIR', '/home/k')).toBe('/home/dev/Second');
+    expect(parseXdgUserDirs(contents, 'XDG_DESKTOP_DIR', '/home/dev')).toBe('/home/dev/Second');
   });
 
   it('accepts an absolute path that does not mention $HOME', () => {
-    expect(parseXdgUserDirs('XDG_DOWNLOAD_DIR="/data/dl"\n', 'XDG_DOWNLOAD_DIR', '/home/k'))
+    expect(parseXdgUserDirs('XDG_DOWNLOAD_DIR="/data/dl"\n', 'XDG_DOWNLOAD_DIR', '/home/dev'))
       .toBe('/data/dl');
   });
 });
@@ -374,9 +374,9 @@ describe('macOS', () => {
     let consulted = false;
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DOCUMENTS, {
       platform: 'darwin',
-      homedir: () => '/Users/k',
+      homedir: () => '/Users/dev',
       env: {},
-      resolveMacosConsoleUser: async () => ({ home: '/Users/k' }),
+      resolveMacosConsoleUser: async () => ({ home: '/Users/dev' }),
       readFile: async () => { consulted = true; return ''; },
       directoryExists: exists('/Users/dev/Documents'),
     });
@@ -389,11 +389,11 @@ describe('macOS', () => {
     expect(isMacosServiceProfile('/var/root')).toBe(true);
     expect(isMacosServiceProfile('/private/var/root/')).toBe(true);
     expect(isMacosServiceProfile('/Users/root')).toBe(false);
-    expect(isMacosServiceProfile('/Users/k')).toBe(false);
+    expect(isMacosServiceProfile('/Users/dev')).toBe(false);
   });
 
   it.each([
-    [WELL_KNOWN_DIRECTORY.HOME, '/Users/k'],
+    [WELL_KNOWN_DIRECTORY.HOME, '/Users/dev'],
     [WELL_KNOWN_DIRECTORY.DESKTOP, '/Users/dev/Desktop'],
     [WELL_KNOWN_DIRECTORY.DOWNLOADS, '/Users/dev/Downloads'],
     [WELL_KNOWN_DIRECTORY.DOCUMENTS, '/Users/dev/Documents'],
@@ -402,7 +402,7 @@ describe('macOS', () => {
       platform: 'darwin',
       homedir: () => '/var/root',
       env: { HOME: '/var/root' },
-      resolveMacosConsoleUser: async () => ({ home: '/Users/k' }),
+      resolveMacosConsoleUser: async () => ({ home: '/Users/dev' }),
       directoryExists: exists(
         '/Users/dev/Desktop',
         '/Users/dev/Downloads',
@@ -424,7 +424,7 @@ describe('macOS', () => {
   it('keeps an ordinary user usable if console discovery is temporarily unavailable', async () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'darwin',
-      homedir: () => '/Users/k',
+      homedir: () => '/Users/dev',
       resolveMacosConsoleUser: async () => { throw new Error('stat unavailable'); },
       directoryExists: exists('/Users/dev/Desktop'),
     });
@@ -451,7 +451,7 @@ describe('degradation', () => {
   it('falls back to the English join when the registry has nothing', async () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'win32',
-      homedir: () => 'C:\\Users\\k',
+      homedir: () => 'C:\\Users\\dev',
       env: {},
       readWindowsShellFolder: async () => null,
       directoryExists: exists('C:\\Users\\dev\\Desktop'),
@@ -462,32 +462,32 @@ describe('degradation', () => {
   it('lands in the home directory when no candidate exists', async () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DOWNLOADS, {
       platform: 'linux',
-      homedir: () => '/home/k',
+      homedir: () => '/home/dev',
       env: {},
       readFile: async () => { throw new Error('missing'); },
       directoryExists: async () => false,
     });
-    expect(resolved).toBe('/home/k');
+    expect(resolved).toBe('/home/dev');
   });
 
   it('never rejects when the lookup itself throws', async () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'win32',
-      homedir: () => 'C:\\Users\\k',
+      homedir: () => 'C:\\Users\\dev',
       env: {},
       readWindowsShellFolder: async () => { throw new Error('reg.exe missing'); },
       directoryExists: async () => false,
     });
-    expect(resolved).toBe('C:\\Users\\k');
+    expect(resolved).toBe('C:\\Users\\dev');
   });
 
   it('resolves home without touching the filesystem at all', async () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.HOME, {
       platform: 'linux',
-      homedir: () => '/home/k',
+      homedir: () => '/home/dev',
       directoryExists: async () => { throw new Error('must not be consulted'); },
     });
-    expect(resolved).toBe('/home/k');
+    expect(resolved).toBe('/home/dev');
   });
 });
 
@@ -510,7 +510,7 @@ describe('caching', () => {
     let lookups = 0;
     const deps = {
       platform: 'linux' as const,
-      homedir: () => '/home/k',
+      homedir: () => '/home/dev',
       env: {},
       readFile: async () => { lookups += 1; return 'XDG_DESKTOP_DIR="$HOME/Desktop"\n'; },
       directoryExists: exists('/home/dev/Desktop'),

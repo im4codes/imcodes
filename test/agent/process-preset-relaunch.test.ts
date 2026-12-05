@@ -1,0 +1,493 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tmuxMocks = vi.hoisted(() => ({
+  newSession: vi.fn(async () => {}),
+  killSession: vi.fn(async () => {}),
+  sessionExists: vi.fn(async () => false),
+  isPaneAlive: vi.fn(async () => true),
+  respawnPane: vi.fn(async () => {}),
+  listSessions: vi.fn(async () => []),
+  sendKeys: vi.fn(async () => {}),
+  sendKey: vi.fn(async () => {}),
+  capturePane: vi.fn(async () => []),
+  showBuffer: vi.fn(async () => ''),
+  getPaneId: vi.fn(async () => '%1'),
+  getPaneCwd: vi.fn(async () => '/tmp'),
+  getPaneStartCommand: vi.fn(async () => 'bash'),
+  cleanupOrphanFifos: vi.fn(async () => {}),
+}));
+
+const storeMocks = vi.hoisted(() => {
+  const records = new Map<string, any>();
+  return {
+    records,
+    getSession: vi.fn((name: string) => records.get(name) ?? null),
+    upsertSession: vi.fn((rec: any) => { records.set(rec.name, rec); }),
+    removeSession: vi.fn((name: string) => { records.delete(name); }),
+    listSessions: vi.fn(() => [...records.values()]),
+    updateSessionState: vi.fn(),
+  };
+});
+
+vi.mock('../../src/agent/tmux.js', () => ({
+  BACKEND: 'tmux',
+  ...tmuxMocks,
+}));
+
+vi.mock('../../src/store/session-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/store/session-store.js')>();
+  return {
+    ...actual,
+    getSession: storeMocks.getSession,
+    upsertSession: storeMocks.upsertSession,
+    removeSession: storeMocks.removeSession,
+    listSessions: storeMocks.listSessions,
+    updateSessionState: storeMocks.updateSessionState,
+  };
+});
+
+vi.mock('../../src/daemon/session-identity-resolver.js', () => ({
+  resolveEffectiveIdentityPrompt: vi.fn(async () => undefined),
+}));
+
+vi.mock('../../src/daemon/terminal-streamer.js', () => ({
+  terminalStreamer: {
+    rebindSession: vi.fn(async () => {}),
+    stopSession: vi.fn(),
+  },
+}));
+
+vi.mock('../../src/daemon/session-resource-service.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/session-resource-service.js')>();
+  return {
+    ...actual,
+    registerTmuxSessionResource: vi.fn(async (record: any) => {
+      storeMocks.upsertSession(record);
+    }),
+    releaseSessionResources: vi.fn(async () => ({ released: 0, failed: 0 })),
+    releaseSessionChildResources: vi.fn(async () => ({ released: 0, failed: 0 })),
+  };
+});
+
+vi.mock('../../src/daemon/jsonl-watcher.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/jsonl-watcher.js')>();
+  return {
+    ...actual,
+    reserveSessionFile: vi.fn(),
+    startWatching: vi.fn().mockResolvedValue(undefined),
+    startWatchingFile: vi.fn().mockResolvedValue(undefined),
+    stopWatching: vi.fn(),
+    isWatching: vi.fn(() => false),
+    findJsonlPathBySessionId: () => undefined,
+    ensureClaudeSessionFile: vi.fn().mockResolvedValue(undefined),
+    preClaimFile: vi.fn(),
+  };
+});
+
+vi.mock('../../src/daemon/codex-watcher.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/codex-watcher.js')>();
+  return {
+    ...actual,
+    startWatching: vi.fn().mockResolvedValue(undefined),
+    startWatchingSpecificFile: vi.fn().mockResolvedValue(undefined),
+    stopWatching: vi.fn(),
+    isWatching: vi.fn(() => false),
+    findRolloutPathByUuid: vi.fn().mockResolvedValue(null),
+    ensureSessionFile: vi.fn().mockResolvedValue(undefined),
+    isFileClaimedByOther: vi.fn(() => false),
+    startWatchingById: vi.fn().mockResolvedValue(undefined),
+  };
+});
+
+vi.mock('../../src/daemon/opencode-watcher.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/opencode-watcher.js')>();
+  return {
+    ...actual,
+    startWatching: vi.fn().mockResolvedValue(undefined),
+    stopWatching: vi.fn(),
+    isWatching: vi.fn(() => false),
+  };
+});
+
+const codexSdkMockState = vi.hoisted(() => ({
+  createdConfigs: [] as Array<Record<string, unknown>>,
+}));
+
+vi.mock('../../src/agent/provider-registry.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/provider-registry.js')>();
+  const fakeCodexProvider = {
+    id: 'codex-sdk',
+    connectionMode: 'persistent',
+    capabilities: { streaming: true, reasoning: true },
+    connect: vi.fn(async () => {}),
+    disconnect: vi.fn(async () => {}),
+    createSession: vi.fn(async (cfg: Record<string, unknown>) => {
+      codexSdkMockState.createdConfigs.push(cfg);
+      return cfg.sessionKey;
+    }),
+    endSession: vi.fn(async () => {}),
+    send: vi.fn(async () => {}),
+    onDelta: vi.fn(() => () => {}),
+    onComplete: vi.fn(() => () => {}),
+    onError: vi.fn(() => () => {}),
+    onStatus: vi.fn(() => () => {}),
+    onSessionInfo: vi.fn(() => () => {}),
+  };
+  return {
+    ...actual,
+    ensureProviderConnected: vi.fn(async (id: string) => {
+      if (id === 'codex-sdk') return fakeCodexProvider as never;
+      return actual.ensureProviderConnected(id as never);
+    }),
+    getProvider: vi.fn((id: string) => (id === 'codex-sdk' ? (fakeCodexProvider as never) : actual.getProvider(id))),
+  };
+});
+
+import { DEFAULT_CODEX_SESSION_MODEL } from '../../src/shared/models/options.js';
+
+import { launchSession, relaunchSessionWithSettings } from '../../src/agent/session-manager.js';
+import { CodexUnsupportedPresetProtocolError, getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
+import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
+import { stopWatching as stopJsonlWatching } from '../../src/daemon/jsonl-watcher.js';
+import { stopWatching as stopOpenCodeWatching } from '../../src/daemon/opencode-watcher.js';
+import { trackProcessLaunchWork } from '../helpers/process-launch-work.js';
+import { drainSessionTestPersistence } from '../helpers/session-test-persistence.js';
+
+describe('process-mode claude-code & codex preset/model relaunch', () => {
+  let stateDir: string;
+  let launches: ReturnType<typeof trackProcessLaunchWork>;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    codexSdkMockState.createdConfigs.length = 0;
+    storeMocks.records.clear();
+    tmuxMocks.sessionExists.mockResolvedValue(false);
+    launches = trackProcessLaunchWork({ skipPromptPolling: true });
+    stateDir = mkdtempSync(join(tmpdir(), 'imcodes-proc-preset-'));
+    vi.stubEnv('IMCODES_HOME', stateDir);
+    invalidateCache();
+    await savePresets([
+      {
+        name: 'PresetA',
+        env: {
+          ANTHROPIC_BASE_URL: 'https://preset-a.example/anthropic',
+          ANTHROPIC_API_KEY: 'sk-preset-a',
+          ANTHROPIC_MODEL: 'm1',
+        },
+        defaultModel: 'm1',
+        availableModels: [{ id: 'm1' }, { id: 'm2' }],
+        contextWindow: 300_000,
+      },
+    ]);
+  });
+
+  afterEach(async () => {
+    await launches.drain();
+    const sessionNames = new Set<string>([
+      'deck_proc_cc_brain',
+      'deck_proc_codex_brain',
+      ...storeMocks.records.keys(),
+    ]);
+    for (const name of sessionNames) {
+      stopJsonlWatching(name);
+      stopCodexWatching(name);
+      stopOpenCodeWatching(name);
+    }
+    await drainSessionTestPersistence();
+    launches.restore();
+    invalidateCache();
+    vi.unstubAllEnvs();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  it('claude-code process applies preset default m1, updates launch args/env/watcher cache for m2, and clears preset env/cache while keeping ccSessionId', async () => {
+    const name = 'deck_proc_cc_brain';
+    await launchSession({
+      name,
+      projectName: 'proccc',
+      role: 'brain',
+      agentType: 'claude-code',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetA',
+      ccSessionId: 'cc-proc-111',
+    });
+
+    expect(tmuxMocks.newSession).toHaveBeenCalledTimes(1);
+    const [launchName1, launchCmd1, launchOpts1] = tmuxMocks.newSession.mock.calls[0] as any[];
+    expect(launchName1).toBe(name);
+    expect(launchCmd1).toContain("--model 'm1'");
+    expect(launchOpts1.env).toMatchObject({
+      ANTHROPIC_BASE_URL: 'https://preset-a.example/anthropic',
+      ANTHROPIC_MODEL: 'm1',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'm1',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'm1',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'm1',
+      IMCODES_CONTEXT_WINDOW: '300000',
+    });
+    expect(getSessionContextWindow('cc-proc-111')).toBe(300_000);
+
+    // Same-SDK preset + model selection m2
+    const rec1 = storeMocks.records.get(name);
+    await relaunchSessionWithSettings(rec1, {
+      agentType: 'claude-code',
+      ccPreset: 'PresetA',
+      requestedModel: 'm2',
+    });
+
+    expect(tmuxMocks.newSession).toHaveBeenCalledTimes(2);
+    const [, launchCmd2, launchOpts2] = tmuxMocks.newSession.mock.calls[1] as any[];
+    expect(launchCmd2).toContain("--model 'm2'");
+    expect(launchOpts2.env).toMatchObject({
+      ANTHROPIC_MODEL: 'm2',
+      ANTHROPIC_SMALL_FAST_MODEL: 'm2',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'm2',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'm2',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'm2',
+      IMCODES_CONTEXT_WINDOW: '300000',
+    });
+    expect(storeMocks.records.get(name)).toMatchObject({
+      ccSessionId: 'cc-proc-111',
+      ccPreset: 'PresetA',
+      requestedModel: 'm2',
+    });
+    expect(getSessionContextWindow('cc-proc-111')).toBe(300_000);
+
+    // Clear preset back to Default (ccPreset: null, requestedModel: null)
+    const rec2 = storeMocks.records.get(name);
+    await relaunchSessionWithSettings(rec2, {
+      agentType: 'claude-code',
+      ccPreset: null,
+      requestedModel: null,
+    });
+
+    expect(tmuxMocks.newSession).toHaveBeenCalledTimes(3);
+    const [, launchCmd3, launchOpts3] = tmuxMocks.newSession.mock.calls[2] as any[];
+    expect(launchCmd3).not.toContain('--model');
+    expect(launchOpts3.env).not.toHaveProperty('ANTHROPIC_MODEL');
+    expect(launchOpts3.env).not.toHaveProperty('ANTHROPIC_BASE_URL');
+    expect(launchOpts3.env).not.toHaveProperty('IMCODES_CONTEXT_WINDOW');
+    expect(storeMocks.records.get(name).ccSessionId).toBe('cc-proc-111');
+    expect(storeMocks.records.get(name).ccPreset).toBeUndefined();
+    expect(storeMocks.records.get(name).requestedModel).toBeUndefined();
+    expect(getSessionContextWindow('cc-proc-111')).toBeUndefined();
+  });
+
+  it('codex process passes codexModel -m for m1 default, m2 selection, and drops -m/env/models when clearing preset', async () => {
+    const name = 'deck_proc_codex_brain';
+    await launchSession({
+      name,
+      projectName: 'proccodex',
+      role: 'brain',
+      agentType: 'codex',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetA',
+      codexSessionId: 'codex-proc-111',
+    });
+
+    const [, cmd1, opts1] = tmuxMocks.newSession.mock.calls[0] as any[];
+    expect(cmd1).toContain("-m 'm1'");
+    expect(opts1.env.OPENAI_MODEL).toBe('m1');
+    expect(storeMocks.records.get(name).codexAvailableModels).toEqual(['m1', 'm2']);
+
+    await relaunchSessionWithSettings(storeMocks.records.get(name), {
+      agentType: 'codex',
+      ccPreset: 'PresetA',
+      requestedModel: 'm2',
+    });
+
+    const [, cmd2, opts2] = tmuxMocks.newSession.mock.calls[1] as any[];
+    expect(cmd2).toContain("-m 'm2'");
+    expect(opts2.env.OPENAI_MODEL).toBe('m2');
+    expect(storeMocks.records.get(name).requestedModel).toBe('m2');
+
+    await relaunchSessionWithSettings(storeMocks.records.get(name), {
+      agentType: 'codex',
+      ccPreset: null,
+      requestedModel: null,
+    });
+
+    const [, cmd3, opts3] = tmuxMocks.newSession.mock.calls[2] as any[];
+    expect(cmd3).not.toContain(' -m ');
+    expect(opts3.env).not.toHaveProperty('OPENAI_MODEL');
+    expect(opts3.env).not.toHaveProperty('OPENAI_BASE_URL');
+    expect(storeMocks.records.get(name).ccPreset).toBeUndefined();
+    const clearedCodexModels = storeMocks.records.get(name).codexAvailableModels;
+    if (clearedCodexModels) {
+      expect(clearedCodexModels).not.toContain('m1');
+      expect(clearedCodexModels).not.toContain('m2');
+    }
+  });
+
+  it('rejects a Chat preset before stopping a running source session across codex-sdk and codex switches while allowing Responses/legacy switches', async () => {
+    await savePresets([
+      {
+        name: 'PresetA',
+        env: {
+          ANTHROPIC_BASE_URL: 'https://preset-a.example/anthropic',
+          ANTHROPIC_API_KEY: 'sk-preset-a',
+          ANTHROPIC_MODEL: 'm1',
+        },
+        defaultModel: 'm1',
+        availableModels: [{ id: 'm1' }],
+      },
+      {
+        name: 'ChatBlocked',
+        authType: 'openai',
+        wireApi: 'chat',
+        env: {
+          OPENAI_BASE_URL: 'https://chat.example.com/v1',
+          OPENAI_API_KEY: 'sk-chat',
+          OPENAI_MODEL: 'deepseek-chat',
+        },
+      },
+      {
+        name: 'RespAllowed',
+        authType: 'openai',
+        wireApi: 'responses',
+        env: {
+          OPENAI_BASE_URL: 'https://resp.example.com/v1',
+          OPENAI_API_KEY: 'sk-resp',
+          OPENAI_MODEL: 'gpt-5.4',
+        },
+      },
+      {
+        name: 'LegacyOpenAI',
+        authType: 'openai',
+        env: {
+          OPENAI_BASE_URL: 'https://legacy.example.com/v1',
+          OPENAI_API_KEY: 'sk-legacy',
+          OPENAI_MODEL: 'gpt-5.3',
+        },
+      },
+    ]);
+
+    const name = 'deck_proc_cc_brain';
+    await launchSession({
+      name,
+      projectName: 'proccc',
+      role: 'brain',
+      agentType: 'claude-code',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'PresetA',
+      ccSessionId: 'cc-proc-live',
+    });
+
+    const sourceBefore = storeMocks.records.get(name);
+    expect(tmuxMocks.killSession).not.toHaveBeenCalled();
+
+    // Reject explicit wireApi=chat when switching active claude-code session to codex-sdk BEFORE teardown
+    await expect(
+      relaunchSessionWithSettings(sourceBefore, {
+        agentType: 'codex-sdk',
+        ccPreset: 'ChatBlocked',
+      }),
+    ).rejects.toMatchObject({
+      name: 'CodexUnsupportedPresetProtocolError',
+      code: CodexUnsupportedPresetProtocolError ? 'CODEX_UNSUPPORTED_PRESET_PROTOCOL' : 'CODEX_UNSUPPORTED_PRESET_PROTOCOL',
+    });
+    expect(tmuxMocks.killSession).not.toHaveBeenCalled();
+    expect(storeMocks.records.get(name)).toMatchObject({
+      agentType: 'claude-code',
+      ccPreset: 'PresetA',
+      ccSessionId: 'cc-proc-live',
+    });
+
+    // Reject explicit wireApi=chat when switching active session to codex CLI BEFORE teardown
+    await expect(
+      relaunchSessionWithSettings(storeMocks.records.get(name), {
+        agentType: 'codex',
+        ccPreset: 'ChatBlocked',
+      }),
+    ).rejects.toBeInstanceOf(CodexUnsupportedPresetProtocolError);
+    expect(tmuxMocks.killSession).not.toHaveBeenCalled();
+    expect(storeMocks.records.get(name)).toMatchObject({
+      agentType: 'claude-code',
+      ccPreset: 'PresetA',
+      ccSessionId: 'cc-proc-live',
+    });
+
+    // Compatible OpenAI Responses and legacy OpenAI presets switch cleanly
+    await relaunchSessionWithSettings(storeMocks.records.get(name), {
+      agentType: 'codex',
+      ccPreset: 'RespAllowed',
+      fresh: true,
+    });
+    expect(tmuxMocks.killSession).toHaveBeenCalledTimes(1);
+    expect(storeMocks.records.get(name)).toMatchObject({
+      agentType: 'codex',
+      ccPreset: 'RespAllowed',
+    });
+
+    await relaunchSessionWithSettings(storeMocks.records.get(name), {
+      agentType: 'codex',
+      ccPreset: 'LegacyOpenAI',
+    });
+    expect(tmuxMocks.killSession).toHaveBeenCalledTimes(2);
+    expect(storeMocks.records.get(name)).toMatchObject({
+      agentType: 'codex',
+      ccPreset: 'LegacyOpenAI',
+    });
+  });
+
+  it('sanitizes Claude-family model IDs identically across direct launchSession and relaunchSessionWithSettings for legacy Codex SDK presets', async () => {
+    await savePresets([
+      {
+        name: 'LegacyNoModels',
+        authType: 'openai',
+        env: {
+          OPENAI_BASE_URL: 'https://legacy-nomodel.example/v1',
+          OPENAI_API_KEY: 'sk-legacy-nomodel',
+        },
+      },
+    ]);
+
+    const directName = 'deck_sdk_direct_brain';
+    await launchSession({
+      name: directName,
+      projectName: 'sdkdirect',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      projectDir: stateDir,
+      fresh: true,
+      ccPreset: 'LegacyNoModels',
+      requestedModel: 'claude-sonnet-4-6',
+    });
+
+    const sourceName = 'deck_sdk_switch_brain';
+    await launchSession({
+      name: sourceName,
+      projectName: 'sdkswitch',
+      role: 'brain',
+      agentType: 'claude-code',
+      projectDir: stateDir,
+      fresh: true,
+      ccSessionId: 'cc-switch-src',
+    });
+
+    await relaunchSessionWithSettings(storeMocks.records.get(sourceName), {
+      agentType: 'codex-sdk',
+      ccPreset: 'LegacyNoModels',
+      requestedModel: 'claude-sonnet-4-6',
+      fresh: true,
+    });
+
+    expect(codexSdkMockState.createdConfigs).toHaveLength(2);
+    const [directCfg, relaunchCfg] = codexSdkMockState.createdConfigs as Array<{
+      agentId?: string;
+      env?: Record<string, string>;
+      systemPrompt?: string;
+    }>;
+    expect(directCfg.agentId).toBe(DEFAULT_CODEX_SESSION_MODEL);
+    expect(relaunchCfg.agentId).toBe(DEFAULT_CODEX_SESSION_MODEL);
+    expect(directCfg.env?.OPENAI_MODEL).toBe(DEFAULT_CODEX_SESSION_MODEL);
+    expect(relaunchCfg.env?.OPENAI_MODEL).toBe(DEFAULT_CODEX_SESSION_MODEL);
+    expect(relaunchCfg.systemPrompt).not.toContain('claude-sonnet-4-6');
+    expect(relaunchCfg.systemPrompt).toContain(DEFAULT_CODEX_SESSION_MODEL);
+  });
+});

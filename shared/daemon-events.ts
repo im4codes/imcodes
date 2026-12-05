@@ -30,6 +30,10 @@ export const DAEMON_MSG = {
    * shared/controlled-node-host-link.ts.
    */
   CONTROLLED_NODE_LOCAL_DAEMONS: 'controlled_node.local_daemons',
+  /** FULL daemon → server: immediately delete this tree's active in-memory turn grant when the tree goes idle. */
+  TURN_AUTHORITY_REVOKE: 'turn_authority.revoke',
+  /** FULL daemon → server: report live host CLI-control lease status (`active` / `stale` / `unconfirmed` / `disabled`). */
+  CLI_CONTROL_STATUS: 'cli_control.status',
 } as const;
 
 export type DaemonMessageType = (typeof DAEMON_MSG)[keyof typeof DAEMON_MSG];

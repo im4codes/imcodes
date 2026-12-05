@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import {
   buildMacosRemoteDesktopRelease,
@@ -211,6 +211,57 @@ describe('macOS remote-desktop release driver', () => {
     }
   });
 
+  it('retries transient TSA timestamp failures in signComponent and succeeds on retry', async () => {
+    const plan = await buildMacosRemoteDesktopBuildPlan({
+      arch: 'arm64', teamId: TEAM_ID, signingIdentity: SIGNING_IDENTITY, workerVersion: WORKER_VERSION,
+    });
+    const component = plan.components[0];
+    let calls = 0;
+    const sleeps: number[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      signComponent(component, '/release/component', {
+        retryDelaysSeconds: [2, 5],
+        sleep: (seconds: number) => { sleeps.push(seconds); },
+        run: () => {
+          calls += 1;
+          if (calls === 1) {
+            const err = new Error('codesign failed') as Error & { stderr?: string };
+            err.stderr = '/release/component: A timestamp was expected but was not found.\n';
+            throw err;
+          }
+        },
+      });
+      expect(calls).toBe(2);
+      expect(sleeps).toEqual([2]);
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('fails immediately in signComponent on permanent codesign errors without retrying', async () => {
+    const plan = await buildMacosRemoteDesktopBuildPlan({
+      arch: 'arm64', teamId: TEAM_ID, signingIdentity: SIGNING_IDENTITY, workerVersion: WORKER_VERSION,
+    });
+    const component = plan.components[0];
+    let calls = 0;
+    const sleeps: number[] = [];
+    expect(() =>
+      signComponent(component, '/release/component', {
+        retryDelaysSeconds: [0, 0],
+        sleep: (seconds: number) => { sleeps.push(seconds); },
+        run: () => {
+          calls += 1;
+          const err = new Error('codesign failed') as Error & { stderr?: string };
+          err.stderr = 'errSecInternalComponent\n';
+          throw err;
+        },
+      }),
+    ).toThrow(/codesign failed/);
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+
   it('emits a manifest the shared strict validator accepts', async () => {
     const { result, artifactRoot } = await runDriver();
     const written = JSON.parse(
@@ -309,5 +360,38 @@ describe('macOS remote-desktop release driver', () => {
       '/release/imcodes-remote-desktop-worker',
       '/release/imcodes-remote-desktop-disclosure',
     ]);
+  });
+
+  it('forwards --host-toolchain-root through compileComponents when provided', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-macos-rd-host-tc-'));
+    roots.push(root);
+    const work = join(root, 'work');
+    const release = join(root, 'release');
+    await mkdir(work, { recursive: true });
+    await mkdir(release, { recursive: true });
+    await writeFile(join(work, 'imcodes-remote-desktop-worker'), 'worker', { mode: 0o755 });
+
+    const seenCalls: Array<{ file: string; args: string[] }> = [];
+    compileComponents(
+      {
+        sdkRoot: root,
+        artifactRoot: release,
+        arch: 'arm64',
+        hostToolchainRoot: '/opt/chromium-llvm-host',
+        jobs: 3,
+        fileNames: ['imcodes-remote-desktop-worker'],
+      },
+      {
+        run: (file: string, args: string[]) => {
+          seenCalls.push({ file, args });
+          return '';
+        },
+        workDirectory: work,
+      },
+    );
+
+    expect(seenCalls).toHaveLength(1);
+    expect(seenCalls[0].args).toContain('--host-toolchain-root');
+    expect(seenCalls[0].args).toContain('/opt/chromium-llvm-host');
   });
 });

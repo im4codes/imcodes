@@ -812,13 +812,20 @@ enum class FocusTargetKind {
 
 bool IdentityMatchesTerminal(std::string_view class_name,
                              std::string_view instance_name) noexcept {
+  // These WM_CLASS identifiers use Ctrl+Shift+C/V. Match the whole
+  // identifier so similarly named GUI windows keep the regular shortcuts.
+  for (std::string_view name : {"zutty", "sakura", "roxterm", "guake"}) {
+    if (class_name == name || instance_name == name) return true;
+  }
+
   auto contains = [](std::string_view haystack, std::string_view needle) {
     return haystack.find(needle) != std::string_view::npos;
   };
   static constexpr std::string_view kTerminals[] = {
       "xterm", "terminal", "konsole", "gnome-terminal", "xfce4-terminal",
-      "alacritty", "kitty", "wezterm", "foot", "urxvt", "rxvt", "tilix",
-      "terminator", "ptyxis", "kgx", "ghostty"};
+      "mate-terminal", "lxterminal", "qterminal", "alacritty", "kitty",
+      "wezterm", "foot", "urxvt", "rxvt", "tilix", "terminator", "ptyxis",
+      "kgx", "ghostty"};
   for (std::string_view name : kTerminals) {
     if (contains(class_name, name) || contains(instance_name, name)) {
       return true;
@@ -910,9 +917,46 @@ FocusTargetKind ClassifyFocusedWindow(Display* display) noexcept {
 bool InjectShortcut(Display* display, bool terminal, KeySym key) noexcept {
   if (display == nullptr) return false;
   const KeyCode control = XKeysymToKeycode(display, XK_Control_L);
+  const KeyCode control_r = XKeysymToKeycode(display, XK_Control_R);
   const KeyCode shift = terminal ? XKeysymToKeycode(display, XK_Shift_L) : 0;
+  const KeyCode shift_l = XKeysymToKeycode(display, XK_Shift_L);
+  const KeyCode shift_r = XKeysymToKeycode(display, XK_Shift_R);
   const KeyCode target = XKeysymToKeycode(display, key);
   if (control == 0 || target == 0 || (terminal && shift == 0)) return false;
+
+  char keymap[32] = {};
+  XQueryKeymap(display, keymap);
+  auto is_down = [&](KeyCode kc) noexcept {
+    return kc != 0 && (keymap[kc / 8] & (1 << (kc % 8))) != 0;
+  };
+
+  const bool control_already_held = is_down(control) || is_down(control_r);
+  const bool shift_already_held = is_down(shift_l) || is_down(shift_r);
+
+  // Temporarily lift conflicting modifiers (e.g. Super/Alt, or Shift when
+  // targeting a non-terminal) and restore them afterwards so we neither emit
+  // broken combos nor leave externally held modifiers (like Control from Mac
+  // Cmd) out of sync with X11InputAdapter::held_keys_.
+  std::vector<KeyCode> restorable;
+  auto maybe_temporarily_release = [&](KeySym sym) {
+    const KeyCode kc = XKeysymToKeycode(display, sym);
+    if (kc == 0 || !is_down(kc)) return;
+    if (kc == control || kc == control_r) return;
+    if (terminal && (kc == shift_l || kc == shift_r)) return;
+    if (std::find(restorable.begin(), restorable.end(), kc) != restorable.end()) {
+      return;
+    }
+    if (XTestFakeKeyEvent(display, kc, False, CurrentTime) != 0) {
+      restorable.push_back(kc);
+    }
+  };
+  for (KeySym sym : {XK_Alt_L, XK_Alt_R, XK_Super_L, XK_Super_R, XK_Meta_L, XK_Meta_R}) {
+    maybe_temporarily_release(sym);
+  }
+  if (!terminal) {
+    maybe_temporarily_release(XK_Shift_L);
+    maybe_temporarily_release(XK_Shift_R);
+  }
 
   std::vector<KeyCode> pressed;
   auto transition = [&](KeyCode keycode, bool down) {
@@ -927,15 +971,20 @@ bool InjectShortcut(Display* display, bool terminal, KeySym key) noexcept {
     return true;
   };
 
-  bool ok = transition(control, true);
-  if (ok && terminal) ok = transition(shift, true);
+  bool ok = true;
+  if (!control_already_held) ok = transition(control, true);
+  if (ok && terminal && !shift_already_held) ok = transition(shift, true);
   if (ok) ok = transition(target, true);
   if (ok) ok = transition(target, false);
-  if (ok && terminal) ok = transition(shift, false);
-  if (ok) ok = transition(control, false);
+  if (ok && terminal && !shift_already_held) ok = transition(shift, false);
+  if (ok && !control_already_held) ok = transition(control, false);
   while (!pressed.empty()) {
     XTestFakeKeyEvent(display, pressed.back(), False, CurrentTime);
     pressed.pop_back();
+  }
+  while (!restorable.empty()) {
+    XTestFakeKeyEvent(display, restorable.back(), True, CurrentTime);
+    restorable.pop_back();
   }
   XFlush(display);
   return ok;
@@ -1239,16 +1288,21 @@ X11ClipboardAdapter::ReadSelectionStatus X11ClipboardAdapter::ReadSelection(
     if (XGetWindowProperty(display, req_window, property, 0, max_words, True,
                            AnyPropertyType, &actual_type, &actual_format, &items,
                            &bytes_after, &data) != Success) {
-      return ReadSelectionStatus::kUnavailable;
+      continue;
     }
-    if (actual_type == incr || bytes_after > 0 ||
-        items > imcodes::rd::kMaxClipboardTextBytes) {
+    const std::size_t element_bytes =
+        (actual_format == 8 || actual_format == 16 || actual_format == 32)
+            ? static_cast<std::size_t>(actual_format / 8)
+            : 1;
+    const bool exceeds_max_bytes =
+        items > (imcodes::rd::kMaxClipboardTextBytes / element_bytes);
+    if (actual_type == incr || bytes_after > 0 || exceeds_max_bytes) {
       if (data != nullptr) XFree(data);
       return ReadSelectionStatus::kRejected;
     }
-    if (data == nullptr || actual_format != 8) {
+    if (data == nullptr || actual_format != 8 || items == 0) {
       if (data != nullptr) XFree(data);
-      return ReadSelectionStatus::kUnavailable;
+      continue;
     }
 
     const bool treat_as_utf8 =

@@ -471,12 +471,57 @@ func sanitizeAsrRepetitionLoop(_ text: String) -> String {
     return hasMeaningful ? cleaned : ""
 }
 
-private func readHotwords(from modelDir: URL) -> String? {
-    let hotwordsText = ((try? String(contentsOf: modelDir.appendingPathComponent("hotwords.txt"), encoding: .utf8)) ?? "")
+private func readHotwords(from modelDir: URL) -> [String] {
+    ((try? String(contentsOf: modelDir.appendingPathComponent("hotwords.txt"), encoding: .utf8)) ?? "")
         .split(whereSeparator: \.isNewline)
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
-    return hotwordsText.isEmpty ? nil : hotwordsText.joined(separator: ", ")
+}
+
+private func mergeSessionHotwords(base: [String], requestHotwords: Any?) -> (context: String?, filterTerms: [String]) {
+    var terms: [String] = []
+    var seen = Set<String>()
+    var totalChars = 0
+
+    func appendTerm(_ raw: String) {
+        guard terms.count < 60 else { return }
+        let stripped = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let cleaned = String(String.UnicodeScalarView(stripped))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let bounded = cleaned.count > 64 ? String(cleaned.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+        guard !bounded.isEmpty else { return }
+        let key = bounded.lowercased()
+        guard !seen.contains(key) else { return }
+        let sepLen = terms.isEmpty ? 0 : 2
+        guard totalChars + sepLen + bounded.count <= 1000 else { return }
+        seen.insert(key)
+        terms.append(bounded)
+        totalChars += sepLen + bounded.count
+    }
+
+    if let rawString = requestHotwords as? String {
+        for part in rawString.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == "\r" }) {
+            appendTerm(String(part))
+        }
+    } else if let rawArray = requestHotwords as? [Any] {
+        for item in rawArray {
+            if let text = item as? String {
+                appendTerm(text)
+            }
+        }
+    }
+
+    // Preserve legacy static hotwords.txt verbatim when no valid per-request hotwords are provided.
+    if terms.isEmpty {
+        return (base.isEmpty ? nil : base.joined(separator: ", "), base)
+    }
+
+    for part in base {
+        appendTerm(part)
+    }
+
+    return (terms.isEmpty ? nil : terms.joined(separator: ", "), terms)
 }
 
 private func checkMlxRuntimeAvailable() -> Bool {
@@ -543,6 +588,964 @@ private final class CaptureAudioDelegate: NSObject, AVCaptureAudioDataOutputSamp
 
 // MARK: - Segmented Decode Engine (Pure Foundation)
 
+private let kSpeechEnergyPeakThreshold: Float = 0.015
+private let kSpeechEnergyWindowRmsThreshold: Float = 0.005
+
+private func scanSpeechEnergyRange(
+    _ samples: ArraySlice<Float>,
+    sampleRate: Int,
+    stopOnFirst: Bool
+) -> (first: Int, last: Int)? {
+    let count = samples.count
+    guard count > 0 else { return nil }
+    let rate = sampleRate > 0 ? sampleRate : 16_000
+    let windowSamples = max(1, Int((Double(rate) * 0.05).rounded()))
+    let rmsSqThreshold = Double(kSpeechEnergyWindowRmsThreshold) * Double(kSpeechEnergyWindowRmsThreshold)
+
+    let base = samples.startIndex
+    var firstIdx: Int? = nil
+    var lastIdx = -1
+    var firstAboveRmsThresh: Int? = nil
+    var lastAboveRmsThresh = -1
+    var windowSumSq = 0.0
+    let rmsSampleThresh = Float(kSpeechEnergyWindowRmsThreshold)
+
+    for offset in 0..<count {
+        let s = samples[base + offset]
+        let absS = abs(s)
+        if absS >= rmsSampleThresh {
+            if firstAboveRmsThresh == nil { firstAboveRmsThresh = offset }
+            lastAboveRmsThresh = offset
+        }
+        if absS >= kSpeechEnergyPeakThreshold {
+            if firstIdx == nil { firstIdx = offset }
+            lastIdx = offset
+            if stopOnFirst {
+                return (firstIdx!, lastIdx)
+            }
+        }
+        let d = Double(s)
+        windowSumSq += d * d
+        if offset >= windowSamples {
+            let old = Double(samples[base + offset - windowSamples])
+            windowSumSq -= old * old
+            if windowSumSq < 0 { windowSumSq = 0 }
+        }
+        if offset + 1 >= windowSamples && (windowSumSq / Double(windowSamples)) >= rmsSqThreshold {
+            let winStart = offset - windowSamples + 1
+            if firstIdx == nil {
+                if let firstAbove = firstAboveRmsThresh, firstAbove >= winStart {
+                    firstIdx = firstAbove
+                } else {
+                    var tightened = winStart
+                    for j in winStart...offset where abs(samples[base + j]) >= rmsSampleThresh {
+                        tightened = j
+                        break
+                    }
+                    firstIdx = tightened
+                }
+            }
+            if lastAboveRmsThresh >= winStart && lastAboveRmsThresh > lastIdx {
+                lastIdx = lastAboveRmsThresh
+            }
+            if stopOnFirst {
+                return (firstIdx!, max(firstIdx!, lastIdx))
+            }
+        }
+    }
+    if count < windowSamples && (windowSumSq / Double(count)) >= rmsSqThreshold {
+        if firstIdx == nil { firstIdx = firstAboveRmsThresh ?? 0 }
+        if lastAboveRmsThresh > lastIdx {
+            lastIdx = lastAboveRmsThresh
+        } else if lastIdx < 0 {
+            lastIdx = count - 1
+        }
+        return (firstIdx!, max(firstIdx!, lastIdx))
+    }
+    if let firstIdx, lastIdx >= firstIdx {
+        return (firstIdx, lastIdx)
+    }
+    return nil
+}
+
+func hasSpeechEnergy(_ samples: [Float], sampleRate: Int = 16_000) -> Bool {
+    return scanSpeechEnergyRange(samples[...], sampleRate: sampleRate, stopOnFirst: true) != nil
+}
+
+func trimSilenceEdgesWithRange(
+    _ samples: [Float],
+    sampleRate: Int = 16_000,
+    padMs: Int = 250
+) -> (samples: [Float], range: Range<Int>)? {
+    let count = samples.count
+    guard count > 0, let bounds = scanSpeechEnergyRange(samples[...], sampleRate: sampleRate, stopOnFirst: false) else {
+        return nil
+    }
+    let rate = sampleRate > 0 ? sampleRate : 16_000
+    let padSamples = max(0, Int((Double(rate) * Double(max(0, padMs)) / 1000.0).rounded()))
+    let start = max(0, bounds.first - padSamples)
+    let end = min(count, bounds.last + 1 + padSamples)
+    if start == 0 && end == count {
+        return (samples, 0..<count)
+    }
+    return (Array(samples[start..<end]), start..<end)
+}
+
+func trimSilenceEdges(_ samples: [Float], sampleRate: Int = 16_000, padMs: Int = 250) -> [Float] {
+    return trimSilenceEdgesWithRange(samples, sampleRate: sampleRate, padMs: padMs)?.samples ?? []
+}
+
+func trimTrailingSilence(
+    _ samples: [Float],
+    fixedStart: Int,
+    sampleRate: Int = 16_000,
+    padMs: Int = 250
+) -> [Float] {
+    let count = samples.count
+    let clampedStart = max(0, min(fixedStart, count))
+    guard clampedStart < count,
+          let bounds = scanSpeechEnergyRange(samples[clampedStart..<count], sampleRate: sampleRate, stopOnFirst: false) else {
+        return []
+    }
+    let rate = sampleRate > 0 ? sampleRate : 16_000
+    let padSamples = max(0, Int((Double(rate) * Double(max(0, padMs)) / 1000.0).rounded()))
+    let end = min(count, clampedStart + bounds.last + 1 + padSamples)
+    guard clampedStart < end else { return [] }
+    if clampedStart == 0 && end == count {
+        return samples
+    }
+    return Array(samples[clampedStart..<end])
+}
+
+private func isSupportedHotwordSymbol(_ ch: Character) -> Bool {
+    switch ch {
+    case "~", "`", "+", "=", "|", "<", ">", "$", "¥", "€", "£", "°", "^", "\u{2026}", "\u{2022}", "\u{00B7}":
+        return true
+    default:
+        return false
+    }
+}
+
+private func isHotwordHallucinationSeparator(_ ch: Character) -> Bool {
+    return ch.isWhitespace || ch.isPunctuation || isSupportedHotwordSymbol(ch)
+}
+
+private func isHotwordSentenceEndChar(_ ch: Character) -> Bool {
+    switch ch {
+    case ".", "!", "?", "。", "！", "？", "\n", "\r", "\r\n", ";", "；":
+        return true
+    default:
+        return false
+    }
+}
+
+private func isHotwordWeakTrailingSepChar(_ ch: Character) -> Bool {
+    if ch.isWhitespace { return true }
+    switch ch {
+    case ",", "，", "、", ":", "：", "-", "—", "–", "·", "•":
+        return true
+    default:
+        return false
+    }
+}
+
+private func isHotwordIntraWordPunctChar(_ ch: Character) -> Bool {
+    switch ch {
+    case ".", "-", "_", "'", "/", "+":
+        return true
+    default:
+        return false
+    }
+}
+
+private func isAsciiAlnumOrUnderscore(_ ch: Character) -> Bool {
+    guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+    return (s.value >= 0x30 && s.value <= 0x39)
+        || (s.value >= 0x41 && s.value <= 0x5A)
+        || (s.value >= 0x61 && s.value <= 0x7A)
+        || s.value == 0x5F
+}
+
+private func normalizeHotwordMatchCharacters(_ raw: String) -> [Character] {
+    let nfkc = raw.precomposedStringWithCompatibilityMapping.lowercased()
+    var out: [Character] = []
+    out.reserveCapacity(nfkc.count)
+    for ch in nfkc {
+        switch ch {
+        case "\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}", "\u{2015}", "\u{2212}", "\u{FE58}", "\u{FE63}":
+            out.append("-")
+        case "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}":
+            out.append("'")
+        case "\u{201C}", "\u{201D}", "\u{201E}", "\u{201F}":
+            out.append("\"")
+        case "\u{FF61}":
+            out.append(".")
+        default:
+            out.append(ch)
+        }
+    }
+    return out
+}
+
+private struct SwiftNormalizedClusterMap {
+    let chars: [Character]
+    let normToRawIndex: [String.Index]
+    let clusterStart: [Int]
+    let isSep: [Bool]
+    let isSentenceEnd: [Bool]
+    let isWeakTrailingSep: [Bool]
+    let isIntraWordPunct: [Bool]
+    let isAsciiAlnum: [Bool]
+}
+
+private func buildSwiftNormalizedClusterMap(_ text: String) -> SwiftNormalizedClusterMap {
+    var chars: [Character] = []
+    var normToRawIndex: [String.Index] = []
+    var clusterStart: [Int] = []
+    var isSep: [Bool] = []
+    var isSentenceEnd: [Bool] = []
+    var isWeakTrailingSep: [Bool] = []
+    var isIntraWordPunct: [Bool] = []
+    var isAsciiAlnum: [Bool] = []
+
+    var rawIdx = text.startIndex
+    while rawIdx < text.endIndex {
+        let nextIdx = text.index(after: rawIdx)
+        let normSlice = normalizeHotwordMatchCharacters(String(text[rawIdx..<nextIdx]))
+        if !normSlice.isEmpty {
+            let cStart = chars.count
+            for ch in normSlice {
+                chars.append(ch)
+                normToRawIndex.append(rawIdx)
+                clusterStart.append(cStart)
+                isSep.append(isHotwordHallucinationSeparator(ch))
+                isSentenceEnd.append(isHotwordSentenceEndChar(ch))
+                isWeakTrailingSep.append(isHotwordWeakTrailingSepChar(ch))
+                isIntraWordPunct.append(isHotwordIntraWordPunctChar(ch))
+                isAsciiAlnum.append(isAsciiAlnumOrUnderscore(ch))
+            }
+        }
+        rawIdx = nextIdx
+    }
+    normToRawIndex.append(text.endIndex)
+    clusterStart.append(chars.count)
+
+    return SwiftNormalizedClusterMap(
+        chars: chars,
+        normToRawIndex: normToRawIndex,
+        clusterStart: clusterStart,
+        isSep: isSep,
+        isSentenceEnd: isSentenceEnd,
+        isWeakTrailingSep: isWeakTrailingSep,
+        isIntraWordPunct: isIntraWordPunct,
+        isAsciiAlnum: isAsciiAlnum
+    )
+}
+
+private final class HotwordTrieNode {
+    var children: [Character: HotwordTrieNode] = [:]
+    var termId: Int = -1
+}
+
+private struct SwiftDistinct3State {
+    var t1: Int = -1
+    var t2: Int = -1
+    var count: Int = 0
+}
+
+private func advanceSwiftDistinct3(_ state: SwiftDistinct3State, termId: Int) -> SwiftDistinct3State {
+    if state.count >= 3 { return state }
+    if state.count == 0 { return SwiftDistinct3State(t1: termId, t2: -1, count: 1) }
+    if state.count == 1 {
+        return state.t1 == termId ? state : SwiftDistinct3State(t1: state.t1, t2: termId, count: 2)
+    }
+    if termId == state.t1 || termId == state.t2 { return state }
+    return SwiftDistinct3State(t1: state.t1, t2: state.t2, count: 3)
+}
+
+private func hasValidSwiftLeadingSep(_ map: SwiftNormalizedClusterMap, pos: Int) -> Bool {
+    guard map.isAsciiAlnum[pos] else { return true }
+    var sepScan = pos
+    while sepScan > 0 {
+        let c = map.clusterStart[sepScan - 1]
+        if !map.isSep[c] { break }
+        for k in c..<sepScan where !map.isIntraWordPunct[k] {
+            return true
+        }
+        sepScan = c
+    }
+    return false
+}
+
+private func isValidSwiftTrailingLeftBoundary(
+    _ map: SwiftNormalizedClusterMap,
+    p: Int,
+    termStartsAscii: Bool
+) -> (valid: Bool, sentEnd: Bool) {
+    var sepScan = p
+    var sentEnd = false
+    var hasRealSep = false
+    while sepScan > 0 {
+        let c = map.clusterStart[sepScan - 1]
+        if !map.isSep[c] { break }
+        for k in c..<sepScan {
+            if map.isSentenceEnd[k] { sentEnd = true }
+            if !map.isIntraWordPunct[k] { hasRealSep = true }
+        }
+        sepScan = c
+    }
+    let hasSepBefore = sepScan < p
+    let beforeSepAscii = sepScan > 0 ? map.isAsciiAlnum[sepScan - 1] : false
+    let valid = hasSepBefore
+        ? !(termStartsAscii && !hasRealSep && beforeSepAscii)
+        : (termStartsAscii && !beforeSepAscii)
+    return (valid, sentEnd)
+}
+
+private let swiftRuleASingleCrossedEnd = 1
+private let swiftRuleASingleClean = 2
+private let swiftRuleAQualCrossedEnd = 3
+private let swiftRuleAQualInternal = 4
+
+private func advanceSwiftRuleA(_ prevState: Int) -> Int {
+    if prevState == swiftRuleASingleClean || prevState >= swiftRuleAQualCrossedEnd {
+        return swiftRuleAQualInternal
+    }
+    return swiftRuleAQualCrossedEnd
+}
+
+private func findSwiftLeadingRuleACut(
+    map: SwiftNormalizedClusterMap,
+    root: HotwordTrieNode,
+    termEndsAscii: [Bool]
+) -> Int {
+    let chars = map.chars
+    let n = chars.count
+    guard n > 0 else { return 0 }
+
+    var completedSep = [Bool](repeating: false, count: n + 1)
+    var pendingCrossEndSep = [Bool](repeating: false, count: n + 1)
+    var sepRun = [[Int: Int]?](repeating: nil, count: n + 1)
+    var immediateSame: [[Int: Int]?]? = nil
+    completedSep[0] = true
+    var bestCut = 0
+
+    func recordRun(_ arr: inout [[Int: Int]?], _ pos: Int, _ tid: Int, _ st: Int) {
+        var m = arr[pos] ?? [:]
+        if st > (m[tid] ?? 0) {
+            m[tid] = st
+            arr[pos] = m
+        }
+    }
+
+    for pos in 0..<n {
+        let canStartFresh = completedSep[pos]
+        let isPendingCrossEnd = pendingCrossEndSep[pos]
+        let runMap = sepRun[pos]
+        let immMap = immediateSame?[pos] ?? nil
+        sepRun[pos] = nil
+        immediateSame?[pos] = nil
+        if !canStartFresh && !isPendingCrossEnd && runMap == nil && immMap == nil { continue }
+
+        if pos > 0
+            && pos == map.clusterStart[pos]
+            && !map.isSep[pos]
+            && canStartFresh
+            && hasValidSwiftLeadingSep(map, pos: pos) {
+            bestCut = pos
+        }
+
+        if map.isSep[pos] {
+            let nextPos = pos + 1
+            let isSentEnd = map.isSentenceEnd[pos]
+            if canStartFresh || (isPendingCrossEnd && isSentEnd) {
+                completedSep[nextPos] = true
+            } else if isPendingCrossEnd {
+                pendingCrossEndSep[nextPos] = true
+            }
+            func stepMap(_ src: [Int: Int]?) {
+                guard let src else { return }
+                for (tid, st) in src {
+                    if st == swiftRuleAQualInternal {
+                        completedSep[nextPos] = true
+                        if !isSentEnd { recordRun(&sepRun, nextPos, tid, st) }
+                    } else if st == swiftRuleAQualCrossedEnd {
+                        if isSentEnd {
+                            completedSep[nextPos] = true
+                        } else {
+                            pendingCrossEndSep[nextPos] = true
+                            recordRun(&sepRun, nextPos, tid, st)
+                        }
+                    } else {
+                        let nextSt = isSentEnd ? swiftRuleASingleCrossedEnd : st
+                        recordRun(&sepRun, nextPos, tid, nextSt)
+                    }
+                }
+            }
+            stepMap(runMap)
+            stepMap(immMap)
+        }
+
+        if pos != map.clusterStart[pos] { continue }
+
+        var node: HotwordTrieNode? = root
+        for p in pos..<n {
+            node = node?.children[chars[p]]
+            guard let cur = node else { break }
+            let termId = cur.termId
+            if termId < 0 { continue }
+
+            let endPos = p + 1
+            if endPos < n && endPos != map.clusterStart[endPos] { continue }
+
+            var nextState = canStartFresh ? swiftRuleASingleClean : 0
+            if let prevRun = runMap?[termId], prevRun > 0 {
+                nextState = max(nextState, advanceSwiftRuleA(prevRun))
+            }
+            if let prevImm = immMap?[termId], prevImm > 0 {
+                nextState = max(nextState, advanceSwiftRuleA(prevImm))
+            }
+            if nextState == 0 { continue }
+
+            if !termEndsAscii[termId] || endPos == n {
+                recordRun(&sepRun, endPos, termId, nextState)
+            } else {
+                if immediateSame == nil {
+                    immediateSame = [[Int: Int]?](repeating: nil, count: n + 1)
+                }
+                recordRun(&immediateSame!, endPos, termId, nextState)
+            }
+        }
+    }
+
+    return bestCut
+}
+
+private func findSwiftLeadingRuleBCut(
+    map: SwiftNormalizedClusterMap,
+    root: HotwordTrieNode,
+    termStartsAscii: [Bool],
+    termEndsAscii: [Bool],
+    termFirstChars: [Character]
+) -> Int {
+    let chars = map.chars
+    let n = chars.count
+    guard n > 0 else { return 0 }
+
+    var clearedState = [SwiftDistinct3State?](repeating: nil, count: n + 1)
+    var clearedFromSep = [Bool](repeating: false, count: n + 1)
+    var clearedSepHasEnd = [Bool](repeating: false, count: n + 1)
+    var endedAsciiState = [SwiftDistinct3State?](repeating: nil, count: n + 1)
+    var sameState = [[Int: SwiftDistinct3State]?](repeating: nil, count: n + 1)
+
+    clearedState[0] = SwiftDistinct3State()
+    var bestCut = 0
+
+    func pickBetter(_ a: SwiftDistinct3State?, _ b: SwiftDistinct3State) -> SwiftDistinct3State {
+        guard let a else { return b }
+        return b.count > a.count ? b : a
+    }
+
+    for pos in 0..<n {
+        let cSt = clearedState[pos]
+        let aSt = endedAsciiState[pos]
+        let sMap = sameState[pos]
+        sameState[pos] = nil
+        if cSt == nil && aSt == nil && sMap == nil { continue }
+
+        var bestOpt = cSt
+        if let aSt { bestOpt = pickBetter(bestOpt, aSt) }
+        if let sMap {
+            for st in sMap.values { bestOpt = pickBetter(bestOpt, st) }
+        }
+        guard let bestSt = bestOpt else { continue }
+
+        if pos > 0
+            && pos == map.clusterStart[pos]
+            && !map.isSep[pos]
+            && clearedFromSep[pos]
+            && clearedSepHasEnd[pos]
+            && (cSt?.count ?? 0) >= 3
+            && hasValidSwiftLeadingSep(map, pos: pos) {
+            bestCut = pos
+        }
+
+        if map.isSep[pos] {
+            let nextPos = pos + 1
+            let propagatedFromCleared = cSt != nil && bestSt.count == cSt!.count
+            let nextEnd = (propagatedFromCleared && clearedFromSep[pos] && clearedSepHasEnd[pos]) || map.isSentenceEnd[pos]
+            if !(bestSt.count >= 3 && map.isSentenceEnd[pos] && clearedFromSep[pos] && clearedSepHasEnd[pos]) {
+                let existing = clearedState[nextPos]
+                if existing == nil || bestSt.count > existing!.count || (bestSt.count == existing!.count && nextEnd && !clearedSepHasEnd[nextPos]) {
+                    clearedState[nextPos] = bestSt
+                    clearedFromSep[nextPos] = true
+                    clearedSepHasEnd[nextPos] = nextEnd
+                }
+            }
+        }
+
+        if pos != map.clusterStart[pos] { continue }
+        if clearedFromSep[pos] && clearedSepHasEnd[pos] && (cSt?.count ?? 0) >= 3 {
+            continue
+        }
+
+        var node: HotwordTrieNode? = root
+        for p in pos..<n {
+            node = node?.children[chars[p]]
+            guard let cur = node else { break }
+            let termId = cur.termId
+            if termId < 0 { continue }
+
+            let endPos = p + 1
+            if endPos < n && endPos != map.clusterStart[endPos] { continue }
+
+            var startSt = termStartsAscii[termId] ? cSt : bestSt
+            if let sameEntry = sMap?[termId], (startSt == nil || sameEntry.count > startSt!.count) {
+                startSt = sameEntry
+            }
+            guard let s = startSt else { continue }
+
+            let nextSt = advanceSwiftDistinct3(s, termId: termId)
+            if !termEndsAscii[termId] || endPos == n {
+                clearedState[endPos] = pickBetter(clearedState[endPos], nextSt)
+                clearedFromSep[endPos] = false
+                clearedSepHasEnd[endPos] = false
+            } else {
+                endedAsciiState[endPos] = pickBetter(endedAsciiState[endPos], nextSt)
+                if termStartsAscii[termId] && chars[endPos] == termFirstChars[termId] {
+                    var targetMap = sameState[endPos] ?? [:]
+                    targetMap[termId] = pickBetter(targetMap[termId], nextSt)
+                    sameState[endPos] = targetMap
+                }
+            }
+        }
+    }
+
+    return bestCut
+}
+
+private func findSwiftLeadingHallucinationCut(
+    map: SwiftNormalizedClusterMap,
+    root: HotwordTrieNode,
+    termStartsAscii: [Bool],
+    termEndsAscii: [Bool],
+    termFirstChars: [Character]
+) -> Int {
+    return max(
+        findSwiftLeadingRuleACut(map: map, root: root, termEndsAscii: termEndsAscii),
+        findSwiftLeadingRuleBCut(
+            map: map,
+            root: root,
+            termStartsAscii: termStartsAscii,
+            termEndsAscii: termEndsAscii,
+            termFirstChars: termFirstChars
+        )
+    )
+}
+
+private func findSwiftTrailingRuleACut(
+    map: SwiftNormalizedClusterMap,
+    revRoot: HotwordTrieNode,
+    termStartsAscii: [Bool]
+) -> Int {
+    let chars = map.chars
+    let n = chars.count
+    guard n > 0 else { return n }
+
+    var completedSep = [Bool](repeating: false, count: n + 1)
+    var pendingCrossEndSep = [Bool](repeating: false, count: n + 1)
+    var sepRun = [[Int: Int]?](repeating: nil, count: n + 1)
+    var revSame: [[Int: Int]?]? = nil
+    completedSep[n] = true
+    var bestTermStart = n
+
+    func recordRun(_ arr: inout [[Int: Int]?], _ pos: Int, _ tid: Int, _ st: Int) {
+        var m = arr[pos] ?? [:]
+        if st > (m[tid] ?? 0) {
+            m[tid] = st
+            arr[pos] = m
+        }
+    }
+
+    for pos in stride(from: n, to: 0, by: -1) {
+        if pos < n && pos != map.clusterStart[pos] { continue }
+        let canEndFresh = completedSep[pos]
+        let isPendingCrossEnd = pendingCrossEndSep[pos]
+        let runMap = sepRun[pos]
+        let immMap = revSame?[pos] ?? nil
+        sepRun[pos] = nil
+        revSame?[pos] = nil
+        if !canEndFresh && !isPendingCrossEnd && runMap == nil && immMap == nil { continue }
+
+        let prevClusterStart = map.clusterStart[pos - 1]
+        if map.isSep[prevClusterStart] {
+            var sepHasEnd = false
+            for k in prevClusterStart..<pos where map.isSentenceEnd[k] {
+                sepHasEnd = true
+                break
+            }
+            if canEndFresh || (isPendingCrossEnd && sepHasEnd) {
+                completedSep[prevClusterStart] = true
+            } else if isPendingCrossEnd {
+                pendingCrossEndSep[prevClusterStart] = true
+            }
+            func stepMap(_ src: [Int: Int]?) {
+                guard let src else { return }
+                for (tid, st) in src {
+                    if st == swiftRuleAQualInternal {
+                        completedSep[prevClusterStart] = true
+                        if !sepHasEnd { recordRun(&sepRun, prevClusterStart, tid, st) }
+                    } else if st == swiftRuleAQualCrossedEnd {
+                        if sepHasEnd {
+                            completedSep[prevClusterStart] = true
+                        } else {
+                            pendingCrossEndSep[prevClusterStart] = true
+                            recordRun(&sepRun, prevClusterStart, tid, st)
+                        }
+                    } else {
+                        let nextSt = sepHasEnd ? swiftRuleASingleCrossedEnd : st
+                        recordRun(&sepRun, prevClusterStart, tid, nextSt)
+                    }
+                }
+            }
+            stepMap(runMap)
+            stepMap(immMap)
+        }
+
+        var revNode: HotwordTrieNode? = revRoot
+        for p in stride(from: pos - 1, through: 0, by: -1) {
+            revNode = revNode?.children[chars[p]]
+            guard let cur = revNode else { break }
+            let termId = cur.termId
+            if termId < 0 { continue }
+            if p != map.clusterStart[p] { continue }
+
+            var nextState = canEndFresh ? swiftRuleASingleClean : 0
+            if let prevRun = runMap?[termId], prevRun > 0 {
+                nextState = max(nextState, advanceSwiftRuleA(prevRun))
+            }
+            if let prevImm = immMap?[termId], prevImm > 0 {
+                nextState = max(nextState, advanceSwiftRuleA(prevImm))
+            }
+            if nextState == 0 { continue }
+
+            if !termStartsAscii[termId] || p == 0 {
+                recordRun(&sepRun, p, termId, nextState)
+            } else {
+                if revSame == nil {
+                    revSame = [[Int: Int]?](repeating: nil, count: n + 1)
+                }
+                recordRun(&revSame!, p, termId, nextState)
+            }
+
+            if nextState >= swiftRuleAQualCrossedEnd && p > 0 {
+                let (valid, sentEnd) = isValidSwiftTrailingLeftBoundary(map, p: p, termStartsAscii: termStartsAscii[termId])
+                let allowsCut = nextState == swiftRuleAQualInternal || sentEnd
+                if valid && allowsCut && p < bestTermStart {
+                    bestTermStart = p
+                }
+            }
+        }
+    }
+
+    return bestTermStart
+}
+
+private func findSwiftTrailingRuleBCut(
+    map: SwiftNormalizedClusterMap,
+    revRoot: HotwordTrieNode,
+    termStartsAscii: [Bool],
+    termEndsAscii: [Bool],
+    termLastChars: [Character]
+) -> Int {
+    let chars = map.chars
+    let n = chars.count
+    guard n > 0 else { return n }
+
+    var revCleared = [SwiftDistinct3State?](repeating: nil, count: n + 1)
+    var revClearedLocked = [Bool](repeating: false, count: n + 1)
+    var revStartedAscii = [SwiftDistinct3State?](repeating: nil, count: n + 1)
+    var revSame = [[Int: SwiftDistinct3State]?](repeating: nil, count: n + 1)
+
+    revCleared[n] = SwiftDistinct3State()
+    var bestTermStart = n
+
+    func pickBetter(_ a: SwiftDistinct3State?, _ b: SwiftDistinct3State) -> SwiftDistinct3State {
+        guard let a else { return b }
+        return b.count > a.count ? b : a
+    }
+
+    for pos in stride(from: n, to: 0, by: -1) {
+        if pos < n && pos != map.clusterStart[pos] { continue }
+        let cSt = revCleared[pos]
+        let aSt = revStartedAscii[pos]
+        let sMap = revSame[pos]
+        revSame[pos] = nil
+        if cSt == nil && aSt == nil && sMap == nil { continue }
+
+        var bestOpt = cSt
+        if let aSt { bestOpt = pickBetter(bestOpt, aSt) }
+        if let sMap {
+            for st in sMap.values { bestOpt = pickBetter(bestOpt, st) }
+        }
+        guard let bestSt = bestOpt else { continue }
+
+        let prevClusterStart = map.clusterStart[pos - 1]
+        if map.isSep[prevClusterStart] {
+            var sepHasEnd = false
+            for k in prevClusterStart..<pos where map.isSentenceEnd[k] {
+                sepHasEnd = true
+                break
+            }
+            let crossedAfterValid = bestSt.count >= 3 && sepHasEnd
+            if !(bestSt.count >= 3 && revClearedLocked[pos]) {
+                let existing = revCleared[prevClusterStart]
+                if existing == nil || bestSt.count > existing!.count {
+                    revCleared[prevClusterStart] = bestSt
+                    revClearedLocked[prevClusterStart] = revClearedLocked[pos] || crossedAfterValid
+                }
+            }
+        }
+
+        if revClearedLocked[pos] { continue }
+
+        var revNode: HotwordTrieNode? = revRoot
+        for p in stride(from: pos - 1, through: 0, by: -1) {
+            revNode = revNode?.children[chars[p]]
+            guard let cur = revNode else { break }
+            let termId = cur.termId
+            if termId < 0 { continue }
+            if p != map.clusterStart[p] { continue }
+
+            var rightSt = termEndsAscii[termId] ? cSt : bestSt
+            if let sameEntry = sMap?[termId], (rightSt == nil || sameEntry.count > rightSt!.count) {
+                rightSt = sameEntry
+            }
+            guard let r = rightSt else { continue }
+
+            let nextSt = advanceSwiftDistinct3(r, termId: termId)
+            if !termStartsAscii[termId] || p == 0 {
+                revCleared[p] = pickBetter(revCleared[p], nextSt)
+            } else {
+                revStartedAscii[p] = pickBetter(revStartedAscii[p], nextSt)
+                if termEndsAscii[termId] && p > 0 && chars[p - 1] == termLastChars[termId] {
+                    var targetMap = revSame[p] ?? [:]
+                    targetMap[termId] = pickBetter(targetMap[termId], nextSt)
+                    revSame[p] = targetMap
+                }
+            }
+
+            if nextSt.count >= 3 && p > 0 {
+                let (valid, sentEnd) = isValidSwiftTrailingLeftBoundary(map, p: p, termStartsAscii: termStartsAscii[termId])
+                if valid && sentEnd && p < bestTermStart {
+                    bestTermStart = p
+                }
+            }
+        }
+    }
+
+    return bestTermStart
+}
+
+private func findSwiftTrailingHallucinationCut(
+    map: SwiftNormalizedClusterMap,
+    revRoot: HotwordTrieNode,
+    termStartsAscii: [Bool],
+    termEndsAscii: [Bool],
+    termLastChars: [Character]
+) -> Int {
+    let n = map.chars.count
+    guard n > 0 else { return n }
+    let startA = findSwiftTrailingRuleACut(map: map, revRoot: revRoot, termStartsAscii: termStartsAscii)
+    let startB = findSwiftTrailingRuleBCut(
+        map: map,
+        revRoot: revRoot,
+        termStartsAscii: termStartsAscii,
+        termEndsAscii: termEndsAscii,
+        termLastChars: termLastChars
+    )
+    let bestTermStart = min(startA, startB)
+    guard bestTermStart < n else { return n }
+    var cutNorm = bestTermStart
+    while cutNorm > 0 {
+        let c = map.clusterStart[cutNorm - 1]
+        var allWeak = true
+        for k in c..<cutNorm where !map.isWeakTrailingSep[k] {
+            allWeak = false
+            break
+        }
+        if !allWeak { break }
+        cutNorm = c
+    }
+    return cutNorm
+}
+
+func stripVoiceHotwordHallucination(_ text: String, hotwordsContext: String?, allowSingle: Bool = false) -> String {
+    guard !text.isEmpty, let hotwordsContext, !hotwordsContext.isEmpty else { return text }
+    let splitTerms = hotwordsContext
+        .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == "\r" })
+        .map { String($0) }
+    return stripVoiceHotwordHallucination(text, hotwordTerms: splitTerms, allowSingle: allowSingle)
+}
+
+func stripVoiceHotwordHallucination(_ text: String, hotwordTerms: [String], allowSingle: Bool = false, wholeOnly: Bool = false) -> String {
+    guard !text.isEmpty, !hotwordTerms.isEmpty else { return text }
+
+    var seen = Set<[Character]>()
+    var normalizedTerms: [[Character]] = []
+    for raw in hotwordTerms {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        let norm = normalizeHotwordMatchCharacters(trimmed)
+        guard !norm.isEmpty, !seen.contains(norm) else { continue }
+        seen.insert(norm)
+        normalizedTerms.append(norm)
+    }
+    guard !normalizedTerms.isEmpty else { return text }
+
+    let root = HotwordTrieNode()
+    let revRoot = HotwordTrieNode()
+    var termStartsAscii = [Bool](repeating: false, count: normalizedTerms.count)
+    var termEndsAscii = [Bool](repeating: false, count: normalizedTerms.count)
+    var termFirstChars = [Character](repeating: "\0", count: normalizedTerms.count)
+    var termLastChars = [Character](repeating: "\0", count: normalizedTerms.count)
+    for (termId, norm) in normalizedTerms.enumerated() {
+        termStartsAscii[termId] = isAsciiAlnumOrUnderscore(norm[0])
+        termEndsAscii[termId] = isAsciiAlnumOrUnderscore(norm[norm.count - 1])
+        termFirstChars[termId] = norm[0]
+        termLastChars[termId] = norm[norm.count - 1]
+
+        var node = root
+        for ch in norm {
+            if let child = node.children[ch] {
+                node = child
+            } else {
+                let child = HotwordTrieNode()
+                node.children[ch] = child
+                node = child
+            }
+        }
+        node.termId = termId
+
+        var revNode = revRoot
+        for ch in norm.reversed() {
+            if let child = revNode.children[ch] {
+                revNode = child
+            } else {
+                let child = HotwordTrieNode()
+                revNode.children[ch] = child
+                revNode = child
+            }
+        }
+        revNode.termId = termId
+    }
+
+    // Whole-string check normalizes the entire text via NFKC directly to preserve cross-codepoint Hangul/combining composition.
+    let chars = normalizeHotwordMatchCharacters(text)
+    let n = chars.count
+    guard n > 0 else { return text }
+
+    let inf = 0x3FFF_FFFF
+    var cleared = [Int](repeating: inf, count: n + 1)
+    var endedAscii = [Int](repeating: inf, count: n + 1)
+    var sameTermStates: [[Int: Int]?]? = nil
+    cleared[0] = 0
+
+    for pos in 0..<n {
+        let cCount = cleared[pos]
+        let aCount = endedAscii[pos]
+        let sameMap = sameTermStates?[pos] ?? nil
+        sameTermStates?[pos] = nil
+        if cCount == inf && aCount == inf && sameMap == nil { continue }
+        let bestAtPos = min(cCount, aCount)
+
+        if isHotwordHallucinationSeparator(chars[pos]) {
+            var sepMin = bestAtPos
+            if let sameMap {
+                for cost in sameMap.values where cost < sepMin {
+                    sepMin = cost
+                }
+            }
+            if sepMin < cleared[pos + 1] {
+                cleared[pos + 1] = sepMin
+            }
+        }
+
+        var node: HotwordTrieNode? = root
+        for p in pos..<n {
+            node = node?.children[chars[p]]
+            guard let cur = node else { break }
+            let termId = cur.termId
+            if termId < 0 { continue }
+
+            var startCost = termStartsAscii[termId] ? cCount : bestAtPos
+            if let sameCost = sameMap?[termId], sameCost < startCost {
+                startCost = sameCost
+            }
+            if startCost >= inf { continue }
+
+            let endPos = p + 1
+            let nextCost = startCost + 1
+            if !termEndsAscii[termId] || endPos == n {
+                if nextCost < cleared[endPos] {
+                    cleared[endPos] = nextCost
+                }
+            } else {
+                if nextCost < endedAscii[endPos] {
+                    endedAscii[endPos] = nextCost
+                }
+                if termStartsAscii[termId] && chars[endPos] == termFirstChars[termId] {
+                    if sameTermStates == nil {
+                        sameTermStates = [[Int: Int]?](repeating: nil, count: n + 1)
+                    }
+                    var targetMap = sameTermStates![endPos] ?? [:]
+                    if let prev = targetMap[termId] {
+                        if nextCost < prev { targetMap[termId] = nextCost }
+                    } else {
+                        targetMap[termId] = nextCost
+                    }
+                    sameTermStates![endPos] = targetMap
+                }
+            }
+        }
+    }
+
+    let minMatches = min(cleared[n], endedAscii[n])
+    if minMatches < inf {
+        if minMatches >= 2 { return "" }
+        if allowSingle && minMatches == 1 { return "" }
+        return text
+    }
+    if wholeOnly { return text }
+
+    var current = text
+    let wholeMap = buildSwiftNormalizedClusterMap(current)
+    let leadCutNorm = findSwiftLeadingHallucinationCut(
+        map: wholeMap,
+        root: root,
+        termStartsAscii: termStartsAscii,
+        termEndsAscii: termEndsAscii,
+        termFirstChars: termFirstChars
+    )
+    if leadCutNorm > 0 && leadCutNorm < wholeMap.chars.count {
+        current = String(current[wholeMap.normToRawIndex[leadCutNorm]...])
+    }
+    guard !current.isEmpty else { return "" }
+
+    let tailMap = leadCutNorm > 0 ? buildSwiftNormalizedClusterMap(current) : wholeMap
+    let tailCutNorm = findSwiftTrailingHallucinationCut(
+        map: tailMap,
+        revRoot: revRoot,
+        termStartsAscii: termStartsAscii,
+        termEndsAscii: termEndsAscii,
+        termLastChars: termLastChars
+    )
+    if tailCutNorm < tailMap.chars.count {
+        current = String(current[..<tailMap.normToRawIndex[tailCutNorm]])
+    }
+    return current
+}
+
 struct QwenSegmentedDecodeResult {
     let text: String
     let tokens: [Int32]
@@ -566,6 +1569,7 @@ final class QwenSegmentedDecodeEngine {
     private let maxSegmentSamples: Int
     private let rollbackTokenCount: Int
     private let expectLanguageHeader: Bool
+    private let hotwordTerms: [String]
     private let decodeFn: DecodeFn
     private let rollbackPrefixFn: RollbackPrefixFn
     private let emitJsonFn: ([String: Any]) -> Void
@@ -578,8 +1582,15 @@ final class QwenSegmentedDecodeEngine {
     private var activeSegment: [Float] = []
     private var lastDecodedCount = 0
     private var committedText = ""
+    private var committedHasTrustedRealText = false
+    private var committedPendingSingleHotword = false
     private var activeText = ""
+    private var activeTrustedRealText = ""
+    private var activePendingSingleHotword = false
+    private var retractedSegmentSingleHotword = false
+    private var pendingRetractionFinal = false
     private var confirmedTokens: [Int32] = []
+    private var activeSegmentTrimStart: Int? = nil
     private var lastEmittedText = ""
     private var stopRequested = false
     private var producerFinished = false
@@ -591,6 +1602,7 @@ final class QwenSegmentedDecodeEngine {
         maxSegmentSamples: Int = 216_000,
         rollbackTokenCount: Int = 5,
         expectLanguageHeader: Bool,
+        hotwordTerms: [String] = [],
         decodeFn: @escaping DecodeFn,
         rollbackPrefixFn: @escaping RollbackPrefixFn,
         emitJsonFn: @escaping ([String: Any]) -> Void,
@@ -601,6 +1613,7 @@ final class QwenSegmentedDecodeEngine {
         self.maxSegmentSamples = maxSegmentSamples
         self.rollbackTokenCount = rollbackTokenCount
         self.expectLanguageHeader = expectLanguageHeader
+        self.hotwordTerms = hotwordTerms
         self.decodeFn = decodeFn
         self.rollbackPrefixFn = rollbackPrefixFn
         self.emitJsonFn = emitJsonFn
@@ -663,6 +1676,66 @@ final class QwenSegmentedDecodeEngine {
         workSignal.signal()
     }
 
+    private func isAbortedNow() -> Bool {
+        lock.lock()
+        let cancel = aborted
+        lock.unlock()
+        return cancel
+    }
+
+    @discardableResult
+    private func emitJsonIfNotAborted(_ payload: [String: Any]) -> Bool {
+        lock.lock()
+        let cancel = aborted
+        if !cancel {
+            emitJsonFn(payload)
+        }
+        lock.unlock()
+        return !cancel
+    }
+
+    private func emitFinalFromCurrentState() {
+        if !lastEmittedText.isEmpty || !committedText.isEmpty || pendingRetractionFinal || retractedSegmentSingleHotword || !activeText.isEmpty {
+            let dropRetractedCommitted = !hotwordTerms.isEmpty
+                && committedPendingSingleHotword
+                && !committedHasTrustedRealText
+                && (retractedSegmentSingleHotword || pendingRetractionFinal)
+            let baseCommitted = dropRetractedCommitted ? "" : committedText
+            let rawFinalCombined = !baseCommitted.isEmpty && !activeText.isEmpty
+                ? joinTranscriptSegments(baseCommitted, activeText)
+                : (!activeText.isEmpty
+                    ? activeText
+                    : (!lastEmittedText.isEmpty && !dropRetractedCommitted ? lastEmittedText : baseCommitted))
+            let guardedCombined = hotwordTerms.isEmpty
+                ? rawFinalCombined
+                : stripVoiceHotwordHallucination(
+                    rawFinalCombined,
+                    hotwordTerms: hotwordTerms,
+                    allowSingle: false,
+                    wholeOnly: true
+                )
+            let finalCombined: String
+            if !hotwordTerms.isEmpty
+                && (retractedSegmentSingleHotword || pendingRetractionFinal)
+                && !committedHasTrustedRealText
+                && activeTrustedRealText.isEmpty {
+                finalCombined = ""
+            } else if !hotwordTerms.isEmpty && guardedCombined.isEmpty && !rawFinalCombined.isEmpty && committedHasTrustedRealText {
+                finalCombined = committedText
+            } else {
+                finalCombined = guardedCombined
+            }
+            pendingRetractionFinal = false
+            retractedSegmentSingleHotword = false
+            lastEmittedText = finalCombined
+            _ = emitJsonIfNotAborted([
+                "type": "result",
+                "text": finalCombined,
+                "isFinal": true,
+            ])
+        }
+    }
+
     func runLoop() {
         var skipNextWait = false
         while true {
@@ -696,67 +1769,336 @@ final class QwenSegmentedDecodeEngine {
             }
 
             let isFinalPass = isStop && isProducerFinished && !hasRemainingPending
-            if isFinalPass && newCount == 0 && (!lastEmittedText.isEmpty || !committedText.isEmpty) {
-                let finalCombined = !committedText.isEmpty && !activeText.isEmpty
-                    ? joinTranscriptSegments(committedText, activeText)
-                    : (!lastEmittedText.isEmpty ? lastEmittedText : committedText)
-                emitJsonFn([
-                    "type": "result",
-                    "text": finalCombined,
-                    "isFinal": true,
-                ])
+            if isFinalPass && newCount == 0 {
+                emitFinalFromCurrentState()
                 break
             }
 
             let threshold = decodedCountSnapshot == 0 ? initialStrideSamples : strideSamples
-            if newCount >= threshold || (isFinalPass && currentLen > 0) || (currentLen >= maxSegmentSamples && hasRemainingPending) {
-                let segmentCopy: [Float]
+            if (isFinalPass && currentLen > 0) || newCount >= threshold || (currentLen >= maxSegmentSamples && hasRemainingPending) {
+                let audioCopy: [Float]
                 let prefixCopy: [Int32]
+                let prevDecodedCount: Int
                 lock.lock()
-                segmentCopy = activeSegment
+                audioCopy = activeSegment
                 prefixCopy = confirmedTokens
+                prevDecodedCount = lastDecodedCount
                 lastDecodedCount = currentLen
                 lock.unlock()
 
-                if let result = try? decodeFn(
-                    segmentCopy,
-                    prefixCopy,
-                    { [weak self] in
-                        guard let self else { throw CancellationError() }
-                        self.lock.lock()
-                        let cancel = self.aborted
-                        self.lock.unlock()
-                        if cancel { throw CancellationError() }
+                let hasTrustedText = !activeTrustedRealText.isEmpty || (hotwordTerms.isEmpty && !activeText.isEmpty)
+                let hasPriorActiveState = !activeText.isEmpty || !activeTrustedRealText.isEmpty || retractedSegmentSingleHotword || pendingRetractionFinal
+                let speechBounds = scanSpeechEnergyRange(audioCopy[...], sampleRate: 16_000, stopOnFirst: false)
+                let hasNewSpeech: Bool = {
+                    guard let speechBounds else { return false }
+                    return prevDecodedCount == 0 || speechBounds.last >= prevDecodedCount
+                }()
+                let onlyTrailingSilence = (speechBounds != nil) && !hasNewSpeech && hasPriorActiveState
+
+                if onlyTrailingSilence {
+                    // New samples contain only trailing silence; keep prior active/committed text without re-decoding.
+                    if isFinalPass {
+                        emitFinalFromCurrentState()
+                        break
                     }
-                ) {
-                    let rawText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let text = sanitizeAsrRepetitionLoop(rawText)
-                    let hitRepetitionLoop = text != rawText
-                    activeText = text
-                    if hitRepetitionLoop {
-                        confirmedTokens = []
-                    } else if !isFinalPass {
-                        confirmedTokens = rollbackPrefixFn(
-                            result.tokens,
-                            rollbackTokenCount,
-                            expectLanguageHeader
+                } else {
+                    let decodeAudio: [Float]
+                    if speechBounds == nil {
+                        decodeAudio = []
+                        activeSegmentTrimStart = nil
+                    } else if !prefixCopy.isEmpty {
+                        let fixedStart = activeSegmentTrimStart ?? 0
+                        decodeAudio = trimTrailingSilence(audioCopy, fixedStart: fixedStart)
+                    } else if let trimmed = trimSilenceEdgesWithRange(audioCopy) {
+                        decodeAudio = trimmed.samples
+                        activeSegmentTrimStart = trimmed.range.lowerBound
+                    } else {
+                        decodeAudio = []
+                        activeSegmentTrimStart = nil
+                    }
+
+                    if decodeAudio.isEmpty && (!hasTrustedText || isFinalPass) {
+                        // Pure silence / faint noise floor: skip ASR decode so hotwords context cannot hallucinate.
+                        if isFinalPass && (!lastEmittedText.isEmpty || !committedText.isEmpty || pendingRetractionFinal || activePendingSingleHotword) {
+                            let finalCombined: String
+                            if hotwordTerms.isEmpty {
+                                finalCombined = !lastEmittedText.isEmpty ? lastEmittedText : committedText
+                            } else {
+                                finalCombined = (!lastEmittedText.isEmpty && !activePendingSingleHotword) ? lastEmittedText : committedText
+                            }
+                            pendingRetractionFinal = false
+                            activePendingSingleHotword = false
+                            lastEmittedText = finalCombined
+                            _ = emitJsonIfNotAborted([
+                                "type": "result",
+                                "text": finalCombined,
+                                "isFinal": true,
+                            ])
+                        }
+                    } else if !decodeAudio.isEmpty, let result = try? decodeFn(
+                        decodeAudio,
+                        prefixCopy,
+                        { [weak self] in
+                            guard let self else { throw CancellationError() }
+                            if self.isAbortedNow() { throw CancellationError() }
+                        }
+                    ) {
+                        if isAbortedNow() {
+                            break
+                        }
+                        let rawText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasHotwords = !hotwordTerms.isEmpty
+                        if !hasHotwords {
+                            let previousActiveText = activeText
+                            let text = sanitizeAsrRepetitionLoop(rawText)
+                            let hitRepetitionLoop = text != rawText
+                            if isFinalPass && text.isEmpty && !previousActiveText.isEmpty {
+                                activeText = previousActiveText
+                            } else {
+                                activeText = text
+                            }
+                            if hitRepetitionLoop {
+                                confirmedTokens = []
+                                activeSegmentTrimStart = nil
+                            } else if !isFinalPass {
+                                confirmedTokens = rollbackPrefixFn(
+                                    result.tokens,
+                                    rollbackTokenCount,
+                                    expectLanguageHeader
+                                )
+                            }
+                            var combined = joinTranscriptSegments(committedText, activeText)
+                            if isFinalPass && combined.isEmpty && !lastEmittedText.isEmpty && !hitRepetitionLoop {
+                                combined = lastEmittedText
+                            }
+                            if !combined.isEmpty && (combined != lastEmittedText || isFinalPass) {
+                                lastEmittedText = combined
+                                if !emitJsonIfNotAborted([
+                                    "type": "result",
+                                    "text": combined,
+                                    "isFinal": isFinalPass,
+                                ]) {
+                                    break
+                                }
+                            }
+                        } else {
+                        let preHallucination = stripVoiceHotwordHallucination(
+                            rawText,
+                            hotwordTerms: hotwordTerms,
+                            allowSingle: false
                         )
+                        let afterRepetition = sanitizeAsrRepetitionLoop(preHallucination)
+                        let text = stripVoiceHotwordHallucination(
+                            afterRepetition,
+                            hotwordTerms: hotwordTerms,
+                            allowSingle: false
+                        )
+                        let hitHotwordHallucination = !rawText.isEmpty && text.isEmpty && (preHallucination.isEmpty || !afterRepetition.isEmpty)
+                        let hitAnyGuard = text != rawText
+                        let hasRealNonHotword = !text.isEmpty && !stripVoiceHotwordHallucination(
+                            text,
+                            hotwordTerms: hotwordTerms,
+                            allowSingle: true
+                        ).isEmpty
+                        let hadRetractedSingleHotword = pendingRetractionFinal || retractedSegmentSingleHotword
+                        let blockedRetractedSingleHotword =
+                            hadRetractedSingleHotword
+                            && !hasRealNonHotword
+                            && activeTrustedRealText.isEmpty
+                        let blockedTrustedOverwriteSingleHotword =
+                            isFinalPass
+                            && !text.isEmpty
+                            && !hasRealNonHotword
+                            && !activeTrustedRealText.isEmpty
+
+                        if hitHotwordHallucination
+                            || blockedRetractedSingleHotword
+                            || blockedTrustedOverwriteSingleHotword
+                            || (text.isEmpty && (activePendingSingleHotword || !activeTrustedRealText.isEmpty)) {
+                            confirmedTokens = []
+                            activeSegmentTrimStart = nil
+                            let dropRetractedCommitted =
+                                committedPendingSingleHotword
+                                && !committedHasTrustedRealText
+                                && (retractedSegmentSingleHotword || pendingRetractionFinal || activePendingSingleHotword)
+                            let trustedCommitted = dropRetractedCommitted ? "" : committedText
+                            if !activeTrustedRealText.isEmpty {
+                                activeText = activeTrustedRealText
+                                let combined = joinTranscriptSegments(trustedCommitted, activeText)
+                                if !combined.isEmpty && (combined != lastEmittedText || isFinalPass) {
+                                    lastEmittedText = combined
+                                    pendingRetractionFinal = false
+                                    retractedSegmentSingleHotword = false
+                                    if !emitJsonIfNotAborted([
+                                        "type": "result",
+                                        "text": combined,
+                                        "isFinal": isFinalPass,
+                                    ]) {
+                                        break
+                                    }
+                                }
+                            } else if !trustedCommitted.isEmpty {
+                                activeText = ""
+                                if activePendingSingleHotword {
+                                    retractedSegmentSingleHotword = true
+                                }
+                                activePendingSingleHotword = false
+                                if isFinalPass {
+                                    retractedSegmentSingleHotword = false
+                                }
+                                if trustedCommitted != lastEmittedText || isFinalPass {
+                                    lastEmittedText = trustedCommitted
+                                    pendingRetractionFinal = false
+                                    if !emitJsonIfNotAborted([
+                                        "type": "result",
+                                        "text": trustedCommitted,
+                                        "isFinal": isFinalPass,
+                                    ]) {
+                                        break
+                                    }
+                                }
+                            } else if activePendingSingleHotword || blockedRetractedSingleHotword || blockedTrustedOverwriteSingleHotword {
+                                activeText = ""
+                                if activePendingSingleHotword {
+                                    retractedSegmentSingleHotword = true
+                                }
+                                activePendingSingleHotword = false
+                                if isFinalPass {
+                                    retractedSegmentSingleHotword = false
+                                }
+                                if !lastEmittedText.isEmpty || (isFinalPass && (pendingRetractionFinal || blockedRetractedSingleHotword)) {
+                                    lastEmittedText = ""
+                                    pendingRetractionFinal = !isFinalPass
+                                    if !emitJsonIfNotAborted([
+                                        "type": "result",
+                                        "text": "",
+                                        "isFinal": isFinalPass,
+                                    ]) {
+                                        break
+                                    }
+                                }
+                            } else {
+                                activeText = ""
+                            }
+                        } else {
+                            activeText = text
+                            if !text.isEmpty {
+                                if hasRealNonHotword {
+                                    activeTrustedRealText = text
+                                    activePendingSingleHotword = false
+                                    retractedSegmentSingleHotword = false
+                                    if !committedText.isEmpty {
+                                        committedHasTrustedRealText = true
+                                        committedPendingSingleHotword = false
+                                    }
+                                } else if activeTrustedRealText.isEmpty {
+                                    activePendingSingleHotword = true
+                                }
+                            }
+                            if hitAnyGuard {
+                                confirmedTokens = []
+                                activeSegmentTrimStart = nil
+                            } else if !isFinalPass {
+                                confirmedTokens = rollbackPrefixFn(
+                                    result.tokens,
+                                    rollbackTokenCount,
+                                    expectLanguageHeader
+                                )
+                            }
+                            let rawCombined = joinTranscriptSegments(committedText, activeText)
+                            let combined = stripVoiceHotwordHallucination(
+                                rawCombined,
+                                hotwordTerms: hotwordTerms,
+                                allowSingle: false,
+                                wholeOnly: true
+                            )
+                            if !rawCombined.isEmpty && combined.isEmpty {
+                                // Cross-segment concatenation formed a pure repeated-hotword hallucination:
+                                // retract instead of emitting "IM.codes IM.codes".
+                                activeText = ""
+                                activePendingSingleHotword = false
+                                confirmedTokens = []
+                                activeSegmentTrimStart = nil
+                                if !committedHasTrustedRealText {
+                                    committedText = ""
+                                    committedPendingSingleHotword = false
+                                }
+                                retractedSegmentSingleHotword = true
+                                if !lastEmittedText.isEmpty || isFinalPass {
+                                    lastEmittedText = ""
+                                    pendingRetractionFinal = !isFinalPass
+                                    if !emitJsonIfNotAborted([
+                                        "type": "result",
+                                        "text": "",
+                                        "isFinal": isFinalPass,
+                                    ]) {
+                                        break
+                                    }
+                                }
+                            } else {
+                                if !combined.isEmpty && (combined != lastEmittedText || isFinalPass) {
+                                    lastEmittedText = combined
+                                    pendingRetractionFinal = false
+                                    if isFinalPass && hasRealNonHotword {
+                                        retractedSegmentSingleHotword = false
+                                    }
+                                    if !emitJsonIfNotAborted([
+                                        "type": "result",
+                                        "text": combined,
+                                        "isFinal": isFinalPass,
+                                    ]) {
+                                        break
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let combined = joinTranscriptSegments(committedText, activeText)
-                    if !combined.isEmpty && (combined != lastEmittedText || isFinalPass) {
-                        lastEmittedText = combined
-                        emitJsonFn([
+                } else {
+                    if isAbortedNow() {
+                        break
+                    }
+                    if isFinalPass && (!lastEmittedText.isEmpty || !committedText.isEmpty || pendingRetractionFinal) {
+                        let rawFinal = !lastEmittedText.isEmpty ? lastEmittedText : committedText
+                        let sanitizedFinal = hotwordTerms.isEmpty
+                            ? rawFinal
+                            : stripVoiceHotwordHallucination(rawFinal, hotwordTerms: hotwordTerms, allowSingle: false, wholeOnly: true)
+                        let finalCombined = (retractedSegmentSingleHotword && !committedHasTrustedRealText && !sanitizedFinal.isEmpty && stripVoiceHotwordHallucination(sanitizedFinal, hotwordTerms: hotwordTerms, allowSingle: true).isEmpty)
+                            ? ""
+                            : sanitizedFinal
+                        pendingRetractionFinal = false
+                        _ = emitJsonIfNotAborted([
                             "type": "result",
-                            "text": combined,
-                            "isFinal": isFinalPass,
+                            "text": finalCombined,
+                            "isFinal": true,
                         ])
                     }
                 }
+                } // end !onlyTrailingSilence
 
                 if !isFinalPass && currentLen >= maxSegmentSamples {
-                    committedText = joinTranscriptSegments(committedText, activeText)
+                    let nextCommitted = hotwordTerms.isEmpty
+                        ? joinTranscriptSegments(committedText, activeText)
+                        : stripVoiceHotwordHallucination(
+                            joinTranscriptSegments(committedText, activeText),
+                            hotwordTerms: hotwordTerms,
+                            allowSingle: false,
+                            wholeOnly: true
+                        )
+                    if !activeTrustedRealText.isEmpty || (hotwordTerms.isEmpty && !activeText.isEmpty) {
+                        committedHasTrustedRealText = true
+                        committedPendingSingleHotword = false
+                    } else if !hotwordTerms.isEmpty && !committedHasTrustedRealText && !nextCommitted.isEmpty {
+                        committedPendingSingleHotword = true
+                    } else if nextCommitted.isEmpty && !committedHasTrustedRealText {
+                        committedHasTrustedRealText = false
+                        committedPendingSingleHotword = false
+                    }
+                    committedText = nextCommitted
                     activeText = ""
+                    activeTrustedRealText = ""
+                    activePendingSingleHotword = false
                     confirmedTokens = []
+                    activeSegmentTrimStart = nil
                     lock.lock()
                     activeSegment.removeAll(keepingCapacity: true)
                     lastDecodedCount = 0
@@ -784,7 +2126,8 @@ final class QwenStreamingSession {
     private let rollbackTokenCount = 5
 
     private let model: Qwen3ASRModel
-    private let hotwords: String?
+    private let hotwordsContext: String?
+    private let hotwordTerms: [String]
     private let decodeQueue: DispatchQueue
     private let unloadOnFinish: Bool
     private let captureQueue = DispatchQueue(label: "com.imcodes.pc-app.qwen3asr.capture", qos: .userInteractive)
@@ -807,19 +2150,22 @@ final class QwenStreamingSession {
 
     init(
         model: Qwen3ASRModel,
-        hotwords: String?,
+        hotwordsContext: String?,
+        hotwordTerms: [String],
         decodeQueue: DispatchQueue,
         unloadOnFinish: Bool
     ) {
         self.model = model
-        self.hotwords = hotwords
+        self.hotwordsContext = hotwordsContext
+        self.hotwordTerms = hotwordTerms
         self.decodeQueue = decodeQueue
         self.unloadOnFinish = unloadOnFinish
     }
 
     private func makeDecodeEngine(language: String?) -> QwenSegmentedDecodeEngine {
         let model = self.model
-        let hotwords = self.hotwords
+        let hotwordsContext = self.hotwordsContext
+        let hotwordTerms = self.hotwordTerms
         let sampleRate = self.sampleRate
         let rollbackTokenCount = self.rollbackTokenCount
         let maxSegmentSamples = self.maxSegmentSamples
@@ -827,11 +2173,12 @@ final class QwenStreamingSession {
             maxSegmentSamples: maxSegmentSamples,
             rollbackTokenCount: rollbackTokenCount,
             expectLanguageHeader: language == nil,
+            hotwordTerms: hotwordTerms,
             decodeFn: { samples, prefixTokens, checkCancellation in
                 let options = Qwen3DecodingOptions(
                     maxTokens: 192,
                     language: language,
-                    context: hotwords
+                    context: hotwordsContext
                 )
                 let result = try model.transcribeSegmentWithCancellation(
                     audio: samples,
@@ -1272,7 +2619,7 @@ final class QwenStreamingSession {
 
 final class QwenServeRunner {
     private let model: Qwen3ASRModel
-    private let hotwords: String?
+    private let hotwords: [String]
     private let decodeQueue: DispatchQueue
     private let sessionLock = NSLock()
     private var activeSession: QwenStreamingSession?
@@ -1280,7 +2627,7 @@ final class QwenServeRunner {
     private let maxPrefillSamples = 16_000 * 30
     private var shuttingDown = false
 
-    init(model: Qwen3ASRModel, hotwords: String?, decodeQueue: DispatchQueue) {
+    init(model: Qwen3ASRModel, hotwords: [String], decodeQueue: DispatchQueue) {
         self.model = model
         self.hotwords = hotwords
         self.decodeQueue = decodeQueue
@@ -1353,9 +2700,11 @@ final class QwenServeRunner {
                 }
                 let localeTag = json["locale"] as? String
                 let deviceUID = json["device"] as? String
+                let mergedHotwords = mergeSessionHotwords(base: hotwords, requestHotwords: json["hotwords"])
                 let session = QwenStreamingSession(
                     model: model,
-                    hotwords: hotwords,
+                    hotwordsContext: mergedHotwords.context,
+                    hotwordTerms: mergedHotwords.filterTerms,
                     decodeQueue: decodeQueue,
                     unloadOnFinish: false
                 )
@@ -1384,9 +2733,11 @@ final class QwenServeRunner {
                 prefilledPcm.removeAll(keepingCapacity: false)
                 stopActiveSession(abort: true, wait: true)
                 let localeTag = json["locale"] as? String
+                let mergedHotwords = mergeSessionHotwords(base: hotwords, requestHotwords: json["hotwords"])
                 let session = QwenStreamingSession(
                     model: model,
-                    hotwords: hotwords,
+                    hotwordsContext: mergedHotwords.context,
+                    hotwordTerms: mergedHotwords.filterTerms,
                     decodeQueue: decodeQueue,
                     unloadOnFinish: false
                 )
@@ -1509,9 +2860,11 @@ case "listen":
     guard let model = loadMlxModel(modelDir: modelDir, variant: parsed.variant, onQueue: decodeQueue) else {
         exit(1)
     }
+    let staticHotwords = readHotwords(from: modelDir)
     let session = QwenStreamingSession(
         model: model,
-        hotwords: readHotwords(from: modelDir),
+        hotwordsContext: staticHotwords.isEmpty ? nil : staticHotwords.joined(separator: ", "),
+        hotwordTerms: staticHotwords,
         decodeQueue: decodeQueue,
         unloadOnFinish: true
     )

@@ -341,15 +341,28 @@ const ENROLLMENT_MAGIC_BYTE_LENGTH = ENROLLMENT_BLOB_MAGIC.length;
 export const ENROLLMENT_MAX_TRAILER_BYTES =
   ENROLLMENT_BLOB_MAX_BODY_BYTES + ENROLLMENT_MAGIC_BYTE_LENGTH + 4 + 1;
 
+// The bootstrap page embeds this factory as inline JS, so it has no free variables.
+export function createEnrollmentTrailerEncoder(magic: string, version: number, maxBodyBytes: number) {
+  return (blob: EnrollmentBlob): Uint8Array<ArrayBuffer> => {
+    const encoder = new TextEncoder();
+    const body = encoder.encode(JSON.stringify(blob));
+    if (body.length > maxBodyBytes) throw new Error('enrollment_blob_too_large');
+    const trailer = new Uint8Array(body.length + 4 + magic.length + 1);
+    trailer.set(body);
+    new DataView(trailer.buffer).setUint32(body.length, body.length, true);
+    trailer.set(encoder.encode(magic), body.length + 4);
+    trailer[trailer.length - 1] = version;
+    return trailer;
+  };
+}
+
+const encodeEnrollmentTrailerBytes = createEnrollmentTrailerEncoder(
+  ENROLLMENT_BLOB_MAGIC, ENROLLMENT_BLOB_VERSION, ENROLLMENT_BLOB_MAX_BODY_BYTES,
+);
+
 /** Encode the fixed-footer trailer to append to a prebuilt executable. */
 export function encodeEnrollmentTrailer(blob: EnrollmentBlob): Buffer {
-  const body = Buffer.from(JSON.stringify(blob), 'utf8');
-  if (body.length > ENROLLMENT_BLOB_MAX_BODY_BYTES) throw new Error('enrollment_blob_too_large');
-  const len = Buffer.alloc(4);
-  len.writeUInt32LE(body.length, 0);
-  const magic = Buffer.from(ENROLLMENT_BLOB_MAGIC, 'ascii');
-  const version = Buffer.from([ENROLLMENT_BLOB_VERSION]);
-  return Buffer.concat([body, len, magic, version]);
+  return Buffer.from(encodeEnrollmentTrailerBytes(blob).buffer);
 }
 
 /**

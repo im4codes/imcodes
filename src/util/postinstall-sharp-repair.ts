@@ -17,7 +17,7 @@
  * `install/` subdir — `install/check.js` is missing, the fallback
  * `npm run build` walks UP the script-resolution chain, finds imcodes's
  * own `"build": "tsc"`, tsc isn't on the install-context PATH, exits 127,
- * and the whole `npm i -g imcodes` aborts. Real-world hit on big@213.
+ * and the whole `npm i -g imcodes` aborts. Real-world hit on node-213.
  *
  * The prepack hook already neutralizes every imcodes lifecycle script
  * to `echo …` so that fallback-up no longer explodes — but a SUCCESSFUL

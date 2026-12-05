@@ -213,11 +213,29 @@ export const CONTROLLED_NODE_ARTIFACT_HEADERS = {
   FILENAME: 'x-imcodes-node-artifact-filename',
   VERSION: 'x-imcodes-node-artifact-version',
   ABI_PROFILE: 'x-imcodes-node-artifact-abi-profile',
+  RUNTIME_ARCH: 'x-imcodes-node-runtime-arch',
   AUTHENTICODE_SIGNER_SHA256: 'x-imcodes-node-artifact-authenticode-signer-sha256',
   REMOTE_DESKTOP_PROTOCOL_VERSION: 'x-imcodes-remote-desktop-protocol-version',
   RELEASE_MANIFEST_SHA256: 'x-imcodes-node-release-manifest-sha256',
   EXTERNAL_REDIRECT: 'x-imcodes-external-artifact-redirect',
 } as const;
+
+/**
+ * Resolve a controlled node's concrete runtime architecture (`'x64'` | `'arm64'`),
+ * preferring a valid caller-declared header over the enrolled DB row while
+ * safely ignoring unrecognized values such as `'universal'`.
+ */
+export function resolveControlledNodeRuntimeArch(
+  headerArch?: unknown,
+  dbArch?: unknown,
+): ControlledNodeArch | null {
+  for (const candidate of [headerArch, dbArch]) {
+    if (typeof candidate !== 'string') continue;
+    const normalized = candidate.trim().toLowerCase();
+    if (isControlledNodeArch(normalized)) return normalized;
+  }
+  return null;
+}
 
 export const CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN = '1';
 export const CONTROLLED_NODE_EXTERNAL_MAX_REDIRECTS = 5;
@@ -389,19 +407,19 @@ export const CONTROLLED_NODE_TICKET_TTL_MS: Readonly<
  * How many downloads a ticket admits, per delivery mode.
  *
  * `browser` enrols one machine, with spare attempts so a failed download is
- * recoverable. `remote_link` uses `null` deliberately: it may be carried to any
- * number of machines until explicit revocation and must never fail because a
- * consume counter crossed an arbitrary threshold. The install command is a
- * separate, ten-year credential whose bounded fleet budget remains unchanged.
+ * recoverable. `remote_link` and `install_command` both use `null`
+ * deliberately: they may be carried to any number of machines until explicit
+ * revocation/expiry and must never fail because a consume counter crossed an
+ * arbitrary threshold.
  *
  * `null` is persisted as SQL NULL. Do not replace it with a very large integer:
  * doing so would only hide a finite limit and eventually make an otherwise-live
- * link fail for the wrong reason.
+ * credential fail for the wrong reason.
  */
 export const CONTROLLED_NODE_TICKET_MAX_CONSUMES = {
   [CONTROLLED_NODE_TICKET_DELIVERY.BROWSER]: 3,
   [CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK]: null,
-  [CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]: 500,
+  [CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]: null,
 } as const satisfies Readonly<Record<ControlledNodeTicketDelivery, number | null>>;
 
 /**
@@ -475,6 +493,34 @@ export function controlledNodeTicketTtlMs(delivery?: ControlledNodeTicketDeliver
 export const CONTROLLED_NODE_ENROLL_AUDIT_ACTION = {
   TICKET_REVOKE: 'enroll.v2.ticket.revoke',
 } as const;
+
+/** Mount-relative and full API paths for listing active stable remote-link bindings (metadata only). */
+export const CONTROLLED_NODE_REMOTE_LINKS_SUBPATH = '/v2/tickets/remote-links';
+export const CONTROLLED_NODE_REMOTE_LINKS_PATH = '/api/enroll/v2/tickets/remote-links';
+
+export const CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS = {
+  UNGROUPED: 'ungrouped',
+  ACTIVE: 'active',
+  DELETED: 'deleted',
+  UNAUTHORIZED: 'unauthorized',
+} as const;
+
+export const CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING = 'controlled_node_target_group_rollout_pending';
+
+export type ControlledNodeRemoteLinkTeamStatus =
+  (typeof CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS)[keyof typeof CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS];
+
+export interface ControlledNodeRemoteLinkMetadata {
+  ticketId: string;
+  os: string;
+  arch: string;
+  abiProfile: string;
+  hostServerId: string | null;
+  targetTeamId: string | null;
+  teamName: string | null;
+  teamStatus: ControlledNodeRemoteLinkTeamStatus;
+  createdAt: number;
+}
 
 /**
  * Download budget for a delivery mode, validated for the same reason as the

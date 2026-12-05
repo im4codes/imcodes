@@ -6,14 +6,27 @@ import { MESSAGE_PINS_API_PATH } from './message-pins.js';
 import { CAPABILITY_HTTP_PATH } from './capability-management.js';
 import {
   CLOUD_DOCS_API_PATH,
+  CLOUD_DOCS_AUTO_SUMMARY_FAIL_SUBPATH,
+  CLOUD_DOCS_AUTO_SUMMARY_HEARTBEAT_PATH,
+  CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH,
+  CLOUD_DOCS_AUTO_SUMMARY_SUBPATH,
   CLOUD_DOCS_CONVERT_SUBPATH,
+  CLOUD_DOCS_DOC_STATE_SUBPATH,
   CLOUD_DOCS_DOCBUILDER_SUBPATH,
   CLOUD_DOCS_FILE_SUBPATH,
+  CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
+  CLOUD_DOCS_INSPECT_SUBPATH,
+  CLOUD_DOCS_OPS_SUBPATH,
   RECENT_DOCUMENTS_API_PATH,
 } from './cloud-docs.js';
 import { WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT } from './worker-session-snapshot.js';
 import { CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH } from './controlled-node-artifacts.js';
 import { USAGE_INGEST_ROUTE_SUFFIX } from './usage-analytics.js';
+import { PORT_FORWARD_API_PATH } from './port-forward.js';
+import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
+import { CRON_RESTRICTED_ROUTE_SEGMENT } from './shared-machine-authority.js';
+import { CLI_CONTROL_DAEMON_SUBPATH } from './cli-control.js';
+import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-extensions.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -44,6 +57,8 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', ALIAS_API_PATH),
   full('POST', ALIAS_API_PATH),
   full('DELETE', `${ALIAS_API_PATH}/:name`),
+  full('GET', VOICE_HOTWORDS_API_PATH),
+  full('PUT', VOICE_HOTWORDS_API_PATH),
   full('GET', MESSAGE_PINS_API_PATH),
   full('GET', `${MESSAGE_PINS_API_PATH}/:id`),
   full('POST', MESSAGE_PINS_API_PATH),
@@ -68,6 +83,11 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('HEAD', CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH),
   full('POST', '/api/machine/exec'),
   full('POST', '/api/machine/computer-use'),
+  full('POST', PORT_FORWARD_API_PATH),
+  full('GET', PORT_FORWARD_API_PATH),
+  full('DELETE', PORT_FORWARD_API_PATH),
+  full('DELETE', `${PORT_FORWARD_API_PATH}/:tunnelId`),
+  { method: 'POST', path: `${server}/heartbeat`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   full('POST', `${server}/machine-direct-upload`),
   full('POST', `${server}/machine-direct-fetch`),
   full('POST', `${server}/machine-file-handle`),
@@ -82,15 +102,20 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${server}/bindings`),
   full('DELETE', `${server}/bindings`),
   full('GET', `${server}/shared-context/runtime-config/daemon`),
+  full('POST', `${server}/shared-context/compress-proxy`),
   full('POST', `${server}/shared-context/processed`),
+  full('POST', `${server}/shared-context/supersede`),
   full('POST', `${server}/shared-context/authored-bindings`),
   full('POST', `${server}/shared-context/resolve-namespace`),
   full('GET', `${server}/supervision/user-defaults/daemon`),
   full('PUT', `${server}/supervision/user-defaults/daemon`),
+  full('GET', `${server}/${CLI_CONTROL_DAEMON_SUBPATH}`),
   full('GET', `${server}/repo-callbacks/daemon`),
   full('POST', `${server}/${USAGE_INGEST_ROUTE_SUFFIX}`),
   full('POST', '/api/outbound'),
   full('GET', CLOUD_DOCS_API_PATH),
+  full('GET', `${CLOUD_DOCS_API_PATH}/skill-index`),
+  full('POST', `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_IDENTITY_AUTH_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/teams`),
   full('GET', `${CLOUD_DOCS_API_PATH}/shares/:targetKind/:id`),
   full('POST', `${CLOUD_DOCS_API_PATH}/shares`),
@@ -103,7 +128,15 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${CLOUD_DOCS_API_PATH}/files`),
   full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_DOCBUILDER_SUBPATH}`),
   full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_CONVERT_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_INSPECT_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_OPS_SUBPATH}`),
+  full('GET', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_OPS_SUBPATH}/:opId`),
+  full('GET', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_DOC_STATE_SUBPATH}`),
   full('PUT', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_FILE_SUBPATH}`),
+  full('POST', `/api${CLOUD_DOCS_AUTO_SUMMARY_HEARTBEAT_PATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_AUTO_SUMMARY_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_AUTO_SUMMARY_FAIL_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/:id/content`),
   full('PUT', `${CLOUD_DOCS_API_PATH}/:id/content`),
   full('GET', `${CLOUD_DOCS_API_PATH}/:id/download`),
@@ -111,25 +144,89 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('DELETE', `${CLOUD_DOCS_API_PATH}/:id`),
   full('GET', RECENT_DOCUMENTS_API_PATH),
   // Current and released clients use the serverId mount for pod affinity.
-  ...[`${server}/cron`].flatMap((cron) => [
-    full('GET', cron), full('POST', cron),
-    full('PUT', `${cron}/:id`), full('DELETE', `${cron}/:id`),
-    full('PATCH', `${cron}/:id/status`),
-  ]),
+  full('GET', `${server}/cron`),
+  full('POST', `${server}/cron`),
+  full('PUT', `${server}/cron/:id`),
+  full('DELETE', `${server}/cron/:id`),
+  full('PATCH', `${server}/cron/:id/status`),
+  // Dedicated external-CLI restricted cron mount: old servers without this entry fail closed 403/404.
+  full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}`),
+  full('POST', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}`),
+  full('PUT', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id`),
+  full('DELETE', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id`),
+  full('PATCH', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id/status`),
+  full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/executions`),
+  full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id/executions`),
+  full('GET', MCP_EXTENSIONS_API_PATH),
+  full('POST', MCP_EXTENSIONS_INVOKE_API_PATH),
+  full('POST', '/api/shared-context/memory/:id/retire'),
+  full('GET', '/api/shared-context/memory/:id/retire'),
 ];
 
-const compiled = DAEMON_TOKEN_ROUTES.map((route) => ({
-  route,
-  segments: route.path.split('/'),
-}));
+type CompiledDaemonTokenRoute = {
+  route: DaemonTokenRoute;
+  segments: string[];
+};
 
-/** Match the raw URL path, as Hono does: encoded identifiers stay one segment. */
-export function matchDaemonTokenRoute(method: string, path: string, role: NodeRole): DaemonTokenRoute | undefined {
+const compileDaemonTokenRoutes = (routes: readonly DaemonTokenRoute[]): CompiledDaemonTokenRoute[] =>
+  routes.map((route) => ({
+    route,
+    segments: route.path.split('/'),
+  }));
+
+const compiled = compileDaemonTokenRoutes(DAEMON_TOKEN_ROUTES);
+
+/** Match a declared route allowlist against the raw URL path. */
+export function matchDeclaredDaemonTokenRoute(
+  routes: readonly DaemonTokenRoute[],
+  method: string,
+  path: string,
+  role: NodeRole,
+): DaemonTokenRoute | undefined {
   const segments = path.split('?')[0]!.split('/');
-  return compiled.find(({ route, segments: pattern }) => route.method === method
+  const entries = routes === DAEMON_TOKEN_ROUTES ? compiled : compileDaemonTokenRoutes(routes);
+  return entries.find(({ route, segments: pattern }) => route.method === method
     && route.roles.includes(role)
     && pattern.length === segments.length
     && pattern.every((segment, i) => segment.startsWith(':') ? Boolean(segments[i]) : segment === segments[i]))?.route;
+}
+
+/** Strict literal-path predicate for plugin-declared FULL daemon routes (no params/wildcards/queries). */
+export function isLiteralPluginDaemonTokenPath(path: string): boolean {
+  return (
+    typeof path === 'string'
+    && path.startsWith('/api/')
+    && path.length > 5
+    && !path.endsWith('/')
+    && !path.includes('//')
+    && !path.includes('*')
+    && !path.includes('?')
+    && !/\s/.test(path)
+    && !path.includes(':')
+    && !path.includes('{')
+    && !path.includes('}')
+  );
+}
+
+/** Match strictly by literal HTTP method, literal path, and role (no :param expansion). */
+export function matchLiteralDaemonTokenRoute(
+  routes: readonly DaemonTokenRoute[],
+  method: string,
+  path: string,
+  role: NodeRole,
+): DaemonTokenRoute | undefined {
+  const rawPath = path.split('?')[0]!;
+  if (!isLiteralPluginDaemonTokenPath(rawPath)) return undefined;
+  return routes.find((route) =>
+    route.method === method
+    && route.roles.includes(role)
+    && isLiteralPluginDaemonTokenPath(route.path)
+    && route.path === rawPath);
+}
+
+/** Match the raw URL path, as Hono does: encoded identifiers stay one segment. */
+export function matchDaemonTokenRoute(method: string, path: string, role: NodeRole): DaemonTokenRoute | undefined {
+  return matchDeclaredDaemonTokenRoute(DAEMON_TOKEN_ROUTES, method, path, role);
 }
 
 /** Shared client-side admission check. Preserve the path AND pod-sticky query. */

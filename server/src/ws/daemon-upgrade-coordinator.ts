@@ -52,7 +52,7 @@ export interface RequestDaemonUpgradeInput {
   force?: boolean;
   /** Controlled nodes consume image-embedded native artifacts, not npm. */
   skipPublicationGate?: boolean;
-  isDaemonReady: () => boolean;
+  isDaemonReady: (context?: { force?: boolean }) => boolean;
   isStillCurrent?: () => boolean;
   send: (message: Record<string, unknown>) => void;
   now?: number;
@@ -176,7 +176,9 @@ export class DaemonUpgradeCoordinator {
       current.source = effectiveInput.source;
       this.applyForce(current, input);
       current.updatedAt = now;
-      if (!effectiveInput.isDaemonReady()) {
+      if (!effectiveInput.isDaemonReady({
+        force: current.source === DAEMON_UPGRADE_SOURCE.MANUAL && current.force === true,
+      })) {
         current.status = 'pending_offline';
         return {
           ok: true,
@@ -217,7 +219,9 @@ export class DaemonUpgradeCoordinator {
     state.updatedAt = now;
     this.current = state;
 
-    if (!effectiveInput.isDaemonReady()) {
+    if (!effectiveInput.isDaemonReady({
+      force: state.source === DAEMON_UPGRADE_SOURCE.MANUAL && state.force === true,
+    })) {
       state.status = 'pending_offline';
       return {
         ok: true,
@@ -241,7 +245,9 @@ export class DaemonUpgradeCoordinator {
   flushPending(input: Omit<RequestDaemonUpgradeInput, 'targetVersion' | 'source'>): RequestDaemonUpgradeResult | null {
     const state = this.current;
     if (!state || (state.status !== 'pending_offline' && state.status !== 'pending_publication')) return null;
-    if (!input.isDaemonReady()) {
+    if (!input.isDaemonReady({
+      force: state.source === DAEMON_UPGRADE_SOURCE.MANUAL && state.force === true,
+    })) {
       return {
         ok: true,
         upgradeId: state.upgradeId,
@@ -483,7 +489,12 @@ export class DaemonUpgradeCoordinator {
 
   private resumeAfterPublication(state: UpgradeState, input: RequestDaemonUpgradeInput): void {
     if (this.current !== state || state.status !== 'pending_publication') return;
-    if (!input.isDaemonReady() || input.isStillCurrent?.() === false) return;
+    if (
+      !input.isDaemonReady({
+        force: state.source === DAEMON_UPGRADE_SOURCE.MANUAL && state.force === true,
+      })
+      || input.isStillCurrent?.() === false
+    ) return;
     const now = Date.now();
     this.sendNow(state, input, now);
   }

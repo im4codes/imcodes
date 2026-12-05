@@ -13,12 +13,199 @@
  * storage no longer loses it on a resize.
  */
 import { TASK_PAIR_STATUS_PANEL_STORAGE_KEY } from '@shared/task-pair.js';
+import { getDomRectToLayoutScale } from './ui-scale.js';
 
 /** The key prefix of the per-sub-session map an earlier version wrote; it is no longer used and is removed once per page load. */
 export const LEGACY_SESSION_MAP_KEY_PREFIX = `${TASK_PAIR_STATUS_PANEL_STORAGE_KEY}.sessions` as const;
 
 /** A phone's short side is below this (CSS px); tablets and desktop windows are above it. */
 export const PHONE_SHORT_SIDE_MAX_PX = 600;
+
+/** Lightweight window event dispatched when navigating to a task session to collapse covering panels. */
+export const TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT = 'deck:collapse-task-panel-overlay' as const;
+
+export interface PendingTaskPanelCollapseTarget {
+  serverId?: string | null;
+  sessionName: string;
+  nonce: number;
+}
+
+let pendingCollapseTarget: PendingTaskPanelCollapseTarget | null = null;
+
+let collapseNonceCounter = 0;
+const confirmedCollapseNonces = new Set<number>();
+
+/** Generates a monotonically increasing collapse intent nonce. */
+export function nextTaskPanelCollapseNonce(): number {
+  return ++collapseNonceCounter;
+}
+
+/** Check if a collapse intent nonce has already been fulfilled by its target panel. */
+export function isPendingTaskPanelCollapseConfirmed(nonce?: number): boolean {
+  if (nonce === undefined) return false;
+  return confirmedCollapseNonces.has(nonce);
+}
+
+/** Mark a collapse intent nonce as permanently fulfilled and clear pending target if matched. */
+export function markPendingTaskPanelCollapseConfirmed(nonce?: number): void {
+  if (nonce !== undefined) {
+    confirmedCollapseNonces.add(nonce);
+  }
+  if (nonce === undefined || (pendingCollapseTarget && pendingCollapseTarget.nonce === nonce)) {
+    pendingCollapseTarget = null;
+  }
+}
+
+/**
+ * Record a pending task panel collapse intent for a target server and session.
+ * Preserved across server switches, delayed snapshots, and delayed mounting until consumed by the target panel.
+ * Already-confirmed nonces are ignored and will not be re-registered.
+ */
+export function recordPendingTaskPanelCollapse(target: {
+  serverId?: string | null;
+  sessionName: string;
+  nonce?: number;
+}): void {
+  const cleanServerId = typeof target.serverId === 'string' && target.serverId.trim() ? target.serverId.trim() : null;
+  const cleanSession = target.sessionName.trim();
+  if (!cleanSession) {
+    pendingCollapseTarget = null;
+    return;
+  }
+  const nonce = typeof target.nonce === 'number' && Number.isFinite(target.nonce)
+    ? target.nonce
+    : nextTaskPanelCollapseNonce();
+  if (confirmedCollapseNonces.has(nonce)) {
+    return;
+  }
+  pendingCollapseTarget = {
+    serverId: cleanServerId,
+    sessionName: cleanSession,
+    nonce,
+  };
+}
+
+/** Clear any pending task panel collapse intent (optionally matching nonce). */
+export function clearPendingTaskPanelCollapse(nonce?: number): void {
+  if (nonce === undefined || (pendingCollapseTarget && pendingCollapseTarget.nonce === nonce)) {
+    pendingCollapseTarget = null;
+  }
+}
+
+/** Get the currently recorded pending collapse target (if any). */
+export function getPendingTaskPanelCollapse(): PendingTaskPanelCollapseTarget | null {
+  return pendingCollapseTarget;
+}
+
+/**
+ * Check if the given server and session match the active pending collapse intent.
+ */
+export function matchesPendingTaskPanelCollapse(
+  target: PendingTaskPanelCollapseTarget | null | undefined,
+  currentServerId: string | null | undefined,
+  currentSessionName: string | null | undefined,
+): boolean {
+  if (!target) return false;
+  const targetSid = target.serverId ? target.serverId.trim() : null;
+  const currSid = currentServerId ? currentServerId.trim() : null;
+  if (targetSid && currSid && targetSid !== currSid) return false;
+  const targetSession = target.sessionName.trim();
+  const currSession = currentSessionName ? currentSessionName.trim() : '';
+  if (!currSession) {
+    return true;
+  }
+  return targetSession === currSession;
+}
+
+/**
+ * Single source of truth for whether a task pair panel layout is a covering layout
+ * (i.e. obscures the chat composer when open, and should be collapsed when navigating to a task).
+ *
+ * Rules:
+ * - Desktop docked main chat (`!isMobile && !scopeSessionId`): NOT covering (docked side-by-side).
+ * - Wide mobile tablet main chat (`isMobile && isExpandedMobile && !scopeSessionId`): NOT covering (docked side-by-side).
+ * - Narrow mobile phone main chat (`isMobile && !isExpandedMobile && !scopeSessionId`): COVERING (fullscreen overlay).
+ * - Phone scoped sub-session (`isMobile && !isExpandedMobile && scopeSessionId`): COVERING (inline fit).
+ * - Narrow scoped sub-session (`narrowScoped` < 680px): COVERING (overlay).
+ * - Wide desktop scoped sub-session (`!isMobile && !narrowScoped`): NOT covering (docked 300px sidebar).
+ */
+export function isCoveringTaskPairPanelLayout(opts: {
+  isMobile: boolean;
+  isExpandedMobile: boolean;
+  scopeSessionId?: string | null;
+  narrowScoped?: boolean;
+}): boolean {
+  if (!opts.scopeSessionId) {
+    return opts.isMobile && !opts.isExpandedMobile;
+  }
+  if (opts.isMobile) {
+    if (!opts.isExpandedMobile) return true;
+    return Boolean(opts.narrowScoped);
+  }
+  return Boolean(opts.narrowScoped);
+}
+
+/**
+ * Consume the pending collapse intent if it matches the current server/session and nonce.
+ * If isCovering is true, executes onCollapse().
+ * In all matching cases (even if not covering or already collapsed), clears the pending collapse target
+ * so the intent is never left unconsumed to swallow a subsequent user expand click.
+ */
+export function consumePendingTaskPanelCollapse(input: {
+  serverId?: string | null;
+  sessionName?: string | null;
+  nonce?: number;
+  isCovering: boolean;
+  onCollapse: () => void;
+}): boolean {
+  if (!pendingCollapseTarget) return false;
+  if (!matchesPendingTaskPanelCollapse(pendingCollapseTarget, input.serverId, input.sessionName)) {
+    return false;
+  }
+  if (input.nonce !== undefined && pendingCollapseTarget.nonce !== input.nonce) {
+    return false;
+  }
+  const nonce = pendingCollapseTarget.nonce;
+  pendingCollapseTarget = null;
+  confirmedCollapseNonces.add(nonce);
+  if (input.isCovering) {
+    input.onCollapse();
+  }
+  return true;
+}
+
+/**
+ * Backward compatibility wrapper.
+ */
+export function consumePendingTaskPanelCollapseIfCovering(input: {
+  serverId?: string | null;
+  sessionName?: string | null;
+  isCovering: boolean;
+  onCollapse: () => void;
+}): boolean {
+  return consumePendingTaskPanelCollapse(input);
+}
+
+/**
+ * Below this containing `.chat-main` width (CSS px), a scoped sub-session panel
+ * cannot dock side-by-side (`300px`) without crushing chat bubbles into a
+ * sliver, so it auto-collapses to the titlebar strip and opens as an overlay.
+ */
+export const NARROW_SCOPED_PANE_MIN_WIDTH_PX = 680;
+
+/** True when a real laid-out scoped `.chat-main` width (`> 0`) is too narrow for side-by-side docking. */
+export function isNarrowScopedPaneWidth(width: number | undefined): boolean {
+  return typeof width === 'number' && Number.isFinite(width) && width > 0 && width < NARROW_SCOPED_PANE_MIN_WIDTH_PX;
+}
+
+/** Measure `.chat-main` width in unzoomed CSS layout pixels; returns `0` when unmeasured (e.g. jsdom `0px`). */
+export function measurePaneLayoutWidth(el: HTMLElement): number {
+  if (el.clientWidth > 0) return el.clientWidth;
+  const rectWidth = el.getBoundingClientRect().width;
+  if (!(rectWidth > 0)) return 0;
+  const scale = getDomRectToLayoutScale(el);
+  return scale > 0 && Number.isFinite(scale) ? rectWidth / scale : rectWidth;
+}
 
 /** The server-wide flag of the main chat (and of every desktop/tablet panel). */
 export function serverWideStorageKey(serverId: string | null | undefined, mobile: boolean): string {
@@ -119,4 +306,7 @@ export function cleanLegacyTaskPairPanelKeysOnce(): void {
 export function resetTaskPairPanelMemoryForTests(): void {
   memoryFlags.clear();
   legacyCleaned = false;
+  pendingCollapseTarget = null;
+  confirmedCollapseNonces.clear();
+  collapseNonceCounter = 0;
 }

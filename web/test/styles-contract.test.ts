@@ -84,6 +84,17 @@ describe('styles.css regression contracts', () => {
     : '';
   const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
+  it('fits the folded section across the mobile grid and gives its active desktop toggle a visible border', () => {
+    expect(css).toMatch(/\.server-folded-toggle-wide\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+    const foldedMenu = css.match(/\.mobile-server-menu-folded\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(foldedMenu).toMatch(/grid-column:\s*1\s*\/\s*-1/);
+    expect(foldedMenu).toContain('grid-template-columns: repeat(3, minmax(0, 1fr));');
+    expect(foldedMenu).toMatch(/background:[^;]+;/);
+    expect(foldedMenu).toMatch(/border-bottom:[^;]+;/);
+    expect(css).toMatch(/\.server-icon-folded-toggle\.server-folded-toggle-active\s*\{[^}]*border-color:/);
+    expect(css).toMatch(/\.server-ctx-menu\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/);
+  });
+
   it('retains blocked-window dismissal styles without removed install UI styles', () => {
     expect(css).toContain('.remote-desktop-window-blocked {');
     expect(css).toContain('.remote-desktop-window-blocked-dismiss {');
@@ -140,8 +151,8 @@ describe('styles.css regression contracts', () => {
     expect(scrollRule).toMatch(/overflow-y:\s*auto/);
     expect(scrollRule).toMatch(/overflow-x:\s*hidden/);
     expect(scrollRule).toMatch(/flex-direction:\s*column/);
-    expect(scrollRule).toMatch(/gap:\s*4px/);
-    expect(scrollRule).toMatch(/padding:\s*5px\s+2px\s+8px/);
+    expect(scrollRule).toMatch(/gap:\s*8px/);
+    expect(scrollRule).toMatch(/padding:\s*8px\s+6px\s+8px/);
 
     const railCardRule = cssWithoutComments.match(/\.subsession-card-rail\s*\{[^}]*\}/)?.[0];
     expect(railCardRule).toMatch(/min-height:\s*48px/);
@@ -187,10 +198,37 @@ describe('styles.css regression contracts', () => {
     expect(teamRule).toMatch(/color:\s*#dbeafe/);
     expect(teamRule).toMatch(/background:/);
 
-    // Must not collide with top-right share indicator or alter desktop/rail/mobile card height or padding
+    // Top-right share indicator straddles outside the corner border without altering card height or colliding with seq/team/pin
     const shareRule = cssWithoutComments.match(/\.subsession-card\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0];
-    expect(shareRule).toMatch(/top:\s*2px/);
-    expect(shareRule).toMatch(/right:\s*2px/);
+    expect(shareRule).toBeTruthy();
+    expect(shareRule).toMatch(/position:\s*absolute/);
+    expect(shareRule).toMatch(/top:\s*-7px/);
+    expect(shareRule).toMatch(/right:\s*-6px/);
+    expect(shareRule).toMatch(/z-index:\s*4/);
+    expect(shareRule).toMatch(/margin-left:\s*0/);
+    expect(shareRule).toMatch(/width:\s*14px/);
+    expect(shareRule).toMatch(/height:\s*14px/);
+    expect(shareRule).not.toMatch(/top:\s*2px/);
+    expect(shareRule).not.toMatch(/right:\s*2px/);
+
+    const barRule = cssWithoutComments.match(/^\.subsession-bar\s*\{[^}]*\}/m)?.[0];
+    expect(barRule).toMatch(/padding:\s*10px\s+10px\s+calc\(8px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/);
+
+    const mobile640Blocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/);
+    const mobileSubBarBlock = mobile640Blocks.find((b) => b.includes('.subsession-bar'));
+    const mobileSubBarRule = extractDirectStyleRule(mobileSubBarBlock!, /\.subsession-bar\s*/);
+    expect(mobileSubBarRule).toMatch(/gap:\s*7px/);
+    expect(mobileSubBarRule).toMatch(/padding:\s*9px\s+10px\s+4px/);
+
+    const mobileCardBarSubBarRule = cssWithoutComments.match(/\.subcard-bar-mobile\s+\.subsession-bar\s*\{[^}]*\}/)?.[0];
+    expect(mobileCardBarSubBarRule).toMatch(/gap:\s*7px/);
+    expect(mobileCardBarSubBarRule).toMatch(/padding:\s*9px\s+10px\s+4px/);
+
+    const androidSubBarRule = cssWithoutComments.match(
+      /html\[data-native-platform="android"\]\s+\.subsession-bar,\s*html\[data-native-platform="android"\]\s+\.subcard-bar-mobile\s+\.subsession-bar\s*\{[^}]*\}/,
+    )?.[0];
+    expect(androidSubBarRule).toMatch(/gap:\s*7px/);
+    expect(androidSubBarRule).toMatch(/padding:\s*9px\s+9px\s+calc\(4px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/);
 
     const bottomCardRule = cssWithoutComments.match(/\.subsession-card\s*\{[^}]*\}/)?.[0];
     expect(bottomCardRule).toMatch(/min-height:\s*54px/);
@@ -698,9 +736,26 @@ describe('styles.css regression contracts', () => {
   it('active brain session tab keeps a 2px purple bottom border (consistent with other active windows)', () => {
     const activeBrainRule = css.match(/\.tab\.brain\.active\s*\{[^}]*\}/);
     expect(activeBrainRule).not.toBeNull();
-    expect(activeBrainRule![0]).toMatch(/border-top-color:\s*transparent/);
-    expect(activeBrainRule![0]).toMatch(/border-bottom-color:\s*#8b5cf6/);
+    expect(activeBrainRule![0]).not.toMatch(/border-top-color:\s*transparent/);
+    expect(activeBrainRule![0]).toMatch(/border-color:\s*rgba\(192,\s*132,\s*252,\s*0\.86\)/);
+    expect(activeBrainRule![0]).toMatch(/border-bottom-color:\s*#a78bfa/);
     expect(activeBrainRule![0]).toMatch(/border-bottom-width:\s*2px/);
+  });
+
+  it('tab alert keyframes preserve base tab borders at 0% and 100% endpoints and pulse red at 50%', () => {
+    const tabAlertRule = css.match(/@keyframes tab-alert[^{]*\{[^\n]*\}/);
+    expect(tabAlertRule).not.toBeNull();
+    expect(tabAlertRule![0]).not.toMatch(/0%[^}]*border-color:\s*transparent/);
+    expect(tabAlertRule![0]).not.toMatch(/100%[^}]*border-color:\s*transparent/);
+    expect(tabAlertRule![0]).toMatch(/50%\s*\{[^}]*border-color:\s*#ef4444/);
+
+    const tabAlertActiveRule = css.match(/@keyframes tab-alert-active[^{]*\{[^\n]*\}/);
+    expect(tabAlertActiveRule).not.toBeNull();
+    expect(tabAlertActiveRule![0]).not.toMatch(/0%[^}]*border-color:\s*#3b82f6/);
+    expect(tabAlertActiveRule![0]).not.toMatch(/100%[^}]*border-color:\s*#3b82f6/);
+    expect(tabAlertActiveRule![0]).not.toMatch(/\bbackground\s*:/);
+    expect(tabAlertActiveRule![0]).toMatch(/50%\s*\{[^}]*var\(--tab-active-crown\)/);
+    expect(tabAlertActiveRule![0]).toMatch(/50%\s*\{[^}]*border-color:\s*#ef4444/);
   });
 
   it('ctx live-status robot avatar stays legible without changing the compact footer layout', () => {
@@ -1128,6 +1183,10 @@ describe('styles.css regression contracts', () => {
     const serverItemRule = css.match(/\.mobile-server-menu-server\s*\{[^}]*\}/);
     expect(serverItemRule).not.toBeNull();
     expect(serverItemRule![0]).toMatch(/grid-column:\s*auto/);
+    expect(serverItemRule![0]).toMatch(/box-sizing:\s*border-box/);
+    expect(serverItemRule![0]).toMatch(/border-right:\s*1px solid rgba\(148,\s*163,\s*184,\s*0\.18\)/);
+    const rightmostColumnRule = css.match(/\.mobile-server-menu-server:nth-of-type\(3n\)\s*\{[^}]*\}/);
+    expect(rightmostColumnRule?.[0]).toMatch(/border-right-color:\s*transparent/);
 
     const sharedEntriesRule = css.match(/\.mobile-server-menu-shared\s*\{[^}]*\}/);
     expect(sharedEntriesRule).not.toBeNull();
@@ -1136,8 +1195,10 @@ describe('styles.css regression contracts', () => {
     const menuNameRule = css.match(/\.mobile-server-menu-name\s*\{[^}]*\}/);
     expect(menuNameRule).not.toBeNull();
     expect(menuNameRule![0]).toMatch(/flex:\s*1\s+1\s+auto/);
-    expect(menuNameRule![0]).toMatch(/text-overflow:\s*ellipsis/);
+    expect(menuNameRule![0]).toMatch(/min-width:\s*0/);
     expect(menuNameRule![0]).toMatch(/white-space:\s*nowrap/);
+    expect(menuNameRule![0]).toMatch(/overflow:\s*hidden/);
+    expect(serverItemRule![0]).toMatch(/height:\s*35px/);
 
     expect(bodyRule![0]).toMatch(/grid-auto-rows:\s*max-content/);
     expect(bodyRule![0]).toMatch(/align-content:\s*start/);
@@ -1149,11 +1210,12 @@ describe('styles.css regression contracts', () => {
     expect(sharedGrid?.[0]).toMatch(/overflow:\s*visible/);
 
     const app = readFileSync(resolve(__dirname, '../src/app.tsx'), 'utf8');
-    expect(app).toContain('mobile-server-menu-server');
+    const mobileItem = readFileSync(resolve(__dirname, '../src/components/MobileServerMenuItem.tsx'), 'utf8');
+    expect(app).toContain('<MobileServerMenuItem');
     expect(app).toContain('footer={<><LanguageSwitcher /><VoiceLanguageSwitcher /><R2RelayToggle /></>}');
     expect(app).toContain('server-item-pin');
     expect(app).not.toContain('mobile-server-menu-pin');
-    expect(app).toContain("? ' pinned'");
+    expect(mobileItem).toContain("? ' pinned'");
     expect(app).toContain('pinnedServerIds');
 
     const serverPinRule = css.match(/\.server-item-pin\s*\{[^}]*\}/);
@@ -1875,6 +1937,9 @@ describe('styles.css regression contracts', () => {
     const cloudDocsMobileShellRule = cssWithoutComments.match(/\.floating-panel\.is-mobile:has\(>\s*\.floating-panel-content\s*>\s*\.cloud-docs-panel\),\s*\.floating-panel\.is-mobile\.cloud-docs-floating-panel\s*\{[^}]*\}/)?.[0];
     const fbMobilePreviewRule = cssWithoutComments.match(/\.fb-body-split\s+\.fb-preview:has\(\.office-preview-embedded\)\s*\{[^}]*\}/)?.[0];
     const fullscreenRule = cssWithoutComments.match(/\.office-preview-embedded\.is-fullscreen\s*\{[^}]*\}/)?.[0];
+    const floatingFullscreenParentRule = cssWithoutComments.match(/\.floating-panel:has\(\.office-preview-embedded\.is-fullscreen\)\s*\{[^}]*\}/)?.[0];
+    const cloudDocsPanelRule = cssWithoutComments.match(/\.cloud-docs-panel\s*\{[^}]*\}/)?.[0];
+    const officeEmbeddedBaseRule = cssWithoutComments.match(/\.office-preview-embedded\s*\{[^}]*\}/)?.[0];
     const editorHostRule = cssWithoutComments.match(/\.office-preview-editor-wrap\s*>\s*\.office-preview-editor-host\s*\{[^}]*\}/)?.[0];
     const iframeRule = cssWithoutComments.match(/\.office-preview-editor-wrap\s*>\s*div,\s*\.office-preview-editor-wrap\s+iframe\s*\{[^}]*\}/)?.[0];
 
@@ -1889,9 +1954,17 @@ describe('styles.css regression contracts', () => {
     expect(fullscreenRule).toMatch(/width:\s*100%\s*!important/);
     expect(fullscreenRule).toMatch(/height:\s*var\(--vvh,\s*100%\)\s*!important/);
     expect(fullscreenRule).toMatch(/min-height:\s*var\(--vvh,\s*100%\)\s*!important/);
+    expect(floatingFullscreenParentRule).toMatch(/z-index:\s*9999\s*!important/);
+    expect(cloudDocsPanelRule).toMatch(/overscroll-behavior:\s*contain/);
+    expect(cloudDocsPanelRule).toMatch(/touch-action:\s*pan-x\s+pan-y/);
+    expect(officeEmbeddedBaseRule).toMatch(/overscroll-behavior:\s*contain/);
+    expect(officeEmbeddedBaseRule).toMatch(/touch-action:\s*pan-x\s+pan-y/);
     expect(editorHostRule).toMatch(/zoom:\s*calc\(1\s*\/\s*var\(--imcodes-ui-zoom,\s*1\)\)/);
     expect(iframeRule).toMatch(/height:\s*100%\s*!important/);
     expect(iframeRule).toMatch(/max-height:\s*100%\s*!important/);
+
+    const app = readFileSync(resolve(__dirname, '../src/app.tsx'), 'utf8');
+    expect(app).toMatch(/id=\{DESKTOP_WINDOW_IDS\.cloudDocs\}[\s\S]*?maximizeFullViewport/);
 
     for (const mq of [/@media \(max-width:\s*600px\)/, /@media \(max-width:\s*767px\)/]) {
       const blocks = extractBalancedAtRuleBlocks(cssWithoutComments, mq);
@@ -2016,6 +2089,36 @@ describe('styles.css regression contracts', () => {
 
     const mobile350 = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*350px\)/).join('\n');
     expect(mobile350).toMatch(/\.chat-titlebar:has\([^)]*\.task-pair-status-panel\.is-mobile\.is-collapsed\)\s+\.chat-tts-settings-btn\s*\{[^}]*width:\s*15px/);
+  });
+
+  it('scrolls the Task Mode filter as one surface and gives each conversation drawer the full server grid width', () => {
+    const topLevelCss = `{\n${cssWithoutComments}\n}`;
+    const menu = extractDirectStyleRule(topLevelCss, /\.global-task-server-filter-menu\s*/) ?? '';
+    expect(menu).toMatch(/max-height:/);
+    expect(menu).toMatch(/overflow:\s*hidden/);
+
+    const scroll = extractDirectStyleRule(topLevelCss, /\.global-task-filter-scroll\s*/) ?? '';
+    expect(scroll).toMatch(/min-height:\s*0/);
+    expect(scroll).toMatch(/overflow-y:\s*auto/);
+    expect(scroll).toMatch(/overscroll-behavior:\s*contain/);
+    expect(scroll).toMatch(/touch-action:\s*pan-y/);
+
+    const grid = extractDirectStyleRule(topLevelCss, /\.global-task-server-filter-list\s*/) ?? '';
+    expect(grid).toMatch(/flex:\s*0\s+0\s+auto/);
+    expect(grid).toMatch(/overflow:\s*visible/);
+    expect(grid).not.toMatch(/flex:\s*1\s+1\s+auto|min-height:\s*0|overflow-y:\s*auto/);
+    expect(grid).toMatch(/grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/);
+    const drawer = extractDirectStyleRule(topLevelCss, /\.global-task-server-filter-conversations\s*/) ?? '';
+    expect(drawer).toMatch(/grid-column:\s*1\s*\/\s*-1/);
+
+    const mobile640 = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobile640).toMatch(/\.global-task-server-filter-menu\s*\{[^}]*position:\s*fixed;[^}]*left:\s*10px;[^}]*right:\s*10px;/);
+    expect(mobile640).toMatch(/\.global-task-server-filter-list\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+
+    const name = extractDirectStyleRule(topLevelCss, /\.global-task-server-filter-name\s*/) ?? '';
+    expect(name).toMatch(/overflow:\s*hidden/);
+    expect(name).toMatch(/text-overflow:\s*ellipsis/);
+    expect(name).toMatch(/white-space:\s*nowrap/);
   });
 
   it('gives outgoing human user bubbles a distinct soft pale-blue palette separated from assistant/agent/system and failed bubbles', () => {
@@ -2168,6 +2271,21 @@ describe('styles.css regression contracts', () => {
       expect(rule, String(selector)).toMatch(/text-overflow:\s*ellipsis/);
       expect(rule, String(selector)).toMatch(/white-space:\s*nowrap/);
     }
+    const inlineChipsRule = cssWithoutComments.match(/\.voice-inline-chips\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(inlineChipsRule).toMatch(/position:\s*absolute/);
+    expect(inlineChipsRule).toMatch(/pointer-events:\s*none/);
+    expect(inlineChipsRule).toMatch(/flex-wrap:\s*nowrap/);
+    const hudRootRule = cssWithoutComments.match(/#imcodes-voice-hud-root\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(hudRootRule).toMatch(/flex-wrap:\s*nowrap/);
+    const hudChipRule = cssWithoutComments.match(/#imcodes-voice-hud-root\s+\.voice-active-service-chip[^{]*\{[^}]*\}/)?.[0] ?? '';
+    expect(hudChipRule).toMatch(/pointer-events:\s*none/);
+    expect(hudChipRule).toMatch(/max-width:/);
+    const srStatusRule = cssWithoutComments.match(/\.voice-sr-status\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(srStatusRule).toMatch(/position:\s*absolute/);
+    expect(srStatusRule).toMatch(/width:\s*1px/);
+    expect(srStatusRule).toMatch(/height:\s*1px/);
+    expect(srStatusRule).toMatch(/overflow:\s*hidden/);
+    expect(srStatusRule).toMatch(/pointer-events:\s*none/);
     const localesDir = resolve(__dirname, '../src/i18n/locales');
     const enVoice = JSON.parse(readFileSync(join(localesDir, 'en.json'), 'utf8')).voice as Record<string, string>;
     expect(enVoice.engine_web).toBeTruthy();
@@ -2179,7 +2297,7 @@ describe('styles.css regression contracts', () => {
     }
   });
 
-  it('docks pending ask.question without artificial vh/px height cap, styles compact non-interactive answered cards, and stops highlight pulse on reduced motion', () => {
+  it('places pending ask.question in-flow inside .chat-view without nested scroll trap, styles compact non-interactive answered cards, and stops highlight pulse on reduced motion', () => {
     const topLevelCss = `{\n${cssWithoutComments}\n}`;
     const scrollRegionRule = extractDirectStyleRule(topLevelCss, /\.chat-scroll-region\s*/) ?? '';
     expect(scrollRegionRule).toMatch(/position:\s*relative/);
@@ -2187,16 +2305,19 @@ describe('styles.css regression contracts', () => {
     expect(scrollRegionRule).toMatch(/min-height:\s*0/);
 
     const dockRule = extractDirectStyleRule(topLevelCss, /\.chat-pending-ask-dock\s*/) ?? '';
-    expect(dockRule).toMatch(/flex:\s*0\s+1\s+auto/);
-    expect(dockRule).toMatch(/min-height:\s*0/);
-    expect(dockRule).toMatch(/overflow-y:\s*auto/);
-    expect(dockRule).toMatch(/max-height:\s*100%/);
-    expect(dockRule).not.toMatch(/360px|46vh/);
+    expect(dockRule).toMatch(/flex:\s*0\s+0\s+auto/);
+    expect(dockRule).toMatch(/max-height:\s*none/);
+    expect(dockRule).toMatch(/overflow:\s*visible/);
+    expect(dockRule).not.toMatch(/overflow-y:\s*auto/);
+    expect(dockRule).not.toMatch(/overscroll-behavior:\s*contain/);
+    expect(dockRule).not.toMatch(/max-height:\s*100%|360px|46vh/);
 
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*720px\)/).join('\n');
     const mobileDockRule = mobileBlocks.match(/\.chat-pending-ask-dock\s*\{[^}]*\}/)?.[0] ?? '';
-    expect(mobileDockRule.length).toBeGreaterThan(0);
-    expect(mobileDockRule).not.toMatch(/300px|42vh/);
+    expect(mobileDockRule).not.toMatch(/overflow-y:\s*auto|overscroll-behavior:\s*contain|300px|42vh/);
+
+    const customInputRule = extractDirectStyleRule(topLevelCss, /\.ask-custom-input\s*/) ?? '';
+    expect(customInputRule).toMatch(/user-select:\s*text/);
 
     expect(cssWithoutComments).toMatch(/\.ask-question-timeline-card-compact,\s*\.ask-question-timeline-card-answered\s*\{[^}]*cursor:\s*default/s);
     expect(cssWithoutComments).toMatch(/\.ask-question-compact-badge\.is-unanswered\s*\{/);
@@ -2245,6 +2366,17 @@ describe('styles.css regression contracts', () => {
 
     expect(cssWithoutComments).toMatch(/\.ask-question-timeline-card-interactive\s+\.ask-question-timeline-option:hover/);
     expect(cssWithoutComments).toMatch(/\.ask-option:has\(input:focus-visible\)/);
+
+    expect(cssWithoutComments).toMatch(/\.ask-dialog\.is-multi-questions\s*\{[^}]*max-width:/s);
+    expect(cssWithoutComments).toMatch(/\.ask-deck-track\s*>\s*\.ask-dialog\.is-multi-questions\s*\{/);
+    expect(cssWithoutComments).not.toMatch(/\.ask-dialog\.in-deck\s+\.ask-questions-grid\.is-multi\s*\{/);
+    expect(cssWithoutComments).toMatch(/\.ask-questions-grid\.is-multi\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
+    expect(cssWithoutComments).toMatch(/\.ask-deck-track\s*\{[^}]*overflow-x:\s*auto/s);
+    const mobileMultiBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*767px\)/).join('\n');
+    expect(mobileMultiBlocks).toMatch(/\.ask-pager-controls\s*\{[^}]*display:\s*flex/s);
+    expect(mobileMultiBlocks).toMatch(/scroll-snap-type:\s*x\s+mandatory/);
+    expect(mobileMultiBlocks).toMatch(/overscroll-behavior-x:\s*auto/);
+    expect(mobileMultiBlocks).toMatch(/overscroll-behavior-y:\s*contain/);
   });
 
   it('styles pc-app-update-banner as a normal-flow row inside .main above tabs without overlapping overlays', () => {
@@ -2252,6 +2384,7 @@ describe('styles.css regression contracts', () => {
     expect(bannerRule).toMatch(/flex-shrink:\s*0/);
     expect(bannerRule).not.toMatch(/position:\s*fixed/);
     expect(cssWithoutComments).toMatch(/\.pc-app-update-progress-fill\s*\{/);
+    expect(cssWithoutComments).toMatch(/\.pc-app-update-banner\.is-permission\s*\{/);
   });
 
   it('scopes session-tree hover and hover-reveal rules to hover: hover and pointer: fine, and stabilizes touch opacity', () => {
@@ -2293,5 +2426,181 @@ describe('styles.css regression contracts', () => {
     expect(collapseRule).toMatch(/touch-action:\s*manipulation/);
     const addBtnRule = extractDirectStyleRule(topLevelCss, /(?:^|\n)\.session-tree-add-btn\s*/) ?? '';
     expect(addBtnRule).toMatch(/touch-action:\s*manipulation/);
+  });
+
+  it('keeps incognito create option compact and preserves active and launch styles', () => {
+    expect(css).toMatch(/\.incognito-create-option\s*\{[^}]*padding:\s*6px\s+16px;/s);
+    expect(css).toMatch(/\.incognito-create-option-row\s*\{[^}]*display:\s*flex;\s*align-items:\s*center;/s);
+    expect(css).toMatch(/\.incognito-toggle-btn\s*\{[^}]*padding:\s*3px\s+8px;[^}]*font-size:\s*11px;/s);
+    expect(css).toMatch(/\.incognito-toggle-btn\.is-active\s*\{/);
+    expect(css).toMatch(/\.incognito-help-toggle\s*\{/);
+    expect(css).toMatch(/\.incognito-help-body\s*\{/);
+    expect(css).toMatch(/\.btn-primary\.incognito-launch-btn\s*\{/);
+  });
+
+  it('uses structured 2-col/1-col grid cards for Quick Input custom phrases/commands with opaque blurred backdrop pseudo-element and compact built-in micro-chips', () => {
+    const qpRule = cssWithoutComments.match(/\.qp\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(qpRule).not.toMatch(/backdrop-filter|transform|filter|contain:/);
+    expect(qpRule).toMatch(/border:\s*1px solid rgba\(56,\s*189,\s*248,\s*0\.24\)/);
+
+    const qpBeforeRule = cssWithoutComments.match(/\.qp::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(qpBeforeRule).toMatch(/backdrop-filter:\s*blur\(12px\)/);
+    expect(qpBeforeRule).toMatch(/rgba\(8,\s*13,\s*22,\s*0\.97\)/);
+
+    const gridRule = cssWithoutComments.match(/\.qp-custom-grid\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(gridRule).toMatch(/display:\s*grid/);
+    expect(gridRule).toMatch(/grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+
+    const cardRule = cssWithoutComments.match(/\.qp-custom-card\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(cardRule).toMatch(/border-radius:\s*7px/);
+    expect(cardRule).toMatch(/border-left:\s*2px solid/);
+
+    const cardTextRule = cssWithoutComments.match(/\.qp-custom-card-text\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(cardTextRule).toMatch(/white-space:\s*nowrap/);
+    expect(cardTextRule).toMatch(/text-overflow:\s*ellipsis/);
+    expect(cardTextRule).toMatch(/overflow:\s*hidden/);
+
+    const chipRule = cssWithoutComments.match(/\.qp-chip-default\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(chipRule).toMatch(/border-radius:\s*6px/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.qp-custom-grid\s*\{[^}]*grid-template-columns:\s*1fr/);
+
+    // Alias tab selector contract remains intact
+    expect(cssWithoutComments).toMatch(/\.qp-pill\.qp-alias-item\s*\{/);
+    expect(cssWithoutComments).toMatch(/\.qp-pill-custom\s*\{[^}]*border-radius:\s*999px/);
+  });
+
+  it('gives .cc-preset-env-key-input full row width under <=640px while preserving proportional flex min-width: 0 on desktop', () => {
+    const envRowDesktop = cssWithoutComments.match(/(?:^|\n)\.cc-preset-env-row\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(envRowDesktop).toMatch(/display:\s*flex/);
+    expect(envRowDesktop).toMatch(/min-width:\s*0/);
+
+    const envKeyDesktop = cssWithoutComments.match(/(?:^|\n)\.cc-preset-env-key-input\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(envKeyDesktop).toMatch(/flex:\s*1\.35\s+1\s+0/);
+    expect(envKeyDesktop).toMatch(/min-width:\s*0/);
+
+    const envValDesktop = cssWithoutComments.match(/(?:^|\n)\.cc-preset-env-val-input\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(envValDesktop).toMatch(/flex:\s*1\.65\s+1\s+0/);
+    expect(envValDesktop).toMatch(/min-width:\s*0/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.cc-preset-env-row\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/);
+    expect(mobileBlocks).toMatch(/\.cc-preset-env-key-input\s*\{[^}]*grid-column:\s*1\s*\/\s*-1[^}]*width:\s*100%[^}]*min-width:\s*0/);
+    expect(mobileBlocks).toMatch(/\.cc-preset-env-val-input\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0/);
+  });
+
+  it('positions the unified + upload menu rightward on desktop, leftward/downward on mobile, with clip-aware modifier overrides', () => {
+    const triggerRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-trigger\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(triggerRule).toMatch(/-webkit-touch-callout:\s*none/);
+    expect(triggerRule).toMatch(/-webkit-user-select:\s*none/);
+    expect(triggerRule).toMatch(/(?:^|[;{]\s*)user-select:\s*none/);
+
+    const anchorRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-menu-anchor\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(anchorRule).toMatch(/position:\s*relative/);
+    expect(anchorRule).toMatch(/display:\s*inline-flex/);
+
+    const menuRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-menu\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(menuRule).toMatch(/position:\s*absolute/);
+    expect(menuRule).toMatch(/bottom:\s*calc\(100%\s*\+\s*6px\)/);
+    expect(menuRule).toMatch(/left:\s*0/);
+    expect(menuRule).toMatch(/right:\s*auto/);
+    expect(menuRule).toMatch(/max-width:\s*calc\(var\(--imcodes-ui-vw,\s*100vw\)\s*-\s*24px\)/);
+
+    expect(cssWithoutComments).toMatch(/\.composer-upload-menu\.is-align-right\s*\{[^}]*left:\s*auto[^}]*right:\s*0/);
+    expect(cssWithoutComments).toMatch(/\.composer-upload-menu\.is-open-down\s*\{[^}]*bottom:\s*auto[^}]*top:\s*calc\(100%\s*\+\s*6px\)/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.composer-upload-menu\s*\{[^}]*left:\s*auto[^}]*right:\s*0/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.composer-upload-menu\s*\{[^}]*bottom:\s*auto[^}]*top:\s*calc\(100%\s*\+\s*6px\)[^}]*left:\s*auto[^}]*right:\s*0/);
+  });
+
+  it('styles compact embedded inline mic cleanly across desktop, mobile, expanded mobile, and circular active ring without disturbing desktop resize-edge positioning', () => {
+    const compactRule = cssWithoutComments.match(/\.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(compactRule).toMatch(/width:\s*26px/);
+    expect(compactRule).toMatch(/height:\s*26px/);
+    expect(compactRule).toMatch(/border-radius:\s*999px/);
+    expect(compactRule).toMatch(/align-self:\s*flex-end/);
+
+    expect(cssWithoutComments).toMatch(/\.btn-voice\.btn-voice-embedded-compact\.btn-voice-inline-active::before\s*\{[^}]*border-radius:\s*999px/);
+
+    const desktopBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(min-width:\s*641px\)/).join('\n');
+    expect(desktopBlocks).toMatch(/\.controls-composer\s*\{\s*position:\s*static;\s*\}/);
+    expect(desktopBlocks).toMatch(/\.controls-composer-trailing-actions\s*\{[^}]*position:\s*static[^}]*align-self:\s*flex-end/);
+    expect(desktopBlocks).toMatch(/\.controls-input\.controls-input-with-trailing-1\s*\{[^}]*padding-right:\s*4px/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
+    expect(mobileBlocks).toMatch(/\.btn\.btn-primary\.btn-send-embedded-compact\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
+    expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-2\s*\{[^}]*padding-right:\s*74px/);
+    expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-3\s*\{[^}]*padding-right:\s*118px/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn\.btn-primary\.btn-send-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
+    expect(mobileBlocks).toMatch(/\.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(220px,\s*38vh\)/);
+    expect(cssWithoutComments).toMatch(/\.subcard \.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(160px,\s*35vh\)/);
+  });
+
+  it('styles Target Machine shortcut compactly alongside a narrowed mobile stop button and renders upward dropdowns above composer', () => {
+    expect(cssWithoutComments).toMatch(/\.shortcut-btn-target-machine\s*\{[^}]*display:\s*inline-flex/);
+    expect(cssWithoutComments).toMatch(/\.target-machine-dropdown\s*\{[^}]*overflow-y:\s*auto/);
+    expect(cssWithoutComments).toMatch(/\.controls-machine-pinned\s*\{[^}]*display:\s*flex/);
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.shortcut-btn-icon\.shortcut-btn-stop\s*\{[^}]*min-width:\s*48px[^}]*width:\s*48px[^}]*min-height:\s*44px[^}]*font-size:\s*20px/);
+    expect(mobileBlocks).toMatch(/\.shortcut-btn-target-machine\s*\{[^}]*max-width:\s*96px[^}]*padding:\s*0 5px/);
+  });
+
+  it('keeps controlled-nodes auto-group hint unboxed and wrappable on desktop and mobile', () => {
+    const disabledSelect = cssWithoutComments.match(/\.controlled-nodes-auto-group-select:disabled\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(disabledSelect).toMatch(/opacity:\s*0\.55/);
+    expect(disabledSelect).toMatch(/cursor:\s*not-allowed/);
+
+    const hintRule = cssWithoutComments.match(/\.controlled-nodes-auto-group-hint\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(hintRule).toMatch(/padding:\s*0/);
+    expect(hintRule).toMatch(/border:\s*0/);
+    expect(hintRule).toMatch(/background:\s*transparent/);
+    expect(hintRule).toMatch(/white-space:\s*normal/);
+    expect(hintRule).toMatch(/overflow-wrap:\s*anywhere/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.controlled-nodes-auto-group-select,\s*\.controlled-nodes-auto-group-status\s*\{[^}]*flex:\s*1 1 100%[^}]*width:\s*100%/);
+  });
+
+  it('styles machine group filter chips as compact 6px-radius tags with subtle numeric badges and flush alignment', () => {
+    const chipRule = cssWithoutComments.match(/^\.controlled-nodes-team-chip\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(chipRule).toMatch(/border-radius:\s*6px/);
+    expect(chipRule).not.toMatch(/border-radius:\s*999px/);
+    expect(chipRule).toMatch(/min-height:\s*26px/);
+    expect(chipRule).toMatch(/white-space:\s*nowrap/);
+
+    const activeChipRule = cssWithoutComments.match(/^\.controlled-nodes-team-chip\.is-active\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(activeChipRule).toMatch(/border-color:\s*rgba\(56,\s*189,\s*248,\s*0\.56\)/);
+    expect(activeChipRule).toMatch(/background:\s*rgba\(14,\s*116,\s*144,\s*0\.24\)/);
+
+    const focusRule = cssWithoutComments.match(/^\.controlled-nodes-team-chip:focus-visible\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(focusRule).toMatch(/outline:\s*2px solid rgba\(56,\s*189,\s*248,\s*0\.5\)/);
+
+    const countRule = cssWithoutComments.match(/^\.controlled-nodes-team-chip-count\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(countRule).toMatch(/border-radius:\s*4px/);
+    expect(countRule).not.toMatch(/border-radius:\s*999px/);
+    expect(countRule).toMatch(/height:\s*auto/);
+    expect(countRule).toMatch(/min-width:\s*0/);
+    expect(countRule).toMatch(/padding:\s*1px 5px/);
+    expect(countRule).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    const menuFilterRule = cssWithoutComments.match(/^\.controls-machine-group-filter\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(menuFilterRule).toMatch(/padding:\s*4px 6px/);
+    expect(menuFilterRule).toMatch(/gap:\s*5px/);
+
+    const menuChipRule = cssWithoutComments.match(/^\.controls-machine-group-filter \.controlled-nodes-team-chip\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(menuChipRule).toMatch(/min-height:\s*24px/);
+    expect(menuChipRule).toMatch(/padding:\s*2px 7px/);
+
+    const quickGroupsRule = cssWithoutComments.match(/^\.controlled-node-quick-groups\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(quickGroupsRule).toMatch(/padding:\s*8px 10px 2px/);
+    expect(quickGroupsRule).toMatch(/gap:\s*5px/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.controlled-nodes-panel \.controlled-nodes-group-filter\s*\{[^}]*flex-wrap:\s*nowrap[^}]*overflow-x:\s*auto/);
+    expect(mobileBlocks).toMatch(/\.controlled-nodes-panel \.controlled-nodes-group-filter \.controlled-nodes-team-chip\s*\{[^}]*flex:\s*0 0 auto[^}]*white-space:\s*nowrap/);
   });
 });

@@ -91,6 +91,26 @@ export const SESSION_CONTROL_COMMANDS = [
 
 export type KnownSessionControlCommand = typeof SESSION_CONTROL_COMMANDS[number];
 
+const SLASH_CONTROL_TOKEN_RE = /^\/[a-zA-Z][a-zA-Z0-9_-]*(?::[a-zA-Z0-9_-]+)*$/;
+
+/**
+ * Distinguishes genuine slash control commands (`/compact`, `/clear`, `/handoff`,
+ * `/stop`, `/model foo`, `/thinking high`, `/fast on`, `/help`, `/opsx:propose`, …)
+ * from Unix filesystem paths or root-relative URLs (`/www/...`, `/etc/hosts`,
+ * `/foo.json`, `//unc/path`, `/`).
+ *
+ * Only inspects the first whitespace-delimited token: any second `/` or `.`
+ * (or non-letter start) inside that token returns `false` so Unix paths are
+ * treated as ordinary prompts rather than slash controls.
+ */
+export function isSlashControlCommandText(text: string | null | undefined): boolean {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('/')) return false;
+  const firstToken = trimmed.split(/\s+/, 1)[0] ?? '';
+  return SLASH_CONTROL_TOKEN_RE.test(firstToken);
+}
+
 export function classifySessionControlCommand(text: string): KnownSessionControlCommand | null {
   const normalized = text.trim();
   return SESSION_CONTROL_COMMANDS.find((command) => command.command === normalized) ?? null;

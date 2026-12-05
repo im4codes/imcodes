@@ -2,6 +2,8 @@
  * @vitest-environment jsdom
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { URL } from 'node:url';
 import { h } from 'preact';
 import { act, render, screen, fireEvent, cleanup } from '@testing-library/preact';
 
@@ -44,6 +46,11 @@ const defaultProps = {
   onRestartProject: vi.fn(),
   pinned: new Set<string>(),
   setPinnedArr: vi.fn(),
+};
+
+const readTabStyles = (): string => {
+  const relPath = '../../src/styles.css';
+  return readFileSync(new URL(relPath, import.meta.url), 'utf8');
 };
 
 function firePointer(
@@ -385,6 +392,53 @@ describe('SessionTabs', () => {
     });
     fireEvent.click(tab);
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it('triggers medium haptic once on touch long-press and not on mouse, short tap, or move-cancel', () => {
+    vi.useFakeTimers();
+    const vibrate = vi.fn(() => true);
+    const originalVibrateDesc = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    Object.defineProperty(navigator, 'vibrate', { configurable: true, value: vibrate });
+
+    try {
+      const sessions = makeSessions([{ name: 'session_w1' }]);
+      render(
+        <SessionTabs sessions={sessions} activeSession={null} onSelect={vi.fn()} sessionsLoaded={true} {...defaultProps} />,
+      );
+      const tab = screen.getByRole('tab');
+
+      // Mouse pointerdown does not trigger long-press haptic
+      firePointer(tab, 'pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 24, clientY: 12 });
+      act(() => { vi.advanceTimersByTime(600); });
+      firePointer(tab, 'pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 24, clientY: 12 });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Touch short tap does not vibrate
+      firePointer(tab, 'pointerdown', { pointerId: 2, pointerType: 'touch', button: 0, clientX: 24, clientY: 12 });
+      act(() => { vi.advanceTimersByTime(100); });
+      firePointer(tab, 'pointerup', { pointerId: 2, pointerType: 'touch', button: 0, clientX: 24, clientY: 12 });
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Touch move-cancel does not vibrate
+      firePointer(tab, 'pointerdown', { pointerId: 3, pointerType: 'touch', button: 0, clientX: 24, clientY: 12 });
+      firePointer(tab, 'pointermove', { pointerId: 3, pointerType: 'touch', clientX: 50, clientY: 12 });
+      act(() => { vi.advanceTimersByTime(600); });
+      firePointer(tab, 'pointerup', { pointerId: 3, pointerType: 'touch', button: 0, clientX: 50, clientY: 12 });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Touch long-press triggers medium (20ms) once; pointerup does not repeat
+      firePointer(tab, 'pointerdown', { pointerId: 4, pointerType: 'touch', button: 0, clientX: 24, clientY: 12 });
+      act(() => { vi.advanceTimersByTime(520); });
+      expect(screen.getByRole('button', { name: 'Pin' })).toBeDefined();
+      expect(vibrate).toHaveBeenCalledTimes(1);
+      expect(vibrate).toHaveBeenCalledWith(20);
+      firePointer(tab, 'pointerup', { pointerId: 4, pointerType: 'touch', button: 0, clientX: 24, clientY: 12 });
+      expect(vibrate).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalVibrateDesc) Object.defineProperty(navigator, 'vibrate', originalVibrateDesc);
+      else delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
   });
 
   it('renders brain tab with brain class and project name', () => {
@@ -1134,5 +1188,556 @@ describe('SessionTabs', () => {
     expect(tabs[0]?.classList.contains('incognito')).toBe(true);
     expect(tabs[0]?.classList.contains('active')).toBe(true);
     expect(tabs[1]?.classList.contains('incognito')).toBe(false);
+  });
+
+  it('renders top-left corner sequence numbers matching visual tab order without increasing tab height or width', () => {
+    const cssText = readTabStyles();
+
+    // Inject tab CSS rules directly into the document to assert real box/positioning properties.
+    const tabRule = cssText.match(/\.tab\s*\{[^}]+\}/)?.[0] ?? '';
+    const topLeftRule = cssText.match(/\.tab-top-left-badges\s*\{[^}]+\}/)?.[0] ?? '';
+    const seqRule = cssText.match(/\.session-tab-seq\s*\{[^}]+\}/)?.[0] ?? '';
+    const barRule = cssText.match(/\.tab-bar\s*\{[^}]+\}/)?.[0] ?? '';
+    const androidSubSeqRule = cssText.match(/html\[data-native-platform="android"\]\s*\.subsession-card-seq\s*\{[^}]+\}/)?.[0] ?? '';
+    const androidTabSeqRule = cssText.match(/html\[data-native-platform="android"\]\s*\.session-tab-seq\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(tabRule).toContain('overflow: visible');
+    expect(tabRule).toContain('position: relative');
+    expect(topLeftRule).toContain('position: absolute');
+    expect(topLeftRule).toContain('top: -3px');
+    expect(topLeftRule).toContain('left: 0');
+    expect(topLeftRule).toContain('display: inline-flex');
+    expect(topLeftRule).toContain('pointer-events: none');
+    expect(topLeftRule).toContain('z-index: 3');
+    expect(seqRule).toContain('font-size: 9px');
+    expect(seqRule).toContain('font-weight: 700');
+    expect(seqRule).not.toContain('position: absolute');
+    // Android keeps legacy .subsession-card-seq padding untouched while sizing .session-tab-seq cleanly
+    expect(androidSubSeqRule).not.toContain('padding');
+    expect(androidTabSeqRule).toContain('font-size: 8px');
+    // .tab-bar has top/left padding sufficient so top: -3px / left: 0 corner badge is never clipped
+    expect(barRule).toMatch(/padding:\s*4px\s+8px\s+0/);
+
+    const sessions = makeSessions([
+      { name: 'sess_a', label: 'Alpha', role: 'brain', agentType: 'claude-code-sdk' },
+      { name: 'sess_b', label: 'Beta', role: 'w1', agentType: 'codex-sdk' },
+      { name: 'sess_c', label: 'Gamma', role: 'w2', agentType: 'gemini-cli' },
+    ]);
+    const view = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_a"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        pinned={new Set(['sess_c'])}
+      />,
+    );
+
+    // Pinned tab sess_c moves first visually -> gets corner badge 1, sess_a -> 2, sess_b -> 3
+    const renderedTabs = screen.getAllByRole('tab');
+    expect(renderedTabs.map((btn) => btn.querySelector('.session-tab-seq')?.textContent)).toEqual(['1', '2', '3']);
+    expect(screen.getByTestId('session-tab-seq-sess_c').textContent).toBe('1');
+    expect(screen.getByTestId('session-tab-seq-sess_a').textContent).toBe('2');
+    expect(screen.getByTestId('session-tab-seq-sess_b').textContent).toBe('3');
+
+    // Drag sess_b before sess_a -> corner badges immediately renumber to match new visual order
+    const wrappers = [...view.container.querySelectorAll('.tab-wrap')];
+    fireEvent.dragStart(wrappers[2]);
+    fireEvent.dragOver(wrappers[1]);
+    fireEvent.drop(wrappers[1]);
+    fireEvent.dragEnd(wrappers[2]);
+    expect(screen.getByTestId('session-tab-seq-sess_c').textContent).toBe('1');
+    expect(screen.getByTestId('session-tab-seq-sess_b').textContent).toBe('2');
+    expect(screen.getByTestId('session-tab-seq-sess_a').textContent).toBe('3');
+  });
+
+  it('positions .tab-pin at bottom-left corner and .tab-top-left-badges at top-left corner out-of-flow without altering SessionTree badge', () => {
+    const cssText = readTabStyles();
+
+    // 1. Assert CSS rules for out-of-flow corner positioning
+    const pinRule = cssText.match(/(?:^|\n)\.tab-pin\s*\{[^}]+\}/)?.[0] ?? '';
+    const topLeftBadgesRule = cssText.match(/\.tab-top-left-badges\s*\{[^}]+\}/)?.[0] ?? '';
+    const tabAgentBadgeRule = cssText.match(/\.tab-top-left-badges\s+\.agent-badge\s*\{[^}]+\}/)?.[0] ?? '';
+    const baseAgentBadgeRule = cssText.match(/(?:^|\n)\.agent-badge\s*\{[^}]+\}/)?.[0] ?? '';
+    const androidPinRule = cssText.match(/html\[data-native-platform="android"\]\s*\.tab-pin\s*\{[^}]+\}/)?.[0] ?? '';
+    const androidTabAgentBadgeRule = cssText.match(/html\[data-native-platform="android"\]\s*\.tab-top-left-badges\s+\.agent-badge\s*\{[^}]+\}/)?.[0] ?? '';
+
+    // .tab-pin must be bottom-left, absolute, pointer-events: none, margin: 0
+    expect(pinRule).toContain('position: absolute');
+    expect(pinRule).toMatch(/bottom:\s*(?:0|1px)/);
+    expect(pinRule).toMatch(/left:\s*(?:0|1px)/);
+    expect(pinRule).toContain('pointer-events: none');
+    expect(pinRule).toContain('margin: 0');
+    expect(pinRule).not.toContain('margin-right');
+
+    // .tab-top-left-badges must be top-left, absolute, inline-flex, pointer-events: none
+    expect(topLeftBadgesRule).toContain('position: absolute');
+    expect(topLeftBadgesRule).toContain('top: -3px');
+    expect(topLeftBadgesRule).toContain('left: 0');
+    expect(topLeftBadgesRule).toContain('display: inline-flex');
+    expect(topLeftBadgesRule).toContain('gap: 2px');
+    expect(topLeftBadgesRule).toContain('pointer-events: none');
+
+    // .tab-top-left-badges .agent-badge must have badge font/padding and no top-right absolute positioning
+    expect(tabAgentBadgeRule).toContain('font-size: 8.5px');
+    expect(tabAgentBadgeRule).toContain('padding: 1px 4px');
+    expect(tabAgentBadgeRule).not.toContain('right: 0');
+
+    // Base .agent-badge (used in SessionTree) must remain inline and NOT have position: absolute
+    expect(baseAgentBadgeRule).toContain('display: inline-flex');
+    expect(baseAgentBadgeRule).not.toContain('position: absolute');
+
+    // Android compact rules must be present
+    expect(androidPinRule).toContain('bottom: 1px');
+    expect(androidPinRule).toContain('left: 1px');
+    expect(androidTabAgentBadgeRule).toContain('font-size: 8px');
+    expect(androidTabAgentBadgeRule).toContain('padding: 0 3px');
+
+    // 2. Render SessionTabs with pinned tabs and agent types
+    const sessions = makeSessions([
+      { name: 'sess_pinned_cc', label: 'Pinned CC', agentType: 'claude-code' },
+      { name: 'sess_normal_cx', label: 'Normal CX', agentType: 'codex-sdk' },
+      { name: 'sess_no_badge', label: 'Plain' },
+    ]);
+
+    render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_pinned_cc"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        pinned={new Set(['sess_pinned_cc'])}
+      />,
+    );
+
+    const renderedTabs = screen.getAllByRole('tab');
+    expect(renderedTabs).toHaveLength(3);
+
+    // Tab 1 (pinned, agent badge): has .tab-pin and .tab-top-left-badges containing .session-tab-seq and .agent-badge
+    const tab1Pin = renderedTabs[0].querySelector('.tab-pin');
+    const tab1TopLeft = renderedTabs[0].querySelector('.tab-top-left-badges');
+    const tab1AgentBadge = tab1TopLeft?.querySelector('.agent-badge');
+    const tab1Seq = tab1TopLeft?.querySelector('.session-tab-seq');
+    expect(tab1Pin).not.toBeNull();
+    expect(tab1Pin?.textContent).toBe('📌');
+    expect(tab1Pin?.getAttribute('aria-hidden')).toBe('true');
+    expect(tab1TopLeft).not.toBeNull();
+    expect(tab1Seq?.textContent).toBe('1');
+    expect(tab1AgentBadge).not.toBeNull();
+    expect(tab1AgentBadge?.textContent).toBe('cc');
+    expect(tab1Seq?.nextElementSibling).toBe(tab1AgentBadge);
+
+    // Tab 2 (unpinned, agent badge): no .tab-pin, has .tab-top-left-badges with seq and badge
+    const tab2Pin = renderedTabs[1].querySelector('.tab-pin');
+    const tab2TopLeft = renderedTabs[1].querySelector('.tab-top-left-badges');
+    const tab2Seq = tab2TopLeft?.querySelector('.session-tab-seq');
+    const tab2AgentBadge = tab2TopLeft?.querySelector('.agent-badge');
+    expect(tab2Pin).toBeNull();
+    expect(tab2TopLeft).not.toBeNull();
+    expect(tab2Seq?.textContent).toBe('2');
+    expect(tab2AgentBadge).not.toBeNull();
+    expect(tab2AgentBadge?.textContent).toBe('cx');
+    expect(tab2Seq?.nextElementSibling).toBe(tab2AgentBadge);
+
+    // Tab 3 (unpinned, no agent badge): no .tab-pin, has .tab-top-left-badges with seq only
+    const tab3Pin = renderedTabs[2].querySelector('.tab-pin');
+    const tab3TopLeft = renderedTabs[2].querySelector('.tab-top-left-badges');
+    const tab3Seq = tab3TopLeft?.querySelector('.session-tab-seq');
+    const tab3AgentBadge = tab3TopLeft?.querySelector('.agent-badge');
+    expect(tab3Pin).toBeNull();
+    expect(tab3TopLeft).not.toBeNull();
+    expect(tab3Seq?.textContent).toBe('3');
+    expect(tab3AgentBadge).toBeNull();
+
+    // 3. Render 10+ tabs to verify 2-digit sequence numbers work cleanly alongside agent badge
+    const tenSessions = makeSessions(
+      Array.from({ length: 10 }, (_, i) => ({
+        name: `sess_${i + 1}`,
+        label: `Tab ${i + 1}`,
+        agentType: i === 9 ? 'claude-code' : undefined,
+      })),
+    );
+    const { container: tenContainer } = render(
+      <SessionTabs
+        sessions={tenSessions}
+        activeSession="sess_10"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    const tab10 = tenContainer.querySelectorAll('.tab')[9];
+    const tab10TopLeft = tab10.querySelector('.tab-top-left-badges');
+    const tab10Seq = tab10TopLeft?.querySelector('.session-tab-seq');
+    const tab10Badge = tab10TopLeft?.querySelector('.agent-badge');
+    expect(tab10Seq?.textContent).toBe('10');
+    expect(tab10Badge?.textContent).toBe('cc');
+    expect(tab10Seq?.nextElementSibling).toBe(tab10Badge);
+  });
+
+  it('renders SharedStateIndicator inside .tab-top-left-badges immediately after agent badge in compact out-of-flow layout', () => {
+    const cssText = readTabStyles();
+
+    // 1. Assert CSS contracts for .tab-top-left-badges .share-state-indicator-icon-only
+    const shareIndicatorRule = cssText.match(/\.tab-top-left-badges\s+\.share-state-indicator-icon-only[^{]*\{[^}]+\}/)?.[0] ?? '';
+    const shareIconRule = cssText.match(/\.tab-top-left-badges\s+\.share-state-indicator-icon-only\s+\.share-state-icon[^{]*\{[^}]+\}/)?.[0] ?? '';
+    const shareReturnIconRule = cssText.match(/\.tab-top-left-badges\s+\.share-state-indicator-icon-only\s+\.share-state-icon-return[^{]*\{[^}]+\}/)?.[0] ?? '';
+    const androidShareIconRule = cssText.match(/html\[data-native-platform="android"\]\s+\.tab-top-left-badges\s+\.share-state-indicator-icon-only\s+\.share-state-icon[^{]*\{[^}]+\}/)?.[0] ?? '';
+    const androidShareReturnIconRule = cssText.match(/html\[data-native-platform="android"\]\s+\.tab-top-left-badges\s+\.share-state-indicator-icon-only\s+\.share-state-icon-return[^{]*\{[^}]+\}/)?.[0] ?? '';
+
+    expect(shareIndicatorRule).toContain('width: auto');
+    expect(shareIndicatorRule).toContain('height: auto');
+    expect(shareIndicatorRule).toContain('min-width: 0');
+    expect(shareIndicatorRule).toContain('margin: 0');
+    expect(shareIndicatorRule).toContain('padding: 0');
+    expect(shareIndicatorRule).toContain('border: none');
+    expect(shareIndicatorRule).toContain('background: transparent');
+    expect(shareIndicatorRule).toContain('box-shadow: none');
+    expect(shareIndicatorRule).toContain('line-height: 1');
+
+    expect(shareIconRule).toContain('font-size: 9px');
+    expect(shareReturnIconRule).toContain('width: 9px');
+    expect(shareReturnIconRule).toContain('height: 9px');
+
+    expect(androidShareIconRule).toContain('font-size: 8px');
+    expect(androidShareReturnIconRule).toContain('width: 8px');
+    expect(androidShareReturnIconRule).toContain('height: 8px');
+
+    // 2. Render SessionTabs with:
+    // Tab 1: agent badge + sharedState -> order: seq -> agent-badge -> share-state-indicator
+    // Tab 2: no agent badge + sharedState -> order: seq -> share-state-indicator
+    // Tab 3: agent badge + no sharedState -> order: seq -> agent-badge (no share indicator)
+    // Tab 4: shared-in return variant
+    const testSessions = makeSessions([
+      {
+        name: 'sess_shared_ag',
+        label: 'Shared Agent',
+        agentType: 'claude-code',
+        sharedState: { effectiveRole: 'viewer', status: 'active' },
+      },
+      {
+        name: 'sess_shared_no_ag',
+        label: 'Shared Plain',
+        agentType: 'worker',
+        sharedState: { effectiveRole: 'participant', status: 'active' },
+      },
+      {
+        name: 'sess_unshared_ag',
+        label: 'Unshared Agent',
+        agentType: 'codex-sdk',
+      },
+      {
+        name: 'sess_shared_in',
+        label: 'Shared In',
+        agentType: 'claude-code',
+        sharedState: { effectiveRole: 'viewer', status: 'active', outgoing: false },
+      },
+    ]);
+
+    const { container } = render(
+      <SessionTabs
+        sessions={testSessions}
+        activeSession="sess_shared_ag"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+
+    const tabs = container.querySelectorAll('.tab');
+    expect(tabs).toHaveLength(4);
+
+    // Tab 1: seq -> agent-badge -> share-state-indicator
+    const tab1TopLeft = tabs[0].querySelector('.tab-top-left-badges');
+    expect(tab1TopLeft).not.toBeNull();
+    expect(tab1TopLeft?.getAttribute('aria-hidden')).toBeNull();
+    const tab1Seq = tab1TopLeft?.querySelector('.session-tab-seq');
+    const tab1Badge = tab1TopLeft?.querySelector('.agent-badge');
+    const tab1Share = tab1TopLeft?.querySelector('.share-state-indicator');
+    expect(tab1Seq?.getAttribute('aria-hidden')).toBe('true');
+    expect(tab1Badge?.getAttribute('aria-hidden')).toBe('true');
+    expect(tab1Share).not.toBeNull();
+    expect(tab1Share?.getAttribute('aria-label')).toBe('indicatorCompact');
+    expect(tab1Seq?.nextElementSibling).toBe(tab1Badge);
+    expect(tab1Badge?.nextElementSibling).toBe(tab1Share);
+
+    // Confirm share-state-indicator is NOT outside .tab-top-left-badges
+    const tab1DirectShareChildren = Array.from(tabs[0].children).filter(c => c.classList.contains('share-state-indicator'));
+    expect(tab1DirectShareChildren).toHaveLength(0);
+
+    // Tab 2: seq -> share-state-indicator (no agent-badge)
+    const tab2TopLeft = tabs[1].querySelector('.tab-top-left-badges');
+    const tab2Seq = tab2TopLeft?.querySelector('.session-tab-seq');
+    const tab2Badge = tab2TopLeft?.querySelector('.agent-badge');
+    const tab2Share = tab2TopLeft?.querySelector('.share-state-indicator');
+    expect(tab2Badge).toBeNull();
+    expect(tab2Share).not.toBeNull();
+    expect(tab2Seq?.nextElementSibling).toBe(tab2Share);
+
+    // Tab 3: seq -> agent-badge (no share indicator)
+    const tab3TopLeft = tabs[2].querySelector('.tab-top-left-badges');
+    const tab3Share = tab3TopLeft?.querySelector('.share-state-indicator');
+    expect(tab3Share).toBeNull();
+
+    // Tab 4: shared-in with return icon
+    const tab4TopLeft = tabs[3].querySelector('.tab-top-left-badges');
+    const tab4Share = tab4TopLeft?.querySelector('.share-state-indicator');
+    expect(tab4Share).not.toBeNull();
+  });
+
+  it('ensures .tab-ws-dot, .tab-latency, and idle green dots are completely removed from tabs and styles', () => {
+    const cssText = readTabStyles();
+
+    // 1. Assert CSS rules for WS dot, latency, and idle green dots are completely absent
+    const wsDotRule = cssText.match(/(?:^|\n)\.tab-ws-dot\s*\{[^}]+\}/)?.[0] ?? '';
+    const latencyRule = cssText.match(/(?:^|\n)\.tab-latency\s*\{[^}]+\}/)?.[0] ?? '';
+    const idleDotRule = cssText.match(/(?:^|\n)\.tab\.idle:not\(\.active\)::after\s*\{[^}]+\}/)?.[0] ?? '';
+    const legacyIdleRule = cssText.match(/(?:^|\n)\.tab\.idle::after\s*\{[^}]+\}/)?.[0] ?? '';
+    const androidWsDotRule = cssText.match(/html\[data-native-platform="android"\]\s*\.tab-ws-dot\s*\{[^}]+\}/)?.[0] ?? '';
+    const androidLatencyRule = cssText.match(/html\[data-native-platform="android"\]\s*\.tab-latency\s*\{[^}]+\}/)?.[0] ?? '';
+    const androidIdleRule = cssText.match(/html\[data-native-platform="android"\]\s*\.tab\.idle:not\(\.active\)::after\s*\{[^}]+\}/)?.[0] ?? '';
+
+    expect(wsDotRule).toBe('');
+    expect(latencyRule).toBe('');
+    expect(idleDotRule).toBe('');
+    expect(legacyIdleRule).toBe('');
+    expect(androidWsDotRule).toBe('');
+    expect(androidLatencyRule).toBe('');
+    expect(androidIdleRule).toBe('');
+
+    // 2. Render SessionTabs and verify no tab renders .tab-ws-dot or .tab-latency across connected/latency states
+    const onSelect = vi.fn();
+    const sessions = makeSessions([
+      { name: 'sess_active', label: 'Active Tab', state: 'idle' },
+      { name: 'sess_inactive', label: 'Inactive Tab', state: 'idle' },
+    ]);
+
+    const { rerender } = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_active"
+        connected={true}
+        latencyMs={12}
+        latencyColor="#34d399"
+        onSelect={onSelect}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+
+    const tabsA = screen.getAllByRole('tab');
+    expect(tabsA[0].querySelector('.tab-ws-dot')).toBeNull();
+    expect(tabsA[0].querySelector('.tab-latency')).toBeNull();
+    expect(tabsA[1].querySelector('.tab-ws-dot')).toBeNull();
+    expect(tabsA[1].querySelector('.tab-latency')).toBeNull();
+
+    // Active tab click still cleanly selects sess_active without pointer obstruction
+    fireEvent.click(tabsA[0]);
+    expect(onSelect).toHaveBeenCalledWith('sess_active');
+
+    // Case B: Disconnected state
+    rerender(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_active"
+        connected={false}
+        latencyMs={null}
+        latencyColor="#34d399"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    const tabsB = screen.getAllByRole('tab');
+    expect(tabsB[0].querySelector('.tab-ws-dot')).toBeNull();
+    expect(tabsB[0].querySelector('.tab-latency')).toBeNull();
+  });
+
+  it('enforces min-width not less than 5 characters on .tab and renders .tab.busy with bottom marquee animation', () => {
+    const cssText = readTabStyles();
+
+    // 1. .tab min-width at least 5ch plus padding and centered content
+    const tabRule = cssText.match(/(?:^|\n)\.tab\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(tabRule).toContain('min-width: calc(5ch + 30px)');
+    expect(tabRule).toContain('justify-content: center');
+
+    // 2. .tab.busy::after uses bottom high-contrast marquee animation instead of 7px spinning circle
+    const busyRule = cssText.match(/(?:^|\n)\.tab\.busy::after\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(busyRule).toContain('position: absolute');
+    expect(busyRule).toContain('bottom: 0');
+    expect(busyRule).toContain('height: 3px');
+    expect(busyRule).toContain('z-index: 3');
+    expect(busyRule).toContain('pointer-events: none');
+    expect(busyRule).toContain('animation: tab-busy-marquee');
+    expect(busyRule).not.toContain("content: '◌'");
+    expect(cssText).toContain('@keyframes tab-busy-marquee');
+    expect(cssText).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.tab\.busy::after\s*\{[\s\S]*?animation:\s*none;/);
+
+    // 2.1 .tab-pin is elevated to z-index: 4 and .tab.pinned.busy::after clears left: 12px so pin icon is never obscured
+    const pinRule = cssText.match(/(?:^|\n)\.tab-pin\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(pinRule).toContain('z-index: 4');
+    const pinnedBusyRule = cssText.match(/(?:^|\n)\.tab\.pinned\.busy::after\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(pinnedBusyRule).toContain('left: 12px');
+
+    // 3. Render test with short labels, active idle, inactive idle, busy, and pinned busy
+    const sessions = makeSessions([
+      { name: 'sess_short_active', label: 'cd', state: 'idle' },
+      { name: 'sess_short_inactive', label: 'sh', state: 'idle' },
+      { name: 'sess_busy', label: 'worker', state: 'running' },
+      { name: 'sess_pinned_busy', label: 'pinned_worker', state: 'running' },
+    ]);
+    const onSelect = vi.fn();
+    render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_short_active"
+        connected={true}
+        latencyMs={23}
+        onSelect={onSelect}
+        sessionsLoaded={true}
+        {...defaultProps}
+        pinned={new Set(['sess_pinned_busy'])}
+      />,
+    );
+
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs).toHaveLength(4);
+
+    // Tab 1: Pinned + busy -> pinned tabs sort to front, has both .pinned and .busy, plus .tab-pin icon
+    expect(tabs[0].className).toContain('tab');
+    expect(tabs[0].className).toContain('pinned');
+    expect(tabs[0].className).toContain('busy');
+    const pinEl = tabs[0].querySelector('.tab-pin');
+    expect(pinEl).not.toBeNull();
+    expect(pinEl?.textContent).toBe('📌');
+
+    // Tab 2: Active + idle
+    expect(tabs[1].className).toContain('tab');
+    expect(tabs[1].className).toContain('active');
+    expect(tabs[1].className).toContain('idle');
+    expect(tabs[1].querySelector('.tab-ws-dot')).toBeNull();
+
+    // Tab 3: Inactive + idle (no green dot in DOM or CSS)
+    expect(tabs[2].className).toContain('tab');
+    expect(tabs[2].className).not.toContain('active');
+    expect(tabs[2].className).toContain('idle');
+    expect(tabs[2].querySelector('.tab-ws-dot')).toBeNull();
+
+    // Tab 4: Inactive + busy
+    expect(tabs[3].className).toContain('tab');
+    expect(tabs[3].className).toContain('busy');
+    expect(tabs[3].querySelector('.tab-ws-dot')).toBeNull();
+
+    // Clicking inactive tab selects it cleanly
+    fireEvent.click(tabs[2]);
+    expect(onSelect).toHaveBeenCalledWith('sess_short_inactive');
+  });
+
+  it('renders visible non-transparent top/left/right borders across inactive and active regular and brain tabs', () => {
+    const cssText = readTabStyles();
+
+    const tabRule = cssText.match(/(?:^|\n)\.tab\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(tabRule).toMatch(/border:\s*1px solid rgba\(148,\s*163,\s*184,\s*0\.26\)/);
+    expect(tabRule).toContain('border-bottom: none');
+
+    const tabHoverRule = cssText.match(/(?:^|\n)\.tab:hover\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(tabHoverRule).toMatch(/border-color:\s*rgba\(56,\s*189,\s*248,\s*0\.50\)/);
+
+    const activeTabRule = cssText.match(/(?:^|\n)\.tab\.active\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(activeTabRule).toMatch(/border-color:\s*rgba\(56,\s*224,\s*250,\s*0\.80\)/);
+    expect(activeTabRule).toMatch(/inset 0 2px 0 rgba\(103,\s*232,\s*249,\s*0\.95\)/);
+
+    const brainTabRule = cssText.match(/(?:^|\n)\.tab\.brain\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(brainTabRule).toMatch(/border-color:\s*rgba\(167,\s*139,\s*250,\s*0\.30\)/);
+
+    const brainTabHoverRule = cssText.match(/(?:^|\n)\.tab\.brain:hover\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(brainTabHoverRule).toMatch(/border-color:\s*rgba\(167,\s*139,\s*250,\s*0\.56\)/);
+
+    const activeBrainRule = cssText.match(/(?:^|\n)\.tab\.brain\.active\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(activeBrainRule).toMatch(/border-color:\s*rgba\(192,\s*132,\s*252,\s*0\.86\)/);
+    expect(activeBrainRule).not.toMatch(/border-top-color:\s*transparent/);
+    expect(activeBrainRule).toMatch(/border-bottom-color:\s*#a78bfa/);
+    expect(activeBrainRule).toMatch(/inset 0 2px 0 rgba\(221,\s*214,\s*254,\s*0\.95\)/);
+
+    // Dock framing on desktop and mobile (.tab-bar & .layout-mobile)
+    const tabBarRule = cssText.match(/(?:^|\n)\.tab-bar\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(tabBarRule).toMatch(/border-top:\s*1px solid rgba\(56,\s*189,\s*248,\s*0\.22\)/);
+    expect(tabBarRule).toMatch(/border-bottom:\s*1px solid rgba\(56,\s*189,\s*248,\s*0\.42\)/);
+
+    const mobileTabBarRule = cssText.match(/(?:^|\n)\.layout-mobile\s+\.tab-bar\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(mobileTabBarRule).toMatch(/border-top:\s*1px solid rgba\(56,\s*189,\s*248,\s*0\.30\)/);
+    expect(mobileTabBarRule).toMatch(/border-bottom:\s*1\.5px solid rgba\(34,\s*211,\s*238,\s*0\.52\)/);
+    expect(cssText).toMatch(/\.layout-mobile\s+\.tab\.active\s*\{/);
+    expect(cssText).toMatch(/\.layout-mobile\s+\.tab\.brain\.active\s*\{/);
+    expect(cssText).toMatch(/\.tab\.incognito\s*\{[^}]*border-style:\s*dashed/);
+
+    // Verify rendered DOM elements
+    const sessions = makeSessions([
+      { name: 'sess_brain', label: 'Brain', role: 'brain', agentType: 'claude-code-sdk' },
+      { name: 'sess_w1', label: 'Worker 1', role: 'w1', agentType: 'codex-sdk' },
+    ]);
+    render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="sess_brain"
+        connected={true}
+        latencyMs={15}
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+
+    const renderedTabs = screen.getAllByRole('tab');
+    expect(renderedTabs).toHaveLength(2);
+    // Active brain tab
+    expect(renderedTabs[0].className).toContain('tab');
+    expect(renderedTabs[0].className).toContain('brain');
+    expect(renderedTabs[0].className).toContain('active');
+    // Inactive worker tab
+    expect(renderedTabs[1].className).toContain('tab');
+    expect(renderedTabs[1].className).not.toContain('brain');
+    expect(renderedTabs[1].className).not.toContain('active');
+
+    // Badges sit inside .tab-top-left-badges
+    const badges = renderedTabs[0].querySelector('.tab-top-left-badges');
+    expect(badges).not.toBeNull();
+    const seq = badges?.querySelector('.session-tab-seq');
+    const agentBadge = badges?.querySelector('.agent-badge');
+    expect(seq).not.toBeNull();
+    expect(agentBadge).not.toBeNull();
+  });
+
+  it('exposes Copy session in SessionTabs context menu even when group has active shell sub-sessions', () => {
+    const sessions = makeSessions([
+      { name: 'deck_mix_brain', label: 'Mix', role: 'brain', agentType: 'claude-code-sdk', userCreated: true },
+      { name: 'deck_llm_brain', label: 'Pure', role: 'brain', agentType: 'claude-code-sdk', userCreated: true },
+    ]);
+    const onCloneSession = vi.fn();
+    render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="deck_mix_brain"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        onCloneSession={onCloneSession}
+        canCloneSession={() => true}
+      />,
+    );
+
+    const tabs = screen.getAllByRole('tab');
+    fireEvent.contextMenu(tabs[0], { clientX: 40, clientY: 40 });
+    const mixCloneBtn = screen.getByText('Copy session');
+    expect(mixCloneBtn).toBeDefined();
+    fireEvent.click(mixCloneBtn);
+    expect(onCloneSession).toHaveBeenCalledWith(expect.objectContaining({ name: 'deck_mix_brain' }));
+
+    fireEvent.contextMenu(tabs[1], { clientX: 80, clientY: 40 });
+    const cloneBtn = screen.getByText('Copy session');
+    expect(cloneBtn).toBeDefined();
+    fireEvent.click(cloneBtn);
+    expect(onCloneSession).toHaveBeenCalledWith(expect.objectContaining({ name: 'deck_llm_brain' }));
   });
 });

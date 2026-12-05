@@ -1,0 +1,365 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (_key: string, fallback?: string) => (typeof fallback === 'string' ? fallback : _key),
+    i18n: { language: 'en' },
+  }),
+}));
+
+vi.mock('pdfjs-dist/build/pdf.worker.min.mjs?raw', () => ({
+  default: '/* pdf worker source */',
+}));
+
+vi.mock('pdfjs-dist', () => ({
+  GlobalWorkerOptions: { workerSrc: '' },
+  getDocument: vi.fn(),
+}));
+
+vi.mock('xlsx', () => ({
+  read: () => ({ SheetNames: ['Sheet1'], Sheets: { Sheet1: {} } }),
+  utils: { sheet_to_html: () => '' },
+}));
+
+function installResizeObserver(): void {
+  vi.stubGlobal('ResizeObserver', class {
+    observe(): void {}
+    disconnect(): void {}
+  });
+}
+
+describe('OfficePreview Collabora (WOPI) integration', () => {
+  beforeEach(() => {
+    installResizeObserver();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    installResizeObserver();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders hidden WOPI POST form with epoch-ms TTL, enforces strict origin/source binding, and fires Host_PostmessageReady / Document_Loaded once', async () => {
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const onOpened = vi.fn();
+    const absTtlMs = Date.now() + 4 * 3600 * 1000;
+    const configPayload = {
+      enabled: true,
+      engine: 'collabora',
+      role: 'editor',
+      allowDownload: true,
+      canManageShare: true,
+      isOwner: true,
+      mode: 'edit',
+      publicUrl: 'https://im.example.com/collabora',
+      fileUrl: '/api/cloud-docs/onlyoffice/file/doc_tok',
+      fileType: 'docx',
+      documentType: 'word',
+      wopiSrc: 'https://im.example.com/api/wopi/files/cd_cdoc_123',
+      wopiAccessToken: 'secret-wopi-jwt-token',
+      wopiAccessTokenTtl: absTtlMs,
+      collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=https%3A%2F%2Fim.example.com%2Fapi%2Fwopi%2Ffiles%2Fcd_cdoc_123',
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/api/cloud-docs/cdoc_123/onlyoffice/config')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(configPayload),
+          json: async () => configPayload,
+        };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+    const onOpenShare = vi.fn();
+
+    const { getByTestId, queryByTestId, container } = render(
+      <OfficePreview
+        cloudDocId="cdoc_123"
+        path="Report.docx"
+        mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        onOpenShare={onOpenShare}
+        onOnlyOfficeOpened={onOpened}
+      />,
+    );
+
+    const iframe = await waitFor(() => getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    const form = getByTestId('collabora-wopi-form') as HTMLFormElement;
+
+    expect(iframe.getAttribute('src')).toBeNull();
+    expect(form.action).toContain('https://im.example.com/collabora/browser/abc/cool.html');
+    expect(form.action).not.toContain('secret-wopi-jwt-token');
+    expect(form.method.toLowerCase()).toBe('post');
+    expect(form.target).toBe(iframe.name);
+
+    const tokenInput = form.querySelector('input[name="access_token"]') as HTMLInputElement;
+    expect(tokenInput.value).toBe('secret-wopi-jwt-token');
+    const ttlInput = form.querySelector('input[name="access_token_ttl"]') as HTMLInputElement;
+    expect(ttlInput.value).toBe(String(absTtlMs));
+
+    await waitFor(() => expect(submitSpy).toHaveBeenCalled());
+    expect(document.head.querySelector('script[data-onlyoffice-src]')).toBeNull();
+    expect(queryByTestId('onlyoffice-editor-holder')).toBeNull();
+
+    expect(getByTestId('onlyoffice-toolbar')).toBeTruthy();
+    expect(getByTestId('onlyoffice-mode-view')).toBeTruthy();
+    expect(getByTestId('onlyoffice-mode-edit')).toBeTruthy();
+    expect(getByTestId('onlyoffice-open-share')).toBeTruthy();
+    expect(getByTestId('onlyoffice-download-link')).toBeTruthy();
+    expect(getByTestId('onlyoffice-fullscreen-btn')).toBeTruthy();
+
+    fireEvent.click(getByTestId('onlyoffice-open-share'));
+    expect(onOpenShare).toHaveBeenCalledTimes(1);
+
+    const fakePostMessage = vi.fn();
+    const fakeFrameWindow = { postMessage: fakePostMessage } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', {
+      configurable: true,
+      value: fakeFrameWindow,
+    });
+    fireEvent(iframe, new Event('load'));
+    expect(fakePostMessage).toHaveBeenCalledWith(
+      expect.stringContaining('"Host_PostmessageReady"'),
+      'https://im.example.com',
+    );
+
+    // Reject empty origin, wrong origin, and missing/mismatched source window
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: '',
+      source: fakeFrameWindow,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://evil.example.com',
+      source: fakeFrameWindow,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: null,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+    }));
+    expect(onOpened).not.toHaveBeenCalled();
+
+    // Valid origin + exact iframe source fires Document_Loaded exactly once
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeFrameWindow,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://im.example.com',
+      source: fakeFrameWindow,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+    }));
+    expect(onOpened).toHaveBeenCalledTimes(1);
+    expect(onOpened).toHaveBeenCalledWith({ mode: 'edit', fileType: 'docx' });
+    expect(container.querySelector('.office-preview-embedded')).toBeTruthy();
+  });
+
+  it('requests an editor save before releasing a dirty Collabora session on pagehide', async () => {
+    const submit = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const operations: string[] = [];
+    const onOpened = vi.fn();
+    const config = {
+      enabled: true, engine: 'collabora', role: 'editor', mode: 'edit', fileType: 'docx',
+      editorSessionToken: 'signed-collabora-editor', wopiAccessToken: 'wopi-editor',
+      wopiAccessTokenTtl: Date.now() + 3600_000,
+      collaboraUrl: 'https://im.example.com/collabora/cool.html?WOPISrc=test',
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      if (String(input).includes('/onlyoffice/config')) return Response.json(config);
+      if (String(input).includes('/editor-session/release')) {
+        operations.push('release');
+        return Response.json({ ok: true });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+    const { getByTestId, unmount } = render(
+      <OfficePreview cloudDocId="cdoc_dirty" path="Draft.docx" initialMode="edit" onOnlyOfficeOpened={onOpened} />,
+    );
+    const iframe = await waitFor(() => getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    await waitFor(() => expect(submit).toHaveBeenCalled());
+    const frame = { postMessage: (payload: string) => operations.push(JSON.parse(payload).MessageId) } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: frame });
+    for (const data of [
+      { MessageId: 'Document_Loaded' },
+      { MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } },
+    ]) {
+      window.dispatchEvent(new MessageEvent('message', { origin: 'https://im.example.com', source: frame, data }));
+    }
+    expect(onOpened).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new Event('pagehide'));
+    unmount();
+    await waitFor(() => expect(operations).toEqual(['Action_Save', 'release']));
+    const [, request] = fetchMock.mock.calls.find(([url]) => String(url).includes('/editor-session/release'))!;
+    expect(request?.keepalive).toBe(true);
+    expect(JSON.parse(String(request?.body))).toEqual({
+      editorSessionToken: 'signed-collabora-editor', collaboraSaving: true,
+    });
+  });
+
+  it('surfaces Collabora Failed/timeout/submit error into error/retry recovery flow and succeeds on retry', async () => {
+    let shouldFailSubmit = true;
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {
+      if (shouldFailSubmit) {
+        throw new Error('form submit blocked');
+      }
+    });
+    const onOpened = vi.fn();
+    const configPayload = {
+      enabled: true,
+      engine: 'collabora',
+      role: 'editor',
+      allowDownload: true,
+      mode: 'edit',
+      publicUrl: 'https://collabora.cdn.example.com',
+      fileType: 'pptx',
+      documentType: 'slide',
+      wopiSrc: 'http://server:19138/api/wopi/files/cd_cdoc_pptx',
+      wopiAccessToken: 'tok_pptx',
+      wopiAccessTokenTtl: Date.now() + 3600_000,
+      collaboraUrl: 'https://collabora.cdn.example.com/collabora/browser/abc/cool.html?WOPISrc=test',
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(configPayload),
+      json: async () => configPayload,
+    })));
+
+    const { default: OfficePreview, COLLABORA_LOAD_TIMEOUT_MS } = await import('../../src/components/OfficePreview.js');
+    // Note: .pptx is not locally previewable, so failure enters onlyoffice-script-error UI
+    const { getByTestId } = render(
+      <OfficePreview cloudDocId="cdoc_pptx" path="Deck.pptx" mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" onOnlyOfficeOpened={onOpened} />,
+    );
+
+    await waitFor(() => getByTestId('onlyoffice-script-error'));
+    expect(getByTestId('onlyoffice-script-error').textContent).toContain('form submit blocked');
+
+    // Retry with working submit -> renders iframe cleanly and handles App_LoadingStatus Failed
+    shouldFailSubmit = false;
+    fireEvent.click(getByTestId('onlyoffice-error-retry-btn'));
+
+    const iframe = await waitFor(() => getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(2));
+
+    const fakeFrameWindow = { postMessage: vi.fn() } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeFrameWindow });
+
+    // Collabora signals Status=Failed from trusted origin -> transitions to error/retry UI
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://collabora.cdn.example.com',
+      source: fakeFrameWindow,
+      data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Failed' } }),
+    }));
+    await waitFor(() => getByTestId('onlyoffice-script-error'));
+    expect(onOpened).not.toHaveBeenCalled();
+
+    // Retry again under fake timers -> bounded load timeout expiring before Document_Loaded triggers error/retry UI
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fireEvent.click(getByTestId('onlyoffice-error-retry-btn'));
+
+    const iframe2 = await waitFor(() => getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    const fakeFrameWin2 = { postMessage: vi.fn() } as unknown as Window;
+    Object.defineProperty(iframe2, 'contentWindow', { configurable: true, value: fakeFrameWin2 });
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(3));
+
+    vi.advanceTimersByTime(COLLABORA_LOAD_TIMEOUT_MS + 50);
+    vi.useRealTimers();
+    await waitFor(() => getByTestId('onlyoffice-script-error'));
+  });
+
+  it('hides download button when allowDownload=false and hides edit toggle for Collabora PDF viewer', async () => {
+    vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        enabled: true,
+        engine: 'collabora',
+        role: 'editor',
+        allowDownload: false,
+        mode: 'view',
+        publicUrl: 'https://im.example.com/collabora',
+        fileType: 'pdf',
+        documentType: 'pdf',
+        wopiSrc: 'http://server:19138/api/wopi/files/sf_abc?serverId=s1',
+        wopiAccessToken: 'tok_pdf',
+        wopiAccessTokenTtl: Date.now() + 3600_000,
+        collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=test',
+      }),
+      json: async () => ({
+        enabled: true,
+        engine: 'collabora',
+        role: 'editor',
+        allowDownload: false,
+        mode: 'view',
+        publicUrl: 'https://im.example.com/collabora',
+        fileType: 'pdf',
+        documentType: 'pdf',
+        wopiSrc: 'http://server:19138/api/wopi/files/sf_abc?serverId=s1',
+        wopiAccessToken: 'tok_pdf',
+        wopiAccessTokenTtl: Date.now() + 3600_000,
+        collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=test',
+      }),
+    })));
+
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+    const { getByTestId, queryByTestId } = render(
+      <OfficePreview serverId="s1" path="/docs/spec.pdf" mimeType="application/pdf" />,
+    );
+
+    await waitFor(() => getByTestId('collabora-wopi-iframe'));
+    expect(queryByTestId('onlyoffice-mode-edit')).toBeNull();
+    expect(queryByTestId('onlyoffice-download-link')).toBeNull();
+  });
+
+  it('skips ONLYOFFICE api.js preload when /api/onlyoffice/status reports engine=collabora', async () => {
+    const {
+      prewarmOnlyOfficeComponents,
+      resetOnlyOfficePrewarm,
+    } = await import('../../src/onlyoffice-preload.js');
+    resetOnlyOfficePrewarm({ clearScriptCache: true, removeDomNodes: true });
+
+    const appendSpy = vi.spyOn(document.head, 'appendChild');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/api/onlyoffice/status')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            enabled: true,
+            engine: 'collabora',
+            publicUrl: 'https://im.example.com/collabora',
+          }),
+          json: async () => ({
+            enabled: true,
+            engine: 'collabora',
+            publicUrl: 'https://im.example.com/collabora',
+          }),
+        };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+
+    await prewarmOnlyOfficeComponents();
+    expect(appendSpy).not.toHaveBeenCalled();
+  });
+});

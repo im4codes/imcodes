@@ -24,7 +24,7 @@ concurrency:
 jobs:
   ios-simulator:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Record Capacitor 8 toolchain
@@ -51,4 +51,75 @@ jobs:
           xcodebuild -project web/ios/App/App.xcodeproj -scheme App
           -configuration Debug -destination 'generic/platform=iOS Simulator'
           -derivedDataPath "$RUNNER_TEMP/imcodes-speech-ios"
+          -clonedSourcePackagesDirPath "$RUNNER_TEMP/imcodes-speech-packages"
           CODE_SIGNING_ALLOWED=NO build
+      - name: Run StreamingSpeechPluginTests on iOS Simulator
+        working-directory: web/plugins/streaming-speech
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          simulator_id="$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          ios = [(runtime, device) for runtime, entries in devices.items()
+                 if runtime.startswith("com.apple.CoreSimulator.SimRuntime.iOS-")
+                 for device in entries if device.get("isAvailable")]
+          if not ios:
+              sys.exit("No available iOS simulator for StreamingSpeechPluginTests")
+          ios.sort(key=lambda pair: (
+              tuple(map(int, pair[0].split("iOS-")[1].split("-"))),
+              pair[1].get("deviceTypeIdentifier", "").startswith("com.apple.CoreSimulator.SimDeviceType.iPhone"),
+              pair[1].get("state") == "Booted",
+          ), reverse=True)
+          print(ios[0][1]["udid"])
+          ')"
+          scheme="$(xcodebuild -list -json -clonedSourcePackagesDirPath "$RUNNER_TEMP/imcodes-speech-packages" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          schemes = (data.get("workspace") or data.get("project") or {}).get("schemes", [])
+          for candidate in ("ImcodesStreamingSpeech-Package", "ImcodesStreamingSpeech"):
+              if candidate in schemes:
+                  print(candidate)
+                  break
+          else:
+              sys.exit(f"No StreamingSpeechPluginTests package scheme in {schemes}")
+          ')"
+          echo "Running $scheme on iOS simulator $simulator_id"
+          xcodebuild test -scheme "$scheme" -configuration Debug \
+            -destination "platform=iOS Simulator,id=$simulator_id" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/imcodes-speech-packages" \
+            -derivedDataPath "$RUNNER_TEMP/imcodes-speech-ios-tests" \
+            -resultBundlePath "$RUNNER_TEMP/imcodes-speech-tests.xcresult" \
+            -parallel-testing-enabled NO \
+            -only-testing:StreamingSpeechPluginTests CODE_SIGNING_ALLOWED=NO
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/imcodes-speech-tests.xcresult" | python3 -c '
+          import json, sys
+          summary = json.load(sys.stdin)
+          if summary["passedTests"] == 0 or summary["failedTests"] or summary["skippedTests"]:
+              sys.exit(f"StreamingSpeechPluginTests did not pass without skips: {summary}")
+          print("Native tests passed:", summary["passedTests"])
+          '
+
+      - name: Verify iOS app bundle excludes speech weights
+        run: |
+          set -euo pipefail
+          APP_PATH="${APP_PATH:-$RUNNER_TEMP/imcodes-speech-ios/Build/Products/Debug-iphonesimulator/App.app}"
+          test -d "$APP_PATH"
+          PLUGIN_BUNDLE="$(find "$APP_PATH" -name 'ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle' -type d | head -n 1)"
+          test -n "$PLUGIN_BUNDLE"
+          BUNDLE_KB="$(du -sk "$PLUGIN_BUNDLE" | awk '{print $1}')"
+          echo "StreamingSpeechPlugin bundle size: ${BUNDLE_KB} KB ($PLUGIN_BUNDLE)"
+          test "$BUNDLE_KB" -lt 1024
+          LEAKED_WEIGHTS="$(find "$APP_PATH" \( -iname 'model.safetensors*' -o -iname '*.safetensors' -o -iname '*.onnx' -o -iname '*.weights' -o -name 'ios-models' \) -print)"
+          if [ -n "$LEAKED_WEIGHTS" ]; then
+            echo "ERROR: speech model weights leaked into App.app:"
+            echo "$LEAKED_WEIGHTS"
+            exit 1
+          fi
+          LARGE_WEIGHT_CANDIDATES="$(find "$APP_PATH" -type f -size +52428800c \( -path '*/ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle/*' -o -path '*/ios-models/*' -o -iname '*.safetensors' -o -iname '*.onnx' -o -iname '*.weights' -o -iname '*.mlmodel*' -o -iname '*.mlpackage*' -o -iname '*.gguf' -o -iname '*.pte' -o -iname '*qwen3*' -o -iname '*whisper*' -o -iname '*speech*model*' \) -print)"
+          if [ -n "$LARGE_WEIGHT_CANDIDATES" ]; then
+            echo "ERROR: oversized (>50 MiB) speech weight candidates found inside App.app:"
+            echo "$LARGE_WEIGHT_CANDIDATES"
+            exit 1
+          fi

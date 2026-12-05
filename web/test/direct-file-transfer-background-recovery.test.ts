@@ -576,6 +576,8 @@ describe('direct-file-transfer zombie peer recovery & iOS delayed errors', () =>
       'cid-keep-me',
       controller.signal,
       'deck_sub_1',
+      undefined,
+      { skipR2Fallback: true },
     );
   });
 });

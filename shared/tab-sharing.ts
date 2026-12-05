@@ -42,12 +42,14 @@ export interface SharedPresencePayload {
   source?: 'grant' | 'daemon' | 'pod-pong' | 'fallback';
 }
 
+export const SERVER_PRESENCE_STALENESS_MS = 120_000;
+
 /**
  * Authoritative presence classifier for shared and inventory servers.
  * - Explicit 'offline' status -> 'offline'
  * - Missing or invalid heartbeat -> 'unknown'
- * - Heartbeat within 60s freshness window -> 'online'
- * - Heartbeat older than 60s -> 'offline'
+ * - Heartbeat within 120s freshness window -> 'online'
+ * - Heartbeat older than 120s -> 'offline'
  */
 export function classifyServerPresence(
   server: { status?: string | null; lastHeartbeatAt?: number | null; heartbeatSource?: string | null } | null | undefined,
@@ -58,7 +60,7 @@ export function classifyServerPresence(
   if (typeof server.lastHeartbeatAt !== 'number' || !Number.isFinite(server.lastHeartbeatAt) || server.lastHeartbeatAt <= 0) {
     return 'unknown';
   }
-  return (now - server.lastHeartbeatAt < 60_000) ? 'online' : 'offline';
+  return (now - server.lastHeartbeatAt < SERVER_PRESENCE_STALENESS_MS) ? 'online' : 'offline';
 }
 
 export interface ShareAuthorizationSnapshot {
@@ -90,6 +92,7 @@ export interface ShareScopedTicketClaims {
   snapshot: ShareAuthorizationSnapshot;
   issuedAt: number;
   expiresAt: number;
+  sva?: number;
 }
 
 export interface SharedActorEnvelope {
@@ -193,6 +196,7 @@ export const SHARE_BROWSER_COMMANDS = {
   P2P_CANCEL: 'p2p.cancel',
   P2P_CONFIG_SAVE: 'p2p.config.save',
   SESSION_SEND: 'session.send',
+  SESSION_LIST: 'session.list',
   SESSION_MODEL_SWITCH: 'session.model_switch',
   SESSION_MODEL_LIST: 'session.model_list',
   SESSION_PRESET_LIST: 'session.preset_list',
@@ -268,6 +272,7 @@ export const SHARE_SCOPED_COMMAND_POLICY = {
   [SHARE_BROWSER_COMMANDS.P2P_RUN_START]: deny('direct-surface', 'share-direct-surface-denied'),
   [SHARE_BROWSER_COMMANDS.P2P_CANCEL]: deny('direct-surface', 'share-direct-surface-denied'),
   [SHARE_BROWSER_COMMANDS.SESSION_SEND]: allowParticipant('concrete-tab'),
+  [SHARE_BROWSER_COMMANDS.SESSION_LIST]: allow('server'),
   [SHARE_BROWSER_COMMANDS.SESSION_MODEL_SWITCH]: allowParticipant('concrete-tab'),
   [SHARE_BROWSER_COMMANDS.SESSION_MODEL_LIST]: allowParticipant('concrete-tab'),
   [SHARE_BROWSER_COMMANDS.SESSION_PRESET_LIST]: allowParticipant('concrete-tab'),
@@ -375,8 +380,7 @@ export const SHARE_HTTP_ROUTE_POLICY_INVENTORY = [
   { id: 'subsession-reorder', method: 'PATCH', pattern: '/api/server/:id/sub-sessions/reorder', command: SHARE_BROWSER_COMMANDS.SUBSESSION_RESTART, disposition: 'server-share-aware' },
   { id: 'subsession-update', method: 'PATCH', pattern: '/api/server/:id/sub-sessions/:subId', command: SHARE_BROWSER_COMMANDS.SUBSESSION_RESTART, disposition: 'share-aware' },
   { id: 'subsession-close', method: 'DELETE', pattern: '/api/server/:id/sub-sessions/:subId', command: SHARE_BROWSER_COMMANDS.SUBSESSION_STOP, disposition: 'server-share-aware' },
-  { id: 'local-web-preview-create', method: 'POST', pattern: '/api/server/:id/local-web-preview', command: SHARE_BROWSER_COMMANDS.LOCAL_WEB_PREVIEW, disposition: 'server-share-aware' },
-  { id: 'local-web-preview-close', method: 'DELETE', pattern: '/api/server/:id/local-web-preview/:previewId', command: SHARE_BROWSER_COMMANDS.LOCAL_WEB_PREVIEW, disposition: 'server-share-aware' },
+  { id: 'local-tcp-tunnel-ticket', method: 'POST', pattern: '/api/server/:id/tcp-tunnel/ticket', command: SHARE_BROWSER_COMMANDS.LOCAL_WEB_PREVIEW, disposition: 'server-share-aware' },
   { id: 'file-upload', method: 'POST', pattern: '/api/server/:id/upload', command: SHARE_BROWSER_COMMANDS.FILE_WRITE, disposition: 'share-aware' },
   { id: 'file-upload-delete', method: 'DELETE', pattern: '/api/server/:id/uploads/:attachmentId', command: SHARE_BROWSER_COMMANDS.FILE_DELETE, disposition: 'share-aware' },
   { id: 'file-download-token', method: 'POST', pattern: '/api/server/:id/uploads/:attachmentId/download-token', command: SHARE_BROWSER_COMMANDS.FILE_READ, disposition: 'share-aware' },
@@ -715,6 +719,14 @@ function normalizeNonEmptyString(value: unknown): string | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+export function isParticipantSharedActorEnvelope(value: unknown): boolean {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && (value as { effectiveActorRole?: unknown }).effectiveActorRole === 'participant',
+  );
 }
 
 function minNullable(values: readonly (number | null)[]): number | null {

@@ -24,6 +24,65 @@ final class SpeechGainTests: XCTestCase {
         return raw.map { $0 * scale }
     }
 
+    func testWarmInboxKeepsFirstTwentyMilliseconds() throws {
+        XCTAssertEqual(SpeechInbox.warmupSamples, 320)
+        let opening = sineWave(count: 320, rms: 0.02)
+        var cold = SpeechInbox()
+        XCTAssertFalse(try cold.offer(opening))
+        var warm = SpeechInbox()
+        warm.preserveFirstSamples()
+        _ = try warm.offer(opening)
+        var unclipped = SpeechInbox(warmupSamples: 0)
+        _ = try unclipped.offer(opening)
+        XCTAssertEqual(warm.pending.count, opening.count)
+        XCTAssertEqual(warm.pending, unclipped.pending)
+    }
+
+    func testQuietShortWordSurvivesReleaseAndTrailingSilence() throws {
+        for voicedLength in [1200, 1600] { // 75ms and 100ms, below the ordinary 150ms onset threshold.
+            let opening = sineWave(count: voicedLength, rms: 0.003)
+            for silenceLength in [0, 16000] {
+                var window = SpeechWindow()
+                var decoded: [Float] = []
+                let decode: SpeechWindow.DecodeFn = { samples, _ in
+                    decoded = samples
+                    return ("word", [1])
+                }
+                try window.append(opening, speech: true, activeSamples: opening.count, decode: decode) { _ in }
+                if silenceLength > 0 {
+                    try window.append(Array(repeating: 0, count: silenceLength), speech: false, activeSamples: 0, decode: decode) { _ in }
+                }
+                XCTAssertEqual(try window.finish(decode: decode), "word")
+                XCTAssertEqual(Array(decoded.prefix(opening.count)), opening)
+            }
+        }
+    }
+
+    func testOpeningConsonantSurvivesGapButIsolatedPopDoesNot() throws {
+        let first = sineWave(count: 800, rms: 0.012)
+        let continuation = sineWave(count: 1600, rms: 0.012)
+        let gap = [Float](repeating: 0, count: 1920)
+        var window = SpeechWindow()
+        let decode: SpeechWindow.DecodeFn = { _, _ in ("word", [1]) }
+        try window.append(first, speech: true, activeSamples: first.count, decode: decode) { _ in }
+        try window.append(gap, speech: false, activeSamples: 0, decode: decode) { _ in }
+        try window.append(continuation, speech: true, activeSamples: continuation.count, decode: decode) { _ in }
+        XCTAssertEqual(window.samples, first + gap + continuation)
+        XCTAssertEqual(try window.finish(decode: decode), "word")
+
+        for popLength in [400, 800] {
+            var transient = SpeechWindow()
+            var decodeCalls = 0
+            let rejectedDecode: SpeechWindow.DecodeFn = { _, _ in
+                decodeCalls += 1
+                return ("unexpected", [1])
+            }
+            try transient.append(Array(first.prefix(popLength)), speech: true, activeSamples: popLength, decode: rejectedDecode) { _ in }
+            XCTAssertEqual(try transient.finish(decode: rejectedDecode), "")
+            XCTAssertEqual(decodeCalls, 0)
+        }
+    }
+
     func testQuietSpeechIsAmplifiedSafelyAndTriggersVAD() throws {
         var gain = SpeechGain()
         let quiet = sineWave(count: 1600, rms: 0.0025)
@@ -437,7 +496,7 @@ final class SpeechGainTests: XCTestCase {
     }
 
     func testRealIphone16ThirtyFourSecondAmbientSilenceAdaptsFloorAndEmitsZeroDecodes() throws {
-        // Counterexample derived from KOCA's iPhone 16 Pro Max (UDID 236E587B-47E4-5C91-9213-4D3E2B4434AD)
+        // Counterexample derived from hardware test iPhone 16 Pro Max
         // real 34s PCM captures (p50=0.0022..0.0030 RMS, stationary 117/148/531 Hz ambient components giving
         // hpRatio ~0.76 and 25ms autocorrelation 0.45..0.67). Prior to fix, noiseFloorRMS froze at 0.00075 and
         // SpeechWindow stayed locked past 13.5s segmentCapacity on 19 decode calls.

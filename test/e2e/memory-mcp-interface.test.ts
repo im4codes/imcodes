@@ -247,7 +247,7 @@ describe('memory MCP interface e2e', () => {
           turnId: 'turn-observation-e2e',
         },
       }));
-      expect(saved).toMatchObject({ status: 'ok', state: 'candidate' });
+      expect(saved).toMatchObject({ status: 'ok', state: 'active' });
       const observationId = String(saved.observationId);
 
       const search = structured(await client.callTool({

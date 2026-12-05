@@ -2,6 +2,7 @@
  * The macOS launch agent files: render it, and bring an existing one to the launch target Full Disk Access can reach.
  * Real files in a temp directory; nothing here starts a process or touches launchd.
  */
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,7 @@ import {
   renderMacosLaunchAgentPlist,
   resolveMacosDaemonLaunchFacts,
   resolveStableNodePath,
+  selectManagedMacosLaunchAgent,
   restartMacosLaunchAgentDetached,
 } from '../../src/util/macos-launch-agent.js';
 
@@ -60,6 +62,49 @@ ${programArguments.map((arg) => `    <string>${arg}</string>`).join('\n')}
 </dict>
 </plist>`;
 }
+
+describe('enrolled launch agent selection for upgrade', () => {
+  it('picks the registered legacy plist even when an unrelated current-name file exists', () => {
+    const home = join(root, 'home with space');
+    const dir = join(home, 'Library', 'LaunchAgents');
+    mkdirSync(dir, { recursive: true });
+    const stateDir = join(home, '.imcodes');
+    const { entry } = fakePackage();
+    const node = fakeNode(join(root, 'node'));
+    const legacy = join(dir, 'cc.imcodes.daemon.plist');
+    const current = join(dir, 'imcodes.daemon.plist');
+    writeFileSync(legacy, plistWith([node, entry, 'start', '--foreground']).replace('imcodes.daemon', 'cc.imcodes.daemon'));
+    writeFileSync(current, plistWith([node, '/not/imcodes-entry.js', 'start', '--foreground']));
+    expect(selectManagedMacosLaunchAgent({ home, stateDir, registered: label => label === 'cc.imcodes.daemon' })).toBe(legacy);
+    // A label-only registration with its file removed is not proof of ownership.
+    rmSync(legacy);
+    expect(selectManagedMacosLaunchAgent({ home, stateDir, registered: () => true })).toBeUndefined();
+    expect(existsSync(legacy)).toBe(false);
+  });
+
+  it('does not select disabled, unregistered, wrongly scoped or ambiguous launch agents', () => {
+    const home = join(root, 'home');
+    const dir = join(home, 'Library', 'LaunchAgents');
+    mkdirSync(dir, { recursive: true });
+    const stateDir = join(home, '.imcodes');
+    const { entry } = fakePackage();
+    const node = fakeNode(join(root, 'node'));
+    const current = join(dir, 'imcodes.daemon.plist');
+    const xml = plistWith([node, entry, 'start', '--foreground']);
+    const select = (registered: () => boolean) => selectManagedMacosLaunchAgent({ home, stateDir, registered });
+    writeFileSync(current, xml);
+    expect(select(() => true)).toBe(current);
+    expect(select(() => false)).toBeUndefined();
+    expect(selectManagedMacosLaunchAgent({ home, stateDir: join(home, 'scoped'), registered: () => true })).toBeUndefined();
+    writeFileSync(current, xml.replace('</dict>', '<key>Disabled</key><true/></dict>'));
+    expect(select(() => true)).toBeUndefined();
+    writeFileSync(current, xml.replace('</dict>', '<key>EnvironmentVariables</key><dict><key>IMCODES_HOME</key><string>/other-state</string></dict></dict>'));
+    expect(select(() => true)).toBeUndefined();
+    writeFileSync(current, xml);
+    writeFileSync(join(dir, 'cc.imcodes.daemon.plist'), xml.replace('imcodes.daemon', 'cc.imcodes.daemon'));
+    expect(select(() => true)).toBeUndefined();
+  });
+});
 
 describe('resolveStableNodePath', () => {
   it('prefers the name on PATH that is the very binary running (it survives an upgrade); else the real path', () => {
@@ -167,6 +212,42 @@ describe('ensureMacosLaunchAgentTarget', () => {
     const regenerated = ensureMacosLaunchAgentTarget({ plistPath, mode: MACOS_LAUNCH_MIGRATION_MODE.REGENERATE, entry, node: current, pathEnv: '' });
     expect(regenerated.changed).toBe(true);
     expect(parsePlistProgramArguments(readFileSync(plistPath, 'utf8'))).toEqual([proNode, bootstrap, 'start', '--foreground']);
+  });
+
+  it('upgrade repair leaves a healthy direct-node plist byte-for-byte and repairs only a stale target', () => {
+    const { entry, bootstrap } = fakePackage();
+    const node = fakeNode(join(root, 'bin', 'node'));
+    const plistPath = join(root, 'cc.imcodes.daemon.plist');
+    const original = plistWith([node, entry, 'start', '--foreground'])
+      .replace('imcodes.daemon', 'cc.imcodes.daemon');
+    const options = { plistPath, entry, node, pathEnv: '', mode: MACOS_LAUNCH_MIGRATION_MODE.REGENERATE, preserveHealthy: true };
+    writeFileSync(plistPath, original);
+    expect(ensureMacosLaunchAgentTarget(options).changed).toBe(false);
+    expect(readFileSync(plistPath, 'utf8')).toBe(original);
+    expect(existsSync(plistPath + MACOS_LAUNCH_BACKUP_SUFFIX)).toBe(false);
+    const stale = original.replace(entry, '/old/imcodes/dist/src/index.js');
+    writeFileSync(plistPath, stale);
+    expect(ensureMacosLaunchAgentTarget(options).changed).toBe(true);
+    expect(parsePlistProgramArguments(readFileSync(plistPath, 'utf8'))).toEqual([node, bootstrap, 'start', '--foreground']);
+    expect(readFileSync(plistPath, 'utf8')).toContain('<string>cc.imcodes.daemon</string>');
+    expect(readFileSync(plistPath, 'utf8')).toContain('<key>KeepAlive</key>');
+  });
+
+  it.skipIf(process.platform !== 'darwin')('preserves healthy binary plist bytes and keeps repaired plist valid under real plutil', () => {
+    const { entry, bootstrap } = fakePackage();
+    const node = fakeNode(join(root, 'bin', 'node'));
+    const plistPath = join(root, 'binary.plist');
+    const options = { plistPath, entry, node, pathEnv: '', mode: MACOS_LAUNCH_MIGRATION_MODE.REGENERATE, preserveHealthy: true };
+    writeFileSync(plistPath, plistWith([node, entry, 'start', '--foreground']));
+    execFileSync('/usr/bin/plutil', ['-convert', 'binary1', plistPath]);
+    const healthy = readFileSync(plistPath);
+    expect(ensureMacosLaunchAgentTarget(options).changed).toBe(false);
+    expect(readFileSync(plistPath)).toEqual(healthy);
+    writeFileSync(plistPath, plistWith([node, '/old/imcodes/dist/src/index.js', 'start', '--foreground']));
+    execFileSync('/usr/bin/plutil', ['-convert', 'binary1', plistPath]);
+    expect(ensureMacosLaunchAgentTarget(options).changed).toBe(true);
+    expect(execFileSync('/usr/bin/plutil', ['-lint', plistPath], { encoding: 'utf8' })).toContain('OK');
+    expect(parsePlistProgramArguments(readFileSync(plistPath, 'utf8'))).toEqual([node, bootstrap, 'start', '--foreground']);
   });
 
   it('a node that no longer exists is replaced by the running one; somebody else\'s wrapper script is never touched', () => {

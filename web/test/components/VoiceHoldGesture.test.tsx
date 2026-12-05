@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render } from '@testing-library/preact';
+import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
 
 const voiceMock = vi.hoisted(() => ({
   partialHandler: null as ((partial: string) => void) | null,
@@ -21,6 +21,9 @@ const voiceMock = vi.hoisted(() => ({
   isCapacitorNative: vi.fn(() => false),
   isNativeMicPermissionKnownGranted: vi.fn(() => true),
   ensureNativeMicPermissionForHold: vi.fn(async () => ({ granted: true, prompted: false })),
+  needsPointerDownGesturePrime: vi.fn(() => false),
+  primeVoiceGesture: vi.fn(() => true),
+  cancelVoiceGesturePrime: vi.fn(),
   canOpenNativeAppSettings: vi.fn(() => false),
   openNativeAppSettings: vi.fn(async () => true),
   prewarm: vi.fn(async () => {}),
@@ -64,6 +67,9 @@ vi.mock('../../src/components/VoiceInput.js', () => ({
   isCapacitorNative: () => voiceMock.isCapacitorNative(),
   isNativeMicPermissionKnownGranted: () => voiceMock.isNativeMicPermissionKnownGranted(),
   ensureNativeMicPermissionForHold: () => voiceMock.ensureNativeMicPermissionForHold(),
+  needsPointerDownGesturePrime: () => voiceMock.needsPointerDownGesturePrime(),
+  primeVoiceGesture: (opts?: unknown) => voiceMock.primeVoiceGesture(opts),
+  cancelVoiceGesturePrime: () => voiceMock.cancelVoiceGesturePrime(),
   canOpenNativeAppSettings: () => voiceMock.canOpenNativeAppSettings(),
   openNativeAppSettings: () => voiceMock.openNativeAppSettings(),
   prewarm: (...args: unknown[]) => voiceMock.prewarm(...args),
@@ -127,7 +133,8 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../../src/api.js', () => ({
+vi.mock('../../src/api.js', async (importOriginal) => ({
+  ApiError: (await importOriginal<typeof import('../../src/api.js')>()).ApiError,
   uploadFile: vi.fn(),
   deleteAttachment: vi.fn().mockResolvedValue(undefined),
   fetchSessionSupervisorDefaults: vi.fn().mockResolvedValue(null),
@@ -145,6 +152,7 @@ import {
   computeVoiceHoldBottomClearancePx,
 } from '../../src/components/SessionControls.js';
 import { focusComposerElement } from '../../src/util/composer-focus.js';
+import { applyUiScale } from '../../src/ui-scale.js';
 import type { SessionInfo } from '../../src/types.js';
 
 const uploadFileMock = vi.mocked(uploadFile);
@@ -156,7 +164,7 @@ function readInlineWebkitUserModify(el: HTMLElement): string {
   return style.getPropertyValue('-webkit-user-modify') || style.webkitUserModify || '';
 }
 
-const makeSession = (): SessionInfo => ({
+const makeSession = (overrides?: Partial<SessionInfo>): SessionInfo => ({
   name: 'deck_main',
   project: 'main',
   role: 'main',
@@ -164,6 +172,7 @@ const makeSession = (): SessionInfo => ({
   state: 'idle',
   runtimeType: 'transport',
   projectDir: '/tmp/project',
+  ...overrides,
 });
 
 const makeQuickData = () => ({
@@ -209,6 +218,9 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     voiceMock.isCapacitorNative.mockReset().mockReturnValue(false);
     voiceMock.isNativeMicPermissionKnownGranted.mockReset().mockReturnValue(true);
     voiceMock.ensureNativeMicPermissionForHold.mockReset().mockResolvedValue({ granted: true, prompted: false });
+    voiceMock.needsPointerDownGesturePrime.mockReset().mockReturnValue(false);
+    voiceMock.primeVoiceGesture.mockReset().mockReturnValue(true);
+    voiceMock.cancelVoiceGesturePrime.mockReset();
     voiceMock.canOpenNativeAppSettings.mockReset().mockReturnValue(false);
     voiceMock.openNativeAppSettings.mockReset().mockResolvedValue(true);
     voiceMock.startListening.mockReset().mockImplementation(async (
@@ -1185,6 +1197,306 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(zoneEditActive).toContain('rgba(52, 211, 153');
   });
 
+  it('rescues partial transcript + baseText into composer on mid-hold error and stop drain timeout without auto-sending or double-restoring', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    input.textContent = 'Fix bug:';
+    fireEvent.input(input);
+    input.blur();
+
+    // 1. Mid-hold error rescues baseText + spoken transcript directly into composer
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('check auth flow');
+    await vi.advanceTimersByTimeAsync(0);
+    voiceMock.errorHandler?.('provider_offline');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(input.textContent).toBe('Fix bug: check auth flow');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    // 2. Late error during post-release drain rescues transcript into composer (never wipes or auto-sends)
+    input.textContent = '';
+    fireEvent.input(input);
+    input.blur();
+
+    let resolveStop!: () => void;
+    voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>((res) => {
+      resolveStop = res;
+    }));
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('late drain speech');
+    await vi.advanceTimersByTimeAsync(0);
+    dispatchPointer(input, 'pointerup', 180);
+    await vi.advanceTimersByTimeAsync(0);
+    voiceMock.errorHandler?.('stop_drain_timeout');
+    resolveStop();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(input.textContent).toBe('late drain speech');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    // 3. Hung stop drain exceeding VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS still rescues once without double-restore
+    input.textContent = '';
+    fireEvent.input(input);
+    input.blur();
+    voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>(() => {}));
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('stuck stop speech');
+    await vi.advanceTimersByTimeAsync(0);
+    voiceMock.errorHandler?.('network_timeout');
+    await vi.advanceTimersByTimeAsync(2600);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(input.textContent).toBe('stuck stop speech');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+  });
+
+  describe('recovering interrupted voice holds', () => {
+    afterEach(() => {
+      // Hidden/pagehide also suspend the shared upload lifecycle.
+      fireEvent(window, new Event('pageshow'));
+    });
+
+    function renderHold() {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) };
+      render(
+        <SessionControls ws={ws as never} activeSession={makeSession()} quickData={makeQuickData()}
+          sessions={[]} subSessions={[]} serverId="srv-1" />,
+      );
+      const input = document.querySelector<HTMLElement>('.controls-input')!;
+      return { input, send: ws.sendSessionCommand };
+    }
+
+    it.each(['send', 'edit'] as const)('rescues the draft when the %s drain never settles', async (outcome) => {
+      const { input, send } = renderHold();
+      const unfinished = Promise.withResolvers<boolean>();
+      if (outcome === 'edit') {
+        voiceMock.startListening.mockImplementationOnce((onResult, onListeningChange) => {
+          voiceMock.partialHandler = onResult;
+          onListeningChange?.(true);
+          return unfinished.promise;
+        });
+      } else {
+        voiceMock.stopListening.mockReturnValueOnce(unfinished.promise.then(() => {}));
+      }
+
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      const oldResult = voiceMock.partialHandler!;
+      oldResult('recover this');
+      if (outcome === 'edit') dispatchPointer(input, 'pointermove', 260);
+      dispatchPointer(input, 'pointerup', outcome === 'edit' ? 260 : 180);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('draining');
+
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(input.textContent).toBe('recover this');
+      expect(voiceMock.stopListening).toHaveBeenLastCalledWith({ abort: true });
+      expect(send).not.toHaveBeenCalled();
+      expect(document.querySelector('.mock-voice-overlay')).toBeNull();
+
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+      oldResult('stale result');
+      unfinished.resolve(true);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+      expect(input.textContent).toBe('recover this');
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('releases an orphaned drain on a new primary tap before its timeout', async () => {
+      const { input, send } = renderHold();
+      const firstStop = Promise.withResolvers<void>();
+      voiceMock.stopListening.mockReturnValueOnce(firstStop.promise);
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      voiceMock.partialHandler?.('first hold');
+      dispatchPointer(input, 'pointerup', 180);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+
+      dispatchPointer(input, 'pointerdown', 180, 500, 2);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(input.textContent).toBe('first hold');
+      expect(voiceMock.stopListening).toHaveBeenLastCalledWith({ abort: true });
+      await vi.advanceTimersByTimeAsync(240);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+      firstStop.reject(new Error('late stop failure'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['visibilitychange', 'recording'], ['pagehide', 'draining'], ['blur', 'draining'],
+      ['pointercancel', 'recording'], ['touchend', 'recording'], ['touchcancel', 'recording'],
+      ['close', 'recording'], ['close', 'draining'],
+    ] as const)('rescues recognized text on %s while %s', async (eventName, phase) => {
+      const { input, send } = renderHold();
+      const touchEnd = () => fireEvent(window, Object.assign(
+        new Event(eventName, { cancelable: true }), { touches: [] },
+      ));
+      if (eventName === 'touchend' || eventName === 'touchcancel') {
+        expect(touchEnd()).toBe(true);
+        expect(voiceMock.stopListening).not.toHaveBeenCalled();
+      }
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      voiceMock.partialHandler?.('keep my speech');
+      if (phase === 'draining') {
+        voiceMock.stopListening.mockReturnValueOnce(new Promise(() => {}));
+        dispatchPointer(input, 'pointerup', 180);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe(phase);
+
+      if (eventName === 'visibilitychange') {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        try { fireEvent(document, new Event(eventName)); } finally { visibility.mockRestore(); }
+      } else if (eventName === 'close') {
+        fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
+      } else if (eventName === 'pointercancel') {
+        dispatchPointer(input, eventName, 180);
+      } else if (eventName === 'touchend' || eventName === 'touchcancel') {
+        touchEnd();
+      } else {
+        fireEvent(window, new Event(eventName));
+      }
+      await vi.advanceTimersByTimeAsync(32);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(input.textContent).toBe('keep my speech');
+      expect(voiceMock.stopListening).toHaveBeenLastCalledWith({ abort: true });
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('still sends once when a normal pointer release follows touchend', async () => {
+      const { input, send } = renderHold();
+      dispatchPointer(input, 'pointerdown', 180);
+      await vi.advanceTimersByTimeAsync(240);
+      voiceMock.partialHandler?.('normal release');
+      fireEvent(window, Object.assign(new Event('touchend'), { touches: [] }));
+      dispatchPointer(input, 'pointerup', 180);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(voiceMock.stopListening).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'normal release' }));
+    });
+  });
+
+  it('preserves baseText on empty failure, keeps discarding on explicit cancel, and skips rescue after session switch', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const view = render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession({ name: 'session-a' })}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLElement;
+
+    // 1. Explicit slide-to-cancel MUST still discard spoken words
+    dispatchPointer(input, 'pointerdown', 200);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('discard canceled speech');
+    dispatchPointer(input, 'pointermove', 130); // left cancel zone
+    await vi.advanceTimersByTimeAsync(0);
+    dispatchPointer(input, 'pointerup', 130);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(input.textContent).toBe('');
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+
+    // 2. Empty speech + failed start preserves existing composer draft
+    input.textContent = 'keep existing draft';
+    fireEvent.input(input);
+    input.blur();
+    dispatchPointer(input, 'pointerdown', 200);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.errorHandler?.('permission_denied');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(input.textContent).toBe('keep existing draft');
+
+    // 3. Session switch before error must NOT write prior session speech into new session composer
+    input.textContent = '';
+    fireEvent.input(input);
+    input.blur();
+    dispatchPointer(input, 'pointerdown', 200);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('session a speech');
+    await vi.advanceTimersByTimeAsync(0);
+
+    view.rerender(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession({ name: 'session-b' })}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    voiceMock.errorHandler?.('provider_offline');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect((document.querySelector('.controls-input') as HTMLElement).textContent).toBe('');
+  });
+
+  it('rescues baseText + spoken transcript into composer once when VoiceInput.stopListening rejects', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    input.textContent = 'Draft:';
+    fireEvent.input(input);
+    input.blur();
+
+    voiceMock.stopListening.mockRejectedValueOnce(new Error('native_stop_rejected'));
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('partial spoken words');
+    await vi.advanceTimersByTimeAsync(0);
+    dispatchPointer(input, 'pointerup', 180);
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(input.textContent).toBe('Draft: partial spoken words');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+  });
+
   it('disables animations/transitions under prefers-reduced-motion, fits all 7 locales safely, and stacks above isolated session activity strips in chromium', { timeout: 60000 }, async () => {
     vi.useRealTimers();
     const require = createRequire(import.meta.url);
@@ -1778,7 +2090,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
             build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
               if (args.path === 'voice-input-stub') {
                 return {
-                  contents: 'export const isAvailable=()=>true;export const prewarm=(o)=>window.__voiceMock.prewarm(o);export const primeVoiceGesture=(o)=>window.__voiceMock.primeVoiceGesture?.(o)??window.__voiceMock.primeWebGesture?.(o)??false;export const cancelVoiceGesturePrime=()=>(window.__voiceMock.cancelVoiceGesturePrime??window.__voiceMock.cancelWebGesturePrime)?.();export const triggerHapticFeedback=(m)=>window.__voiceMock.triggerHapticFeedback?.(m)??Promise.resolve();export const primeWebGesture=(o)=>window.__voiceMock.primeWebGesture?.(o)??false;export const cancelWebGesturePrime=()=>window.__voiceMock.cancelWebGesturePrime?.();export const startListening=(...a)=>window.__voiceMock.startListening(...a);export const stopListening=(o)=>window.__voiceMock.stopListening(o);export const onAudioLevel=(cb)=>window.__voiceMock.onAudioLevel(cb);',
+                  contents: 'export const isAvailable=()=>true;export const prewarm=(o)=>window.__voiceMock.prewarm(o);export const primeVoiceGesture=(o)=>window.__voiceMock.primeVoiceGesture?.(o)??window.__voiceMock.primeWebGesture?.(o)??false;export const cancelVoiceGesturePrime=()=>(window.__voiceMock.cancelVoiceGesturePrime??window.__voiceMock.cancelWebGesturePrime)?.();export const triggerHapticFeedback=(m,s)=>window.__voiceMock.triggerHapticFeedback?.(m,s)??Promise.resolve();export const primeWebGesture=(o)=>window.__voiceMock.primeWebGesture?.(o)??false;export const cancelWebGesturePrime=()=>window.__voiceMock.cancelWebGesturePrime?.();export const startListening=(...a)=>window.__voiceMock.startListening(...a);export const stopListening=(o)=>window.__voiceMock.stopListening(o);export const onAudioLevel=(cb)=>window.__voiceMock.onAudioLevel(cb);',
                   loader: 'js',
                 };
               }
@@ -3919,7 +4231,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(css).toContain('.voice-hold-hud.is-dropping .voice-hold-hud-transcript');
   });
 
-  it('retains combined dictated text, draft, warning, and activates editable focus + IME Send when voiceHold send rejects during upload (empty and non-empty base)', async () => {
+  it('retains dictated text, draft, and editable focus when a voice-hold send is blocked by an active or failed upload', async () => {
     let resolveUpload!: (value: { attachment: { daemonPath: string } }) => void;
     uploadFileMock.mockImplementation(() => new Promise((resolve) => {
       resolveUpload = resolve;
@@ -4017,11 +4329,8 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     }));
     expect(input.textContent).toBe('');
 
-    // 2. Non-empty baseText + new spoken transcript while another upload is in flight
-    let resolveSecondUpload!: (value: { attachment: { daemonPath: string } }) => void;
-    uploadFileMock.mockImplementationOnce(() => new Promise((resolve) => {
-      resolveSecondUpload = resolve;
-    }));
+    // 2. Non-empty baseText + new spoken transcript after another upload fails.
+    uploadFileMock.mockRejectedValueOnce(new Error('upload failed'));
     input.textContent = '现有前缀';
     fireEvent.input(input);
     input.blur();
@@ -4038,6 +4347,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
     await Promise.resolve();
     expect(uploadFileMock).toHaveBeenCalledTimes(2);
+    const dismiss = screen.getByRole('button', { name: 'upload.dismiss_failure: second.txt' });
 
     dispatchPointer(input, 'pointerdown', 180, 500, 2);
     await vi.advanceTimersByTimeAsync(175);
@@ -4048,15 +4358,21 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(300);
 
     expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
-    expect(document.body.textContent).toContain('upload.uploading');
+    expect(document.body.textContent).toContain('upload.send_blocked_failed');
     expect(input.textContent).toBe('现有前缀 追加指令');
     expect(sessionStorage.getItem('rcc_draft_session:deck_upload_voice')).toBe('现有前缀 追加指令');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
-    resolveSecondUpload({ attachment: { daemonPath: '/tmp/second.txt' } });
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(500);
+    fireEvent.click(dismiss);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(screen.queryByRole('button', { name: 'upload.dismiss_failure: second.txt' })).toBeNull();
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    expect(ws.sendSessionCommand).toHaveBeenCalledTimes(2);
+    expect(ws.sendSessionCommand).toHaveBeenLastCalledWith('send', expect.objectContaining({
+      text: '现有前缀 追加指令',
+    }));
   });
 
   it('restores dictated text and activates editable focus on voiceHold local send rejection and P2P combo cancel/reject', async () => {
@@ -4177,20 +4493,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
-    // Confirmed combo rejected while upload in progress -> keeps text, warning, contenteditable="true", and active focus
-    let resolveUpload!: (value: { attachment: { daemonPath: string } }) => void;
-    uploadFileMock.mockImplementationOnce(() => new Promise((resolve) => {
-      resolveUpload = resolve;
-    }));
-    fireEvent.paste(input, {
-      clipboardData: {
-        files: [new File(['combo'], 'combo.txt', { type: 'text/plain' })],
-        getData: () => '',
-      },
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    await Promise.resolve();
-
+    // A transfer that starts after the combo dialog opens also blocks confirmation.
     input.textContent = '@';
     fireEvent.input(input);
     const selectComboAgain = Array.from(document.querySelectorAll('button')).find((b) => b.textContent === 'mock-select-all-combo');
@@ -4209,6 +4512,18 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(300);
 
     expect(document.body.textContent).toContain('p2p.combo_send_confirm_title');
+    let resolveUpload!: (value: { attachment: { daemonPath: string } }) => void;
+    uploadFileMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveUpload = resolve;
+    }));
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [new File(['combo'], 'combo.txt', { type: 'text/plain' })],
+        getData: () => '',
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
     const confirmSendBtn = Array.from(document.querySelectorAll('.dialog button')).find((b) => b.textContent === 'common.send');
     expect(confirmSendBtn).toBeTruthy();
     fireEvent.click(confirmSendBtn!);
@@ -4742,6 +5057,815 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       await vi.advanceTimersByTimeAsync(350);
     } finally {
       resetRemoteVoiceClientForTesting();
+    }
+  });
+
+  it('triggers distinct tactile haptics for hold, zone boundary slides, send, edit, and cancel without jitter', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const renderControls = () => render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    // 1. Hold + slide left (cancel) + slide center (send) + slide right (edit) + release in edit
+    const view1 = renderControls();
+    let input = document.querySelector('.controls-input') as HTMLElement;
+    dispatchPointer(input, 'pointerdown', 180, 500, 1);
+    await vi.advanceTimersByTimeAsync(175);
+    voiceMock.listeningHandler?.(true);
+    voiceMock.partialHandler?.('edit me');
+    await vi.advanceTimersByTimeAsync(0);
+
+    dispatchPointer(input, 'pointermove', 90, 500, 1);
+    dispatchPointer(input, 'pointermove', 85, 500, 1); // same zone: no extra haptic
+    dispatchPointer(input, 'pointermove', 180, 500, 1);
+    dispatchPointer(input, 'pointermove', 280, 500, 1);
+    dispatchPointer(input, 'pointerup', 280, 500, 1);
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(vibrate.mock.calls.map(([ms]) => ms)).toEqual([20, 12, 12, 12, 12]);
+    view1.unmount();
+
+    // 2. Hold + record + release in center -> success haptic (18ms)
+    vibrate.mockClear();
+    const view2 = renderControls();
+    input = document.querySelector('.controls-input') as HTMLElement;
+    dispatchPointer(input, 'pointerdown', 180, 500, 2);
+    await vi.advanceTimersByTimeAsync(175);
+    voiceMock.listeningHandler?.(true);
+    voiceMock.partialHandler?.('hello send');
+    await vi.advanceTimersByTimeAsync(0);
+    dispatchPointer(input, 'pointerup', 180, 500, 2);
+    await vi.advanceTimersByTimeAsync(350);
+
+    expect(vibrate.mock.calls.map(([ms]) => ms)).toEqual([20, 18]);
+    view2.unmount();
+
+    // 3. Hold + record + slide left + release in cancel -> warning haptic (15ms)
+    vibrate.mockClear();
+    const view3 = renderControls();
+    input = document.querySelector('.controls-input') as HTMLElement;
+    dispatchPointer(input, 'pointerdown', 180, 500, 3);
+    await vi.advanceTimersByTimeAsync(175);
+    voiceMock.listeningHandler?.(true);
+    voiceMock.partialHandler?.('abort me');
+    await vi.advanceTimersByTimeAsync(0);
+    dispatchPointer(input, 'pointermove', 90, 500, 3);
+    dispatchPointer(input, 'pointerup', 90, 500, 3);
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(vibrate.mock.calls.map(([ms]) => ms)).toEqual([20, 12, 15]);
+    view3.unmount();
+  });
+
+  it('places caret at tapped mid-text position on initial unfocused mobile tap under 125% UI zoom (both VoiceInput unavailable and available short tap) while keeping long-press hold and empty-draft paths intact', async () => {
+    const zoom = 1.25;
+    applyUiScale(125);
+    const origInnerWidth = window.innerWidth;
+    const origRootGetRect = document.documentElement.getBoundingClientRect;
+    const origCreateRange = document.createRange.bind(document);
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      document.documentElement.getBoundingClientRect = () => ({
+        left: 0, top: 0, right: 312, bottom: 600, width: 312, height: 600, x: 0, y: 0, toJSON: () => ({}),
+      } as DOMRect);
+
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      const draft = 'hello world middle text';
+
+      const installInputGeometry = (input: HTMLElement) => {
+        const tn = input.firstChild as Text;
+        input.getBoundingClientRect = () => ({
+          left: 10, top: 490, right: 290, bottom: 530, width: 280, height: 40, x: 10, y: 490, toJSON: () => ({}),
+        } as DOMRect);
+        return vi.spyOn(document, 'createRange').mockImplementation(() => {
+          const r = origCreateRange();
+          r.getClientRects = (() => {
+            if (r.startContainer === tn && r.endContainer === tn) {
+              if (r.startOffset === 0 && r.endOffset === draft.length) {
+                return [{ left: 20, top: 500, right: 20 + draft.length * 10, bottom: 520, width: draft.length * 10, height: 20, x: 20, y: 500, toJSON: () => ({}) }] as unknown as DOMRectList;
+              }
+              if (r.endOffset > r.startOffset) {
+                const l = 20 + r.startOffset * 10;
+                return [{ left: l, top: 500, right: l + 10, bottom: 520, width: 10, height: 20, x: l, y: 500, toJSON: () => ({}) }] as unknown as DOMRectList;
+              }
+            }
+            return [] as unknown as DOMRectList;
+          }) as unknown as () => DOMRectList;
+          return r;
+        });
+      };
+
+      const dispatchPrimary = (el: EventTarget, type: string, clientX: number, clientY: number, pointerId: number) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true }) as PointerEvent;
+        Object.assign(ev, { clientX, clientY, pointerId, button: 0, pointerType: 'touch', isPrimary: true, buttons: type === 'pointerup' ? 0 : 1 });
+        return fireEvent(el, ev);
+      };
+
+      // Tap coords targeting character index 6 ('w', unzoomed x=80..90 -> viewport 82*1.25, y=510*1.25)
+      const tapX = 82 * zoom;
+      const tapY = 510 * zoom;
+
+      // Path A: VoiceInput unavailable -> unfocused initial mobile tap on non-empty draft lands at offset 6 (NOT end)
+      voiceMock.isAvailable.mockReturnValue(false);
+      const viewA = render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      const inputA = document.querySelector('.controls-input') as HTMLElement;
+      inputA.textContent = draft;
+      const textA = inputA.firstChild as Text;
+      const spyA = installInputGeometry(inputA);
+
+      dispatchPrimary(inputA, 'pointerdown', tapX, tapY, 71);
+      dispatchPrimary(inputA, 'pointerup', tapX, tapY, 71);
+      inputA.focus();
+      fireEvent.focus(inputA);
+      fireEvent.click(inputA, { clientX: tapX, clientY: tapY, detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(document.activeElement).toBe(inputA);
+      expect(inputA.getAttribute('contenteditable')).toBe('true');
+      expect(window.getSelection()?.focusNode).toBe(textA);
+      expect(window.getSelection()?.focusOffset).toBe(6);
+
+      spyA.mockRestore();
+      viewA.unmount();
+
+      // Path B: VoiceInput available -> short touch tap fallbackToComposerClick on unfocused non-empty draft lands at offset 6 (NOT end)
+      voiceMock.isAvailable.mockReturnValue(true);
+      voiceMock.startListening.mockResolvedValue(true);
+      const viewB = render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      const inputB = document.querySelector('.controls-input') as HTMLElement;
+      inputB.textContent = draft;
+      const textB = inputB.firstChild as Text;
+      const spyB = installInputGeometry(inputB);
+
+      dispatchPrimary(inputB, 'pointerdown', tapX, tapY, 72);
+      await vi.advanceTimersByTimeAsync(50);
+      dispatchPrimary(inputB, 'pointerup', tapX, tapY, 72);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(document.activeElement).toBe(inputB);
+      expect(inputB.getAttribute('contenteditable')).toBe('true');
+      expect(window.getSelection()?.focusNode).toBe(textB);
+      expect(window.getSelection()?.focusOffset).toBe(6);
+
+      // Compat click after pointerup must preserve caret at offset 6
+      fireEvent.click(inputB, { clientX: 0, clientY: 0, detail: 0 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.getSelection()?.focusNode).toBe(textB);
+      expect(window.getSelection()?.focusOffset).toBe(6);
+
+      // Positive control: blur back to voice-ready, long press STILL enters voice hold recording
+      inputB.blur();
+      fireEvent.blur(inputB);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(inputB.getAttribute('contenteditable')).toBe('false');
+      dispatchPrimary(inputB, 'pointerdown', tapX, tapY, 73);
+      await vi.advanceTimersByTimeAsync(175);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+      dispatchPrimary(inputB, 'pointerup', tapX, tapY, 73);
+      await vi.advanceTimersByTimeAsync(300);
+
+      spyB.mockRestore();
+      viewB.unmount();
+
+      // Layout-shift counterexample (mirrors app.tsx focusin toggling html.input-focused, shifting bottom composer +58px):
+      // Pre-focus tap on row 2 ("second row 文字 testcase", offset 8 -> total offset line1.length + 1 + 8) MUST NOT land on row 1 after focus shifts geometry!
+      const twoRowLine1 = 'first row alpha 12345';
+      const twoRowLine2 = 'second row 文字 testcase';
+      const twoRowDraft = `${twoRowLine1}\n${twoRowLine2}`;
+      const row2TargetOffset = twoRowLine1.length + 1 + 8;
+
+      const preRow2X = (20 + 8 * 10 + 2) * zoom;
+      const preRow2Y = 406 * zoom;
+      // Shift by 30px upon focus so post-focus row 1 (top=402..422) overlaps preRow2Y (406).
+      const installOverlapShiftGeometry = (input: HTMLElement) => {
+        const tn = input.firstChild as Text;
+        const shiftPx = () => (document.activeElement === input ? 30 : 0);
+        input.getBoundingClientRect = () => {
+          const s = shiftPx();
+          return {
+            left: 10, top: 364.5 + s, right: 290, bottom: 420.5 + s, width: 280, height: 56, x: 10, y: 364.5 + s, toJSON: () => ({}),
+          } as DOMRect;
+        };
+        return vi.spyOn(document, 'createRange').mockImplementation(() => {
+          const r = origCreateRange();
+          r.getClientRects = (() => {
+            if (r.startContainer === tn && r.endContainer === tn) {
+              const s = shiftPx();
+              const row1Top = 372 + s;
+              const row2Top = 396 + s;
+              if (r.startOffset === 0 && r.endOffset === twoRowDraft.length) {
+                return [
+                  { left: 20, top: row1Top, right: 20 + twoRowLine1.length * 10, bottom: row1Top + 20, width: twoRowLine1.length * 10, height: 20, x: 20, y: row1Top, toJSON: () => ({}) },
+                  { left: 20, top: row2Top, right: 20 + twoRowLine2.length * 10, bottom: row2Top + 20, width: twoRowLine2.length * 10, height: 20, x: 20, y: row2Top, toJSON: () => ({}) },
+                ] as unknown as DOMRectList;
+              }
+              if (r.endOffset > r.startOffset) {
+                const isRow2 = r.startOffset > twoRowLine1.length;
+                const col = isRow2 ? r.startOffset - (twoRowLine1.length + 1) : r.startOffset;
+                const l = 20 + col * 10;
+                const top = isRow2 ? row2Top : row1Top;
+                const w = twoRowDraft[r.startOffset] === '\n' ? 0 : 10;
+                return [{ left: l, top, right: l + w, bottom: top + 20, width: w, height: 20, x: l, y: top, toJSON: () => ({}) }] as unknown as DOMRectList;
+              }
+            }
+            return [] as unknown as DOMRectList;
+          }) as unknown as () => DOMRectList;
+          return r;
+        });
+      };
+
+      // Counterexample Variant 1: VoiceInput available -> short tap on row 2 before focus shifts layout must land on row 2 (offset 30), NOT row 1 (offset 8)
+      voiceMock.isAvailable.mockReturnValue(true);
+      const viewShiftVoice = render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      const inputShiftVoice = document.querySelector('.controls-input') as HTMLElement;
+      inputShiftVoice.textContent = twoRowDraft;
+      const tnShiftVoice = inputShiftVoice.firstChild as Text;
+      const spyShiftVoice = installOverlapShiftGeometry(inputShiftVoice);
+
+      dispatchPrimary(inputShiftVoice, 'pointerdown', preRow2X, preRow2Y, 74);
+      await vi.advanceTimersByTimeAsync(50);
+      dispatchPrimary(inputShiftVoice, 'pointerup', preRow2X, preRow2Y, 74);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.getSelection()?.focusNode).toBe(tnShiftVoice);
+      expect(window.getSelection()?.focusOffset).toBe(row2TargetOffset);
+      spyShiftVoice.mockRestore();
+      viewShiftVoice.unmount();
+
+      // Counterexample Variant 2: VoiceInput unavailable -> native focus runs between pointerdown and click shifting layout -> caret must STILL land on row 2 (offset 30)
+      voiceMock.isAvailable.mockReturnValue(false);
+      const viewShiftNative = render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      const inputShiftNative = document.querySelector('.controls-input') as HTMLElement;
+      inputShiftNative.textContent = twoRowDraft;
+      const tnShiftNative = inputShiftNative.firstChild as Text;
+      const spyShiftNative = installOverlapShiftGeometry(inputShiftNative);
+
+      dispatchPrimary(inputShiftNative, 'pointerdown', preRow2X, preRow2Y, 75);
+      // Native focus happens before click (shifting row 1 onto preRow2Y)
+      inputShiftNative.focus();
+      fireEvent.focus(inputShiftNative);
+      dispatchPrimary(inputShiftNative, 'pointerup', preRow2X, preRow2Y, 75);
+      fireEvent.click(inputShiftNative, { clientX: preRow2X, clientY: preRow2Y, detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.getSelection()?.focusNode).toBe(tnShiftNative);
+      expect(window.getSelection()?.focusOffset).toBe(row2TargetOffset);
+      spyShiftNative.mockRestore();
+      viewShiftNative.unmount();
+    } finally {
+      applyUiScale(100);
+      document.documentElement.getBoundingClientRect = origRootGetRect;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('refreshes the authorized voice cache during focused typing and primes the next hold', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(<SessionControls ws={ws} activeSession={makeSession()} quickData={makeQuickData()}
+      sessions={[]} subSessions={[]} serverId="srv-1" />);
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(80);
+    dispatchPointer(input, 'pointerup', 180);
+    expect(document.activeElement).toBe(input);
+    voiceMock.prewarm.mockClear();
+    await vi.advanceTimersByTimeAsync(301_000);
+    expect(voiceMock.prewarm).toHaveBeenCalledWith({ requestPermission: false, forceRefresh: true });
+    input.blur();
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+    dispatchPointer(input, 'pointerdown', 180, 500, 90);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    dispatchPointer(input, 'pointercancel', 180, 500, 90);
+  });
+
+  it.each(['cancel', 'complete', 'dropping', 'dropping-cancel'])('primes the next pointer immediately while the previous voice drains (%s)', async (outcome) => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(<SessionControls ws={ws} activeSession={makeSession()} quickData={makeQuickData()}
+      sessions={[]} subSessions={[]} serverId="srv-1" />);
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+    let completeStop!: () => void;
+    voiceMock.stopListening.mockReturnValueOnce(new Promise<void>((resolve) => { completeStop = resolve; }));
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(175);
+    const firstResult = voiceMock.partialHandler!;
+    firstResult('first');
+    dispatchPointer(input, 'pointerup', 180);
+    await vi.advanceTimersByTimeAsync(0);
+
+    if (outcome.startsWith('dropping')) {
+      firstResult('first final tail');
+      completeStop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('dropping');
+    }
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    dispatchPointer(input, 'pointerdown', 180, 500, 2);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(175);
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    if (outcome.endsWith('cancel')) {
+      dispatchPointer(input, 'pointercancel', 180, 500, 2);
+      expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalled();
+    } else {
+      expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+    }
+
+    firstResult('first final tail');
+    completeStop();
+    await vi.advanceTimersByTimeAsync(310);
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'first final tail' }));
+    if (!outcome.endsWith('cancel')) {
+      expect(ws.sendSessionCommand.mock.invocationCallOrder[0]).toBeLessThan(voiceMock.startListening.mock.invocationCallOrder[1]!);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+      expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+      voiceMock.partialHandler?.('second phrase');
+      dispatchPointer(input, 'pointerup', 180, 500, 2);
+      await vi.advanceTimersByTimeAsync(310);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'second phrase' }));
+    } else {
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('primes capture immediately at t=0 on pointerdown when permitted, cancels cleanly on short tap/scroll without blocking focus, and skips priming when uncached', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLElement;
+
+    // 1. Uncached permission -> pointerdown must NOT prime at t=0
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(false);
+    dispatchPointer(input, 'pointerdown', 180, 500, 91);
+    expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60);
+    dispatchPointer(input, 'pointerup', 180, 500, 91);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.activeElement).toBe(input);
+    input.blur();
+
+    // 2. Cached permission -> pointerdown primes at t=0; short tap at 80ms focuses composer AND cancels prime
+    voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    dispatchPointer(input, 'pointerdown', 180, 500, 92);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledWith(expect.objectContaining({ deferAudioPause: true }));
+    expect(voiceMock.startListening).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(80);
+    dispatchPointer(input, 'pointerup', 180, 500, 92);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalled();
+    expect(voiceMock.startListening).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(input);
+    expect(input.getAttribute('contenteditable')).toBe('true');
+    input.blur();
+
+    // 3. Vertical scroll abort cancels prime without focusing composer or starting hold
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    dispatchPointer(input, 'pointerdown', 180, 500, 93);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60);
+    dispatchPointer(input, 'pointermove', 180, 550, 93);
+    expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalledTimes(1);
+    expect(voiceMock.startListening).not.toHaveBeenCalled();
+    expect(document.activeElement).not.toBe(input);
+    dispatchPointer(input, 'pointerup', 180, 550, 93);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 4. Holding past 175ms adopts the t=0 prime via startListening() without cancelling first
+    voiceMock.primeVoiceGesture.mockClear();
+    voiceMock.cancelVoiceGesturePrime.mockClear();
+    dispatchPointer(input, 'pointerdown', 180, 500, 94);
+    expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(175);
+    expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    dispatchPointer(input, 'pointerup', 180, 500, 94);
+    await vi.advanceTimersByTimeAsync(300);
+  });
+
+  it('preserves Tab keyboard navigation from empty desktop composer onto replacement external voice button and activates via Enter/Space in 1280px chromium', { timeout: 60000 }, async () => {
+    vi.useRealTimers();
+    const require = createRequire(import.meta.url);
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const webDir = resolve(testDir, '../..');
+    const stylesCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+
+    const entrySource = `
+      import { h, render } from 'preact';
+      (globalThis as any).preactH = h;
+      import { SessionControls } from './src/components/SessionControls.tsx';
+      const ws = { connected: true, send: () => {}, sendSessionCommand: () => {}, onMessage: () => () => {} };
+      const session = { name: 'deck_main', project: 'main', role: 'main', agentType: 'claude-code-sdk', state: 'idle', runtimeType: 'transport', projectDir: '/tmp/project' };
+      const quickData = { data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, loaded: true, recordHistory: () => {}, addCommand: () => {}, addPhrase: () => {}, removeCommand: () => {}, removePhrase: () => {}, removeHistory: () => {}, removeSessionHistory: () => {}, clearHistory: () => {}, clearSessionHistory: () => {} };
+      render(<SessionControls ws={ws} activeSession={session} quickData={quickData} sessions={[]} subSessions={[]} />, document.getElementById('app'));
+    `;
+
+    const bundleCode = execFileSync(
+      process.execPath,
+      [
+        '-e',
+        `
+        const esbuild = require(require('path').resolve(process.cwd(), 'node_modules/esbuild'));
+        const entry = process.env.BUILD_ENTRY;
+        const stubPlugin = {
+          name: 'chromium-desktop-tab-stubs',
+          setup(build) {
+            build.onResolve({ filter: /^\\.\\/VoiceInput\\.js$/ }, (args) =>
+              args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-input-stub', namespace: 'stub' } : null,
+            );
+            build.onResolve({ filter: /^\\.\\/VoiceOverlay\\.js$/ }, (args) =>
+              args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-overlay-stub', namespace: 'stub' } : null,
+            );
+            build.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n-stub', namespace: 'stub' }));
+            build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+              if (args.path === 'voice-input-stub') {
+                return {
+                  contents: 'export const isAvailable=()=>true;export const prewarm=()=>{};export const primeVoiceGesture=()=>false;export const cancelVoiceGesturePrime=()=>{};export const triggerHapticFeedback=()=>Promise.resolve();export const primeWebGesture=()=>false;export const cancelWebGesturePrime=()=>{};export const startListening=()=>Promise.resolve(true);export const stopListening=()=>Promise.resolve();export const onAudioLevel=()=>()=>{};export const onModelLoading=()=>()=>{};',
+                  loader: 'js',
+                };
+              }
+              if (args.path === 'voice-overlay-stub') {
+                return {
+                  contents: 'export const VoiceOverlay = (p) => p.open ? globalThis.preactH?.("div", { class: "mock-voice-overlay" }, globalThis.preactH?.("button", { class: "mock-voice-close", onClick: p.onClose }, "close")) : null;',
+                  loader: 'js',
+                };
+              }
+              return { contents: 'export const useTranslation = () => ({ t: (k) => k, i18n: { language: "en" } });', loader: 'js' };
+            });
+          },
+        };
+        esbuild.build({
+          stdin: { contents: entry, resolveDir: process.cwd(), loader: 'tsx' },
+          absWorkingDir: process.cwd(),
+          bundle: true,
+          format: 'iife',
+          write: false,
+          jsx: 'automatic',
+          jsxImportSource: 'preact',
+          tsconfig: require('path').resolve(process.cwd(), 'tsconfig.json'),
+          plugins: [stubPlugin],
+        }).then((built) => {
+          process.stdout.write(built.outputFiles[0].text);
+        }).catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        `,
+      ],
+      {
+        cwd: webDir,
+        env: { ...process.env, BUILD_ENTRY: entrySource },
+        encoding: 'utf8',
+        maxBuffer: 20 * 1024 * 1024,
+      },
+    );
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      await page.route('https://imcodes.test/**', async (route) => {
+        if (route.request().url() === 'https://imcodes.test/') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><style>${stylesCss}</style></head><body><div id="app"></div></body></html>`,
+          });
+          return;
+        }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+      });
+
+      await page.goto('https://imcodes.test/');
+      await page.addScriptTag({ content: bundleCode });
+      await page.waitForSelector('button[data-voice-trigger="desktop"]');
+
+      // Focus empty desktop composer -> compact inline mic renders
+      await page.click('.controls-input');
+      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+
+      // Press Tab -> focus must land on replacement desktop external mic (never drop to body),
+      // and Enter must activate VoiceOverlay
+      await page.keyboard.press('Tab');
+      const afterTab = await page.evaluate(() => ({
+        activeTrigger: (document.activeElement as HTMLElement | null)?.getAttribute('data-voice-trigger') ?? null,
+        activeTag: document.activeElement?.tagName ?? null,
+        embeddedCount: document.querySelectorAll('.btn-voice-embedded').length,
+      }));
+      expect(afterTab).toEqual({
+        activeTrigger: 'desktop',
+        activeTag: 'BUTTON',
+        embeddedCount: 0,
+      });
+
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('.mock-voice-overlay');
+      await page.click('.mock-voice-close');
+
+      // Repeat with Space activation
+      await page.click('.controls-input');
+      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+      await page.keyboard.press('Tab');
+      expect(await page.evaluate(() => (document.activeElement as HTMLElement | null)?.getAttribute('data-voice-trigger'))).toBe('desktop');
+      await page.keyboard.press('Space');
+      await page.waitForSelector('.mock-voice-overlay');
+      await page.click('.mock-voice-close');
+
+      // Normal blur outside (click body) must restore external mic without stealing focus to it
+      await page.click('.controls-input');
+      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+      await page.evaluate(() => {
+        (document.querySelector('.controls-input') as HTMLElement).blur();
+      });
+      await page.waitForSelector('button[data-voice-trigger="desktop"]');
+      expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('aligns mobile compact Send cleanly across 320px/390px single-line, multiline, and expanded layouts without text overlap or overflow in chromium', { timeout: 60000 }, async () => {
+    vi.useRealTimers();
+    const require = createRequire(import.meta.url);
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const webDir = resolve(testDir, '../..');
+    const stylesCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+
+    const entrySource = `
+      import { h, render } from 'preact';
+      (globalThis as any).preactH = h;
+      import { SessionControls } from './src/components/SessionControls.tsx';
+      const ws = { connected: true, send: () => {}, sendSessionCommand: (cmd, payload) => { (window.__sentCommands = window.__sentCommands || []).push({ cmd, payload }); }, onMessage: () => () => {} };
+      const session = { name: 'deck_main', project: 'main', role: 'main', agentType: 'claude-code-sdk', state: 'idle', runtimeType: 'transport', projectDir: '/tmp/project' };
+      const quickData = { data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, loaded: true, recordHistory: () => {}, addCommand: () => {}, addPhrase: () => {}, removeCommand: () => {}, removePhrase: () => {}, removeHistory: () => {}, removeSessionHistory: () => {}, clearHistory: () => {}, clearSessionHistory: () => {} };
+      render(<SessionControls ws={ws} activeSession={session} quickData={quickData} sessions={[]} subSessions={[]} serverId="srv-1" />, document.getElementById('app'));
+    `;
+
+    const bundleCode = execFileSync(
+      process.execPath,
+      [
+        '-e',
+        `
+        const esbuild = require(require('path').resolve(process.cwd(), 'node_modules/esbuild'));
+        const entry = process.env.BUILD_ENTRY;
+        const stubPlugin = {
+          name: 'chromium-mobile-send-stubs',
+          setup(build) {
+            build.onResolve({ filter: /^\\.\\/VoiceInput\\.js$/ }, (args) =>
+              args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-input-stub', namespace: 'stub' } : null,
+            );
+            build.onResolve({ filter: /^\\.\\/VoiceOverlay\\.js$/ }, (args) =>
+              args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-overlay-stub', namespace: 'stub' } : null,
+            );
+            build.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n-stub', namespace: 'stub' }));
+            build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+              if (args.path === 'voice-input-stub') {
+                return {
+                  contents: 'export const isAvailable=()=>true;export const prewarm=()=>{};export const primeVoiceGesture=()=>false;export const cancelVoiceGesturePrime=()=>{};export const triggerHapticFeedback=()=>Promise.resolve();export const primeWebGesture=()=>false;export const cancelWebGesturePrime=()=>{};export const startListening=async(onResult,onListeningChange)=>{window.__mobileSendVoice={onResult,onListeningChange};onListeningChange?.(true);return true;};export const stopListening=async()=>{window.__mobileSendVoice?.onListeningChange?.(false);};export const onAudioLevel=()=>()=>{};export const onModelLoading=()=>()=>{};',
+                  loader: 'js',
+                };
+              }
+              if (args.path === 'voice-overlay-stub') {
+                return { contents: 'export const VoiceOverlay = () => null;', loader: 'js' };
+              }
+              return { contents: 'export const useTranslation = () => ({ t: (k) => k, i18n: { language: "en" } });', loader: 'js' };
+            });
+          },
+        };
+        esbuild.build({
+          stdin: { contents: entry, resolveDir: process.cwd(), loader: 'tsx' },
+          absWorkingDir: process.cwd(),
+          bundle: true,
+          format: 'iife',
+          write: false,
+          jsx: 'automatic',
+          jsxImportSource: 'preact',
+          tsconfig: require('path').resolve(process.cwd(), 'tsconfig.json'),
+          plugins: [stubPlugin],
+        }).then((built) => {
+          process.stdout.write(built.outputFiles[0].text);
+        }).catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        `,
+      ],
+      {
+        cwd: webDir,
+        env: { ...process.env, BUILD_ENTRY: entrySource },
+        encoding: 'utf8',
+        maxBuffer: 20 * 1024 * 1024,
+      },
+    );
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      for (const width of [390, 320]) {
+        const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true });
+        const page = await context.newPage();
+        await page.route('https://imcodes.test/**', async (route) => {
+          if (route.request().url() === 'https://imcodes.test/') {
+            await route.fulfill({
+              status: 200,
+              contentType: 'text/html; charset=utf-8',
+              body: `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${stylesCss}</style></head><body><div id="app"></div></body></html>`,
+            });
+            return;
+          }
+          await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+        });
+
+        await page.goto('https://imcodes.test/');
+        await page.evaluate(() => { (window as any).__sentCommands = []; });
+        await page.addScriptTag({ content: bundleCode });
+        await page.waitForSelector('.btn-voice-embedded');
+
+        // Focus empty composer (single-line with [+]): [mic][+][send]
+        await page.evaluate(() => {
+          const el = document.querySelector('.controls-input') as HTMLElement;
+          el.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        });
+        await page.waitForSelector('.btn-send-embedded-compact');
+
+        const singleLineMetrics = await page.evaluate(() => {
+          const docOverflow = document.documentElement.scrollWidth > window.innerWidth;
+          const composer = document.querySelector('.controls-composer')!.getBoundingClientRect();
+          const input = document.querySelector('.controls-input') as HTMLElement;
+          const inputRect = input.getBoundingClientRect();
+          const trailing = document.querySelector('.controls-composer-trailing-actions')!.getBoundingClientRect();
+          const send = document.querySelector('.btn-send-embedded-compact')!.getBoundingClientRect();
+          const mic = document.querySelector('.btn-voice-embedded-compact')!.getBoundingClientRect();
+          const paddingRight = Number.parseFloat(getComputedStyle(input).paddingRight);
+          return {
+            docOverflow,
+            trailingInside: trailing.left >= inputRect.left && trailing.right <= composer.right + 0.5,
+            paddingCoversTrailing: paddingRight >= (composer.right - trailing.left),
+            sendWidth: Math.round(send.width),
+            sendHeight: Math.round(send.height),
+            sendRightOfMic: send.left >= mic.right,
+            sendRightmost: Math.abs(send.right - trailing.right) <= 1,
+            sendBottomAligned: Math.abs(send.bottom - trailing.bottom) <= 1,
+          };
+        });
+        expect(singleLineMetrics).toEqual({
+          docOverflow: false,
+          trailingInside: true,
+          paddingCoversTrailing: true,
+          sendWidth: 28,
+          sendHeight: 28,
+          sendRightOfMic: true,
+          sendRightmost: true,
+          sendBottomAligned: true,
+        });
+
+        // Multiline: [+] stacks above toggle, trailing becomes [mic][send] with padding >= trailing width
+        await page.evaluate(() => {
+          const input = document.querySelector('.controls-input') as HTMLDivElement;
+          input.textContent = 'first line\nsecond line';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await page.waitForSelector('.controls-mobile-multiline .btn-send-embedded-compact');
+        const multilineMetrics = await page.evaluate(() => {
+          const docOverflow = document.documentElement.scrollWidth > window.innerWidth;
+          const composer = document.querySelector('.controls-composer')!.getBoundingClientRect();
+          const input = document.querySelector('.controls-input') as HTMLElement;
+          const trailing = document.querySelector('.controls-composer-trailing-actions')!.getBoundingClientRect();
+          const paddingRight = Number.parseFloat(getComputedStyle(input).paddingRight);
+          const trailingClasses = Array.from(document.querySelectorAll('.controls-composer-trailing-actions > *')).map((n) => (n as HTMLElement).className);
+          return {
+            docOverflow,
+            paddingCoversTrailing: paddingRight >= (composer.right - trailing.left),
+            trailingCount: trailingClasses.length,
+          };
+        });
+        expect(multilineMetrics).toEqual({
+          docOverflow: false,
+          paddingCoversTrailing: true,
+          trailingCount: 2,
+        });
+
+        // Expanded fullscreen mobile composer: 30x30 centered compact Send
+        await page.click('.btn-input-expand');
+        await page.waitForSelector('.controls-composer-mobile-expanded .btn-send-embedded-compact');
+        const expandedMetrics = await page.evaluate(() => {
+          const send = document.querySelector('.btn-send-embedded-compact')!.getBoundingClientRect();
+          const mic = document.querySelector('.btn-voice-embedded-compact')!.getBoundingClientRect();
+          return {
+            width: Math.round(send.width),
+            height: Math.round(send.height),
+            centeredWithMic: Math.abs((send.top + send.bottom) / 2 - (mic.top + mic.bottom) / 2) <= 1,
+          };
+        });
+        expect(expandedMetrics).toEqual({ width: 30, height: 30, centeredWithMic: true });
+
+        // Wait for expansion's deferred focus, then blur before collapsing so
+        // the collapse's own deferred focus() must produce a real focus transition.
+        // Merely seeing an already-focused input doesn't prove that timer ran.
+        await page.waitForFunction(() => document.activeElement === document.querySelector('.controls-input'));
+        await page.locator('.controls-input').blur();
+        await page.waitForFunction(() => document.activeElement !== document.querySelector('.controls-input'));
+        await page.click('.btn-input-expand-floating');
+        await page.waitForFunction(() => !document.querySelector('.controls-composer-mobile-expanded') && document.activeElement === document.querySelector('.controls-input'));
+
+        // Now blur to keep the text without the keyboard, verify compact Send
+        // stays enabled, then send and clear back to idle.
+        await page.evaluate(() => {
+          (document.querySelector('.controls-input') as HTMLElement).blur();
+        });
+        await page.waitForFunction(() => document.activeElement !== document.querySelector('.controls-input'));
+        const blurredCompactSendState = await page.evaluate(() => {
+          const send = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
+          return {
+            activeIsInput: document.activeElement === document.querySelector('.controls-input'),
+            sendExists: !!send,
+            sendDisabled: send ? send.disabled : null,
+          };
+        });
+        expect(blurredCompactSendState).toEqual({
+          activeIsInput: false,
+          sendExists: true,
+          sendDisabled: false,
+        });
+        await page.click('.btn-send-embedded-compact');
+        await page.waitForFunction(() => !document.querySelector('.btn-send-embedded-compact'));
+        const sentState = await page.evaluate(() => ({
+          sent: (window as any).__sentCommands,
+          sendExists: !!document.querySelector('.btn-send-embedded-compact'),
+          micCompact: !!document.querySelector('.btn-voice-embedded-compact'),
+        }));
+        expect(sentState).toEqual({
+          sent: [expect.objectContaining({ cmd: 'send', payload: expect.objectContaining({ text: 'first line\nsecond line' }) })],
+          sendExists: false,
+          micCompact: false,
+        });
+        await context.close();
+      }
+    } finally {
+      await browser.close();
     }
   });
 });

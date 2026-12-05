@@ -86,6 +86,7 @@ export async function startPcApp(): Promise<void> {
     preloadPath: resolveRuntimePreloadPath(),
     ipcMain,
     autoUpdater: autoUpdaterController,
+    writeClipboardText: (text) => clipboard.writeText(text),
     onLocaleChanged: (locale) => voiceHud.setLocale(locale),
     onCheckForUpdates: () => {
       void autoUpdaterController.checkForUpdatesManual();
@@ -214,6 +215,7 @@ export async function startPcApp(): Promise<void> {
     createOverlayWindow: (opts) => new BrowserWindow(opts),
     getOverlayWorkArea: () => screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
     onStateChanged: () => pcShell.rebuildMenu(),
+    log: (message) => pcShell.voice.appendLog(message),
     onAccessibilityDenied: (text) => {
       if (text) {
         clipboard.writeText(text);

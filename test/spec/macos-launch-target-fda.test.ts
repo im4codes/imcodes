@@ -92,7 +92,12 @@ describe('spec: a macOS plist never points at an env-shebang script', () => {
     const end = source.indexOf('regenerate_launch_chain\n', start);
     expect(start).toBeGreaterThan(0);
     const branch = source.slice(start, end);
-    expect(branch).toContain('ensure --plist');
+    expect(branch).toContain('repair_macos_launch_agent');
+    const repairStart = source.indexOf('repair_macos_launch_agent() {');
+    const repairEnd = source.indexOf('repair_cli_wrappers() {', repairStart);
+    const repair = source.slice(repairStart, repairEnd);
+    expect(repair).toContain('ensure --plist');
+    expect(repair).not.toContain('NEW_LAUNCHER');
     expect(branch).not.toContain('NEW_LAUNCHER');
     expect(source).not.toMatch(/DARWIN_PROGRAM_ARGS="\[[^\n]*NEW_LAUNCHER/u);
   });

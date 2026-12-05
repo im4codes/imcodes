@@ -317,12 +317,14 @@ describe('clipboard shortcuts', () => {
       .toBeNull();
   });
 
-  it('forwards Linux terminal Control+C and Control+Shift+C after reading selection', () => {
-    // The Linux worker reads the selection without pressing anything, so the
-    // keystroke has to arrive for itself: it interrupts a remote terminal.
+  it('forwards Linux bare Control+C (interrupt) after reading selection, while keeping Control+Shift+C bridge-only', () => {
+    // Bare Control+C interrupts a remote terminal, so the keystroke still
+    // travels; dedicated Control+Shift+C is handled solely by copy_selection so
+    // terminals never receive duplicate copy chords.
     expect(shouldForwardRemoteDesktopCopyKeystroke(key({ ctrlKey: true }), 'Win32', 'linux')).toBe(true);
     expect(shouldForwardRemoteDesktopCopyKeystroke(key({ ctrlKey: true }), 'Linux x86_64', 'linux')).toBe(true);
-    expect(shouldForwardRemoteDesktopCopyKeystroke(key({ ctrlKey: true, shiftKey: true }), 'Win32', 'linux')).toBe(true);
+    expect(shouldForwardRemoteDesktopCopyKeystroke(key({ ctrlKey: true, shiftKey: true }), 'Win32', 'linux')).toBe(false);
+    expect(shouldForwardRemoteDesktopCopyKeystroke(key({ ctrlKey: true, shiftKey: true }), 'Linux x86_64', 'linux')).toBe(false);
     // A Mac operator's Command+C would arrive as that interrupt.
     expect(shouldForwardRemoteDesktopCopyKeystroke(key({ metaKey: true }), 'MacIntel', 'linux')).toBe(false);
     expect(shouldForwardRemoteDesktopCopyKeystroke(key({ code: 'Insert', ctrlKey: true }), 'Win32', 'linux')).toBe(false);

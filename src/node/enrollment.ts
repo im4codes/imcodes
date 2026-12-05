@@ -4,9 +4,9 @@ import {
 } from '../../shared/controlled-node-abi.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants as fsConstants, type Stats } from 'node:fs';
-import { chmod, chown, lstat, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
+import { chmod, chown, lstat, mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, win32 as win32Path } from 'node:path';
 import {
   NODE_ROLE,
   ENROLLMENT_REDEEM_VERSION_V2,
@@ -24,9 +24,15 @@ import {
   type EnrollmentBlob,
   type EnrollmentTrailerRange,
 } from '../../shared/remote-exec.js';
-import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
+import {
+  CONTROLLED_NODE_PUBLIC_IDENTITY_FILE,
+  isControlledNodeId,
+  parseControlledNodePublicIdentity,
+  type ControlledNodePublicIdentity,
+} from '../../shared/controlled-node-identity.js';
 import { isControlledNodeArch } from '../../shared/controlled-node-artifacts.js';
 import { normalizeControlledNodeEndpointOrigin } from '../../shared/controlled-node-endpoints.js';
+import type { SourceArtifactIdentity } from './install-journal.js';
 import {
   inspectWindowsAuthenticodeEnrollmentContainer,
   WINDOWS_AUTHENTICODE_ENROLLMENT_OVERHEAD_MAX,
@@ -36,6 +42,8 @@ import {
   applyWindowsAclCommands,
   windowsCredentialDir,
   windowsExecutableFileAclCommands,
+  windowsPublicReadableDirAclCommands,
+  windowsPublicReadableFileAclCommands,
   windowsSecretFileAclCommands,
 } from './installer.js';
 
@@ -542,8 +550,78 @@ export function defaultInstallIdentityPath(credentialPath = defaultCredentialPat
   return join(dirname(credentialPath), 'install-identity.json');
 }
 
+export function defaultPendingInstallIdentityPath(credentialPath = defaultCredentialPath()): string {
+  return join(dirname(credentialPath), 'pending-install-identity.json');
+}
+
 export function defaultPendingDaemonBindPath(credentialPath = defaultCredentialPath()): string {
   return join(dirname(credentialPath), 'pending-daemon-bind.json');
+}
+
+export function defaultPendingReenrollmentPath(credentialPath = defaultCredentialPath()): string {
+  return join(dirname(credentialPath), 'pending-reenrollment.json');
+}
+
+export function defaultPublicIdentityPath(credentialPath = defaultCredentialPath()): string {
+  return join(dirname(credentialPath), CONTROLLED_NODE_PUBLIC_IDENTITY_FILE);
+}
+
+/**
+ * On macOS (`0700` credential dir) and Windows (SYSTEM/Admin-only credential dir),
+ * mirror `public-identity.json` into a sibling non-secret directory readable by
+ * unprivileged interactive desktop apps (PC App). Linux already uses `0755` for
+ * `/var/lib/imcodes-node`.
+ */
+export function defaultSystemPublicIdentityMirrorPath(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (platform === 'darwin') {
+    return `/Library/Application Support/imcodes/${CONTROLLED_NODE_PUBLIC_IDENTITY_FILE}`;
+  }
+  if (platform === 'win32') {
+    const base = env.ProgramData && env.ProgramData.trim() ? env.ProgramData.trim() : 'C:\\ProgramData';
+    return `${base}\\imcodes\\${CONTROLLED_NODE_PUBLIC_IDENTITY_FILE}`;
+  }
+  return null;
+}
+
+export function defaultPublicIdentityCandidatePaths(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const paths: string[] = [];
+  const mirror = defaultSystemPublicIdentityMirrorPath(platform, env);
+  if (mirror) paths.push(mirror);
+  const credPath = defaultCredentialPath(platform);
+  const alongside = platform === 'win32'
+    ? win32Path.join(win32Path.dirname(credPath), CONTROLLED_NODE_PUBLIC_IDENTITY_FILE)
+    : defaultPublicIdentityPath(credPath);
+  if (!paths.includes(alongside)) paths.push(alongside);
+  return paths;
+}
+
+export interface PendingReenrollmentStagedCandidate {
+  path: string;
+  sha256: string;
+  size: number;
+}
+
+export interface PendingReenrollmentRecord {
+  version: 1;
+  targetOrigin: string;
+  enrollTokenHash: string;
+  abiProfile: ControlledNodeAbiProfile;
+  identity: PendingInstallIdentity;
+  previousServerId?: string;
+  previousServerUrl?: string;
+  /** Original enrollment blob retained only until redeem result is confirmed or rejected. */
+  pendingBlob?: EnrollmentBlob;
+  redeemedCredential?: ControlledNodeCredential;
+  candidateStaged?: PendingReenrollmentStagedCandidate;
+  stagedReceipt?: StagedExecutableReceipt;
+  sourceArtifact?: SourceArtifactIdentity;
+  createdAt: number;
 }
 
 export interface PendingDaemonBindPrepared {
@@ -606,7 +684,7 @@ export interface ProtectedSecretLoadOptions {
   assertCredentialDirSecured?: (dir: string) => void | Promise<void>;
 }
 
-async function assertSecretPathProtected(path: string, label: 'credential' | 'install_identity' | 'pending_bind', options: ProtectedSecretLoadOptions): Promise<void> {
+async function assertSecretPathProtected(path: string, label: 'credential' | 'install_identity' | 'pending_install_identity' | 'pending_bind' | 'pending_reenrollment', options: ProtectedSecretLoadOptions): Promise<void> {
   const platform = options.platform ?? process.platform;
   if (platform === 'win32') {
     const st = await lstat(path);
@@ -680,6 +758,133 @@ export async function removePendingDaemonBind(
   }
 }
 
+export function hashEnrollmentToken(enrollToken: string): string {
+  return hashNodeToken(enrollToken);
+}
+
+function isValidPendingInstallIdentityValue(value: unknown): value is PendingInstallIdentity {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const parsed = value as Partial<PendingInstallIdentity>;
+  if (!parsed.installId || !parsed.nodeToken || !parsed.nodeTokenHash || !parsed.sourceExePath) return false;
+  if (hashNodeToken(parsed.nodeToken) !== parsed.nodeTokenHash) return false;
+  if (!isEnrollmentNodeTokenHash(parsed.nodeTokenHash)) return false;
+  return true;
+}
+
+function isValidControlledNodeCredentialValue(value: unknown): value is ControlledNodeCredential {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const parsed = value as Partial<ControlledNodeCredential>;
+  if (parsed.nodeRole !== NODE_ROLE.CONTROLLED || !parsed.serverId || !parsed.token || !parsed.serverUrl) return false;
+  if (parsed.nodeId !== undefined && !isControlledNodeId(parsed.nodeId)) return false;
+  return true;
+}
+
+function isValidDigestPair(value: unknown): value is SourceArtifactIdentity {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.sha256 === 'string'
+    && isEnrollmentNodeTokenHash(v.sha256)
+    && typeof v.size === 'number'
+    && Number.isFinite(v.size)
+    && v.size >= 0;
+}
+
+function isValidFileIdentityValue(value: unknown): value is FileIdentity {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.size === 'number'
+    && Number.isFinite(v.size)
+    && v.size >= 0
+    && typeof v.mtimeMs === 'number'
+    && Number.isFinite(v.mtimeMs)
+    && typeof v.ctimeMs === 'number'
+    && Number.isFinite(v.ctimeMs);
+}
+
+function isValidStagedReceiptValue(value: unknown): value is StagedExecutableReceipt {
+  if (!isValidDigestPair(value)) return false;
+  const v = value as unknown as Record<string, unknown>;
+  return typeof v.path === 'string'
+    && v.path.length > 0
+    && isValidFileIdentityValue(v.sourceIdentity)
+    && isValidFileIdentityValue(v.stagedIdentity);
+}
+
+function isValidPendingBlobValue(value: unknown): value is EnrollmentBlob {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  if (typeof v.serverUrl !== 'string' || !v.serverUrl) return false;
+  if (typeof v.enrollToken !== 'string' || !v.enrollToken) return false;
+  if (v.abiProfile !== undefined && typeof v.abiProfile !== 'string') return false;
+  if (v.ownerName !== undefined && typeof v.ownerName !== 'string') return false;
+  return true;
+}
+
+function isValidPendingReenrollmentRecord(value: unknown): value is PendingReenrollmentRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const r = value as Partial<PendingReenrollmentRecord>;
+  if (r.version !== 1) return false;
+  if (typeof r.targetOrigin !== 'string' || !r.targetOrigin) return false;
+  if (typeof r.enrollTokenHash !== 'string' || !isEnrollmentNodeTokenHash(r.enrollTokenHash)) return false;
+  if (typeof r.abiProfile !== 'string' || !r.abiProfile) return false;
+  if (!isValidPendingInstallIdentityValue(r.identity)) return false;
+  if (r.previousServerId !== undefined && (typeof r.previousServerId !== 'string' || !r.previousServerId)) return false;
+  if (r.previousServerUrl !== undefined && (typeof r.previousServerUrl !== 'string' || !r.previousServerUrl)) return false;
+  if (r.pendingBlob !== undefined && !isValidPendingBlobValue(r.pendingBlob)) return false;
+  if (r.redeemedCredential !== undefined) {
+    if (!isValidControlledNodeCredentialValue(r.redeemedCredential)) return false;
+    if (r.redeemedCredential.token !== r.identity.nodeToken) return false;
+  }
+  if (r.candidateStaged !== undefined) {
+    const cs = r.candidateStaged as unknown as Record<string, unknown>;
+    if (!isValidDigestPair(r.candidateStaged) || typeof cs.path !== 'string' || !cs.path) return false;
+  }
+  if (r.stagedReceipt !== undefined && !isValidStagedReceiptValue(r.stagedReceipt)) return false;
+  if (r.sourceArtifact !== undefined && !isValidDigestPair(r.sourceArtifact)) return false;
+  if (typeof r.createdAt !== 'number' || !Number.isFinite(r.createdAt) || r.createdAt < 0) return false;
+  return true;
+}
+
+export async function loadPendingReenrollment(
+  path = defaultPendingReenrollmentPath(),
+  options: ProtectedSecretLoadOptions = {},
+): Promise<PendingReenrollmentRecord | null> {
+  try {
+    await assertSecretPathProtected(path, 'pending_reenrollment', options);
+    const parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
+    if (!isValidPendingReenrollmentRecord(parsed)) {
+      throw new Error('pending_reenrollment_invalid');
+    }
+    return parsed;
+  } catch (error) {
+    if (isNotFoundError(error)) return null;
+    throw error;
+  }
+}
+
+export async function persistPendingReenrollment(
+  record: PendingReenrollmentRecord,
+  path = defaultPendingReenrollmentPath(),
+): Promise<void> {
+  if (!isValidPendingReenrollmentRecord(record)) {
+    throw new Error('pending_reenrollment_invalid');
+  }
+  await assertWritablePathIsNotSymlink(path, 'pending_reenrollment_path_is_symlink');
+  await writeProtectedJson(path, record);
+}
+
+export async function removePendingReenrollment(
+  path = defaultPendingReenrollmentPath(),
+): Promise<void> {
+  try {
+    await assertWritablePathIsNotSymlink(path, 'pending_reenrollment_path_is_symlink');
+    await unlink(path);
+  } catch (error) {
+    if (isNotFoundError(error)) return;
+    throw error;
+  }
+}
+
 export async function loadInstallIdentity(
   path = defaultInstallIdentityPath(),
   options: ProtectedSecretLoadOptions = {},
@@ -706,6 +911,46 @@ export async function persistInstallIdentity(
 ): Promise<void> {
   await assertWritablePathIsNotSymlink(path, 'install_identity_path_is_symlink');
   await writeProtectedJson(path, identity);
+}
+
+export async function loadPendingInstallIdentity(
+  path = defaultPendingInstallIdentityPath(),
+  options: ProtectedSecretLoadOptions = {},
+): Promise<PendingInstallIdentity | null> {
+  try {
+    await assertSecretPathProtected(path, 'pending_install_identity', options);
+    const parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
+    if (!isValidPendingInstallIdentityValue(parsed)) {
+      throw new Error('pending_install_identity_invalid');
+    }
+    return parsed;
+  } catch (error) {
+    if (isNotFoundError(error)) return null;
+    throw error;
+  }
+}
+
+export async function persistPendingInstallIdentity(
+  identity: PendingInstallIdentity,
+  path = defaultPendingInstallIdentityPath(),
+): Promise<void> {
+  if (!isValidPendingInstallIdentityValue(identity)) {
+    throw new Error('pending_install_identity_invalid');
+  }
+  await assertWritablePathIsNotSymlink(path, 'pending_install_identity_path_is_symlink');
+  await writeProtectedJson(path, identity);
+}
+
+export async function removePendingInstallIdentity(
+  path = defaultPendingInstallIdentityPath(),
+): Promise<void> {
+  try {
+    await assertWritablePathIsNotSymlink(path, 'pending_install_identity_path_is_symlink');
+    await unlink(path);
+  } catch (error) {
+    if (isNotFoundError(error)) return;
+    throw error;
+  }
 }
 
 export async function loadCredential(
@@ -743,9 +988,212 @@ async function assertCredentialDirSecuredDefault(dir: string): Promise<void> {
   await _assertCredentialDirSecuredImpl!(dir);
 }
 
-export async function persistCredential(credential: ControlledNodeCredential, path = defaultCredentialPath()): Promise<void> {
+async function writePublicIdentityFile(
+  path: string,
+  payload: ControlledNodePublicIdentity,
+  dirMode: number | undefined,
+  options: { applyPublicDirAclOnWin32?: boolean } = {},
+): Promise<void> {
+  await assertWritablePathIsNotSymlink(path, 'public_identity_path_is_symlink');
+  const dir = dirname(path);
+  await mkdir(dir, { recursive: true, mode: dirMode ?? 0o755 });
+  if (dirMode !== undefined) {
+    if (process.platform !== 'win32') {
+      await chmod(dir, dirMode);
+    } else if (options.applyPublicDirAclOnWin32) {
+      applyWindowsAclCommands(windowsPublicReadableDirAclCommands(dir));
+    }
+  }
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  const handle = await open(temp, 'w', 0o644);
+  try {
+    await handle.writeFile(`${JSON.stringify(payload)}\n`, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  if (process.platform !== 'win32') await chmod(temp, 0o644);
+  await rename(temp, path);
+  if (process.platform === 'win32') {
+    applyWindowsAclCommands(windowsPublicReadableFileAclCommands(path));
+  }
+  await fsyncParentDirectory(path);
+}
+
+const pendingPublicIdentitySyncPaths = new Set<string>();
+
+export interface PublicIdentitySyncOptions {
+  mirrorPath?: string | null;
+  onProjectionError?: (error: unknown, targetPath: string) => void;
+  /** Test/fault-injection hook to simulate projection failure cleanly. */
+  writeTarget?: (
+    path: string,
+    payload: ControlledNodePublicIdentity,
+    dirMode: number | undefined,
+    options: { applyPublicDirAclOnWin32?: boolean },
+  ) => Promise<void>;
+}
+
+export interface PublicIdentitySyncResult {
+  ok: boolean;
+  dirty: boolean;
+  errors: Array<{ path: string; message: string }>;
+}
+
+export function hasPendingPublicIdentitySync(credentialPath = defaultCredentialPath()): boolean {
+  return pendingPublicIdentitySyncPaths.has(credentialPath);
+}
+
+export function clearPendingPublicIdentitySyncForTests(): void {
+  pendingPublicIdentitySyncPaths.clear();
+}
+
+async function unlinkSafeNonSymlink(targetPath: string): Promise<void> {
+  try {
+    await assertWritablePathIsNotSymlink(targetPath, 'public_identity_path_is_symlink');
+    await unlink(targetPath);
+  } catch (error) {
+    if (isNotFoundError(error)) return;
+    throw error;
+  }
+}
+
+async function invalidateStalePublicIdentity(targetPath: string): Promise<void> {
+  try {
+    await unlinkSafeNonSymlink(targetPath);
+    return;
+  } catch {
+    // Unlink failed (e.g. directory immutable/missing unlink perm); try overwriting
+    // with an explicit invalid sentinel if it is a regular writable file.
+  }
+  try {
+    await assertWritablePathIsNotSymlink(targetPath, 'public_identity_path_is_symlink');
+    const st = await lstat(targetPath);
+    if (st.isFile()) {
+      await writeFile(targetPath, `${JSON.stringify({ version: 1, invalid: true })}\n`, { encoding: 'utf8', mode: 0o644 });
+    }
+  } catch {
+    // Best-effort invalidation only.
+  }
+}
+
+/**
+ * Synchronize non-sensitive public-identity files (alongside `credential.json`
+ * and optional system mirror) with `credential`. Failures never roll back or
+ * fail an already-committed credential; stale mirrors are invalidated and the
+ * path stays marked dirty so startup/heartbeat retries converge cleanly.
+ */
+export async function syncPublicIdentityProjection(
+  credential: Pick<ControlledNodeCredential, 'nodeId' | 'serverUrl'>,
+  credentialPath = defaultCredentialPath(),
+  options: PublicIdentitySyncOptions = {},
+): Promise<PublicIdentitySyncResult> {
+  const payload = parseControlledNodePublicIdentity({
+    version: 1,
+    nodeId: credential.nodeId,
+    serverUrl: credential.serverUrl,
+  });
+  const alongsidePath = defaultPublicIdentityPath(credentialPath);
+  const mirrorPath = options.mirrorPath !== undefined
+    ? options.mirrorPath
+    : (credentialPath === defaultCredentialPath() ? defaultSystemPublicIdentityMirrorPath() : null);
+  const writeFn = options.writeTarget ?? writePublicIdentityFile;
+  const targets: Array<{ path: string; isMirror: boolean }> = [{ path: alongsidePath, isMirror: false }];
+  if (mirrorPath && mirrorPath !== alongsidePath) {
+    targets.push({ path: mirrorPath, isMirror: true });
+  }
+
+  const errors: Array<{ path: string; message: string }> = [];
+  for (const target of targets) {
+    try {
+      if (payload) {
+        const existing = await readPublicIdentity(target.path);
+        if (existing && existing.nodeId === payload.nodeId && existing.serverUrl === payload.serverUrl) {
+          continue;
+        }
+        await writeFn(
+          target.path,
+          payload,
+          target.isMirror ? 0o755 : undefined,
+          { applyPublicDirAclOnWin32: target.isMirror },
+        );
+      } else {
+        await unlinkSafeNonSymlink(target.path);
+      }
+    } catch (error) {
+      errors.push({ path: target.path, message: error instanceof Error ? error.message : String(error) });
+      options.onProjectionError?.(error, target.path);
+      await invalidateStalePublicIdentity(target.path);
+    }
+  }
+
+  const dirty = errors.length > 0;
+  if (dirty) {
+    pendingPublicIdentitySyncPaths.add(credentialPath);
+  } else {
+    pendingPublicIdentitySyncPaths.delete(credentialPath);
+  }
+  return { ok: !dirty, dirty, errors };
+}
+
+/**
+ * Write non-sensitive `{ version: 1, nodeId, serverUrl }` metadata (never any
+ * secret) atomically so unprivileged desktop apps can identify this computer.
+ */
+export async function persistPublicIdentity(
+  credential: Pick<ControlledNodeCredential, 'nodeId' | 'serverUrl'>,
+  path = defaultPublicIdentityPath(),
+): Promise<void> {
+  const payload = parseControlledNodePublicIdentity({
+    version: 1,
+    nodeId: credential.nodeId,
+    serverUrl: credential.serverUrl,
+  });
+  if (!payload) {
+    await removePublicIdentity(path);
+    return;
+  }
+  await writePublicIdentityFile(path, payload, undefined);
+
+  if (path === defaultPublicIdentityPath()) {
+    const mirrorPath = defaultSystemPublicIdentityMirrorPath();
+    if (mirrorPath) {
+      await writePublicIdentityFile(mirrorPath, payload, 0o755, { applyPublicDirAclOnWin32: true });
+    }
+  }
+}
+
+export async function removePublicIdentity(path = defaultPublicIdentityPath()): Promise<void> {
+  await unlinkSafeNonSymlink(path);
+  if (path === defaultPublicIdentityPath()) {
+    const mirrorPath = defaultSystemPublicIdentityMirrorPath();
+    if (mirrorPath) {
+      await unlinkSafeNonSymlink(mirrorPath);
+    }
+  }
+}
+
+export async function readPublicIdentity(
+  path = defaultPublicIdentityPath(),
+): Promise<ControlledNodePublicIdentity | null> {
+  try {
+    const st = await lstat(path);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 4096) return null;
+    const raw = JSON.parse(await readFile(path, 'utf8')) as unknown;
+    return parseControlledNodePublicIdentity(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function persistCredential(
+  credential: ControlledNodeCredential,
+  path = defaultCredentialPath(),
+  projectionOptions?: PublicIdentitySyncOptions,
+): Promise<void> {
   await assertWritablePathIsNotSymlink(path, 'credential_path_is_symlink');
   await writeProtectedJson(path, credential);
+  await syncPublicIdentityProjection(credential, path, projectionOptions);
 }
 
 export function buildEnrollRedeemV2Request(
@@ -815,6 +1263,57 @@ export async function redeemEnrollmentV2(
     refName: value.refName,
     displayName: value.displayName,
   };
+}
+
+export type ControlledNodeCredentialProbeStatus = 'valid' | 'revoked' | 'unknown';
+
+export const CONTROLLED_NODE_CREDENTIAL_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * Probe the relay server with an existing controlled-node credential so an
+ * installer re-run only rotates a definitively revoked credential (`401`) and
+ * preserves valid credentials on `2xx` or transient `5xx`/network/timeout.
+ */
+export async function probeControlledNodeCredentialStatus(
+  credential: Pick<ControlledNodeCredential, 'serverId' | 'token' | 'serverUrl'>,
+  fetchFn: typeof fetch = fetch,
+  timeoutMs = CONTROLLED_NODE_CREDENTIAL_PROBE_TIMEOUT_MS,
+): Promise<ControlledNodeCredentialProbeStatus> {
+  if (!credential.serverId || !credential.token) return 'revoked';
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = allowedEnrollmentServerOrigin(credential.serverUrl);
+  } catch {
+    return 'unknown';
+  }
+  const probeUrl = new URL(`/api/server/${encodeURIComponent(credential.serverId)}/heartbeat`, expectedOrigin).toString();
+  try {
+    const response = await fetchFn(probeUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${credential.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ probeOnly: true }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
+    });
+    if (response.redirected) return 'unknown';
+    if (response.url) {
+      let responseOrigin: string;
+      try {
+        responseOrigin = new URL(response.url).origin;
+      } catch {
+        return 'unknown';
+      }
+      if (responseOrigin !== expectedOrigin) return 'unknown';
+    }
+    if (response.status === 401) return 'revoked';
+    if (response.ok) return 'valid';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 /** Copy the trailer-free executable prefix to a stable protected path. */

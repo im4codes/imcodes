@@ -1,4 +1,10 @@
 import { hasDomBlockingOverlay } from './keyboard-shortcuts.js';
+import {
+  clearTouchHapticTriggered,
+  hasTouchHapticTriggered,
+  markTouchHapticTriggered,
+  triggerHaptic,
+} from './util/haptics.js';
 
 export type MobileNavigationAction = 'serverPrev' | 'serverNext' | 'tabPrev' | 'tabNext';
 export type MobileNavigationDirection = 'up' | 'down' | 'left' | 'right';
@@ -64,7 +70,9 @@ const MOBILE_DIRECT_SWIPE_TRACKING_DOMINANCE_RATIO = 1.35;
 export const MOBILE_NAV_GESTURE_ACTIVE_CLASS = 'mobile-nav-gesture-active';
 export const MOBILE_NAV_GESTURE_ACTIVE_EVENT = 'imcodes:mobile-nav-gesture-active';
 const MOBILE_SWIPE_DIRECTION_DEADZONE_PX = 4;
-const MOBILE_GESTURE_RECENT_WINDOW_MS = 350;
+export const MOBILE_GESTURE_RECENT_WINDOW_MS = 350;
+export const SWIPE_BACK_EDGE_THRESHOLD_PX = 30;
+export const SWIPE_BACK_SURFACE_ATTR = 'data-swipe-back-surface';
 
 export function resolveMobileDirectSwipeThresholdPx(viewportWidth?: number, overridePx?: number): number {
   if (overridePx !== undefined && Number.isFinite(overridePx) && overridePx > 0) {
@@ -208,6 +216,7 @@ const MOBILE_GESTURE_BOTTOM_CONTROL_SELECTOR = [
 const MOBILE_GESTURE_BLOCKING_TARGET_SELECTOR = [
   MOBILE_GESTURE_BLOCKING_DOM_SELECTOR,
   MOBILE_GESTURE_BOTTOM_CONTROL_SELECTOR,
+  '.mobile-server-bar',
   '.remote-desktop-panel',
   '.remote-desktop-workspace',
   '.remote-desktop-wall',
@@ -311,6 +320,17 @@ export function canStartDirectHorizontalChatSwipe(target: EventTarget | null | u
   return true;
 }
 
+export function isSwipeBackEdgeTouch(
+  target: EventTarget | null | undefined,
+  clientX: number,
+  edgeThresholdPx = SWIPE_BACK_EDGE_THRESHOLD_PX,
+): boolean {
+  if (!Number.isFinite(clientX) || clientX > edgeThresholdPx) return false;
+  const el = resolveElementTarget(target);
+  if (!el || typeof el.closest !== 'function') return false;
+  return Boolean(el.closest(`[${SWIPE_BACK_SURFACE_ATTR}="true"]`));
+}
+
 export function canHandleMobileNavigationGesture(
   target: EventTarget | null | undefined,
   options: MobileNavigationGestureGuardOptions,
@@ -339,6 +359,7 @@ type TrackerPhase =
   | 'locked_out';
 
 export interface TwoFingerSwipeTrackerOptions {
+  readonly document?: Document;
   readonly canTrack?: (target: EventTarget | null | undefined) => boolean;
   readonly onProgress?: (progress: MobileNavigationGestureProgress | null) => void;
   readonly onActiveChange?: (active: boolean) => void;
@@ -389,7 +410,12 @@ export class TwoFingerSwipeTracker {
   private activeNotified = false;
   private lastCommittedDirection: MobileNavigationDirection | null = null;
   private lastCommittedStep = 0;
+  private lastFeedbackDirection: MobileNavigationDirection | null = null;
+  private lastFeedbackAction: MobileNavigationAction | null = null;
+  private lastFeedbackStep = 0;
+  private lastFeedbackArmed = false;
   private lastTrigger: MobileNavigationTrigger | null = null;
+  private readonly doc?: Document;
   private readonly canTrack: (target: EventTarget | null | undefined) => boolean;
   private readonly onProgress?: (progress: MobileNavigationGestureProgress | null) => void;
   private readonly onActiveChange?: (active: boolean) => void;
@@ -406,6 +432,7 @@ export class TwoFingerSwipeTracker {
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
 
   constructor(options: TwoFingerSwipeTrackerOptions = {}) {
+    this.doc = options.document;
     this.canTrack = options.canTrack ?? (() => true);
     this.onProgress = options.onProgress;
     this.onActiveChange = options.onActiveChange;
@@ -489,6 +516,78 @@ export class TwoFingerSwipeTracker {
     this.lastCommittedStep = 0;
   }
 
+  private clearFeedbackSnapshot(): void {
+    this.lastFeedbackDirection = null;
+    this.lastFeedbackAction = null;
+    this.lastFeedbackStep = 0;
+    this.lastFeedbackArmed = false;
+  }
+
+  private recordFeedbackSnapshot(progress: MobileNavigationGestureProgress | null): void {
+    if (!progress) {
+      this.clearFeedbackSnapshot();
+      return;
+    }
+    this.lastFeedbackDirection = progress.direction;
+    this.lastFeedbackAction = progress.action;
+    this.lastFeedbackStep = progress.step;
+    this.lastFeedbackArmed = progress.armed;
+  }
+
+  private emitStateTransitionHaptic(progress: MobileNavigationGestureProgress | null): void {
+    if (!progress) return;
+    if (progress.direction !== null && progress.maxSteps <= 0) {
+      // Explicit unavailable target directions must remain silent even from an armed state;
+      // update snapshot so subsequent movement to an available direction transitions accurately.
+      this.recordFeedbackSnapshot(progress);
+      return;
+    }
+    const mode = progress.mode ?? 'long_press';
+
+    if (mode === 'direct_horizontal') {
+      const prevArmed = this.lastFeedbackArmed;
+      const prevAction = this.lastFeedbackAction;
+      const nextArmed = progress.armed;
+      const nextAction = progress.action;
+      const directionFlipped = Boolean(
+        prevAction
+        && nextAction
+        && prevAction !== nextAction
+        && progress.maxSteps > 0,
+      );
+
+      if (!prevArmed && nextArmed) {
+        triggerHaptic('medium', 16);
+      } else if (prevArmed && !nextArmed) {
+        triggerHaptic('light', 10);
+      } else if (directionFlipped) {
+        triggerHaptic(nextArmed ? 'medium' : 'selection', nextArmed ? 16 : 12);
+      } else if (prevAction === null && nextAction !== null && progress.maxSteps > 0) {
+        triggerHaptic('light', 10);
+      }
+
+      this.recordFeedbackSnapshot(progress);
+      return;
+    }
+
+    const prevStep = this.lastFeedbackStep;
+    const prevDir = this.lastFeedbackDirection;
+    const nextStep = progress.step;
+    const nextDir = progress.direction;
+
+    if (nextStep >= 1 && (prevStep === 0 || (prevDir !== null && nextDir !== prevDir))) {
+      triggerHaptic('medium', 16);
+    } else if (prevStep >= 1 && nextStep >= 1 && nextStep !== prevStep) {
+      triggerHaptic('selection', 12);
+    } else if (prevStep >= 1 && nextStep === 0) {
+      triggerHaptic('light', 10);
+    } else if (nextStep === 0 && nextDir !== null && nextDir !== prevDir && progress.maxSteps > 0) {
+      triggerHaptic('light', 10);
+    }
+
+    this.recordFeedbackSnapshot(progress);
+  }
+
   private findTouchById(
     touches: ArrayLike<TouchPointSnapshot> | undefined,
     identifier: number | null,
@@ -537,6 +636,7 @@ export class TwoFingerSwipeTracker {
     this.clearPendingOneFinger();
     this.phase = phase;
     this.clearTrackedPoints();
+    this.clearFeedbackSnapshot();
     this.snapshotLockedTouches(event);
     this.emitProgress(null);
     if (phase === 'locked_out') {
@@ -700,7 +800,19 @@ export class TwoFingerSwipeTracker {
     }
 
     const distance = direction ? absDx : 0;
-    const armed = Boolean(swipeAction && maxSteps > 0 && distance >= threshold);
+    let armed = false;
+    if (!direction || !swipeAction || maxSteps <= 0) {
+      this.lastCommittedDirection = direction;
+      this.lastCommittedStep = 0;
+    } else {
+      const wasArmedSameDirection = this.lastCommittedDirection === direction && this.lastCommittedStep > 0;
+      const effectiveThreshold = wasArmedSameDirection
+        ? Math.max(0, threshold - MOBILE_SWIPE_STEP_HYSTERESIS_PX)
+        : threshold;
+      armed = distance >= effectiveThreshold;
+      this.lastCommittedDirection = direction;
+      this.lastCommittedStep = armed ? 1 : 0;
+    }
     const step = armed ? 1 : 0;
     const committedAction = armed ? swipeAction : null;
     const progress = armed
@@ -748,10 +860,25 @@ export class TwoFingerSwipeTracker {
     this.enterStopPhase('locked_out', event);
   }
 
+  private clearTrackedTouchHaptics(): void {
+    clearTouchHapticTriggered(this.doc, this.pendingTouchId);
+    for (const id of this.startPoints.keys()) clearTouchHapticTriggered(this.doc, id);
+    for (const id of this.lockedTouches.keys()) clearTouchHapticTriggered(this.doc, id);
+  }
+
+  private clearEventTouchHaptics(touches?: ArrayLike<TouchPointSnapshot>): void {
+    if (!touches) return;
+    for (let i = 0; i < touches.length; i++) {
+      clearTouchHapticTriggered(this.doc, touches[i]?.identifier);
+    }
+  }
+
   reset(): void {
+    this.clearTrackedTouchHaptics();
     this.clearPendingOneFinger();
     this.phase = 'idle';
     this.clearTrackedPoints();
+    this.clearFeedbackSnapshot();
     this.lockedTouches.clear();
     this.emitProgress(null);
     this.setActive(false);
@@ -769,6 +896,7 @@ export class TwoFingerSwipeTracker {
         this.reset();
       }
       const first = event.touches[0];
+      if (first) clearTouchHapticTriggered(this.doc, first.identifier);
       if (!first || !this.canTrackEvent(event)) {
         this.enterStopPhase('locked_out', event);
         return;
@@ -778,7 +906,10 @@ export class TwoFingerSwipeTracker {
       this.pendingLastPoint = { x: first.clientX, y: first.clientY };
       this.longPressAnchor = null;
       this.pendingTarget = first.target ?? event.target ?? null;
-      this.pendingDirectHorizontalEligible = canStartDirectHorizontalChatSwipe(this.pendingTarget);
+      this.pendingDirectHorizontalEligible = (
+        canStartDirectHorizontalChatSwipe(this.pendingTarget)
+        && !isSwipeBackEdgeTouch(this.pendingTarget, first.clientX)
+      );
       this.phase = 'long_press_pending';
       this.longPressTimer = this.setTimer(() => {
         this.longPressTimer = null;
@@ -840,7 +971,16 @@ export class TwoFingerSwipeTracker {
         this.phase = 'direct_horizontal';
         this.setActive(true);
         const evaluation = this.evaluateTrackedState(true);
-        this.emitProgress(evaluation.progress);
+        const initialProgress = evaluation.progress;
+        if (initialProgress) {
+          if (initialProgress.armed) {
+            triggerHaptic('medium', 16);
+          } else if (initialProgress.action && initialProgress.maxSteps > 0) {
+            triggerHaptic('light', 10);
+          }
+        }
+        this.recordFeedbackSnapshot(initialProgress);
+        this.emitProgress(initialProgress);
         return null;
       }
 
@@ -887,7 +1027,14 @@ export class TwoFingerSwipeTracker {
       this.phase = 'tracking';
       this.setActive(true);
       const evaluation = this.evaluateTrackedState();
-      this.emitProgress(evaluation.progress);
+      const progress = evaluation.progress;
+      const isExplicitUnavailableDirection = Boolean(progress?.direction && progress.maxSteps <= 0);
+      if (!isExplicitUnavailableDirection && !hasTouchHapticTriggered(this.doc, touch.identifier)) {
+        markTouchHapticTriggered(this.doc, touch.identifier);
+        triggerHaptic('medium', 20);
+      }
+      this.recordFeedbackSnapshot(progress);
+      this.emitProgress(progress);
       return null;
     }
 
@@ -912,11 +1059,13 @@ export class TwoFingerSwipeTracker {
     }
     this.updateTrackedPositions(event.touches);
     const evaluation = this.evaluateTrackedState(this.phase === 'direct_horizontal');
+    this.emitStateTransitionHaptic(evaluation.progress);
     this.emitProgress(evaluation.progress);
     return null;
   }
 
   evaluateTouchEnd(event: TouchEventLike): MobileNavigationTrigger | null {
+    this.clearEventTouchHaptics(event.changedTouches);
     const remainingCount = event.touches.length;
     if (this.phase !== 'tracking' && this.phase !== 'direct_horizontal') {
       if (remainingCount === 0) {
@@ -953,6 +1102,7 @@ export class TwoFingerSwipeTracker {
       };
       this.lastTrigger = trigger;
       this.reset();
+      triggerHaptic('success', 18);
       return trigger;
     }
 
@@ -1002,6 +1152,7 @@ export function attachMobileNavigationGestures(options: AttachMobileNavigationGe
   };
 
   const tracker = new TwoFingerSwipeTracker({
+    document: doc,
     canTrack: (target) => canHandleMobileNavigationGesture(target, {
       isMobile: options.isMobile,
       hasBlockingOverlay: options.isBlocked?.() ?? false,

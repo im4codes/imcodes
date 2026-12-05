@@ -773,9 +773,10 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             completion(.failure(IosSpeechAssetPackBackendError.unavailable))
             return {}
         }
+        let httpsRequestsLock = NSLock()
         var httpsRequests = 0
         MockSpeechAssetURLProtocol.handler = { _ in
-            httpsRequests += 1
+            httpsRequestsLock.withLock { httpsRequests += 1 }
             return (200, payload, nil)
         }
         defer { MockSpeechAssetURLProtocol.handler = nil }
@@ -799,35 +800,74 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         }
         fallbackDownloader.startDownload(allowCellular: false)
         wait(for: [fallbackExp], timeout: 10)
-        XCTAssertEqual(httpsRequests, 1)
+        XCTAssertEqual(httpsRequestsLock.withLock { httpsRequests }, 1)
         XCTAssertEqual(fallbackDownloader.verifiedModelRoot?.standardizedFileURL, modelsDir.standardizedFileURL)
 
-        // Case 4: User cancel during Apple-hosted download never falls back to HTTPS.
-        httpsRequests = 0
-        let cancelBackend = MockAppleHostedBackend()
-        let startedSem = DispatchSemaphore(value: 0)
-        var backendCancelled = false
-        cancelBackend.downloadHandler = { _, _ in
-            startedSem.signal()
-            return { backendCancelled = true }
-        }
-        let cancelDownloader = IosSpeechModelDownloader(
-            modelsDirectory: modelsDir.appendingPathComponent("cancel-case", isDirectory: true),
-            mirrorOrigins: ["https://huggingface.co"],
-            assets: testAssets,
-            sessionIdentifier: nil,
-            urlSessionConfiguration: cfg,
-            networkStatusProvider: { wifiNet },
-            assetPackBackend: cancelBackend
-        )
-        defer { cancelDownloader.invalidateSession() }
+        // Case 4: Cancel during Apple-hosted download, both before and after
+        // downloadAssetPack returns its cancellation hook.
+        for cancelBeforeRegistration in [true, false] {
+            httpsRequestsLock.withLock { httpsRequests = 0 }
+            let cancelBackend = MockAppleHostedBackend()
+            let startedSem = DispatchSemaphore(value: 0)
+            let allowHookRegistration = DispatchSemaphore(value: 0)
+            let hookInvoked = DispatchSemaphore(value: 0)
+            defer { allowHookRegistration.signal() }
 
-        cancelDownloader.startDownload(allowCellular: false)
-        XCTAssertEqual(startedSem.wait(timeout: .now() + 3), .success)
-        XCTAssertTrue(cancelDownloader.cancelDownload())
-        XCTAssertTrue(backendCancelled)
-        XCTAssertEqual(cancelDownloader.status, .idle)
-        XCTAssertEqual(httpsRequests, 0)
+            cancelBackend.downloadHandler = { _, completion in
+                startedSem.signal()
+                if cancelBeforeRegistration {
+                    // Reproduce the original race deterministically: the worker
+                    // has started but has not yet handed its hook to the downloader.
+                    XCTAssertEqual(allowHookRegistration.wait(timeout: .now() + 3), .success)
+                }
+                return {
+                    // Even a late failure that would normally trigger HTTPS
+                    // fallback must be ignored once the generation is cancelled.
+                    completion(.failure(IosSpeechAssetPackBackendError.unavailable))
+                    hookInvoked.signal()
+                }
+            }
+            let cancelDownloader = IosSpeechModelDownloader(
+                modelsDirectory: modelsDir.appendingPathComponent("cancel-case-\(cancelBeforeRegistration)", isDirectory: true),
+                mirrorOrigins: ["https://huggingface.co"],
+                assets: testAssets,
+                sessionIdentifier: nil,
+                urlSessionConfiguration: cfg,
+                networkStatusProvider: { wifiNet },
+                assetPackBackend: cancelBackend
+            )
+            defer { cancelDownloader.invalidateSession() }
+
+            cancelDownloader.startDownload(allowCellular: false)
+            XCTAssertEqual(startedSem.wait(timeout: .now() + 3), .success)
+
+            if !cancelBeforeRegistration {
+                // Local verification queues behind the backend registration on
+                // the same serial workQueue and does not cancel the download.
+                let registrationComplete = DispatchSemaphore(value: 0)
+                cancelDownloader.verifyExistingLocalModelsIfPresent { ok in
+                    XCTAssertFalse(ok)
+                    registrationComplete.signal()
+                }
+                XCTAssertEqual(registrationComplete.wait(timeout: .now() + 3), .success)
+            }
+
+            XCTAssertTrue(cancelDownloader.cancelDownload())
+            allowHookRegistration.signal()
+            XCTAssertEqual(hookInvoked.wait(timeout: .now() + 3), .success)
+            XCTAssertEqual(cancelDownloader.status, .idle)
+
+            // Drain work queued by the late backend completion before asserting
+            // no fallback. Verification is local-only and doesn't change generation.
+            let workerDrained = DispatchSemaphore(value: 0)
+            cancelDownloader.verifyExistingLocalModelsIfPresent { ok in
+                XCTAssertFalse(ok)
+                workerDrained.signal()
+            }
+            XCTAssertEqual(workerDrained.wait(timeout: .now() + 3), .success)
+            XCTAssertEqual(httpsRequestsLock.withLock { httpsRequests }, 0)
+            XCTAssertEqual(cancelDownloader.status, .idle)
+        }
     }
 
     func testAppleHostedRejectsWrongContentWrongSizeAndTamperedHotwordsAndFallsBackToHttps() throws {

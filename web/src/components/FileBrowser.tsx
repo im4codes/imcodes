@@ -66,6 +66,7 @@ import { isInternalUploadTempFilePath, isMarkdownFilePath } from '@shared/cloud-
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { FS_SESSION_ROOT_PATH, FS_WRITE_ERROR } from '../../../src/shared/transport/fs.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
+import { isPreviewHandleRefreshableFailure } from '../../../shared/direct-file-transfer.js';
 import { FileEditor, FileEditorContent } from './file-editor-lazy.js';
 const FilePreviewPane = lazy(() => import('./FilePreviewPane.js'));
 const OfficePreview = lazy(() => import('./OfficePreview.js'));
@@ -92,6 +93,7 @@ import {
   type DirectPreviewDownloadDestination,
 } from '../direct-file-transfer.js';
 import { isElectronPcAppRuntime } from '../download-destination.js';
+import { isServerR2RelayEnabled, subscribeR2RelayState } from '../r2-relay-preference.js';
 import { createDownloadTransferWiring } from '../download-transfer-wiring.js';
 import {
   beginDownloadTransfer,
@@ -751,6 +753,13 @@ export function FileBrowser({
   // value without a declaration-order or stale-closure problem.
   const navigateToRef = useRef<(path: string) => void>(() => {});
   const pickingDownloadDestinationRef = useRef(false);
+  const [r2RelayAvailable, setR2RelayAvailable] = useState(isServerR2RelayEnabled);
+  useEffect(() => {
+    setR2RelayAvailable(isServerR2RelayEnabled());
+    return subscribeR2RelayState(() => {
+      setR2RelayAvailable(isServerR2RelayEnabled());
+    });
+  }, []);
   const currentLabelRef = useRef(currentLabel);
   useEffect(() => { currentLabelRef.current = currentLabel; }, [currentLabel]);
   // The last root-level location a fetch actually resolved -- distinct from
@@ -1355,16 +1364,18 @@ export function FileBrowser({
           }
           const officeErrorFallbackType = pending.forceNativeText ? null : getAutoOfficePreviewType(filePath);
           const errorCodeOrMessage = String(msg.error ?? '');
+          const isForbiddenError = msg.error === FS_READ_ERROR_CODES.FORBIDDEN_PATH
+            || msg.error === FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN;
           const isMissingFileError = msg.error === FS_READ_ERROR_CODES.PARENT_NOT_FOUND
             || /not[_ -]?found|enoent|no such file/i.test(errorCodeOrMessage);
           const errDlId = msg.downloadId
-            || (!isMissingFileError && msg.error !== FS_READ_ERROR_CODES.FORBIDDEN_PATH ? fallbackNodeDownloadId : undefined);
+            || (!isMissingFileError && !isForbiddenError ? fallbackNodeDownloadId : undefined);
           if (
             officeErrorFallbackType
             && serverId
             && errDlId
             && !isMissingFileError
-            && msg.error !== FS_READ_ERROR_CODES.FORBIDDEN_PATH
+            && !isForbiddenError
             && msg.error !== FS_READ_ERROR_CODES.FILE_TOO_LARGE
           ) {
             void buildAttachmentDownloadUrl(serverId, errDlId, sessionName)
@@ -1383,7 +1394,7 @@ export function FileBrowser({
             return;
           }
           const errKey = msg.error === FS_READ_ERROR_CODES.FILE_TOO_LARGE ? 'file_browser.preview_too_large'
-            : msg.error === FS_READ_ERROR_CODES.FORBIDDEN_PATH ? 'file_browser.preview_error'
+            : isForbiddenError ? 'file_browser.preview_error'
             : 'file_browser.preview_error';
           finishPreviewError(filePath, t(errKey), errDlId);
           return;
@@ -2572,7 +2583,11 @@ export function FileBrowser({
     setNewDocType('');
   }, [fetchDir, isAtDrives, readOnly, resolveCreateTargetDir]);
 
-  const startDownloadTransferForPath = useCallback(async (selectedPath: string, initialHandle?: string) => {
+  const startDownloadTransferForPath = useCallback(async (
+    selectedPath: string,
+    initialHandle?: string,
+    downloadOptions?: { preferRelay?: boolean },
+  ) => {
     if (!serverId || pickingDownloadDestinationRef.current) return;
     pickingDownloadDestinationRef.current = true;
     let ownsPickingLock = true;
@@ -2622,7 +2637,14 @@ export function FileBrowser({
           suggestedName: selectedPath.split(/[/\\]/).pop() || undefined,
           sessionName,
           destination,
-          httpFallback: () => downloadAttachment(serverId, handle, sessionName, signal),
+          ...(downloadOptions?.preferRelay ? { preferRelay: true } : {}),
+          httpFallback: () => downloadAttachment(
+            serverId,
+            handle,
+            sessionName,
+            signal,
+            { skipR2Fallback: true },
+          ),
           signal,
           onSaveReady: wiring.onSaveReady,
           onProgress: wiring.onProgress,
@@ -2638,8 +2660,7 @@ export function FileBrowser({
         } catch (error) {
           let failure = error;
           let msg = failure instanceof Error ? failure.message : String(failure);
-          const staleHandle = isDirectFileTransferStaleHandleError(failure)
-            || msg.includes('410') || msg.includes('expired') || msg.includes('not_found') || msg.includes('404');
+          const staleHandle = isPreviewHandleRefreshableFailure(failure, isDirectFileTransferStaleHandleError);
           if (staleHandle && authorizedHandle) {
             let refreshed = false;
             try {
@@ -3482,9 +3503,9 @@ export function FileBrowser({
     setShowDiff(false);
   }, [canRenderHtml, isEditing, isHtmlRenderMode, preview]);
 
-  const downloadCurrentPreview = useCallback(async () => {
+  const downloadCurrentPreview = useCallback(async (downloadOptions?: { preferRelay?: boolean }) => {
     if (!serverId || preview.status === 'idle' || !('downloadId' in preview) || !preview.downloadId || !('path' in preview)) return;
-    await startDownloadTransferForPath(preview.path, preview.downloadId);
+    await startDownloadTransferForPath(preview.path, preview.downloadId, downloadOptions);
   }, [preview, serverId, startDownloadTransferForPath]);
 
   const loadMarkdownImagePreview = useCallback<ChatLocalImagePreviewLoader>((path: string) => (
@@ -3627,16 +3648,31 @@ export function FileBrowser({
           </button>
         )}
         {(preview.status === 'ok' || preview.status === 'image' || preview.status === 'office' || preview.status === 'video' || preview.status === 'audio' || preview.status === 'error') && serverId && preview.downloadId && (
-          <button
-            class="fb-diff-toggle"
-            title={downloadError || t('upload.download_file')}
-            style={downloadError ? { color: '#ef4444' } : undefined}
-            onClick={() => {
-              void downloadCurrentPreview().catch(() => undefined);
-            }}
-          >
-            {downloadError || t('upload.download_file')}
-          </button>
+          <>
+            <button
+              class="fb-diff-toggle"
+              title={downloadError || t('upload.download_file')}
+              style={downloadError ? { color: '#ef4444' } : undefined}
+              onClick={() => {
+                void downloadCurrentPreview().catch(() => undefined);
+              }}
+            >
+              {downloadError || t('upload.download_file')}
+            </button>
+            {r2RelayAvailable && (
+              <button
+                type="button"
+                class="fb-diff-toggle"
+                data-testid="fb-r2-download-btn"
+                title={t('r2_relay.download_btn')}
+                onClick={() => {
+                  void downloadCurrentPreview({ preferRelay: true }).catch(() => undefined);
+                }}
+              >
+                {t('r2_relay.download_btn')}
+              </button>
+            )}
+          </>
         )}
         {/* Copy path / Insert path — available whenever we know the file path.
             Copy targets the clipboard via navigator.clipboard.writeText; Insert
@@ -3716,7 +3752,7 @@ export function FileBrowser({
               onClick={() => setLightbox({
                 src: preview.dataUrl,
                 fileName: preview.path.split(/[/\\]/).pop() || undefined,
-                onDownload: serverId && preview.downloadId ? downloadCurrentPreview : undefined,
+                onDownload: serverId && preview.downloadId ? () => downloadCurrentPreview() : undefined,
               })}
               style={{ cursor: 'zoom-in' }}
             />

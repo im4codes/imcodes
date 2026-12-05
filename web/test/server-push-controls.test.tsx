@@ -669,12 +669,19 @@ describe('App server push controls integration', () => {
     expect(alphaBtn.querySelector('.server-icon-push-badge')?.getAttribute('data-push-state')).toBe('enabled');
     expect(betaBtn.querySelector('.server-icon-push-badge')?.getAttribute('data-push-state')).toBe('muted');
 
-    // Right-clicking shared-in server opens Pin-only context menu and never shows push-mute or owner controls
-    fireEvent.contextMenu(sharedBtn);
-    const sharedPinBtn = await waitFor(() => getByTestId('server-ctx-toggle-pin'));
-    expect(sharedPinBtn.textContent).toContain('Pin');
-    expect(queryByTestId('server-ctx-toggle-push-mute')).toBeNull();
-    expect(container.querySelectorAll('.server-ctx-item').length).toBe(1);
+    // Shared-in devices allow local Pin and Fold actions without notification or owner controls.
+    const expectSharedContextActions = async (button: HTMLElement) => {
+      fireEvent.contextMenu(button);
+      const pinButton = await waitFor(() => getByTestId('server-ctx-toggle-pin'));
+      expect(pinButton.textContent).toContain('Pin');
+      expect(getByTestId('server-ctx-toggle-fold').textContent).toBe('Move to folded section');
+      expect(queryByTestId('server-ctx-toggle-push-mute')).toBeNull();
+      expect(Array.from(
+        container.querySelectorAll('.server-ctx-menu button'),
+        (action) => action.getAttribute('data-testid'),
+      )).toEqual(['server-ctx-toggle-pin', 'server-ctx-toggle-fold']);
+    };
+    await expectSharedContextActions(sharedBtn);
 
     // Right-click Alpha Server -> Mute notifications
     fireEvent.contextMenu(alphaBtn);
@@ -698,8 +705,16 @@ describe('App server push controls integration', () => {
       expect(container.querySelectorAll('.mobile-server-menu-server').length).toBe(3);
       expect(container.querySelectorAll('.mobile-server-menu-server .server-icon-push-badge').length).toBe(2);
     });
-    const mobileAlpha = Array.from(container.querySelectorAll('.mobile-server-menu-server'))
-      .find((el) => el.textContent?.includes('Alpha Server'))!;
+    const getMobileServerBtn = (name: string) =>
+      Array.from(container.querySelectorAll<HTMLElement>('.mobile-server-menu-server'))
+        .find((el) => el.textContent?.includes(name))!;
+    const mobileShared = getMobileServerBtn('External Shared');
+    expect(mobileShared.querySelector('.server-icon-push-badge')).toBeNull();
+    await expectSharedContextActions(mobileShared);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.click(mobileMenuBtn);
+    const mobileAlpha = getMobileServerBtn('Alpha Server');
     expect(mobileAlpha.querySelector('.server-icon-push-badge')?.getAttribute('data-push-state')).toBe('muted');
     fireEvent.contextMenu(mobileAlpha);
     const unmuteBtn = await waitFor(() => getByTestId('server-ctx-toggle-push-mute'));

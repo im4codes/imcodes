@@ -19,15 +19,27 @@ import {
   installMachineRemoteDesktopWorker,
   listAvailableExecutables,
   requestMachineRemoteDesktopPermissions,
+  setMachineExecEnabled,
   setMachineHostServer,
   type ControlledNodeArtifactSelection,
   type ControlledNodeOs,
   type MachineListItem,
 } from '../api/machines.js';
 import {
+  type ConfiguringTrackingMap,
+  beginConfiguringRequest,
   canInstallRemoteDesktopWorker,
+  confirmConfiguringRequestAccepted,
+  failConfiguringRequest,
+  isConfiguringRemoteDesktopWorker,
+  isControlledNodeUpgrading,
+  isRemoteDesktopConfiguringDisplay,
   machineAccessRole,
   needsRemoteDesktopPermission,
+  nextConfiguringTrackingDeadlineMs,
+  reconcileConfiguringTracking,
+  shouldPollConfiguringMachine,
+  useControlledNodeUpgradingExpiryTick,
 } from '../controlled-node-remote-desktop.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { copyToClipboardWhenReady } from '../util/clipboard.js';
@@ -48,9 +60,11 @@ const AUTO_INSTALL_ERROR_KEY: Record<string, string> = {
   [REMOTE_DESKTOP_LOGIN_SCREEN_ERROR.UNSUPPORTED_PLATFORM]: 'remote_desktop.setup_auto_error_unsupported_platform',
 };
 
-/** How long the dialog keeps looking for the freshly installed node (15 min covers Linux apt XFCE install). */
+/** How long the dialog keeps looking for the freshly installed node (15 min covers enrollment). */
 const FOLLOW_UP_READ_INTERVAL_MS = 3_000;
 const FOLLOW_UP_MAX_READS = 300;
+/** Low-frequency poll while an attached node actively reports configuring (Linux apt allows up to 30 min). */
+const ACTIVE_CONFIGURING_READ_INTERVAL_MS = 10_000;
 
 /** How to run the copied command on each system (elevation differs). */
 const USAGE_KEY: Record<ControlledNodeOs, string> = {
@@ -101,6 +115,7 @@ export function DaemonRemoteDesktopSetup({
 }: DaemonRemoteDesktopSetupProps) {
   const { t } = useTranslation();
   const linked = machines.find((machine) => machine.hostServerId === serverId) ?? null;
+  useControlledNodeUpgradingExpiryTick(linked ? [linked] : []);
   // Only the owner can link a node, and a node already linked to another
   // daemon is someone else's computer until it is unlinked there.
   const candidates = machines.filter((machine) => (
@@ -109,7 +124,7 @@ export function DaemonRemoteDesktopSetup({
     && !machine.hostServerId
   ));
 
-  const [busy, setBusy] = useState<'link' | 'unlink' | 'install' | 'permission' | null>(null);
+  const [busy, setBusy] = useState<'link' | 'unlink' | 'install' | 'permission' | 'exec' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState('');
   const [targets, setTargets] = useState<ControlledNodeArtifactSelection[]>([]);
@@ -123,6 +138,9 @@ export function DaemonRemoteDesktopSetup({
   // the new node still needs -- its remote-desktop component, the Mac's
   // permissions -- is asked for without another click.
   const [followUp, setFollowUp] = useState(false);
+  const [configuringTracking, setConfiguringTracking] = useState<ConfiguringTrackingMap>({});
+  const configuringRequestSeqRef = useRef(0);
+  const refreshInFlightRef = useRef<Promise<unknown> | null>(null);
   const followUpSteps = useRef(new Set<string>());
   const mountedRef = useRef(true);
 
@@ -150,8 +168,70 @@ export function DaemonRemoteDesktopSetup({
   // The node enrols a moment after the installer finishes; keep re-reading the
   // list (bounded) until it is linked here and ready to open.
   const linkedReady = linked !== null && canOpenRemoteDesktopMachine(linked);
+  const linkedTrackList = linked ? [linked] : [];
+
   useEffect(() => {
-    if (!followUp || linkedReady) return;
+    setConfiguringTracking((prev) => reconcileConfiguringTracking(prev, linkedTrackList));
+  }, [linked]);
+
+  const refreshOnce = (): Promise<unknown> | undefined => {
+    if (refreshInFlightRef.current) return refreshInFlightRef.current;
+    let raw: void | Promise<unknown>;
+    try {
+      raw = onChanged();
+    } catch {
+      return undefined;
+    }
+    if (!raw || typeof (raw as PromiseLike<unknown>).then !== 'function') {
+      return undefined;
+    }
+    const pending = Promise.resolve(raw)
+      .catch(() => undefined)
+      .finally(() => {
+        if (refreshInFlightRef.current === pending) {
+          refreshInFlightRef.current = null;
+        }
+      });
+    refreshInFlightRef.current = pending;
+    return pending;
+  };
+
+  const linkedTracking = linked ? configuringTracking[linked.serverId] : undefined;
+  const linkedConfirmedConfiguring = linked !== null && isConfiguringRemoteDesktopWorker(linked);
+  const linkedConfiguringDisplay = linked !== null && isRemoteDesktopConfiguringDisplay(linked, linkedTracking);
+  const linkedConfiguringPoll = linked !== null && shouldPollConfiguringMachine(linked, linkedTracking);
+
+  useEffect(() => {
+    const now = Date.now();
+    const nextDeadline = nextConfiguringTrackingDeadlineMs(configuringTracking, now);
+    if (nextDeadline === null) {
+      setConfiguringTracking((prev) => reconcileConfiguringTracking(prev, linkedTrackList, now));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (mountedRef.current) {
+        setConfiguringTracking((prev) => reconcileConfiguringTracking(prev, linked ? [linked] : [], Date.now()));
+      }
+    }, Math.max(50, nextDeadline - now));
+    return () => window.clearTimeout(timer);
+  }, [configuringTracking, linked]);
+
+  const pollingMode = linkedReady
+    ? 'none'
+    : linkedConfirmedConfiguring
+      ? 'active_configuring'
+      : (followUp || linkedConfiguringPoll)
+        ? 'bounded_followup'
+        : 'none';
+
+  useEffect(() => {
+    if (pollingMode === 'none') return;
+    if (pollingMode === 'active_configuring') {
+      const timer = setInterval(() => {
+        void refreshOnce();
+      }, ACTIVE_CONFIGURING_READ_INTERVAL_MS);
+      return () => clearInterval(timer);
+    }
     let reads = 0;
     const timer = setInterval(() => {
       reads += 1;
@@ -159,10 +239,10 @@ export function DaemonRemoteDesktopSetup({
         clearInterval(timer);
         return;
       }
-      void onChanged();
+      void refreshOnce();
     }, FOLLOW_UP_READ_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [followUp, linkedReady]);
+  }, [pollingMode]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -176,14 +256,36 @@ export function DaemonRemoteDesktopSetup({
     kind: NonNullable<typeof busy>,
     action: () => Promise<unknown>,
     failure: (err: unknown) => string,
+    targetMachine?: MachineListItem,
   ) => {
     setError(null);
     setBusy(kind);
+    const requestId = kind === 'install' && targetMachine
+      ? (configuringRequestSeqRef.current += 1)
+      : null;
+    if (requestId !== null && targetMachine) {
+      setConfiguringTracking((prev) => beginConfiguringRequest(prev, targetMachine, requestId));
+    }
     try {
       await action();
-      await onChanged();
     } catch (err) {
-      if (mountedRef.current) setError(failure(err));
+      if (mountedRef.current) {
+        if (requestId !== null && targetMachine) {
+          setConfiguringTracking((prev) => failConfiguringRequest(prev, targetMachine.serverId, requestId));
+        }
+        setError(failure(err));
+        setBusy(null);
+      }
+      return;
+    }
+    if (mountedRef.current && requestId !== null && targetMachine) {
+      setConfiguringTracking((prev) => confirmConfiguringRequestAccepted(prev, targetMachine.serverId, requestId));
+    }
+    try {
+      await onChanged();
+    } catch {
+      // Transient read failures must not overwrite an accepted install (202)
+      // with install_failed; periodic polling keeps refreshing the node state.
     } finally {
       if (mountedRef.current) setBusy(null);
     }
@@ -221,7 +323,7 @@ export function DaemonRemoteDesktopSetup({
   // Each follow-up step at most once, with the same calls the buttons below
   // (and the controlled-machine list's permission button) make.
   useEffect(() => {
-    if (!followUp || !linked || busy !== null || canOpenRemoteDesktopMachine(linked)) return;
+    if (!followUp || !linked || busy !== null || canOpenRemoteDesktopMachine(linked) || linkedConfiguringDisplay || linkedConfiguringPoll) return;
     const node = linked;
     if (canInstallRemoteDesktopWorker(node) && !followUpSteps.current.has('install')) {
       followUpSteps.current.add('install');
@@ -229,6 +331,7 @@ export function DaemonRemoteDesktopSetup({
         'install',
         () => installMachineRemoteDesktopWorker(node.serverId),
         () => t('remote_desktop.install_failed'),
+        node,
       );
     } else if (needsRemoteDesktopPermission(node) && !followUpSteps.current.has('permission')) {
       // Raises the Screen Recording and Accessibility prompts on that Mac.
@@ -274,6 +377,40 @@ export function DaemonRemoteDesktopSetup({
         </>
       );
     }
+    const upgrading = isControlledNodeUpgrading(node);
+    if (!node.online) {
+      return (
+        <p class="daemon-rd-setup-note" role={upgrading ? 'status' : undefined}>
+          {t(upgrading ? 'remote_desktop.setup_node_upgrading' : 'remote_desktop.setup_node_offline')}
+        </p>
+      );
+    }
+    if (!node.execEnabled) {
+      if (machineAccessRole(node) !== 'owner') {
+        return <p class="daemon-rd-setup-note">{t('remote_desktop.setup_node_exec_disabled_shared')}</p>;
+      }
+      return (
+        <>
+          <p class="daemon-rd-setup-note">{t('remote_desktop.setup_node_exec_disabled')}</p>
+          <button
+            type="button"
+            class="daemon-rd-setup-primary"
+            disabled={busy !== null}
+            onClick={() => void run(
+              'exec',
+              () => setMachineExecEnabled(node.serverId, true),
+              () => t('remote_desktop.setup_enable_exec_failed'),
+            )}
+          >{busy === 'exec' ? t('remote_desktop.setup_enabling_exec') : t('remote_desktop.setup_enable_exec')}</button>
+        </>
+      );
+    }
+    if (upgrading) {
+      return <p class="daemon-rd-setup-note" role="status">{t('remote_desktop.setup_node_upgrading')}</p>;
+    }
+    if (isRemoteDesktopConfiguringDisplay(node, configuringTracking[node.serverId])) {
+      return <p class="daemon-rd-setup-note" role="status">{t('remote_desktop.configuring')}</p>;
+    }
     if (canInstallRemoteDesktopWorker(node)) {
       return (
         <button
@@ -284,15 +421,12 @@ export function DaemonRemoteDesktopSetup({
             'install',
             () => installMachineRemoteDesktopWorker(node.serverId),
             () => t('remote_desktop.install_failed'),
+            node,
           )}
         >{busy === 'install' ? t('remote_desktop.installing') : t('remote_desktop.install_worker')}</button>
       );
     }
-    return (
-      <p class="daemon-rd-setup-note">{node.online
-        ? t('remote_desktop.setup_node_unavailable')
-        : t('remote_desktop.setup_node_offline')}</p>
-    );
+    return <p class="daemon-rd-setup-note">{t('remote_desktop.setup_node_unavailable')}</p>;
   };
 
   const title = t('remote_desktop.setup_title', { server: serverName || serverId });

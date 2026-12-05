@@ -1,7 +1,5 @@
 import { ProviderStopConfirmation } from '../provider-stop-confirmation.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import path from 'node:path';
 import type {
   TransportProvider,
   ProviderCapabilities,
@@ -13,6 +11,7 @@ import type {
   ProviderStatusUpdate,
   ProviderDelegationNotification,
   ToolCallEvent,
+  ToolExecutionGuard,
   ApprovalRequest,
   RemoteSessionInfo,
   RemoteSessionListOptions,
@@ -33,7 +32,8 @@ import {
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import logger from '../../util/logger.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
-import { resolveBinaryWithWindowsFallbacks } from '../transport-paths.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
+import { buildCopilotClientOptions, resolveCopilotExplicitBinaryPathSync } from '../copilot-runtime-config.js';
 import { type TransportEffortLevel } from '../../../shared/effort-levels.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import {
@@ -47,30 +47,47 @@ import {
   type NativeCollaborationGate,
 } from '../../../shared/native-collaboration-policy.js';
 import { COPILOT_NATIVE_AGENT_TOOLS } from '../native-agent-fence.js';
-import { PendingQuestionRegistry, type InteractiveQuestionAnswerer } from '../pending-question-registry.js';
+import { PendingQuestionRegistry, type InteractiveQuestionAnswerer, type ResolvedQuestionStatus } from '../pending-question-registry.js';
 import { ASK_QUESTION_WAIT_MS } from '../../../shared/ask-question-timing.js';
 import { isAskQuestionToolName } from '../../../shared/ask-question-normalize.js';
 import { INTERACTIVE_QUESTION_TOOL_NAME } from '../../../shared/codex-user-input.js';
+import type {
+  CreateSessionOptions,
+  GetAuthStatusResponse,
+  GetStatusResponse,
+  MessageOptions,
+  Model,
+  PermissionRequestResult,
+  ResumeSessionOptions,
+  SessionHooks,
+  SessionListFilter,
+  SessionMetadata,
+  UserInputRequest,
+  UserInputResponse,
+} from '@microsoft/copilot-sdk';
+
+type PreToolUseHookHandler = NonNullable<SessionHooks['onPreToolUse']>;
+type PreToolUseHookInput = Parameters<PreToolUseHookHandler>[0];
+type PreToolUseHookOutput = Awaited<ReturnType<PreToolUseHookHandler>>;
 
 const COPILOT_NATIVE_AGENT_TOOL_NAMES: ReadonlySet<string> = new Set(COPILOT_NATIVE_AGENT_TOOLS);
 
 /** The Copilot SDK pre-tool-use hook output this provider returns. */
-const COPILOT_BIN = 'copilot';
-const MIN_PROTOCOL_VERSION = 3;
-const COMPATIBLE_CLI_RANGE = '^1.0.31';
+const MIN_PROTOCOL_VERSION = 4;
+const COMPATIBLE_CLI_RANGE = '>=1.0.31';
 const DEFAULT_APPROVAL_TIMEOUT_MS = 30_000;
 
 export interface CopilotSdkRuntimeHooks {
-  loadSdk(): Promise<typeof import('@github/copilot-sdk')>;
+  loadSdk(): Promise<typeof import('@microsoft/copilot-sdk')>;
 }
 
 export const copilotSdkRuntimeHooks: CopilotSdkRuntimeHooks = {
-  loadSdk: async () => import('@github/copilot-sdk'),
+  loadSdk: async () => import('@microsoft/copilot-sdk'),
 };
 
 type CopilotSessionLike = {
   sessionId: string;
-  send(options: Record<string, unknown>): Promise<string | void>;
+  send(options: MessageOptions): Promise<string | void>;
   abort(): Promise<void>;
   setModel(model: string, options?: Record<string, unknown>): Promise<void>;
   on(handler: (event: Record<string, any>) => void): () => void;
@@ -89,24 +106,13 @@ type CopilotSessionLike = {
 type CopilotClientLike = {
   start(): Promise<void>;
   stop(): Promise<Error[] | void>;
-  getStatus(): Promise<{ version: string; protocolVersion: number }>;
-  getAuthStatus(): Promise<{ isAuthenticated: boolean; statusMessage?: string }>;
-  createSession(config: Record<string, unknown>): Promise<CopilotSessionLike>;
-  resumeSession(sessionId: string, config: Record<string, unknown>): Promise<CopilotSessionLike>;
-  listSessions(filter?: Record<string, unknown>): Promise<Array<{
-    sessionId: string;
-    summary?: string;
-    modifiedTime?: Date | string | number;
-    context?: { cwd?: string };
-  }>>;
+  getStatus(): Promise<GetStatusResponse>;
+  getAuthStatus(): Promise<GetAuthStatusResponse>;
+  createSession(config: CreateSessionOptions): Promise<CopilotSessionLike>;
+  resumeSession(sessionId: string, config: ResumeSessionOptions): Promise<CopilotSessionLike>;
+  listSessions(filter?: SessionListFilter): Promise<SessionMetadata[]>;
   deleteSession(sessionId: string): Promise<void>;
-  listModels(): Promise<Array<{
-    id: string;
-    name?: string;
-    capabilities?: { supports?: { reasoningEffort?: boolean } };
-    supportedReasoningEfforts?: string[];
-    defaultReasoningEffort?: string;
-  }>>;
+  listModels(): Promise<Model[]>;
 };
 
 type CopilotOperation = 'idle' | 'turn' | 'compact' | 'cancelling';
@@ -127,7 +133,7 @@ interface PendingApproval {
   requestId: string;
   generation: number;
   timer: ReturnType<typeof setTimeout> | null;
-  resolve: (result: Record<string, unknown>) => void;
+  resolve: (result: PermissionRequestResult) => void;
 }
 
 interface CopilotSessionState {
@@ -144,12 +150,8 @@ interface CopilotSessionState {
   currentText: string;
   completionEmittedForCurrentTurn: boolean;
   /** Per-turn token usage from copilot's `assistant.usage` event. The
-   *  upstream `@github/copilot` SDK ships ALL four fields (verified against
-   *  copilot-sdk/generated/session-events.d.ts:1554-1580) but the previous
-   *  implementation only read `outputTokens`, leaving every copilot turn at
-   *  input_tokens=0/cache=0 in `context_turn_usage`. The chat-header context
-   *  bar showed "0 / N" because transport-relay's normalize step couldn't
-   *  find any input_tokens to display. */
+   *  upstream `@microsoft/copilot-sdk` ships ALL four fields (verified against
+   *  generated/session-events.d.ts) — read them all cleanly. */
   currentOutputTokens?: number;
   currentInputTokens?: number;
   currentCacheReadTokens?: number;
@@ -196,12 +198,13 @@ function mapEffortToCopilot(effort: TransportEffortLevel | undefined): 'low' | '
 
 function isCompatibleCopilotCliVersion(version: string | undefined): boolean {
   if (!isNonEmptyString(version)) return false;
-  const match = version.trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+  const match = version.trim().match(/^(\d+)\.(\d+)\.(\d+)/);
   if (!match) return false;
   const major = Number(match[1]);
   const minor = Number(match[2]);
   const patch = Number(match[3]);
-  if (major !== 1) return false;
+  if (major > 1) return true;
+  if (major < 1) return false;
   return minor > 0 || patch >= 31;
 }
 
@@ -215,10 +218,10 @@ function stringifyUnknown(value: unknown): string | undefined {
   }
 }
 
-function toAttachmentPayload(attachments: TransportAttachment[] | undefined): Array<Record<string, unknown>> | undefined {
+function toAttachmentPayload(attachments: TransportAttachment[] | undefined): MessageOptions['attachments'] | undefined {
   if (!attachments?.length) return undefined;
   return attachments.map((attachment) => ({
-    type: 'file',
+    type: 'file' as const,
     path: attachment.daemonPath,
     ...(attachment.originalName ? { displayName: attachment.originalName } : {}),
   }));
@@ -236,7 +239,11 @@ function buildApprovalDescription(request: Record<string, unknown>): string {
       return command ? `Allow shell command: ${command}` : 'Allow shell command';
     }
     case 'write': {
-      const filePath = isNonEmptyString(request.filePath) ? request.filePath : undefined;
+      const filePath = isNonEmptyString(request.fileName)
+        ? request.fileName
+        : isNonEmptyString(request.filePath)
+          ? request.filePath
+          : undefined;
       return filePath ? `Allow file write: ${filePath}` : 'Allow file write';
     }
     case 'url': {
@@ -253,12 +260,48 @@ function buildApprovalDescription(request: Record<string, unknown>): string {
       return `Allow custom tool ${toolName}`;
     }
     case 'read': {
-      const filePath = isNonEmptyString(request.filePath) ? request.filePath : undefined;
+      const filePath = isNonEmptyString(request.path)
+        ? request.path
+        : isNonEmptyString(request.filePath)
+          ? request.filePath
+          : undefined;
       return filePath ? `Allow file read: ${filePath}` : 'Allow file read';
     }
     default:
       return `Allow ${kind} permission request`;
   }
+}
+
+function finiteNonNegative(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : undefined;
+}
+
+function buildAnthropicSplitUsage(state: Pick<
+  CopilotSessionState,
+  'currentInputTokens' | 'currentOutputTokens' | 'currentCacheReadTokens' | 'currentCacheWriteTokens'
+>): Record<string, number> | undefined {
+  const totalInput = finiteNonNegative(state.currentInputTokens);
+  const output = finiteNonNegative(state.currentOutputTokens);
+  const cacheRead = finiteNonNegative(state.currentCacheReadTokens);
+  const cacheWrite = finiteNonNegative(state.currentCacheWriteTokens);
+  if (totalInput === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) {
+    return undefined;
+  }
+  // Copilot v2 `AssistantUsageData.inputTokens` includes both `cacheReadTokens` and
+  // `cacheWriteTokens`. `transport-relay.ts#normalizeUsageUpdatePayload` computes
+  // `inputTokens = input_tokens + cache_creation_input_tokens`, and `maybeAutoCompact`
+  // sums `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`, so
+  // emit Anthropic-split uncached `input_tokens` (matching `codex-sdk.ts`) while
+  // preserving `cache_read_input_tokens` and `cache_creation_input_tokens`.
+  const uncachedInput = totalInput !== undefined
+    ? Math.max(0, totalInput - (cacheRead ?? 0) - (cacheWrite ?? 0))
+    : undefined;
+  return {
+    ...(uncachedInput !== undefined ? { input_tokens: uncachedInput } : {}),
+    ...(output !== undefined ? { output_tokens: output } : {}),
+    ...(cacheRead !== undefined ? { cache_read_input_tokens: cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cache_creation_input_tokens: cacheWrite } : {}),
+  };
 }
 
 function toolFromEvent(event: Record<string, any>): ToolCallEvent | null {
@@ -333,13 +376,15 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
 
   private config: ProviderConfig | null = null;
   private approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS;
-  private sdk: typeof import('@github/copilot-sdk') | null = null;
+  private sdk: typeof import('@microsoft/copilot-sdk') | null = null;
   private client: CopilotClientLike | null = null;
   private sessions = new Map<string, CopilotSessionState>();
   private readonly questions = new PendingQuestionRegistry<{ answer: string; wasFreeform: boolean }>();
   private readonly pendingQuestionChoices = new Map<string, string[]>();
   private userInputSeq = 0;
   private nativeCollaborationGate?: NativeCollaborationGate;
+  private toolExecutionGuard?: ToolExecutionGuard;
+  private participantTurnResolver?: (sessionId: string) => boolean;
   private poisonedSessionIds = new Set<string>();
   private deltaCallbacks: Array<(sessionId: string, delta: MessageDelta) => void> = [];
   private completeCallbacks: Array<(sessionId: string, message: AgentMessage) => void> = [];
@@ -349,26 +394,38 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
   private approvalCallbacks: Array<(sessionId: string, req: ApprovalRequest) => void> = [];
 
-  answerPendingQuestion(sessionName: string, answer: string): boolean {
+  resolvePendingQuestion(
+    sessionName: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: { onBeforeSubmit?: () => boolean },
+  ): ResolvedQuestionStatus {
     const trimmed = answer.trim();
     for (const [routeId, state] of this.sessions) {
       if ((state.sessionName ?? routeId) !== sessionName) continue;
-      if (!this.questions.has(routeId)) return false;
+      if (!this.questions.has(routeId)) return 'no_pending';
       const choices = this.pendingQuestionChoices.get(routeId) ?? [];
-      return this.questions.resolve(routeId, {
+      return this.questions.resolveIfMatches(routeId, {
         answer: trimmed,
         wasFreeform: !choices.includes(trimmed),
-      });
+      }, expectedToolUseId, options?.onBeforeSubmit);
     }
-    return false;
+    return 'no_pending';
+  }
+
+  answerPendingQuestion(sessionName: string, answer: string, expectedToolUseId?: string): boolean {
+    return this.resolvePendingQuestion(sessionName, answer, expectedToolUseId) === 'resolved';
+  }
+
+  hasPendingQuestion(sessionId: string): boolean {
+    return this.questions.has(sessionId);
   }
 
   async connect(config: ProviderConfig): Promise<void> {
     const sdk = await copilotSdkRuntimeHooks.loadSdk();
     const resolvedBinary = this.resolveBinaryPath(config);
-    const client = new sdk.CopilotClient(
-      resolvedBinary ? { connection: { kind: 'stdio', path: resolvedBinary } } : undefined,
-    ) as unknown as CopilotClientLike;
+    const clientOptions = buildCopilotClientOptions(sdk, resolvedBinary);
+    const client = new sdk.CopilotClient(clientOptions) as unknown as CopilotClientLike;
     try {
       await client.start();
       const status = await client.getStatus();
@@ -696,7 +753,6 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     }
     const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
     const includeSessionSystemText = !!sessionSystemText && state.sessionSystemTextInjected !== sessionSystemText;
-    const prompt = composeMessageSideProviderPrompt(payload, { includeSessionSystemText, labelContextInstructions: false });
     const sdkAttachments = toAttachmentPayload(payload.attachments);
     this.resetTurnState(state);
     const turnGeneration = ++state.activeTurnGeneration;
@@ -713,8 +769,16 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
           ...(mapEffortToCopilot(state.effort) ? { reasoningEffort: mapEffortToCopilot(state.effort) } : {}),
         });
       }
+      const outboundPayload = rematerializeOutboundPayload(payload);
+      const outboundSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+      const outboundIncludeSessionSystemText = !!outboundSessionSystemText && state.sessionSystemTextInjected !== outboundSessionSystemText;
+      state.sessionSystemTextPending = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
+      const outboundPrompt = composeMessageSideProviderPrompt(outboundPayload, {
+        includeSessionSystemText: outboundIncludeSessionSystemText,
+        labelContextInstructions: false,
+      });
       await state.session.send({
-        prompt,
+        prompt: outboundPrompt,
         ...(sdkAttachments ? { attachments: sdkAttachments } : {}),
         mode: 'immediate',
       });
@@ -994,17 +1058,23 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   async listSessions(options: RemoteSessionListOptions = {}): Promise<RemoteSessionInfo[]> {
     const client = this.assertConnected();
     const directory = typeof options.directory === 'string' ? options.directory.trim() : '';
-    const sessions = await client.listSessions(directory ? { cwd: directory } : undefined);
+    const sessions = await client.listSessions(directory ? { workingDirectory: directory } : undefined);
     return sessions
       .filter((session) => !this.poisonedSessionIds.has(session.sessionId))
-      .map((session) => ({
-        key: session.sessionId,
-        ...(session.summary ? { displayName: session.summary } : {}),
-        ...(typeof session.context?.cwd === 'string' && session.context.cwd.trim()
-          ? { directory: session.context.cwd.trim() }
-          : {}),
-        ...(session.modifiedTime ? { updatedAt: new Date(session.modifiedTime).getTime() } : {}),
-      }));
+      .map((session) => {
+        const ctx = session.context as { workingDirectory?: unknown; cwd?: unknown } | undefined;
+        const rawDir = typeof ctx?.workingDirectory === 'string'
+          ? ctx.workingDirectory
+          : typeof ctx?.cwd === 'string'
+            ? ctx.cwd
+            : '';
+        return {
+          key: session.sessionId,
+          ...(session.summary ? { displayName: session.summary } : {}),
+          ...(rawDir.trim() ? { directory: rawDir.trim() } : {}),
+          ...(session.modifiedTime ? { updatedAt: new Date(session.modifiedTime).getTime() } : {}),
+        };
+      });
   }
 
   private async createSdkSession(config: SessionConfig, model?: string, effort?: TransportEffortLevel): Promise<CopilotSessionLike> {
@@ -1017,25 +1087,75 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     return client.resumeSession(sessionId, this.buildSessionConfig(config, model, effort));
   }
 
-  private buildSessionConfig(config: SessionConfig, model?: string, effort?: TransportEffortLevel): Record<string, unknown> {
+  private buildSessionConfig(
+    config: SessionConfig,
+    model?: string,
+    effort?: TransportEffortLevel,
+  ): CreateSessionOptions & ResumeSessionOptions {
     const routeId = config.bindExistingKey ?? config.sessionKey;
+    const mappedEffort = mapEffortToCopilot(effort);
     return {
       workingDirectory: config.cwd,
       ...(model ? { model } : {}),
-      ...(mapEffortToCopilot(effort) ? { reasoningEffort: mapEffortToCopilot(effort) } : {}),
-      mcpServers: getDefaultMcpServers(config),
-      onPermissionRequest: (request: Record<string, unknown>) => this.handlePermissionRequest(routeId, request),
-      onUserInputRequest: (request: Record<string, unknown>) => this.handleUserInputRequest(routeId, request),
+      ...(mappedEffort ? { inference: { reasoningEffort: mappedEffort } } : {}),
+      mcp: {
+        servers: getDefaultMcpServers(config),
+      },
+      permissions: {
+        onRequest: (request) => this.handlePermissionRequest(routeId, request as unknown as Record<string, unknown>),
+      },
+      interaction: {
+        onUserInputRequest: (request: UserInputRequest) =>
+          this.handleUserInputRequest(routeId, request as unknown as Record<string, unknown>),
+      },
+      events: {
+        streaming: true,
+      },
       // Created and resumed sessions both carry it: the CLI asks before every
       // tool, independently of the permission mode.
       hooks: {
-        onPreToolUse: (input: unknown) => this.evaluateNativeAgentToolUse(routeId, input),
+        handlers: {
+          onPreToolUse: async (input: PreToolUseHookInput): Promise<PreToolUseHookOutput | undefined> => {
+            this.evaluateNativeAgentToolUse(routeId, input);
+            if (this.toolExecutionGuard) {
+              const record = input && typeof input === 'object' && !Array.isArray(input)
+                ? input as unknown as Record<string, unknown>
+                : undefined;
+              const toolName = typeof record?.toolName === 'string' ? record.toolName : '';
+              try {
+                const decision = await this.toolExecutionGuard(routeId, {
+                  toolName,
+                  input: record?.toolArgs ?? record,
+                  cwd: this.sessions.get(routeId)?.cwd,
+                });
+                if (!decision.allow) {
+                  return { permissionDecision: 'deny', permissionDecisionReason: decision.reason };
+                }
+              } catch (err) {
+                if (this.participantTurnResolver?.(routeId) === true) {
+                  logger.warn({ provider: this.id, routeId, err }, 'Copilot pre-tool guard failed during participant turn; failing closed');
+                  return { permissionDecision: 'deny', permissionDecisionReason: 'Sensitive path policy: verification failed' };
+                }
+                logger.warn({ provider: this.id, routeId, err }, 'Copilot pre-tool guard failed; allowing tool call');
+              }
+            }
+            return undefined;
+          },
+        },
       },
     };
   }
 
   setNativeCollaborationGate(gate: NativeCollaborationGate): void {
     this.nativeCollaborationGate = gate;
+  }
+
+  setToolExecutionGuard(guard: ToolExecutionGuard): void {
+    this.toolExecutionGuard = guard;
+  }
+
+  setParticipantTurnResolver(resolver: (sessionId: string) => boolean): void {
+    this.participantTurnResolver = resolver;
   }
 
   /**
@@ -1130,29 +1250,19 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         return;
       }
       case 'assistant.usage': {
-        // Capture the full token + cost breakdown from copilot's per-API-call
-        // usage event (schema: copilot-sdk/generated/session-events.d.ts:1554).
-        // Multiple usage events can fire per turn (sub-agent calls); we
-        // overwrite rather than accumulate to match the previous behavior of
-        // currentOutputTokens — accumulation would be more accurate but is a
-        // separate change that needs UI/contract review.
-        if (typeof event.data?.inputTokens === 'number') {
-          state.currentInputTokens = event.data.inputTokens;
-        }
-        if (typeof event.data?.outputTokens === 'number') {
-          state.currentOutputTokens = event.data.outputTokens;
-        }
-        if (typeof event.data?.cacheReadTokens === 'number') {
-          state.currentCacheReadTokens = event.data.cacheReadTokens;
-        }
-        if (typeof event.data?.cacheWriteTokens === 'number') {
-          state.currentCacheWriteTokens = event.data.cacheWriteTokens;
-        }
-        if (typeof event.data?.cost === 'number') {
-          state.currentCostUsd = event.data.cost;
-        }
-        if (isNonEmptyString(event.data?.interactionId)) {
-          state.currentInteractionId = event.data.interactionId;
+        // Capture a coherent per-API-call snapshot from copilot's `assistant.usage`
+        // event (schema: copilot-sdk/generated/session-events.d.ts). Optional fields
+        // (`cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `cost`) omitted by a
+        // subsequent call in the same turn must clear prior values rather than mixing
+        // an older call's cache/output breakdown with the new call's `inputTokens`.
+        const data = event.data as Record<string, unknown> | undefined;
+        state.currentInputTokens = typeof data?.inputTokens === 'number' ? data.inputTokens : undefined;
+        state.currentOutputTokens = typeof data?.outputTokens === 'number' ? data.outputTokens : undefined;
+        state.currentCacheReadTokens = typeof data?.cacheReadTokens === 'number' ? data.cacheReadTokens : undefined;
+        state.currentCacheWriteTokens = typeof data?.cacheWriteTokens === 'number' ? data.cacheWriteTokens : undefined;
+        state.currentCostUsd = typeof data?.cost === 'number' ? data.cost : undefined;
+        if (isNonEmptyString(data?.interactionId)) {
+          state.currentInteractionId = data.interactionId;
         }
         return;
       }
@@ -1220,6 +1330,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         }
         if (!state.completionEmittedForCurrentTurn && state.currentMessageId && state.currentText) {
           state.completionEmittedForCurrentTurn = true;
+          const usage = buildAnthropicSplitUsage(state);
           const message: AgentMessage = {
             id: state.currentMessageId,
             sessionId: routeId,
@@ -1230,33 +1341,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
             status: 'complete',
             metadata: {
               ...(state.model ? { model: state.model } : {}),
-              // Build usage with whichever fields we captured. transport-relay's
-              // normalizeUsageUpdatePayload reads input_tokens / output_tokens /
-              // cache_read_input_tokens / cache_creation_input_tokens (snake_case);
-              // we already collected copilot's camelCase fields and translate
-              // here so the chat header context bar + context_turn_usage row
-              // pick them up like every other provider.
-              ...(typeof state.currentInputTokens === 'number'
-                || typeof state.currentOutputTokens === 'number'
-                || typeof state.currentCacheReadTokens === 'number'
-                || typeof state.currentCacheWriteTokens === 'number'
-                ? {
-                    usage: {
-                      ...(typeof state.currentInputTokens === 'number'
-                        ? { input_tokens: state.currentInputTokens }
-                        : {}),
-                      ...(typeof state.currentOutputTokens === 'number'
-                        ? { output_tokens: state.currentOutputTokens }
-                        : {}),
-                      ...(typeof state.currentCacheReadTokens === 'number'
-                        ? { cache_read_input_tokens: state.currentCacheReadTokens }
-                        : {}),
-                      ...(typeof state.currentCacheWriteTokens === 'number'
-                        ? { cache_creation_input_tokens: state.currentCacheWriteTokens }
-                        : {}),
-                    },
-                  }
-                : {}),
+              ...(usage ? { usage } : {}),
               ...(typeof state.currentCostUsd === 'number' ? { costUsd: state.currentCostUsd } : {}),
               ...(state.currentInteractionId ? { interactionId: state.currentInteractionId } : {}),
               resumeId: state.sessionId,
@@ -1290,7 +1375,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     routeId: string,
     request: Record<string, unknown>,
     generationOverride?: number,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<PermissionRequestResult> {
     const state = this.getSessionState(routeId);
     if (!state) {
       return { kind: 'denied-no-approval-rule-and-could-not-request-from-user' };
@@ -1299,12 +1384,35 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       return { kind: 'denied-interactively-by-user', feedback: 'Session is cancelling' };
     }
     const requestId = randomUUID();
+    const rawToolCallId = typeof request.toolCallId === 'string' && request.toolCallId.trim().length > 0
+      ? request.toolCallId.trim()
+      : undefined;
+    const toolUseId = rawToolCallId ?? requestId;
+    if (this.toolExecutionGuard) {
+      try {
+        const decision = await this.toolExecutionGuard(routeId, {
+          toolName: isNonEmptyString(request.kind) ? request.kind : 'permission',
+          input: request,
+          cwd: state.cwd,
+          toolUseId,
+        });
+        if (!decision.allow) {
+          return { kind: 'denied-interactively-by-user', feedback: decision.reason };
+        }
+      } catch (err) {
+        if (this.participantTurnResolver?.(routeId) === true) {
+          logger.warn({ provider: this.id, routeId, err }, 'Copilot permission guard failed during participant turn; failing closed');
+          return { kind: 'denied-interactively-by-user', feedback: 'Sensitive path policy: verification failed' };
+        }
+        logger.warn({ provider: this.id, routeId, err }, 'Copilot permission guard failed; forwarding approval');
+      }
+    }
     const generation = generationOverride ?? state.generation;
     if (!this.approvalCallbacks.length) {
       return { kind: 'denied-no-approval-rule-and-could-not-request-from-user' };
     }
     this.emitStatus(routeId, { status: 'permission', label: 'Waiting for approval' });
-    return await new Promise<Record<string, unknown>>((resolve) => {
+    return await new Promise<PermissionRequestResult>((resolve) => {
       const timer = setTimeout(() => {
         const pending = state.pendingApprovals.get(requestId);
         if (!pending || pending.generation !== generation) return;
@@ -1316,6 +1424,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       const approvalRequest: ApprovalRequest = {
         id: requestId,
         description: buildApprovalDescription(request),
+        provider: this.id,
+        providerGeneration: generation,
+        providerToolUseId: toolUseId,
         ...(isNonEmptyString(request.kind) ? { tool: request.kind } : {}),
       };
       for (const cb of this.approvalCallbacks) cb(routeId, approvalRequest);
@@ -1325,7 +1436,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private async handleUserInputRequest(
     routeId: string,
     request: Record<string, unknown>,
-  ): Promise<{ answer: string; wasFreeform: boolean }> {
+  ): Promise<UserInputResponse> {
     const state = this.getSessionState(routeId);
     const question = typeof request.question === 'string' ? request.question.trim() : '';
     if (!state || state.cancelRequested || !question) {
@@ -1349,6 +1460,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     const waiting = this.questions.wait(routeId, {
       timeoutMs: ASK_QUESTION_WAIT_MS,
       fallback: { answer: '', wasFreeform: true },
+      toolUseId: toolEvent.id,
     });
     for (const cb of this.toolCallCallbacks) cb(routeId, toolEvent);
     try {
@@ -1510,28 +1622,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   }
 
   private resolveBinaryPath(config: ProviderConfig): string | undefined {
-    // The Copilot SDK requires `cliPath` to be an absolute path to an existing
-    // file (it runs `existsSync` before spawning). Passing just the name
-    // `"copilot"` makes the SDK fail with "Copilot CLI not found at copilot."
-    //
-    // We only override the SDK's bundled CLI when:
-    //   1. The caller explicitly passed an absolute binaryPath that exists, OR
-    //   2. On Windows, the PATH-resolved binary is an absolute existing file.
-    // Otherwise we return `undefined` so the SDK falls back to its bundled CLI binary.
-    if (isNonEmptyString(config.binaryPath)) {
-      const candidate = config.binaryPath.trim();
-      if (path.isAbsolute(candidate) && existsSync(candidate)) return candidate;
-      logger.warn(
-        { provider: this.id, candidate },
-        'Ignoring Copilot binaryPath override (not an absolute file path) — falling back to bundled CLI',
-      );
-      return undefined;
-    }
-    if (process.platform === 'win32') {
-      const resolved = resolveBinaryWithWindowsFallbacks(COPILOT_BIN, []);
-      if (resolved && path.isAbsolute(resolved) && existsSync(resolved)) return resolved;
-    }
-    return undefined;
+    return resolveCopilotExplicitBinaryPathSync({ binaryPath: config.binaryPath });
   }
 
   private resolveDefaultModel(): string | undefined {

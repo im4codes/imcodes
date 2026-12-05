@@ -6,6 +6,7 @@ import { resolveAuth } from '../security/authorization.js';
 import { createMachineExecAuditIntent, updateMachineExecAuditResult } from '../security/machine-exec-audit.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { registerPendingExec, cancelPendingExec } from '../ws/machine-exec-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
@@ -100,9 +101,15 @@ export interface ExecIntentStore {
 }
 
 /** Default dispatcher: live WsBridge push + per-pod pending-RPC (bound to connection generation). */
-const defaultDispatcher: ExecDispatcher = async (targetServerId, frame, deadlineMs, onChunk) => {
+async function defaultDispatcher(
+  db: Database,
+  ...[targetServerId, frame, deadlineMs, onChunk]: Parameters<ExecDispatcher>
+): ReturnType<ExecDispatcher> {
   const bridge = WsBridge.get(targetServerId);
-  if (!bridge.isDaemonConnected()) return { online: false };
+  if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
+    return { online: false };
+  }
   const generation = bridge.daemonConnectionGeneration();
   // Register the pending entry BEFORE sending: a fast result must not arrive
   // before the correlation exists (the registry would drop it). The send is
@@ -116,11 +123,12 @@ const defaultDispatcher: ExecDispatcher = async (targetServerId, frame, deadline
   );
   if (sent !== 'sent') {
     cancelPendingExec(frame.correlationId);
+    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
     return { online: false };
   }
   const result = await pending;
   return { online: true, ...(result ? { result } : {}) };
-};
+}
 
 function outcomeFor(dispatch: { online: boolean; result?: RemoteExecResult }): RemoteExecOutcome {
   if (!dispatch.online) return 'not_dispatched';
@@ -166,7 +174,7 @@ function assertHttpEnvelopeWithinCap(envelope: unknown): void {
  * pod-routing key; `X-Server-Id`+Bearer (resolved route-locally) is the source.
  */
 export function createMachineExecRoutes(
-  dispatcher: ExecDispatcher = defaultDispatcher,
+  dispatcher?: ExecDispatcher,
   intentStore?: ExecIntentStore,
 ) {
   const routes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
@@ -268,7 +276,8 @@ export function createMachineExecRoutes(
       let result: RemoteExecResult | undefined;
       let envelope: MachineExecHttpEnvelope = postDispatchIndeterminateEnvelope('invalid_result');
       try {
-        let dispatch = await dispatcher(targetId, v.value, nodeTimeout + relayDeadlineBufferMs, onChunk);
+        const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
+        let dispatch = await dispatchToTarget(targetId, v.value, nodeTimeout + relayDeadlineBufferMs, onChunk);
         let invalidResult = false;
         if (dispatch.result) {
           const normalized = validateMachineExecResultFrame({
@@ -388,4 +397,4 @@ export const machineExecAuditIntentStore: ExecIntentStore = {
   },
 };
 
-export const machineExecRoutes = createMachineExecRoutes(defaultDispatcher, machineExecAuditIntentStore);
+export const machineExecRoutes = createMachineExecRoutes(undefined, machineExecAuditIntentStore);

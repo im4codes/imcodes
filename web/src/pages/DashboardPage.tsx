@@ -1,14 +1,20 @@
-import { useState, useEffect, useRef } from 'preact/hooks';
+import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { ApiKeyManager } from '../components/ApiKeyManager.js';
-import { ServerList } from '../components/ServerList.js';
+import { ServerList, type ServerCliControlViewState } from '../components/ServerList.js';
 import { GettingStarted } from '../components/GettingStarted.js';
 import { LanguageSwitcher } from '../components/LanguageSwitcher.js';
 import { VoiceLanguageSwitcher } from '../components/VoiceLanguageSwitcher.js';
 import { PasskeyManager } from '../components/PasskeyManager.js';
 import { DeleteAccount } from '../components/DeleteAccount.js';
 import { SharedEntriesPanel } from '../components/SharedEntriesPanel.js';
-import { apiFetch, type SharedEntrySummary } from '../api.js';
+import {
+  apiFetch,
+  getServerCliControl,
+  updateMyServerPrivateDevicePolicy,
+  updateServerCliControl,
+  type SharedEntrySummary,
+} from '../api.js';
 
 type DashboardTab = 'devices' | 'keys' | 'account';
 
@@ -26,6 +32,7 @@ interface Props {
   openingSharedEntryId: string | null;
   onOpenSharedEntry: (entry: SharedEntrySummary) => void;
   onRefreshSharedEntries: () => void;
+  onTogglePrivateDeviceBlock?: (serverId: string, blockPrivateDevices: boolean) => Promise<void> | void;
 }
 
 interface ServerInfo {
@@ -36,6 +43,12 @@ interface ServerInfo {
   daemonVersion?: string | null;
   latestDaemonVersion?: string | null;
   createdAt: number;
+  isOwner?: boolean;
+  blockMyPrivateDevices?: boolean;
+  cliControlEnabled?: boolean;
+  cliControlTeamIds?: string[] | null;
+  defaultCliControlTeamIds?: string[];
+  cliControlRuntimeStatus?: import('../api.js').CliControlRuntimeStatus;
 }
 
 interface KeyInfo {
@@ -61,14 +74,31 @@ export function DashboardPage({
   openingSharedEntryId,
   onOpenSharedEntry,
   onRefreshSharedEntries,
+  onTogglePrivateDeviceBlock,
 }: Props) {
   const { t } = useTranslation();
   const [servers, setServers] = useState<ServerInfo[]>(externalServers ?? []);
+  const [cliControlStateByServer, setCliControlStateByServer] = useState<Record<string, ServerCliControlViewState>>({});
   const [keys, setKeys] = useState<KeyInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<DashboardTab>('devices');
   const [visitedTabs, setVisitedTabs] = useState<Set<DashboardTab>>(() => new Set(['devices']));
   const tabRefs = useRef<Partial<Record<DashboardTab, HTMLButtonElement | null>>>({});
+  const cliControlConfirmTimersRef = useRef<Record<string, number>>({});
+
+  const syncCliControlStateFromServers = (nextServers: ServerInfo[]) => {
+    setCliControlStateByServer((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const srv of nextServers) {
+        if (srv.cliControlRuntimeStatus !== undefined && prev[srv.id] && prev[srv.id].runtimeStatus !== srv.cliControlRuntimeStatus) {
+          next[srv.id] = { ...prev[srv.id], runtimeStatus: srv.cliControlRuntimeStatus };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
 
   const selectTab = (nextTab: DashboardTab) => {
     setActiveTab(nextTab);
@@ -81,8 +111,18 @@ export function DashboardPage({
   };
 
   useEffect(() => {
+    return () => {
+      for (const timer of Object.values(cliControlConfirmTimersRef.current)) {
+        window.clearTimeout(timer);
+      }
+      cliControlConfirmTimersRef.current = {};
+    };
+  }, []);
+
+  useEffect(() => {
     if (externalServers) {
       setServers(externalServers);
+      syncCliControlStateFromServers(externalServers);
     }
   }, [externalServers]);
 
@@ -93,6 +133,7 @@ export function DashboardPage({
         apiFetch<{ keys: KeyInfo[] }>('/api/auth/user/me/keys'),
       ]);
       setServers(serverRes.servers);
+      syncCliControlStateFromServers(serverRes.servers);
       onServersLoaded?.(serverRes.servers);
       setKeys(keyRes.keys);
     } catch (err) {
@@ -106,9 +147,145 @@ export function DashboardPage({
     loadData();
   }, []);
 
+  useEffect(() => {
+    const enabledOwned = servers.filter((s) => s.isOwner !== false && s.cliControlEnabled === true);
+    for (const s of enabledOwned) {
+      const existing = cliControlStateByServer[s.id];
+      if (existing?.availableTeams !== undefined || existing?.loading || existing?.loadAttempted) continue;
+      setCliControlStateByServer((prev) => ({
+        ...prev,
+        [s.id]: { ...prev[s.id], loading: true, loadAttempted: true, error: null },
+      }));
+      void getServerCliControl(s.id)
+        .then((res) => {
+          setCliControlStateByServer((prev) => ({
+            ...prev,
+            [s.id]: {
+              ...prev[s.id],
+              availableTeams: res.availableTeams,
+              hostHasBoundGroups: res.hostHasBoundGroups === true,
+              runtimeStatus: res.runtimeStatus,
+              loading: false,
+              loadAttempted: true,
+              error: null,
+            },
+          }));
+          setServers((prev) => prev.map((srv) => (
+            srv.id === s.id
+              ? {
+                  ...srv,
+                  cliControlEnabled: res.enabled,
+                  cliControlTeamIds: res.teamIds,
+                  defaultCliControlTeamIds: res.defaultTeamIds,
+                  cliControlRuntimeStatus: res.runtimeStatus,
+                }
+              : srv
+          )));
+        })
+        .catch(() => {
+          setCliControlStateByServer((prev) => ({
+            ...prev,
+            [s.id]: { ...prev[s.id], loading: false, loadAttempted: true, error: t('server.cli_control_save_failed') },
+          }));
+        });
+    }
+  }, [servers]);
+
+  const handleUpdateCliControl = async (serverId: string, enabled: boolean, teamIds?: string[]) => {
+    setCliControlStateByServer((prev) => ({
+      ...prev,
+      [serverId]: { ...prev[serverId], saving: true, error: null },
+    }));
+    try {
+      const res = await updateServerCliControl(serverId, {
+        enabled,
+        ...(teamIds !== undefined ? { teamIds } : {}),
+      });
+      setCliControlStateByServer((prev) => ({
+        ...prev,
+        [serverId]: {
+          ...prev[serverId],
+          availableTeams: res.availableTeams,
+          hostHasBoundGroups: res.hostHasBoundGroups === true,
+          runtimeStatus: res.runtimeStatus,
+          saving: false,
+          loading: false,
+          loadAttempted: true,
+          error: null,
+        },
+      }));
+      setServers((prev) => prev.map((srv) => (
+        srv.id === serverId
+          ? {
+              ...srv,
+              cliControlEnabled: res.enabled,
+              cliControlTeamIds: res.teamIds,
+              defaultCliControlTeamIds: res.defaultTeamIds,
+              cliControlRuntimeStatus: res.runtimeStatus,
+            }
+          : srv
+      )));
+      const prevTimer = cliControlConfirmTimersRef.current[serverId];
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+        delete cliControlConfirmTimersRef.current[serverId];
+      }
+      if (res.enabled && res.runtimeStatus !== 'active') {
+        cliControlConfirmTimersRef.current[serverId] = window.setTimeout(() => {
+          delete cliControlConfirmTimersRef.current[serverId];
+          void getServerCliControl(serverId)
+            .then((fresh) => {
+              setCliControlStateByServer((prev) => ({
+                ...prev,
+                [serverId]: {
+                  ...prev[serverId],
+                  availableTeams: fresh.availableTeams,
+                  hostHasBoundGroups: fresh.hostHasBoundGroups === true,
+                  runtimeStatus: fresh.runtimeStatus,
+                },
+              }));
+              setServers((prev) => prev.map((srv) => (
+                srv.id === serverId
+                  ? {
+                      ...srv,
+                      cliControlEnabled: fresh.enabled,
+                      cliControlTeamIds: fresh.teamIds,
+                      defaultCliControlTeamIds: fresh.defaultTeamIds,
+                      cliControlRuntimeStatus: fresh.runtimeStatus,
+                    }
+                  : srv
+              )));
+            })
+            .catch(() => {});
+        }, 450);
+      }
+    } catch {
+      setCliControlStateByServer((prev) => ({
+        ...prev,
+        [serverId]: {
+          ...prev[serverId],
+          saving: false,
+          error: t('server.cli_control_save_failed'),
+        },
+      }));
+    }
+  };
+
+  const groupServers = useMemo(() => servers.filter((s) => s.isOwner === false), [servers]);
+  const handleTogglePrivateDeviceBlock = async (serverId: string, blockPrivateDevices: boolean) => {
+    if (onTogglePrivateDeviceBlock) {
+      await onTogglePrivateDeviceBlock(serverId, blockPrivateDevices);
+    } else {
+      const res = await updateMyServerPrivateDevicePolicy(serverId, blockPrivateDevices);
+      setServers((prev) => prev.map((srv) => (
+        srv.id === serverId ? { ...srv, blockMyPrivateDevices: res.blockPrivateDevices } : srv
+      )));
+    }
+  };
   const showSharedInventory = sharedEntriesLoading
     || sharedEntriesError !== null
-    || sharedEntries.length > 0;
+    || sharedEntries.length > 0
+    || groupServers.length > 0;
   const showGettingStarted = servers.length === 0
     && sharedEntriesLoaded
     && !sharedEntriesLoading
@@ -198,16 +375,24 @@ export function DashboardPage({
             >
               <div class="dashboard-section-stack">
                 {servers.length > 0 && (
-                  <ServerList servers={servers} onSelectServer={onSelectServer} onDeleteServer={onDeleteServer} />
+                  <ServerList
+                    servers={servers}
+                    onSelectServer={onSelectServer}
+                    onDeleteServer={onDeleteServer}
+                    cliControlStateByServer={cliControlStateByServer}
+                    onUpdateCliControl={handleUpdateCliControl}
+                  />
                 )}
                 {showSharedInventory && (
                   <SharedEntriesPanel
                     entries={sharedEntries}
+                    groupServers={groupServers}
                     loading={sharedEntriesLoading}
                     error={sharedEntriesError}
                     openingEntryId={openingSharedEntryId}
                     onOpen={onOpenSharedEntry}
                     onRefresh={onRefreshSharedEntries}
+                    onTogglePrivateDeviceBlock={handleTogglePrivateDeviceBlock}
                   />
                 )}
                 {showGettingStarted && (

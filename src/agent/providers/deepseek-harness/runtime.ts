@@ -29,6 +29,7 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mergeCcPresetModelIds, piAiApiForCcPresetAuthType } from '../../../../shared/cc-presets.js';
 import {
   DSH_AGENT_DEFAULT_MODEL_ROW_ID,
   DSH_BRIDGE_PLUGIN_ID,
@@ -47,17 +48,25 @@ export const DSH_DISABLED_ROW_IDS = ['headless-runner', 'headless-startup'] as c
 
 /**
  * dsh-base rows that start, orchestrate or hand more work to native agents:
- * spawn and fork sub-agents, the follow-up `send_message` control, workflows
- * and Ralph iteration. A managed session's overlay disables all of them
- * (patched by id like the stock headless rows).
+ * spawn and fork sub-agents, Agent Teams, follow-up `send_message` control,
+ * workflows and Ralph iteration. A managed session's overlay disables all of
+ * them (patched by id like the stock headless rows).
  */
 export const DSH_NATIVE_AGENT_ROW_IDS = [
   'tool-subagent',
   'tool-subagent-fork',
   'tool-subagent-control',
+  'tool-agent-team',
   'tool-workflow',
   'tool-ralph',
 ] as const;
+
+/**
+ * Stock headless patch couples `sandbox-policy` to `headlessStartup`. When our
+ * overlay disables `headless-startup`, resetting `sandbox-policy` clears that
+ * injection dependency while preserving the workspace-write default.
+ */
+export const DSH_SANDBOX_POLICY_ROW_ID = 'sandbox-policy';
 
 /** Package that connects one external MCP server and registers its tools. */
 export const DSH_MCP_CLIENT_PACKAGE = '@deepseek-ai/dsh-mcp-client';
@@ -72,7 +81,7 @@ export const DSH_BINARY_ENV = 'IMCODES_DSH_BIN';
 export const DSH_DEFAULT_BINARY = 'dsh';
 
 /** Harness release whose bridge/profile contract this adapter targets. */
-export const DSH_SUPPORTED_PACKAGE = '@deepseek-ai/dsh@0.1.0-rc.7';
+export const DSH_SUPPORTED_PACKAGE = '@deepseek-ai/dsh@0.2.2-rc.5';
 
 /** User-facing repair command when the external Harness CLI is absent. */
 export const DSH_INSTALL_COMMAND = `npm install -g ${DSH_SUPPORTED_PACKAGE}`;
@@ -126,12 +135,15 @@ export interface DshOverlayOptions {
   llm?: DshLlmConfig;
   /** Withhold native agent tools (`DSH_NATIVE_AGENT_ROW_IDS`) for a managed session. */
   nativeAgentsFenced?: boolean;
+  /** Effective child `DSH_PERMISSION_MODE` written into `sandbox-policy`. */
+  permissionMode?: string;
 }
 
 interface DshPatchRow {
   id?: string;
   name?: string;
   disabled?: boolean;
+  inject?: string[];
   config?: Record<string, unknown>;
   insert?: DshPatchRow[];
 }
@@ -145,12 +157,21 @@ interface DshPatchRow {
  * its value must never be serialized into this on-disk overlay.
  */
 export function buildDshOverlay(
-  options: Pick<DshOverlayOptions, 'memoryMcp' | 'llm' | 'nativeAgentsFenced'>,
+  options: Pick<DshOverlayOptions, 'memoryMcp' | 'llm' | 'nativeAgentsFenced' | 'permissionMode'>,
 ): DshPatchRow[] {
   const rows: DshPatchRow[] = [
     ...DSH_DISABLED_ROW_IDS,
     ...(options.nativeAgentsFenced ? DSH_NATIVE_AGENT_ROW_IDS : []),
   ].map((id) => ({ id, disabled: true }));
+  const mode = options.permissionMode !== undefined
+    ? (options.permissionMode.trim() || 'workspace-write')
+    : (process.env.DSH_PERMISSION_MODE?.trim() || 'workspace-write');
+  // Decouple `sandbox-policy` from `headlessStartup` before inserting our own plugins.
+  rows.push({
+    id: DSH_SANDBOX_POLICY_ROW_ID,
+    inject: [],
+    config: { mode },
+  });
   const insert: DshPatchRow[] = [];
   if (options.memoryMcp) {
     insert.push({
@@ -171,13 +192,17 @@ export function buildDshOverlay(
   insert.push({ id: DSH_BRIDGE_PLUGIN_ID, name: resolveBridgeEntry() });
   rows.push({ insert });
   if (options.llm) {
-    const modelConfig: Record<string, unknown> = { id: options.llm.model };
-    if (options.llm.contextWindow) modelConfig.contextWindow = options.llm.contextWindow;
+    const modelIds = mergeCcPresetModelIds(options.llm.model, options.llm.availableModels);
+    const models = modelIds.map((id) => {
+      const entry: Record<string, unknown> = { id };
+      if (options.llm?.contextWindow) entry.contextWindow = options.llm.contextWindow;
+      return entry;
+    });
     const providerConfig: Record<string, unknown> = {
-      api: 'anthropic-messages',
+      api: piAiApiForCcPresetAuthType(options.llm.authType, options.llm.wireApi),
       ...(options.llm.baseUrl ? { baseURL: options.llm.baseUrl } : {}),
       ...(options.llm.apiKey ? { apiKeyEnv: DSH_PROVIDER_API_KEY_ENV } : {}),
-      models: [modelConfig],
+      models,
     };
     rows.push({
       id: DSH_LLM_PI_AI_ROW_ID,

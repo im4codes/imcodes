@@ -247,6 +247,24 @@ function createHardeningDb() {
         if (s.includes('key_id != $2') && row.key_id === String(params[1])) return null;
         return { user_id: row.user_id, expires_at: row.expires_at } as T;
       }
+      if (s.includes('select user_id, family_id, used_at, expires_at from refresh_tokens where token_hash = $1')) {
+        const hash = String(params[0]);
+        for (const rt of refreshTokens.values()) {
+          if (rt.token_hash === hash) {
+            return { user_id: rt.user_id, family_id: rt.family_id, used_at: rt.used_at, expires_at: rt.expires_at } as T;
+          }
+        }
+        return null;
+      }
+      if (s.includes('select id from refresh_tokens where family_id = $1 and user_id = $2 and used_at is null and expires_at > $3')) {
+        const [familyId, userId, now] = params as [string, string, number];
+        for (const rt of refreshTokens.values()) {
+          if (rt.family_id === familyId && rt.user_id === userId && rt.used_at === null && rt.expires_at > now) {
+            return { id: rt.id } as T;
+          }
+        }
+        return null;
+      }
       if (s.includes('select user_id from refresh_tokens where token_hash = $1 and used_at is null and expires_at > $2')) {
         const hash = String(params[0]);
         const now = Number(params[1]);
@@ -281,6 +299,16 @@ function createHardeningDb() {
       if (s.includes('select role from team_members where team_id = $1 and user_id = $2')) {
         const member = teamMembers.get(String(params[0]))?.get(String(params[1]));
         return member ? ({ role: member.role } as T) : null;
+      }
+      if (s.includes('from teams where id = $1')) {
+        const t = teams.get(String(params[0]));
+        return (t ? { ...t } : null) as T | null;
+      }
+      if (s.includes('select team_id from team_invites where token = $1')) {
+        const now = Number(params[1]);
+        const inv = [...teamInvites.values()].find((i) => i.token === params[0]);
+        if (!inv || inv.used_at !== null || inv.expires_at <= now) return null;
+        return { team_id: inv.team_id } as T;
       }
       if (s.includes('update team_invites set used_at = $1 where token = $2 and used_at is null and expires_at > $1 returning')) {
         const now = Number(params[0]);
@@ -864,23 +892,39 @@ describe('security hardening (tsk_3b375f8d07)', () => {
     expect(wrongOrigin.status).toBe(401);
     expect(await wrongOrigin.json()).toEqual({ error: 'invalid_relay_origin' });
 
-    // Matching origin redeems once
-    const goodRelay = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
+    // Matching origin serves same-origin handover HTML without setting cookies on GET
+    const goodRelayPage = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
       headers: { host: 'hk.im.codes' },
     });
-    expect(goodRelay.status).toBe(302);
+    expect(goodRelayPage.status).toBe(200);
+    expect(goodRelayPage.headers.get('set-cookie')).toBeNull();
+    expect(goodRelayPage.headers.get('content-security-policy') ?? '').toContain("script-src 'nonce-");
+    const handoverHtml = await goodRelayPage.text();
+    expect(handoverHtml).toContain('/api/auth/github/exchange');
+
+    // Handover POST redeems once inside client cookie mutex
+    const goodRelay = await app.request('https://hk.im.codes/api/auth/github/exchange', {
+      method: 'POST',
+      headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+      body: JSON.stringify({ relayToken }),
+    });
+    expect(goodRelay.status).toBe(200);
     expect(goodRelay.headers.get('set-cookie') ?? '').toContain(COOKIE_SESSION);
 
     // Same-pod replay fails
-    const replay1 = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
-      headers: { host: 'hk.im.codes' },
+    const replay1 = await app.request('https://hk.im.codes/api/auth/github/exchange', {
+      method: 'POST',
+      headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+      body: JSON.stringify({ relayToken }),
     });
     expect(replay1.status).toBe(401);
 
     // Cross-replica replay fails even when in-memory JTI cache is empty
     rateLimiter.reset();
-    const replay2 = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
-      headers: { host: 'hk.im.codes' },
+    const replay2 = await app.request('https://hk.im.codes/api/auth/github/exchange', {
+      method: 'POST',
+      headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+      body: JSON.stringify({ relayToken }),
     });
     expect(replay2.status).toBe(401);
   });
@@ -1719,15 +1763,19 @@ describe('security hardening (tsk_3b375f8d07)', () => {
       120,
     );
     store.setFailNextSql('insert into refresh_tokens');
-    const oauthFail = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
-      headers: { host: 'hk.im.codes' },
+    const oauthFail = await app.request('https://hk.im.codes/api/auth/github/exchange', {
+      method: 'POST',
+      headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+      body: JSON.stringify({ relayToken }),
     });
     expect(oauthFail.status).toBe(500);
     expect(store.authNonces.has(`oauth-relay:${relayJti}`)).toBe(true);
-    const oauthRetry = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
-      headers: { host: 'hk.im.codes' },
+    const oauthRetry = await app.request('https://hk.im.codes/api/auth/github/exchange', {
+      method: 'POST',
+      headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+      body: JSON.stringify({ relayToken }),
     });
-    expect(oauthRetry.status).toBe(302);
+    expect(oauthRetry.status).toBe(200);
   });
 
   it('P0-4a: strictly isolates passkey_challenges and auth_nonces by purpose so cross-flow reads/cleanups never interfere', async () => {
@@ -1940,22 +1988,33 @@ describe('security hardening (tsk_3b375f8d07)', () => {
 
     // Move inside the exact signed exp second (payload.exp * 1000 + 500ms): both verifyJwt and DB nonce MUST still accept
     vi.setSystemTime(payload.exp * 1000 + 500);
-    const redeemRes = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
+    const handoverRes = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
       headers: { host: 'hk.im.codes' },
     });
-    expect(redeemRes.status).toBe(302);
+    expect(handoverRes.status).toBe(200);
+    expect(handoverRes.headers.get('set-cookie')).toBeNull();
+    const redeemRes = await app.request('https://hk.im.codes/api/auth/github/exchange', {
+      method: 'POST',
+      headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+      body: JSON.stringify({ relayToken }),
+    });
+    expect(redeemRes.status).toBe(200);
     expect(store.refreshTokens.size).toBe(1);
 
     // Replaying the same relay_token still inside exp second MUST fail with 401 from DB conditional DELETE
-    const replayRes = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
-      headers: { host: 'hk.im.codes' },
+    const replayRes = await app.request('https://hk.im.codes/api/auth/github/exchange', {
+      method: 'POST',
+      headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+      body: JSON.stringify({ relayToken }),
     });
     expect(replayRes.status).toBe(401);
 
     // At (exp + 1) * 1000ms, verifyJwt itself expires
     vi.setSystemTime((payload.exp + 1) * 1000);
-    const expiredRes = await app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, {
-      headers: { host: 'hk.im.codes' },
+    const expiredRes = await app.request('https://hk.im.codes/api/auth/github/exchange', {
+      method: 'POST',
+      headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+      body: JSON.stringify({ relayToken }),
     });
     expect(expiredRes.status).toBe(401);
   });
@@ -1996,10 +2055,18 @@ describe('security hardening (tsk_3b375f8d07)', () => {
     // 2. Concurrent redemption of the same relay_token: only one succeeds and lock order inside tx is users FOR UPDATE -> DELETE auth_nonces -> INSERT refresh_tokens
     store.sqlLog.length = 0;
     const [red1, red2] = await Promise.all([
-      app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, { headers: { host: 'hk.im.codes' } }),
-      app.request(`https://hk.im.codes/api/auth/github/callback?relay_token=${encodeURIComponent(relayToken)}`, { headers: { host: 'hk.im.codes' } }),
+      app.request('https://hk.im.codes/api/auth/github/exchange', {
+        method: 'POST',
+        headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+        body: JSON.stringify({ relayToken }),
+      }),
+      app.request('https://hk.im.codes/api/auth/github/exchange', {
+        method: 'POST',
+        headers: { host: 'hk.im.codes', 'content-type': 'application/json' },
+        body: JSON.stringify({ relayToken }),
+      }),
     ]);
-    expect([red1.status, red2.status].sort()).toEqual([302, 401]);
+    expect([red1.status, red2.status].sort()).toEqual([200, 401]);
     expect(store.refreshTokens.size).toBe(1);
 
     const redeemLockIdx = store.sqlLog.findIndex((e) => e.inTx && e.sql.includes('select status, sessions_valid_after from users where id = $1 for update'));
@@ -2026,5 +2093,316 @@ describe('security hardening (tsk_3b375f8d07)', () => {
     expect(disabledBeforeIssueLock).toBe(true);
     expect(blockedEmit.status).toBe(403);
     expect(store.authNonces.size).toBe(issuedNonceCountBefore);
+  });
+
+  it('OAuth web handover page redeems cookies inside shared cross-tab mutex while preserving desktop_callback redirect', async () => {
+    const store = createHardeningDb();
+    const env = makeEnv(store.db);
+    const app = buildApp(env);
+    const vm = await import('node:vm');
+
+    // Seed Alice (user-a) with active browser cookies + account slot
+    const now = Date.now();
+    store.users.set('user-a', {
+      id: 'user-a',
+      username: 'alice',
+      display_name: 'Alice',
+      status: 'active',
+      password_hash: null,
+      password_must_change: false,
+      sessions_valid_after: 0,
+    });
+    const refreshA = randomHex(32);
+    store.refreshTokens.set('rt-a-1', {
+      id: 'rt-a-1',
+      user_id: 'user-a',
+      token_hash: sha256Hex(refreshA),
+      family_id: 'fam-a',
+      expires_at: now + 86_400_000,
+      used_at: null,
+    });
+
+    // Simple cookie jar shared by Tab 1 & Tab 2 on https://app.im.codes
+    const cookies = new Map<string, string>();
+    const applySetCookies = (res: Response) => {
+      const list = (res.headers as { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+      for (const raw of list) {
+        const pair = raw.split(';', 1)[0] ?? '';
+        const eq = pair.indexOf('=');
+        if (eq > 0) cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1));
+      }
+    };
+    const cookieHeader = () => [...cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+
+    // Login Alice via refresh once so Alice has rcc_session, rcc_refresh, rcc_csrf, rcc_acct_slots
+    cookies.set('rcc_refresh', refreshA);
+    const initRefresh = await app.request('https://app.im.codes/api/auth/refresh', {
+      method: 'POST',
+      headers: { host: 'app.im.codes', origin: 'https://app.im.codes', cookie: cookieHeader() },
+    });
+    expect(initRefresh.status).toBe(200);
+    applySetCookies(initRefresh);
+
+    // Prepare Bob OAuth callback
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://github.com/login/oauth/access_token') {
+        return new Response(JSON.stringify({ access_token: 'gh-bob-tok' }), { status: 200 });
+      }
+      if (url === 'https://api.github.com/user') {
+        return new Response(JSON.stringify({ id: 99123, login: 'bob_oauth' }), { status: 200 });
+      }
+      throw new Error(`Unexpected external fetch: ${url}`);
+    }));
+
+    // 1. Desktop callback path MUST ALSO return 200 handover HTML without Set-Cookie (zero unlocked cookie writes on GET)
+    const deskState = signJwt(
+      { nonce: 'st-desk', origin: 'https://app.im.codes', provider: 'github', desktopCallback: 'http://127.0.0.1:43210/setup/callback?state=DesktopState123456' },
+      env.JWT_SIGNING_KEY,
+      300,
+    );
+    const deskRes = await app.request(`https://app.im.codes/api/auth/github/callback?code=c-desk&state=${encodeURIComponent(deskState)}`, {
+      headers: { host: 'app.im.codes', cookie: 'oauth_state=st-desk' },
+    });
+    expect(deskRes.status).toBe(200);
+    const deskSetCookie = deskRes.headers.get('set-cookie') ?? '';
+    expect(deskSetCookie).not.toContain(COOKIE_SESSION);
+    expect(deskSetCookie).not.toContain('rcc_refresh');
+    expect(deskSetCookie).not.toContain('rcc_acct_slots');
+    expect(deskRes.headers.get('content-security-policy') ?? '').toContain("script-src 'nonce-");
+    const deskHtml = await deskRes.text();
+    const deskScriptMatch = deskHtml.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/);
+    expect(deskScriptMatch).toBeTruthy();
+    const deskScript = deskScriptMatch![2]!;
+
+    // 1b. Handover script MUST fail closed (show retry, never call /exchange) when navigator.locks is unavailable
+    const noLockStatusEl = { textContent: '' };
+    const noLockRetryEl = { hidden: true, addEventListener: () => {} };
+    let noLockExchangeCalled = false;
+    vm.runInNewContext(deskScript, {
+      document: {
+        getElementById: (id: string) => (id === 'status' ? noLockStatusEl : id === 'retry' ? noLockRetryEl : null),
+      },
+      navigator: {},
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      BroadcastChannel: class { postMessage() {} close() {} },
+      AbortController,
+      DOMException,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      window: { location: { replace: () => {} } },
+      fetch: async () => {
+        noLockExchangeCalled = true;
+        return new Response('{}', { status: 200 });
+      },
+    });
+    await vi.waitFor(() => expect(noLockRetryEl.hidden).toBe(false));
+    expect(noLockStatusEl.textContent).toContain('Please retry');
+    expect(noLockExchangeCalled).toBe(false);
+
+    // 2. Same-origin Web OAuth callback MUST return 200 handover HTML without Set-Cookie
+    const webState = signJwt({ nonce: 'st-web-b', origin: 'https://app.im.codes', provider: 'github' }, env.JWT_SIGNING_KEY, 300);
+    const webCallback = await app.request(`https://app.im.codes/api/auth/github/callback?code=c-web-b&state=${encodeURIComponent(webState)}`, {
+      headers: { host: 'app.im.codes', cookie: `${cookieHeader()}; oauth_state=st-web-b` },
+    });
+    expect(webCallback.status).toBe(200);
+    const webSetCookie = webCallback.headers.get('set-cookie') ?? '';
+    expect(webSetCookie).not.toContain(COOKIE_SESSION);
+    expect(webSetCookie).not.toContain('rcc_refresh');
+    expect(webSetCookie).not.toContain('rcc_acct_slots');
+    expect(webCallback.headers.get('content-security-policy') ?? '').toContain("script-src 'nonce-");
+    const html = await webCallback.text();
+    const scriptMatch = html.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/);
+    expect(scriptMatch).toBeTruthy();
+    const inlineScript = scriptMatch![2]!;
+
+    // 3. Shared cross-tab primitives across Tab 1 (refresh Alice) and Tab 2 (OAuth handover HTML)
+    let lockTail = Promise.resolve();
+    const sharedLocks = {
+      request: async <T,>(_name: string, optsOrCb: { signal?: AbortSignal } | (() => Promise<T>), maybeCb?: () => Promise<T>): Promise<T> => {
+        const cb = typeof optsOrCb === 'function' ? optsOrCb : maybeCb!;
+        const prev = lockTail;
+        let release!: () => void;
+        const gate = new Promise<void>((r) => { release = r; });
+        lockTail = prev.then(() => gate, () => gate);
+        await prev;
+        try {
+          return await cb();
+        } finally {
+          release();
+        }
+      },
+    };
+    const lsMap = new Map<string, string>();
+    const sharedLocalStorage = {
+      getItem: (k: string) => lsMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { lsMap.set(k, v); },
+      removeItem: (k: string) => { lsMap.delete(k); },
+    };
+    const postedMsgs: unknown[] = [];
+    class MockBroadcast {
+      postMessage(m: unknown) { postedMsgs.push(m); }
+      close() {}
+    }
+
+    const events: string[] = [];
+    let releaseTab1Refresh!: () => void;
+    let tab1InsideLock = false;
+    const tab1RefreshPromise = sharedLocks.request('imcodes-auth-cookie-mutex', async () => {
+      tab1InsideLock = true;
+      events.push('tab1-refresh:start');
+      await new Promise<void>((r) => { releaseTab1Refresh = r; });
+      const res = await app.request('https://app.im.codes/api/auth/refresh', {
+        method: 'POST',
+        headers: { host: 'app.im.codes', origin: 'https://app.im.codes', cookie: cookieHeader() },
+      });
+      applySetCookies(res);
+      expect(res.status).toBe(200);
+      events.push('tab1-refresh:end');
+    });
+
+    await vi.waitFor(() => expect(tab1InsideLock).toBe(true));
+
+    // Launch real handover script from GET /callback HTML inside VM as Tab 2
+    let replacedUrl: string | null = null;
+    const fakeDoc = {
+      getElementById: () => ({ textContent: '', hidden: false, addEventListener: () => {} }),
+    };
+    const sandbox = {
+      document: fakeDoc,
+      navigator: { locks: sharedLocks },
+      localStorage: sharedLocalStorage,
+      BroadcastChannel: MockBroadcast,
+      AbortController,
+      DOMException,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      window: {
+        location: {
+          replace: (url: string) => {
+            events.push('tab2-oauth:redirect');
+            replacedUrl = url;
+          },
+        },
+      },
+      fetch: async (path: string, init?: RequestInit) => {
+        events.push(`tab2-oauth:fetch:${path}`);
+        const res = await app.request(`https://app.im.codes${path}`, {
+          method: init?.method ?? 'POST',
+          headers: {
+            host: 'app.im.codes',
+            origin: 'https://app.im.codes',
+            cookie: cookieHeader(),
+            ...((init?.headers as Record<string, string>) ?? {}),
+          },
+          body: init?.body as string | undefined,
+        });
+        applySetCookies(res);
+        return res;
+      },
+    };
+    vm.runInNewContext(inlineScript, sandbox);
+
+    // Tab 2 MUST NOT hit /api/auth/github/exchange while Tab 1 still holds the mutex!
+    await new Promise((r) => setTimeout(r, 25));
+    expect(events).toEqual(['tab1-refresh:start']);
+
+    // Release Tab 1 refresh -> Tab 2 completes /exchange inside mutex & broadcasts account-changed
+    releaseTab1Refresh();
+    await tab1RefreshPromise;
+    await vi.waitFor(() => expect(replacedUrl).toBe('https://app.im.codes'));
+
+    expect(events).toEqual([
+      'tab1-refresh:start',
+      'tab1-refresh:end',
+      'tab2-oauth:fetch:/api/auth/github/exchange',
+      'tab2-oauth:redirect',
+    ]);
+    const activeMarker = JSON.parse(lsMap.get('imcodes_cookie_active_user_v1') ?? '{}') as { userId?: string };
+    expect(activeMarker.userId).toBeTruthy();
+    expect(postedMsgs.some((m) => (m as { type?: string; userId?: string }).type === 'account-changed' && (m as { userId?: string }).userId === activeMarker.userId)).toBe(true);
+
+    // Verify server /me returns Bob and /accounts contains both Alice & Bob!
+    const meRes = await app.request('https://app.im.codes/api/auth/user/me', {
+      headers: { host: 'app.im.codes', cookie: cookieHeader() },
+    });
+    expect(meRes.status).toBe(200);
+    const meJson = (await meRes.json()) as { id: string; username: string };
+    expect(meJson.id).toBe(activeMarker.userId);
+    expect(meJson.id).not.toBe('user-a');
+
+    const acctRes = await app.request('https://app.im.codes/api/auth/accounts', {
+      headers: { host: 'app.im.codes', cookie: cookieHeader() },
+    });
+    expect(acctRes.status).toBe(200);
+    const acctJson = (await acctRes.json()) as { accounts: Array<{ userId: string }> };
+    expect(acctJson.accounts.map((a) => a.userId)).toEqual(expect.arrayContaining(['user-a', meJson.id]));
+
+    // 4. Desktop OAuth handover script ALSO acquires navigator.locks mutex and redirects with desktop_callback after exchange
+    const deskEvents: string[] = [];
+    let deskReplacedUrl: string | null = null;
+    let releaseDeskWaiter!: () => void;
+    let deskLockHeld = false;
+    const holdLockPromise = sharedLocks.request('imcodes-auth-cookie-mutex', async () => {
+      deskLockHeld = true;
+      deskEvents.push('other-tab:start');
+      await new Promise<void>((r) => { releaseDeskWaiter = r; });
+      deskEvents.push('other-tab:end');
+    });
+    await vi.waitFor(() => expect(deskLockHeld).toBe(true));
+
+    vm.runInNewContext(deskScript, {
+      document: fakeDoc,
+      navigator: { locks: sharedLocks },
+      localStorage: sharedLocalStorage,
+      BroadcastChannel: MockBroadcast,
+      AbortController,
+      DOMException,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      window: {
+        location: {
+          replace: (url: string) => {
+            deskEvents.push('desk-oauth:redirect');
+            deskReplacedUrl = url;
+          },
+        },
+      },
+      fetch: async (path: string, init?: RequestInit) => {
+        deskEvents.push(`desk-oauth:fetch:${path}`);
+        const res = await app.request(`https://app.im.codes${path}`, {
+          method: init?.method ?? 'POST',
+          headers: {
+            host: 'app.im.codes',
+            origin: 'https://app.im.codes',
+            cookie: cookieHeader(),
+            ...((init?.headers as Record<string, string>) ?? {}),
+          },
+          body: init?.body as string | undefined,
+        });
+        applySetCookies(res);
+        return res;
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(deskEvents).toEqual(['other-tab:start']);
+    releaseDeskWaiter();
+    await holdLockPromise;
+    await vi.waitFor(() => expect(deskReplacedUrl).toBeTruthy());
+    expect(deskEvents).toEqual([
+      'other-tab:start',
+      'other-tab:end',
+      'desk-oauth:fetch:/api/auth/github/exchange',
+      'desk-oauth:redirect',
+    ]);
+    expect(deskReplacedUrl).toContain('/?desktop_callback=');
+    expect(deskReplacedUrl).toContain(encodeURIComponent('http://127.0.0.1:43210/setup/callback?state=DesktopState123456'));
   });
 });

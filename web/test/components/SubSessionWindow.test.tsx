@@ -4,6 +4,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import type { MachineListItem } from '../../src/api/machines.js';
+
+const linkedMachines: MachineListItem[] = [];
+vi.mock('../../src/hooks/useMachines.js', () => ({
+  useMachines: () => ({ machines: linkedMachines }),
+}));
+
+afterEach(() => { linkedMachines.length = 0; });
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -272,9 +280,11 @@ describe('SubSessionWindow metadata wiring', () => {
       onFocus: vi.fn(),
     };
     const view = render(<SubSessionWindow {...baseProps} />);
-    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0].scopeTaskPairs).toBe(true);
+    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]).toMatchObject({ scopeTaskPairs: true, hideTaskPairPanel: false });
     view.rerender(<SubSessionWindow {...baseProps} taskPairPanelVisitKey="split-task" />);
-    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]).toMatchObject({ scopeTaskPairs: true, sessionId: baseProps.sub.sessionName, taskPairPanelVisitKey: 'split-task' });
+    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]).toMatchObject({ scopeTaskPairs: true, hideTaskPairPanel: false, sessionId: baseProps.sub.sessionName, taskPairPanelVisitKey: 'split-task' });
+    view.rerender(<SubSessionWindow {...baseProps} showTaskPairPanel={false} taskPairPanelVisitKey="split-task" />);
+    expect(chatViewPropsSpy.mock.calls.at(-1)?.[0]).toMatchObject({ scopeTaskPairs: false, hideTaskPairPanel: true, sessionId: baseProps.sub.sessionName });
   });
 
   it('shows the pair task title as the main heading and keeps the session subtitle and role visible', () => {
@@ -1281,34 +1291,161 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
     tabBar.remove();
   });
 
-  it('uses the taller default desktop height for new sub-session windows', async () => {
-    localStorage.removeItem('rcc_subsession_sub-1');
+  it('opens a new sub-session window at default 1120x860 centered on a 1920x1080 desktop', async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    window.innerWidth = 1920;
+    window.innerHeight = 1080;
+    try {
+      localStorage.removeItem('rcc_subsession_sub-1');
 
-    const sub = makeSubSession();
-    const { container } = render(
-      <SubSessionWindow
-        sub={sub}
-        ws={ws}
-        connected={true}
-        active={true}
-        onDiff={vi.fn()}
-        onHistory={vi.fn()}
-        onMinimize={vi.fn()}
-        onClose={vi.fn()}
-        onRestart={vi.fn()}
-        onRename={vi.fn()}
-        zIndex={6000}
-        onFocus={vi.fn()}
-      />,
-    );
+      const sub = makeSubSession();
+      const { container } = render(
+        <SubSessionWindow
+          sub={sub}
+          ws={ws}
+          connected={true}
+          active={true}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={6000}
+          onFocus={vi.fn()}
+        />,
+      );
 
-    await waitFor(() => {
-      const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel).toBeTruthy();
-      expect(panel?.style.width).toBe('620px');
-      expect(panel?.style.height).toBe('620px');
-      expect(panel?.style.zIndex).toBe('6000');
-    });
+      await waitFor(() => {
+        const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+        expect(panel).toBeTruthy();
+        expect(panel?.style.width).toBe('1120px');
+        expect(panel?.style.height).toBe('860px');
+        expect(panel?.style.left).toBe('400px');
+        expect(panel?.style.top).toBe('60px');
+        expect(panel?.style.zIndex).toBe('6000');
+        const defaultArea = 1120 * 860;
+        const legacyArea = 620 * 620;
+        expect(defaultArea).toBeGreaterThanOrEqual(2 * legacyArea);
+      });
+    } finally {
+      window.innerWidth = origW;
+      window.innerHeight = origH;
+    }
+  });
+
+  it('clamps the default desktop window cleanly inside smaller viewports (1440x900, 1280x800, 1024x768)', async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    const viewports = [
+      { w: 1440, h: 900, expectedW: '1120px', expectedH: '800px', expectedLeft: '160px', expectedTop: '0px' },
+      { w: 1280, h: 800, expectedW: '1120px', expectedH: '700px', expectedLeft: '80px', expectedTop: '0px' },
+      { w: 1024, h: 768, expectedW: '1024px', expectedH: '668px', expectedLeft: '0px', expectedTop: '0px' },
+    ];
+
+    try {
+      for (const vp of viewports) {
+        window.innerWidth = vp.w;
+        window.innerHeight = vp.h;
+        localStorage.removeItem('rcc_subsession_sub-1');
+
+        const sub = makeSubSession();
+        const { container, unmount } = render(
+          <SubSessionWindow
+            sub={sub}
+            ws={ws}
+            connected={true}
+            active={true}
+            onDiff={vi.fn()}
+            onHistory={vi.fn()}
+            onMinimize={vi.fn()}
+            onClose={vi.fn()}
+            onRestart={vi.fn()}
+            onRename={vi.fn()}
+            zIndex={6000}
+            onFocus={vi.fn()}
+          />,
+        );
+
+        await waitFor(() => {
+          const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+          expect(panel).toBeTruthy();
+          expect(panel?.style.width).toBe(vp.expectedW);
+          expect(panel?.style.height).toBe(vp.expectedH);
+          expect(panel?.style.left).toBe(vp.expectedLeft);
+          expect(panel?.style.top).toBe(vp.expectedTop);
+          const left = parseFloat(panel!.style.left);
+          const top = parseFloat(panel!.style.top);
+          const width = parseFloat(panel!.style.width);
+          const height = parseFloat(panel!.style.height);
+          expect(left).toBeGreaterThanOrEqual(0);
+          expect(left + width).toBeLessThanOrEqual(vp.w);
+          expect(top).toBeGreaterThanOrEqual(0);
+          expect(top + height).toBeLessThanOrEqual(vp.h - 100);
+        });
+
+        unmount();
+      }
+    } finally {
+      window.innerWidth = origW;
+      window.innerHeight = origH;
+    }
+  });
+
+  it('centers default desktop window below the session tab bar on a 1920x1080 desktop', async () => {
+    const origW = window.innerWidth;
+    const origH = window.innerHeight;
+    window.innerWidth = 1920;
+    window.innerHeight = 1080;
+    const tabBar = document.createElement('div');
+    tabBar.className = 'tab-bar';
+    const tabButton = document.createElement('button');
+    tabButton.setAttribute('role', 'tab');
+    tabButton.getBoundingClientRect = () => rectWithBottom(44);
+    tabBar.appendChild(tabButton);
+    document.body.appendChild(tabBar);
+
+    try {
+      localStorage.removeItem('rcc_subsession_sub-1');
+
+      const sub = makeSubSession();
+      const { container } = render(
+        <SubSessionWindow
+          sub={sub}
+          ws={ws}
+          connected={true}
+          active={true}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={6000}
+          onFocus={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+        expect(panel).toBeTruthy();
+        expect(panel?.style.width).toBe('1120px');
+        expect(panel?.style.height).toBe('860px');
+        expect(panel?.style.left).toBe('400px');
+        // bounds.y = 44, bounds.h = 1080 - 44 - 100 = 936
+        // y = 44 + Math.round((936 - 860) / 2) = 44 + 38 = 82
+        expect(panel?.style.top).toBe('82px');
+        const top = parseFloat(panel!.style.top);
+        const height = parseFloat(panel!.style.height);
+        expect(top).toBeGreaterThanOrEqual(44);
+        expect(top + height).toBeLessThanOrEqual(1080 - 100);
+      });
+    } finally {
+      tabBar.remove();
+      window.innerWidth = origW;
+      window.innerHeight = origH;
+    }
   });
 
   it('clamps persisted desktop geometry to a minimum 600x400 window', async () => {
@@ -1936,16 +2073,23 @@ describe('SubSessionWindow remote-desktop quick-open', () => {
     } as any;
   }
 
-  it("renders the remote-desktop button to the LEFT of the file-browser toggle, opening THIS sub-session's own machine directly", () => {
+  it.each([
+    { daemonOnline: true, target: 'srv-1' },
+    { daemonOnline: false, target: 'linked-node' },
+  ])("routes the sub-session's remote-desktop button to $target", ({ daemonOnline, target }) => {
     const ws = wsWithCapabilities([REMOTE_DESKTOP_CAPABILITY]);
     const sub = makeSubSession();
     const onOpenRemoteDesktop = vi.fn();
+    if (!daemonOnline) linkedMachines.push({
+      serverId: 'linked-node', displayName: 'Linked Node', refName: '', hostServerId: 'srv-1',
+      online: true, execEnabled: true, capabilities: [REMOTE_DESKTOP_CAPABILITY],
+    });
     const { container } = render(
       <SubSessionWindow
         sub={sub}
         ws={ws}
         connected={true}
-        daemonOnline={true}
+        daemonOnline={daemonOnline}
         onOpenRemoteDesktop={onOpenRemoteDesktop}
         active={true}
         onDiff={vi.fn()}
@@ -1971,7 +2115,7 @@ describe('SubSessionWindow remote-desktop quick-open', () => {
     buttons[rdIndex].click();
     expect(onOpenRemoteDesktop).toHaveBeenCalledTimes(1);
     // "This sub-session's own machine" — the same serverId its own FileBrowser is rooted on.
-    expect(onOpenRemoteDesktop.mock.calls[0][0]).toMatchObject({ serverId: 'srv-1' });
+    expect(onOpenRemoteDesktop.mock.calls[0][0]).toMatchObject({ serverId: target });
   });
 
   function renderWithoutDaemonRemoteDesktop(remoteDesktopCanSetUp: boolean) {

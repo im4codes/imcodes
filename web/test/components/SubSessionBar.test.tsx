@@ -1514,6 +1514,127 @@ describe('SubSessionBar', () => {
     }
   });
 
+  it('triggers medium haptic on drag activation and single light haptic per cross-button swap, never on short tap or move-cancel', async () => {
+    vi.useFakeTimers();
+    const vibrate = vi.fn(() => true);
+    const originalVibrateDesc = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    Object.defineProperty(navigator, 'vibrate', { configurable: true, value: vibrate });
+    const originalElementFromPoint = document.elementFromPoint;
+
+    const subSessions = [
+      makeSubSession({ id: 'sub-a', sessionName: 'deck_sub_sub-a', label: 'a' }),
+      makeSubSession({ id: 'sub-b', sessionName: 'deck_sub_sub-b', label: 'b' }),
+      makeSubSession({ id: 'sub-c', sessionName: 'deck_sub_sub-c', label: 'c' }),
+    ];
+
+    const view = render(
+      <SubSessionBar
+        subSessions={subSessions}
+        openIds={new Set()}
+        collapsed={true}
+        desktopLayoutCapable={false}
+        serverId="srv-1"
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onNew={vi.fn()}
+        ws={null}
+        connected={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    const first = view.container.querySelector('[data-sub-id="sub-a"]') as HTMLElement;
+    const second = view.container.querySelector('[data-sub-id="sub-b"]') as HTMLElement;
+    const third = view.container.querySelector('[data-sub-id="sub-c"]') as HTMLElement;
+    let currentOver: Element | null = second;
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: vi.fn(() => currentOver),
+    });
+
+    try {
+      // Short tap: no haptic
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(100); });
+      fireEvent.touchEnd(first);
+      act(() => { vi.advanceTimersByTime(400); });
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Move-cancel (>15px before 400ms): no haptic
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      fireEvent.touchMove(first, { touches: [{ clientX: 35, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(450); });
+      fireEvent.touchEnd(first);
+      expect(vibrate).not.toHaveBeenCalled();
+
+      // Long-press activation -> medium (20ms), swap onto sub-b -> light (10ms) once even with jitter over sub-b, then sub-c -> light (10ms), drop commit -> success (18ms)
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      expect(vibrate.mock.calls).toEqual([[20]]);
+
+      currentOver = second;
+      fireEvent.touchMove(first, { touches: [{ clientX: 20, clientY: 10 }] });
+      fireEvent.touchMove(first, { touches: [{ clientX: 22, clientY: 10 }] });
+      expect(vibrate.mock.calls).toEqual([[20], [10]]);
+
+      currentOver = third;
+      fireEvent.touchMove(first, { touches: [{ clientX: 40, clientY: 10 }] });
+      expect(vibrate.mock.calls).toEqual([[20], [10], [10]]);
+
+      fireEvent.touchEnd(first);
+      expect(vibrate.mock.calls).toEqual([[20], [10], [10], [18]]);
+
+      // Dragging >8px without swapping (order unchanged) does NOT emit success on drop
+      vibrate.mockClear();
+      currentOver = first;
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      fireEvent.touchMove(first, { touches: [{ clientX: 25, clientY: 10 }] });
+      fireEvent.touchEnd(first);
+      expect(vibrate.mock.calls).toEqual([[20]]);
+
+      // Swapping and then swapping back to original order does NOT emit success on drop
+      vibrate.mockClear();
+      const draggedCard = view.container.querySelector('[data-sub-id="sub-b"]') as HTMLElement;
+      const targetCard = view.container.querySelector('[data-sub-id="sub-c"]') as HTMLElement;
+      currentOver = targetCard;
+      fireEvent.touchStart(draggedCard, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      fireEvent.touchMove(draggedCard, { touches: [{ clientX: 25, clientY: 10 }] }); // swaps sub-b (idx 0) with sub-c (idx 1) -> [sub-c, sub-b, sub-a]
+      currentOver = draggedCard;
+      fireEvent.touchMove(draggedCard, { touches: [{ clientX: 15, clientY: 10 }] }); // resets lastSwapOverId
+      currentOver = targetCard;
+      fireEvent.touchMove(draggedCard, { touches: [{ clientX: 20, clientY: 10 }] }); // swaps back -> [sub-b, sub-c, sub-a]
+      fireEvent.touchEnd(draggedCard);
+      expect(vibrate.mock.calls).toEqual([[20], [10], [10]]);
+
+      // touchCancel after swap does NOT emit success
+      vibrate.mockClear();
+      currentOver = second;
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      fireEvent.touchMove(first, { touches: [{ clientX: 25, clientY: 10 }] });
+      fireEvent.touchCancel(first);
+      expect(vibrate.mock.calls).toEqual([[20], [10]]);
+
+      // Safe no-op when navigator.vibrate is unavailable
+      Object.defineProperty(navigator, 'vibrate', { configurable: true, value: undefined });
+      fireEvent.touchStart(first, { touches: [{ clientX: 10, clientY: 10 }] });
+      act(() => { vi.advanceTimersByTime(401); });
+      fireEvent.touchMove(first, { touches: [{ clientX: 20, clientY: 10 }] });
+      fireEvent.touchEnd(first);
+    } finally {
+      Object.defineProperty(document, 'elementFromPoint', {
+        configurable: true,
+        value: originalElementFromPoint,
+      });
+      if (originalVibrateDesc) Object.defineProperty(navigator, 'vibrate', originalVibrateDesc);
+      else delete (navigator as unknown as Record<string, unknown>).vibrate;
+    }
+  });
+
   it('fails safe when jsdom does not provide elementFromPoint during touch drag', async () => {
     vi.useFakeTimers();
     const onOpen = vi.fn();
@@ -3030,5 +3151,114 @@ describe('SubSessionBar', () => {
     expect(view.container.querySelectorAll('[data-testid^="subsession-preview-"]')).toHaveLength(8);
     expect(view.container.querySelectorAll('.subcard-preview-placeholder')).toHaveLength(2);
     view.unmount();
+  });
+
+  it('positions the shared badge straddling the top-right corner outside card bounds across horizontal bar and vertical rail', () => {
+    const sharedOutSub = makeSubSession({ id: 'shared-out-1', sessionName: 'deck_sub_shared_out', label: 'out' });
+    const sharedAccessSub = makeSubSession({ id: 'shared-acc-2', sessionName: 'deck_sub_shared_acc', label: 'in' });
+    const sharedStates = new Map([
+      [sharedOutSub.id, { outgoing: true, effectiveRole: 'participant', status: 'active' } as any],
+      [sharedAccessSub.id, { outgoing: false, effectiveRole: 'viewer', status: 'active' } as any],
+    ]);
+    const p2pSet = new Set([sharedOutSub.sessionName, sharedAccessSub.sessionName]);
+    const pinnedSet = new Set([sharedOutSub.id, sharedAccessSub.id]);
+
+    const cssPath = join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css');
+    const css = readFileSync(cssPath, 'utf8');
+    const cardCssRules = [
+      css.match(/\.share-state-indicator\s*\{[^}]*\}/)?.[0],
+      css.match(/\.share-state-indicator-icon-only\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-seq\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-team\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-pin\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0],
+      css.match(/\.subsession-card-rail\s*\{[^}]*\}/)?.[0],
+    ].filter(Boolean).join('\n');
+    const styleEl = document.createElement('style');
+    styleEl.textContent = cardCssRules;
+    document.head.appendChild(styleEl);
+
+    try {
+      const barView = render(
+        <SubSessionBar
+          subSessions={[sharedOutSub, sharedAccessSub]}
+          openIds={new Set([sharedOutSub.id])}
+          focusedSubId={sharedOutSub.id}
+          collapsed
+          desktopLayoutCapable={false}
+          onOpen={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          p2pSessionLabels={p2pSet}
+          pinnedSubSessionIds={pinnedSet}
+          sharedSubSessionStates={sharedStates}
+        />,
+      );
+
+      for (const sub of [sharedOutSub, sharedAccessSub]) {
+        const card = barView.container.querySelector(`.subsession-card[data-sub-id="${sub.id}"]`) as HTMLButtonElement;
+        const shareBadge = card.querySelector(':scope > .share-state-indicator') as HTMLElement;
+        expect(shareBadge).toBeTruthy();
+        expect(shareBadge.classList.contains('share-state-indicator-icon-only')).toBe(true);
+        const shareStyle = window.getComputedStyle(shareBadge);
+        expect(shareStyle.position).toBe('absolute');
+        expect(shareStyle.top).toBe('-7px');
+        expect(shareStyle.right).toBe('-6px');
+        expect(shareStyle.zIndex).toBe('4');
+        expect(shareStyle.marginLeft).toBe('0px');
+        expect(shareStyle.width).toBe('14px');
+        expect(shareStyle.height).toBe('14px');
+        expect(card.querySelector(':scope > .subsession-card-pin')).toBeTruthy();
+        expect(card.querySelector(':scope > .subsession-card-seq')).toBeTruthy();
+        expect(card.querySelector(':scope > .subsession-card-team')).toBeTruthy();
+        expect(window.getComputedStyle(card).minHeight).toBe('54px');
+      }
+      expect(barView.container.querySelector('[data-sub-id="shared-out-1"] > .share-state-indicator-shared-out')).toBeTruthy();
+      barView.unmount();
+
+      const railHost = document.createElement('aside');
+      document.body.append(railHost);
+      try {
+        const railView = render(
+          <SubSessionBar
+            subSessions={[sharedOutSub, sharedAccessSub]}
+            openIds={new Set([sharedOutSub.id])}
+            collapsed
+            desktopLayoutCapable
+            desktopLayout={SUBSESSION_DESKTOP_LAYOUT.VERTICAL}
+            verticalRailHost={railHost}
+            onOpen={vi.fn()}
+            onClose={vi.fn()}
+            onRestart={vi.fn()}
+            ws={null}
+            connected
+            onDiff={vi.fn()}
+            onHistory={vi.fn()}
+            p2pSessionLabels={p2pSet}
+            pinnedSubSessionIds={pinnedSet}
+            sharedSubSessionStates={sharedStates}
+          />,
+        );
+        const railCard = railHost.querySelector(`.subsession-card-rail[data-sub-id="${sharedOutSub.id}"]`) as HTMLButtonElement;
+        const railShare = railCard.querySelector(':scope > .share-state-indicator') as HTMLElement;
+        expect(railShare).toBeTruthy();
+        const railShareStyle = window.getComputedStyle(railShare);
+        expect(railShareStyle.position).toBe('absolute');
+        expect(railShareStyle.top).toBe('-7px');
+        expect(railShareStyle.right).toBe('-6px');
+        expect(railShareStyle.zIndex).toBe('4');
+        expect(window.getComputedStyle(railCard).minHeight).toBe('48px');
+        railView.unmount();
+      } finally {
+        railHost.remove();
+      }
+    } finally {
+      styleEl.remove();
+    }
   });
 });

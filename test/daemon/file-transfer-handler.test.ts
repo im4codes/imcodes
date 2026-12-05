@@ -1,6 +1,6 @@
 import { FILE_RELAY_MODE, R2_RELAY_MSG } from '../../shared/r2-relay.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -561,11 +561,16 @@ describe('file-transfer local handle hardening', () => {
       expect(done.sent.some((m) => (m as { type?: string }).type === 'file.upload_done')).toBe(false);
     });
 
-    it('keeps the original three-attempt policy for HTTP failures (no pre-connect retry)', async () => {
+    it('retries transient HTTP 503 across the expanded 5-attempt budget without multiplying pre-connect waits, and fails fast on 404', async () => {
       const fetchMock = vi.fn().mockImplementation(async () => new Response('', { status: 503 }));
       const done = await runUploadFetch(fetchMock, 'relay-503');
-      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock).toHaveBeenCalledTimes(5);
       expect(done.sent.filter((m) => (m as { type?: string }).type === 'file.upload_error')).toHaveLength(1);
+
+      const notFoundMock = vi.fn().mockImplementation(async () => new Response('', { status: 404 }));
+      const done404 = await runUploadFetch(notFoundMock, 'relay-404');
+      expect(notFoundMock).toHaveBeenCalledTimes(1);
+      expect(done404.sent.filter((m) => (m as { type?: string }).type === 'file.upload_error')).toHaveLength(1);
     });
   });
 
@@ -717,6 +722,63 @@ describe('file-transfer local handle hardening', () => {
         size: 5,
         downloadable: true,
       }),
+    }));
+  });
+
+  it('refreshes the relay upload claim on bytes below the next reported percentage', async () => {
+    const transfer = await loadFileTransferHandler(fakeHome);
+    const done = createServerLinkMock();
+    const clientUploadId = 'relay-claim-progress';
+    const size = 1024;
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream)));
+    const upload = transfer.handleFileUploadFetch({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      relayMode: FILE_RELAY_MODE.R2,
+      uploadId: 'relay-claim-1',
+      clientUploadId,
+      filename: 'claim-progress.bin',
+      size,
+      downloadUrl: 'https://relay.example/upload-staged/claim-progress',
+    }, done.serverLink as never);
+
+    let retry: Promise<void> | undefined;
+    const joined = createServerLinkMock();
+    try {
+      await vi.waitFor(() => expect(done.sent).toContainEqual(expect.objectContaining({
+        type: FILE_TRANSFER_MSG.UPLOAD_PROGRESS, loaded: 0,
+      })));
+      const claimedAt = transfer.clientUploadClaimLastProgressAt(clientUploadId);
+      expect(claimedAt).not.toBeNull();
+      const nextTick = claimedAt! + 1_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(nextTick);
+      try {
+        source.enqueue(new Uint8Array([7]));
+        const filePath = path.join(fakeHome, '.imcodes', 'uploads', 'claim-progress.bin');
+        await vi.waitFor(async () => expect((await stat(filePath)).size).toBe(1));
+        expect(transfer.clientUploadClaimLastProgressAt(clientUploadId)).toBe(nextTick);
+        expect(done.sent).toHaveLength(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+      retry = transfer.handleFileUploadFetch({
+        type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+        relayMode: FILE_RELAY_MODE.R2,
+        uploadId: 'relay-claim-2',
+        clientUploadId,
+        filename: 'claim-retry.bin',
+        size,
+        downloadUrl: 'https://relay.example/upload-staged/claim-retry',
+      }, joined.serverLink as never);
+    } finally {
+      source.enqueue(new Uint8Array(size - 1));
+      source.close();
+      await Promise.all([upload, retry]);
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(joined.sent).toContainEqual(expect.objectContaining({
+      type: FILE_TRANSFER_MSG.UPLOAD_DONE, uploadId: 'relay-claim-2',
     }));
   });
 
@@ -1312,5 +1374,596 @@ describe('file-transfer local handle hardening', () => {
     await restarted.initFileTransfer();
     expect((restarted.lookupAttachment(inlineFilePath) as { sessionName?: string })?.sessionName).toBe('deck_session_a');
     expect((restarted.lookupAttachment(directPath) as { sessionName?: string })?.sessionName).toBe('deck_session_c');
+  });
+
+  it('tracks staged temp-file leases per connection, cleans up immediately on connection drop and lease expiry, and preserves consumed commits', async () => {
+    const transfer = await loadFileTransferHandler(fakeHome);
+    const { handleWebCommand } = await import('../../src/daemon/command-handler.js');
+    const workDir = path.join(fakeHome, 'wopi-work');
+    await mkdir(workDir, { recursive: true });
+    const targetDoc = path.join(workDir, 'doc.docx');
+    await writeFile(targetDoc, 'original-target-content', 'utf-8');
+
+    // 1. Staged file uploaded on connection link1 with stagingLeaseMs is unlinked immediately when link1 closes/drops,
+    //    leaving target doc.docx untouched.
+    const link1 = createServerLinkMock();
+    const dropStageName = '.oo-stage-drop-doc.docx';
+    const dropStagePath = path.join(workDir, dropStageName);
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'up-stage-drop',
+      filename: `up-stage-drop-${dropStageName}`,
+      originalName: dropStageName,
+      sanitizedName: dropStageName,
+      mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: Buffer.byteLength('staged-drop-bytes'),
+      content: Buffer.from('staged-drop-bytes').toString('base64'),
+      destinationDirectory: workDir,
+      stagingLeaseMs: 5000,
+    }, link1.serverLink);
+    expect(link1.sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.UPLOAD_DONE, uploadId: 'up-stage-drop' });
+    expect(await readFile(dropStagePath, 'utf-8')).toBe('staged-drop-bytes');
+
+    // Dropping a different connection link does not remove link1's staged file.
+    const otherLink = createServerLinkMock();
+    await transfer.cleanupStagedTempFilesForLink(otherLink.serverLink);
+    expect(await readFile(dropStagePath, 'utf-8')).toBe('staged-drop-bytes');
+
+    // Dropping link1 removes exact .oo-stage-* file while preserving target doc.docx.
+    await transfer.cleanupStagedTempFilesForLink(link1.serverLink);
+    await expect(stat(dropStagePath)).rejects.toThrow(/ENOENT/);
+    expect(await readFile(targetDoc, 'utf-8')).toBe('original-target-content');
+
+    // 2. Bounded stagingLeaseMs expires and removes an unconsumed .oo-stage-* file even if the connection stays open.
+    const ttlStageName = '.oo-stage-ttl-doc.docx';
+    const ttlStagePath = path.join(workDir, ttlStageName);
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'up-stage-ttl',
+      filename: `up-stage-ttl-${ttlStageName}`,
+      originalName: ttlStageName,
+      sanitizedName: ttlStageName,
+      mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: Buffer.byteLength('staged-ttl-bytes'),
+      content: Buffer.from('staged-ttl-bytes').toString('base64'),
+      destinationDirectory: workDir,
+      stagingLeaseMs: 40,
+    }, link1.serverLink);
+    expect(await readFile(ttlStagePath, 'utf-8')).toBe('staged-ttl-bytes');
+    await new Promise((r) => setTimeout(r, 150));
+    await expect(stat(ttlStagePath)).rejects.toThrow(/ENOENT/);
+    expect(await readFile(targetDoc, 'utf-8')).toBe('original-target-content');
+
+    // 3. Normal commit (fs.rename) consumes the lease so disconnect/timer cleanup NEVER touches committed doc.docx.
+    const targetStat = await stat(targetDoc);
+    const commitStageName = '.oo-stage-commit-doc.docx';
+    const commitStagePath = path.join(workDir, commitStageName);
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'up-stage-commit',
+      filename: `up-stage-commit-${commitStageName}`,
+      originalName: commitStageName,
+      sanitizedName: commitStageName,
+      mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: Buffer.byteLength('committed-new-bytes'),
+      content: Buffer.from('committed-new-bytes').toString('base64'),
+      destinationDirectory: workDir,
+      stagingLeaseMs: 80,
+    }, link1.serverLink);
+
+    handleWebCommand({
+      type: 'fs.rename',
+      path: commitStagePath,
+      newPath: targetDoc,
+      overwrite: true,
+      requireExisting: true,
+      expectedMtime: targetStat.mtimeMs,
+      expectedSize: targetStat.size,
+      expectedDev: targetStat.dev,
+      expectedIno: targetStat.ino,
+      requestId: 'req-commit-consume',
+    }, link1.serverLink as never);
+    for (let i = 0; i < 100 && !link1.sent.some((m: any) => m.requestId === 'req-commit-consume'); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(link1.sent.find((m: any) => m.requestId === 'req-commit-consume')).toMatchObject({ status: 'ok' });
+    await expect(stat(commitStagePath)).rejects.toThrow(/ENOENT/);
+
+    await transfer.cleanupStagedTempFilesForLink(link1.serverLink);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(await readFile(targetDoc, 'utf-8')).toBe('committed-new-bytes');
+
+    transfer.__resetStagedTempFileLeasesForTests();
+  });
+
+  it('relocates staged temp-file leases across ancestor directory renames and cleans moved staging files on disconnect, TTL, or concurrent rename lock', async () => {
+    const transfer = await loadFileTransferHandler(fakeHome);
+    const { handleWebCommand } = await import('../../src/daemon/command-handler.js');
+    const { withFsPathsMutationLock } = await import('../../src/daemon/fs-mutation-lock.js');
+
+    const rootWork = path.join(fakeHome, 'moved-stage-work');
+    const dirA = path.join(rootWork, 'folder-a');
+    const dirB = path.join(rootWork, 'folder-b');
+    const dirC = path.join(rootWork, 'folder-c');
+    const dirD = path.join(rootWork, 'folder-d');
+    const dirE = path.join(rootWork, 'folder-e');
+    const dirF = path.join(rootWork, 'folder-f');
+    await mkdir(dirA, { recursive: true });
+    await writeFile(path.join(dirA, 'doc.docx'), 'original-doc-bytes', 'utf-8');
+
+    const waitCmd = async (linkMock: ReturnType<typeof createServerLinkMock>, reqId: string) => {
+      for (let i = 0; i < 100 && !linkMock.sent.some((m: any) => m.requestId === reqId); i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return linkMock.sent.find((m: any) => m.requestId === reqId) as Record<string, unknown> | undefined;
+    };
+
+    // 1. Real upload ACK -> move parent directory twice (dirA -> dirB -> dirC) -> connection drop cleans moved .oo-stage-* in dirC
+    const link1 = createServerLinkMock();
+    const stageDropName = '.oo-stage-move1-doc.docx';
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'up-move-drop',
+      filename: `up-move-drop-${stageDropName}`,
+      originalName: stageDropName,
+      sanitizedName: stageDropName,
+      mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: Buffer.byteLength('staged-after-move'),
+      content: Buffer.from('staged-after-move').toString('base64'),
+      destinationDirectory: dirA,
+      stagingLeaseMs: 5000,
+    }, link1.serverLink);
+    expect(link1.sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.UPLOAD_DONE, uploadId: 'up-move-drop' });
+
+    handleWebCommand({ type: 'fs.rename', path: dirA, newPath: dirB, requestId: 'mv-a-b' }, link1.serverLink as never);
+    expect(await waitCmd(link1, 'mv-a-b')).toMatchObject({ status: 'ok' });
+    handleWebCommand({ type: 'fs.rename', path: dirB, newPath: dirC, requestId: 'mv-b-c' }, link1.serverLink as never);
+    expect(await waitCmd(link1, 'mv-b-c')).toMatchObject({ status: 'ok' });
+    expect(await readdir(dirC)).toContain(stageDropName);
+
+    await transfer.cleanupStagedTempFilesForLink(link1.serverLink);
+    expect((await readdir(dirC)).sort()).toEqual(['doc.docx']);
+    expect(await readFile(path.join(dirC, 'doc.docx'), 'utf-8')).toBe('original-doc-bytes');
+
+    // 2. Real upload ACK -> move parent directory (dirC -> dirD) -> original TTL expires and unlinks moved .oo-stage-* in dirD
+    const stageTtlName = '.oo-stage-move2-doc.docx';
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'up-move-ttl',
+      filename: `up-move-ttl-${stageTtlName}`,
+      originalName: stageTtlName,
+      sanitizedName: stageTtlName,
+      mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: Buffer.byteLength('staged-ttl-move'),
+      content: Buffer.from('staged-ttl-move').toString('base64'),
+      destinationDirectory: dirC,
+      stagingLeaseMs: 80,
+    }, link1.serverLink);
+    handleWebCommand({ type: 'fs.rename', path: dirC, newPath: dirD, requestId: 'mv-c-d' }, link1.serverLink as never);
+    expect(await waitCmd(link1, 'mv-c-d')).toMatchObject({ status: 'ok' });
+    expect(await readdir(dirD)).toContain(stageTtlName);
+
+    for (let i = 0; i < 40; i += 1) {
+      const entries = await readdir(dirD);
+      if (!entries.includes(stageTtlName)) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect((await readdir(dirD)).sort()).toEqual(['doc.docx']);
+    expect(await readFile(path.join(dirD, 'doc.docx'), 'utf-8')).toBe('original-doc-bytes');
+
+    // 3. Concurrent race: disconnect cleanup fires while directory rename holds the lock on dirD -> dirE;
+    //    cleanup coordinates on the lock, re-locks the relocated path in dirE, and unlinks it cleanly.
+    const stageRaceName = '.oo-stage-race-doc.docx';
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'up-move-race',
+      filename: `up-move-race-${stageRaceName}`,
+      originalName: stageRaceName,
+      sanitizedName: stageRaceName,
+      mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: Buffer.byteLength('staged-race-bytes'),
+      content: Buffer.from('staged-race-bytes').toString('base64'),
+      destinationDirectory: dirD,
+      stagingLeaseMs: 5000,
+    }, link1.serverLink);
+
+    let lockEntered!: () => void;
+    const lockHeld = new Promise<void>((r) => { lockEntered = r; });
+    let releaseLock!: () => void;
+    const allowFinish = new Promise<void>((r) => { releaseLock = r; });
+
+    const dirRenameWork = withFsPathsMutationLock([dirD, dirE], async () => {
+      lockEntered();
+      await allowFinish;
+      await rename(dirD, dirE);
+      transfer.relocateStagedTempFileLeasesUnderDirectory([{ oldPrefix: dirD, newPrefix: dirE }]);
+    });
+    await lockHeld;
+    const cleanupPromise = transfer.cleanupStagedTempFilesForLink(link1.serverLink);
+    await new Promise((r) => setTimeout(r, 25));
+    releaseLock();
+    await Promise.all([dirRenameWork, cleanupPromise]);
+    expect((await readdir(dirE)).sort()).toEqual(['doc.docx']);
+    expect(await readFile(path.join(dirE, 'doc.docx'), 'utf-8')).toBe('original-doc-bytes');
+
+    // 4. Relocated staged file still commits normally and consumes the relocated lease so later cleanup keeps committed doc.docx.
+    const stageCommitName = '.oo-stage-commit-moved-doc.docx';
+    await transfer.handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'up-move-commit',
+      filename: `up-move-commit-${stageCommitName}`,
+      originalName: stageCommitName,
+      sanitizedName: stageCommitName,
+      mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: Buffer.byteLength('committed-after-move'),
+      content: Buffer.from('committed-after-move').toString('base64'),
+      destinationDirectory: dirE,
+      stagingLeaseMs: 5000,
+    }, link1.serverLink);
+    handleWebCommand({ type: 'fs.rename', path: dirE, newPath: dirF, requestId: 'mv-e-f' }, link1.serverLink as never);
+    expect(await waitCmd(link1, 'mv-e-f')).toMatchObject({ status: 'ok' });
+
+    const docF = path.join(dirF, 'doc.docx');
+    const docFStat = await stat(docF);
+    handleWebCommand({
+      type: 'fs.rename',
+      path: path.join(dirF, stageCommitName),
+      newPath: docF,
+      overwrite: true,
+      requireExisting: true,
+      expectedMtime: docFStat.mtimeMs,
+      expectedSize: docFStat.size,
+      expectedDev: docFStat.dev,
+      expectedIno: docFStat.ino,
+      requestId: 'commit-in-f',
+    }, link1.serverLink as never);
+    expect(await waitCmd(link1, 'commit-in-f')).toMatchObject({ status: 'ok' });
+
+    await transfer.cleanupStagedTempFilesForLink(link1.serverLink);
+    expect((await readdir(dirF)).sort()).toEqual(['doc.docx']);
+    expect(await readFile(docF, 'utf-8')).toBe('committed-after-move');
+
+    transfer.__resetStagedTempFileLeasesForTests();
+  });
+
+  it('blocks ancestor directory rename queued after staging file creation until lease registration completes, then cleans moved stage on disconnect and TTL', async () => {
+    const actualFsp = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    let pauseStagePostStat: {
+      stageBasename: string;
+      reached: () => void;
+      gate: Promise<void>;
+    } | null = null;
+
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('USERPROFILE', fakeHome);
+    vi.stubEnv('IMCODES_HOME', path.join(fakeHome, '.imcodes'));
+    vi.resetModules();
+    vi.doMock('node:os', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('node:os')>();
+      return { ...actual, homedir: () => fakeHome };
+    });
+    vi.doMock('../../src/util/logger.js', () => ({
+      default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    }));
+    vi.doMock('node:fs/promises', () => ({
+      ...actualFsp,
+      lstat: vi.fn(async (target: Parameters<typeof actualFsp.lstat>[0], ...rest: unknown[]) => {
+        const res = await (actualFsp.lstat as (...args: unknown[]) => ReturnType<typeof actualFsp.lstat>)(target, ...rest);
+        if (pauseStagePostStat && path.basename(String(target)) === pauseStagePostStat.stageBasename) {
+          const active = pauseStagePostStat;
+          pauseStagePostStat = null;
+          active.reached();
+          await active.gate;
+        }
+        return res;
+      }),
+    }));
+
+    try {
+      const transfer = await import('../../src/daemon/file-transfer-handler.js');
+      const { handleWebCommand } = await import('../../src/daemon/command-handler.js');
+      const rootWork = path.join(fakeHome, 'publish-lock-work');
+      const dir1 = path.join(rootWork, 'dir-1');
+      const dir2 = path.join(rootWork, 'dir-2');
+      const dir3 = path.join(rootWork, 'dir-3');
+      await mkdir(dir1, { recursive: true });
+      await writeFile(path.join(dir1, 'doc.docx'), 'original-publish-bytes', 'utf-8');
+
+      // 1. Pause right after staged file lands on disk & lstat succeeds (BEFORE realpath + lease registration),
+      //    then issue parent dir rename dir1 -> dir2 and verify rename waits until ACK + lease registration complete.
+      const link1 = createServerLinkMock();
+      const stageDisconnect = '.oo-stage-publish-drop-doc.docx';
+      let onReached!: () => void;
+      const reachedPromise = new Promise<void>((r) => { onReached = r; });
+      let releaseLstat!: () => void;
+      const lstatGate = new Promise<void>((r) => { releaseLstat = r; });
+      pauseStagePostStat = { stageBasename: stageDisconnect, reached: onReached, gate: lstatGate };
+
+      const uploadPromise = transfer.handleFileUpload({
+        type: FILE_TRANSFER_MSG.UPLOAD,
+        uploadId: 'up-publish-drop',
+        filename: `up-publish-drop-${stageDisconnect}`,
+        originalName: stageDisconnect,
+        sanitizedName: stageDisconnect,
+        mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: Buffer.byteLength('staged-publish-drop'),
+        content: Buffer.from('staged-publish-drop').toString('base64'),
+        destinationDirectory: dir1,
+        stagingLeaseMs: 5000,
+      }, link1.serverLink);
+      await reachedPromise;
+
+      handleWebCommand({
+        type: 'fs.rename',
+        path: dir1,
+        newPath: dir2,
+        requestId: 'mv-during-publish-1',
+      }, link1.serverLink as never);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Directory rename MUST NOT run before finalizeUploadedFile finishes registration and releases lock
+      expect((await readdir(rootWork)).sort()).toEqual(['dir-1']);
+      expect(link1.sent.some((m: any) => m.requestId === 'mv-during-publish-1')).toBe(false);
+      expect(link1.sent.some((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_DONE)).toBe(false);
+
+      releaseLstat();
+      await uploadPromise;
+      for (let i = 0; i < 100 && !link1.sent.some((m: any) => m.requestId === 'mv-during-publish-1'); i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(link1.sent.filter((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_DONE && m.uploadId === 'up-publish-drop')).toHaveLength(1);
+      expect(link1.sent.find((m: any) => m.requestId === 'mv-during-publish-1')).toMatchObject({ status: 'ok' });
+      expect((await readdir(dir2)).sort()).toEqual([stageDisconnect, 'doc.docx']);
+
+      await transfer.cleanupStagedTempFilesForLink(link1.serverLink);
+      expect((await readdir(dir2)).sort()).toEqual(['doc.docx']);
+      expect(await readFile(path.join(dir2, 'doc.docx'), 'utf-8')).toBe('original-publish-bytes');
+
+      // 2. Same publish-to-registration race followed by dir2 -> dir3 rename and TTL expiry
+      const stageTtl = '.oo-stage-publish-ttl-doc.docx';
+      let onTtlReached!: () => void;
+      const ttlReachedPromise = new Promise<void>((r) => { onTtlReached = r; });
+      let releaseTtlLstat!: () => void;
+      const ttlLstatGate = new Promise<void>((r) => { releaseTtlLstat = r; });
+      pauseStagePostStat = { stageBasename: stageTtl, reached: onTtlReached, gate: ttlLstatGate };
+
+      const uploadTtlPromise = transfer.handleFileUpload({
+        type: FILE_TRANSFER_MSG.UPLOAD,
+        uploadId: 'up-publish-ttl',
+        filename: `up-publish-ttl-${stageTtl}`,
+        originalName: stageTtl,
+        sanitizedName: stageTtl,
+        mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: Buffer.byteLength('staged-publish-ttl'),
+        content: Buffer.from('staged-publish-ttl').toString('base64'),
+        destinationDirectory: dir2,
+        stagingLeaseMs: 80,
+      }, link1.serverLink);
+      await ttlReachedPromise;
+
+      handleWebCommand({
+        type: 'fs.rename',
+        path: dir2,
+        newPath: dir3,
+        requestId: 'mv-during-publish-2',
+      }, link1.serverLink as never);
+      await new Promise((r) => setTimeout(r, 40));
+      expect((await readdir(rootWork)).sort()).toEqual(['dir-2']);
+
+      releaseTtlLstat();
+      await uploadTtlPromise;
+      for (let i = 0; i < 100 && !link1.sent.some((m: any) => m.requestId === 'mv-during-publish-2'); i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(link1.sent.find((m: any) => m.requestId === 'mv-during-publish-2')).toMatchObject({ status: 'ok' });
+
+      for (let i = 0; i < 40; i += 1) {
+        const entries = await readdir(dir3);
+        if (!entries.includes(stageTtl)) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect((await readdir(dir3)).sort()).toEqual(['doc.docx']);
+      expect(await readFile(path.join(dir3, 'doc.docx'), 'utf-8')).toBe('original-publish-bytes');
+      transfer.__resetStagedTempFileLeasesForTests();
+    } finally {
+      vi.doUnmock('node:fs/promises');
+    }
+  });
+
+  it('rolls back or leases the linked staged file when .part unlink throws EBUSY after link succeeds', async () => {
+    const actualFsp = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    let failPartOnce = false;
+    let failStageRollbackOnce = false;
+
+    vi.stubEnv('HOME', fakeHome);
+    vi.stubEnv('USERPROFILE', fakeHome);
+    vi.stubEnv('IMCODES_HOME', path.join(fakeHome, '.imcodes'));
+    vi.resetModules();
+    vi.doMock('node:os', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('node:os')>();
+      return { ...actual, homedir: () => fakeHome };
+    });
+    vi.doMock('../../src/util/logger.js', () => ({
+      default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    }));
+    vi.doMock('node:fs/promises', () => ({
+      ...actualFsp,
+      unlink: vi.fn(async (target: Parameters<typeof actualFsp.unlink>[0]) => {
+        const p = String(target);
+        if (failPartOnce && p.endsWith('.part')) {
+          failPartOnce = false;
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+        }
+        if (failStageRollbackOnce && path.basename(p).startsWith('.oo-stage-')) {
+          failStageRollbackOnce = false;
+          throw Object.assign(new Error('EBUSY: stage unlink locked'), { code: 'EBUSY' });
+        }
+        return await actualFsp.unlink(target);
+      }),
+    }));
+
+    try {
+      const transfer = await import('../../src/daemon/file-transfer-handler.js');
+      const workDir = path.join(fakeHome, 'part-unlink-ebusy');
+      await mkdir(workDir, { recursive: true });
+      await writeFile(path.join(workDir, 'doc.docx'), 'original-doc-bytes', 'utf-8');
+
+      // 1. link succeeds, first .part unlink throws EBUSY, retry .part unlink succeeds -> linked .oo-stage-* is rolled back cleanly
+      const link1 = createServerLinkMock();
+      const stageA = '.oo-stage-part-ebusy-rollback.docx';
+      failPartOnce = true;
+      await transfer.handleFileUpload({
+        type: FILE_TRANSFER_MSG.UPLOAD,
+        uploadId: 'up-part-ebusy-1',
+        filename: `up-part-ebusy-1-${stageA}`,
+        originalName: stageA,
+        sanitizedName: stageA,
+        mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: Buffer.byteLength('ebusy-rollback-bytes'),
+        content: Buffer.from('ebusy-rollback-bytes').toString('base64'),
+        destinationDirectory: workDir,
+        stagingLeaseMs: 5000,
+      }, link1.serverLink);
+
+      expect(link1.sent.some((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_DONE)).toBe(false);
+      expect(link1.sent.some((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_ERROR)).toBe(true);
+      expect((await readdir(workDir)).sort()).toEqual(['doc.docx']);
+      expect(await readFile(path.join(workDir, 'doc.docx'), 'utf-8')).toBe('original-doc-bytes');
+
+      // 2. link succeeds, first .part unlink throws EBUSY AND rollback unlink throws EBUSY once -> fallback lease is registered and cleans up on disconnect
+      const link2 = createServerLinkMock();
+      const stageB = '.oo-stage-part-ebusy-lease.docx';
+      failPartOnce = true;
+      failStageRollbackOnce = true;
+      await transfer.handleFileUpload({
+        type: FILE_TRANSFER_MSG.UPLOAD,
+        uploadId: 'up-part-ebusy-2',
+        filename: `up-part-ebusy-2-${stageB}`,
+        originalName: stageB,
+        sanitizedName: stageB,
+        mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: Buffer.byteLength('ebusy-lease-bytes'),
+        content: Buffer.from('ebusy-lease-bytes').toString('base64'),
+        destinationDirectory: workDir,
+        stagingLeaseMs: 5000,
+      }, link2.serverLink);
+
+      expect(link2.sent.some((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_DONE)).toBe(false);
+      expect((await readdir(workDir)).sort()).toEqual([stageB, 'doc.docx']);
+
+      await transfer.cleanupStagedTempFilesForLink(link2.serverLink);
+      expect((await readdir(workDir)).sort()).toEqual(['doc.docx']);
+      expect(await readFile(path.join(workDir, 'doc.docx'), 'utf-8')).toBe('original-doc-bytes');
+
+      transfer.__resetStagedTempFileLeasesForTests();
+    } finally {
+      vi.doUnmock('node:fs/promises');
+    }
+  });
+
+  it('reconciles flushed disk size on mid-stream relay drop and resumes exact Range bytes to produce byte-identical file', async () => {
+    const transfer = await import('../../src/daemon/file-transfer-handler.js');
+    await transfer.initFileTransfer();
+    const { serverLink, sent } = createServerLinkMock();
+
+    const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    const splitAt = 24;
+    let attempt = 0;
+    const seenRanges: Array<string | null> = [];
+
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      attempt += 1;
+      const reqHeaders = new Headers(init?.headers);
+      seenRanges.push(reqHeaders.get('range'));
+      if (attempt === 1) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(payload.subarray(0, splitAt));
+            setTimeout(() => controller.error(new Error('mid_stream_reset')), 10);
+          },
+        }), { status: 200, headers: { 'content-length': String(payload.length) } });
+      }
+      return new Response(payload.subarray(splitAt), {
+        status: 206,
+        headers: {
+          'content-length': String(payload.length - splitAt),
+          'content-range': `bytes ${splitAt}-${payload.length - 1}/${payload.length}`,
+        },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await transfer.handleFileUploadFetch({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      uploadId: 'up-range-reconcile',
+      clientUploadId: 'cid-range-reconcile',
+      filename: `${'9'.repeat(32)}.bin`,
+      originalName: 'reconcile.bin',
+      mime: 'application/octet-stream',
+      size: payload.length,
+      downloadUrl: 'https://r2.example/staged.bin',
+    }, serverLink);
+
+    expect(attempt).toBe(2);
+    expect(seenRanges).toEqual([null, `bytes=${splitAt}-`]);
+    const done = sent.find((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_DONE) as { attachment: { daemonPath: string; size: number } } | undefined;
+    expect(done?.attachment.size).toBe(payload.length);
+    const written = await readFile(done!.attachment.daemonPath);
+    expect(written.equals(payload)).toBe(true);
+  });
+
+  it('continues Range recovery past the old 900s URL window when server grants transfer-scaled X-Amz-Expires', async () => {
+    const transfer = await import('../../src/daemon/file-transfer-handler.js');
+    await transfer.initFileTransfer();
+    const { serverLink, sent } = createServerLinkMock();
+
+    const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    const splitAt = 20;
+    const issuedAtSec = 1_700_000_000;
+    let simulatedNowSec = issuedAtSec + 100;
+    let attempt = 0;
+
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      attempt += 1;
+      const url = new URL(input);
+      const expiresSec = Number(url.searchParams.get('X-Amz-Expires') ?? '0');
+      if (simulatedNowSec > issuedAtSec + expiresSec) {
+        return new Response('Request has expired', { status: 403 });
+      }
+      if (attempt === 1) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(payload.subarray(0, splitAt));
+            // Advance simulated clock past legacy 900s URL expiry before dropping mid-stream
+            simulatedNowSec = issuedAtSec + 950;
+            setTimeout(() => controller.error(new Error('long_transfer_drop')), 10);
+          },
+        }), { status: 200, headers: { 'content-length': String(payload.length) } });
+      }
+      expect(new Headers(init?.headers).get('range')).toBe(`bytes=${splitAt}-`);
+      return new Response(payload.subarray(splitAt), {
+        status: 206,
+        headers: {
+          'content-length': String(payload.length - splitAt),
+          'content-range': `bytes ${splitAt}-${payload.length - 1}/${payload.length}`,
+        },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await transfer.handleFileUploadFetch({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      uploadId: 'up-long-ttl-recover',
+      clientUploadId: 'cid-long-ttl-recover',
+      filename: `${'8'.repeat(32)}.bin`,
+      originalName: 'long.bin',
+      mime: 'application/octet-stream',
+      size: payload.length,
+      downloadUrl: 'https://r2.example/staged.bin?X-Amz-Expires=2224',
+    }, serverLink);
+
+    expect(attempt).toBe(2);
+    const done = sent.find((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_DONE) as { attachment: { daemonPath: string } } | undefined;
+    expect((await readFile(done!.attachment.daemonPath)).equals(payload)).toBe(true);
   });
 });

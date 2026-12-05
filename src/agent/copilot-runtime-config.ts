@@ -1,8 +1,130 @@
-import type { ModelInfo } from '@github/copilot-sdk';
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
+import { access, stat } from 'node:fs/promises';
+import path from 'node:path';
+import type { CopilotClientOptions, Model } from '@microsoft/copilot-sdk';
 import { normalizeSupportedEffortLevels, type TransportEffortLevel } from '../../shared/effort-levels.js';
 import logger from '../util/logger.js';
 
+export const COPILOT_CLI_PATH_ENV = 'COPILOT_CLI_PATH';
+
 const CACHE_TTL_MS = 60_000;
+
+function pathModuleFor(platform: NodeJS.Platform) {
+  return platform === 'win32' ? path.win32 : path.posix;
+}
+
+function selectExplicitCandidate(
+  configBinaryPath: unknown,
+  env: NodeJS.ProcessEnv,
+): { source: 'binaryPath' | 'env'; candidate: string } | null {
+  const fromConfig = typeof configBinaryPath === 'string' ? configBinaryPath.trim() : '';
+  if (fromConfig) return { source: 'binaryPath', candidate: fromConfig };
+  const fromEnv = typeof env[COPILOT_CLI_PATH_ENV] === 'string' ? env[COPILOT_CLI_PATH_ENV]!.trim() : '';
+  if (fromEnv) return { source: 'env', candidate: fromEnv };
+  return null;
+}
+
+function isValidCopilotCliFileSync(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    if (!existsSync(filePath) || !statSync(filePath).isFile()) return false;
+    if (platform === 'win32' || filePath.toLowerCase().endsWith('.js')) return true;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isValidCopilotCliFileAsync(filePath: string, platform: NodeJS.Platform): Promise<boolean> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) return false;
+    if (platform === 'win32' || filePath.toLowerCase().endsWith('.js')) return true;
+    await access(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve an explicit Copilot CLI override for spawned-stdio mode.
+ *
+ * Shared by `CopilotSdkProvider`, `copilot-runtime-config`, and `agent-availability`:
+ * only an explicit `binaryPath` or `COPILOT_CLI_PATH` that is an existing
+ * executable (or `.js` entrypoint) absolute path routes to `forSpawnedStdio`;
+ * otherwise returns `undefined` so v2 uses its bundled in-process FFI runtime
+ * without searching `PATH` (preventing legacy PATH `copilot` binaries from
+ * hijacking startup).
+ */
+export function resolveCopilotExplicitBinaryPathSync(options: {
+  binaryPath?: unknown;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  isValidFile?: (filePath: string) => boolean;
+} = {}): string | undefined {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const picked = selectExplicitCandidate(options.binaryPath, env);
+  if (!picked) return undefined;
+  const p = pathModuleFor(platform);
+  const check = options.isValidFile ?? ((filePath: string) => isValidCopilotCliFileSync(filePath, platform));
+  if (p.isAbsolute(picked.candidate) && check(picked.candidate)) {
+    return picked.candidate;
+  }
+  logger.warn(
+    { source: picked.source, candidate: picked.candidate },
+    'Ignoring Copilot CLI override (not an existing executable absolute file path) — falling back to bundled runtime',
+  );
+  return undefined;
+}
+
+/** Async counterpart to {@link resolveCopilotExplicitBinaryPathSync} for availability probes. */
+export async function resolveCopilotExplicitBinaryPath(options: {
+  binaryPath?: unknown;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  isValidFile?: (filePath: string) => Promise<boolean>;
+} = {}): Promise<string | undefined> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const picked = selectExplicitCandidate(options.binaryPath, env);
+  if (!picked) return undefined;
+  const p = pathModuleFor(platform);
+  const check = options.isValidFile ?? ((filePath: string) => isValidCopilotCliFileAsync(filePath, platform));
+  if (p.isAbsolute(picked.candidate) && (await check(picked.candidate))) {
+    return picked.candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Matches `@microsoft/copilot-sdk/dist/runtimeArtifacts.js#getRuntimePlatform`
+ * (`linux-<arch>` vs `linuxmusl-<arch>` on Linux, `<darwin|win32>-<arch>` otherwise; x64/arm64 only).
+ */
+export function resolveCopilotRuntimePlatform(
+  platform: NodeJS.Platform,
+  arch: string,
+  musl = false,
+): string | null {
+  if (arch !== 'x64' && arch !== 'arm64') return null;
+  if (platform === 'linux') return `${musl ? 'linuxmusl' : 'linux'}-${arch}`;
+  if (platform === 'darwin' || platform === 'win32') return `${platform}-${arch}`;
+  return null;
+}
+
+export function buildCopilotClientOptions(
+  sdk: { RuntimeConnection?: { forSpawnedStdio?: (opts: { path?: string }) => unknown } },
+  explicitBinaryPath?: string,
+): CopilotClientOptions {
+  if (!explicitBinaryPath) return { mode: 'coding-agent' };
+  return {
+    mode: 'coding-agent',
+    runtime: (sdk.RuntimeConnection?.forSpawnedStdio
+      ? sdk.RuntimeConnection.forSpawnedStdio({ path: explicitBinaryPath })
+      : { kind: 'spawned-stdio', path: explicitBinaryPath }) as CopilotClientOptions['runtime'],
+  };
+}
 
 export interface CopilotModelInfo {
   id: string;
@@ -25,6 +147,8 @@ export interface CopilotRuntimeConfig {
   models: CopilotModelInfo[];
   /** True when `getAuthStatus()` reported authenticated. */
   isAuthenticated: boolean;
+  /** True only when returning an unprobed cold fallback instead of a real auth probe result. */
+  isColdFallback?: boolean;
   /** Resolved Copilot CLI version string, if the probe succeeded. */
   cliVersion?: string;
   /** Probe error message when the SDK couldn't start — surfaced for diagnostics. */
@@ -37,24 +161,23 @@ let cached: { expiresAt: number; value: CopilotRuntimeConfig } | null = null;
  *  Keep in sync with the official Copilot CLI docs — these are only used when
  *  we truly can't reach the SDK, so offline devs still have a working list. */
 const FALLBACK_COPILOT_MODEL_IDS = [
-  'gpt-5',
-  'gpt-5-mini',
-  'claude-sonnet-4.5',
-  'claude-opus-4.5',
+  'gpt-5.4',
+  'gpt-5.4-mini',
+  'claude-sonnet-4.6',
+  'claude-opus-4.6',
 ];
 
 // ── Singleton CopilotClient ──────────────────────────────────────────────────
 //
-// The `@github/copilot-sdk` CopilotClient owns a `copilot --headless` node
-// subprocess (~160MB RSS). Earlier revisions called `new CopilotClient() →
-// start() → stop()` on every probe, but `stop()` does not reliably reap the
-// headless child — the daemon observed 13+ leaked copilot procs in 2 minutes,
-// burning ~2GB. So we maintain ONE client for the daemon's lifetime and
-// simply re-invoke `getStatus`/`listModels`/`getAuthStatus` against it.
+// The `@microsoft/copilot-sdk` CopilotClient hosts the native Copilot runtime
+// (in-process via FFI by default in v2, or a headless subprocess). Earlier
+// revisions called `new CopilotClient() → start() → stop()` on every probe,
+// leaking runtimes across repeated probes. So we maintain ONE client for the
+// daemon's lifetime and re-invoke `getStatus`/`listModels`/`getAuthStatus` against it.
 //
 // `clientPromise` also doubles as a concurrent-call dedupe: multiple probes
 // racing through the cache-miss branch await the same init, instead of each
-// spawning its own subprocess.
+// starting its own runtime.
 
 let clientPromise: Promise<unknown> | null = null;
 let inFlightProbe: Promise<CopilotRuntimeConfig> | null = null;
@@ -82,14 +205,16 @@ function fallbackRuntimeConfig(): CopilotRuntimeConfig {
     availableModels: [...FALLBACK_COPILOT_MODEL_IDS],
     models: FALLBACK_COPILOT_MODEL_IDS.map((id) => ({ id })),
     isAuthenticated: false,
+    isColdFallback: true,
   };
 }
 
 async function getCopilotClient(): Promise<unknown> {
   if (clientPromise) return clientPromise;
   clientPromise = (async () => {
-    const sdk = await import('@github/copilot-sdk');
-    const client = new sdk.CopilotClient();
+    const sdk = await import('@microsoft/copilot-sdk');
+    const explicitBinary = await resolveCopilotExplicitBinaryPath();
+    const client = new sdk.CopilotClient(buildCopilotClientOptions(sdk, explicitBinary));
     await client.start();
     return client;
   })().catch((err) => {
@@ -120,7 +245,7 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
     }
     const models: CopilotModelInfo[] = [];
     try {
-      const raw = await client.listModels() as ModelInfo[] | unknown;
+      const raw = await client.listModels() as Model[] | unknown;
       if (Array.isArray(raw)) {
         for (const entry of raw) {
           if (!entry || typeof entry.id !== 'string') continue;

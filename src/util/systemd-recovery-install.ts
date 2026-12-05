@@ -14,8 +14,8 @@ import {
  *
  * Idempotent by construction: unit files are rewritten only when their content
  * actually changes, and `daemon-reload`/`enable` run only when something changed
- * or the timer is not yet enabled. Re-running an install or an upgrade therefore
- * costs nothing and cannot restart anything.
+ * or the timer is not yet enabled/active, or a previous reload failed. A
+ * healthy re-run therefore does not mutate the service manager.
  */
 
 export interface RecoveryUnitDeps {
@@ -24,7 +24,9 @@ export interface RecoveryUnitDeps {
   writeFile: (path: string, content: string) => void;
   removeFile: (path: string) => void;
   exists: (path: string) => boolean;
+  /** True only if the timer is enabled and active. */
   isTimerEnabled: () => boolean;
+  needsDaemonReload?: () => boolean;
   runSystemctl: (args: string[]) => void;
 }
 
@@ -50,13 +52,24 @@ export function defaultRecoveryUnitDeps(): RecoveryUnitDeps {
     exists: (path) => existsSync(path),
     isTimerEnabled: () => {
       try {
-        return execFileSync('systemctl', ['--user', 'is-enabled', RECOVERY_TIMER_UNIT], {
+        return ['enabled', 'enabled-runtime', 'static'].includes(execFileSync('systemctl', ['--user', 'is-enabled', RECOVERY_TIMER_UNIT], {
           encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim() === 'enabled';
+        }).trim()) && execFileSync('systemctl', ['--user', 'is-active', RECOVERY_TIMER_UNIT], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim() === 'active';
       } catch {
         return false;
       }
     },
+    needsDaemonReload: () => [RECOVERY_SERVICE_UNIT, RECOVERY_TIMER_UNIT].some((unit) => {
+      try {
+        return execFileSync('systemctl', ['--user', 'show', unit, '-p', 'NeedDaemonReload', '--value'], {
+          encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim() === 'yes';
+      } catch {
+        return false;
+      }
+    }),
     runSystemctl: (args) => {
       // Installation must never report the recovery trigger as enabled when
       // daemon-reload/enable actually failed. Callers already surface install
@@ -67,30 +80,80 @@ export function defaultRecoveryUnitDeps(): RecoveryUnitDeps {
   };
 }
 
+/** Only the exact three-argument form emitted by the recovery renderer. */
+function recoveryCommandArgs(command: string): [string, string] | undefined {
+  const match = /^("(?:[^"\\]|\\.)*"|\S+)\s+("(?:[^"\\]|\\.)*"|\S+)\s+recover-service\s*$/.exec(command);
+  if (!match) return undefined;
+  try {
+    const unquote = (arg: string) => (arg.startsWith('"') ? JSON.parse(arg) as string : arg).replace(/%%/g, '%');
+    const node = unquote(match[1]!);
+    const entry = unquote(match[2]!);
+    return /\/node(?:[0-9._-].*)?$/.test(node) && /\/dist\/src\/index\.js$/.test(entry) ? [node, entry] : undefined;
+  } catch { return undefined; }
+}
+
 export function installRecoveryUnits(
   execStart: string,
   deps: RecoveryUnitDeps = defaultRecoveryUnitDeps(),
+  options: { upgrade?: boolean } = {},
 ): RecoveryInstallOutcome {
   const servicePath = join(deps.serviceDir, RECOVERY_SERVICE_UNIT);
   const timerPath = join(deps.serviceDir, RECOVERY_TIMER_UNIT);
   const serviceBody = renderRecoveryService(execStart);
   const timerBody = renderRecoveryTimer();
 
-  const serviceWritten = deps.readFile(servicePath) !== serviceBody;
-  if (serviceWritten) deps.writeFile(servicePath, serviceBody);
-  const timerWritten = deps.readFile(timerPath) !== timerBody;
-  if (timerWritten) deps.writeFile(timerPath, timerBody);
+  const currentService = deps.readFile(servicePath);
+  const currentTimer = deps.readFile(timerPath);
+  // Upgrade is maintenance, not a new enrolment. In particular the timer
+  // schedule and other administrator-owned fields are independent of package
+  // versions. Repair a missing component; update only our recovery command.
+  let nextService = serviceBody;
+  let nextTimer = timerBody;
+  if (options.upgrade) {
+    const command = currentService === null ? undefined : /^ExecStart=(.*)$/m.exec(currentService);
+    const ours = currentService?.includes('Description=IM.codes daemon false-active recovery check') === true;
+    const ownedCommand = command && recoveryCommandArgs(command[1]!);
+    const desiredCommand = recoveryCommandArgs(execStart);
+    const timerUnit = currentTimer && /^Unit=(.*)$/m.exec(currentTimer)?.[1]?.trim();
+    // Do not install a trigger for an unrelated service or redirect a user's
+    // custom timer to ours. Name alone is not ownership.
+    if ((currentService !== null && (!ours || (command && !ownedCommand)))
+        || (timerUnit && timerUnit !== RECOVERY_SERVICE_UNIT)) {
+      throw new Error('custom recovery units left unchanged');
+    }
+    if (currentService !== null) {
+      if (command) {
+        const healthy = ownedCommand && desiredCommand
+          && ownedCommand[1] === desiredCommand[1] && deps.exists(ownedCommand[0]);
+        nextService = healthy ? currentService : currentService.replace(/^ExecStart=.*$/m, () => 'ExecStart=' + execStart);
+      } else {
+        nextService = currentService.replace(/(^\[Service\]\s*$)/m, (_line) => _line + '\nExecStart=' + execStart);
+        if (!nextService.includes('ExecStart=')) nextService = serviceBody;
+      }
+    }
+    if (currentTimer !== null && /^\s*\[Timer\]\s*$/m.test(currentTimer)
+        && /^\s*On(?:Calendar|BootSec|StartupSec|ActiveSec|UnitActiveSec|UnitInactiveSec|ClockChange|TimezoneChange)\s*=\s*\S/m.test(currentTimer)) {
+      nextTimer = currentTimer;
+    }
+  }
+  const serviceWritten = currentService !== nextService;
+  if (serviceWritten) deps.writeFile(servicePath, nextService);
+  const timerWritten = currentTimer !== nextTimer;
+  if (timerWritten) deps.writeFile(timerPath, nextTimer);
 
   const changed = serviceWritten || timerWritten;
-  if (changed) deps.runSystemctl(['daemon-reload']);
+  // A previous attempt may have written the files before daemon-reload
+  // failed. Matching bytes alone do not prove the manager loaded them.
+  const reloaded = changed || Boolean(deps.needsDaemonReload?.());
+  if (reloaded) deps.runSystemctl(['daemon-reload']);
 
-  // Enabling an already-enabled timer is a no-op for systemd, but skipping it
-  // keeps a re-run genuinely side-effect free.
+  // A previously enabled but inactive timer still needs enable --now.
+  // Skip an already enabled and active timer to keep a re-run side-effect free.
   const alreadyEnabled = deps.isTimerEnabled();
-  const enabled = changed || !alreadyEnabled;
+  const enabled = (!options.upgrade && reloaded) || !alreadyEnabled;
   if (enabled) deps.runSystemctl(['enable', '--now', RECOVERY_TIMER_UNIT]);
 
-  return { serviceWritten, timerWritten, reloaded: changed, enabled };
+  return { serviceWritten, timerWritten, reloaded, enabled };
 }
 
 export function removeRecoveryUnits(

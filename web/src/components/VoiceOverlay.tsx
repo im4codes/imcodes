@@ -3,6 +3,7 @@ import { createPortal, memo, forwardRef } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import type { RemoteVoiceProviderInfo } from '@shared/remote-voice.js';
 import * as VoiceInput from './VoiceInput.js';
+import { triggerHaptic } from '../util/haptics.js';
 import { normalizeVoiceWaveformLevel } from '../voice-waveform.js';
 import {
   formatActiveVoiceServiceLabel,
@@ -22,6 +23,11 @@ import {
 import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
 import { holdScreenAwake } from '../screen-awake.js';
 import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
+import {
+  hasVoiceHotwordsSettingsHandler,
+  openVoiceHotwordsSettings,
+  type VoiceHotwordProjectInput,
+} from '../voice-hotwords.js';
 import {
   NOTEPAD_DRAFT_SAVE_INTERVAL_MS,
   buildNotepadInlineMessage,
@@ -47,6 +53,10 @@ interface Props {
    * Without it nothing is persisted.
    */
   draftScope?: string | null;
+  /** Active project key used to resolve project-scoped ASR hotwords and post-processing. */
+  projectKey?: VoiceHotwordProjectInput;
+  /** Opens the Settings page directly at the Voice Hotwords section for this project/scope. */
+  onOpenHotwordsSettings?: () => void;
   /** Shown in the review step as where the notepad will be sent. */
   sessionLabel?: string;
   /**
@@ -199,6 +209,7 @@ const VoiceWaveform = memo(
   }),
 );
 export const VOICE_HOLD_MS = 350;
+const VOICE_HOLD_MOVE_SLOP_PX = 18;
 export const VOICE_DOUBLE_TAP_MS = 375;
 /** Delay before re-arming the recognizer after it ends a segment by itself. */
 export const NOTEPAD_RESTART_DELAY_MS = 250;
@@ -224,6 +235,8 @@ export function VoiceOverlay({
   initialText,
   autoStartListening = true,
   draftScope,
+  projectKey = null,
+  onOpenHotwordsSettings,
   sessionLabel,
   onSendNotepad,
 }: Props) {
@@ -243,9 +256,11 @@ export function VoiceOverlay({
   const recognizingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const heldRef = useRef(false);
+  const micGesturePrimedRef = useRef(false);
   const suppressMicClickRef = useRef(false);
   const lastMicTapRef = useRef<number | null>(null);
   const micPointerRef = useRef<number | null>(null);
+  const micStartRef = useRef<{ x: number; y: number } | null>(null);
   // Voice zone: [insertPos, insertPos+voiceLen) is the active voice segment
   const insertPosRef = useRef(0);
   const voiceLenRef = useRef(0);
@@ -445,6 +460,12 @@ export function VoiceOverlay({
     }
   }, []);
 
+  const cancelMicGesturePrime = useCallback(() => {
+    if (!micGesturePrimedRef.current) return;
+    micGesturePrimedRef.current = false;
+    VoiceInput.cancelVoiceGesturePrime();
+  }, []);
+
   useEffect(() => {
     const prewarmVoiceInput = () => {
       if (Object.prototype.hasOwnProperty.call(VoiceInput, 'prewarm')) {
@@ -566,9 +587,11 @@ export function VoiceOverlay({
       clearRecognizingTimer();
       if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
+      cancelMicGesturePrime();
       heldRef.current = false;
       lastMicTapRef.current = null;
       micPointerRef.current = null;
+      micStartRef.current = null;
       notepadRef.current = false;
       openRef.current = false;
       openSeqRef.current++;
@@ -593,7 +616,7 @@ export function VoiceOverlay({
       // ref truthful; the next open initializes both ref and rendered state.
       listeningRef.current = false;
     };
-  }, [open, clearRestartTimer, setListeningState]);
+  }, [open, cancelMicGesturePrime, clearRestartTimer, setListeningState]);
 
   /** Stop current session and commit voice zone */
   const commitAndStop = useCallback((flush = false): Promise<boolean> => {
@@ -669,6 +692,7 @@ export function VoiceOverlay({
     if (!openRef.current || startingTokenRef.current !== null) return;
     const ta = taRef.current;
     if (!ta) return;
+    micGesturePrimedRef.current = false;
     const token = ++sessionTokenRef.current;
     startingTokenRef.current = token;
     setStarting(true);
@@ -752,7 +776,7 @@ export function VoiceOverlay({
         } else if (startingTokenRef.current === token) {
           pendingErrorWhileStarting = true;
         }
-      });
+      }, { projectKey: projectKey ?? null });
       startCallSettled = true;
       const currentValid = sessionTokenRef.current === token
         && flushingTokenRef.current !== token
@@ -790,7 +814,7 @@ export function VoiceOverlay({
         if (openRef.current) setStarting(false);
       }
     }
-  }, [commitAndStop, setListeningState]);
+  }, [commitAndStop, projectKey, setListeningState]);
 
   /** Recognizer ended a segment on its own in notepad mode: keep going at the end. */
   function scheduleNotepadRestart(): void {
@@ -1081,18 +1105,25 @@ export function VoiceOverlay({
   const endMicPress = useCallback((pointerId: number, cancelled = false) => {
     if (micPointerRef.current !== pointerId) return;
     micPointerRef.current = null;
+    micStartRef.current = null;
     if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     holdTimerRef.current = null;
     if (heldRef.current) {
+      cancelMicGesturePrime();
       heldRef.current = false;
       suppressMicClickRef.current = true;
       lastMicTapRef.current = null;
       void commitAndStop(true);
-    } else if (cancelled) {
-      suppressMicClickRef.current = true;
-      lastMicTapRef.current = null;
+    } else {
+      // Short presses still toggle on click, with no speculative capture left
+      // behind if the click is suppressed, lost, or interpreted as double-tap send.
+      cancelMicGesturePrime();
+      if (cancelled) {
+        suppressMicClickRef.current = true;
+        lastMicTapRef.current = null;
+      }
     }
-  }, [commitAndStop]);
+  }, [cancelMicGesturePrime, commitAndStop]);
 
   const handleReviewSend = useCallback(async () => {
     const current = reviewRef.current;
@@ -1313,6 +1344,26 @@ export function VoiceOverlay({
               )}
             </select>
           )}
+          {(onOpenHotwordsSettings || hasVoiceHotwordsSettingsHandler()) && (
+            <button
+              type="button"
+              data-testid="voice-overlay-hotwords-btn"
+              class="voice-notepad-toggle"
+              title={t('settings.voice_hotwords_title')}
+              aria-label={t('settings.voice_hotwords_title')}
+              onClick={() => {
+                void VoiceInput.stopListening({ abort: true }).catch(() => {});
+                onClose();
+                if (onOpenHotwordsSettings) {
+                  onOpenHotwordsSettings();
+                } else {
+                  openVoiceHotwordsSettings(projectKey ?? null);
+                }
+              }}
+            >
+              {t('settings.voice_hotwords_title')}
+            </button>
+          )}
           <button
             type="button"
             class={`voice-notepad-toggle${notepad ? ' voice-notepad-toggle-active' : ''}`}
@@ -1323,8 +1374,15 @@ export function VoiceOverlay({
           >
             📝 {t('voice.notepad')}
           </button>
-          <button class="voice-overlay-close" onClick={handleClose} aria-label={t('common.close')}>✕</button>
         </div>
+        <button
+          type="button"
+          class="voice-overlay-close"
+          onClick={handleClose}
+          aria-label={t('common.close')}
+        >
+          ✕
+        </button>
       </div>
 
       {(starting || listening) && activeServiceLabel && (
@@ -1513,13 +1571,30 @@ export function VoiceOverlay({
           onPointerDown={(event) => {
             if (event.button !== 0 || micPointerRef.current !== null || notepadRef.current) return;
             micPointerRef.current = event.pointerId;
+            micStartRef.current = { x: event.clientX, y: event.clientY };
             suppressMicClickRef.current = false;
             event.currentTarget.setPointerCapture?.(event.pointerId);
+            if (!listeningRef.current && startingTokenRef.current === null && !pendingFlushRef.current
+              && Object.prototype.hasOwnProperty.call(VoiceInput, 'needsPointerDownGesturePrime')
+              && Object.prototype.hasOwnProperty.call(VoiceInput, 'primeVoiceGesture')
+              && VoiceInput.needsPointerDownGesturePrime()) {
+              micGesturePrimedRef.current = VoiceInput.primeVoiceGesture({
+                deferAudioPause: true,
+                projectKey: projectKey ?? null,
+              });
+            }
             holdTimerRef.current = setTimeout(() => {
               holdTimerRef.current = null;
               heldRef.current = true;
+              triggerHaptic('medium', 20);
               if (!listeningRef.current) void handleToggle();
             }, VOICE_HOLD_MS);
+          }}
+          onPointerMove={(event) => {
+            if (micPointerRef.current !== event.pointerId || !holdTimerRef.current || !micStartRef.current) return;
+            if (Math.hypot(event.clientX - micStartRef.current.x, event.clientY - micStartRef.current.y) > VOICE_HOLD_MOVE_SLOP_PX) {
+              endMicPress(event.pointerId, true);
+            }
           }}
           onPointerUp={(event) => endMicPress(event.pointerId)}
           onPointerCancel={(event) => endMicPress(event.pointerId, true)}

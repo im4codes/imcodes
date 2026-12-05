@@ -78,6 +78,8 @@ const uploadCloudDocApiMock = vi.fn();
 const updateCloudDocApiMock = vi.fn();
 const deleteCloudDocApiMock = vi.fn();
 const downloadCloudDocApiMock = vi.fn();
+const generateCloudDocSummaryApiMock = vi.fn();
+const generateCloudDocFolderSummariesApiMock = vi.fn();
 const listRecentDocumentsApiMock = vi.fn();
 const recordRecentDocumentApiMock = vi.fn();
 const deleteRecentDocumentApiMock = vi.fn();
@@ -105,6 +107,8 @@ vi.mock('../../src/api.js', () => ({
   updateCloudDocApi: (...args: unknown[]) => updateCloudDocApiMock(...args),
   deleteCloudDocApi: (...args: unknown[]) => deleteCloudDocApiMock(...args),
   downloadCloudDocApi: (...args: unknown[]) => downloadCloudDocApiMock(...args),
+  generateCloudDocSummaryApi: (...args: unknown[]) => generateCloudDocSummaryApiMock(...args),
+  generateCloudDocFolderSummariesApi: (...args: unknown[]) => generateCloudDocFolderSummariesApiMock(...args),
   getCloudDocDownloadUrl: (docId: string, inline?: boolean) =>
     `/api/cloud-docs/docs/${encodeURIComponent(docId)}/download${inline ? '?inline=1' : ''}`,
   listRecentDocumentsApi: (...args: unknown[]) => listRecentDocumentsApiMock(...args),
@@ -1313,8 +1317,11 @@ describe('CloudDocsPanel', () => {
     }
 
     const css = readFileSync(stylesPath, 'utf8');
-    const mobileBlock = css.slice(css.indexOf('@media (max-width: 480px)'));
     const galleryStart = css.indexOf('.cloud-docs-gallery-strip {');
+    expect(galleryStart).toBeGreaterThan(-1);
+    const mobile480Idx = css.indexOf('@media (max-width: 480px)', galleryStart);
+    expect(mobile480Idx).toBeGreaterThan(galleryStart);
+    const mobileBlock = css.slice(mobile480Idx);
     const gallerySnippet = css.slice(galleryStart, galleryStart + 500);
     expect(gallerySnippet).toContain('display: flex');
     expect(gallerySnippet).toContain('height: 30px');
@@ -1662,9 +1669,11 @@ describe('CloudDocsPanel', () => {
     // Check CSS boundaries: desktop rule untouched above media queries, mobile rules strictly inside @media (max-width: 600px)
     const testDir = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(testDir, '../../src/styles.css'), 'utf8');
-    const media600Idx = css.indexOf('@media (max-width: 600px)');
-    expect(media600Idx).toBeGreaterThan(-1);
-    const baseCss = css.slice(0, media600Idx);
+    const previewHeaderIdx = css.indexOf('.cloud-docs-preview-header {');
+    expect(previewHeaderIdx).toBeGreaterThan(-1);
+    const media600Idx = css.indexOf('@media (max-width: 600px)', previewHeaderIdx);
+    expect(media600Idx).toBeGreaterThan(previewHeaderIdx);
+    const baseCss = css.slice(previewHeaderIdx, media600Idx);
     const mobileCss = css.slice(media600Idx);
 
     expect(baseCss).toContain('.cloud-docs-preview-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 14px;');
@@ -1794,12 +1803,14 @@ describe('CloudDocsPanel', () => {
     // and single-row compact header rules live strictly inside @media (max-width: 600px).
     const testDir = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(testDir, '../../src/styles.css'), 'utf8');
-    const media480Idx = css.indexOf('@media (max-width: 480px)');
-    const media600Idx = css.indexOf('@media (max-width: 600px)');
-    expect(media480Idx).toBeGreaterThan(-1);
+    const cloudDocsStart = css.indexOf('.cloud-docs-header {');
+    expect(cloudDocsStart).toBeGreaterThan(-1);
+    const media480Idx = css.indexOf('@media (max-width: 480px)', cloudDocsStart);
+    const media600Idx = css.indexOf('@media (max-width: 600px)', media480Idx);
+    expect(media480Idx).toBeGreaterThan(cloudDocsStart);
     expect(media600Idx).toBeGreaterThan(media480Idx);
 
-    const desktopCss = css.slice(0, media480Idx);
+    const desktopCss = css.slice(cloudDocsStart, media480Idx);
     const media480Block = css.slice(media480Idx, media600Idx);
     const mobile600Css = css.slice(media600Idx);
 
@@ -2651,5 +2662,831 @@ describe('CloudDocsPanel', () => {
       expect(screen.getByTestId('recent-doc-row-rec-direct-shared')).toBeTruthy();
       expect(screen.queryByTestId('recent-doc-row-rec-team-shared')).toBeNull();
     });
+  });
+
+  it('renders AI Skill badges for auto-matched/pinned items and toggles AI index mode on folders and docs', async () => {
+    expect(readFileSync(stylesPath, 'utf8')).toContain('.cloud-docs-badge.is-ai');
+    const skillFolder = makeFolder({ id: 'fld-skills', name: 'Skills', aiIndexMode: 'auto' });
+    const excludedFolder = makeFolder({ id: 'fld-excl', name: 'Archive', aiIndexMode: 'exclude' });
+    const normalFolder = makeFolder({ id: 'fld-plain', name: 'Finance', aiIndexMode: 'auto' });
+    const pinnedDoc = makeDoc({ id: 'doc-pin', name: 'Playbook.docx', aiIndexMode: 'pin', aiSummary: 'Runbook' });
+    const pinnedUnderExcluded = makeDoc({ id: 'doc-pin-excl', folderId: 'fld-excl', name: 'BlockedPin.md', aiIndexMode: 'pin' });
+    const normalDoc = makeDoc({ id: 'doc-plain', name: 'Budget.xlsx', aiIndexMode: 'auto' });
+
+    listCloudDocsApiMock.mockResolvedValue({
+      folders: [skillFolder, excludedFolder, normalFolder],
+      docs: [pinnedDoc, pinnedUnderExcluded, normalDoc],
+      sharedFolders: [],
+      sharedDocs: [],
+    });
+    updateCloudDocFolderApiMock.mockResolvedValue({
+      folder: { ...normalFolder, aiIndexMode: 'pin' },
+    });
+    updateCloudDocApiMock.mockResolvedValue({
+      doc: { ...normalDoc, aiIndexMode: 'pin' },
+    });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-folder-ai-badge-fld-skills')).toBeTruthy();
+      expect(screen.getByTestId('cloud-doc-ai-badge-doc-pin')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('cloud-folder-ai-badge-fld-plain')).toBeNull();
+    expect(screen.queryByTestId('cloud-doc-ai-badge-doc-plain')).toBeNull();
+
+    // Descendant pin inside an excluded ancestor must NOT show AI Skill badge
+    fireEvent.click(screen.getByText('Archive'));
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-doc-row-doc-pin-excl')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('cloud-doc-ai-badge-doc-pin-excl')).toBeNull();
+    fireEvent.click(screen.getByText('Root'));
+
+    // Pin normal folder via overflow menu
+    fireEvent.click(screen.getByTestId('cloud-folder-more-fld-plain'));
+    fireEvent.click(screen.getByTestId('ai-index-cloud-folder-fld-plain'));
+    await waitFor(() => {
+      expect(updateCloudDocFolderApiMock).toHaveBeenCalledWith('fld-plain', { aiIndexMode: 'pin' });
+      expect(listCloudDocsApiMock).toHaveBeenCalledTimes(2);
+    });
+
+    // Exclude auto-matched "Skills" folder via overflow menu
+    fireEvent.click(await screen.findByTestId('cloud-folder-more-fld-skills'));
+    fireEvent.click(screen.getByTestId('ai-index-cloud-folder-fld-skills'));
+    await waitFor(() => {
+      expect(updateCloudDocFolderApiMock).toHaveBeenCalledWith('fld-skills', { aiIndexMode: 'exclude' });
+      expect(listCloudDocsApiMock).toHaveBeenCalledTimes(3);
+    });
+
+    // Pin normal doc via overflow menu
+    fireEvent.click(await screen.findByTestId('cloud-doc-more-doc-plain'));
+    fireEvent.click(screen.getByTestId('ai-index-cloud-doc-doc-plain'));
+    await waitFor(() => {
+      expect(updateCloudDocApiMock).toHaveBeenCalledWith('doc-plain', { aiIndexMode: 'pin' });
+    });
+  });
+
+  it('hides AI Skill badges in Shared tab when owner private ancestor is excluded (aiAncestorExcluded=true)', async () => {
+    listCloudDocsApiMock.mockResolvedValue({
+      folders: [],
+      docs: [],
+      sharedFolders: [
+        {
+          id: 'sf-excl', userId: 'u-alice', parentId: 'priv-excl-parent', name: 'Skills', aiIndexMode: 'pin',
+          aiAncestorExcluded: true, createdAt: 1, updatedAt: 1, role: 'viewer', allowDownload: true,
+          ownerName: 'Alice', ownerUsername: 'alice', sharedTeamName: null,
+        },
+        {
+          id: 'sf-ok', userId: 'u-alice', parentId: 'priv-ok-parent', name: 'Skills', aiIndexMode: 'auto',
+          aiAncestorExcluded: false, createdAt: 1, updatedAt: 1, role: 'viewer', allowDownload: true,
+          ownerName: 'Alice', ownerUsername: 'alice', sharedTeamName: null,
+        },
+      ],
+      sharedDocs: [
+        {
+          id: 'sd-excl', userId: 'u-alice', folderId: 'priv-excl-parent', name: 'SKILL.md', ext: '.md',
+          mimeType: 'text/markdown', sizeBytes: 10, docVersion: 1, aiIndexMode: 'pin', aiSummary: 'Hidden',
+          aiAncestorExcluded: true, createdAt: 1, updatedAt: 1, lastOpenedAt: null,
+          role: 'viewer', allowDownload: true, ownerName: 'Alice', ownerUsername: 'alice',
+          sharedVia: 'doc', sharedTeamName: null, folderName: null,
+        },
+        {
+          id: 'sd-ok', userId: 'u-alice', folderId: null, name: 'SKILL.md', ext: '.md',
+          mimeType: 'text/markdown', sizeBytes: 10, docVersion: 1, aiIndexMode: 'auto', aiSummary: 'Visible',
+          aiAncestorExcluded: false, createdAt: 1, updatedAt: 1, lastOpenedAt: null,
+          role: 'viewer', allowDownload: true, ownerName: 'Alice', ownerUsername: 'alice',
+          sharedVia: 'doc', sharedTeamName: null, folderName: null,
+        },
+      ],
+    });
+
+    render(<CloudDocsPanel initialTab="shared" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('shared-cloud-folder-row-sf-excl')).toBeTruthy();
+      expect(screen.getByTestId('shared-cloud-folder-ai-badge-sf-ok')).toBeTruthy();
+      expect(screen.getByTestId('shared-cloud-doc-ai-badge-sd-ok')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('shared-cloud-folder-ai-badge-sf-excl')).toBeNull();
+    expect(screen.queryByTestId('shared-cloud-doc-ai-badge-sd-excl')).toBeNull();
+  });
+
+  it('prevents browser zoom wheel and keyboard shortcuts from escaping CloudDocsPanel in both list and preview modes', async () => {
+    const doc = makeDoc({ id: 'doc-zoom', name: 'ZoomSpec.docx' });
+    listCloudDocsApiMock.mockResolvedValue({
+      folders: [],
+      docs: [doc],
+      sharedFolders: [],
+      sharedDocs: [],
+    });
+
+    const outer = document.createElement('div');
+    const outerWheel = vi.fn();
+    const outerKey = vi.fn();
+    outer.addEventListener('wheel', outerWheel);
+    outer.addEventListener('keydown', outerKey);
+    document.body.appendChild(outer);
+
+    try {
+      render(<CloudDocsPanel initialTab="my_docs" />, { container: outer });
+      const panel = await screen.findByTestId('cloud-docs-panel');
+
+      // List mode blocks Ctrl+wheel and Ctrl+=
+      const ctrlWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120 });
+      panel.dispatchEvent(ctrlWheel);
+      expect(ctrlWheel.defaultPrevented).toBe(true);
+      expect(outerWheel).not.toHaveBeenCalled();
+
+      const ctrlPlus = new KeyboardEvent('keydown', { key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true });
+      panel.dispatchEvent(ctrlPlus);
+      expect(ctrlPlus.defaultPrevented).toBe(true);
+      expect(outerKey).not.toHaveBeenCalled();
+
+      // Plain wheel still propagates
+      const normalWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 60 });
+      panel.dispatchEvent(normalWheel);
+      expect(normalWheel.defaultPrevented).toBe(false);
+      expect(outerWheel).toHaveBeenCalledTimes(1);
+
+      // Switch to preview mode and confirm guard remains active on preview root
+      fireEvent.click((await screen.findByTestId('cloud-doc-row-doc-zoom')).querySelector('button.cloud-docs-row-main')!);
+      const previewPanel = await screen.findByTestId('cloud-docs-panel');
+      const previewMetaWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, metaKey: true, deltaY: -100 });
+      previewPanel.dispatchEvent(previewMetaWheel);
+      expect(previewMetaWheel.defaultPrevented).toBe(true);
+      expect(outerWheel).toHaveBeenCalledTimes(1);
+    } finally {
+      outer.remove();
+    }
+  });
+
+  it('renders trimmed aiSummary subtitles with full hover titles across own/shared list and grid views and updates live on edit', async () => {
+    const longSummary = '这是一个用于验证超长 AI 一句话摘要截断与悬浮全文提示的测试文案 — architecture overview, API boundaries https://example.com/docs/v2/spec-architecture-summary-with-extra-long-suffix-0123456789abcdef';
+    const ownWithSummary = makeDoc({
+      id: 'doc-sum-1',
+      name: 'Architecture.docx',
+      aiSummary: `  ${longSummary}  `,
+    });
+    const ownWhitespace = makeDoc({
+      id: 'doc-sum-empty',
+      name: 'BlankNotes.docx',
+      aiSummary: '   \n\t  ',
+    });
+    const ownNoSummary = makeDoc({
+      id: 'doc-sum-none',
+      name: 'Legacy.docx',
+    });
+    const sharedWithSummary: SharedCloudDocItem = {
+      id: 'sdoc-sum-1',
+      userId: 'u-alice',
+      folderId: null,
+      name: 'SharedRunbook.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 512,
+      docVersion: 1,
+      aiIndexMode: 'auto',
+      aiSummary: 'On-call runbook for shared deployment recovery and rollback steps.',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      lastOpenedAt: null,
+      role: 'viewer',
+      allowDownload: true,
+      ownerName: 'Alice',
+      ownerUsername: 'alice',
+      sharedVia: 'doc',
+      sharedTeamName: null,
+      folderName: null,
+    };
+    const sharedEmpty: SharedCloudDocItem = {
+      ...sharedWithSummary,
+      id: 'sdoc-sum-empty',
+      name: 'SharedRaw.docx',
+      ext: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      aiSummary: '',
+    };
+
+    const updatedSummary = 'Updated concise summary after editing metadata cleanly.';
+    let currentDocs = [ownWithSummary, ownWhitespace, ownNoSummary];
+    listCloudDocsApiMock.mockImplementation(async () => ({
+      folders: [],
+      docs: currentDocs,
+      sharedFolders: [],
+      sharedDocs: [sharedWithSummary, sharedEmpty],
+    }));
+    updateCloudDocApiMock.mockImplementation(async (id: string, body: { name?: string; aiSummary?: string }) => {
+      const nextSummary = body.aiSummary ?? '';
+      currentDocs = currentDocs.map((d) => (d.id === id ? { ...d, name: body.name ?? d.name, aiSummary: nextSummary } : d));
+      const updatedDoc = currentDocs.find((d) => d.id === id)!;
+      return { ok: true, doc: updatedDoc };
+    });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+
+    // Own docs (list view)
+    const ownSub = await screen.findByTestId('cloud-doc-subtitle-doc-sum-1');
+    expect(ownSub.className).toContain('cloud-docs-row-subtitle');
+    expect(ownSub.textContent).toBe(longSummary);
+    expect(ownSub.getAttribute('title')).toBe(longSummary);
+    expect(ownSub.parentElement?.className).toContain('cloud-docs-row-meta');
+    expect(ownSub.previousElementSibling?.className).toContain('cloud-docs-row-title');
+
+    expect(screen.queryByTestId('cloud-doc-subtitle-doc-sum-empty')).toBeNull();
+    expect(screen.queryByTestId('cloud-doc-subtitle-doc-sum-none')).toBeNull();
+
+    // Own docs (grid view)
+    fireEvent.click(screen.getByTestId('cloud-docs-view-grid'));
+    const ownRowGrid = screen.getByTestId('cloud-doc-row-doc-sum-1');
+    expect(ownRowGrid.className).toContain('is-card');
+    const ownSubGrid = screen.getByTestId('cloud-doc-subtitle-doc-sum-1');
+    expect(ownSubGrid.getAttribute('title')).toBe(longSummary);
+    expect(screen.queryByTestId('cloud-doc-subtitle-doc-sum-empty')).toBeNull();
+
+    // Shared docs (grid + list views)
+    fireEvent.click(screen.getByTestId('cloud-docs-tab-shared'));
+    const sharedSubGrid = await screen.findByTestId('cloud-doc-subtitle-sdoc-sum-1');
+    expect(screen.getByTestId('shared-cloud-doc-row-sdoc-sum-1').className).toContain('is-card');
+    expect(sharedSubGrid.textContent).toBe('On-call runbook for shared deployment recovery and rollback steps.');
+    expect(sharedSubGrid.getAttribute('title')).toBe('On-call runbook for shared deployment recovery and rollback steps.');
+    expect(screen.queryByTestId('cloud-doc-subtitle-sdoc-sum-empty')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('cloud-docs-view-list'));
+    expect(screen.getByTestId('shared-cloud-doc-row-sdoc-sum-1').className).not.toContain('is-card');
+    expect(screen.getByTestId('cloud-doc-subtitle-sdoc-sum-1').getAttribute('title')).toBe(
+      'On-call runbook for shared deployment recovery and rollback steps.',
+    );
+
+    // Edit aiSummary via rename modal -> subtitle and tooltip update live, then clear -> subtitle disappears
+    fireEvent.click(screen.getByTestId('cloud-docs-tab-my-docs'));
+    fireEvent.click(await screen.findByTestId('cloud-doc-more-doc-sum-1'));
+    fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-sum-1'));
+    const summaryInput = screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement;
+    fireEvent.input(summaryInput, { target: { value: updatedSummary } });
+    fireEvent.click(screen.getByTestId('cloud-docs-rename-submit'));
+
+    await waitFor(() => {
+      const el = screen.getByTestId('cloud-doc-subtitle-doc-sum-1');
+      expect(el.textContent).toBe(updatedSummary);
+      expect(el.getAttribute('title')).toBe(updatedSummary);
+    });
+
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-sum-1'));
+    fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-sum-1'));
+    fireEvent.input(screen.getByTestId('cloud-docs-ai-summary-input'), { target: { value: '   ' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-rename-submit'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('cloud-doc-subtitle-doc-sum-1')).toBeNull();
+    });
+  });
+
+  it('keeps single-line ellipsis truncation CSS on .cloud-docs-row-subtitle', () => {
+    const css = readFileSync(stylesPath, 'utf8');
+    expect(css).toMatch(
+      /\.cloud-docs-row-subtitle\s*\{[^}]*color:\s*#94a3b8;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    );
+  });
+
+  it('generates or updates a single doc summary via row menu, context menu, and inline edit form and surfaces skip/queued/error states', async () => {
+    const doc = makeDoc({ id: 'doc-gen-1', name: 'Design.md', aiSummary: null });
+    let currentDoc = doc;
+    listCloudDocsApiMock.mockImplementation(async () => ({
+      folders: [],
+      docs: [currentDoc],
+      sharedFolders: [],
+      sharedDocs: [],
+    }));
+
+    const generatedDoc = makeDoc({
+      id: 'doc-gen-1',
+      name: 'Design.md',
+      aiSummary: 'Generated design architecture overview.',
+    });
+    generateCloudDocSummaryApiMock
+      .mockImplementationOnce(async () => {
+        currentDoc = generatedDoc;
+        return {
+          status: 'completed',
+          summary: generatedDoc.aiSummary,
+          doc: generatedDoc,
+        };
+      })
+      .mockResolvedValueOnce({
+        status: 'skipped_unchanged',
+        summary: generatedDoc.aiSummary,
+        doc: generatedDoc,
+      })
+      .mockResolvedValueOnce({
+        status: 'queued',
+        summary: null,
+        doc: currentDoc,
+      })
+      .mockResolvedValueOnce({
+        status: 'skipped_empty',
+        summary: null,
+        doc: currentDoc,
+      })
+      .mockRejectedValueOnce(new Error('compression_model_unavailable'));
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-gen-1');
+
+    // 1. Row ... menu -> completed updates subtitle live & shows notice
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-gen-1'));
+    fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-gen-1'));
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledWith('doc-gen-1');
+      expect(screen.getByTestId('cloud-doc-row-doc-gen-1').textContent).toContain('Generated design architecture overview.');
+      expect(screen.getByTestId('cloud-docs-summary-notice')).toBeTruthy();
+    });
+
+    // 2. Context menu -> skipped_unchanged notice
+    fireEvent.contextMenu(screen.getByTestId('cloud-doc-row-doc-gen-1'), { clientX: 80, clientY: 100 });
+    fireEvent.click(await screen.findByTestId('cloud-docs-ctx-generate-summary'));
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/unchanged|未变化|无需/i);
+    });
+
+    // 3. Inline edit form generate button -> queued, then skipped_empty, then unavailable error
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-gen-1'));
+    fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-gen-1'));
+    const generateInlineBtn = await screen.findByTestId('cloud-docs-ai-summary-generate-btn');
+
+    fireEvent.click(generateInlineBtn);
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledTimes(3);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/queued|后台/i);
+    });
+
+    fireEvent.click(generateInlineBtn);
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledTimes(4);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/no extractable|无可提取/i);
+    });
+
+    fireEvent.click(generateInlineBtn);
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledTimes(5);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/compression model|未配置压缩模型/i);
+    });
+  });
+
+  it('generates recursive folder summaries via folder row menu, folder context menu, and toolbar while hiding own actions in Shared tab', async () => {
+    const folder = makeFolder({ id: 'fld-gen', name: 'Specs' });
+    const rootDoc = makeDoc({ id: 'doc-root-1', name: 'Root.md', folderId: null, aiSummary: null });
+    const childDoc = makeDoc({ id: 'doc-child-1', name: 'Child.md', folderId: 'fld-gen', aiSummary: null });
+    const sharedDoc: SharedCloudDocItem = {
+      id: 'sdoc-ro-1',
+      userId: 'u-alice',
+      folderId: null,
+      name: 'Shared.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 128,
+      docVersion: 1,
+      aiIndexMode: 'auto',
+      aiSummary: null,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      lastOpenedAt: null,
+      role: 'viewer',
+      allowDownload: true,
+      ownerName: 'Alice',
+      ownerUsername: 'alice',
+      sharedVia: 'doc',
+      sharedTeamName: null,
+      folderName: null,
+    };
+
+    let currentDocs = [rootDoc, childDoc];
+    listCloudDocsApiMock.mockImplementation(async (opts?: { folderId?: string | null }) => ({
+      folders: opts?.folderId ? [] : [folder],
+      docs: opts?.folderId === 'fld-gen' ? [currentDocs[1]] : [currentDocs[0]],
+      sharedFolders: [],
+      sharedDocs: [sharedDoc],
+    }));
+
+    const updatedChild = { ...childDoc, aiSummary: 'Child spec summary.' };
+    const updatedRoot = { ...rootDoc, aiSummary: 'Root overview summary.' };
+
+    generateCloudDocFolderSummariesApiMock
+      .mockImplementationOnce(async () => {
+        currentDocs = [rootDoc, updatedChild];
+        return {
+          total: 2,
+          completed: 1,
+          queued: 0,
+          skippedUnchanged: 1,
+          skippedEmpty: 0,
+          failed: 0,
+          unavailable: 0,
+          truncated: false,
+          nextCursor: null,
+          queuedDocIds: [],
+          updatedDocs: [updatedChild],
+        };
+      })
+      .mockResolvedValueOnce({
+        total: 2,
+        completed: 0,
+        queued: 0,
+        skippedUnchanged: 2,
+        skippedEmpty: 0,
+        failed: 0,
+        unavailable: 0,
+        truncated: false,
+        nextCursor: null,
+        queuedDocIds: [],
+        updatedDocs: [],
+      })
+      .mockImplementationOnce(async () => {
+        currentDocs = [updatedRoot, updatedChild];
+        return {
+          total: 2,
+          completed: 1,
+          queued: 0,
+          skippedUnchanged: 1,
+          skippedEmpty: 0,
+          failed: 0,
+          unavailable: 0,
+          truncated: false,
+          nextCursor: null,
+          queuedDocIds: [],
+          updatedDocs: [updatedRoot],
+        };
+      });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-folder-row-fld-gen');
+    await screen.findByTestId('cloud-doc-row-doc-root-1');
+
+    // 1. Folder row ... menu
+    fireEvent.click(screen.getByTestId('cloud-folder-more-fld-gen'));
+    fireEvent.click(screen.getByTestId('generate-summaries-cloud-folder-fld-gen'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenCalledWith('fld-gen', null);
+      expect(screen.getByTestId('cloud-docs-summary-notice')).toBeTruthy();
+    });
+
+    // 2. Folder context menu -> all unchanged notice
+    fireEvent.contextMenu(screen.getByTestId('cloud-folder-row-fld-gen'), { clientX: 60, clientY: 80 });
+    fireEvent.click(await screen.findByTestId('cloud-docs-ctx-generate-folder-summaries'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/up-to-date|already up to date|均已是最新/i);
+    });
+
+    // 3. Root toolbar button calls generateCloudDocFolderSummariesApi(null, null) and updates visible root doc subtitle live
+    fireEvent.click(screen.getByTestId('cloud-docs-generate-folder-summaries-btn'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenNthCalledWith(3, null, null);
+      expect(screen.getByTestId('cloud-doc-row-doc-root-1').textContent).toContain('Root overview summary.');
+    });
+
+    // 4. Shared tab does NOT show own generate actions
+    fireEvent.click(screen.getByTestId('cloud-docs-tab-shared'));
+    await screen.findByTestId('shared-cloud-doc-row-sdoc-ro-1');
+    expect(screen.queryByTestId('cloud-docs-generate-folder-summaries-btn')).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId('shared-cloud-doc-row-sdoc-ro-1'), { clientX: 60, clientY: 80 });
+    await screen.findByTestId('cloud-docs-context-menu');
+    expect(screen.queryByTestId('cloud-docs-ctx-generate-summary')).toBeNull();
+  });
+
+  it('polls queued summaries past first refresh, preserves inline drafts on skipped_unchanged, and shows mixed/truncated folder results with cursor continuation', async () => {
+    const queuedDoc = makeDoc({ id: 'doc-poll-1', name: 'AsyncSpec.md', aiSummary: null });
+    const draftDoc = makeDoc({ id: 'doc-draft-1', name: 'DraftNotes.md', aiSummary: 'Existing server summary' });
+    let pollCalls = 0;
+
+    listCloudDocsApiMock.mockImplementation(async () => {
+      pollCalls += 1;
+      // Call 1: initial mount; Call 2: first queued poll (still pending on daemon); Call 3+: daemon completed!
+      const updatedQueued = pollCalls >= 3
+        ? { ...queuedDoc, aiSummary: 'Daemon summary arrived after first poll.', updatedAt: queuedDoc.updatedAt + 5000 }
+        : queuedDoc;
+      return {
+        folders: [],
+        docs: [updatedQueued, draftDoc],
+        sharedFolders: [],
+        sharedDocs: [],
+      };
+    });
+
+    generateCloudDocSummaryApiMock
+      .mockResolvedValueOnce({ status: 'skipped_unchanged', doc: draftDoc })
+      .mockResolvedValueOnce({ status: 'queued' });
+
+    generateCloudDocFolderSummariesApiMock
+      .mockResolvedValueOnce({
+        total: 105,
+        completed: 0,
+        queued: 0,
+        skippedUnchanged: 2,
+        skippedEmpty: 1,
+        failed: 1,
+        unavailable: 1,
+        truncated: true,
+        nextCursor: 'doc-100',
+        queuedDocIds: [],
+        updatedDocs: [],
+      })
+      .mockResolvedValueOnce({
+        total: 105,
+        completed: 1,
+        queued: 0,
+        skippedUnchanged: 104,
+        skippedEmpty: 0,
+        failed: 0,
+        unavailable: 0,
+        truncated: false,
+        nextCursor: null,
+        queuedDocIds: [],
+        updatedDocs: [],
+      });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-poll-1');
+
+    // 1. Open inline rename form, edit draft, trigger Generate returning skipped_unchanged -> draft MUST NOT be overwritten
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-draft-1'));
+    fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-draft-1'));
+    const summaryInput = (await screen.findByTestId('cloud-docs-ai-summary-input')) as HTMLInputElement;
+    fireEvent.input(summaryInput, { target: { value: 'My unsaved curated draft' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-ai-summary-generate-btn'));
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledWith('doc-draft-1');
+    });
+    expect((screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement).value).toBe('My unsaved curated draft');
+    fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
+
+    // 2. Mixed/truncated folder result shows actual failed/unavailable/empty/truncated notice (not "all up to date") & passes nextCursor on repeat click
+    fireEvent.click(screen.getByTestId('cloud-docs-generate-folder-summaries-btn'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenNthCalledWith(1, null, null);
+      const text = screen.getByTestId('cloud-docs-summary-notice').textContent ?? '';
+      expect(text).not.toMatch(/already have up-to-date|均已是最新/i);
+      expect(text).toMatch(/failed:\s*1/i);
+      expect(text).toMatch(/unavailable:\s*1/i);
+      expect(text).toMatch(/continue|继续/i);
+    });
+
+    fireEvent.click(screen.getByTestId('cloud-docs-generate-folder-summaries-btn'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenNthCalledWith(2, null, 'doc-100');
+    });
+
+    // 3. Queued summary polling resolves AFTER first refresh misses, updates subtitle live, and stops polling cleanly
+    vi.useFakeTimers();
+    try {
+      const listCallsBeforeQueue = listCloudDocsApiMock.mock.calls.length;
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-poll-1'));
+      fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-poll-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledWith('doc-poll-1');
+
+      // First poll at 2000ms still sees stale null summary
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(listCallsBeforeQueue + 1);
+      expect(screen.getByTestId('cloud-doc-row-doc-poll-1').textContent).not.toContain('Daemon summary arrived after first poll.');
+
+      // Second poll at +3000ms picks up daemon completion and updates subtitle live
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(listCallsBeforeQueue + 2);
+      expect(screen.getByTestId('cloud-doc-row-doc-poll-1').textContent).toContain('Daemon summary arrived after first poll.');
+
+      // Once resolved, no further polling timers fire
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(listCallsBeforeQueue + 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps polling past 28s across rename/move updatedAt changes until aiSummaryUpToDate becomes true while preserving inline drafts', async () => {
+    const staleDoc = makeDoc({
+      id: 'doc-long-1',
+      name: 'OldName.md',
+      aiSummary: 'Old stale summary',
+      aiSummarySource: 'auto',
+      aiSummaryUpToDate: false,
+    });
+    let listCall = 0;
+
+    listCloudDocsApiMock.mockImplementation(async () => {
+      listCall += 1;
+      // Calls 1..6 (0s..~40s): doc was renamed/moved (updatedAt changed!), still aiSummaryUpToDate: false & stale summary!
+      // Call 7 (~50s, well past the old 28s cutoff): late daemon summary arrives with aiSummaryUpToDate: true!
+      const completed = listCall >= 7;
+      return {
+        folders: [],
+        docs: [
+          completed
+            ? {
+                ...staleDoc,
+                name: 'RenamedName.md',
+                aiSummary: 'Fresh late daemon summary.',
+                aiSummaryUpToDate: true,
+                updatedAt: staleDoc.updatedAt + 9_000,
+              }
+            : listCall >= 3
+              ? {
+                  ...staleDoc,
+                  name: 'RenamedName.md',
+                  aiSummary: 'Old stale summary',
+                  aiSummaryUpToDate: false,
+                  updatedAt: staleDoc.updatedAt + 4_000,
+                }
+              : staleDoc,
+        ],
+        sharedFolders: [],
+        sharedDocs: [],
+      };
+    });
+
+    generateCloudDocSummaryApiMock.mockResolvedValueOnce({ status: 'queued' });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-long-1');
+
+    // Open inline edit and type an unsaved draft while queued generation is running
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-long-1'));
+      fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-long-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledWith('doc-long-1');
+
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-long-1'));
+      fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-long-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const draftInput = screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement;
+      fireEvent.input(draftInput, { target: { value: 'Unsaved user summary draft' } });
+
+      // Advance 35s (> 28s old cutoff): rename updated updatedAt at poll 2 (+5s), NOT treated as completion!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000);
+      });
+      // Still polling past 28s, row subtitle still shows stale summary, user draft is preserved
+      expect(listCloudDocsApiMock.mock.calls.length).toBeGreaterThanOrEqual(5);
+      expect(screen.getByTestId('cloud-doc-row-doc-long-1').textContent).toContain('Old stale summary');
+      expect((screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement).value).toBe('Unsaved user summary draft');
+
+      // Advance another 15s (total 50s -> poll 7): late completion with aiSummaryUpToDate: true arrives!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(screen.getByTestId('cloud-doc-row-doc-long-1').textContent).toContain('Fresh late daemon summary.');
+      expect((screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement).value).toBe('Unsaved user summary draft');
+
+      const settledCalls = listCloudDocsApiMock.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(settledCalls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops polling immediately and reports timeout or queue_full from authoritative server status', async () => {
+    const docTimeout = makeDoc({
+      id: 'doc-timeout-1',
+      name: 'SlowTimeout.md',
+      aiSummary: '',
+      aiSummaryUpToDate: false,
+      aiSummaryPending: true,
+      aiSummaryError: null,
+    });
+    const docFull = makeDoc({
+      id: 'doc-full-1',
+      name: 'QueueFull.md',
+      aiSummary: '',
+      aiSummaryUpToDate: false,
+      aiSummaryPending: false,
+      aiSummaryError: null,
+    });
+    let pollIdx = 0;
+    listCloudDocsApiMock.mockImplementation(async () => {
+      pollIdx += 1;
+      const resolvedDoc = pollIdx >= 2
+        ? { ...docTimeout, aiSummaryPending: false, aiSummaryError: 'timeout' as const }
+        : docTimeout;
+      return {
+        folders: [],
+        docs: [resolvedDoc, docFull],
+        sharedFolders: [],
+        sharedDocs: [],
+      };
+    });
+
+    generateCloudDocSummaryApiMock
+      .mockResolvedValueOnce({ status: 'queued' })
+      .mockRejectedValueOnce(new Error('429 {"error":"summary_queue_full"}'));
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-timeout-1');
+
+    // 1. Queued job that transitions to authoritative aiSummaryError='timeout' stops polling immediately and displays timeout notice
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-timeout-1'));
+      fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-timeout-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/timed out|超时/i);
+      const callsAfterTimeout = listCloudDocsApiMock.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(callsAfterTimeout);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. Single-doc 429 summary_queue_full shows queue-full notice cleanly
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-full-1'));
+    fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-full-1'));
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/queue is full|队列已满/i);
+    });
+  });
+
+  it('Round 4 P0#2: continues polling past 60m when job starts at minute 59 and completes cleanly at minute 62', async () => {
+    const startMs = Date.now();
+    const lateDoc = makeDoc({
+      id: 'doc-late-62m',
+      name: 'Late62m.md',
+      aiSummary: '',
+      aiSummaryUpToDate: false,
+      aiSummaryPending: true,
+      aiSummaryError: null,
+    });
+    listCloudDocsApiMock.mockImplementation(async () => {
+      const elapsed = Date.now() - startMs;
+      const done = elapsed >= 62 * 60_000;
+      return {
+        folders: [],
+        docs: [
+          done
+            ? {
+                ...lateDoc,
+                aiSummary: 'Completed at minute 62 after 59m start',
+                aiSummaryUpToDate: true,
+                aiSummaryPending: false,
+              }
+            : lateDoc,
+        ],
+        sharedFolders: [],
+        sharedDocs: [],
+      };
+    });
+    generateCloudDocSummaryApiMock.mockResolvedValue({ status: 'queued' });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-late-62m');
+
+    vi.useFakeTimers();
+    vi.setSystemTime(startMs);
+    try {
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-late-62m'));
+      fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-late-62m'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Advance past 60m (exact 61m): must STILL be waiting/polling and NOT display a premature timeout error!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(61 * 60_000);
+      });
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).not.toMatch(/timed out|超时/i);
+
+      // Advance to 62m30s: late summary settles cleanly!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(90_000);
+      });
+      expect(screen.getByText('Completed at minute 62 after 59m start')).toBeTruthy();
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).not.toMatch(/timed out|超时/i);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

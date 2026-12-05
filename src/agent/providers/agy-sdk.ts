@@ -28,6 +28,7 @@ import type { AgentMessage, MessageDelta, ToolCallEvent } from '../../../shared/
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import { NATIVE_AGENT_ADMISSION_MODES } from '../../../shared/native-collaboration-policy.js';
+import { isSlashControlCommandText } from '../../../shared/session-control-commands.js';
 import {
   AGY_CLI_BINARY,
   AGY_CLI_FLAG,
@@ -48,6 +49,7 @@ import { killProcessTree } from '../../util/kill-process-tree.js';
 import { execFileOffMain as execFileAsync } from '../../util/exec-helper.js';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { normalizeTransportCwd, resolveAgyPathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
 import {
   ensureAgyMcpConfigHasImcodesEntry,
@@ -56,6 +58,7 @@ import {
 } from '../../daemon/agy-mcp-config.js';
 import { confirmChildStop, confirmCapturedChildExit } from '../provider-stop-confirmation.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
+import { MCP_TOOL_CATALOG_MODES } from '../../../shared/mcp-tool-discovery.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import {
   MEMORY_MCP_PROVIDER_STATUS_REASON,
@@ -143,7 +146,12 @@ function asNumber(value: unknown): number | undefined {
 }
 
 function buildAgyMemoryMcpEnv(config: SessionConfig): Record<string, string> | undefined {
-  const env = getDefaultMcpServers(config)[IMCODES_MEMORY_MCP_SERVER_NAME]?.env;
+  const env = getDefaultMcpServers({
+    ...config,
+    providerId: config.providerId ?? AGY_SDK_PROVIDER_ID,
+  }, {
+    toolCatalogMode: MCP_TOOL_CATALOG_MODES.DYNAMIC,
+  })[IMCODES_MEMORY_MCP_SERVER_NAME]?.env;
   return env && Object.keys(env).length > 0 ? env : undefined;
 }
 
@@ -386,15 +394,14 @@ export class AgySdkProvider implements TransportProvider {
       throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'AG context owner changed', false);
     }
     const normalized = normalizeProviderPayload(payload, attachments, extraSystemPrompt);
-    const sessionSystemText = getProviderSystemTextParts(normalized).sessionSystemText;
-    const sessionContractKey = sessionSystemContractKey(sessionSystemText);
     const willRestart = !state.child || state.child.killed || state.child.exitCode !== null || state.childModel !== state.model;
-    const isSlashControl = normalized.userMessage?.trim().startsWith('/') === true;
-    const includeSessionSystemText = !isSlashControl && shouldInjectSessionSystemContract(willRestart ? undefined : state.sessionSystemTextInjected, sessionSystemText);
-    const prompt = isSlashControl
+    const isSlashControl = isSlashControlCommandText(normalized.userMessage);
+    const preCheckSystemText = getProviderSystemTextParts(normalized).sessionSystemText;
+    const preCheckIncludeSession = !isSlashControl && shouldInjectSessionSystemContract(willRestart ? undefined : state.sessionSystemTextInjected, preCheckSystemText);
+    const preCheckPrompt = isSlashControl
       ? (normalized.assembledMessage || normalized.userMessage)
-      : composeMessageSideProviderPrompt(normalized, { includeSessionSystemText });
-    if (!prompt.trim()) {
+      : composeMessageSideProviderPrompt(normalized, { includeSessionSystemText: preCheckIncludeSession });
+    if (!preCheckPrompt.trim()) {
       throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Cannot send an empty message to agy', false);
     }
 
@@ -432,15 +439,25 @@ export class AgySdkProvider implements TransportProvider {
       state.child = null;
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'agy process is not accepting input', true);
     }
+    const outboundPayload = rematerializeOutboundPayload(normalized);
+    const outboundSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+    const outboundSessionContractKey = sessionSystemContractKey(outboundSessionSystemText);
+    const outboundIncludeSessionSystemText = !isSlashControl && shouldInjectSessionSystemContract(
+      willRestart ? undefined : state.sessionSystemTextInjected,
+      outboundSessionSystemText,
+    );
+    const outboundPrompt = isSlashControl
+      ? (outboundPayload.assembledMessage || outboundPayload.userMessage)
+      : composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
     state.cancelled = false;
-    if (includeSessionSystemText) state.sessionSystemTextInjected = sessionContractKey;
-    state.contextUsage.beginPrompt(prompt);
+    if (outboundIncludeSessionSystemText) state.sessionSystemTextInjected = outboundSessionContractKey;
+    state.contextUsage.beginPrompt(outboundPrompt);
     state.inflightTurns += 1;
-    const input = { promptHash: hashAgyPrompt(prompt), sentAt: Date.now() };
+    const input = { promptHash: hashAgyPrompt(outboundPrompt), sentAt: Date.now() };
     state.pendingInputs.push(input);
     this.emitStatus(sessionId, state, { status: 'thinking', label: 'Thinking...' });
     // Appending while a turn is running is intentional: agy queues user events and runs them in order.
-    child.stdin.write(encodeAgyUserLine(prompt), (err) => {
+    child.stdin.write(encodeAgyUserLine(outboundPrompt), (err) => {
       if (!err || state.child !== child || state.cancelled || this.sessions.get(sessionId) !== state) return;
       const index = state.pendingInputs.indexOf(input);
       if (index >= 0) state.pendingInputs.splice(index, 1);

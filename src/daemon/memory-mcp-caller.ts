@@ -5,12 +5,15 @@ import { isMemoryScope, validateMemoryScopeIdentity } from '../../shared/memory-
 import { isValidImcodesSessionName } from '../../shared/session-scope.js';
 import { createMemoryToolCaller, type MemoryToolCaller } from '../context/memory-read-tools.js';
 
-export type MemoryMcpTransport = 'stdio' | 'in_process';
+export type MemoryMcpTransport = 'stdio' | 'in_process' | 'streamable_http';
 
 export interface McpRuntimeCaller {
   userId: string;
   namespace: ContextNamespace;
   sessionName: string | null;
+  /** Bound daemon runtime instance & epoch captured from the verified SessionRecord (for in_process / streamable_http). */
+  sessionInstanceId?: string | null;
+  runtimeEpoch?: string | null;
   /** Separate write attribution for supervised helpers; authorization stays owner-scoped. */
   sourceSessionName?: string | null;
   projectName: string | null;

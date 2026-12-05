@@ -11,6 +11,10 @@ import { isControlledNodeId } from '../../../shared/controlled-node-identity.js'
 import { MACHINE_IDENTITY_UNAVAILABLE } from '../../../shared/machine-reference.js';
 import { activeUserExistsSql } from '../security/user-status.js';
 import { IS_MEMBER_OF_A_MACHINE_GROUP } from '../share/machine-access.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from '../security/effective-team-membership.js';
 
 export interface RemoteDesktopWallHost {
   hostId: string;
@@ -70,6 +74,18 @@ async function resolveHost(
   identity: string,
   now: number,
 ): Promise<RemoteDesktopWallHost | null> {
+  const useEffectiveTeams = isEffectiveTeamMembershipPluginActive();
+  const effectiveTeamIds = useEffectiveTeams ? (await resolveEffectiveTeamIds(db, userId)).allTeamIds : null;
+  const memberPredicate = effectiveTeamIds !== null
+    ? `EXISTS (
+         SELECT 1 FROM machine_groups mg
+          WHERE mg.server_id = s.id
+            AND mg.team_id = ANY($6::text[])
+       )`
+    : IS_MEMBER_OF_A_MACHINE_GROUP;
+  const params = effectiveTeamIds !== null
+    ? [userId, identity, now, NODE_ROLE.CONTROLLED, MACHINE_PRESENCE_STALENESS_MS, effectiveTeamIds]
+    : [userId, identity, now, NODE_ROLE.CONTROLLED, MACHINE_PRESENCE_STALENESS_MS];
   const row = await db.queryOne<HostRow>(
     `SELECT h.id AS host_id, endpoint.server_id, s.node_id, s.ref_name, s.display_name,
             s.status, s.last_heartbeat_at, s.exec_enabled, s.os, s.node_role,
@@ -94,7 +110,7 @@ async function resolveHost(
                 AND (sh.expires_at IS NULL OR sh.expires_at > $3)
              UNION ALL
              SELECT 'participant', 2, 1, 0
-              WHERE s.user_id <> $1 AND ${IS_MEMBER_OF_A_MACHINE_GROUP}
+              WHERE s.user_id <> $1 AND ${memberPredicate}
            ) candidate
           ORDER BY candidate.role_rank DESC, candidate.execute_rank DESC, candidate.source_rank DESC
           LIMIT 1
@@ -115,7 +131,7 @@ async function resolveHost(
       END,
       CASE WHEN s.node_role = $4 THEN 0 ELSE 1 END, endpoint.server_id
       LIMIT 1`,
-    [userId, identity, now, NODE_ROLE.CONTROLLED, MACHINE_PRESENCE_STALENESS_MS],
+    params,
   );
   if (!row || (row.node_role === NODE_ROLE.CONTROLLED && !isControlledNodeId(row.node_id))) return null;
   const capabilities = validateControlledNodeCapabilities(row.controlled_capabilities);

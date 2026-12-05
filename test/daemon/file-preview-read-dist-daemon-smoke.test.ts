@@ -112,9 +112,16 @@ if (!distReady && distRequired) {
       const script = `
         import { handleWebCommand } from ${JSON.stringify(`file://${distCommandHandlerPath}`)};
         import { shutdownDefaultPreviewReadCoordinatorForDaemon } from ${JSON.stringify(`file://${distCoordinatorPath}`)};
-        import { shutdownDefaultFsListWorkerPoolForDaemon } from ${JSON.stringify(`file://${distFsListPoolPath}`)};
-        const startedAt = Date.now();
-        const responses = [];
+        import { FsListWorkerPool, shutdownDefaultFsListWorkerPoolForDaemon } from ${JSON.stringify(`file://${distFsListPoolPath}`)};
+        let startedAt = 0;
+        let responses = [];
+        const dispatchStages = [];
+        let stage = 'warmup';
+        const originalDispatch = FsListWorkerPool.prototype.dispatch;
+        FsListWorkerPool.prototype.dispatch = function (...args) {
+          dispatchStages.push(stage);
+          return originalDispatch.apply(this, args);
+        };
         const serverLink = {
           send(message) {
             responses.push({ ...message, at: Date.now() - startedAt });
@@ -134,14 +141,27 @@ if (!distReady && distRequired) {
           };
           poll();
         });
+        // Warm up DefaultFsListWorkerPool using a distinct cache key (includeSymlinkNames: true)
+        // so cold worker_thread spawn finishes first while timed ls-1 still hits the warm worker pool.
+        handleWebCommand({ type: 'fs.ls', path: process.env.PROJECT_DIR, requestId: 'ls-warmup', includeFiles: true, includeSymlinkNames: true }, serverLink);
+        const warmup = await waitFor(
+          () => responses.find((message) => message.type === 'fs.ls_response' && message.requestId === 'ls-warmup'),
+          'fs.ls warmup',
+        );
+        if (warmup.status !== 'ok') {
+          throw new Error('fs.ls warmup failed: ' + JSON.stringify(warmup));
+        }
+        responses = [];
+        stage = 'concurrent';
+        startedAt = Date.now();
         handleWebCommand({ type: 'fs.read', path: process.env.FILE_ONE, requestId: 'read-1' }, serverLink);
         handleWebCommand({ type: 'fs.read', path: process.env.FILE_TWO, requestId: 'read-2' }, serverLink);
         handleWebCommand({ type: 'fs.ls', path: process.env.PROJECT_DIR, requestId: 'ls-1', includeFiles: true }, serverLink);
-        await waitFor(() => responses.find((message) => message.type === 'fs.ls_response'), 'fs.ls');
+        await waitFor(() => responses.find((message) => message.type === 'fs.ls_response' && message.requestId === 'ls-1'), 'fs.ls');
         await waitFor(() => responses.filter((message) => message.type === 'fs.read_response').length >= 2, 'fs.read responses');
         await shutdownDefaultPreviewReadCoordinatorForDaemon();
         await shutdownDefaultFsListWorkerPoolForDaemon();
-        console.log(JSON.stringify(responses));
+        console.log(JSON.stringify({ responses, dispatchStages }));
       `;
       await writeFile(runner, script);
       const env: NodeJS.ProcessEnv = {
@@ -160,12 +180,18 @@ if (!distReady && distRequired) {
         env,
         maxBuffer: 1024 * 1024,
       });
-      const lastLine = stdout.trim().split(/\r?\n/).at(-1) ?? '[]';
-      const responses = JSON.parse(lastLine) as Array<Record<string, unknown>>;
+      const lastLine = stdout.trim().split(/\r?\n/).at(-1) ?? '{}';
+      const parsed = JSON.parse(lastLine) as {
+        responses: Array<Record<string, unknown>>;
+        dispatchStages: string[];
+      };
+      const { responses, dispatchStages } = parsed;
       const listing = responses.find((response) => response.type === 'fs.ls_response');
       const readResponses = responses.filter((response) => response.type === 'fs.read_response');
       const firstReadAt = Math.min(...readResponses.map((response) => Number(response.at)));
 
+      expect(dispatchStages).toEqual(['warmup', 'concurrent']);
+      expect(responses.some((response) => response.requestId === 'ls-warmup')).toBe(false);
       expect(listing).toMatchObject({ requestId: 'ls-1', status: 'ok' });
       expect(readResponses).toHaveLength(2);
       expect(Number(listing?.at)).toBeLessThan(firstReadAt);

@@ -56,10 +56,13 @@ const INTERNAL_VIRTUAL_HOSTS = new Set([
 export const ALLOWED_WEB_PERMISSIONS = new Set<string>([
   'clipboard-read',
   'clipboard-sanitized-write',
+  'clipboard-write',
   'media',
   'fullscreen',
   'keyboardLock',
   'notifications',
+  'loopback-network',
+  'local-network-access',
 ]);
 
 function parseHttpOrigin(rawUrl: string): { protocol: 'http:' | 'https:'; origin: string } | null {
@@ -92,6 +95,23 @@ export function isSameActiveOrigin(
   const parsed = parseHttpOrigin(rawUrl);
   if (!parsed) return false;
   return parsed.origin === activeOrigin && trustedOrigins.has(parsed.origin);
+}
+
+/**
+ * Same-origin `/api/downloads/` links must open externally in the system browser
+ * rather than opening a blank child BrowserWindow inside Electron.
+ */
+export function isSameOriginDownloadUrl(
+  rawUrl: string,
+  activeOrigin: string | null,
+  trustedOrigins: ReadonlySet<string>,
+): boolean {
+  if (!isSameActiveOrigin(rawUrl, activeOrigin, trustedOrigins)) return false;
+  try {
+    return new URL(rawUrl).pathname.startsWith('/api/downloads/');
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -196,6 +216,7 @@ export interface ChildWindowSecurityGuardOptions {
   preloadPath?: string;
   externalDocsHosts?: readonly string[];
   onChildWindowCreated?: (childWindow: ChildWindowLike) => void;
+  isAllowedSubframeUrl?: (url: string) => boolean;
 }
 
 export interface WindowSecurityGuardOptions {
@@ -216,6 +237,7 @@ export interface WindowSecurityGuardOptions {
   onWebContentsNavigatedAway?: (webContents: unknown) => void;
   preloadPath?: string;
   externalDocsHosts?: readonly string[];
+  isAllowedSubframeUrl?: (url: string) => boolean;
 }
 
 /**
@@ -231,9 +253,19 @@ export function attachChildWindowSecurityGuards(options: ChildWindowSecurityGuar
     preloadPath,
     externalDocsHosts,
     onChildWindowCreated,
+    isAllowedSubframeUrl,
   } = options;
 
-  const enforceNavigation = (event: PreventableEventLike, targetUrl: string) => {
+  const enforceNavigation = (event: PreventableEventLike, targetUrl: string, _isInPlace?: unknown, isMainFrame?: unknown) => {
+    const mainFrame = (event as { isMainFrame?: unknown }).isMainFrame;
+    const isTopFrame = typeof mainFrame === 'boolean'
+      ? mainFrame
+      : typeof isMainFrame === 'boolean'
+        ? isMainFrame
+        : true;
+    if (!isTopFrame && isAllowedSubframeUrl?.(targetUrl)) {
+      return;
+    }
     if (!isSameActiveOrigin(targetUrl, getActiveOrigin(), getTrustedOrigins())) {
       event.preventDefault();
     }
@@ -246,7 +278,15 @@ export function attachChildWindowSecurityGuards(options: ChildWindowSecurityGuar
   });
 
   webContents.setWindowOpenHandler(({ url }) => {
-    if (isSameActiveOrigin(url, getActiveOrigin(), getTrustedOrigins())) {
+    const activeOrigin = getActiveOrigin();
+    const trustedOrigins = getTrustedOrigins();
+    if (isSameOriginDownloadUrl(url, activeOrigin, trustedOrigins)) {
+      if (isAllowedExternalUrl(url, externalDocsHosts)) {
+        void Promise.resolve(openExternal(url)).catch(() => {});
+      }
+      return { action: 'deny' };
+    }
+    if (isSameActiveOrigin(url, activeOrigin, trustedOrigins)) {
       return {
         action: 'allow',
         overrideBrowserWindowOptions: buildChildWindowOptions(preloadPath),
@@ -268,6 +308,7 @@ export function attachChildWindowSecurityGuards(options: ChildWindowSecurityGuar
       preloadPath,
       externalDocsHosts,
       onChildWindowCreated,
+      isAllowedSubframeUrl,
     });
   });
 }
@@ -300,6 +341,7 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
     onWebContentsNavigatedAway,
     preloadPath,
     externalDocsHosts,
+    isAllowedSubframeUrl,
   } = options;
 
   const allowedWebContents = new Set<unknown>([webContents]);
@@ -327,6 +369,7 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
     openExternal,
     preloadPath,
     externalDocsHosts,
+    isAllowedSubframeUrl,
     onChildWindowCreated: (childWindow) => {
       allowedWebContents.add(childWindow.webContents);
       onWebContentsAdded?.(childWindow.webContents);

@@ -1,5 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useTranslation } from 'react-i18next';
+import { sanitizePublicLinkHref } from '../link-detection.js';
+import { formatCopyReference } from '../util/dom-to-text.js';
 
 export interface LoopbackHttpTarget {
   port: number;
@@ -34,6 +36,7 @@ export function parseLoopbackHttpTarget(value: string): LoopbackHttpTarget | nul
 
 interface Props {
   href: string;
+  copyLabel?: string;
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   onUrlClick?: (url: string) => void;
   children: ComponentChildren;
@@ -43,22 +46,29 @@ function openNewTab(url: string): void {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-export function ChatLoopbackLink({ href, onOpenLocalWebPreview, onUrlClick, children }: Props) {
+export function ChatLoopbackLink({ href, copyLabel, onOpenLocalWebPreview, onUrlClick, children }: Props) {
   const { t } = useTranslation();
-  const target = parseLoopbackHttpTarget(href);
+  const safeHref = sanitizePublicLinkHref(href);
+  if (!safeHref) {
+    return <span class="chat-unsafe-link">{children}</span>;
+  }
+
+  const target = parseLoopbackHttpTarget(safeHref);
+  const copyText = copyLabel ? formatCopyReference(safeHref, copyLabel) : undefined;
 
   if (!target || !onOpenLocalWebPreview) {
     return (
       <a
         class="chat-external-link"
-        href={href}
-        title={href}
+        href={safeHref}
+        data-copy-text={copyText}
+        title={safeHref}
         target="_blank"
         rel="noopener noreferrer"
         onClick={(event: Event) => {
           if (!onUrlClick) return;
           event.preventDefault();
-          onUrlClick(href);
+          onUrlClick(safeHref);
         }}
       >
         {children}
@@ -70,7 +80,8 @@ export function ChatLoopbackLink({ href, onOpenLocalWebPreview, onUrlClick, chil
     <span class="chat-loopback-link">
       <a
         class="chat-external-link"
-        href={href}
+        href={safeHref}
+        data-copy-text={copyText}
         title={t('chat.local_link_proxy_default')}
         onClick={(event: Event) => {
           event.preventDefault();
@@ -90,7 +101,7 @@ export function ChatLoopbackLink({ href, onOpenLocalWebPreview, onUrlClick, chil
         <button
           type="button"
           class="chat-loopback-action"
-          onClick={() => openNewTab(href)}
+          onClick={() => openNewTab(safeHref)}
         >
           {t('chat.local_link_direct_open')}
         </button>

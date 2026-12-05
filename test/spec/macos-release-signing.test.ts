@@ -1,12 +1,18 @@
-import { describe, it, expect } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it, expect, vi } from 'vitest';
 import {
   assertSigningMaterialRemoved,
   buildNotarizationRecord,
   buildSecurityFindIdentityArgs,
   buildUnstapledNotarizationRecord,
+  isTransientCodesignTimestampFailure,
+  MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS,
   macosArtifactCanBeSubmittedDirectly,
   macosArtifactSupportsStapling,
   parseNotarizationSubmission,
+  runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
 } from '../../scripts/macos-release-signing.mjs';
 import { readSource } from '../helpers/read-source.js';
@@ -244,5 +250,346 @@ describe('what may be submitted versus what may be stapled', () => {
     ]);
     const source = readSource('scripts/macos-release-signing.mjs');
     expect(source).toContain('buildSecurityFindIdentityArgs(keychainPath, certificateType)');
+  });
+});
+
+describe('macOS codesign --timestamp transient TSA retry', () => {
+  it('classifies transient TSA failures while leaving certificate and entitlement errors non-retryable', () => {
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/worker: A timestamp was expected but was not found.\n',
+      }),
+    ).toBe(true);
+    expect(
+      isTransientCodesignTimestampFailure(new Error('The timestamp service is not available')),
+    ).toBe(true);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'Could not resolve host timestamp.apple.com',
+      }),
+    ).toBe(true);
+
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'errSecInternalComponent',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'Developer ID Application: missing: no identity found',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'invalid entitlements plist',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'timestamp service',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'connection timed out',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/timestamp service/worker: no identity found\n',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/timestamp service/entitlements.plist: cannot read entitlement data\n',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/A timestamp was expected but was not found/missing: No such file or directory\n',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure(
+        Object.assign(
+          new Error('codesign --force --timestamp /tmp/timestamp service/worker failed (1): no identity found'),
+          { stderr: 'BAD_ID: no identity found\n', stdout: '' },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure(
+        Object.assign(
+          new Error('codesign --force --timestamp /tmp/timestamp service/worker failed (1): error: The specified item could not be found in the keychain.'),
+          { stderr: 'error: The specified item could not be found in the keychain.\n', stdout: '' },
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'error: The specified item could not be found in the keychain.\nA timestamp was expected but was not found.\n',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: '/tmp/timestamp service/worker: A timestamp was expected but was not found.\n',
+      }),
+    ).toBe(true);
+    expect(
+      isTransientCodesignTimestampFailure({
+        stderr: 'timestamp.apple.com: connection timed out\n',
+      }),
+    ).toBe(true);
+  });
+
+  it('retries transient TSA errors for --timestamp invocations and succeeds when a retry passes', () => {
+    let calls = 0;
+    const sleep = vi.fn();
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const result = runCodesignWithTimestampRetry(
+        'codesign',
+        ['--force', '--timestamp', '--sign', 'ABC', '/tmp/bin'],
+        {},
+        {
+          retryDelaysSeconds: MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS,
+          sleep,
+          run: () => {
+            calls += 1;
+            if (calls < 3) {
+              const err = new Error('codesign failed') as Error & { stderr?: string };
+              err.stderr = '/tmp/bin: A timestamp was expected but was not found.\n';
+              throw err;
+            }
+            return 'signed';
+          },
+        },
+      );
+
+      expect(result).toBe('signed');
+      expect(calls).toBe(3);
+      expect(sleep).toHaveBeenCalledTimes(2);
+      expect(sleep).toHaveBeenNthCalledWith(1, MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS[0]);
+      expect(sleep).toHaveBeenNthCalledWith(2, MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS[1]);
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('fails immediately without retrying on non-TSA codesign errors', () => {
+    let calls = 0;
+    const sleep = vi.fn();
+    expect(() =>
+      runCodesignWithTimestampRetry(
+        'codesign',
+        ['--force', '--timestamp', '--sign', 'BAD_ID', '/tmp/bin'],
+        {},
+        {
+          retryDelaysSeconds: [0, 0],
+          sleep,
+          run: () => {
+            calls += 1;
+            const err = new Error('BAD_ID: no identity found') as Error & { stderr?: string };
+            err.stderr = 'BAD_ID: no identity found';
+            throw err;
+          },
+        },
+      ),
+    ).toThrow(/no identity found/);
+    expect(calls).toBe(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('never retries when --timestamp is absent or invocation is ad-hoc / verify', () => {
+    for (const args of [
+      ['--force', '--sign', '-', '/tmp/bin'],
+      ['--verify', '--deep', '--strict', '/tmp/bin'],
+      ['--force', '--timestamp', '--sign', '-', '/tmp/bin'],
+      ['--force', '--timestamp', '--sign=-', '/tmp/bin'],
+      ['--verify', '--deep', '--strict', '--timestamp', '/tmp/bin'],
+    ]) {
+      let calls = 0;
+      const sleep = vi.fn();
+      expect(() =>
+        runCodesignWithTimestampRetry(
+          'codesign',
+          args,
+          {},
+          {
+            retryDelaysSeconds: [0, 0],
+            sleep,
+            run: () => {
+              calls += 1;
+              const err = new Error('codesign failed') as Error & { stderr?: string };
+              err.stderr = 'A timestamp was expected but was not found.';
+              throw err;
+            },
+          },
+        ),
+      ).toThrow(/codesign failed/);
+      expect(calls).toBe(1);
+      expect(sleep).not.toHaveBeenCalled();
+    }
+  });
+
+  it('throws the preserved failure when retries are exhausted', () => {
+    let calls = 0;
+    const sleep = vi.fn();
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      expect(() =>
+        runCodesignWithTimestampRetry(
+          'codesign',
+          ['--force', '--timestamp', '--sign', 'ABC', '/tmp/bin'],
+          {},
+          {
+            retryDelaysSeconds: [0, 0],
+            sleep,
+            run: () => {
+              calls += 1;
+              const err = new Error(`attempt ${calls}: codesign failed`) as Error & { stderr?: string };
+              err.stderr = '/tmp/bin: A timestamp was expected but was not found.\n';
+              throw err;
+            },
+          },
+        ),
+      ).toThrow(/attempt 3: codesign failed/);
+      expect(calls).toBe(3);
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('captures and forwards stderr in defaultRunCodesign so transient TSA retries work end-to-end', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codesign-retry-test-'));
+    const counterFile = join(dir, 'count.txt');
+    const scriptFile = join(dir, 'fake-codesign.cjs');
+    writeFileSync(counterFile, '0', 'utf8');
+    writeFileSync(
+      scriptFile,
+      [
+        'const fs = require("node:fs");',
+        `const p = ${JSON.stringify(counterFile)};`,
+        'const n = Number(fs.readFileSync(p).toString("utf8")) + 1;',
+        'fs.writeFileSync(p, String(n), "utf8");',
+        'if (n === 1) { process.stderr.write("/tmp/bin: A timestamp was expected but was not found.\\n"); process.exit(1); }',
+        'process.stdout.write("signed-ok\\n");',
+      ].join('\n'),
+      'utf8',
+    );
+    const capturedStdout: string[] = [];
+    const capturedStderr: string[] = [];
+    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      capturedStdout.push(String(chunk));
+      return true;
+    });
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      capturedStderr.push(String(chunk));
+      return true;
+    });
+    try {
+      const output = runCodesignWithTimestampRetry(
+        process.execPath,
+        [scriptFile, '--timestamp'],
+        {},
+        { retryDelaysSeconds: [0, 0] },
+      );
+      expect(output).toBe('signed-ok\n');
+      expect(readFileSync(counterFile).toString('utf8')).toBe('2');
+      expect(capturedStderr.join('')).toContain('A timestamp was expected but was not found.');
+      expect(capturedStderr.join('')).toContain('retry 2/3 in 0s');
+      expect(capturedStdout.join('')).toContain('signed-ok');
+    } finally {
+      stdoutSpy.mockRestore();
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not retry defaultRunCodesign when argv or stderr path contains timestamp wording alongside permanent errors', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codesign-perm-counterexample-'));
+    const tsaNamedDir = join(dir, 'timestamp service');
+    mkdirSync(tsaNamedDir, { recursive: true });
+    const targetPath = join(tsaNamedDir, 'worker');
+    writeFileSync(targetPath, '', 'utf8');
+
+    try {
+      for (const diagnostic of [
+        `${targetPath}: no identity found`,
+        `${targetPath}: error: The specified item could not be found in the keychain.`,
+        'error: The specified item could not be found in the keychain.',
+        'error: The specified item could not be found in the keychain.\nA timestamp was expected but was not found.',
+        `${join(tsaNamedDir, 'entitlements.plist')}: cannot read entitlement data`,
+      ]) {
+        const counterFile = join(dir, 'count.txt');
+        const scriptFile = join(dir, 'fake-codesign-perm.cjs');
+        writeFileSync(counterFile, '0', 'utf8');
+        writeFileSync(
+          scriptFile,
+          [
+            'const fs = require("node:fs");',
+            `const p = ${JSON.stringify(counterFile)};`,
+            'const n = Number(fs.readFileSync(p).toString("utf8")) + 1;',
+            'fs.writeFileSync(p, String(n), "utf8");',
+            `process.stderr.write(${JSON.stringify(`${diagnostic}\n`)});`,
+            'process.exit(1);',
+          ].join('\n'),
+          'utf8',
+        );
+        const sleep = vi.fn();
+        const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+          expect(() =>
+            runCodesignWithTimestampRetry(
+              process.execPath,
+              [scriptFile, '--force', '--timestamp', '--sign', '0'.repeat(40), targetPath],
+              {},
+              { retryDelaysSeconds: [2, 5], sleep },
+            ),
+          ).toThrow();
+          expect(readFileSync(counterFile).toString('utf8')).toBe('1');
+          expect(sleep).not.toHaveBeenCalled();
+        } finally {
+          stderrSpy.mockRestore();
+        }
+      }
+
+      if (existsSync('/usr/bin/codesign')) {
+        const sleep = vi.fn();
+        const capturedStderr: string[] = [];
+        const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+          capturedStderr.push(String(chunk));
+          return true;
+        });
+        try {
+          expect(() =>
+            runCodesignWithTimestampRetry(
+              '/usr/bin/codesign',
+              ['--force', '--timestamp', '--options', 'runtime', '--sign', '0'.repeat(40), targetPath],
+              {},
+              { retryDelaysSeconds: [2, 5], sleep },
+            ),
+          ).toThrow(/no identity found|The specified item could not be found in the keychain/i);
+          expect(sleep).not.toHaveBeenCalled();
+          expect(capturedStderr.join('')).not.toContain('transient TSA failure; retry');
+        } finally {
+          stderrSpy.mockRestore();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes every explicit --timestamp codesign site through runCodesignWithTimestampRetry', () => {
+    for (const file of [
+      'scripts/build-macos-remote-desktop-release.mjs',
+      'scripts/build-node-exe.mjs',
+      'scripts/build-daemon-runtime.mjs',
+      'scripts/build-aidesk-app.mjs',
+    ]) {
+      const source = readSource(file);
+      expect(source).toContain('runCodesignWithTimestampRetry');
+    }
   });
 });

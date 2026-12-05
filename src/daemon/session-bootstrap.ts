@@ -1,6 +1,7 @@
 import type { SessionRecord } from '../store/session-store.js';
 import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
 import type { WorkerSessionSnapshot } from '../../shared/worker-session-snapshot.js';
+import { resolveVersionedTransportConfig } from '../../shared/supervision-config.js';
 
 export interface WorkerSessionPersistBody {
   projectName: string;
@@ -61,16 +62,14 @@ export function mergeWorkerSessionSnapshot(
   snapshot: WorkerSessionSnapshot,
 ): SessionRecord {
   const serverConfig = snapshot.transport_config ?? undefined;
-  // Merge strategy: the server's `transport_config` column defaults to `{}` at row
-  // creation and stays there until someone explicitly pushes supervision settings.
-  // A plain overwrite (`serverConfig ?? existing`) would wipe client-set supervision
-  // every time the daemon syncs on startup — the reason users reported auto-mode
-  // "turning itself off". Instead, layer the existing config underneath the server's
-  // so server-side edits still win key-by-key while untouched keys (like `supervision`)
-  // survive the round-trip.
-  const mergedTransportConfig: Record<string, unknown> | undefined = serverConfig
-    ? { ...(existing?.transportConfig ?? {}), ...serverConfig }
-    : existing?.transportConfig;
+  const resolvedTransport = resolveVersionedTransportConfig({
+    existingConfig: existing?.transportConfig,
+    existingVersion: existing?.transportConfigVersion,
+    hasIncomingConfig: snapshot.transport_config !== undefined,
+    incomingConfig: serverConfig,
+    incomingVersion: snapshot.updated_at,
+    layerExistingOnUnversionedInit: true,
+  });
   return {
     ...(existing ?? {}),
     name: snapshot.name,
@@ -84,7 +83,10 @@ export function mergeWorkerSessionSnapshot(
     activeModel: snapshot.active_model ?? existing?.activeModel,
     modelDisplay: snapshot.active_model ?? existing?.modelDisplay,
     effort: snapshot.effort ?? existing?.effort,
-    transportConfig: mergedTransportConfig,
+    transportConfig: resolvedTransport.transportConfig,
+    ...(resolvedTransport.transportConfigVersion !== undefined
+      ? { transportConfigVersion: resolvedTransport.transportConfigVersion }
+      : {}),
     restarts: existing?.restarts ?? 0,
     restartTimestamps: existing?.restartTimestamps ?? [],
     createdAt: existing?.createdAt ?? Date.now(),

@@ -3,6 +3,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { h } from 'preact';
+import { useLayoutEffect } from 'preact/hooks';
 import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/preact';
 import { GIT_REMOTE_CLONE_CAPABILITY_V1 } from '../../../shared/git-remote-url.js';
 import { CODEX_MODEL_IDS, selectLatestCodexSolModel } from '../../../src/shared/models/options.js';
@@ -12,6 +13,7 @@ import { HERMES_AGENT_PROVIDER_ID } from '../../../shared/hermes-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../../shared/agent-types.js';
 import { AGENT_AVAILABILITY_MSG } from '../../../shared/agent-availability.js';
 import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
+import { buildReadableProjectDir } from '../../src/util/project-dir-slug.js';
 
 const {
   fetchSessionIdentityProfileMock,
@@ -28,6 +30,10 @@ vi.mock('../../src/api.js', async (importOriginal) => ({
   fetchSessionIdentityProfile: (...args: unknown[]) => fetchSessionIdentityProfileMock(...args),
   saveSessionIdentityProfile: (...args: unknown[]) => saveSessionIdentityProfileMock(...args),
   clearSessionIdentityProfile: (...args: unknown[]) => clearSessionIdentityProfileMock(...args),
+}));
+
+vi.mock('../../src/session-identity-refresh.js', () => ({
+  requestSessionIdentityRefresh: vi.fn(async () => {}),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -63,7 +69,7 @@ vi.mock('../../src/components/file-browser-lazy.js', () => ({
   ),
 }));
 
-import { NewSessionDialog } from '../../src/components/NewSessionDialog.js';
+import { NewSessionDialog, PROJECT_DIR_LIST_TIMEOUT_MS } from '../../src/components/NewSessionDialog.js';
 
 const makeWs = () => {
   const handlers = new Set<(msg: unknown) => void>();
@@ -618,16 +624,22 @@ describe('NewSessionDialog', () => {
 
     fireEvent.click(screen.getByLabelText(/custom_provider_sdk/i));
 
-    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
-    expect(getAgentButton('claude-code-sdk').disabled).toBe(false);
+    await waitFor(() => expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true'));
+    expect(getAgentButton('codex-sdk').disabled).toBe(false);
     expect(screen.getByText('custom_provider_preset')).toBeDefined();
+    // CLI process runners are hidden when custom provider SDK is enabled
+    expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+    // Hidden transport choice (qwen) stays rendered with display:none
+    const hiddenQwenBtn = document.querySelector('[data-agent-type="qwen"]') as HTMLButtonElement | null;
+    expect(hiddenQwenBtn).not.toBeNull();
+    expect(hiddenQwenBtn!.style.display).toBe('none');
 
-    // DSH and Pi are selectable compatibility layers; unsupported transports
-    // DSH, Pi, and Codex are selectable compatibility layers; unsupported transports
+    // DSH, Pi, and Claude Code SDK are selectable compatibility layers; unsupported transports
     // (such as gemini-sdk) are removed from the expanded card selector.
     expect(getAgentButton('deepseek-harness')).toBeDefined();
     expect(getAgentButton('pi')).toBeDefined();
-    expect(getAgentButton('codex-sdk')).toBeDefined();
+    expect(getAgentButton('claude-code-sdk')).toBeDefined();
     expect(document.querySelector('[data-agent-type="gemini-sdk"]')).toBeNull();
 
     selectAgent('deepseek-harness');
@@ -673,7 +685,7 @@ describe('NewSessionDialog', () => {
     fireEvent.click(toggle);
 
     await waitFor(() => {
-      expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true');
+      expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true');
       expect(screen.getByText('custom_provider_preset')).toBeDefined();
       expect((screen.getByLabelText(/custom_provider_sdk/i) as HTMLInputElement).checked).toBe(true);
     });
@@ -693,7 +705,7 @@ describe('NewSessionDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: /start/i }));
     const ccPayload = ws.sendSessionCommand.mock.calls[0]?.[1];
     expect(ccPayload?.agentType).toBe('claude-code-sdk');
-    expect(ccPayload?.requestedModel).toBeUndefined();
+    expect(ccPayload?.requestedModel).toBe('opus[1M]');
 
     // Switch back to agy-sdk, then toggle custom provider mode on & off: restores agy-sdk
     selectAgent(AGY_SDK_PROVIDER_ID);
@@ -701,7 +713,7 @@ describe('NewSessionDialog', () => {
 
     const toggle = screen.getByLabelText(/custom_provider_sdk/i) as HTMLInputElement;
     fireEvent.click(toggle);
-    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
+    await waitFor(() => expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true'));
 
     fireEvent.click(toggle);
     await waitFor(() => expect(getAgentButton(AGY_SDK_PROVIDER_ID).getAttribute('aria-pressed')).toBe('true'));
@@ -806,13 +818,15 @@ describe('NewSessionDialog', () => {
   it('saves qwen presets with the new default env template', async () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const listReq1 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.list_response', requestId: listReq1.requestId, presets: [] }));
 
     selectAgent('qwen');
     await waitFor(() => expect(screen.getByText('compatible_api_via_qwen')).toBeDefined());
 
     fireEvent.click(screen.getByText('api_provider_add_edit'));
-    fireEvent.input(screen.getByPlaceholderText('e.g. MiniMax'), { target: { value: 'MiniMax' } });
-    fireEvent.click(screen.getByRole('button', { name: /save preset/i }));
+    fireEvent.input(screen.getByPlaceholderText('namePlaceholder'), { target: { value: 'MiniMax' } });
+    fireEvent.click(screen.getByRole('button', { name: 'savePresetButton' }));
 
     expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'cc.presets.save',
@@ -838,19 +852,21 @@ describe('NewSessionDialog', () => {
   it('saves OpenAI compatible preset when selected in preset editor', async () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const listReq2 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.list_response', requestId: listReq2.requestId, presets: [] }));
 
     selectAgent('qwen');
     await waitFor(() => expect(screen.getByText('compatible_api_via_qwen')).toBeDefined());
 
     fireEvent.click(screen.getByText('api_provider_add_edit'));
-    const openaiRadio = screen.getByLabelText(/OpenAI Compatible/i);
+    const openaiRadio = screen.getByLabelText(/protocolOpenAi/i);
     fireEvent.click(openaiRadio);
 
     expect((screen.getByDisplayValue('https://api.minimax.chat/v1') as HTMLInputElement)).toBeDefined();
     expect((screen.getByDisplayValue('MiniMax-Text-01') as HTMLInputElement)).toBeDefined();
 
-    fireEvent.input(screen.getByPlaceholderText('e.g. MiniMax'), { target: { value: 'MiniMax-OpenAI' } });
-    fireEvent.click(screen.getByRole('button', { name: /save preset/i }));
+    fireEvent.input(screen.getByPlaceholderText('namePlaceholder'), { target: { value: 'MiniMax-OpenAI' } });
+    fireEvent.click(screen.getByRole('button', { name: 'savePresetButton' }));
 
     expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'cc.presets.save',
@@ -873,12 +889,22 @@ describe('NewSessionDialog', () => {
   it('keeps the preset env model authoritative for qwen after discovery', async () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const listReq3 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.list_response', requestId: listReq3.requestId, presets: [] }));
 
     selectAgent('qwen');
     fireEvent.click(screen.getByText('api_provider_add_edit'));
-    fireEvent.input(screen.getByPlaceholderText('e.g. MiniMax'), { target: { value: 'MiniMax' } });
-    fireEvent.input(screen.getByPlaceholderText('your-api-key'), { target: { value: 'secret' } });
-    fireEvent.click(screen.getByRole('button', { name: /discover models/i }));
+    fireEvent.input(screen.getByPlaceholderText('namePlaceholder'), { target: { value: 'MiniMax' } });
+    fireEvent.input(screen.getByPlaceholderText('apiKeyPlaceholder'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByRole('button', { name: 'discoverModels' }));
+
+    const discoverSaveCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.save_response', requestId: discoverSaveCall.requestId, ok: true }));
+
+    await waitFor(() => {
+      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'cc.presets.discover_models', presetName: 'MiniMax' }));
+    });
+
     act(() => ws.emit({
       type: 'cc.presets.discover_models_response',
       ok: true,
@@ -897,6 +923,10 @@ describe('NewSessionDialog', () => {
 
     fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'my-app' } });
     fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), { target: { value: '~/projects/my-app' } });
+    await waitFor(() => {
+      const startBtn = screen.getByRole('button', { name: /start/i });
+      expect((startBtn as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByRole('button', { name: /start/i }));
 
     await waitFor(() => {
@@ -904,6 +934,246 @@ describe('NewSessionDialog', () => {
         agentType: 'qwen',
         ccPreset: 'MiniMax',
         requestedModel: 'MiniMax-M2.7',
+      }));
+    });
+  });
+
+  it('does not replay prior discovery into newly opened NewSessionDialog or overwrite switched preset when stale discovery resolves', async () => {
+    const ws = makeWs();
+    const { CcPresetManagerDialog } = await import('../../src/components/CcPresetManager.js');
+
+    const mgr = render(<CcPresetManagerDialog ws={ws as any} onClose={vi.fn()} />);
+    const mgrListReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: mgrListReq.requestId,
+      presets: [
+        { name: 'PresetA', env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a1' }, defaultModel: 'a1' },
+        { name: 'PresetB', env: { ANTHROPIC_BASE_URL: 'https://b.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'b1' }, defaultModel: 'b1' },
+      ],
+    }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'editButton' })[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'discoverModels' }));
+    const mgrSaveCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.save_response', requestId: mgrSaveCall.requestId, ok: true }));
+    await waitFor(() => {
+      expect(ws.send.mock.calls.some((call: any[]) => call[0]?.type === 'cc.presets.discover_models')).toBe(true);
+    });
+    const mgrDiscover = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.discover_models_response',
+      requestId: mgrDiscover.requestId,
+      ok: true,
+      presetName: 'PresetA',
+      preset: {
+        name: 'PresetA',
+        env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a1' },
+        defaultModel: 'a1',
+        availableModels: [{ id: 'a1' }, { id: 'a2' }],
+      },
+    }));
+    mgr.unmount();
+
+    // Open NewSessionDialog AFTER CcPresetManagerDialog discovered PresetA:
+    // default selection for qwen must stay empty (Default), never replaying PresetA or model 'a1'.
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const dlgListReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: dlgListReq.requestId,
+      presets: [
+        { name: 'PresetA', env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a1' }, defaultModel: 'a1', availableModels: [{ id: 'a1' }, { id: 'a2' }] },
+        { name: 'PresetB', env: { ANTHROPIC_BASE_URL: 'https://b.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'b1' }, defaultModel: 'b1', availableModels: [{ id: 'b1' }] },
+      ],
+    }));
+
+    selectAgent('claude-code-sdk');
+    const presetSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((s) => Array.from(s.options).some((o) => o.value === 'PresetA'))!;
+    expect(presetSelect.value).toBe('');
+
+    // Start in-flight discovery on PresetA in NewSessionDialog, then switch selection to PresetB before response arrives.
+    fireEvent.click(screen.getByText('api_provider_add_edit'));
+    fireEvent.click(screen.getAllByRole('button', { name: 'editButton' })[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'discoverModels' }));
+    const dlgSaveCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.save_response', requestId: dlgSaveCall.requestId, ok: true }));
+    await waitFor(() => {
+      expect(ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').length).toBe(2);
+    });
+    const dlgDiscover = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').at(-1)![0];
+
+    fireEvent.input(presetSelect, { target: { value: 'PresetB' } });
+    expect(presetSelect.value).toBe('PresetB');
+
+    act(() => ws.emit({
+      type: 'cc.presets.discover_models_response',
+      requestId: dlgDiscover.requestId,
+      ok: true,
+      presetName: 'PresetA',
+      preset: {
+        name: 'PresetA',
+        env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a2' },
+        defaultModel: 'a2',
+        availableModels: [{ id: 'a1' }, { id: 'a2' }],
+      },
+    }));
+
+    // Confirm async resolution of PresetA's discovery response keeps PresetB & b1 (and child editor NEVER calls onSelectPresetName('PresetA')).
+    fireEvent.click(presetSelect);
+    const editRowA = document.querySelector('[data-cc-preset-row="PresetA"] button') as HTMLButtonElement;
+    expect(editRowA).not.toBeNull();
+    fireEvent.click(editRowA);
+    fireEvent.input(presetSelect, { target: { value: 'PresetB' } });
+    expect(presetSelect.value).toBe('PresetB');
+
+    fireEvent.click(screen.getByRole('button', { name: 'discoverModels' }));
+    const dlgSaveCall2 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.save_response', requestId: dlgSaveCall2.requestId, ok: true }));
+    await waitFor(() => {
+      expect(ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').length).toBe(3);
+    });
+    const dlgDiscover2 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.discover_models_response',
+      requestId: dlgDiscover2.requestId,
+      ok: true,
+      presetName: 'PresetA',
+      preset: {
+        name: 'PresetA',
+        env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a2' },
+        defaultModel: 'a2',
+        availableModels: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }],
+      },
+    }));
+
+    // Wait an extra microtask tick to confirm neither parent nor child overwrote PresetB
+    await waitFor(() => {
+      expect(presetSelect.value).toBe('PresetB');
+    });
+
+    // Also test Default ('') kept when user switches from PresetA back to Default before response settles
+    fireEvent.input(presetSelect, { target: { value: 'PresetA' } });
+    fireEvent.click(screen.getByRole('button', { name: 'discoverModels' }));
+    const dlgSaveCall3 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.save_response', requestId: dlgSaveCall3.requestId, ok: true }));
+    await waitFor(() => {
+      expect(ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').length).toBe(4);
+    });
+    const dlgDiscover3 = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').at(-1)![0];
+    fireEvent.input(presetSelect, { target: { value: '' } });
+    act(() => ws.emit({
+      type: 'cc.presets.discover_models_response',
+      requestId: dlgDiscover3.requestId,
+      ok: true,
+      presetName: 'PresetA',
+      preset: {
+        name: 'PresetA',
+        env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a3' },
+        defaultModel: 'a3',
+        availableModels: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }],
+      },
+    }));
+    await waitFor(() => {
+      expect(presetSelect.value).toBe('');
+    });
+
+    // Must keep Default (''), or PresetB before. Switch to PresetB and verify Start payload
+    fireEvent.input(presetSelect, { target: { value: 'PresetB' } });
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'switch-safe' } });
+    fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), { target: { value: '/tmp/switch-safe' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+    await waitFor(() => {
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+        ccPreset: 'PresetB',
+      }));
+    });
+  });
+
+  it('preserves switched PresetB across async Save/Delete of PresetA and preserves manual model choice during PresetA discovery', async () => {
+    const ws = makeWs();
+    const onSelectSpy = vi.fn();
+    void onSelectSpy;
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: listReq.requestId,
+      version: 'v1',
+      presets: [
+        { name: 'PresetA', env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a1' }, defaultModel: 'a1', availableModels: [{ id: 'a1' }, { id: 'a2' }] },
+        { name: 'PresetB', env: { ANTHROPIC_BASE_URL: 'https://b.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'b1' }, defaultModel: 'b1', availableModels: [{ id: 'b1' }] },
+      ],
+    }));
+
+    selectAgent('claude-code-sdk');
+    const presetSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((s) => Array.from(s.options).some((o) => o.value === 'PresetB'))!;
+
+    // 1) Save PresetA -> user immediately selects PresetB while SAVE_RESPONSE is in-flight -> PresetB must stay active
+    fireEvent.click(screen.getByText('api_provider_add_edit'));
+    fireEvent.input(screen.getByPlaceholderText('namePlaceholder'), { target: { value: 'PresetNew' } });
+    fireEvent.input(screen.getByPlaceholderText('apiKeyPlaceholder'), { target: { value: 'k' } });
+    fireEvent.click(screen.getByRole('button', { name: 'savePresetButton' }));
+    const saveCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+
+    fireEvent.input(presetSelect, { target: { value: 'PresetB' } });
+    expect(presetSelect.value).toBe('PresetB');
+
+    await act(async () => {
+      ws.emit({ type: 'cc.presets.save_response', requestId: saveCall.requestId, ok: true, version: 'v2', presets: saveCall.presets });
+    });
+    expect(presetSelect.value).toBe('PresetB');
+
+    // 2) Delete PresetNew after switching to PresetB while delete SAVE_RESPONSE is in-flight -> PresetB must not be cleared
+    const newRowButtons = document.querySelectorAll('[data-cc-preset-row="PresetNew"] button');
+    fireEvent.click(newRowButtons[newRowButtons.length - 1]);
+    const deleteCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    await act(async () => {
+      ws.emit({ type: 'cc.presets.save_response', requestId: deleteCall.requestId, ok: true, version: 'v3', presets: deleteCall.presets });
+    });
+    expect(presetSelect.value).toBe('PresetB');
+
+    // 3) Select PresetA -> click Discover -> user explicitly picks model a2 -> DISCOVER_MODELS_RESPONSE resolves -> a2 preserved
+    fireEvent.input(presetSelect, { target: { value: 'PresetA' } });
+    const editBtnA = document.querySelector('[data-cc-preset-row="PresetA"] button') as HTMLButtonElement;
+    fireEvent.click(editBtnA);
+    fireEvent.click(screen.getByRole('button', { name: 'discoverModels' }));
+    const discSaveCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.save').at(-1)![0];
+    act(() => ws.emit({ type: 'cc.presets.save_response', requestId: discSaveCall.requestId, ok: true, version: 'v4', presets: discSaveCall.presets }));
+    await waitFor(() => {
+      expect(ws.send.mock.calls.some((call: any[]) => call[0]?.type === 'cc.presets.discover_models')).toBe(true);
+    });
+    const discCall = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.discover_models').at(-1)![0];
+
+    const modelSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((s) => Array.from(s.options).some((o) => o.value === 'a2'))!;
+    fireEvent.input(modelSelect, { target: { value: 'a2' } });
+    expect(modelSelect.value).toBe('a2');
+
+    await act(async () => {
+      ws.emit({
+        type: 'cc.presets.discover_models_response',
+        requestId: discCall.requestId,
+        ok: true,
+        presetName: 'PresetA',
+        preset: {
+          name: 'PresetA',
+          env: { ANTHROPIC_BASE_URL: 'https://a.test', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'a1' },
+          defaultModel: 'a1',
+          availableModels: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }],
+        },
+        version: 'v5',
+      });
+    });
+
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'race-safe' } });
+    fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), { target: { value: '/tmp/race-safe' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+    await waitFor(() => {
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+        ccPreset: 'PresetA',
+        requestedModel: 'a2',
       }));
     });
   });
@@ -953,12 +1223,12 @@ describe('NewSessionDialog', () => {
     selectAgent('cursor-headless');
     await waitFor(() => expect(screen.getAllByRole('combobox').length).toBeGreaterThanOrEqual(1));
     const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
-    fireEvent.input(selects[0], { target: { value: 'gpt-5.2' } });
+    fireEvent.input(selects[0], { target: { value: 'composer-2.5-fast' } });
     fireEvent.click(screen.getByRole('button', { name: /start/i }));
 
     expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
       agentType: 'cursor-headless',
-      requestedModel: 'gpt-5.2',
+      requestedModel: 'composer-2.5-fast',
     }));
   });
 
@@ -1310,7 +1580,7 @@ describe('NewSessionDialog', () => {
     expect(select2.value).toBe('gemini-4-argon-high');
   });
 
-  it('defaults dir to ~/.imcodes/projects/ and auto-fills ~/.imcodes/projects/<sanitized> while typing project name', () => {
+  it('defaults dir to ~/.imcodes/projects/ and auto-fills ~/.imcodes/projects/<readable-slug> while typing project name', () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
     const projectInput = screen.getByPlaceholderText('my-project') as HTMLInputElement;
@@ -1321,14 +1591,346 @@ describe('NewSessionDialog', () => {
     fireEvent.input(projectInput, { target: { value: 'My App!' } });
     expect(dirInput.value).toBe('~/.imcodes/projects/my_app');
 
+    fireEvent.input(projectInput, { target: { value: '无论' } });
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+
     fireEvent.input(projectInput, { target: { value: '我的项目' } });
-    expect(dirInput.value).toBe(`~/.imcodes/projects/${sanitizeProjectName('我的项目')}`);
+    expect(dirInput.value).toBe(buildReadableProjectDir('我的项目'));
+    expect(dirInput.value).toBe('~/.imcodes/projects/wo_de_xiang_mu');
+
+    fireEvent.input(projectInput, { target: { value: 'my-project' } });
+    expect(dirInput.value).toBe('~/.imcodes/projects/my_project');
 
     fireEvent.input(projectInput, { target: { value: '../../etc/passwd' } });
     expect(dirInput.value).toBe('~/.imcodes/projects/etc_passwd');
 
     fireEvent.input(projectInput, { target: { value: '   ' } });
     expect(dirInput.value).toBe('~/.imcodes/projects/');
+  });
+
+  it('queries ~/.imcodes/projects once on mount, appends _1/_2/_3 only when colliding, and does not override manual dir edits', async () => {
+    const ws = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'ls-req-1'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    const rendered = render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const projectInput = screen.getByPlaceholderText('my-project') as HTMLInputElement;
+    const dirInput = screen.getByPlaceholderText('~/.imcodes/projects/my-project') as HTMLInputElement;
+
+    expect(ws.fsListDir).toHaveBeenCalledTimes(1);
+    expect(ws.fsListDir).toHaveBeenCalledWith('~/.imcodes/projects', true, false, { includeSymlinkNames: true });
+
+    // Before fs.ls_response arrives, default dir has no random suffix
+    fireEvent.input(projectInput, { target: { value: '无论' } });
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+    expect(ws.fsListDir).toHaveBeenCalledTimes(1);
+
+    // Unmatched requestId is ignored
+    act(() => ws.emit({
+      type: 'fs.ls_response',
+      requestId: 'other-req',
+      status: 'ok',
+      entries: [{ name: 'wu_lun', isDir: true }],
+    }));
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+
+    // Matching response with existing wu_lun (including symlink name entry with isDir: false) and wu_lun_1 increments dir to wu_lun_2
+    act(() => ws.emit({
+      type: 'fs.ls_response',
+      requestId: 'ls-req-1',
+      status: 'ok',
+      entries: [
+        { name: 'wu_lun', isDir: false },
+        { name: 'wu_lun_1', isDir: true },
+      ],
+    }));
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun_2');
+
+    // Manual edit locks dir against late fs.ls_response updates
+    rendered.unmount();
+    const ws2 = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'ls-req-2'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    const second = render(<NewSessionDialog ws={ws2 as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const projectInput2 = screen.getByPlaceholderText('my-project') as HTMLInputElement;
+    const dirInput2 = screen.getByPlaceholderText('~/.imcodes/projects/my-project') as HTMLInputElement;
+    fireEvent.input(projectInput2, { target: { value: '无论' } });
+    fireEvent.input(dirInput2, { target: { value: '/custom/wu_lun' } });
+
+    act(() => ws2.emit({
+      type: 'fs.ls_response',
+      requestId: 'ls-req-2',
+      status: 'ok',
+      entries: [{ name: 'wu_lun', isDir: true }],
+    }));
+    expect(dirInput2.value).toBe('/custom/wu_lun');
+
+    // Unmounting before response arrives cleans up owned data request
+    second.unmount();
+    const ws3 = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'ls-req-3'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    const third = render(<NewSessionDialog ws={ws3 as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    third.unmount();
+    expect(ws3.forgetOwnedDataRequest).toHaveBeenCalledWith('ls-req-3');
+  });
+
+  it('defers Enter/Click start on auto-dir while ~/.imcodes/projects query is pending, resolves collision/error/timeout cleanly, and does not delay manual dir', async () => {
+    // 1. Pressing Enter while listing is pending waits, then launches with deduplicated wu_lun_1
+    const wsEnter = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'req-enter'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    const rEnter = render(<NewSessionDialog ws={wsEnter as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: '无论' } });
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Enter' });
+    expect(wsEnter.sendSessionCommand).not.toHaveBeenCalled();
+
+    act(() => wsEnter.emit({
+      type: 'fs.ls_response',
+      requestId: 'req-enter',
+      status: 'ok',
+      entries: [{ name: 'wu_lun', isDir: false }],
+    }));
+    expect(wsEnter.sendSessionCommand).toHaveBeenCalledTimes(1);
+    expect(wsEnter.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      project: '无论',
+      dir: '~/.imcodes/projects/wu_lun_1',
+    }));
+    rEnter.unmount();
+
+    // 2. Clicking Start while listing is pending waits; error response falls back to empty set (wu_lun)
+    const wsClickErr = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'req-err'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    const rErr = render(<NewSessionDialog ws={wsClickErr as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: '无论' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+    expect(wsClickErr.sendSessionCommand).not.toHaveBeenCalled();
+
+    act(() => wsClickErr.emit({
+      type: 'fs.ls_response',
+      requestId: 'req-err',
+      status: 'error',
+      error: 'forbidden_path',
+    }));
+    expect(wsClickErr.sendSessionCommand).toHaveBeenCalledTimes(1);
+    expect(wsClickErr.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      project: '无论',
+      dir: '~/.imcodes/projects/wu_lun',
+    }));
+    rErr.unmount();
+
+    // 3. Bounded timeout releases ownedDataRequest and starts with base dir
+    vi.useFakeTimers();
+    try {
+      const wsTimeout = {
+        ...makeWs(),
+        fsListDir: vi.fn(() => 'req-timeout'),
+        forgetOwnedDataRequest: vi.fn(),
+      };
+      const rTimeout = render(<NewSessionDialog ws={wsTimeout as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+      fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: '无论' } });
+      fireEvent.click(screen.getByRole('button', { name: /start/i }));
+      expect(wsTimeout.sendSessionCommand).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(PROJECT_DIR_LIST_TIMEOUT_MS);
+      });
+      expect(wsTimeout.forgetOwnedDataRequest).toHaveBeenCalledWith('req-timeout');
+      expect(wsTimeout.sendSessionCommand).toHaveBeenCalledTimes(1);
+      expect(wsTimeout.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+        dir: '~/.imcodes/projects/wu_lun',
+      }));
+      rTimeout.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 4. Manual dir starts immediately even while fsListDir query is still pending
+    const wsManual = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'req-manual'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    render(<NewSessionDialog ws={wsManual as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: '无论' } });
+    fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), { target: { value: '/manual/path' } });
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Enter' });
+    expect(wsManual.sendSessionCommand).toHaveBeenCalledTimes(1);
+    expect(wsManual.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      dir: '/manual/path',
+    }));
+  });
+
+  it('invalidates previous node directory listing and auto-dir on ws switch, falls back on B error, ignores late A responses, and preserves manual dir', async () => {
+    const wsA = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'req-a'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    const wsB = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'req-b'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    const onClose = vi.fn();
+    const onSessionStarted = vi.fn();
+    const rendered = render(
+      <NewSessionDialog serverId="srv-a" ws={wsA as any} onClose={onClose} onSessionStarted={onSessionStarted} isProviderConnected={() => false} />,
+    );
+    const projectInput = screen.getByPlaceholderText('my-project') as HTMLInputElement;
+    const dirInput = screen.getByPlaceholderText('~/.imcodes/projects/my-project') as HTMLInputElement;
+
+    fireEvent.input(projectInput, { target: { value: '无论' } });
+    act(() => wsA.emit({
+      type: 'fs.ls_response',
+      requestId: 'req-a',
+      status: 'ok',
+      entries: [{ name: 'wu_lun', isDir: true }],
+    }));
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun_1');
+
+    // Switch ws from A to B while dialog stays mounted
+    rendered.rerender(
+      <NewSessionDialog serverId="srv-b" ws={wsB as any} onClose={onClose} onSessionStarted={onSessionStarted} isProviderConnected={() => false} />,
+    );
+    // Stale A suffix is invalidated immediately while B query is in flight
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+
+    // Late message on A is completely ignored
+    act(() => wsA.emit({
+      type: 'fs.ls_response',
+      requestId: 'req-a',
+      status: 'ok',
+      entries: [{ name: 'wu_lun', isDir: true }, { name: 'wu_lun_1', isDir: true }],
+    }));
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+
+    // B returns error -> empty set fallback, subsequent typing does NOT use A entries
+    act(() => wsB.emit({
+      type: 'fs.ls_response',
+      requestId: 'req-b',
+      status: 'error',
+      error: 'failed',
+    }));
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+    fireEvent.input(projectInput, { target: { value: '其他' } });
+    fireEvent.input(projectInput, { target: { value: '无论' } });
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+
+    // Manual edit stays locked across node switch
+    const wsC = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'req-c'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    fireEvent.input(dirInput, { target: { value: '/custom/locked/path' } });
+    rendered.rerender(
+      <NewSessionDialog serverId="srv-c" ws={wsC as any} onClose={onClose} onSessionStarted={onSessionStarted} isProviderConnected={() => false} />,
+    );
+    expect(dirInput.value).toBe('/custom/locked/path');
+  });
+
+  it('never routes a stale pending Enter start from node A into node B when A resolves during B commit before A cleanup', async () => {
+    const wsA = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'req-a-interleave'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+    const wsB = {
+      ...makeWs(),
+      fsListDir: vi.fn(() => 'req-b-interleave'),
+      forgetOwnedDataRequest: vi.fn(),
+    };
+
+    function InterleaveHarness({ target }: { target: 'a' | 'b' }) {
+      const activeWs = target === 'a' ? wsA : wsB;
+      const activeServerId = target === 'a' ? 'srv-a' : 'srv-b';
+      useLayoutEffect(() => {
+        if (target === 'b') {
+          // Fires after B render commits and BEFORE A's useEffect cleanup runs
+          wsA.emit({
+            type: 'fs.ls_response',
+            requestId: 'req-a-interleave',
+            status: 'ok',
+            entries: [{ name: 'wu_lun', isDir: true }],
+          });
+        }
+      }, [target]);
+      return (
+        <NewSessionDialog
+          serverId={activeServerId}
+          ws={activeWs as any}
+          onClose={vi.fn()}
+          onSessionStarted={vi.fn()}
+          isProviderConnected={() => false}
+        />
+      );
+    }
+
+    const rendered = render(<InterleaveHarness target="a" />);
+    const projectInput = screen.getByPlaceholderText('my-project') as HTMLInputElement;
+    const dirInput = screen.getByPlaceholderText('~/.imcodes/projects/my-project') as HTMLInputElement;
+
+    fireEvent.input(projectInput, { target: { value: '无论' } });
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Enter' });
+    expect(wsA.sendSessionCommand).not.toHaveBeenCalled();
+
+    // Switch to B; useLayoutEffect delivers A's fs.ls_response while B is committed
+    rendered.rerender(<InterleaveHarness target="b" />);
+
+    expect(wsA.sendSessionCommand).not.toHaveBeenCalled();
+    expect(wsB.sendSessionCommand).not.toHaveBeenCalled();
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+
+    // Session on B starts ONLY when user explicitly submits on B (and resolves with B's listing)
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+    expect(wsB.sendSessionCommand).not.toHaveBeenCalled();
+
+    act(() => wsB.emit({
+      type: 'fs.ls_response',
+      requestId: 'req-b-interleave',
+      status: 'ok',
+      entries: [
+        { name: 'wu_lun', isDir: true },
+        { name: 'wu_lun_1', isDir: true },
+      ],
+    }));
+    expect(wsA.sendSessionCommand).not.toHaveBeenCalled();
+    expect(wsB.sendSessionCommand).toHaveBeenCalledTimes(1);
+    expect(wsB.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      project: '无论',
+      dir: '~/.imcodes/projects/wu_lun_2',
+    }));
+  });
+
+  it('mounts safely without throwing when ws mock lacks onMessage and still auto-populates default dir', async () => {
+    const partialWs = {
+      connected: true,
+      sendSessionCommand: vi.fn(),
+    };
+    render(<NewSessionDialog serverId="srv-partial" ws={partialWs as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    const projectInput = screen.getByPlaceholderText('my-project') as HTMLInputElement;
+    const dirInput = screen.getByPlaceholderText('~/.imcodes/projects/my-project') as HTMLInputElement;
+
+    fireEvent.input(projectInput, { target: { value: '无论' } });
+    expect(dirInput.value).toBe('~/.imcodes/projects/wu_lun');
+
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+    expect(partialWs.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      project: '无论',
+      dir: '~/.imcodes/projects/wu_lun',
+    }));
   });
 
   it('stops auto-updating dir once the user manually edits the dir input or picks via FileBrowser', async () => {
@@ -1790,5 +2392,467 @@ describe('NewSessionDialog', () => {
       models: [{ id: 'gpt-6.5-sol' }, { id: 'gpt-6-sol' }],
     }));
     await waitFor(() => expect((screen.getAllByRole('combobox')[1] as HTMLSelectElement).value).toBe('gpt-6.5-sol'));
+  });
+
+  it('auto-populates readable underscore-only ASCII working directory without random suffixes and increments _1/_2 only on existing dirs while preserving sanitizeProjectName and manual dir lock', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog serverId="srv-cjk" ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    const projectInput = screen.getByPlaceholderText('my-project') as HTMLInputElement;
+    const dirInput = screen.getByPlaceholderText('~/.imcodes/projects/my-project') as HTMLInputElement;
+
+    fireEvent.input(projectInput, { target: { value: '我的项目' } });
+    const zhDir = dirInput.value;
+    expect(zhDir).toBe('~/.imcodes/projects/wo_de_xiang_mu');
+
+    fireEvent.input(projectInput, { target: { value: 'my-app' } });
+    expect(dirInput.value).toBe('~/.imcodes/projects/my_app');
+
+    fireEvent.input(projectInput, { target: { value: '日本語テスト' } });
+    expect(dirInput.value).toBe('~/.imcodes/projects/ri_ben_yu_tesuto');
+
+    // Empty/whitespace resets back to base projects dir.
+    fireEvent.input(projectInput, { target: { value: '   ' } });
+    expect(dirInput.value).toBe('~/.imcodes/projects/');
+
+    // Submitting keeps raw project name; internal sanitizeProjectName stays untouched (uXXXX).
+    fireEvent.input(projectInput, { target: { value: '我的项目' } });
+    expect(dirInput.value).toBe(zhDir);
+    expect(sanitizeProjectName('我的项目')).toBe('u6211_u7684_u9879_u76ee');
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      project: '我的项目',
+      dir: zhDir,
+    }));
+
+    // Once directory is manually edited, further project name changes do not overwrite dir.
+    fireEvent.input(dirInput, { target: { value: '/custom/work/path' } });
+    fireEvent.input(projectInput, { target: { value: '另一个项目' } });
+    expect(dirInput.value).toBe('/custom/work/path');
+  });
+
+  it('defaults to opus[1M] for claude-code-sdk without preset', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    selectAgent('claude-code-sdk');
+    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'test-cc' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      agentType: 'claude-code-sdk',
+      requestedModel: 'opus[1M]',
+    }));
+  });
+
+  it('defaults to opencode/big-pickle for opencode-sdk without preset', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    selectAgent('opencode-sdk');
+    await waitFor(() => expect(getAgentButton('opencode-sdk').getAttribute('aria-pressed')).toBe('true'));
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'test-oc' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      agentType: 'opencode-sdk',
+      requestedModel: 'opencode/big-pickle',
+    }));
+  });
+
+  it('switching between claude-code-sdk and opencode-sdk updates defaults without residue, and preserves manual edits', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    const getModelSelect = () => {
+      const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
+      return selects.find((s) => Array.from(s.options).some((o) => o.value === 'opus[1M]'));
+    };
+
+    // 1. Select claude-code-sdk -> opus[1M]
+    selectAgent('claude-code-sdk');
+    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
+    await waitFor(() => expect(getModelSelect()?.value).toBe('opus[1M]'));
+
+    // 2. Switch to opencode-sdk -> opencode/big-pickle
+    selectAgent('opencode-sdk');
+    await waitFor(() => expect(getAgentButton('opencode-sdk').getAttribute('aria-pressed')).toBe('true'));
+    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    expect(ocInput.value).toBe('opencode/big-pickle');
+
+    // 3. Switch back to claude-code-sdk -> opus[1M]
+    selectAgent('claude-code-sdk');
+    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
+    await waitFor(() => expect(getModelSelect()?.value).toBe('opus[1M]'));
+
+    // 4. Manually edit to sonnet -> preserved across async catalog messages
+    const ccSelect2 = getModelSelect()!;
+    fireEvent.input(ccSelect2, { target: { value: 'sonnet' } });
+    expect(ccSelect2.value).toBe('sonnet');
+
+    const request = ws.send.mock.calls
+      .map((c: any) => c[0])
+      .filter((msg: any) => msg?.type === 'transport.list_models' && msg?.agentType === 'claude-code-sdk')
+      .at(-1);
+    act(() => {
+      ws.emit({
+        type: 'transport.models_response',
+        requestId: request?.requestId,
+        agentType: 'claude-code-sdk',
+        models: [
+          { id: 'opus[1M]' },
+          { id: 'sonnet' },
+          { id: 'haiku' },
+          { id: 'custom-claude-model' },
+        ],
+        defaultModel: 'opus[1M]',
+      });
+    });
+
+    // Confirm that the async catalog response was actually consumed into the DOM
+    await waitFor(() => {
+      const currentSelect = getModelSelect()!;
+      expect(Array.from(currentSelect.options).some((o) => o.value === 'custom-claude-model')).toBe(true);
+    });
+
+    // Verify user's manual selection was preserved
+    expect(getModelSelect()?.value).toBe('sonnet');
+
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'manual-sonnet' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      agentType: 'claude-code-sdk',
+      requestedModel: 'sonnet',
+    }));
+  });
+
+  it('opencode-sdk falls back to transport defaultModel or first model when big-pickle is absent', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    selectAgent('opencode-sdk');
+    await waitFor(() => expect(getAgentButton('opencode-sdk').getAttribute('aria-pressed')).toBe('true'));
+    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    expect(ocInput.value).toBe('opencode/big-pickle');
+
+    await waitFor(() => {
+      expect(ws.send.mock.calls.some((c: any) => c[0]?.type === 'transport.list_models' && c[0]?.agentType === 'opencode-sdk')).toBe(true);
+    });
+    const request = ws.send.mock.calls
+      .map((c: any) => c[0])
+      .filter((msg: any) => msg?.type === 'transport.list_models' && msg?.agentType === 'opencode-sdk')
+      .at(-1);
+
+    act(() => {
+      ws.emit({
+        type: 'transport.models_response',
+        requestId: request?.requestId,
+        agentType: 'opencode-sdk',
+        models: [{ id: 'qwen2.5-coder:32b' }, { id: 'deepseek-coder-v2' }],
+        defaultModel: 'qwen2.5-coder:32b',
+      });
+    });
+
+    await waitFor(() => {
+      const select = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+        .find((s) => s.tagName === 'SELECT' && Array.from(s.options).some((o) => o.value === 'qwen2.5-coder:32b'));
+      expect(select?.value).toBe('qwen2.5-coder:32b');
+    });
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'test-fallback' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      agentType: 'opencode-sdk',
+      requestedModel: 'qwen2.5-coder:32b',
+    }));
+  });
+
+  it('Claude Code preset MiniMax does not block opencode/big-pickle when switching to opencode-sdk, and does not attach ccPreset to opencode payload', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    const listReqOc = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => {
+      ws.emit({
+        type: 'cc.presets.list_response',
+        requestId: listReqOc.requestId,
+        presets: [
+          {
+            name: 'MiniMax',
+            env: { ANTHROPIC_MODEL: 'MiniMax-M2.7' },
+            availableModels: [{ id: 'MiniMax-M2.7' }, { id: 'MiniMax-M3' }],
+          },
+        ],
+      });
+    });
+
+    selectAgent('claude-code-sdk');
+    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
+
+    const presetSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((select) => Array.from(select.options ?? []).some((option) => option.value === 'MiniMax'));
+    expect(presetSelect).toBeDefined();
+    fireEvent.input(presetSelect!, { target: { value: 'MiniMax' } });
+
+    const getMiniMaxModelSelect = () => {
+      const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
+      return selects.find((s) => Array.from(s.options).some((o) => o.value === 'MiniMax-M2.7'));
+    };
+    await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
+
+    // Switch to opencode-sdk: MiniMax preset in state must NOT block opencode/big-pickle
+    selectAgent('opencode-sdk');
+    await waitFor(() => expect(getAgentButton('opencode-sdk').getAttribute('aria-pressed')).toBe('true'));
+    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    expect(ocInput.value).toBe('opencode/big-pickle');
+
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'test-oc-preset' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      agentType: 'opencode-sdk',
+      requestedModel: 'opencode/big-pickle',
+    }));
+    const ocPayload = ws.sendSessionCommand.mock.calls[0]?.[1];
+    expect(ocPayload?.ccPreset).toBeUndefined();
+  });
+
+  it('restores MiniMax preset when switching from opencode-sdk back to claude-code-sdk', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    const listReqOc = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => {
+      ws.emit({
+        type: 'cc.presets.list_response',
+        requestId: listReqOc.requestId,
+        presets: [
+          {
+            name: 'MiniMax',
+            env: { ANTHROPIC_MODEL: 'MiniMax-M2.7' },
+            availableModels: [{ id: 'MiniMax-M2.7' }, { id: 'MiniMax-M3' }],
+          },
+        ],
+      });
+    });
+
+    selectAgent('claude-code-sdk');
+    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
+
+    const presetSelect = (screen.getAllByRole('combobox') as HTMLSelectElement[])
+      .find((select) => Array.from(select.options ?? []).some((option) => option.value === 'MiniMax'));
+    expect(presetSelect).toBeDefined();
+    fireEvent.input(presetSelect!, { target: { value: 'MiniMax' } });
+
+    const getMiniMaxModelSelect = () => {
+      const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
+      return selects.find((s) => Array.from(s.options).some((o) => o.value === 'MiniMax-M2.7'));
+    };
+    await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
+
+    // Switch to opencode-sdk
+    selectAgent('opencode-sdk');
+    await waitFor(() => expect(getAgentButton('opencode-sdk').getAttribute('aria-pressed')).toBe('true'));
+    const ocInput = screen.getByPlaceholderText('selectModel') as HTMLInputElement;
+    expect(ocInput.value).toBe('opencode/big-pickle');
+
+    // Switch back to claude-code-sdk: MiniMax preset is restored
+    selectAgent('claude-code-sdk');
+    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
+    await waitFor(() => expect(getMiniMaxModelSelect()?.value).toBe('MiniMax-M2.7'));
+
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'test-cc-restored' } });
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      agentType: 'claude-code-sdk',
+      ccPreset: 'MiniMax',
+      requestedModel: 'MiniMax-M2.7',
+    }));
+  });
+
+  it('passes serverId and sessionName context to saveSessionIdentityProfile when creating session with pending identity', async () => {
+    const ws = makeWs();
+    const onClose = vi.fn();
+    const onSessionStarted = vi.fn();
+    render(
+      <NewSessionDialog
+        serverId="srv-custom-1"
+        ws={ws as any}
+        onClose={onClose}
+        onSessionStarted={onSessionStarted}
+        isProviderConnected={() => false}
+      />,
+    );
+
+    fireEvent.input(screen.getByPlaceholderText('my-project'), {
+      target: { value: 'test-identity-project' },
+    });
+    fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), {
+      target: { value: '/tmp/test-identity-project' },
+    });
+
+    const identityTextarea = await screen.findByLabelText('session-identity-content') as HTMLTextAreaElement;
+    await waitFor(() => expect(identityTextarea.disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'identityChooseFile' }));
+    fireEvent.click(screen.getByText('mock-select-identity-file'));
+    expect(identityTextarea.value).toBe('Identity loaded from a selected file.');
+
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      project: 'test-identity-project',
+    }));
+
+    act(() => {
+      ws.emit({
+        type: 'session.event',
+        event: 'started',
+        session: 'deck_test_identity_project_brain',
+        state: 'idle',
+      });
+    });
+
+    await waitFor(() => {
+      expect(saveSessionIdentityProfileMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scope: 'session',
+          scopeKey: 'srv-custom-1:deck_test_identity_project_brain',
+          content: 'Identity loaded from a selected file.',
+          sourceFile: '/home/user/agent-identity.md',
+        }),
+        {
+          serverId: 'srv-custom-1',
+          sessionName: 'deck_test_identity_project_brain',
+        },
+      );
+      expect(onSessionStarted).toHaveBeenCalledWith('deck_test_identity_project_brain');
+      expect(onClose).toHaveBeenCalledOnce();
+    });
+  });
+
+  it('hides CLI options, defaults to codex-sdk from CLI selections, allows switching other transport SDKs, and restores CLI on uncheck', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    // Both CLI choices are initially rendered
+    expect(getAgentButton('claude-code')).toBeDefined();
+    expect(getAgentButton('codex')).toBeDefined();
+
+    // Start from claude-code CLI, enable custom provider SDK -> snaps to codex-sdk and hides process group
+    selectAgent('claude-code');
+    expect(getAgentButton('claude-code').getAttribute('aria-pressed')).toBe('true');
+    const toggle = screen.getByLabelText(/custom_provider_sdk/i) as HTMLInputElement;
+    fireEvent.click(toggle);
+
+    await waitFor(() => {
+      expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true');
+    });
+    expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="opencode"]')).toBeNull();
+
+    // Switching to another transport BYOK SDK stays selected without snapping back to codex-sdk
+    selectAgent('claude-code-sdk');
+    await waitFor(() => expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true'));
+    selectAgent('kimi-sdk');
+    await waitFor(() => expect(getAgentButton('kimi-sdk').getAttribute('aria-pressed')).toBe('true'));
+
+    // Unchecking restores CLI options and prior unlocked CLI agent
+    fireEvent.click(toggle);
+    await waitFor(() => expect(getAgentButton('claude-code').getAttribute('aria-pressed')).toBe('true'));
+    expect(getAgentButton('codex')).toBeDefined();
+
+    // Also snaps codex CLI -> codex-sdk when re-enabled
+    selectAgent('codex');
+    fireEvent.click(toggle);
+    await waitFor(() => expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true'));
+    expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+  });
+
+  it('falls back to installed transport BYOK SDK (never CLI) when codex-sdk is uninstalled', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: 5_000,
+      agents: {
+        [AGY_SDK_PROVIDER_ID]: { installed: true },
+        'codex-sdk': { installed: false },
+        'claude-code-sdk': { installed: true },
+        'claude-code': { installed: true },
+        codex: { installed: true },
+      },
+    }));
+
+    const toggle = screen.getByLabelText(/custom_provider_sdk/i) as HTMLInputElement;
+    fireEvent.click(toggle);
+
+    await waitFor(() => {
+      expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true');
+    });
+    expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+  });
+
+  it('warns and blocks codex/codex-sdk when an OpenAI Compatible (wireApi=chat) preset is selected while allowing openai_responses', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: listReq.requestId,
+      presets: [
+        {
+          name: 'ChatPreset',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: { OPENAI_BASE_URL: 'https://chat.example.com/v1', OPENAI_MODEL: 'deepseek-chat' },
+        },
+        {
+          name: 'RespPreset',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: { OPENAI_BASE_URL: 'https://resp.example.com/v1', OPENAI_MODEL: 'gpt-5.4' },
+        },
+      ],
+    }));
+
+    const selectAgent = (type: string) => {
+      fireEvent.click(document.querySelector(`[data-agent-type="${type}"]`) as HTMLButtonElement);
+    };
+
+    selectAgent('codex-sdk');
+    await waitFor(() => expect(screen.getByText('ChatPreset (deepseek-chat)')).toBeDefined());
+    const presetSelect = (screen.getByText('ChatPreset (deepseek-chat)').closest('select')) as HTMLSelectElement;
+    fireEvent.input(presetSelect, { target: { value: 'ChatPreset' } });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('codexChatIncompatible');
+    });
+    const startBtn = screen.getByRole('button', { name: 'start' }) as HTMLButtonElement;
+    expect(startBtn.disabled).toBe(true);
+
+    // Switching to OpenAI Responses preset clears incompatibility notice & re-enables start
+    fireEvent.input(presetSelect, { target: { value: 'RespPreset' } });
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+    expect((screen.getByRole('button', { name: 'start' }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Also blocks process codex with ChatPreset, while allowing claude-code-sdk with ChatPreset
+    fireEvent.input(presetSelect, { target: { value: 'ChatPreset' } });
+    selectAgent('codex');
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('codexChatIncompatible');
+      expect((screen.getByRole('button', { name: 'start' }) as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    selectAgent('claude-code-sdk');
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect((screen.getByRole('button', { name: 'start' }) as HTMLButtonElement).disabled).toBe(false);
+    });
   });
 });

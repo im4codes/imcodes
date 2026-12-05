@@ -28,8 +28,50 @@ function makeProvider(): TransportProvider {
 const until = async (fn: () => boolean, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return; await new Promise((r) => setTimeout(r, 5)); } };
 
 describe('ask.answer fallback path (front queue + cancel) with the real runtime', () => {
-  beforeEach(() => { resetTransportQueueStoreForTests(); resetContextStoreClientForTests(); emit.mockReset(); });
+  let toolCb: ((s: string, t: ToolCallEvent) => void) | null = null;
+  let completeCb: ((s: string, m: AgentMessage) => void) | null = null;
+
+  beforeEach(() => { resetTransportQueueStoreForTests(); resetContextStoreClientForTests(); emit.mockReset(); toolCb = null; completeCb = null; });
   afterEach(() => { resetTransportQueueStoreForTests(); resetContextStoreClientForTests(); });
+
+  it('defers automated external append while ask_question is running, delivers human ask.answer first on confirm, and drains deferred notice in FIFO', async () => {
+    const provider = {
+      ...makeProvider(),
+      onToolCall: (cb: (s: string, t: ToolCallEvent) => void) => { toolCb = cb; return () => { toolCb = null; }; },
+      onComplete: (cb: (s: string, m: AgentMessage) => void) => { completeCb = cb; return () => { completeCb = null; }; },
+    } as TransportProvider;
+    const runtime = new TransportSessionRuntime(provider, 'deck_cd_brain_repro');
+    await runtime.initialize({ sessionKey: 'deck_cd_brain_repro' } as never);
+    const send = provider.send as ReturnType<typeof vi.fn>;
+    const cancel = provider.cancel as ReturnType<typeof vi.fn>;
+
+    // 1. Brain starts turn 1 and invokes ask_question
+    expect(runtime.send('check status')).toBe('sent');
+    await until(() => send.mock.calls.length >= 1);
+    toolCb?.('provider-session-1', { id: 'ask-repro-1', name: 'ask_question', status: 'running', input: { question: 'Approve?' } });
+    expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+    // 2. Automated daemon notice arrives mid-question: must queue, NEVER cancel or hijack turn 1
+    await expect(
+      runtime.appendExternalMessageToActiveTurn('[IM.codes task tsk_77cd8cebd3] At READY_FOR_AUDIT', 'pair-notice-1'),
+    ).resolves.toBe('queued');
+    expect(cancel).not.toHaveBeenCalled();
+    expect(send.mock.calls).toHaveLength(1);
+
+    // 3. Human clicks answer in UI: front-queues answer with askAnswer:true + cancels paused turn -> human answer dispatches BEFORE daemon notice
+    expect(runtime.send('PICKED-CONFIRM', 'human-ans-1', undefined, undefined, { queuePlacement: 'front', askAnswer: true })).toBe('queued');
+    await runtime.cancel();
+    await until(() => send.mock.calls.length >= 2);
+    expect(send.mock.calls).toHaveLength(2);
+    expect(JSON.stringify(send.mock.calls[1])).toContain('PICKED-CONFIRM');
+    expect(JSON.stringify(send.mock.calls[1])).not.toContain('At READY_FOR_AUDIT');
+
+    // 4. After turn 2 completes, deferred daemon notice drains automatically with zero loss
+    completeCb?.('provider-session-1', { id: 'm2', role: 'assistant', text: 'Confirmed.', timestamp: Date.now() } as AgentMessage);
+    await until(() => send.mock.calls.length >= 3);
+    expect(send.mock.calls).toHaveLength(3);
+    expect(JSON.stringify(send.mock.calls[2])).toContain('At READY_FOR_AUDIT');
+  });
 
   it('delivers the answer as the next turn while the active turn is paused on the question', async () => {
     const provider = makeProvider();

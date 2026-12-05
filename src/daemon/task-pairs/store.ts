@@ -13,6 +13,7 @@ import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { normalizeAuditBlockingSeverities } from '../../../shared/audit-convergence.js';
+import { finalizeSqliteLegacyScrub } from '../../store/sqlite-secure-scrub.js';
 import {
   TASK_PAIR_BRAIN_NOTICE_STATUSES,
   TASK_PAIR_DEFAULT_MAX_CONCURRENCY,
@@ -92,6 +93,9 @@ export interface TaskPairLiveness {
   participantRecoveryCount?: number;
   participantRecoveryAttempts?: number;
   participantRecoveryLastAt?: number;
+  participantRecoveryEpisodeKey?: string;
+  participantRecoveryGenerations?: Record<string, number>;
+  participantRecoveryErrorActive?: Record<string, boolean>;
   participantRecoveryEscalatedAt?: number;
   /** Runtime/restart identity for the last recovery state message delivered. */
   participantRecoveryRestartId?: string;
@@ -279,6 +283,13 @@ export class TaskPairStore {
   #activeIndex: ActivePairIndex | undefined;
   readonly #livenessDbWriteAt = new Map<string, number>();
   /**
+   * Both owner and participant machine authority JWTs stay strictly in daemon RAM
+   * (never persisted to SQLite). Participant provenance (`kind = 'participant'`,
+   * `actor_user_id`) remains persisted with `authority = NULL` so restarts fail
+   * closed without ever upgrading a participant pair to owner authority.
+   */
+  readonly #inMemoryPrivateAuthorities = new Map<string, TaskPairPrivateAuthority>();
+  /**
    * Activity stamps not yet written: the newest liveness of each pair whose
    * last stamp was deferred. Every read overlays it, so a reader (or a state
    * change that re-reads the pair) never sees an older stamp than memory has;
@@ -302,6 +313,7 @@ export class TaskPairStore {
     this.#db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
+      PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS task_pairs (
         project TEXT NOT NULL,
         task_id TEXT NOT NULL,
@@ -401,6 +413,22 @@ export class TaskPairStore {
         if (!columns.some((column) => column.name === 'details_json')) throw error;
       }
     }
+    // Scrub any legacy plaintext JWTs persisted by older daemons, vacuuming freed B-tree pages and
+    // verifying PRAGMA wal_checkpoint(TRUNCATE) succeeded before persisting the completion marker.
+    const scrubMarkerKey = 'private_authority_ram_only_scrub_v1';
+    const scrubbedMeta = this.getMeta(scrubMarkerKey) === '1';
+    const deletedOwners = Number(this.#db.prepare("DELETE FROM task_pair_private_authority WHERE kind != 'participant'").run().changes ?? 0);
+    const clearedParticipantTokens = Number(this.#db.prepare('UPDATE task_pair_private_authority SET authority = NULL WHERE authority IS NOT NULL').run().changes ?? 0);
+    finalizeSqliteLegacyScrub({
+      db: this.#db,
+      isFileBacked: dbPath !== ':memory:',
+      scrubbedRows: deletedOwners + clearedParticipantTokens,
+      alreadyCompleted: scrubbedMeta,
+      markCompleted: () => this.setMeta(scrubMarkerKey, '1'),
+      clearCompleted: () => {
+        this.#db.prepare('DELETE FROM task_pair_meta WHERE key = ?').run(scrubMarkerKey);
+      },
+    });
   }
 
   close(): void {
@@ -410,6 +438,7 @@ export class TaskPairStore {
     this.#activeIndex = undefined;
     this.#livenessDbWriteAt.clear();
     this.#pendingLiveness.clear();
+    this.#inMemoryPrivateAuthorities.clear();
     this.#db.close();
   }
 
@@ -895,28 +924,53 @@ export class TaskPairStore {
     return Number(result.changes) > 0;
   }
 
+  /**
+   * Insert or update an idempotency-keyed outcome event when a prior failed
+   * delivery attempt later succeeds (scoped to same project/task_id/verb,
+   * and refusing to overwrite already-settled effects such as sent/queued).
+   */
+  upsertEvent(event: TaskPairEventRecord, options?: { unlessExistingEffects?: readonly string[] }): boolean {
+    const guarded = (options?.unlessExistingEffects ?? []).filter((value) => typeof value === 'string' && value.length > 0);
+    const guardClause = guarded.length > 0
+      ? ` AND task_pair_events.effect NOT IN (${guarded.map(() => '?').join(', ')})`
+      : '';
+    const result = this.#db.prepare(`
+      INSERT INTO task_pair_events (id, project, task_id, writer, role, verb, attrs_json, effect, unusual, source, from_status, to_status, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        writer = excluded.writer,
+        role = excluded.role,
+        attrs_json = excluded.attrs_json,
+        effect = excluded.effect,
+        unusual = excluded.unusual,
+        source = excluded.source,
+        from_status = excluded.from_status,
+        to_status = excluded.to_status,
+        at = excluded.at
+      WHERE task_pair_events.project = excluded.project
+        AND task_pair_events.task_id = excluded.task_id
+        AND task_pair_events.verb = excluded.verb${guardClause}
+    `).run(
+      event.id, event.project, event.taskId, event.writer, event.role, event.verb, JSON.stringify(event.attrs),
+      event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
+      ...guarded,
+    );
+    return Number(result.changes) > 0;
+  }
+
   hasEvent(id: string): boolean {
     return !!this.#db.prepare('SELECT 1 FROM task_pair_events WHERE id = ?').get(id);
+  }
+
+  getEventById(id: string): TaskPairEventRecord | null {
+    const row = this.#db.prepare('SELECT * FROM task_pair_events WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? eventFromRow(row) : null;
   }
 
   listEvents(project: string, taskId: string, limit = 100): TaskPairEventRecord[] {
     const rows = this.#db.prepare('SELECT * FROM task_pair_events WHERE project = ? AND task_id = ? ORDER BY at DESC LIMIT ?')
       .all(project, taskId, limit) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: String(row.id),
-      project: String(row.project),
-      taskId: String(row.task_id),
-      writer: String(row.writer),
-      role: String(row.role) as TaskPairRole,
-      verb: String(row.verb),
-      attrs: JSON.parse(String(row.attrs_json)) as Record<string, string>,
-      effect: String(row.effect),
-      unusual: Number(row.unusual) === 1,
-      source: String(row.source) as TaskPairEventSource,
-      ...(row.from_status ? { fromStatus: String(row.from_status) as TaskPairStatus } : {}),
-      ...(row.to_status ? { toStatus: String(row.to_status) as TaskPairStatus } : {}),
-      at: Number(row.at),
-    }));
+    return rows.map(eventFromRow);
   }
 
   /**
@@ -1069,13 +1123,20 @@ export class TaskPairStore {
     this.#db.prepare(
       'DELETE FROM task_pair_private_authority WHERE NOT EXISTS (SELECT 1 FROM task_pairs WHERE task_pairs.project = task_pair_private_authority.project AND task_pairs.task_id = task_pair_private_authority.task_id)',
     ).run();
+    for (const key of this.#inMemoryPrivateAuthorities.keys()) {
+      const sep = key.indexOf('\u0000');
+      const project = sep >= 0 ? key.slice(0, sep) : '';
+      const taskId = sep >= 0 ? key.slice(sep + 1) : '';
+      const exists = this.#db.prepare('SELECT 1 FROM task_pairs WHERE project = ? AND task_id = ?').get(project, taskId);
+      if (!exists) this.#inMemoryPrivateAuthorities.delete(key);
+    }
     this.#activeIndex = undefined;
   }
 
   /**
-   * Persist per-pair machine authority in a private table never projected into TaskPairState,
-   * timeline events, WS console snapshots, or MCP projections.
-   * Participant-bound pairs fail closed and can never be upgraded to owner authority.
+   * Persist per-pair participant provenance (`kind='participant'`, `authority=NULL`) while keeping
+   * ALL machine authority JWTs (both owner and participant) strictly in daemon RAM.
+   * Participant-bound pairs fail closed after restart and can never upgrade to owner authority.
    */
   recordPrivateAuthority(
     project: string,
@@ -1085,52 +1146,58 @@ export class TaskPairStore {
       | { kind: 'participant'; actorUserId: string; authority: string | null; updatedAt?: number },
   ): void {
     const now = entry.updatedAt ?? Date.now();
+    const key = pairKey(project, taskId);
     if (entry.kind === 'participant') {
       const actorUserId = entry.actorUserId.trim() || 'participant';
       const authority = typeof entry.authority === 'string' && entry.authority.trim() ? entry.authority.trim() : null;
       this.#db.prepare(`
         INSERT INTO task_pair_private_authority (project, task_id, kind, actor_user_id, authority, updated_at)
-        VALUES (?, ?, 'participant', ?, ?, ?)
+        VALUES (?, ?, 'participant', ?, NULL, ?)
         ON CONFLICT (project, task_id) DO UPDATE SET
           kind = 'participant',
           actor_user_id = excluded.actor_user_id,
-          authority = excluded.authority,
+          authority = NULL,
           updated_at = excluded.updated_at
-      `).run(project, taskId, actorUserId, authority, now);
+      `).run(project, taskId, actorUserId, now);
+      this.#inMemoryPrivateAuthorities.set(key, {
+        kind: 'participant',
+        actorUserId,
+        authority,
+        updatedAt: now,
+      });
       return;
     }
     const authority = entry.authority.trim();
     if (!authority) return;
-    this.#db.prepare(`
-      INSERT INTO task_pair_private_authority (project, task_id, kind, actor_user_id, authority, updated_at)
-      VALUES (?, ?, 'owner', NULL, ?, ?)
-      ON CONFLICT (project, task_id) DO UPDATE SET
-        kind = 'owner',
-        actor_user_id = NULL,
-        authority = excluded.authority,
-        updated_at = excluded.updated_at
-      WHERE task_pair_private_authority.kind != 'participant'
-    `).run(project, taskId, authority, now);
+    const existing = this.#db.prepare('SELECT kind FROM task_pair_private_authority WHERE project = ? AND task_id = ?')
+      .get(project, taskId) as { kind?: string } | undefined;
+    if (existing?.kind === 'participant' || this.#inMemoryPrivateAuthorities.get(key)?.kind === 'participant') return;
+    this.#inMemoryPrivateAuthorities.set(key, { kind: 'owner', authority, updatedAt: now });
+  }
+
+  clearInMemoryPrivateAuthorities(): void {
+    this.#inMemoryPrivateAuthorities.clear();
   }
 
   getPrivateAuthority(project: string, taskId: string): TaskPairPrivateAuthority | undefined {
-    const row = this.#db.prepare('SELECT kind, actor_user_id, authority, updated_at FROM task_pair_private_authority WHERE project = ? AND task_id = ?')
-      .get(project, taskId) as { kind: string; actor_user_id: string | null; authority: string | null; updated_at: number } | undefined;
-    if (!row) return undefined;
-    const updatedAt = Number(row.updated_at ?? 0);
-    if (row.kind === 'participant') {
+    const key = pairKey(project, taskId);
+    const row = this.#db.prepare('SELECT kind, actor_user_id, updated_at FROM task_pair_private_authority WHERE project = ? AND task_id = ?')
+      .get(project, taskId) as { kind: string; actor_user_id: string | null; updated_at: number } | undefined;
+    const mem = this.#inMemoryPrivateAuthorities.get(key);
+    if (row?.kind === 'participant') {
+      const updatedAt = Number(row.updated_at ?? 0);
       return {
         kind: 'participant',
         actorUserId: typeof row.actor_user_id === 'string' && row.actor_user_id.trim() ? row.actor_user_id.trim() : 'participant',
-        authority: typeof row.authority === 'string' && row.authority.trim() ? row.authority.trim() : null,
+        authority: mem?.kind === 'participant' ? mem.authority : null,
         updatedAt,
       };
     }
-    if (row.kind === 'owner' && typeof row.authority === 'string' && row.authority.trim()) {
+    if (mem?.kind === 'owner') {
       return {
         kind: 'owner',
-        authority: row.authority.trim(),
-        updatedAt,
+        authority: mem.authority,
+        updatedAt: mem.updatedAt,
       };
     }
     return undefined;
@@ -1245,6 +1312,25 @@ function rowToPair(row: Record<string, unknown>): StoredTaskPair {
     ...(Number.isFinite(Number(raw.participantRecoveryCount)) ? { participantRecoveryCount: Number(raw.participantRecoveryCount) } : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryAttempts)) ? { participantRecoveryAttempts: Number(raw.participantRecoveryAttempts) } : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryLastAt)) ? { participantRecoveryLastAt: Number(raw.participantRecoveryLastAt) } : {}),
+    ...(typeof raw.participantRecoveryEpisodeKey === 'string' ? { participantRecoveryEpisodeKey: raw.participantRecoveryEpisodeKey } : {}),
+    ...(raw.participantRecoveryGenerations && typeof raw.participantRecoveryGenerations === 'object' && !Array.isArray(raw.participantRecoveryGenerations)
+      ? {
+          participantRecoveryGenerations: Object.fromEntries(
+            Object.entries(raw.participantRecoveryGenerations as Record<string, unknown>)
+              .filter(([, v]) => Number.isFinite(Number(v)))
+              .map(([k, v]) => [k, Number(v)]),
+          ),
+        }
+      : {}),
+    ...(raw.participantRecoveryErrorActive && typeof raw.participantRecoveryErrorActive === 'object' && !Array.isArray(raw.participantRecoveryErrorActive)
+      ? {
+          participantRecoveryErrorActive: Object.fromEntries(
+            Object.entries(raw.participantRecoveryErrorActive as Record<string, unknown>)
+              .filter(([, v]) => v === true)
+              .map(([k]) => [k, true as const]),
+          ),
+        }
+      : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryEscalatedAt)) ? { participantRecoveryEscalatedAt: Number(raw.participantRecoveryEscalatedAt) } : {}),
     ...(typeof raw.participantRecoveryRestartId === 'string' ? { participantRecoveryRestartId: raw.participantRecoveryRestartId } : {}),
     ...(typeof raw.participantObservedExecutorEpoch === 'string' ? { participantObservedExecutorEpoch: raw.participantObservedExecutorEpoch } : {}),
@@ -1284,6 +1370,24 @@ function rowToPair(row: Record<string, unknown>): StoredTaskPair {
     liveness,
     queueOrder: Number(row.queue_order),
     ...(row.legacy_task_id ? { legacyTaskId: String(row.legacy_task_id) } : {}),
+  };
+}
+
+function eventFromRow(row: Record<string, unknown>): TaskPairEventRecord {
+  return {
+    id: String(row.id),
+    project: String(row.project),
+    taskId: String(row.task_id),
+    writer: String(row.writer),
+    role: String(row.role) as TaskPairRole,
+    verb: String(row.verb),
+    attrs: JSON.parse(String(row.attrs_json)) as Record<string, string>,
+    effect: String(row.effect),
+    unusual: Number(row.unusual) === 1,
+    source: String(row.source) as TaskPairEventSource,
+    ...(row.from_status ? { fromStatus: String(row.from_status) as TaskPairStatus } : {}),
+    ...(row.to_status ? { toStatus: String(row.to_status) as TaskPairStatus } : {}),
+    at: Number(row.at),
   };
 }
 

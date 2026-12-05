@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  sanitizeCloudDocAiSummary,
+  sanitizeCloudDocAutoAiSummary,
+  truncateUtf8ByBytes,
+} from '../shared/cloud-docs.js';
+import {
   DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
   DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
   DEFAULT_MEMORY_PRIMARY_CONTEXT_MODEL,
@@ -7,6 +14,7 @@ import {
   DEFAULT_MEMORY_RECALL_MIN_SCORE,
   DEFAULT_PRIMARY_CONTEXT_BACKEND,
   DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL,
+  DEFAULT_SERVER_PROXY_CONTEXT_MODEL,
   LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS,
   SHARED_CONTEXT_RUNTIME_BACKENDS,
   adaptSharedContextRuntimeConfigForSupportedBackends,
@@ -660,5 +668,132 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
       sessionAgentType: 'agy-sdk',
       activeSessionAgentTypes: ['codex-sdk'],
     })).toEqual(manualConfig);
+  });
+
+  it('supports server-proxy backend and downgrades safely for legacy daemons without server-proxy capability', () => {
+    expect(SHARED_CONTEXT_RUNTIME_BACKENDS).toContain('server-proxy');
+    expect(LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS).not.toContain('server-proxy');
+    expect(getDefaultSharedContextModelForBackend('server-proxy')).toBe(DEFAULT_SERVER_PROXY_CONTEXT_MODEL);
+    expect(isKnownSharedContextModelForBackend('server-proxy', 'default')).toBe(true);
+    expect(isKnownSharedContextModelForBackend('server-proxy', 'org-gpt-4o-mini')).toBe(true);
+
+    const proxyWithBackup = normalizeSharedContextRuntimeConfig({
+      modelSelectionMode: 'manual',
+      primaryContextBackend: 'server-proxy',
+      primaryContextModel: 'default',
+      backupContextBackend: 'claude-code-sdk',
+      backupContextModel: 'haiku',
+    });
+    expect(proxyWithBackup).toMatchObject({
+      primaryContextBackend: 'server-proxy',
+      primaryContextModel: 'default',
+      backupContextBackend: 'claude-code-sdk',
+      backupContextModel: 'haiku',
+    });
+
+    // Legacy daemon lacking server-proxy promotes its supported backup backend and keeps backup inside declared set.
+    expect(
+      adaptSharedContextRuntimeConfigForSupportedBackends(proxyWithBackup, LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS),
+    ).toMatchObject({
+      primaryContextBackend: 'claude-code-sdk',
+      primaryContextModel: 'haiku',
+      backupContextBackend: 'codex-sdk',
+      backupContextModel: 'gpt-6-luna',
+    });
+
+    // When both primary and backup are unsupported, falls back to supported default.
+    const proxyOnly = normalizeSharedContextRuntimeConfig({
+      modelSelectionMode: 'manual',
+      primaryContextBackend: 'server-proxy',
+      primaryContextModel: 'default',
+    });
+    expect(
+      adaptSharedContextRuntimeConfigForSupportedBackends(proxyOnly, LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS),
+    ).toMatchObject({
+      primaryContextBackend: 'codex-sdk',
+      primaryContextModel: 'gpt-6-luna',
+      backupContextBackend: 'codex-sdk',
+      backupContextModel: 'gpt-6-luna',
+    });
+
+    // Modern daemon advertising server-proxy keeps server-proxy intact.
+    expect(
+      adaptSharedContextRuntimeConfigForSupportedBackends(proxyWithBackup, SHARED_CONTEXT_RUNTIME_BACKENDS),
+    ).toEqual(proxyWithBackup);
+
+    // Single-backend daemon ['openclaw'] must NOT receive undeclared codex-sdk backup — even after JSON wire round-trip + normalizeSharedContextRuntimeConfig!
+    const singleBackend = adaptSharedContextRuntimeConfigForSupportedBackends(
+      normalizeSharedContextRuntimeConfig({
+        modelSelectionMode: 'manual',
+        primaryContextBackend: 'server-proxy',
+        primaryContextModel: 'default',
+        primaryContextSdk: 'proxy-sdk',
+        backupContextBackend: 'codex-sdk',
+        backupContextModel: 'gpt-6-luna',
+        backupContextSdk: 'codex-sdk-x',
+        backupContextPreset: 'some-preset',
+      }),
+      ['openclaw'],
+    );
+    expect(singleBackend).toMatchObject({
+      primaryContextBackend: 'openclaw',
+      primaryContextModel: 'default',
+      primaryContextPreset: undefined,
+      primaryContextSdk: undefined,
+      backupContextBackend: 'openclaw',
+      backupContextModel: 'default',
+      backupContextPreset: undefined,
+      backupContextSdk: undefined,
+    });
+    const roundTrippedSingleBackend = normalizeSharedContextRuntimeConfig(
+      JSON.parse(JSON.stringify(singleBackend)) as Partial<ContextModelConfig>,
+    );
+    expect(roundTrippedSingleBackend.primaryContextBackend).toBe('openclaw');
+    expect(roundTrippedSingleBackend.backupContextBackend).toBe('openclaw');
+    expect(roundTrippedSingleBackend.backupContextModel).toBe('default');
+
+    // Also when input backup was omitted on explicit ['openclaw'] daemon, wire round-trip stays within ['openclaw'].
+    const openclawWithMissingBackup = adaptSharedContextRuntimeConfigForSupportedBackends(
+      {
+        ...proxyOnly,
+        primaryContextBackend: 'openclaw',
+        primaryContextModel: 'default',
+        backupContextBackend: undefined,
+        backupContextModel: undefined,
+      },
+      ['openclaw'],
+    );
+    const roundTrippedMissingBackup = normalizeSharedContextRuntimeConfig(
+      JSON.parse(JSON.stringify(openclawWithMissingBackup)) as Partial<ContextModelConfig>,
+    );
+    expect(roundTrippedMissingBackup.primaryContextBackend).toBe('openclaw');
+    expect(roundTrippedMissingBackup.backupContextBackend).toBe('openclaw');
+
+    // Missing header (null/undefined) preserves LEGACY default fallback behavior.
+    expect(
+      adaptSharedContextRuntimeConfigForSupportedBackends(proxyOnly, null),
+    ).toMatchObject({
+      primaryContextBackend: 'codex-sdk',
+      primaryContextModel: 'gpt-6-luna',
+      backupContextBackend: 'codex-sdk',
+      backupContextModel: 'gpt-6-luna',
+    });
+  });
+
+  it('bounds auto-summary excerpts by UTF-8 bytes and tightens auto summaries to 1 sentence without changing manual summaries', () => {
+    const multiByte = `${'架构文档'.repeat(1500)}🚀${'总结'.repeat(500)}`;
+    const bounded = truncateUtf8ByBytes(multiByte, CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES);
+    expect(Buffer.byteLength(bounded, 'utf8')).toBeLessThanOrEqual(CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES);
+    expect(bounded).not.toContain('\uFFFD');
+
+    expect(sanitizeCloudDocAutoAiSummary('Summary: First sentence v1.2. Second sentence must drop.', CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS))
+      .toBe('First sentence v1.2.');
+    expect(sanitizeCloudDocAutoAiSummary('摘要：这是一篇中文文档。这是第二句不应保留。', CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS))
+      .toBe('这是一篇中文文档。');
+    expect(sanitizeCloudDocAutoAiSummary('🚀'.repeat(120), CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS))
+      .not.toContain('\uFFFD');
+
+    // Manual summary keeps multi-sentence user edits intact.
+    expect(sanitizeCloudDocAiSummary('Sentence one. Sentence two.')).toBe('Sentence one. Sentence two.');
   });
 });

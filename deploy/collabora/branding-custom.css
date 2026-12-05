@@ -1,0 +1,54 @@
+/*
+ * Copyright the IM.codes contributors.
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0 (MPL-2.0). If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+/*
+ * Collabora Online (CODE) custom branding overrides.
+ *
+ * Loaded by coolwsd via /usr/share/coolwsd/browser/dist/branding.css.
+ *
+ * Complies with Collabora Online trademark guidelines and MPL-2.0
+ * by removing Collabora logos and promotional links while preserving
+ * complete editor layout, menubar document type icon (Writer/Calc/Impress
+ * file icon / createDocument action), and document canvas functionality.
+ *
+ * Note: Welcome dialog is disabled at startup via --o:welcome.enable=false
+ * and deploy/collabora/branding-custom.js rather than hidden via CSS, ensuring
+ * map/editor keyboard focus is never trapped.
+ */
+
+/* 1. Collabora CODE branding logos across notebookbar and classic compact modes */
+#toolbar-logo,
+#product-logo,
+#integrator-logo,
+.integrator-logo,
+.cool-annotation-header .cool-annotation-author-avatar-img[src*="collabora"],
+.cool-annotation-header img[src*="collabora"] {
+	display: none !important;
+	visibility: hidden !important;
+	pointer-events: none !important;
+	width: 0 !important;
+	height: 0 !important;
+	margin: 0 !important;
+	padding: 0 !important;
+}
+
+/* 2. About dialog branding links & promotional badges */
+#about-dialog-logos,
+#about-dialog-header,
+#lokit-extra,
+.about-dialog-collabora-logo,
+.about-dialog-community-logo {
+	display: none !important;
+}
+
+/* 3. Watermarks (if rendered) */
+#watermark,
+.cool-annotation-watermark {
+	display: none !important;
+}

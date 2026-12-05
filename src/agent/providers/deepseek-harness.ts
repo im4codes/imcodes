@@ -33,6 +33,7 @@ import type {
   ProviderConfig,
   ProviderCapabilities,
   ProviderError,
+  ProviderModelInfo,
   ProviderModelList,
   ProviderStatusUpdate,
   ProviderUsageUpdate,
@@ -52,9 +53,15 @@ import {
   normalizeProviderPayload,
 } from '../transport-provider.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { AgentMessage, MessageDelta, ToolCallEvent } from '../../../shared/agent-message.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
+import { mergeCcPresetModelIds } from '../../../shared/cc-presets.js';
+import {
+  SESSION_CONTROL_METADATA_COMMAND_FIELD,
+  isSessionControlCommandText,
+} from '../../../shared/session-control-commands.js';
 import {
   DSH_BRIDGE_COMMAND,
   DSH_BRIDGE_CWD_ENV,
@@ -63,6 +70,7 @@ import {
   DSH_BRIDGE_RESUME_ENV,
   DSH_BRIDGE_TURN_REASON,
   DSH_PROVIDER_API_KEY_ENV,
+  DSH_SESSION_EVENT,
   parseDshBridgeEvent,
   type DshBridgeCommand,
   type DshBridgeEvent,
@@ -114,6 +122,8 @@ interface DeepseekHarnessSessionState {
   model?: string;
   /** Model IM.codes asked for; pinned across respawns until the user changes it. */
   requestedModel?: string;
+  /** Deferred model switch recorded while a turn or startup is active, flushed before next prompt/compact. */
+  pendingModelSelection?: { provider?: string; model: string };
   provider?: string;
   /**
    * LLM config materialized from a ccPreset. Public route metadata is written
@@ -150,11 +160,17 @@ interface DeepseekHarnessSessionState {
   toolNames: Map<string, string>;
   /** Stored in the ProviderUsageUpdate shape so it is mapped exactly once. */
   lastUsage?: ProviderUsageUpdate['usage'];
+  /** Model associated with `lastUsage`, echoed onto the matching completion frame. */
+  lastUsageModel?: string;
   /** Session-scoped context already folded into this harness conversation. */
   sessionSystemTextInjected?: string;
   /** Session context sent this turn, promoted to `injected` only once it settles. */
   pendingSessionSystemText?: string;
   lastStatusSignature: string | null;
+  /** True while the harness is executing an async context compaction bracket. */
+  compacting: boolean;
+  /** True while awaiting asynchronous `COMPACT_RESULT` for an admitted `/compact` turn. */
+  manualCompacting?: boolean;
   disposed: boolean;
   /** The native-agent fence the live `child` was spawned with. */
   childNativeAgentFence?: NativeAgentFence;
@@ -187,6 +203,13 @@ export class DeepseekHarnessProvider implements TransportProvider {
     // A managed session's dsh child is spawned with the sub-agent, workflow
     // and Ralph rows disabled in its overlay.
     nativeAgentAdmission: NATIVE_AGENT_ADMISSION_MODES.SESSION_FENCE,
+    compact: {
+      execution: 'sdk-rpc',
+      verified: true,
+      completion: 'provider-event',
+      cancellation: 'provider-cancel',
+      reassertsSessionSystemText: true,
+    },
   };
 
   private config: ProviderConfig | null = null;
@@ -268,6 +291,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
       toolNames: new Map(),
       sessionSystemTextInjected: existing?.sessionSystemTextInjected,
       lastStatusSignature: null,
+      compacting: false,
       disposed: false,
       memoryMcp: this.buildMemoryMcp(config),
       llmConfig: config.llm,
@@ -322,17 +346,48 @@ export class DeepseekHarnessProvider implements TransportProvider {
 
   setSessionAgentId(sessionId: string, agentId: string): void {
     const state = this.sessions.get(sessionId);
-    const model = agentId.trim();
+    const rawModel = agentId.trim();
+    const configuredProvider = state?.llmConfig?.provider;
+    const explicitSlash = rawModel.indexOf('/');
+    const provider = configuredProvider ?? (explicitSlash > 0 ? rawModel.slice(0, explicitSlash) : state?.provider);
+    const providerPrefix = provider ? `${provider}/` : '';
+    const model = providerPrefix && rawModel.startsWith(providerPrefix)
+      ? rawModel.slice(providerPrefix.length)
+      : rawModel;
     if (!state || !model || state.requestedModel === model) return;
     state.requestedModel = model;
-    // The model is chosen when the agent is created, so it only takes effect on
-    // the next spawn. Detach the child refs BEFORE the async teardown: leaving
-    // them set lets a send() arriving inside the shutdown grace take
-    // ensureChild's fast path and write the prompt into a dying stdin, which
-    // silently loses the message. Clearing them first makes that send respawn.
     const child = state.child;
+    if (!child) {
+      state.pendingModelSelection = undefined;
+      return;
+    }
+    if (!state.readySettled || state.turnActive) {
+      state.pendingModelSelection = { ...(provider ? { provider } : {}), model };
+      return;
+    }
+    state.pendingModelSelection = undefined;
+    if (this.write(state, {
+      type: DSH_BRIDGE_COMMAND.SET_MODEL,
+      ...(provider ? { provider } : {}),
+      model,
+    })) {
+      return;
+    }
+    // Stdin unavailable on an idle child: detach and tear down so the next send respawns cleanly.
     this.detachChild(state);
     void this.stopChild(state, child);
+  }
+
+  private flushPendingModelSelection(state: DeepseekHarnessSessionState): boolean {
+    const pending = state.pendingModelSelection;
+    if (!pending) return true;
+    if (!state.child || !state.readySettled) return false;
+    state.pendingModelSelection = undefined;
+    return this.write(state, {
+      type: DSH_BRIDGE_COMMAND.SET_MODEL,
+      ...(pending.provider ? { provider: pending.provider } : {}),
+      model: pending.model,
+    });
   }
 
   // ── Sending ────────────────────────────────────────────────────────────────
@@ -348,6 +403,10 @@ export class DeepseekHarnessProvider implements TransportProvider {
       throw this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, `Unknown session ${sessionId}`, false);
     }
     const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
+    if (typeof payload.userMessage === 'string' && isSessionControlCommandText(payload.userMessage, 'compact')) {
+      await this.compactSession(state);
+      return;
+    }
     const systemParts = getProviderSystemTextParts(payload);
     const sessionSystemText = systemParts.sessionSystemText;
     // Stable session instructions are re-sent only when they change; the harness
@@ -363,6 +422,22 @@ export class DeepseekHarnessProvider implements TransportProvider {
     this.emitStatus(sessionId, state, { status: 'working', label: null });
     state.turnGeneration++;
     await this.ensureChild(state);
+    if (!this.flushPendingModelSelection(state)) {
+      this.clearStatus(sessionId, state);
+      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
+    }
+    let outboundPayload: ProviderContextPayload;
+    try {
+      outboundPayload = rematerializeOutboundPayload(payload);
+    } catch (err) {
+      this.clearStatus(sessionId, state);
+      throw err;
+    }
+    const outboundSystemParts = getProviderSystemTextParts(outboundPayload);
+    const outboundSessionSystemText = outboundSystemParts.sessionSystemText;
+    const outboundIncludeSessionSystemText = !!outboundSessionSystemText
+      && state.sessionSystemTextInjected !== outboundSessionSystemText;
+    const outboundText = composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
     state.currentText = '';
     state.committedSegments = [];
     state.currentMessageId = `${state.routeId}:${randomUUID()}`;
@@ -371,14 +446,47 @@ export class DeepseekHarnessProvider implements TransportProvider {
     state.toolNames.clear();
     // Stale counters would otherwise be stamped onto a turn that reports none.
     state.lastUsage = undefined;
-    if (!this.write(state, { type: DSH_BRIDGE_COMMAND.PROMPT, text })) {
+    state.lastUsageModel = undefined;
+    if (!this.write(state, { type: DSH_BRIDGE_COMMAND.PROMPT, text: outboundText })) {
       state.turnActive = false;
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
     }
     // Only claim the session text landed once the turn actually settles: `write`
     // is a silent no-op on a closed stdin, and committing here would leave a
     // retried turn permanently stripped of its session instructions.
-    state.pendingSessionSystemText = includeSessionSystemText ? sessionSystemText : undefined;
+    state.pendingSessionSystemText = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
+  }
+
+  private async compactSession(state: DeepseekHarnessSessionState): Promise<void> {
+    const sessionId = state.routeId;
+    if (state.turnActive) {
+      throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'dsh compact failed: session has an active turn', true);
+    }
+    this.emitStatus(sessionId, state, { status: 'compacting', label: 'Compacting conversation...' });
+    state.turnGeneration++;
+    try {
+      await this.ensureChild(state);
+    } catch (error) {
+      this.clearStatus(sessionId, state);
+      throw error;
+    }
+    if (!this.flushPendingModelSelection(state)) {
+      this.clearStatus(sessionId, state);
+      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
+    }
+    this.resetTurn(state);
+    state.turnActive = true;
+    state.compacting = true;
+    state.manualCompacting = true;
+    state.cancelled = false;
+    if (!this.write(state, { type: DSH_BRIDGE_COMMAND.COMPACT })) {
+      state.turnActive = false;
+      state.compacting = false;
+      state.manualCompacting = false;
+      this.clearStatus(sessionId, state);
+      this.resetTurn(state);
+      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
+    }
   }
 
   async notifyActiveDelegation(
@@ -423,6 +531,14 @@ export class DeepseekHarnessProvider implements TransportProvider {
     return this.sessions.has(sessionId);
   }
 
+  /** Clear injected system-text tracking after compaction or identity changes. */
+  refreshSessionSystemText(sessionId: string): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    state.sessionSystemTextInjected = undefined;
+    state.pendingSessionSystemText = undefined;
+  }
+
   /**
    * IM.codes' managed memory/send/cron MCP, described for the harness's own MCP
    * client row. Built per session because its env carries the session identity.
@@ -434,14 +550,26 @@ export class DeepseekHarnessProvider implements TransportProvider {
   }
 
   /**
-   * The harness resolves provider routes and model catalogues from its own
-   * `~/.dsh` configuration, so IM.codes advertises none. This must still be
-   * implemented: once the provider is connected the daemon stops consulting the
-   * passive list and would otherwise report `Unsupported agentType` in the
-   * model picker.
+   * Advertise preset-registered models when a ccPreset session is active;
+   * non-preset sessions resolve models from the user's `~/.dsh` config.
    */
   async listModels(): Promise<ProviderModelList> {
-    return { models: [] };
+    const models: ProviderModelInfo[] = [];
+    const seen = new Set<string>();
+    for (const state of this.sessions.values()) {
+      if (state.disposed || !state.llmConfig) continue;
+      const provider = state.llmConfig.provider;
+      for (const rawId of mergeCcPresetModelIds(state.llmConfig.model, state.llmConfig.availableModels)) {
+        const id = provider && !rawId.includes('/') ? `${provider}/${rawId}` : rawId;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        models.push({
+          id,
+          name: provider ? `${provider} · ${rawId}` : rawId,
+        });
+      }
+    }
+    return models.length > 0 ? { models, isAuthenticated: true } : { models: [] };
   }
 
   getMemoryMcpStatus(): MemoryMcpProviderStatusView {
@@ -463,6 +591,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
       model: state.model,
       harnessSessionId: state.harnessSessionId,
       childRunning: !!state.child,
+      ...(state.child?.pid ? { childPid: state.child.pid } : {}),
       turnActive: state.turnActive,
       memoryMcpMounted: !!state.memoryMcp,
     };
@@ -475,7 +604,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
     // be cached: `dsh` missing from PATH emits 'error'+'close' and never 'exit',
     // so without this the first ENOENT would be replayed by every later send()
     // for the life of the session, even after the user installs it.
-    if (state.child && state.readyPromise && state.readySettled) {
+    if (state.child && state.readyPromise) {
       await state.readyPromise;
       return;
     }
@@ -485,6 +614,8 @@ export class DeepseekHarnessProvider implements TransportProvider {
     // pending so an admission check during the write sees this spawn's fence.
     const nativeAgentsFenced = this.nativeAgentFence.required(state.routeId, state.sessionName);
     state.pendingChildNativeAgentFence = fenceOf(nativeAgentsFenced);
+    const resumeId = state.harnessSessionId;
+    const permissionMode = (state.env?.DSH_PERMISSION_MODE ?? process.env.DSH_PERMISSION_MODE)?.trim() || 'workspace-write';
     let overlayPath: string;
     try {
       overlayPath = await writeDshOverlay({
@@ -492,12 +623,30 @@ export class DeepseekHarnessProvider implements TransportProvider {
         ...(state.memoryMcp ? { memoryMcp: state.memoryMcp } : {}),
         ...(state.llmConfig ? { llm: state.llmConfig } : {}),
         nativeAgentsFenced,
+        permissionMode,
       });
     } catch (error) {
       state.pendingChildNativeAgentFence = undefined;
       throw error;
     }
-    const resumeId = state.harnessSessionId;
+    // Capture the latest requested model AFTER overlay I/O and right before
+    // spawn so setSessionAgentId updates made during overlay writes apply to
+    // the initial child env instead of being dropped.
+    const spawnedModel = state.requestedModel;
+    state.pendingModelSelection = undefined;
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...(state.env ?? {}),
+      [DSH_BRIDGE_CWD_ENV]: state.cwd,
+      ...(resumeId ? { [DSH_BRIDGE_RESUME_ENV]: resumeId } : {}),
+      // The harness picks the model when it creates the agent, so IM.codes
+      // pins it here too. A ccPreset's route metadata rides the overlay while
+      // its credential stays out of that file and enters only this child.
+      ...(spawnedModel ? { [DSH_BRIDGE_MODEL_ENV]: spawnedModel } : {}),
+      ...(state.llmConfig?.apiKey
+        ? { [DSH_PROVIDER_API_KEY_ENV]: state.llmConfig.apiKey }
+        : {}),
+    };
     // On Windows `dsh` is an npm .cmd shim, which bare spawn() cannot execute;
     // this resolves it to `node <script>` the same way every other local-SDK
     // provider does.
@@ -509,19 +658,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
       // workers of the incident were unreachable on PPID=1.
       detached: process.platform !== 'win32',
       cwd: state.cwd,
-      env: {
-        ...process.env,
-        ...(state.env ?? {}),
-        [DSH_BRIDGE_CWD_ENV]: state.cwd,
-        ...(resumeId ? { [DSH_BRIDGE_RESUME_ENV]: resumeId } : {}),
-        // The harness picks the model when it creates the agent, so IM.codes
-        // pins it here too. A ccPreset's route metadata rides the overlay while
-        // its credential stays out of that file and enters only this child.
-        ...(state.requestedModel ? { [DSH_BRIDGE_MODEL_ENV]: state.requestedModel } : {}),
-        ...(state.llmConfig?.apiKey
-          ? { [DSH_PROVIDER_API_KEY_ENV]: state.llmConfig.apiKey }
-          : {}),
-      },
+      env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -581,7 +718,12 @@ export class DeepseekHarnessProvider implements TransportProvider {
         this.failStartup(state, child, reason);
         return;
       }
-      if (wasActive) this.failSession(state, reason);
+      if (wasActive) {
+        this.failSession(state, reason);
+      } else if (state.compacting) {
+        state.compacting = false;
+        this.clearStatus(state.routeId, state);
+      }
     };
     child.on('exit', (code, signal) => {
       this.stopConfirmations.complete(child);
@@ -622,10 +764,12 @@ export class DeepseekHarnessProvider implements TransportProvider {
   private detachChild(state: DeepseekHarnessSessionState): void {
     state.child = null;
     state.childNativeAgentFence = undefined;
+    state.pendingModelSelection = undefined;
     state.reader?.close();
     state.reader = null;
     state.readyPromise = null;
     state.readySettled = false;
+    state.manualCompacting = false;
   }
 
   /**
@@ -784,15 +928,87 @@ export class DeepseekHarnessProvider implements TransportProvider {
           ...(event.inputTokens !== undefined ? { input_tokens: event.inputTokens } : {}),
           ...(event.outputTokens !== undefined ? { output_tokens: event.outputTokens } : {}),
           ...(event.cacheReadTokens !== undefined ? { cache_read_input_tokens: event.cacheReadTokens } : {}),
+          ...(event.cacheWriteTokens !== undefined ? { cache_creation_input_tokens: event.cacheWriteTokens } : {}),
+          ...(event.contextWindow !== undefined ? { model_context_window: event.contextWindow } : {}),
         };
+        const model = event.model ?? state.model;
+        if (event.model && event.model !== state.model) {
+          state.model = event.model;
+          this.emitSessionInfo(sessionId, { model: event.model });
+        }
         state.lastUsage = usage;
+        state.lastUsageModel = model;
         for (const cb of this.usageCallbacks) {
           cb(sessionId, {
             usage,
-            ...(state.model ? { model: state.model } : {}),
+            ...(model ? { model } : {}),
             ...(state.currentMessageId ? { messageId: state.currentMessageId } : {}),
+            ...(event.finalized ? { finalized: true } : {}),
           });
         }
+        return;
+      }
+      case DSH_BRIDGE_EVENT.MODEL_SELECTED:
+        if (event.provider) state.provider = event.provider;
+        if (event.model && event.model !== state.model) {
+          state.model = event.model;
+          this.emitSessionInfo(sessionId, { model: event.model });
+        }
+        return;
+      case DSH_BRIDGE_EVENT.COMPACTING:
+        state.compacting = event.active;
+        if (event.active) {
+          this.emitStatus(sessionId, state, { status: 'compacting', label: 'Compacting conversation...' });
+        } else if (event.committed) {
+          this.refreshSessionSystemText(sessionId);
+          this.emitStatus(sessionId, state, { status: null, label: null, compactionOutcome: 'committed' });
+        } else {
+          this.emitStatus(sessionId, state, { status: null, label: null, compactionOutcome: 'failed' });
+        }
+        return;
+      case DSH_BRIDGE_EVENT.COMPACT_RESULT: {
+        if (!state.manualCompacting) return;
+        if (state.child) this.stopConfirmations.complete(state.child);
+        state.turnActive = false;
+        state.compacting = false;
+        state.manualCompacting = false;
+        this.clearStatus(sessionId, state);
+        if (event.ok) {
+          this.refreshSessionSystemText(sessionId);
+          const completion: AgentMessage = {
+            id: `${state.routeId}:context-compaction:${Date.now()}`,
+            sessionId,
+            kind: 'system',
+            role: 'system',
+            content: 'DeepSeek Harness context compacted.',
+            timestamp: Date.now(),
+            status: 'complete',
+            metadata: {
+              provider: this.id,
+              event: DSH_SESSION_EVENT.COMPACTION_END,
+              [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact',
+              ...(state.harnessSessionId ? { resumeId: state.harnessSessionId } : {}),
+              ...(event.shadowedCount !== undefined ? { shadowedCount: event.shadowedCount } : {}),
+              ...(event.shadowedTokenCount !== undefined ? { shadowedTokenCount: event.shadowedTokenCount } : {}),
+            },
+          };
+          this.resetTurn(state);
+          for (const cb of this.completeCallbacks) cb(sessionId, completion);
+          return;
+        }
+        if (event.cancelled || state.cancelled) {
+          state.cancelled = false;
+          this.resetTurn(state);
+          this.emitError(sessionId, {
+            code: PROVIDER_ERROR_CODES.CANCELLED,
+            message: 'Turn cancelled',
+            recoverable: true,
+          });
+          return;
+        }
+        this.resetTurn(state);
+        const message = `dsh compact failed: ${event.message || 'Unknown error'}`;
+        this.emitError(sessionId, this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, message, true));
         return;
       }
       case DSH_BRIDGE_EVENT.TURN_END:
@@ -860,6 +1076,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
     const finalText = state.committedSegments.length
       ? state.committedSegments.join('')
       : state.currentText;
+    const completionModel = state.lastUsageModel ?? state.model;
     const completion: AgentMessage = {
       id: state.currentMessageId ?? `${state.routeId}:${randomUUID()}`,
       sessionId,
@@ -873,7 +1090,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
       timestamp: Date.now(),
       status: 'complete',
       metadata: {
-        ...(state.model ? { model: state.model } : {}),
+        ...(completionModel ? { model: completionModel } : {}),
         ...(state.lastUsage ? { usage: state.lastUsage } : {}),
       },
     };
@@ -887,6 +1104,9 @@ export class DeepseekHarnessProvider implements TransportProvider {
     state.committedSegments = [];
     state.currentMessageId = null;
     state.pendingSessionSystemText = undefined;
+    state.lastUsageModel = undefined;
+    state.compacting = false;
+    state.manualCompacting = false;
   }
 
   private clearStatus(sessionId: string, state: DeepseekHarnessSessionState): void {
@@ -922,7 +1142,11 @@ export class DeepseekHarnessProvider implements TransportProvider {
     state: DeepseekHarnessSessionState,
     status: ProviderStatusUpdate,
   ): void {
-    const signature = JSON.stringify({ status: status.status, label: status.label ?? null });
+    const signature = JSON.stringify({
+      status: status.status,
+      label: status.label ?? null,
+      compactionOutcome: status.compactionOutcome ?? null,
+    });
     if (state.lastStatusSignature === signature) return;
     state.lastStatusSignature = signature;
     for (const cb of this.statusCallbacks) cb(sessionId, status);

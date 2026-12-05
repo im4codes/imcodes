@@ -22,6 +22,8 @@
  * and the desktop selection menu (over a `Range.cloneContents()` fragment).
  */
 
+import { CHAT_IMAGE_PATH_ATTR } from '../chat-image-gallery.js';
+
 /** Class names whose subtree should be omitted from the output. UI chrome
  *  that the user is not trying to copy (timestamps, copy buttons, download
  *  arrows, …). Lives here rather than as parameter so that every call site
@@ -30,6 +32,8 @@ const IGNORED_CLASSES: ReadonlySet<string> = new Set([
   'chat-bubble-time',
   'chat-code-copy-btn',
   'chat-dl-btn',
+  'chat-attachment-dl-btn',
+  'chat-attachment-dl-btn',
   'chat-code-lang',
   'chat-code-titlebar',
   'chat-code-header',
@@ -39,10 +43,18 @@ const IGNORED_CLASSES: ReadonlySet<string> = new Set([
   'chat-user-status-icon',
   'chat-user-retry-btn',
   'chat-user-message-fold-toggle',
-  'chat-local-image-preview',
   'chat-loopback-actions',
   'chat-sel-menu',
 ]);
+
+const COPY_TEXT_ATTR = 'data-copy-text';
+const COPY_REFERENCE = `[${COPY_TEXT_ATTR}]`;
+const LOCAL_IMAGE_PREVIEW = '.chat-local-image-preview';
+const SELECTION_BOUNDARY = [
+  COPY_REFERENCE,
+  LOCAL_IMAGE_PREVIEW,
+  ...Array.from(IGNORED_CLASSES, (cls) => `.${cls}`),
+].join(', ');
 
 /** Tag names that introduce a vertical boundary (newline before + after).
  *  `<pre>`, `<li>`, `<ul>`, `<ol>`, `<blockquote>`, `<table>`, `<tr>` are
@@ -79,9 +91,32 @@ function indentBlockquote(text: string): string {
     .join('\n');
 }
 
-function walk(node: Node, out: string[], ctx: WalkContext): void {
+type CopyPart = string | { reference: string };
+
+function joinCopyParts(parts: CopyPart[]): string {
+  let text = '';
+  let afterReference = false;
+  for (const part of parts) {
+    if (part === '') continue;
+    const isReference = typeof part !== 'string';
+    if (afterReference && isReference) text += ' ';
+    text += isReference ? part.reference : part;
+    afterReference = isReference;
+  }
+  return text;
+}
+
+export function formatCopyReference(path: string, label?: string): string {
+  return label && label !== path ? `${label} (${path})` : path;
+}
+
+function walk(node: Node, out: CopyPart[], ctx: WalkContext): void {
   if (node.nodeType === 3 /* TEXT_NODE */) {
     out.push(node.textContent ?? '');
+    return;
+  }
+  if (node.nodeType === 11 /* DOCUMENT_FRAGMENT_NODE */) {
+    for (const child of Array.from(node.childNodes)) walk(child, out, ctx);
     return;
   }
   if (node.nodeType !== 1 /* ELEMENT_NODE */) return;
@@ -89,15 +124,39 @@ function walk(node: Node, out: string[], ctx: WalkContext): void {
   if (hasIgnoredClass(el)) return;
 
   const tag = el.tagName;
+  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+  const copyText = el.getAttribute(COPY_TEXT_ATTR)?.trim();
+  if (copyText) {
+    if (BLOCK_TAGS.has(tag)) out.push('\n');
+    out.push({ reference: copyText });
+    if (BLOCK_TAGS.has(tag)) out.push('\n');
+    return;
+  }
+
+  if (el.matches(LOCAL_IMAGE_PREVIEW)) {
+    const caption = el.querySelector(':scope > .chat-local-image-preview-caption');
+    // Uncaptioned previews are rendered next to a path badge that already
+    // supplies the reference. Hoisted previews keep their badge in the caption.
+    if (caption) {
+      out.push('\n');
+      walk(caption, out, ctx);
+      out.push('\n');
+    }
+    return;
+  }
 
   if (tag === 'BR') { out.push('\n'); return; }
   if (tag === 'HR') { out.push('\n---\n'); return; }
   if (tag === 'IMG') {
-    const alt = (el as HTMLImageElement).alt;
-    if (alt) out.push(alt);
+    const source = (el.getAttribute(CHAT_IMAGE_PATH_ATTR) || el.getAttribute('src'))?.trim();
+    const alt = el.getAttribute('alt')?.trim();
+    if (source && !/^(?:data|blob|javascript|vbscript):/i.test(source)) {
+      out.push({ reference: formatCopyReference(source, alt) });
+    } else if (alt) {
+      out.push(alt);
+    }
     return;
   }
-  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
 
   if (tag === 'PRE') {
     // Preserve preformatted text verbatim. If the <pre> wraps a single <code>
@@ -112,9 +171,9 @@ function walk(node: Node, out: string[], ctx: WalkContext): void {
   }
 
   if (tag === 'BLOCKQUOTE') {
-    const sub: string[] = [];
+    const sub: CopyPart[] = [];
     for (const child of Array.from(el.childNodes)) walk(child, sub, ctx);
-    const text = sub.join('').replace(/^\n+|\n+$/g, '');
+    const text = joinCopyParts(sub).replace(/^\n+|\n+$/g, '');
     out.push('\n');
     out.push(indentBlockquote(text));
     out.push('\n');
@@ -157,9 +216,9 @@ function walk(node: Node, out: string[], ctx: WalkContext): void {
     const cells: string[] = [];
     for (const cell of Array.from(el.children)) {
       if (cell.tagName === 'TD' || cell.tagName === 'TH') {
-        const cellOut: string[] = [];
+        const cellOut: CopyPart[] = [];
         for (const child of Array.from(cell.childNodes)) walk(child, cellOut, ctx);
-        cells.push(cellOut.join('').replace(/\s+/g, ' ').trim());
+        cells.push(joinCopyParts(cellOut).replace(/\s+/g, ' ').trim());
       }
     }
     out.push(cells.join('\t'));
@@ -202,9 +261,9 @@ function normalize(text: string): string {
  * bullets, blockquote indentation, and `<pre>` content.
  */
 export function domNodeToPlainText(node: Node): string {
-  const out: string[] = [];
+  const out: CopyPart[] = [];
   walk(node, out, {});
-  return normalize(out.join(''));
+  return normalize(joinCopyParts(out));
 }
 
 /**
@@ -214,6 +273,24 @@ export function domNodeToPlainText(node: Node): string {
  */
 export function selectionToPlainText(sel: Selection | null): string {
   if (!sel || sel.isCollapsed || !sel.rangeCount) return '';
-  const fragment = sel.getRangeAt(0).cloneContents();
-  return domNodeToPlainText(fragment);
+  const range = sel.getRangeAt(0).cloneRange();
+  // cloneContents omits ancestors of the boundary text nodes, including a
+  // reference whose label alone was selected and chrome whose class hides it.
+  const boundary = (node: Node) => (
+    node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement
+  )?.closest(SELECTION_BOUNDARY);
+  const start = boundary(range.startContainer);
+  const end = boundary(range.endContainer);
+  if (start?.parentNode) range.setStartBefore(start);
+  if (end?.parentNode) range.setEndAfter(end);
+  return domNodeToPlainText(range.cloneContents());
+}
+
+/** Recover chat text from a browser-provided HTML fragment during mixed file paste. */
+export function readChatClipboardText(html: string, plainText: string): string | null {
+  if (!plainText.trim() || (!html.includes(COPY_TEXT_ATTR) && !html.includes('chat-event'))) return null;
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  if (!template.content.querySelector(`${COPY_REFERENCE}, .chat-event`)) return null;
+  return domNodeToPlainText(template.content) || plainText;
 }

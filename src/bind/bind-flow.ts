@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir } from 'fs/promises';
+import { readFile, rm, writeFile, mkdir } from 'fs/promises';
 import { existsSync as existsSyncFs, readFileSync as readFileSyncFs, realpathSync as realpathSyncFs } from 'fs';
 import { dirname, join } from 'path';
 import { homedir, hostname } from 'os';
@@ -15,6 +15,12 @@ import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { resolvePosixDaemonServicePaths } from '../util/posix-daemon-service.js';
 import { daemonFatalReportNodeOptions } from '../../shared/daemon-memory-guard.js';
 import { reportExcludeEnvFlagUsable } from '../util/report-privacy.js';
+import {
+  computePortForwardIdentityFingerprint,
+  loadOrCreatePortForwardIdentity,
+} from '../daemon/port-forward-crypto.js';
+import { PORT_FORWARD_IDENTITY_BASENAME } from '../daemon/port-forward-trust-cli.js';
+import { WELCOME_SENTINEL_FILENAME } from '../../shared/welcome-sdk-order.js';
 
 /** Resolve the instance state directory lazily so scoped daemons never read or
  * write the default user's credentials when IMCODES_HOME is overridden. */
@@ -27,6 +33,22 @@ interface ServerCredentials {
   workerUrl: string;
   serverName: string;
   boundAt: number;
+}
+
+/** Remove an old or unscoped Welcome sentinel when binding creates a different serverId. */
+export async function clearStaleWelcomeSentinel(sentinelPath: string, serverId: string): Promise<boolean> {
+  if (!existsSyncFs(sentinelPath)) return false;
+  try {
+    const raw = readFileSyncFs(sentinelPath, 'utf8');
+    const parsed = JSON.parse(raw) as { serverId?: unknown } | null;
+    if (parsed && typeof parsed === 'object' && typeof parsed.serverId === 'string' && parsed.serverId.trim() === serverId) {
+      return false;
+    }
+  } catch {
+    // Unparseable sentinel should not suppress Welcome bootstrap for a newly bound server.
+  }
+  await rm(sentinelPath, { force: true }).catch(() => {});
+  return true;
 }
 
 /**
@@ -114,11 +136,17 @@ export async function bindFlow(bindUrl: string, deviceName?: string, _opts?: { f
   const creds: ServerCredentials = { serverId, token, workerUrl, serverName, boundAt: Date.now() };
   await mkdir(credentialsDir(), { recursive: true });
   await writeFile(credentialsPath(), JSON.stringify(creds, null, 2), { encoding: 'utf8', mode: 0o600 });
+  if (!existing || existing.serverId !== serverId) {
+    await clearStaleWelcomeSentinel(join(credentialsDir(), WELCOME_SENTINEL_FILENAME), serverId);
+  }
+  const pfIdentity = loadOrCreatePortForwardIdentity(join(credentialsDir(), PORT_FORWARD_IDENTITY_BASENAME));
+  const pfFingerprint = computePortForwardIdentityFingerprint(pfIdentity.publicKeyB64);
   logger.info({ serverId, serverName }, 'Daemon bound');
 
   await ensureServiceInstalled();
 
-  console.log(`\nBound! Device "${serverName}" is ready.`);
+  console.log(`\nBound! Device "${serverName}" (${serverId}) is ready.`);
+  console.log(`Port-forward identity key: ${pfIdentity.publicKeyB64} (${pfFingerprint})`);
   console.log(`Open ${workerUrl} to see it online.`);
 }
 

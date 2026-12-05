@@ -11,9 +11,11 @@ vi.mock('react-i18next', () => ({
 
 const startAuthenticationMock = vi.fn();
 const startRegistrationMock = vi.fn();
+const cancelCeremonyMock = vi.fn();
 vi.mock('@simplewebauthn/browser', () => ({
   startAuthentication: (...args: unknown[]) => startAuthenticationMock(...args),
   startRegistration: (...args: unknown[]) => startRegistrationMock(...args),
+  WebAuthnAbortService: { cancelCeremony: (...args: unknown[]) => cancelCeremonyMock(...args) },
 }));
 
 const nativeState = vi.hoisted(() => ({ value: true }));
@@ -57,6 +59,7 @@ const ApiErrorMock = vi.hoisted(() => class ApiErrorMock extends Error {
 });
 
 vi.mock('../../src/api.js', () => ({
+  apiFetch: vi.fn().mockResolvedValue({ emailAuthEnabled: false }),
   configureApiKey: (...args: unknown[]) => configureApiKeyMock(...args),
   exchangeNonceWithRetry: (...args: unknown[]) => exchangeNonceWithRetryMock(...args),
   passkeyLoginBegin: (...args: unknown[]) => passkeyLoginBeginMock(...args),
@@ -169,6 +172,43 @@ describe('LoginPage native auth nonce exchange', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
 
     expect(await screen.findByText('login.nonce_exchange_failed')).toBeDefined();
+    expect(authSessionStartMock).toHaveBeenCalledWith(expect.objectContaining({
+      callbackScheme: 'imcodes',
+      prefersEphemeral: false,
+    }));
+  });
+
+  it('surfaces explicit native Passkey validation, HTTPS, callback error, and sheet launch errors instead of failing silently', async () => {
+    authSessionStartMock.mockClear();
+
+    // 1. Missing serverUrl shows explicit error
+    const view1 = render(<LoginPage onLoginSuccess={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_server_url_invalid')).toBeDefined();
+    expect(authSessionStartMock).not.toHaveBeenCalled();
+    view1.unmount();
+
+    // 2. Non-localhost http:// serverUrl requires HTTPS
+    const view2 = render(<LoginPage serverUrl="http://custom.example.com" onLoginSuccess={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_https_required')).toBeDefined();
+    expect(authSessionStartMock).not.toHaveBeenCalled();
+    view2.unmount();
+
+    // 3. Callback ?error=SecurityError maps to specific security error
+    authSessionStartMock.mockResolvedValueOnce({ url: 'imcodes://auth?error=SecurityError' });
+    const view3 = render(<LoginPage serverUrl="https://custom.example.com" onLoginSuccess={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_security_error')).toBeDefined();
+    view3.unmount();
+
+    // 4. Non-cancel AuthSession.start failure maps to passkey error rather than nonce_exchange_failed
+    authSessionStartMock.mockRejectedValueOnce(new Error('Failed to start authentication session'));
+    const view4 = render(<LoginPage serverUrl="https://custom.example.com" onLoginSuccess={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_error')).toBeDefined();
+    expect(screen.queryByText('login.nonce_exchange_failed')).toBeNull();
+    view4.unmount();
   });
 
   it('rejects a second native password attempt while Secure Storage is pending', async () => {
@@ -587,12 +627,15 @@ describe('LoginPage completionMode', () => {
       href: window.location.href,
     } as Partial<Location>);
     vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn(), create: vi.fn() }, configurable: true });
   });
 
   afterEach(() => {
     cleanup();
     localStorage.clear();
     sessionStorage.clear();
+    Reflect.deleteProperty(navigator, 'credentials');
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -680,5 +723,306 @@ describe('LoginPage completionMode', () => {
     expect(logo?.getAttribute('src')).toBe('/imcodes-brand-logo.png');
     expect(logo?.getAttribute('aria-hidden')).toBe('true');
     expect(screen.getByRole('heading', { name: 'IM.codes' })).toBeTruthy();
+  });
+
+  it('synchronously renders passkey buttons on initial render when WebAuthn or native is supported, avoiding flicker', () => {
+    try {
+      // 1. Web browser with window.PublicKeyCredential (non-native)
+      nativeState.value = false;
+      vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+      const webView = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
+      // Synchronous assert immediately after render() - no waitFor or await findBy*
+      expect(screen.getByRole('button', { name: 'login.passkey_signin' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'login.passkey_create' })).toBeTruthy();
+      webView.unmount();
+
+      // 2. Native app without window.PublicKeyCredential
+      nativeState.value = true;
+      vi.stubGlobal('PublicKeyCredential', undefined);
+      const nativeView = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
+      expect(screen.getByRole('button', { name: 'login.passkey_signin' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'login.passkey_create' })).toBeTruthy();
+      nativeView.unmount();
+
+      // 3. Web browser without WebAuthn on HTTPS keeps buttons hidden, renders unsupported notice, and leaves password sign-in usable
+      nativeState.value = false;
+      vi.stubGlobal('isSecureContext', true);
+      vi.stubGlobal('PublicKeyCredential', undefined);
+      const unsupportedView = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
+      expect(screen.queryByRole('button', { name: 'login.passkey_signin' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'login.passkey_create' })).toBeNull();
+      expect(screen.getByTestId('passkey-unavailable-notice').textContent).toBe('login.passkey_unsupported');
+      expect(screen.getByRole('button', { name: 'login.password_signin' })).toBeTruthy();
+      unsupportedView.unmount();
+
+      // 4. Web browser on insecure HTTP without PublicKeyCredential shows HTTPS notice and keeps password sign-in usable
+      vi.stubGlobal('isSecureContext', false);
+      const insecureHttpView = render(<LoginPage serverUrl="http://custom.example.com" onLogin={vi.fn()} />);
+      expect(screen.queryByRole('button', { name: 'login.passkey_signin' })).toBeNull();
+      expect(screen.getByTestId('passkey-unavailable-notice').textContent).toBe('login.passkey_https_required');
+      expect(screen.getByRole('button', { name: 'login.password_signin' })).toBeTruthy();
+      insecureHttpView.unmount();
+    } finally {
+      vi.unstubAllGlobals();
+      nativeState.value = true;
+    }
+  });
+
+  it('surfaces localized HTTPS preflight, SecurityError, NotSupportedError, and NotAllowedError messages on web passkey flows', async () => {
+    passkeyLoginBeginMock.mockClear();
+
+    // 1. Non-HTTPS insecure context fails preflight before passkeyLoginBegin
+    vi.stubGlobal('isSecureContext', false);
+    const insecureView = render(<LoginPage serverUrl="http://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    expect(screen.getByTestId('passkey-unavailable-notice').textContent).toBe('login.passkey_https_required');
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByRole('alert')).toBeDefined();
+    expect(screen.getByRole('alert').textContent).toBe('login.passkey_https_required');
+    expect(passkeyLoginBeginMock).not.toHaveBeenCalled();
+    insecureView.unmount();
+
+    // 2. SecurityError maps to passkey_security_error
+    vi.stubGlobal('isSecureContext', true);
+    passkeyLoginBeginMock.mockResolvedValueOnce({ challengeId: 'c1', challenge: 'abc' });
+    const secErr = new Error('RP ID mismatch');
+    secErr.name = 'SecurityError';
+    startAuthenticationMock.mockRejectedValueOnce(secErr);
+    const secView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_security_error')).toBeDefined();
+    secView.unmount();
+
+    // 3. NotAllowedError maps to passkey_cancelled (not falsely passkey_not_found)
+    passkeyLoginBeginMock.mockResolvedValueOnce({ challengeId: 'c2', challenge: 'abc' });
+    const notAllowed = new Error('Operation timed out or not allowed');
+    notAllowed.name = 'NotAllowedError';
+    startAuthenticationMock.mockRejectedValueOnce(notAllowed);
+    const cancelView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_cancelled')).toBeDefined();
+    cancelView.unmount();
+
+    // 4. NotSupportedError during registration maps to passkey_not_supported_error
+    passkeyRegisterBeginMock.mockResolvedValueOnce({ challengeId: 'c3', challenge: 'abc' });
+    const notSup = new Error('NotSupportedError');
+    notSup.name = 'NotSupportedError';
+    startRegistrationMock.mockRejectedValueOnce(notSup);
+    const regView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    expect(await screen.findByText('login.passkey_not_supported_error')).toBeDefined();
+    regView.unmount();
+
+    // 5. PublicKeyCredential exists but navigator.credentials methods are absent -> shows unsupported without /begin
+    Reflect.deleteProperty(navigator, 'credentials');
+    passkeyLoginBeginMock.mockClear();
+    passkeyRegisterBeginMock.mockClear();
+    const partialView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    expect(screen.getByTestId('passkey-unavailable-notice').textContent).toBe('login.passkey_unsupported');
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByRole('alert')).toBeDefined();
+    expect(screen.getByRole('alert').textContent).toBe('login.passkey_unsupported');
+    expect(passkeyLoginBeginMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Bob' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    expect(screen.getByRole('alert').textContent).toBe('login.passkey_unsupported');
+    expect(passkeyRegisterBeginMock).not.toHaveBeenCalled();
+    partialView.unmount();
+  });
+
+  it('shows localized slow-prompt notice when web passkey login or registration stays pending and cleans up on settle/unmount', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.stubGlobal('isSecureContext', true);
+
+    // 1. Pending login ceremony
+    let resolveAuth!: (v: unknown) => void;
+    passkeyLoginBeginMock.mockResolvedValueOnce({ challengeId: 'c-pend-1', challenge: 'abc' });
+    startAuthenticationMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveAuth = resolve;
+    }));
+    const onLogin = vi.fn();
+    const loginView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={onLogin} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    await waitFor(() => expect(startAuthenticationMock).toHaveBeenCalledTimes(1));
+
+    expect(screen.queryByTestId('passkey-slow-prompt-notice')).toBeNull();
+    vi.advanceTimersByTime(7000);
+    await waitFor(() => expect(screen.getByTestId('passkey-slow-prompt-notice').textContent).toContain('login.passkey_slow_prompt'));
+
+    resolveAuth({ id: 'cred-ok' });
+    await waitFor(() => expect(onLogin).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByTestId('passkey-slow-prompt-notice')).toBeNull());
+    loginView.unmount();
+
+    // 2. Pending registration ceremony -> notice appears after 7s, unmount clears timer safely
+    passkeyRegisterBeginMock.mockResolvedValueOnce({ challengeId: 'c-pend-2', challenge: 'abc' });
+    startRegistrationMock.mockImplementationOnce(() => new Promise(() => {}));
+    const regView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={onLogin} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    await waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(1));
+
+    vi.advanceTimersByTime(7000);
+    await waitFor(() => expect(screen.getByTestId('passkey-slow-prompt-notice').textContent).toContain('login.passkey_slow_prompt'));
+    regView.unmount();
+
+    // Advancing timers after unmount does not throw or leak
+    vi.advanceTimersByTime(10_000);
+  });
+
+  it('allows exiting a hung web passkey prompt to password login and ignores late stale WebAuthn settlements', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.stubGlobal('isSecureContext', true);
+    cancelCeremonyMock.mockClear();
+    passkeyLoginCompleteMock.mockClear();
+    passkeyRegisterCompleteMock.mockClear();
+    passwordLoginMock.mockReset();
+
+    // 1. Hung Passkey login -> click password switch -> submit password while old Passkey promise resolves late
+    let resolveStaleAuth!: (v: unknown) => void;
+    passkeyLoginBeginMock.mockResolvedValueOnce({ challengeId: 'c-hung-1', challenge: 'abc' });
+    startAuthenticationMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveStaleAuth = resolve;
+    }));
+    passwordLoginMock.mockResolvedValueOnce({});
+    const onLogin = vi.fn();
+
+    const loginView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={onLogin} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    await waitFor(() => expect(startAuthenticationMock).toHaveBeenCalledTimes(1));
+    vi.advanceTimersByTime(7000);
+    await waitFor(() => expect(screen.getByTestId('passkey-cancel-pending')).toBeDefined());
+
+    // Exit via direct Password sign-in button (matches user clicking password link from notice guidance)
+    const passwordButtons = screen.getAllByRole('button', { name: 'login.password_signin' });
+    fireEvent.click(passwordButtons[passwordButtons.length - 1]!);
+    expect(cancelCeremonyMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('passkey-slow-prompt-notice')).toBeNull();
+
+    // Password inputs & submit button are unlocked and succeed
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'alice' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'secret-123' } });
+    const signInBtn = screen.getByRole('button', { name: 'login.signin' }) as HTMLButtonElement;
+    expect(signInBtn.disabled).toBe(false);
+    fireEvent.click(signInBtn);
+    await waitFor(() => expect(passwordLoginMock).toHaveBeenCalledWith('alice', 'secret-123', false));
+    await waitFor(() => expect(onLogin).toHaveBeenCalledTimes(1));
+
+    // Late resolution of old hung passkey attempt MUST NOT invoke passkeyLoginComplete or fire onLogin again
+    resolveStaleAuth({ id: 'stale-cred-1' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passkeyLoginCompleteMock).not.toHaveBeenCalled();
+    expect(onLogin).toHaveBeenCalledTimes(1);
+    loginView.unmount();
+
+    // 2. Hung Passkey register -> Cancel button stays enabled, aborts WebAuthn, and late rejection/resolution does not corrupt state
+    cancelCeremonyMock.mockClear();
+    let rejectStaleReg!: (e: Error) => void;
+    passkeyRegisterBeginMock.mockResolvedValueOnce({ challengeId: 'c-hung-2', challenge: 'abc' });
+    startRegistrationMock.mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectStaleReg = reject;
+    }));
+    const regView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={onLogin} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    await waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(1));
+    vi.advanceTimersByTime(7000);
+    await waitFor(() => expect(screen.getByTestId('passkey-slow-prompt-notice')).toBeDefined());
+
+    const cancelButtons = screen.getAllByRole('button', { name: 'common.cancel' }) as HTMLButtonElement[];
+    expect(cancelButtons.length).toBeGreaterThanOrEqual(2);
+    for (const btn of cancelButtons) expect(btn.disabled).toBe(false);
+    fireEvent.click(cancelButtons[cancelButtons.length - 1]!);
+    expect(cancelCeremonyMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'login.password_signin' })).toBeDefined();
+
+    // Late rejection from cancelled registration attempt does not display an error on buttons view
+    rejectStaleReg(new Error('late WebAuthn error'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passkeyRegisterCompleteMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+    regView.unmount();
+  });
+
+  it('isolates a cancelled Passkey attempt from clearing a subsequent retry attempt slow-prompt timer and cancel action (login and register)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.stubGlobal('isSecureContext', true);
+    passkeyLoginCompleteMock.mockClear();
+    passkeyRegisterCompleteMock.mockClear();
+    passkeyLoginBeginMock.mockClear();
+    passkeyRegisterBeginMock.mockClear();
+    startAuthenticationMock.mockReset();
+    startRegistrationMock.mockReset();
+
+    // 1. Login: cancel Attempt A -> start Attempt B -> A resolves late while B is pending -> B still gets 7s notice + cancel button
+    let resolveLoginA!: (v: unknown) => void;
+    passkeyLoginBeginMock
+      .mockResolvedValueOnce({ challengeId: 'c-login-a', challenge: 'abc' })
+      .mockResolvedValueOnce({ challengeId: 'c-login-b', challenge: 'def' });
+    startAuthenticationMock
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveLoginA = resolve; }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+
+    const loginView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    await waitFor(() => expect(startAuthenticationMock).toHaveBeenCalledTimes(1));
+    vi.advanceTimersByTime(7000);
+    fireEvent.click(await screen.findByTestId('passkey-cancel-pending'));
+
+    // Back from password view and retry Passkey login (Attempt B)
+    const cancelPasswordButtons = screen.getAllByRole('button', { name: 'common.cancel' });
+    fireEvent.click(cancelPasswordButtons[cancelPasswordButtons.length - 1]!);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    await waitFor(() => expect(startAuthenticationMock).toHaveBeenCalledTimes(2));
+
+    // Late resolution of cancelled Attempt A must NOT cancel B's watchdog or invoke complete
+    resolveLoginA({ id: 'stale-login-A' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passkeyLoginCompleteMock).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(7000);
+    expect(await screen.findByTestId('passkey-slow-prompt-notice')).toBeDefined();
+    expect(screen.getByTestId('passkey-cancel-pending')).toBeDefined();
+    loginView.unmount();
+
+    // 2. Register: cancel Attempt A -> start Attempt B -> A resolves late while B is pending -> B still gets 7s notice + cancel button
+    let resolveRegA!: (v: unknown) => void;
+    passkeyRegisterBeginMock
+      .mockResolvedValueOnce({ challengeId: 'c-reg-a', challenge: 'abc' })
+      .mockResolvedValueOnce({ challengeId: 'c-reg-b', challenge: 'def' });
+    startRegistrationMock
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRegA = resolve; }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+
+    const regView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    await waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(1));
+    vi.advanceTimersByTime(7000);
+    fireEvent.click(await screen.findByTestId('passkey-cancel-pending'));
+
+    // Retry Passkey registration (Attempt B)
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    await waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(2));
+
+    resolveRegA({ id: 'stale-reg-A' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(passkeyRegisterCompleteMock).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(7000);
+    expect(await screen.findByTestId('passkey-slow-prompt-notice')).toBeDefined();
+    expect(screen.getByTestId('passkey-cancel-pending')).toBeDefined();
+    regView.unmount();
   });
 });

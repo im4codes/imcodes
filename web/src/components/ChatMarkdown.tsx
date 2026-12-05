@@ -9,17 +9,18 @@
  * - All existing chat CSS classes
  */
 import { h } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Marked, Tokenizer, type Token, type Tokens } from 'marked';
 import { useTranslation } from 'react-i18next';
 import {
-  chatPathHasFileExtension,
   findChatFileReferencesInText,
+  hasExplicitLocalPathPrefix,
+  isBareWebDomain,
   markdownLocalPath,
-  normalizeChatFileReference,
   normalizeLocalMarkdownDestinations,
+  resolveDelimitedChatFileReference,
 } from '@shared/chat-local-path.js';
-import { splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
+import { isHttpUrl, sanitizePublicImageSrc, sanitizePublicLinkHref, splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import { shouldSkipRichTextEnhancement } from '../chat-render-limits.js';
 import { repairStreamingMarkdown, STREAMING_MARKDOWN_REFRESH_MS } from '../streaming-markdown.js';
@@ -284,13 +285,15 @@ function renderToken(
           });
         }
       }
-      if (!inLink && splitTextByHttpUrls(t.text).some((chunk) => chunk.type === 'url')) {
+      const trimmedCode = t.text.trim();
+      const codePath = resolveDelimitedChatFileReference(t.text, { allowSpaces: true });
+      const isExplicitCodeFile = hasExplicitLocalPathPrefix(trimmedCode) && !!codePath;
+      if (!isExplicitCodeFile && !inLink && splitTextByHttpUrls(t.text).some((chunk) => chunk.type === 'url')) {
         return <code key={key} class="chat-inline-code">{splitPathsAndUrlsInternal(t.text, { ...ctx, trailingCloudDocId: undefined })}</code>;
       }
       // Detect complete file references inside backtick code spans — agents
-      // commonly use this old output format, including source `path:line`.
-      const codePath = normalizeChatFileReference(t.text);
-      if (codePath && chatPathHasFileExtension(codePath)) {
+      // commonly use this old output format, including source `path:line` or spaced bare names.
+      if (codePath) {
         if (!inLink && ctx.trailingCloudDocId) {
           return renderCloudDocAction({
             key,
@@ -358,6 +361,7 @@ function renderToken(
           key,
           path,
           content: renderInlineTokens(t.tokens, ctx, true),
+          copyLabel: t.text,
           onPathClick: ctx.onPathClick,
           onDownload: ctx.onDownload,
           onHtmlPreview: ctx.onHtmlPreview,
@@ -367,15 +371,28 @@ function renderToken(
         });
       }
       const sanitizedHref = trimDetectedUrl(t.href);
+      const resolvedHref = !isHttpUrl(sanitizedHref) && isBareWebDomain(sanitizedHref)
+        ? `https://${sanitizedHref}`
+        : sanitizedHref;
       const inlineText = typeof (t as { text?: unknown }).text === 'string' ? String((t as { text?: unknown }).text) : '';
       const isAutoLinkLike = !inlineText || inlineText === t.href;
       const trailingText = isAutoLinkLike && inlineText.startsWith(sanitizedHref)
         ? inlineText.slice(sanitizedHref.length)
         : '';
       const linkText = isAutoLinkLike ? sanitizedHref : renderInlineTokens(t.tokens, ctx, true);
+      const safeHref = sanitizePublicLinkHref(resolvedHref);
+      if (!safeHref) {
+        return (
+          <span key={key} class="chat-unsafe-link">
+            {linkText}
+            {trailingText ? <span>{trailingText}</span> : null}
+          </span>
+        );
+      }
       const link = (
         <ChatLoopbackLink
-          href={sanitizedHref}
+          href={safeHref}
+          copyLabel={isAutoLinkLike ? undefined : inlineText}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -388,7 +405,8 @@ function renderToken(
       return (
         <ChatLoopbackLink
           key={key}
-          href={sanitizedHref}
+          href={safeHref}
+          copyLabel={isAutoLinkLike ? undefined : inlineText}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -413,7 +431,11 @@ function renderToken(
           htmlPreviewLabel: ctx.htmlPreviewLabel,
         });
       }
-      return <img key={key} src={t.href} alt={t.text} title={t.title ?? undefined} style={{ maxWidth: '100%' }} />;
+      const safeSrc = sanitizePublicImageSrc(t.href);
+      if (!safeSrc) {
+        return <span key={key} class="chat-unsafe-link">{t.text || (/^data:/i.test(t.href.trim()) ? '' : t.href)}</span>;
+      }
+      return <img key={key} src={safeSrc} alt={t.text} title={t.title ?? undefined} style={{ maxWidth: '100%' }} />;
     }
 
     case 'table': {
@@ -498,17 +520,18 @@ function splitPathsAndUrlsInternal(
 ): h.JSX.Element[] {
   const hasCloudDocText = text.includes('cdoc_') || text.includes('[CloudDoc:');
   const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX);
-  if (
-    !ctx.onPathClick
-    && !ctx.onUrlClick
-    && !ctx.onImagePreview
-    && !ctx.onOpenLocalWebPreview
-    && !ctx.onCloudDocClick
-    && !ctx.onRemoteDesktopClick
-    && !ctx.trailingCloudDocId
-    && !hasCloudDocText
-    && !hasRemoteDesktopText
-  ) {
+  const hasAnyHandler = Boolean(
+    ctx.onPathClick
+    || ctx.onUrlClick
+    || ctx.onImagePreview
+    || ctx.onOpenLocalWebPreview
+    || ctx.onCloudDocClick
+    || ctx.onRemoteDesktopClick
+    || ctx.trailingCloudDocId
+    || hasCloudDocText
+    || hasRemoteDesktopText,
+  );
+  if (!hasAnyHandler && (!text.includes('.') || !splitTextByHttpUrls(text).some((chunk) => chunk.type === 'url'))) {
     return [<span>{text}</span>];
   }
 
@@ -703,23 +726,34 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
   latestTextRef.current = text;
   const timerRef = useRef<number | null>(null);
   const lastAppliedAtRef = useRef(0);
-  useEffect(() => {
+  const cancelPending = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+  useLayoutEffect(() => {
     if (!streaming) {
-      if (timerRef.current !== null) { window.clearTimeout(timerRef.current); timerRef.current = null; }
+      cancelPending();
       setParsedText(text);
       return;
     }
     if (parsedText === text || timerRef.current !== null) return;
-    const wait = Math.max(0, lastAppliedAtRef.current + STREAMING_MARKDOWN_REFRESH_MS - Date.now());
+    const now = Date.now();
+    const wait = lastAppliedAtRef.current + STREAMING_MARKDOWN_REFRESH_MS - now;
+    if (wait <= 0) {
+      // Throttle window already elapsed: commit synchronously instead of deferring through timers.
+      lastAppliedAtRef.current = now;
+      setParsedText(text);
+      return;
+    }
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       lastAppliedAtRef.current = Date.now();
       setParsedText(latestTextRef.current);
     }, wait);
   }, [text, streaming, parsedText]);
-  useEffect(() => () => {
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-  }, []);
+  useLayoutEffect(() => cancelPending, []);
   const skipRichTextEnhancement = shouldSkipRichTextEnhancement(text);
   // Final/non-streaming updates must be visible in the same render.
   const effectiveParsedText = streaming ? repairStreamingMarkdown(parsedText) : text;

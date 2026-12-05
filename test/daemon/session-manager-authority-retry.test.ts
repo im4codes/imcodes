@@ -15,11 +15,12 @@ vi.mock('../../src/store/session-store.js', () => ({
   updateSessionState: vi.fn(),
 }));
 
+const retryProvider = { id: 'retry-test-provider' };
 vi.mock('../../src/agent/provider-registry.js', () => ({
-  ensureProviderConnected: vi.fn(async () => ({ id: 'retry-test-provider' })),
+  ensureProviderConnected: vi.fn(async () => retryProvider),
   registerProviderRoute: vi.fn(),
   unregisterProviderRoute: vi.fn(),
-  getProvider: vi.fn(),
+  getProvider: vi.fn(() => retryProvider),
 }));
 
 vi.mock('../../src/agent/transport-session-runtime.js', () => ({
@@ -48,6 +49,7 @@ vi.mock('../../src/agent/transport-session-runtime.js', () => ({
 
     setContextBootstrapResolver(): void {}
     setSupervisionSnapshotResolver(): void {}
+    setIdentityPrompt(): void {}
     async initialize(input: { sessionKey?: string }): Promise<void> {
       this.providerSessionId = input.sessionKey ?? 'retry-test-route';
     }
@@ -76,16 +78,20 @@ vi.mock('../../src/agent/transport-session-runtime.js', () => ({
   },
 }));
 
-vi.mock('../../src/agent/runtime-context-bootstrap.js', () => ({
-  resolveTransportContextBootstrap: vi.fn(async () => ({
-    namespace: undefined,
-    diagnostics: undefined,
-    remoteProcessedFreshness: undefined,
-    localProcessedFreshness: undefined,
-    retryExhausted: false,
-    sharedPolicyOverride: undefined,
-  })),
-}));
+vi.mock('../../src/agent/runtime-context-bootstrap.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/runtime-context-bootstrap.js')>();
+  return {
+    ...actual,
+    resolveTransportContextBootstrap: vi.fn(async () => ({
+      namespace: undefined,
+      diagnostics: undefined,
+      remoteProcessedFreshness: undefined,
+      localProcessedFreshness: undefined,
+      retryExhausted: false,
+      sharedPolicyOverride: undefined,
+    })),
+  };
+});
 
 vi.mock('../../src/daemon/session-resource-service.js', () => ({
   registerTmuxSessionResource: vi.fn().mockResolvedValue(undefined),

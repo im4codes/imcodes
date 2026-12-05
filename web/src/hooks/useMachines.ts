@@ -45,10 +45,12 @@ export interface UseMachinesResult {
   refetch: () => Promise<MachineListItem[] | null>;
 }
 
+const EMPTY_MACHINES: MachineListItem[] = [];
+
 /** Shared machine data (read-only). Pass an optional `query` for a filtered view. */
 export function useMachines(query?: string): UseMachinesResult {
   const snapshot = machineResource.use();
-  const machines = snapshot.value ?? [];
+  const machines = snapshot.value ?? EMPTY_MACHINES;
   const filtered = useMemo(() => filterMachines(machines, query), [machines, query]);
   return {
     machines,
@@ -59,6 +61,20 @@ export function useMachines(query?: string): UseMachinesResult {
     stale: snapshot.stale,
     refetch: machineResource.reload,
   };
+}
+
+/** Read the current shared controllable-machine snapshot without subscribing. */
+export function peekMachinesSnapshot(): { machines: MachineListItem[]; loaded: boolean } {
+  const snapshot = machineResource.peek();
+  return {
+    machines: snapshot.value ?? [],
+    loaded: snapshot.loaded,
+  };
+}
+
+/** Reload shared controllable-machine data into the shared cache. */
+export function reloadMachines(): Promise<MachineListItem[] | null> {
+  return machineResource.reload();
 }
 
 /** Test-only: dispose the shared machine resource between test cases. */

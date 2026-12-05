@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
+import { ASK_ANSWER_COMMAND, ASK_ANSWER_MAX_BYTES } from '../../shared/ask-answer.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import {
   WORKER_SESSION_SNAPSHOT_INCOMPLETE_REASON,
@@ -34,6 +35,9 @@ const resolveSessionIdentityProjectKeyMock = vi.fn<(sessionName: string) => stri
  * every OTHER test in this file (which never touches identity) is unaffected.
  */
 const isDaemonConnectedMock = vi.fn(() => true);
+const resolveSessionAgentTypeMock = vi.fn<(name: string) => Promise<string | null>>(async () => null);
+const invalidateSessionAgentTypeCacheMock = vi.fn();
+let sendSessionRestartCommandMock: ((frame: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }>) | undefined;
 const sendSessionIdentityLocalRequestMock = vi.fn(async (
   _requestId: string,
   payload: { op: 'get' | 'set' | 'delete'; scope: string; scopeKey: string; content?: string },
@@ -84,7 +88,12 @@ vi.mock('../src/ws/bridge.js', () => ({
       getActiveDispatchIdForSession: getActiveDispatchIdForSessionMock,
       resolveSessionIdentityProjectKey: resolveSessionIdentityProjectKeyMock,
       isDaemonConnected: isDaemonConnectedMock,
+      hasDaemonCapability: () => true,
+      daemonConnectionGeneration: () => 1,
       sendSessionIdentityLocalRequest: sendSessionIdentityLocalRequestMock,
+      resolveSessionAgentType: resolveSessionAgentTypeMock,
+      invalidateSessionAgentTypeCache: invalidateSessionAgentTypeCacheMock,
+      ...(sendSessionRestartCommandMock ? { sendSessionRestartCommand: sendSessionRestartCommandMock } : {}),
     }),
   },
 }));
@@ -113,6 +122,17 @@ describe('session-mgmt persistence routes', () => {
     });
     mockGetDbSessionByName.mockResolvedValue(null);
     mockGetSubSessionById.mockResolvedValue(null);
+    let dbWriteVersionSeq = 100;
+    mockUpdateSession.mockImplementation(async (_db: unknown, _serverId: unknown, _name: unknown, fields: Record<string, unknown>) => (
+      'transport_config' in (fields ?? {})
+        ? { updated: true, transportConfigVersion: ++dbWriteVersionSeq }
+        : { updated: true }
+    ));
+    mockUpdateSubSession.mockImplementation(async (_db: unknown, _id: unknown, _serverId: unknown, fields: Record<string, unknown>) => (
+      'transport_config' in (fields ?? {})
+        ? { updated: true, transportConfigVersion: ++dbWriteVersionSeq }
+        : { updated: true }
+    ));
     mockDbQueryOne.mockResolvedValue(null);
     mockDbQuery.mockResolvedValue([]);
     mockDbExecute.mockResolvedValue({ changes: 1 });
@@ -120,6 +140,7 @@ describe('session-mgmt persistence routes', () => {
     getActiveDispatchIdForSessionMock.mockReturnValue('dispatch-1');
     mockGetDbSessionsByServer.mockResolvedValue([]);
     mockGetSubSessionsByServer.mockResolvedValue([]);
+    resolveSessionAgentTypeMock.mockResolvedValue(null);
     mockGetUserPref.mockResolvedValue(null);
     mockSetUserPref.mockResolvedValue(undefined);
   });
@@ -489,10 +510,9 @@ describe('session-mgmt persistence routes', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agentType }),
       });
-      expect(typeRes.status).toBe(403);
-      expect(await typeRes.json()).toEqual({ error: 'forbidden', reason: 'share-role-denied' });
+      expect(typeRes.status).toBe(200);
     }
-    expect(mockUpdateSession).not.toHaveBeenCalled();
+    expect(mockUpdateSession).toHaveBeenCalledTimes(2);
   });
 
   it('PATCH /sessions/:name gives a whole-server participant the owner settings path with stamped provenance', async () => {
@@ -565,6 +585,142 @@ describe('session-mgmt persistence routes', () => {
     });
   });
 
+  it('PATCH /sessions/:name rejects without updating DB when daemon restart preflight fails', async () => {
+    const sendSessionRestartCommand = vi.fn().mockResolvedValue({
+      ok: false,
+      error: 'Cannot safely forward model "bad" through unparsed Windows batch file',
+    });
+    sendSessionRestartCommandMock = sendSessionRestartCommand;
+    try {
+      const app = await buildApp();
+      const res = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentType: 'claude-code',
+          requestedModel: 'm %TEMP%',
+          ccPreset: 'CustomPreset',
+        }),
+      });
+
+      expect(res.status).toBe(422);
+      expect(await res.json()).toEqual({
+        error: 'Cannot safely forward model "bad" through unparsed Windows batch file',
+      });
+      expect(sendSessionRestartCommand).toHaveBeenCalledTimes(1);
+      expect(mockUpdateSession).not.toHaveBeenCalled();
+    } finally {
+      sendSessionRestartCommandMock = undefined;
+    }
+  });
+
+  it('PATCH /sessions/:name commits daemon-applied fallback model (m1 instead of m2) and returns 202 when restart response is pending', async () => {
+    const applied = {
+      agentType: 'qwen',
+      ccPreset: 'PresetA',
+      requestedModel: 'm1',
+      activeModel: 'm1',
+      modelDisplay: 'm1',
+      runtimeType: 'transport',
+      providerId: 'qwen',
+      cwd: '/tmp/proj',
+      label: null,
+      description: null,
+      effort: null,
+      transportConfig: null,
+      runtimeEpoch: 'epoch-1',
+    };
+    sendSessionRestartCommandMock = vi.fn(async (_frame, opts?: { persistApplied?: (a: typeof applied) => Promise<void> }) => {
+      await opts?.persistApplied?.(applied);
+      return { status: 'committed' as const, applied };
+    });
+    try {
+      const app = await buildApp();
+      const res = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentType: 'qwen',
+          ccPreset: 'PresetA',
+          requestedModel: 'm2',
+          activeModel: null,
+        }),
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, applied });
+      expect(mockUpdateSession).toHaveBeenCalledWith(
+        mockDb,
+        'srv-1',
+        'deck_proj_brain',
+        expect.objectContaining({
+          requested_model: 'm1',
+          active_model: 'm1',
+        }),
+      );
+
+      // Timeout/pending -> 202 (never 502) and does NOT overwrite DB with stale raw m2
+      mockUpdateSession.mockClear();
+      sendSessionRestartCommandMock = vi.fn(async () => ({
+        status: 'pending' as const,
+        requestId: 'req-pending-1',
+        restartEpoch: 2,
+      }));
+      const pendingRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentType: 'qwen',
+          ccPreset: 'PresetA',
+          requestedModel: 'm2',
+        }),
+      });
+      expect(pendingRes.status).toBe(202);
+      expect(await pendingRes.json()).toEqual({ ok: false, pending: true, requestId: 'req-pending-1' });
+      expect(mockUpdateSession).not.toHaveBeenCalled();
+
+      // Superseded -> 200 { ok: false, superseded: true } without secondary persistApplied or raw updateSession fallback
+      mockUpdateSession.mockClear();
+      sendSessionRestartCommandMock = vi.fn(async () => ({ status: 'superseded' as const }));
+      const supersededRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentType: 'qwen',
+          ccPreset: null,
+          requestedModel: 'stale-m',
+        }),
+      });
+      expect(supersededRes.status).toBe(200);
+      expect(await supersededRes.json()).toEqual({ ok: false, superseded: true });
+      expect(mockUpdateSession).not.toHaveBeenCalled();
+
+      // Plain agentType switch WITHOUT ccPreset bypasses confirmation protocol on modern daemon
+      mockUpdateSession.mockClear();
+      const plainSpy = vi.fn(async () => ({ status: 'committed' as const, applied }));
+      sendSessionRestartCommandMock = plainSpy;
+      const plainRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentType: 'codex-sdk',
+          requestedModel: 'gpt-5',
+        }),
+      });
+      expect(plainRes.status).toBe(200);
+      expect(await plainRes.json()).toEqual({ ok: true });
+      expect(plainSpy).not.toHaveBeenCalled();
+      expect(mockUpdateSession).toHaveBeenCalledTimes(1);
+      expect(sendToDaemonMock).toHaveBeenCalledWith(JSON.stringify({
+        type: 'session.restart',
+        sessionName: 'deck_proj_brain',
+        agentType: 'codex-sdk',
+        requestedModel: 'gpt-5',
+      }));
+    } finally {
+      sendSessionRestartCommandMock = undefined;
+    }
+  });
+
   it('PATCH /sessions/:name relays transport-config updates to the daemon without a restart', async () => {
     const transportConfig = {
       supervision: {
@@ -601,6 +757,7 @@ describe('session-mgmt persistence routes', () => {
       type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
       sessionName: 'deck_proj_brain',
       transportConfig,
+      configVersion: expect.any(Number),
     });
   });
 
@@ -653,6 +810,7 @@ describe('session-mgmt persistence routes', () => {
       type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
       sessionName: 'deck_proj_brain',
       transportConfig,
+      configVersion: expect.any(Number),
     });
   });
 
@@ -716,6 +874,7 @@ describe('session-mgmt persistence routes', () => {
     expect(res.status).toBe(200);
     expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toEqual({
       type: 'session.send',
+      userId: 'user-1',
       sessionName: 'deck_proj_brain',
       text: 'hello',
     });
@@ -2269,5 +2428,749 @@ describe('session-mgmt persistence routes', () => {
     expect(res.status).toBe(403);
     await expect(res.json()).resolves.toEqual({ error: 'forbidden', reason: 'share-direct-surface-denied' });
     expect(sendToDaemonMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects shell/script create, patch, and send for BOTH tab-share and whole-server-share participants while keeping LLM & owner access', async () => {
+    const app = await buildApp();
+    const serverCoverage = {
+      target: { kind: 'server', serverId: 'srv-1' } as const,
+      effectiveRole: 'participant' as const,
+      historyCutoffAt: 0,
+      nextCoverageRecheckAt: null,
+      coveringShareIds: ['server-share-1'],
+      primaryShareId: 'server-share-1',
+      authorizedAt: Date.now(),
+      serverParticipantAuthority: true,
+    };
+
+    // 1. Whole-server participant POST /session/start with shell or script -> 200 with stamped sharedActor; viewer -> 403 share-role-denied
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    mockResolveHttpShareAccess.mockResolvedValue({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'participant', coverage: serverCoverage },
+      shareProvenance: 'server',
+    });
+    for (const agentType of ['shell', 'script']) {
+      sendToDaemonMock.mockClear();
+      const startRes = await app.request('/api/server/srv-1/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: `shproj_${agentType}`, dir: `/tmp/shproj_${agentType}`, agentType, sharedActor: { effectiveActorRole: 'owner' } }),
+      });
+      expect(startRes.status).toBe(200);
+      expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+        type: 'session.start',
+        agentType,
+        sharedActor: { effectiveActorRole: 'participant', origin: 'shared-server' },
+      });
+    }
+    sendToDaemonMock.mockClear();
+
+    // Whole-server viewer remains denied even for shell/script start
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'viewer', coverage: { ...serverCoverage, effectiveRole: 'viewer' } },
+      shareProvenance: 'server',
+    });
+    const viewerStartRes = await app.request('/api/server/srv-1/session/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project: 'vwsh', dir: '/tmp/vwsh', agentType: 'shell' }),
+    });
+    expect(viewerStartRes.status).toBe(403);
+    expect(await viewerStartRes.json()).toEqual({ error: 'forbidden', reason: 'share-role-denied' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Whole-server participant POST /session/start with LLM succeeds and stamps server-owned sharedActor
+    const llmStartRes = await app.request('/api/server/srv-1/session/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project: 'llmproj',
+        dir: '/tmp/llmproj',
+        agentType: 'claude-code',
+        sharedActor: { effectiveActorRole: 'owner' },
+      }),
+    });
+    expect(llmStartRes.status).toBe(200);
+    expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+      type: 'session.start',
+      project: 'llmproj',
+      agentType: 'claude-code',
+      sharedActor: { effectiveActorRole: 'participant', origin: 'shared-server' },
+    });
+    sendToDaemonMock.mockClear();
+
+    // Live bridge type 'shell' still permits PATCH /sessions/:name for authorized participant
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'participant', coverage: serverCoverage },
+      shareProvenance: 'server',
+    });
+    mockGetDbSessionByName.mockResolvedValueOnce({ name: 'deck_live_sh', role: 'brain', agent_type: 'claude-code' });
+    resolveSessionAgentTypeMock.mockResolvedValueOnce('shell');
+    const liveMismatchPatch = await app.request('/api/server/srv-1/sessions/deck_live_sh', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'renamed-shell' }),
+    });
+    expect(liveMismatchPatch.status).toBe(200);
+
+    // Whole-server participant POST /session/send to LLM brain with P2P target pointing to shell sub-session -> 200 with stamped sharedActor
+    mockDbQueryOne.mockImplementation(async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes('FROM sessions')) return { project_name: 'proj' };
+      return { display_name: 'Shared User', username: 'shared' };
+    });
+    mockDbQuery.mockImplementation(async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes('FROM server_shares')) {
+        return [{
+          target_kind: 'server',
+          id: 'server-share-1',
+          server_id: 'srv-1',
+          session_name: null,
+          sub_session_id: null,
+          target_user_id: 'user-1',
+          role: 'participant',
+          created_by: 'owner-user',
+          created_at: 1000,
+          updated_at: 1000,
+          expires_at: null,
+          revoked_at: null,
+        }];
+      }
+      return [];
+    });
+    mockResolveHttpShareAccess.mockResolvedValue({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'participant', coverage: serverCoverage },
+      shareProvenance: 'server',
+    });
+    mockGetDbSessionByName.mockResolvedValue({ name: 'deck_proj_brain', role: 'brain', agent_type: 'claude-code' });
+    mockGetSubSessionById.mockImplementation(async (_db: unknown, subId: string) => (
+      subId === 'subsh1' ? { id: 'subsh1', server_id: 'srv-1', type: 'shell', parent_session: 'deck_proj_brain', closed_at: null } : null
+    ));
+    mockGetSubSessionsByServer.mockResolvedValue([
+      { id: 'subsh1', server_id: 'srv-1', type: 'shell', parent_session: 'deck_proj_brain', closed_at: null },
+    ]);
+    for (const p2pPayload of [
+      { sessionName: 'deck_proj_brain', text: '@@discuss(deck_sub_subsh1, audit)' },
+      { sessionName: 'deck_proj_brain', text: 'check', p2pAtTargets: [{ session: 'deck_sub_subsh1', mode: 'audit' }] },
+      { sessionName: 'deck_proj_brain', text: 'check', p2pSessionConfig: { deck_sub_subsh1: { enabled: true, mode: 'audit' } } },
+    ]) {
+      sendToDaemonMock.mockClear();
+      const p2pRes = await app.request('/api/server/srv-1/session/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(p2pPayload),
+      });
+      expect(p2pRes.status).toBe(200);
+      expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+        type: 'session.send',
+        sharedActor: { effectiveActorRole: 'participant', origin: 'shared-server' },
+      });
+    }
+    sendToDaemonMock.mockClear();
+
+    // 2. Whole-server participant PATCH /sessions/:name to shell/script OR on existing shell session -> 200
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'participant', coverage: serverCoverage },
+      shareProvenance: 'server',
+    });
+    for (const agentType of ['shell', 'script']) {
+      const patchRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentType }),
+      });
+      expect(patchRes.status).toBe(200);
+    }
+    mockGetDbSessionByName.mockResolvedValueOnce({
+      name: 'deck_sh_brain',
+      role: 'brain',
+      agent_type: 'shell',
+    });
+    const patchExistingShell = await app.request('/api/server/srv-1/sessions/deck_sh_brain', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'renamed' }),
+    });
+    expect(patchExistingShell.status).toBe(200);
+
+    // 3. Tab-share & whole-server participant POST /session/send targeting covered shell/script sub-session -> 200 with stamped sharedActor; viewer -> 403 share-role-denied
+    mockGetSubSessionById.mockResolvedValue({ id: 'subsh1', server_id: 'srv-1', type: 'shell' });
+    for (const [provenance, expectedOrigin, coverage] of [
+      ['session', 'shared-tab', {
+        target: { kind: 'subsession', serverId: 'srv-1', subSessionId: 'subsh1' } as const,
+        effectiveRole: 'participant' as const,
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['tab-share-1'],
+        primaryShareId: 'tab-share-1',
+        authorizedAt: Date.now(),
+      }],
+      ['server', 'shared-server', serverCoverage],
+    ] as const) {
+      sendToDaemonMock.mockClear();
+      mockResolveHttpShareAccess.mockResolvedValue({
+        membership: 'none',
+        actor: { kind: 'share', effectiveActorRole: 'participant', coverage },
+        shareProvenance: provenance,
+      });
+      const sendRes = await app.request('/api/server/srv-1/session/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionName: 'deck_sub_subsh1', text: 'id' }),
+      });
+      expect(sendRes.status).toBe(200);
+      expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+        type: 'session.send',
+        sessionName: 'deck_sub_subsh1',
+        sharedActor: { effectiveActorRole: 'participant', origin: expectedOrigin },
+      });
+    }
+    sendToDaemonMock.mockClear();
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'viewer', coverage: { ...serverCoverage, effectiveRole: 'viewer' } },
+      shareProvenance: 'server',
+    });
+    const viewerSendRes = await app.request('/api/server/srv-1/session/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_sub_subsh1', text: 'id' }),
+    });
+    expect(viewerSendRes.status).toBe(403);
+    expect(await viewerSendRes.json()).toEqual({ error: 'forbidden', reason: 'share-role-denied' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // 4. Owner still creates and sends to shell sessions normally
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    mockResolveHttpShareAccess.mockResolvedValue({
+      membership: 'owner',
+      actor: { kind: 'server-member', effectiveActorRole: 'server-manager' },
+    });
+    const ownerStart = await app.request('/api/server/srv-1/session/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project: 'ownersh', dir: '/tmp/ownersh', agentType: 'shell' }),
+    });
+    expect(ownerStart.status).toBe(200);
+    const ownerSend = await app.request('/api/server/srv-1/session/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_sub_subsh1', text: 'id' }),
+    });
+    expect(ownerSend.status).toBe(200);
+  });
+
+  it('PATCH /sessions/:name relays session.restart when ccPreset changes (set or explicitly cleared to null) and validates type', async () => {
+    const app = await buildApp();
+
+    // 1. Applying a ccPreset on the same SDK relays session.restart without agentType or session.relabel
+    const setRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ccPreset: '  MiniMax  ', requestedModel: 'MiniMax-M2.7', activeModel: null }),
+    });
+    expect(setRes.status).toBe(200);
+    expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
+    const setPayload = JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]));
+    expect(setPayload).toEqual({
+      type: 'session.restart',
+      sessionName: 'deck_proj_brain',
+      ccPreset: 'MiniMax',
+      requestedModel: 'MiniMax-M2.7',
+      activeModel: null,
+    });
+    sendToDaemonMock.mockClear();
+
+    // 2. Explicitly clearing ccPreset to null relays session.restart with ccPreset: null
+    const clearRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk', ccPreset: null, requestedModel: null, activeModel: null }),
+    });
+    expect(clearRes.status).toBe(200);
+    expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toEqual({
+      type: 'session.restart',
+      sessionName: 'deck_proj_brain',
+      agentType: 'claude-code-sdk',
+      ccPreset: null,
+      requestedModel: null,
+      activeModel: null,
+    });
+    sendToDaemonMock.mockClear();
+
+    // 3. Invalid non-string non-null ccPreset returns 400
+    const badRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ccPreset: 123 }),
+    });
+    expect(badRes.status).toBe(400);
+    expect(await badRes.json()).toEqual({ error: 'invalid_cc_preset' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects PUT /sessions/:name without daemon token while allowing shell relabel/rename and P2P targets for whole-server participants', async () => {
+    const app = await buildApp();
+    const serverCoverage = {
+      target: { kind: 'server', serverId: 'srv-1' } as const,
+      effectiveRole: 'participant' as const,
+      historyCutoffAt: 0,
+      nextCoverageRecheckAt: null,
+      coveringShareIds: ['server-share-1'],
+      primaryShareId: 'server-share-1',
+      authorizedAt: Date.now(),
+      serverParticipantAuthority: true,
+    };
+
+    mockResolveHttpShareAccess.mockResolvedValue({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'participant', coverage: serverCoverage },
+      shareProvenance: 'server',
+    });
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'participant', coverage: serverCoverage },
+      shareProvenance: 'server',
+    });
+
+    // 1. PUT /sessions/:name cannot persist shell/script or LLM DB rows via share participant without daemon token
+    for (const agentType of ['shell', 'script', 'claude-code-sdk']) {
+      const putRes = await app.request('/api/server/srv-1/sessions/deck_spoof_brain', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectName: 'spoof',
+          projectRole: 'brain',
+          agentType,
+          projectDir: '/tmp/spoof',
+          state: 'idle',
+        }),
+      });
+      expect(putRes.status).toBe(403);
+      expect(await putRes.json()).toEqual({
+        error: 'forbidden',
+        reason: 'share-direct-surface-denied',
+      });
+    }
+    const delRes = await app.request('/api/server/srv-1/sessions/deck_spoof_brain', { method: 'DELETE' });
+    expect(delRes.status).toBe(403);
+    expect(mockUpsertDbSession).not.toHaveBeenCalled();
+
+    // 2. PATCH /sessions/:name/label and /rename allowed for share participants on shell sessions (viewer still denied)
+    resolveSessionAgentTypeMock.mockResolvedValue('shell');
+    const labelRes = await app.request('/api/server/srv-1/sessions/deck_sh_brain/label', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'shared-shell' }),
+    });
+    expect(labelRes.status).toBe(200);
+
+    const renameRes = await app.request('/api/server/srv-1/sessions/deck_sh_brain/rename', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'shared-shell-project' }),
+    });
+    expect(renameRes.status).toBe(200);
+
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValueOnce({
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: 'viewer', coverage: { ...serverCoverage, effectiveRole: 'viewer' } },
+      shareProvenance: 'server',
+    });
+    const viewerRenameRes = await app.request('/api/server/srv-1/sessions/deck_sh_brain/rename', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'nope' }),
+    });
+    expect(viewerRenameRes.status).toBe(403);
+    expect(await viewerRenameRes.json()).toEqual({ error: 'forbidden', reason: 'share-role-denied' });
+
+    // 3. Mixed-domain unbounded and explicit shell P2P broadcasts relay with stamped sharedActor
+    mockDbQueryOne.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      if (typeof sql === 'string' && sql.includes('FROM sessions')) {
+        return { project_name: params[1] === 'deck_mix_brain' ? 'mix' : 'pure' };
+      }
+      return { display_name: 'Shared User', username: 'shared' };
+    });
+    mockDbQuery.mockImplementation(async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes('FROM server_shares')) {
+        return [{
+          target_kind: 'server',
+          id: 'server-share-1',
+          server_id: 'srv-1',
+          session_name: null,
+          sub_session_id: null,
+          target_user_id: 'user-1',
+          role: 'participant',
+          created_by: 'owner-user',
+          created_at: 1000,
+          updated_at: 1000,
+          expires_at: null,
+          revoked_at: null,
+        }];
+      }
+      return [];
+    });
+    resolveSessionAgentTypeMock.mockImplementation(async (name: string) => {
+      if (name === 'deck_mix_brain' || name === 'deck_pure_brain') return 'claude-code';
+      if (name === 'deck_sub_mixsh') return 'shell';
+      if (name === 'deck_sub_mixllm' || name === 'deck_sub_purellm') return 'codex-sdk';
+      return null;
+    });
+    mockGetDbSessionsByServer.mockResolvedValue([
+      { name: 'deck_mix_brain', project_name: 'mix', role: 'brain', agent_type: 'claude-code', state: 'idle' },
+      { name: 'deck_pure_brain', project_name: 'pure', role: 'brain', agent_type: 'claude-code', state: 'idle' },
+    ]);
+    mockGetSubSessionsByServer.mockResolvedValue([
+      { id: 'mixsh', server_id: 'srv-1', type: 'shell', parent_session: 'deck_mix_brain', closed_at: null },
+      { id: 'mixllm', server_id: 'srv-1', type: 'codex-sdk', parent_session: 'deck_mix_brain', closed_at: null },
+      { id: 'purellm', server_id: 'srv-1', type: 'codex-sdk', parent_session: 'deck_pure_brain', closed_at: null },
+    ]);
+
+    sendToDaemonMock.mockClear();
+    for (const payload of [
+      { sessionName: 'deck_mix_brain', text: '@@discuss(deck_sub_mixsh, audit)' },
+      { sessionName: 'deck_mix_brain', text: 'check', p2pAtTargets: [{ session: 'deck_sub_mixsh', mode: 'audit' }] },
+      { sessionName: 'deck_mix_brain', text: 'check', p2pSessionConfig: { deck_sub_mixsh: { enabled: true, mode: 'audit' } } },
+    ]) {
+      const explicitShell = await app.request('/api/server/srv-1/session/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      expect(explicitShell.status).toBe(200);
+    }
+    expect(sendToDaemonMock).toHaveBeenCalledTimes(3);
+    sendToDaemonMock.mockClear();
+
+    for (const payload of [
+      { sessionName: 'deck_mix_brain', text: '@@all(audit)' },
+      { sessionName: 'deck_mix_brain', text: 'check', p2pMode: 'audit' },
+      { sessionName: 'deck_mix_brain', text: 'check', p2pAtTargets: [{ session: '__all__', mode: 'audit' }] },
+      { sessionName: 'deck_pure_brain', text: 'check', p2pMode: 'audit' },
+    ]) {
+      const bcRes = await app.request('/api/server/srv-1/session/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      expect(bcRes.status).toBe(200);
+    }
+    expect(sendToDaemonMock).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+      type: 'session.send',
+      sessionName: 'deck_mix_brain',
+      sharedActor: { effectiveActorRole: 'participant', origin: 'shared-server' },
+    });
+  });
+
+  it('POST /session/ask-answer validates input, enforces access control, and relays ask.answer to the daemon', async () => {
+    const app = await buildApp();
+
+    // Missing sessionName -> 400
+    const missingSession = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answer: 'Yes' }),
+    });
+    expect(missingSession.status).toBe(400);
+
+    // Empty / whitespace answer -> 400
+    const emptyAnswer = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: '   ' }),
+    });
+    expect(emptyAnswer.status).toBe(400);
+
+    // Oversized answer -> 400
+    const oversized = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'A'.repeat(ASK_ANSWER_MAX_BYTES + 1), toolUseId: 'toolu_over' }),
+    });
+    expect(oversized.status).toBe(400);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Missing toolUseId -> 400 ask_answer_tool_use_id_required
+    const missingToolUseId = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes' }),
+    });
+    expect(missingToolUseId.status).toBe(400);
+    expect(await missingToolUseId.json()).toEqual({ error: 'ask_answer_tool_use_id_required' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Missing provenance binding (expectedUserId / expectedServerOrigin / replyAuth) -> 403 notification_binding_required
+    const missingBinding = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionName: 'deck_proj_brain', answer: 'Yes', toolUseId: 'toolu_1' }),
+    });
+    expect(missingBinding.status).toBe(403);
+    expect(await missingBinding.json()).toEqual({ error: 'notification_binding_required' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Missing replyAuth even with user/origin -> 403 notification_binding_required
+    const missingReplyAuth = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_1',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+      }),
+    });
+    expect(missingReplyAuth.status).toBe(403);
+    expect(await missingReplyAuth.json()).toEqual({ error: 'notification_binding_required' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    const { signPushReplyBinding } = await import('../src/routes/push.js');
+    const signBinding = (toolUseId: string) => signPushReplyBinding('session-mgmt-test-signing-key', {
+      userId: 'user-1',
+      serverId: 'srv-1',
+      session: 'deck_proj_brain',
+      toolUseId,
+      serverOrigin: 'http://localhost',
+    });
+
+    // Cross-account expectedUserId mismatch -> 403 notification_account_mismatch
+    const accountMismatch = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_1',
+        expectedUserId: 'other-user',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_1'),
+      }),
+    });
+    expect(accountMismatch.status).toBe(403);
+    expect(await accountMismatch.json()).toEqual({ error: 'notification_account_mismatch' });
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Unauthorized user -> 403
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'none',
+      actor: { kind: 'none', effectiveActorRole: 'none' },
+    });
+    const forbidden = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_forbid',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_forbid'),
+      }),
+    });
+    expect(forbidden.status).toBe(403);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Shared observer -> 403 share-role-denied
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'share',
+      actor: {
+        kind: 'share',
+        effectiveActorRole: 'viewer',
+        coverage: { effectiveRole: 'viewer', coveringShareIds: ['s1'], primaryShareId: 's1', target: { kind: 'server', serverId: 'srv-1' } },
+      },
+    });
+    const viewerDenied = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Yes',
+        toolUseId: 'toolu_view',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_view'),
+      }),
+    });
+    expect(viewerDenied.status).toBe(403);
+    expect(sendToDaemonMock).not.toHaveBeenCalled();
+
+    // Shared participant -> 200 with sharedActor
+    mockDbQueryOne.mockImplementation(async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes('FROM sessions')) {
+        return { project_name: 'proj' };
+      }
+      return { display_name: 'Shared User', username: 'shared' };
+    });
+    mockDbQuery.mockImplementation(async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes('FROM server_shares')) {
+        return [{
+          target_kind: 'server',
+          id: 's1',
+          server_id: 'srv-1',
+          session_name: null,
+          sub_session_id: null,
+          target_user_id: 'user-1',
+          role: 'participant',
+          created_by: 'owner-user',
+          created_at: 1000,
+          updated_at: 1000,
+          expires_at: null,
+          revoked_at: null,
+        }];
+      }
+      return [];
+    });
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      membership: 'share',
+      actor: {
+        kind: 'share',
+        effectiveActorRole: 'participant',
+        coverage: { effectiveRole: 'participant', coveringShareIds: ['s1'], primaryShareId: 's1', target: { kind: 'server', serverId: 'srv-1' } },
+      },
+    });
+    const shareOk = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: '[Env] Staging (Recommended)',
+        toolUseId: 'toolu_s',
+        commandId: 'cmd_s',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_s'),
+      }),
+    });
+    expect(shareOk.status).toBe(200);
+    expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_proj_brain',
+      answer: '[Env] Staging (Recommended)',
+      toolUseId: 'toolu_s',
+      commandId: 'cmd_s',
+      requireToolUseId: true,
+      sharedActor: { effectiveActorRole: 'participant' },
+    });
+
+    // Owner -> 200 and relays exact ask.answer payload
+    sendToDaemonMock.mockClear();
+    const okRes = await app.request('/api/server/srv-1/session/ask-answer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Ship it',
+        toolUseId: 'toolu_1',
+        commandId: 'cmd_1',
+        expectedUserId: 'user-1',
+        expectedServerOrigin: 'http://localhost',
+        replyAuth: signBinding('toolu_1'),
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toMatchObject({ ok: true });
+    expect(JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0]))).toMatchObject({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_proj_brain',
+      answer: 'Ship it',
+      toolUseId: 'toolu_1',
+      commandId: 'cmd_1',
+      requireToolUseId: true,
+    });
+  });
+
+  it('relays DB commit-time monotonic configVersion verbatim on out-of-order async PATCH /sessions/:name receipts and distinguishes Non-Dev OFF vs Developer OFF', async () => {
+    const pools = {
+      state: 'configured' as const,
+      primaryDevelopmentPool: {
+        configs: [{
+          capabilityId: 'supervision-exec-v1:transport:codex-sdk:openai:gpt-5.6-sol',
+          agentType: 'codex-sdk',
+          providerFamily: 'openai',
+          runtimeType: 'transport',
+          model: 'gpt-5.6-sol',
+        }],
+        controls: {},
+      },
+      economyTaskPool: { configs: [], controls: {} },
+    };
+    const app = await buildApp();
+
+    // 1) Generic PATCH /sessions/:name reverse-order DB receipt release
+    mockGetDbSessionByName.mockReset();
+    mockGetDbSessionByName.mockResolvedValue({
+      name: 'deck_proj_brain',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      transport_config: {
+        supervision: {
+          mode: 'off',
+          pairEngine: 'pairs',
+          nonDeveloperAutoCollaboration: 'off',
+          backend: 'codex-sdk',
+          model: 'gpt-5.6-sol',
+          timeoutMs: 30_000,
+          promptVersion: 'supervision_decision_v1',
+          maxParseRetries: 2,
+          maxAutoContinueStreak: 3,
+          maxAutoContinueTotal: 10,
+          maxAuditLoops: 3,
+          taskRunPromptVersion: 'task_run_status_v1',
+          executionPools: pools,
+        },
+      },
+    });
+    let releaseFirstPatch!: (value: { updated: boolean; transportConfigVersion: number }) => void;
+    mockUpdateSession
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseFirstPatch = resolve; }))
+      .mockResolvedValueOnce({ updated: true, transportConfigVersion: 2001 });
+
+    const firstPatchPromise = app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transportConfig: { provider: { mode: 'first-committed-1000' } } }),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const secondPatchRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transportConfig: { provider: { mode: 'second-committed-2001' } } }),
+    });
+    expect(secondPatchRes.status).toBe(200);
+    releaseFirstPatch({ updated: true, transportConfigVersion: 1000 });
+    const firstPatchRes = await firstPatchPromise;
+    expect(firstPatchRes.status).toBe(200);
+
+    const patchRelay1 = JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0])) as { configVersion: number; transportConfig: { provider: { mode: string } } };
+    const patchRelay2 = JSON.parse(String(sendToDaemonMock.mock.calls[1]?.[0])) as { configVersion: number; transportConfig: { provider: { mode: string } } };
+    expect(patchRelay1).toMatchObject({ configVersion: 2001, transportConfig: { provider: { mode: 'second-committed-2001' } } });
+    expect(patchRelay2).toMatchObject({ configVersion: 1000, transportConfig: { provider: { mode: 'first-committed-1000' } } });
+    expect(patchRelay2.configVersion).toBeLessThan(patchRelay1.configVersion);
+
+    // 2) Developer OFF on /supervision clears stale nonDeveloperAutoCollaboration while keeping pairEngine='pairs'
+    mockUpdateSession.mockResolvedValueOnce({ updated: true, transportConfigVersion: 2002 });
+    const devOffRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ supervision: { mode: 'off' } }),
+    });
+    const devOffBodyText = await devOffRes.clone().text();
+    expect(devOffRes.status, devOffBodyText).toBe(200);
+    const devOffBody = JSON.parse(devOffBodyText) as {
+      transportConfig: { supervision: { mode: string; pairEngine?: string; nonDeveloperAutoCollaboration?: string } };
+    };
+    expect(devOffBody.transportConfig.supervision.mode).toBe('off');
+    expect(devOffBody.transportConfig.supervision.pairEngine).toBe('pairs');
+    expect(devOffBody.transportConfig.supervision.nonDeveloperAutoCollaboration).toBeUndefined();
   });
 });

@@ -35,6 +35,10 @@ export const DAEMON_COMMAND_TYPES = {
    * in-memory/disk cache now rather than waiting for the next periodic poll.
    */
   SUPERVISOR_DEFAULTS_CHANGED: 'supervisor_defaults.changed',
+  /**
+   * Server → FULL daemon: authoritative host CLI control toggle updated on the server.
+   */
+  CLI_CONTROL_POLICY: 'cli_control.policy',
 } as const;
 
 export type DaemonCommandType =

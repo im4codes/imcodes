@@ -1,6 +1,6 @@
 import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import { asValidatedRealPath } from './file-preview-path-policy.js';
-import { createProjectFileHandleFromValidatedPath } from './file-transfer-handler.js';
+import { createProjectFileHandleFromValidatedPath, type RegisteredUploadPreview } from './file-transfer-handler.js';
 import type {
   PreviewReadPreflightSuccess,
   PreviewReadSnapshotSuccess,
@@ -22,16 +22,27 @@ export interface PreviewReadPublicTerminal {
   previewReason?: string;
 }
 
-function createHandle(realPath: string, fileName: string, mimeType: string | undefined, size: number): string | null {
+function createHandle(
+  realPath: string, fileName: string, mimeType: string | undefined, size: number, mtimeMs: number,
+  registeredUploadPreview?: RegisteredUploadPreview,
+): string | null {
   const validated = asValidatedRealPath(realPath);
   if (!validated) return null;
-  return createProjectFileHandleFromValidatedPath(validated, fileName, mimeType, size).id;
+  // Snapshot/cache data is shared by path; authority is per external request.
+  if (registeredUploadPreview && (
+    registeredUploadPreview.realPath !== realPath || registeredUploadPreview.size !== size
+    || registeredUploadPreview.mtimeMs !== mtimeMs
+  )) return null;
+  return createProjectFileHandleFromValidatedPath(
+    validated, fileName, mimeType, size, undefined, undefined, registeredUploadPreview,
+  ).id;
 }
 
 export function assemblePreflightTerminal(args: {
   requestId: string;
   rawPath: string;
   preflight: PreviewReadPreflightSuccess;
+  registeredUploadPreview?: RegisteredUploadPreview;
 }): PreviewReadPublicTerminal | null {
   const { preflight, requestId, rawPath } = args;
   if (
@@ -46,6 +57,8 @@ export function assemblePreflightTerminal(args: {
     preflight.fileName,
     preflight.classification.mimeType,
     preflight.size,
+    preflight.mtimeMs,
+    args.registeredUploadPreview,
   );
   if (!downloadId) {
     return {
@@ -85,11 +98,12 @@ export function assembleSnapshotTerminal(args: {
   requestId: string;
   rawPath: string;
   snapshot: PreviewReadSnapshotSuccess;
+  registeredUploadPreview?: RegisteredUploadPreview;
 }): PreviewReadPublicTerminal {
   const { requestId, rawPath, snapshot } = args;
   const payload = snapshot.payload;
   const payloadMime = payload.mode === 'base64' || payload.mode === 'stream' ? payload.mimeType : snapshot.classification.mimeType;
-  const downloadId = createHandle(snapshot.realPath, snapshot.fileName, payloadMime, snapshot.size);
+  const downloadId = createHandle(snapshot.realPath, snapshot.fileName, payloadMime, snapshot.size, snapshot.mtimeMs, args.registeredUploadPreview);
   if (!downloadId) {
     return {
       requestId,

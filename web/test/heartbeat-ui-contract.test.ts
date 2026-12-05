@@ -10,10 +10,11 @@ describe('heartbeat UI wiring and accessibility contract', () => {
     expect(source.match(/<SupervisionHeartbeatBadge/g)).toHaveLength(1);
     expect(source).toContain('heartbeat={activeSession?.supervisionHeartbeat}');
     expect(source).toContain('mode={quickSupervisionMode}');
-    for (const host of ['SubSessionCard.tsx', 'SubSessionWindow.tsx']) {
-      expect(readFileSync(resolve(WEB_ROOT, `src/components/${host}`), 'utf8'))
-        .toContain('supervisionHeartbeat: sub.supervisionHeartbeat');
-    }
+    expect(readFileSync(resolve(WEB_ROOT, 'src/components/SubSessionCard.tsx'), 'utf8'))
+      .toContain('supervisionHeartbeat: sub.supervisionHeartbeat');
+    const subSessionWindow = readFileSync(resolve(WEB_ROOT, 'src/components/SubSessionWindow.tsx'), 'utf8');
+    expect(subSessionWindow).toContain('const effectiveSub = usePendingDaemonModelSwitch(sub, events);');
+    expect(subSessionWindow).toContain('supervisionHeartbeat: effectiveSub.supervisionHeartbeat');
   });
 
   it('uses fixed chip geometry and disables every new animation for reduced motion', () => {

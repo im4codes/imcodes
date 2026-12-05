@@ -1,3 +1,4 @@
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import type { ContextNamespace, RuntimeAuthoredContextBinding } from '../../shared/context-types.js';
 
 export interface BackendAuthoredContextCredentials {
@@ -24,10 +25,7 @@ export async function fetchBackendManagedAuthoredContext(
 
   const response = await fetch(`${credentials.workerUrl}/api/server/${credentials.serverId}/shared-context/authored-bindings`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${credentials.token}`,
-    },
+    headers: daemonServerAuthHeaders(credentials, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       namespace: query.namespace,
       language: query.language,

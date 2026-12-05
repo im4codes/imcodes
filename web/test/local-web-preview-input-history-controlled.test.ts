@@ -16,13 +16,20 @@ vi.mock('../src/native.js', () => ({
   isNative: () => false,
 }));
 
+vi.mock('../src/local-tcp-tunnel.js', () => ({
+  isLocalTcpTunnelSupported: () => true,
+  openLocalTcpTunnel: vi.fn(),
+  closeLocalTcpTunnel: vi.fn(),
+  navigateLocalTcpTunnel: vi.fn(async () => false),
+  subscribeLocalTcpTunnelClosed: vi.fn(() => () => {}),
+}));
+
 // Keep the real normalization simple/predictable; we only care about the
 // controlled-prop seeding behavior here.
 vi.mock('../src/api.js', () => ({
   normalizeLocalWebPreviewPath: (p: string) => (p && p.trim() ? (p.startsWith('/') ? p : `/${p}`) : '/'),
-  buildLocalWebPreviewProxyUrl: () => 'about:blank',
-  createLocalWebPreview: vi.fn(),
-  closeLocalWebPreview: vi.fn(),
+  buildLocalTcpTunnelWsUrl: () => 'wss://example/api/server/server-1/tcp-tunnel?ticket=t1',
+  requestLocalTcpTunnelTicket: vi.fn(),
 }));
 
 const PORT_HISTORY_KEY = 'imcodes_local_preview_port_history';

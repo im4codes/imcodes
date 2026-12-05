@@ -1,6 +1,11 @@
 import { DAEMON_COMMAND_TYPES } from './daemon-command-types.js';
+import { DAEMON_MSG } from './daemon-events.js';
 import type { ShareTarget } from './tab-sharing.js';
 
+/** Prefix for pure in-memory, server-stateful opaque turn grants (non-JWT, zero persistence). */
+export const TURN_AUTHORITY_TOKEN_PREFIX = 'trg_' as const;
+/** Capability negotiated in daemon.hello before the server mints pure-RAM turn grants for that link. */
+export const TURN_AUTHORITY_REVOKE_CAPABILITY_V1 = 'turn_authority_revoke_v1' as const;
 /** Server-minted delegated authority for device calls originating in a shared turn. */
 export const SHARED_MACHINE_AUTHORITY_TYPE = 'shared-session-machine-authority' as const;
 /** Server-minted authority for machine/account calls originating in a verified host owner turn. */
@@ -9,6 +14,12 @@ export const SHARED_MACHINE_AUTHORITY_HEADER = 'x-imcodes-shared-machine-authori
 export const SHARED_MACHINE_AUTHORITY_FIELD = 'sharedMachineAuthority' as const;
 export const OWNER_MACHINE_AUTHORITY_FIELD = 'ownerMachineAuthority' as const;
 export const SHARED_MACHINE_AUTHORITY_HOOK_PATH = '/shared-machine-authority' as const;
+/** Purpose marker sent only by cron MCP authority resolution so external-CLI turns can create restricted crons while keeping machine/alias hooks fail-closed. */
+export const SHARED_MACHINE_AUTHORITY_CRON_PURPOSE = 'cron' as const;
+export const SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND = 'external_cli' as const;
+export const CRON_RESTRICTED_ROUTE_SEGMENT = 'cron-restricted' as const;
+export const CRON_RESTRICTED_ACTOR_HEADER = 'x-imcodes-cron-actor' as const;
+export const CRON_RESTRICTED_ACTOR_EXTERNAL_CLI = 'external_cli' as const;
 /** Hook response used when a stdio child still carries a pre-restart epoch. */
 export const SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR = 'shared_machine_authority_stale_runtime' as const;
 
@@ -43,6 +54,8 @@ export interface SharedMachineAuthorityClaims {
   projectName: string;
   shareTarget: ShareTarget;
   actionId: string;
+  rootSessionName?: string;
+  ownerUserId?: string;
 }
 
 export interface OwnerMachineAuthorityClaims {
@@ -52,4 +65,19 @@ export interface OwnerMachineAuthorityClaims {
   sessionName: string;
   projectName: string;
   actionId: string;
+  rootSessionName?: string;
+}
+
+export interface TurnAuthorityRevokeMessage {
+  type: typeof DAEMON_MSG.TURN_AUTHORITY_REVOKE;
+  rootSessionName: string;
+  tokenHash: string;
+}
+
+export function isTurnAuthorityRevokeMessage(raw: unknown): raw is TurnAuthorityRevokeMessage {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const msg = raw as Record<string, unknown>;
+  return msg.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE
+    && typeof msg.rootSessionName === 'string' && msg.rootSessionName.length > 0 && msg.rootSessionName.length <= 256
+    && typeof msg.tokenHash === 'string' && /^[a-f0-9]{64}$/i.test(msg.tokenHash);
 }

@@ -7,7 +7,8 @@ export type ShortcutActionId =
   | 'tabPrev'
   | 'tabNext'
   | 'subSessionCloseAll'
-  | 'toggleTaskMode';
+  | 'toggleTaskMode'
+  | 'toggleRemoteDesktop';
 
 export const SHORTCUT_ACTION_IDS: readonly ShortcutActionId[] = [
   'serverPrev',
@@ -16,6 +17,7 @@ export const SHORTCUT_ACTION_IDS: readonly ShortcutActionId[] = [
   'tabNext',
   'subSessionCloseAll',
   'toggleTaskMode',
+  'toggleRemoteDesktop',
 ];
 
 export type ShortcutSlot = 'primary' | 'secondary';
@@ -54,8 +56,9 @@ export type ResolvedShortcutSlotConflicts = Partial<
  */
 export type ShortcutModifierKey = 'ctrl' | 'alt' | 'shift' | 'meta';
 export const SHORTCUT_MODIFIER_KEYS: readonly ShortcutModifierKey[] = ['ctrl', 'alt', 'shift', 'meta'];
-export const DEFAULT_SUBSESSION_QUICK_MODIFIERS: readonly ShortcutModifierKey[] = ['ctrl'];
+export const DEFAULT_SUBSESSION_QUICK_MODIFIERS: readonly ShortcutModifierKey[] = ['alt'];
 export const DEFAULT_TASK_PAIR_SPLIT_MODIFIERS: readonly ShortcutModifierKey[] = ['ctrl', 'shift'];
+export const DEFAULT_MAIN_TAB_QUICK_MODIFIERS: readonly ShortcutModifierKey[] = ['ctrl'];
 export type MacVoiceInlineModifier = ShortcutModifierKey | null;
 export const DEFAULT_MAC_VOICE_INLINE_MODIFIER: ShortcutModifierKey = 'shift';
 
@@ -63,6 +66,7 @@ export type KeyboardShortcutOverrides = Partial<Record<ShortcutActionId, string 
   secondary?: Partial<Record<ShortcutActionId, string | null>>;
   subSessionQuickModifiers?: ShortcutModifierKey[];
   taskPairSplitModifiers?: ShortcutModifierKey[];
+  mainTabQuickModifiers?: ShortcutModifierKey[];
   macVoiceInlineModifier?: MacVoiceInlineModifier;
 };
 
@@ -216,7 +220,7 @@ export function isMacPlatform(nav?: {
   return /Macintosh|Mac OS/i.test(userAgent);
 }
 
-/** Unified default primary shortcut map across all desktop platforms (`Alt+I/K/J/L`, `Ctrl+0`, `Ctrl+Shift+T`). */
+/** Unified default primary shortcut map across all desktop platforms (`Alt+I/K/J/L`, `Ctrl+0`, `Ctrl+Shift+T`, `Ctrl+Shift+D`). */
 export function getDefaultShortcuts(isMac = isMacPlatform()): Record<ShortcutActionId, string> {
   void isMac;
   return {
@@ -226,6 +230,7 @@ export function getDefaultShortcuts(isMac = isMacPlatform()): Record<ShortcutAct
     tabNext: 'Alt+l',
     subSessionCloseAll: 'Ctrl+0',
     toggleTaskMode: 'Ctrl+Shift+t',
+    toggleRemoteDesktop: 'Ctrl+Shift+d',
   };
 }
 
@@ -239,6 +244,7 @@ export function getDefaultSecondaryShortcuts(isMac = isMacPlatform()): Record<Sh
       tabNext: 'Ctrl+d',
       subSessionCloseAll: null,
       toggleTaskMode: null,
+      toggleRemoteDesktop: null,
     };
   }
   return {
@@ -248,6 +254,7 @@ export function getDefaultSecondaryShortcuts(isMac = isMacPlatform()): Record<Sh
     tabNext: null,
     subSessionCloseAll: null,
     toggleTaskMode: null,
+    toggleRemoteDesktop: null,
   };
 }
 
@@ -443,6 +450,12 @@ export function sanitizeShortcutOverrides(raw: unknown): KeyboardShortcutOverrid
     const cleanSplitModifiers = sanitizeSubSessionQuickModifiers(input.taskPairSplitModifiers);
     if (cleanSplitModifiers) {
       out.taskPairSplitModifiers = cleanSplitModifiers;
+    }
+  }
+  if ('mainTabQuickModifiers' in input) {
+    const cleanMainTabModifiers = sanitizeSubSessionQuickModifiers(input.mainTabQuickModifiers);
+    if (cleanMainTabModifiers) {
+      out.mainTabQuickModifiers = cleanMainTabModifiers;
     }
   }
   if ('macVoiceInlineModifier' in input) {
@@ -940,12 +953,7 @@ export function matchesOpenSettingsShortcut(
   return e.key === ',' || e.code === 'Comma';
 }
 
-/**
- * Determine whether the global Task Mode <-> Workspace toggle shortcut (`toggleTaskMode`)
- * should run. Active in both Workspace (including composer/terminals) and GlobalTaskModeView,
- * while blocking mobile, IME composition, active shortcut recording, and open modal dialogs/settings.
- */
-export function canHandleToggleTaskModeShortcut(
+function canHandleGlobalOverlayAwareShortcut(
   target: EventTarget | null,
   activeElement: Element | null,
   options: {
@@ -966,6 +974,41 @@ export function canHandleToggleTaskModeShortcut(
     return false;
   }
   return true;
+}
+
+/**
+ * Determine whether the global Task Mode <-> Workspace toggle shortcut (`toggleTaskMode`)
+ * should run. Active in both Workspace (including composer/terminals) and GlobalTaskModeView,
+ * while blocking mobile, IME composition, active shortcut recording, and open modal dialogs/settings.
+ */
+export function canHandleToggleTaskModeShortcut(
+  target: EventTarget | null,
+  activeElement: Element | null,
+  options: {
+    hasBlockingOverlay: boolean;
+    isMobile: boolean;
+    isComposing?: boolean;
+  },
+): boolean {
+  return canHandleGlobalOverlayAwareShortcut(target, activeElement, options);
+}
+
+/**
+ * Determine whether the global current-server Remote Desktop toggle shortcut (`toggleRemoteDesktop`)
+ * should run. Active across the desktop Workspace (including composer, `.xterm` terminals, and open
+ * Remote Desktop / Wall surfaces), while blocking mobile, IME composition, active shortcut recording,
+ * and open modal dialogs/settings.
+ */
+export function canHandleToggleRemoteDesktopShortcut(
+  target: EventTarget | null,
+  activeElement: Element | null,
+  options: {
+    hasBlockingOverlay: boolean;
+    isMobile: boolean;
+    isComposing?: boolean;
+  },
+): boolean {
+  return canHandleGlobalOverlayAwareShortcut(target, activeElement, options);
 }
 
 function isTerminalOrRemoteSurfaceElement(el: Element | null): boolean {
@@ -1104,7 +1147,7 @@ function areModifierCombinationsEqual(
 
 function applyModifierCombinationOverride(
   overrides: KeyboardShortcutOverrides | null | undefined,
-  key: 'subSessionQuickModifiers' | 'taskPairSplitModifiers',
+  key: 'subSessionQuickModifiers' | 'taskPairSplitModifiers' | 'mainTabQuickModifiers',
   modifiers: readonly ShortcutModifierKey[],
   defaultModifiers: readonly ShortcutModifierKey[],
 ): KeyboardShortcutOverrides {
@@ -1118,7 +1161,7 @@ function applyModifierCombinationOverride(
   return next;
 }
 
-/** Return the default modifier combination (`Ctrl`) for sub-session digit shortcuts. */
+/** Return the default modifier combination (`Alt`) for sub-session digit shortcuts. */
 export function getDefaultSubSessionQuickModifiers(): ShortcutModifierKey[] {
   return [...DEFAULT_SUBSESSION_QUICK_MODIFIERS];
 }
@@ -1126,6 +1169,11 @@ export function getDefaultSubSessionQuickModifiers(): ShortcutModifierKey[] {
 /** Return the default modifier combination (`Ctrl+Shift`) for task-pair split-view digit shortcuts. */
 export function getDefaultTaskPairSplitModifiers(): ShortcutModifierKey[] {
   return [...DEFAULT_TASK_PAIR_SPLIT_MODIFIERS];
+}
+
+/** Return the default modifier combination (`Ctrl`) for main session tab digit shortcuts. */
+export function getDefaultMainTabQuickModifiers(): ShortcutModifierKey[] {
+  return [...DEFAULT_MAIN_TAB_QUICK_MODIFIERS];
 }
 
 /** Sanitize a candidate modifier list into canonical non-empty `ShortcutModifierKey[]` order, or `undefined`. */
@@ -1157,7 +1205,15 @@ export function areSubSessionQuickModifiersEqual(
   return areModifierCombinationsEqual(a, b, DEFAULT_SUBSESSION_QUICK_MODIFIERS);
 }
 
-/** Resolve active sub-session quick-shortcut modifiers from stored overrides (defaults to `['ctrl']`). */
+/** Check whether two main-tab quick-shortcut modifier combinations represent the exact same modifier set. */
+export function areMainTabQuickModifiersEqual(
+  a: readonly ShortcutModifierKey[],
+  b: readonly ShortcutModifierKey[],
+): boolean {
+  return areModifierCombinationsEqual(a, b, DEFAULT_MAIN_TAB_QUICK_MODIFIERS);
+}
+
+/** Resolve active sub-session quick-shortcut modifiers from stored overrides (defaults to `['alt']`). */
 export function resolveSubSessionQuickModifiers(
   overrides: KeyboardShortcutOverrides | null | undefined,
 ): ShortcutModifierKey[] {
@@ -1171,7 +1227,14 @@ export function resolveTaskPairSplitModifiers(
   return sanitizeSubSessionQuickModifiers(overrides?.taskPairSplitModifiers) ?? getDefaultTaskPairSplitModifiers();
 }
 
-/** Update `subSessionQuickModifiers` on an override object, omitting it when back to default `['ctrl']`. */
+/** Resolve active main-tab quick-switch modifiers from stored overrides (defaults to `['ctrl']`). */
+export function resolveMainTabQuickModifiers(
+  overrides: KeyboardShortcutOverrides | null | undefined,
+): ShortcutModifierKey[] {
+  return sanitizeSubSessionQuickModifiers(overrides?.mainTabQuickModifiers) ?? getDefaultMainTabQuickModifiers();
+}
+
+/** Update `subSessionQuickModifiers` on an override object, omitting it when back to default `['alt']`. */
 export function applySubSessionQuickModifiers(
   overrides: KeyboardShortcutOverrides | null | undefined,
   modifiers: readonly ShortcutModifierKey[],
@@ -1194,6 +1257,19 @@ export function applyTaskPairSplitModifiers(
     'taskPairSplitModifiers',
     modifiers,
     DEFAULT_TASK_PAIR_SPLIT_MODIFIERS,
+  );
+}
+
+/** Update `mainTabQuickModifiers` on an override object, omitting it when back to default `['ctrl']`. */
+export function applyMainTabQuickModifiers(
+  overrides: KeyboardShortcutOverrides | null | undefined,
+  modifiers: readonly ShortcutModifierKey[],
+): KeyboardShortcutOverrides {
+  return applyModifierCombinationOverride(
+    overrides,
+    'mainTabQuickModifiers',
+    modifiers,
+    DEFAULT_MAIN_TAB_QUICK_MODIFIERS,
   );
 }
 
@@ -1222,8 +1298,23 @@ export function formatSubSessionQuickModifierKeycaps(
   return formatShortcutModifierKeycaps(modifiers, isMac, DEFAULT_SUBSESSION_QUICK_MODIFIERS);
 }
 
+/**
+ * If a canonical single-slot chord has the form `<Modifiers>+1..9` (digit 1..9 with >= 1 modifier),
+ * return its modifier list and 1-based digit so UIs can detect conflicts with modifier+digit groups.
+ */
+export function parseModifierDigitChord(
+  chord: string | null | undefined,
+): { modifiers: ShortcutModifierKey[]; digit: number } | null {
+  const parsed = parseShortcutChord(chord);
+  if (!parsed || !/^[1-9]$/.test(parsed.key)) return null;
+  const modifiers = SHORTCUT_MODIFIER_KEYS.filter((mod) => parsed[mod]);
+  if (modifiers.length === 0) return null;
+  return { modifiers, digit: Number(parsed.key) };
+}
+
 export type SubSessionQuickShortcutMatch = { kind: 'open'; index: number };
 export type TaskPairSplitQuickShortcutMatch = { kind: 'toggleSplit'; index: number };
+export type MainTabQuickShortcutMatch = { kind: 'selectMainTab'; index: number };
 
 export function extractDigitFromKeyboardEvent(
   e: Pick<KeyboardEvent, 'key' | 'code'>,
@@ -1267,8 +1358,8 @@ function matchModifierDigitIndex(
 
 /**
  * Match `<Modifier> + 1..9` (toggle/open+focus N-th sub-session) against the user's
- * configured modifier combination. Matches exact modifier sets and checks `e.code`
- * (`Digit1..9`, `Numpad1..9`) before `e.key` so Shift-modified combos still match digits.
+ * configured modifier combination (`['alt']` by default). Matches exact modifier sets and checks `e.code`
+ * (`Digit1..9`, `Numpad1..9`) before `e.key` so Shift/Option-modified combos still match digits.
  * Close-all (`subSessionCloseAll`) is bound as a customizable shortcut action.
  */
 export function matchSubSessionQuickShortcut(
@@ -1295,4 +1386,19 @@ export function matchTaskPairSplitQuickShortcut(
 ): TaskPairSplitQuickShortcutMatch | null {
   const index = matchModifierDigitIndex(e, modifiers, DEFAULT_TASK_PAIR_SPLIT_MODIFIERS);
   return index === null ? null : { kind: 'toggleSplit', index };
+}
+
+/**
+ * Match `<Modifier> + 1..9` (switch/open N-th main session tab or collapse floating sub-sessions
+ * when already active on that tab) against the user's configured modifier combination (`['ctrl']` by default).
+ */
+export function matchMainTabQuickShortcut(
+  e: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'> & {
+    isComposing?: boolean;
+    keyCode?: number;
+  },
+  modifiers: readonly ShortcutModifierKey[],
+): MainTabQuickShortcutMatch | null {
+  const index = matchModifierDigitIndex(e, modifiers, DEFAULT_MAIN_TAB_QUICK_MODIFIERS);
+  return index === null ? null : { kind: 'selectMainTab', index };
 }

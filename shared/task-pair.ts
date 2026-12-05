@@ -1,4 +1,5 @@
 import { SESSION_HISTORY_SUPERVISION_GUIDANCE } from './session-history.js';
+import type { GlobalTaskAuditSummary } from './global-task-mode.js';
 import { isTaskPairSuspended, type TaskPairScheduling } from './task-pair-suspension.js';
 import type { TaskPairTitleAccess, TaskPairTitleWireAccess } from './task-pair-title-access.js';
 /**
@@ -201,7 +202,7 @@ export const TASK_PAIR_BRAIN_HEARTBEAT_REASON = 'brain-heartbeat' as const;
  */
 export const TASK_PAIR_NEEDS_DECISION_VERB = 'NEEDS_DECISION' as const;
 export const TASK_PAIR_NEEDS_DECISION_RULE =
-  'Brain: when you are idle, have nothing to do, and are stuck on a problem only the user can decide, write '
+  'Brain: when you are idle, have nothing to do, and are stuck on a problem only the user can decide (or need explicit user authorization), you MUST invoke your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`, whichever is available in your tool list) with concrete options and the recommended choice first marked `(Recommended)` rather than asking in plain-text chat alone (which triggers iOS Lock Screen / Watch prompts and auto-preselects the recommended option for one-tap confirmation); fall back to plain text only if no interactive question tool exists. When pausing the Brain heartbeat, write '
   + `<!-- ${TASK_PAIR_MARKER_TAG} ${TASK_PAIR_NEEDS_DECISION_VERB} - note="..." --> `
   + 'on its own line in your final reply, with the options and a recommendation. The daemon then stops the Brain heartbeat until the user replies. '
   + 'This is the sole Brain-only heartbeat-pause marker exception; never use it for a pair wait: participant BLOCKED/NEEDS_INPUT and pair_* tools are the pair channel.';
@@ -936,6 +937,28 @@ export const TASK_PAIR_SPLIT_UNRELATED_TOKEN =
   'split_unrelated_tasks_into_separate_pairs_never_mix_unrelated_work_in_one_pair' as const;
 
 /**
+ * Owner rule: when downstream or follow-up work must wait for upstream pairs
+ * to finish or merge, Brain MUST immediately create the dependent pair(s) via
+ * pair_create(dependsOn=[...]) rather than verbally deferring creation, durably
+ * queuing them so work is never forgotten across compactions and restarts.
+ */
+export const TASK_PAIR_EAGER_DEPENDS_ON_RULE: string =
+  'Eager dependent task creation (Brain): whenever follow-up work must wait '
+  + 'for upstream pairs to finish or merge (e.g. file overlap, migration '
+  + 'sequencing, phased delivery), Brain MUST immediately create the downstream '
+  + 'pair(s) via pair_create(dependsOn=[...]) rather than verbally promising to create '
+  + 'them later; dependent tasks are durably queued by the scheduler until upstream '
+  + 'pairs reach accepted DONE, preventing forgotten follow-ups across context '
+  + 'compactions and restarts.';
+
+export const TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE: string =
+  'When follow-up work must wait for upstream pairs, create it immediately via pair_create(dependsOn=[...]) instead of deferring verbally so it stays durably queued.';
+
+/** Compact snake_case token used by the Brain duty tables in supervision-prompts.ts. */
+export const TASK_PAIR_EAGER_DEPENDS_ON_TOKEN =
+  'eager_depends_on_create_immediately_when_waiting_for_upstream_pairs' as const;
+
+/**
  * Built-in rule: single pairs rely on daemon pair heartbeats (never create
  * per-pair cron_create_self nudges). Brain/AI drives long-cycle and multi-phase
  * execution continuously via reactive wakeups and pair notifications; the
@@ -1004,6 +1027,17 @@ export const TASK_PAIR_AUDITOR_PROPOSAL_RULE: string =
   + 'co-owns convergence, without writing the executor\'s code. If a decision '
   + 'is not yours to make, escalate it to Brain with options and a '
   + 'recommendation rather than repeating REWORK.';
+
+/** Standardized auditor verdict submission rule used across briefs, nudges, and task-pair contracts (no backticks). */
+export const TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE: string =
+  'Submit your verdict and findings ONCE via the pair_verdict MCP tool (passing structured summary '
+  + 'and findings: [{ severity, summary, location, invariant, evidence, proposal, tradeoffs }]). '
+  + 'Do NOT send a separate send_im_message duplicating the verdict or findings to the executor '
+  + '(the daemon relays them automatically on both REWORK and PASS), and do NOT repeat findings in your '
+  + 'final reply text after calling pair_verdict (a 1-line confirmation suffices). Reserve send_im_message '
+  + 'for mid-audit questions/clarifications or escalations/checkpoints. Only if pair_verdict is unavailable, '
+  + 'write the verdict marker once with every finding formatted in that final reply text itself '
+  + 'as "- [P0] <concise summary>" followed by Location:, Invariant:, Evidence:, Proposal: lines (no duplicate send_im_message copy).';
 
 export const TASK_PAIR_VALIDATION_REPORT_RULE: string =
   'The executor\'s READY_FOR_AUDIT validation must include the exact test '
@@ -1115,6 +1149,14 @@ export const TASK_PAIR_ECONOMY_POOL_RULE: string =
 /** Short form for MCP tool schema descriptions with a tight byte budget. */
 export const TASK_PAIR_ECONOMY_POOL_SHORT_RULE: string =
   'When economy pool configured, pass executionPool="economy" for bounded low-risk/routine tasks (audited via primary pool); complex work uses primary.';
+
+export const TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE: string =
+  'Unconfigured execution pool auto-configuration (code/development tasks only): when receiving a substantive code/development task and the project execution pool is not configured (executionPoolsState !== "configured"), call execution_pool_get BEFORE pair_create (skip for pure Q&A, non-code document/table/ops tasks, or when the user explicitly asked not to auto-configure). '
+  + 'Inspect currentBrain, availableSdks (logged-in SDKs + live/fallback model catalogs), unknownModels, needsModelResearch, and recommendedPresets. '
+  + 'KNOWN MODELS & KNOWLEDGE REUSE: models already classified in availableSdks or previously saved in learned knowledge must be reused directly without redundant online verification. If unknownModels is non-empty, perform best-effort online verification (e.g. search_web) for only those unknownModels and call execution_pool_set({ learnedModelTiers: [...] }) when tiers are confirmed; if web search is unavailable or yields no official tier, still continue with any already usable preset in recommendedPresets. '
+  + 'TWO OUTCOME BRANCHES: '
+  + '(1) USABLE PRESET AVAILABLE (recommendedPresets is non-empty, with one entry marked recommended: true): automatically call execution_pool_set (primaryEntries/economyEntries/autoPairingEnabled/auditByDefault) to save the recommended: true preset without blocking to ask first; ONLY AFTER execution_pool_set succeeds, send a brief notice stating the active executor/auditor/economy models (plus brainModelHint if Brain runs an economy model) and how to change them anytime (directly in chat or Settings → Execution Pool), then immediately continue executing the user\'s coding task. '
+  + '(2) NO USABLE PRESET (recommendedPresets is empty and unknown models could not be resolved automatically): NEVER guess tiers, invent a preset, or send an applied-pool notice — explicitly ask the user which executor/auditor models to configure, wait for confirmation, call execution_pool_set, and only then notify/proceed.';
 
 /**
  * Brain drives pairs with the MCP tools only. The daemon still PARSES a legacy IMCODES_TASK marker from a Brain (existing
@@ -1521,7 +1563,11 @@ export interface TaskPairLastVerdict {
   judgement: TaskPairVerdictJudgement;
   round: number;
   noticeText?: string;
+  /** Full stripped verdict text without the 4000-char notice slice used by timelines. */
+  fullNoticeText?: string;
   auditDetails?: TaskPairAuditDetails;
+  /** Full structured details submitted via pair_verdict without parser truncation. */
+  structuredDetails?: TaskPairAuditDetails;
   reason?: string;
 }
 
@@ -1632,6 +1678,8 @@ export interface TaskPairState {
   inAuditNoticeRound?: number;
   /** Brain dismissed the unintegrated-DONE reminders for this finished pair (DONE integration=dismiss, or CANCEL after DONE). */
   integrationDismissedAt?: number;
+  /** Timestamp when Brain explicitly accepted/closed this pair with DONE (not integration=dismiss). */
+  brainAcceptedAt?: number;
   /** Actual start time. Undefined while queued; unlike createdAt this does not
    * include time spent waiting for a named participant or a free slot. */
   startedAt?: number;
@@ -1813,6 +1861,7 @@ export type TaskPairIntent =
   | { kind: 'pick_executor' }
   | { kind: 'correction'; to: string; judgement: TaskPairVerdictJudgement }
   | { kind: 'done_reminder'; to: string }
+  | { kind: 'pass_notice'; to: string; counts: TaskPairSeverityCounts }
   | { kind: 'rework_notice'; to: string; counts: TaskPairSeverityCounts }
   /** Brain explicitly invalidated a prior PASS and reopened this pair. */
   | { kind: 'brain_reopen_notice'; reason?: string }
@@ -1861,6 +1910,8 @@ export interface TaskPairApplyContext {
   busySessions?: ReadonlySet<string>;
   /** Full assistant turn, used only for lightweight auditor-proposal enforcement. */
   turnText?: string;
+  /** Full structured audit details (e.g. from pair_verdict MCP tool), preserved without parser truncation. */
+  structuredAuditDetails?: TaskPairAuditDetails;
   /** Runtime timeline ingestion must use pair_create for new Brain work. */
   requireStructuredPairCreate?: boolean;
 }
@@ -2379,6 +2430,8 @@ export function applyTaskPairMarker(
     pair.material = undefined;
     pair.passRound = undefined;
     pair.lastVerdict = undefined;
+    pair.brainAcceptedAt = undefined;
+    pair.integrationDismissedAt = undefined;
     resetCaps(pair);
     intents.push({ kind: 'brain_reopen_notice', reason: attrs.note?.trim() || undefined });
     return done('reopened');
@@ -2409,6 +2462,8 @@ export function applyTaskPairMarker(
       if (terminal) {
         pair.status = 'queued';
         pair.closedNoticeSentTo = undefined;
+        pair.brainAcceptedAt = undefined;
+        pair.integrationDismissedAt = undefined;
         setRolesFromAttrsQueued(pair, attrs);
         if (marker.brief !== undefined) pair.brief = marker.brief;
         unusual = true;
@@ -2586,13 +2641,16 @@ export function applyTaskPairMarker(
       const verdict = judgeTaskPairVerdict(verb, attrs, pair.blocking);
       if (verdict.blockingMismatch) unusual = true;
       if (terminal && verb === 'PASS') {
-        const noticeText = ctx.turnText ? stripTaskPairMarkersForDisplay(ctx.turnText).trim().slice(0, 4000) : undefined;
+        const strippedText = ctx.turnText ? stripTaskPairMarkersForDisplay(ctx.turnText).trim() : '';
+        const noticeText = strippedText ? strippedText.slice(0, 4000) : undefined;
         pair.lastVerdict = {
           verb,
           counts: verdict.counts,
           judgement: verdict.judgement,
           round: pair.round,
           ...(noticeText ? { noticeText } : {}),
+          ...(strippedText ? { fullNoticeText: strippedText } : {}),
+          ...(ctx.structuredAuditDetails ? { structuredDetails: ctx.structuredAuditDetails } : {}),
         };
         return done('recorded', { verdict });
       }
@@ -2637,6 +2695,8 @@ export function applyTaskPairMarker(
       pair.material = undefined;
       pair.passRound = undefined;
       pair.lastVerdict = undefined;
+      pair.brainAcceptedAt = undefined;
+      pair.integrationDismissedAt = undefined;
       resetCaps(pair);
       removeFlag(pair, 'executor_silent');
       intents.push({ kind: 'next_round_notice', ...(note ? { note } : {}) });
@@ -2645,23 +2705,32 @@ export function applyTaskPairMarker(
     case 'DONE': {
       const force = roleAuthority && isTrue(attrs.force);
       if (terminal && existing.status === 'done' && roleAuthority && attrs[TASK_PAIR_INTEGRATION_ATTR] === TASK_PAIR_INTEGRATION_DISMISS_VALUE) return dismissIntegration(existing, ctx.now);
+      if (terminal && existing.status === 'done' && role === 'brain' && !attrs[TASK_PAIR_INTEGRATION_ATTR] && existing.integrationDismissedAt === undefined && existing.brainAcceptedAt === undefined) {
+        const pair = clonePair(existing);
+        pair.updatedAt = ctx.now;
+        pair.brainAcceptedAt = ctx.now;
+        return { pair, fromStatus: 'done', toStatus: 'done', effect: 'accepted', unusual: false, intents: [] };
+      }
       if (terminal) return recorded(existing, false);
       if (force) {
         applyOutputAttr(pair, attrs);
         if (pair.status !== 'passed' && hasAudit(pair)) addFlag(pair, 'unaudited');
         pair.status = 'done';
+        if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('forced');
       }
       if (hasAudit(pair) && (role === 'executor' || roleAuthority) && pair.status === 'passed') {
         applyOutputAttr(pair, attrs);
         pair.status = 'done';
+        if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('status');
       }
       if (!hasAudit(pair) && roleAuthority) {
         applyOutputAttr(pair, attrs);
         pair.status = 'done';
+        if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('status');
       }
@@ -2756,6 +2825,7 @@ function dismissIntegration(existing: TaskPairState, now: number): TaskPairTrans
   const pair = clonePair(existing);
   pair.updatedAt = now;
   pair.integrationDismissedAt = now;
+  pair.brainAcceptedAt = undefined;
   return { pair, fromStatus: existing.status, toStatus: existing.status, effect: TASK_PAIR_INTEGRATION_DISMISSED_EFFECT, unusual: false, intents: [] };
 }
 
@@ -2786,13 +2856,16 @@ function applyVerdict(
   intents: TaskPairIntent[],
   ctx?: TaskPairApplyContext,
 ): void {
-  const noticeText = ctx?.turnText ? stripTaskPairMarkersForDisplay(ctx.turnText).trim().slice(0, 4000) : undefined;
+  const strippedText = ctx?.turnText ? stripTaskPairMarkersForDisplay(ctx.turnText).trim() : '';
+  const noticeText = strippedText ? strippedText.slice(0, 4000) : undefined;
   pair.lastVerdict = {
     verb,
     counts: verdict.counts,
     judgement: verdict.judgement,
     round: pair.round,
     ...(noticeText ? { noticeText } : {}),
+    ...(strippedText ? { fullNoticeText: strippedText } : {}),
+    ...(ctx?.structuredAuditDetails ? { structuredDetails: ctx.structuredAuditDetails } : {}),
   };
   if (!isAppliedVerdict(verdict.judgement)) {
     if (spendCap(pair, 'verdict_correction', intents)) {
@@ -2802,14 +2875,22 @@ function applyVerdict(
   }
   removeFlag(pair, 'verdict_inconsistent');
   if (verb === 'PASS') {
+    const wasPassed = pair.status === 'passed';
     pair.status = 'passed';
     pair.passRound = pair.round;
+    if (!wasPassed && pair.executor && pair.executor !== TASK_PAIR_NO_AUDITOR) {
+      intents.push({ kind: 'pass_notice', to: pair.executor, counts: verdict.counts });
+    }
   } else {
     const wasRework = pair.status === 'rework';
     pair.status = 'rework';
     if (!wasRework && pair.executor) intents.push({ kind: 'rework_notice', to: pair.executor, counts: verdict.counts });
     const turnText = ctx?.turnText;
-    if (ctx?.writer === pair.auditor && turnText && !hasAuditorProposal(turnText) && pair.auditor
+    const structuredFindings = ctx?.structuredAuditDetails?.findings;
+    const hasStructuredFindings = Boolean(structuredFindings && structuredFindings.length > 0);
+    const hasStructuredProposal = structuredFindings?.some((f) => Boolean(f.proposal?.trim())) ?? false;
+    const hasProposal = hasStructuredFindings ? hasStructuredProposal : hasAuditorProposal(turnText);
+    if (ctx?.writer === pair.auditor && !hasProposal && pair.auditor
       && pair.auditor !== TASK_PAIR_NO_AUDITOR
       && pair.auditorProposalNudgeRound !== pair.round) {
       pair.auditorProposalNudgeRound = pair.round;
@@ -2821,10 +2902,59 @@ function applyVerdict(
   }
 }
 
-/** Deliberately lightweight: require an explicit solution/recommendation cue. */
+const AUDITOR_PROPOSAL_LABEL_RE = /^\s*(?:[-*•]\s*)?(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation)?|suggest(?:ed\s+(?:solution|fix)|ion)|solution|fix|approach|建议(?:方案)?|修复(?:建议|方案|方向)|方案)\s*[:：]\s*(.*)$/iu;
+const AUDITOR_NON_PROPOSAL_FIELD_RE = /^\s*(?:[-*•]\s*)?(?:location|invariant|violat(?:es|ed|ion)|invariant\s+violated|evidence(?:\s*\/\s*repro(?:duction)?)?|repro(?:duction)?|trade[- ]?offs?|summary|audit\s+summary|reason|why|validation(?:\s+summary)?|tests?|suite|next\s+steps?|位置|文件(?:路径|位置)?|不变量|违反不变量|证据|复现|权衡|取舍|摘要|审计摘要|原因|返工原因|未通过原因|主要问题|审计意见|验证(?:摘要|结果)?|测试|下一步)\s*[:：]/iu;
+const AUDITOR_STRUCTURAL_BOUNDARY_RE = /^(?:#{1,6}\s+\S|[-*_]{3,}$|(?:[-*•]|\d+[.)、])?\s*(?:\[|【|\(|（)\s*P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*(?:\]|】|\)|）)|(?:[-*•]|\d+[.)、])?\s*P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*[:：\-—])/iu;
+const AUDITOR_PROPOSAL_CUE_RE = /\b(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation|ed)?|suggest(?:ed|ion)?|approach)\b|(?:方案|建议|修复方向)/iu;
+
+function stripAuditorEmphasis(line: string): string {
+  return line
+    .replace(/\*\*([^\n]*?)\*\*/gu, '$1')
+    .replace(/(?<![\w])__([^\n]*?)__(?![\w])/gu, '$1')
+    .trim();
+}
+
+/** Deliberately lightweight: require an explicit non-empty proposal field or proposal cue outside non-proposal fields. */
 export function hasAuditorProposal(text: string | undefined): boolean {
   if (!text) return false;
-  return /\b(?:proposed?\s+(?:solution|fix|approach)|recommend(?:ation|ed)?|trade[- ]?off|suggest(?:ed|ion)?|approach)\b|(?:方案|建议|取舍|修复方向)/iu.test(text);
+  const cleaned = text.replace(/<!--[\s\S]*?-->/gu, '');
+  const lines = cleaned.replace(/\r\n?/gu, '\n').split('\n');
+  let inNonProposalField = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = stripAuditorEmphasis(lines[i]!);
+    if (!line) {
+      inNonProposalField = false;
+      continue;
+    }
+    const labelMatch = line.match(AUDITOR_PROPOSAL_LABEL_RE);
+    if (labelMatch) {
+      inNonProposalField = false;
+      const inlineValue = (labelMatch[1] ?? '').trim();
+      if (inlineValue) return true;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const nextLine = stripAuditorEmphasis(lines[j]!);
+        if (!nextLine) continue;
+        if (
+          AUDITOR_PROPOSAL_LABEL_RE.test(nextLine)
+          || AUDITOR_NON_PROPOSAL_FIELD_RE.test(nextLine)
+          || AUDITOR_STRUCTURAL_BOUNDARY_RE.test(nextLine)
+        ) {
+          break;
+        }
+        return true;
+      }
+      continue;
+    }
+    if (AUDITOR_NON_PROPOSAL_FIELD_RE.test(line)) {
+      inNonProposalField = true;
+      continue;
+    }
+    if (AUDITOR_STRUCTURAL_BOUNDARY_RE.test(line)) {
+      inNonProposalField = false;
+    }
+    if (!inNonProposalField && AUDITOR_PROPOSAL_CUE_RE.test(line)) return true;
+  }
+  return false;
 }
 
 function isTrue(value: string | undefined): boolean {
@@ -2932,6 +3062,8 @@ export interface TaskPairEventPayload {
   blockedNote?: string;
   /** Structured, display-safe audit context extracted from the notice. */
   auditDetails?: TaskPairAuditDetails;
+  /** Compact, applied audit verdict summary projected by daemon (`null` when cleared by NEXT_ROUND/reopened). */
+  lastAudit?: GlobalTaskAuditSummary | null;
   /** For a pair awaiting Brain's decision: what became of the last daemon notice to Brain (absent on daemons that predate it). */
   brainNotice?: TaskPairBrainNotice;
 }
@@ -2977,7 +3109,7 @@ export function buildTaskPairMarkerContract(): string {
     TASK_PAIR_NEXT_ROUND_RULE,
     TASK_PAIR_WORKSPACE_RULES,
     'Pairs have no assignmentId, auditAttemptId, auditRevision, immutable bundle, scopeFiles or control-plane binding: never wait for, ask for or block on them.',
-    `Auditor: the material is the executor's workspace (a worktree at the named head, or the named task-directory path; read it directly) plus their reported validation; judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}. Your turns start inside that workspace: never write or commit there (if your shell tool resets to the main checkout on each call, cd or git -C into the workspace path explicitly for read-only checks); put your own scratch files, checks and notes in a temp directory or your own task directory. Reply to the executor with every finding tagged [P0]..[P4]. ${TASK_PAIR_AUDITOR_PROPOSAL_RULE} Then write PASS or REWORK with the blocking set and a count per level, e.g. REWORK <taskId> blocking=P0 p0=1 p1=2. REWORK needs at least one finding at a blocking level; PASS has none. If a genuinely undecidable scope, approach, ownership, unreachable target, or environment issue remains, escalate to Brain with options and a recommendation instead of looping. PASS/REWORK applies only while status is in_audit and material is present; otherwise it is recorded as unusual and cannot advance the pair. After a real PASS, only the executor may DONE. CANCEL and role-changing verbs are Brain/daemon-only; invalid participant markers are recorded as unusual with a bounded notice. Re-audits check only the prior blocking classes plus regressions. If the material cannot be reached (executor limited/offline, workspace unreadable), write NEEDS_INPUT <taskId> note="..." and wait: that is never a P0 or REWORK.`,
+    `Auditor: the material is the executor's workspace (a worktree at the named head, or the named task-directory path; read it directly) plus their reported validation; judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}. Your turns start inside that workspace: never write or commit there (if your shell tool resets to the main checkout on each call, cd or git -C into the workspace path explicitly for read-only checks); put your own scratch files, checks and notes in a temp directory or your own task directory. Submit your verdict ONCE via pair_verdict (or once in your final reply if pair_verdict is unavailable) -- never send a duplicate send_im_message copy to the executor, because the daemon relays verdict findings automatically on both REWORK and PASS. ${TASK_PAIR_AUDITOR_PROPOSAL_RULE} ${TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE} Use pair_verdict or write PASS or REWORK with the blocking set and a count per level, e.g. REWORK <taskId> blocking=P0 p0=1 p1=2. REWORK needs at least one finding at a blocking level; PASS has none. If a genuinely undecidable scope, approach, ownership, unreachable target, or environment issue remains, escalate to Brain with options and a recommendation instead of looping. PASS/REWORK applies only while status is in_audit and material is present; otherwise it is recorded as unusual and cannot advance the pair. After a real PASS, only the executor may DONE. CANCEL and role-changing verbs are Brain/daemon-only; invalid participant markers are recorded as unusual with a bounded notice. Re-audits check only the prior blocking classes plus regressions. If the material cannot be reached (executor limited/offline, workspace unreadable), write NEEDS_INPUT <taskId> note="..." and wait: that is never a P0 or REWORK.`,
     TASK_PAIR_INTERSESSION_SEND_RULE,
     TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -2995,8 +3127,10 @@ export function buildTaskPairMarkerContract(): string {
     TASK_PAIR_SCOPE_DECISION_RULE,
     SESSION_HISTORY_SUPERVISION_GUIDANCE,
     'Waiting costs no model turns: use pair_pause mode=manual for a manual hold, or mode=dependencies with same-project dependsOn ids; pair_resume clears only the manual hold. Dependencies wait for Brain-accepted DONE, not PASS. Paused pairs retain their stage/material/workspace; do not keep replying that you are waiting. pair_create also accepts dependsOn.',
+    TASK_PAIR_EAGER_DEPENDS_ON_RULE,
     `Automatic pairing policy: multi-step, cross-file, test/real-machine, integration, performance, security or substantial code/engineering tasks use an executor plus auditor and heartbeat; small edits and queries use one executor with no auditor. ${TASK_PAIR_NON_CODE_NO_AUDIT_RULE} ${TASK_PAIR_ECONOMY_POOL_RULE} Explicit user choices always win. With an empty or unconfigured pool the daemon uses idle sub-sessions of the Brain in the SAME provider family that run the secondary model of that family (Anthropic Sonnet, OpenAI Sol, DeepSeek Pro; never another vendor, never the flagship), and pair_create auto-creates missing same-family secondary-tier sub-sessions up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}); executor and auditor are different sessions, and when the cap or quota blocks provisioning the daemon tells you how to fix it (create a sub-session, name executor/auditor, or execution_pool_set). Prefer configured Luna→Sol, then Haiku→Sonnet, then DeepSeek Flash→Pro tiers.`,
     TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
+    TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE,
     TASK_PAIR_BRAIN_MCP_ONLY_RULE,
     TASK_PAIR_USER_FACING_TITLE_RULE,
     TASK_PAIR_PROJECT_PRECEDENCE_CLAUSE,

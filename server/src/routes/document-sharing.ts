@@ -5,13 +5,20 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
-import { requireAuth, resolveAuthOutcome, resolveServerMembershipRole } from '../security/authorization.js';
+import { authFailureResponse, requireAuth, resolveAuthOutcome, resolveServerMembershipRole } from '../security/authorization.js';
+import {
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
+import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import { createUser, getUserByPlatformId, upsertPlatformIdentity } from '../db/queries.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
 import {
+  checkDocumentSharePolicyInTx,
   createDocumentShare,
+  DocumentSharePolicyDeniedError,
   enrichDocumentShareTeamNames,
   getDocumentShareByToken,
   isPathWithinSharedFolder,
@@ -185,6 +192,17 @@ documentSharingRoutes.get('/server/:id/doc-shares', requireAuth(), async (c): Pr
   });
 });
 
+function respondDocumentSharePolicyDenied(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  shareMode: DocumentShareMode,
+  denied: { status: 400 | 403 | 404 | 409; error: string; reason?: string; hideTarget?: boolean },
+): Response {
+  if (shareMode === 'user' && (denied.hideTarget || denied.status === 404 || denied.status === 400)) {
+    return c.json({ error: 'target_user_not_found' }, 404);
+  }
+  return c.json(denied.reason ? { error: denied.error, reason: denied.reason } : { error: denied.error }, denied.status);
+}
+
 // POST /api/server/:id/doc-shares
 documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): Promise<Response> => {
   const serverId = c.req.param('id') ?? '';
@@ -278,22 +296,43 @@ documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): P
   }
 
   try {
-    const { share: createdShare, rawShareToken } = await createDocumentShare(c.env.DB, {
-      serverId,
-      targetKind,
-      targetPath: normPath,
-      label,
-      shareMode,
-      targetUserId: resolvedTargetUserId,
-      targetTeamId: matchedGroup?.id ?? null,
-      participantLabel,
-      accessCode,
-      deviceLockEnabled,
-      role,
-      allowDownload,
-      createdBy: userId,
-      expiresAt,
+    const txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const policy = await checkDocumentSharePolicyInTx(tx, {
+        stage: 'grant',
+        actorUserId: userId,
+        serverId,
+        targetUserId: resolvedTargetUserId ?? null,
+        targetTeamId: shareMode === 'team' ? (matchedGroup?.id ?? requestedTeamId ?? null) : null,
+        shareMode,
+      });
+      if (!policy.allowed) {
+        return { kind: 'denied' as const, policy };
+      }
+
+      const created = await createDocumentShare(tx, {
+        serverId,
+        targetKind,
+        targetPath: normPath,
+        label,
+        shareMode,
+        targetUserId: resolvedTargetUserId,
+        targetTeamId: matchedGroup?.id ?? null,
+        participantLabel,
+        accessCode,
+        deviceLockEnabled,
+        role,
+        allowDownload,
+        createdBy: userId,
+        expiresAt,
+      });
+      return { kind: 'ok' as const, ...created };
     });
+
+    if (txResult.kind === 'denied') {
+      return respondDocumentSharePolicyDenied(c, shareMode, txResult.policy);
+    }
+
+    const { share: createdShare, rawShareToken } = txResult;
     const share = matchedGroup
       ? { ...createdShare, targetTeamId: matchedGroup.id, targetTeamName: matchedGroup.name }
       : createdShare;
@@ -312,6 +351,8 @@ documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): P
       201,
     );
   } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
     const msg = err instanceof Error ? err.message : String(err);
     return c.json({ error: msg }, 400);
   }
@@ -334,32 +375,48 @@ documentSharingRoutes.patch('/server/:id/doc-shares/:shareId', requireAuth(), as
     return c.json({ error: 'invalid_json' }, 400);
   }
 
-  const updated = await updateDocumentShare(c.env.DB, shareId, serverId, {
-    role: body.role === 'editor' ? 'editor' : body.role === 'viewer' ? 'viewer' : undefined,
-    allowDownload: typeof body.allowDownload === 'boolean' ? body.allowDownload : undefined,
-    participantLabel:
-      body.participantLabel === null || typeof body.participantLabel === 'string'
-        ? (body.participantLabel as string | null)
-        : undefined,
-    label:
-      body.label === null || typeof body.label === 'string'
-        ? (body.label as string | null)
-        : undefined,
-    deviceLockEnabled: typeof body.deviceLockEnabled === 'boolean' ? body.deviceLockEnabled : undefined,
-    resetDeviceLock: Boolean(body.resetDeviceLock),
-    accessCode:
-      body.accessCode === null || typeof body.accessCode === 'string'
-        ? (body.accessCode as string | null)
-        : undefined,
-    ...(Object.prototype.hasOwnProperty.call(body, 'expiresAt')
-      ? {
-          expiresAt:
-            typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt)
-              ? body.expiresAt
-              : null,
-        }
-      : {}),
-  });
+  let updated: DocumentShareRow | null;
+  try {
+    updated = await updateDocumentShare(c.env.DB, shareId, serverId, {
+      role: body.role === 'editor' ? 'editor' : body.role === 'viewer' ? 'viewer' : undefined,
+      allowDownload: typeof body.allowDownload === 'boolean' ? body.allowDownload : undefined,
+      participantLabel:
+        body.participantLabel === null || typeof body.participantLabel === 'string'
+          ? (body.participantLabel as string | null)
+          : undefined,
+      label:
+        body.label === null || typeof body.label === 'string'
+          ? (body.label as string | null)
+          : undefined,
+      deviceLockEnabled: typeof body.deviceLockEnabled === 'boolean' ? body.deviceLockEnabled : undefined,
+      resetDeviceLock: Boolean(body.resetDeviceLock),
+      accessCode:
+        body.accessCode === null || typeof body.accessCode === 'string'
+          ? (body.accessCode as string | null)
+          : undefined,
+      ...(Object.prototype.hasOwnProperty.call(body, 'expiresAt')
+        ? {
+            expiresAt:
+              typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt)
+                ? body.expiresAt
+                : null,
+          }
+        : {}),
+      actorUserId: userId,
+    });
+  } catch (err) {
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) return c.json({ error: guardErr.code }, guardErr.status);
+    if (err instanceof DocumentSharePolicyDeniedError) {
+      return respondDocumentSharePolicyDenied(c, err.shareMode, {
+        status: err.status,
+        error: err.code,
+        reason: err.reason,
+        hideTarget: err.hideTarget,
+      });
+    }
+    throw err;
+  }
 
   if (!updated) {
     return c.json({ error: 'share_not_found' }, 404);
@@ -406,15 +463,17 @@ documentSharingRoutes.post('/doc-shares/external/:token/verify', async (c): Prom
     // Allow empty body when no access code is needed
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.identityChanged || authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
   const existingDeviceToken =
     (typeof body.deviceToken === 'string' && body.deviceToken.trim()) ||
     extractDeviceToken(c);
 
-  const resolvedHost = (c.get('resolvedHost' as never) as string | null) ?? 'localhost';
   const isSecure = c.env.NODE_ENV === 'production';
-  const rpId = c.env.WEBAUTHN_RP_ID ?? resolvedHost.split(':')[0];
-  const origin = `${isSecure ? 'https' : 'http'}://${resolvedHost}`;
+  const { rpId, origin } = resolveWebAuthnRpInfo(c);
 
   const result = await verifyAndBindExternalShareDevice(c.env.DB, {
     rawToken,
@@ -475,7 +534,11 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
     return c.json({ error: 'share_expired' }, 410);
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.identityChanged || authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
   if (share.shareMode === 'magic_invite') {
     if (!share.redeemedByUserId) {
       return c.json({ error: 'magic_invite_requires_redemption' }, 403);
@@ -489,18 +552,22 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
   const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
   let deviceToken = clientCred.rejected ? rawSuppliedDeviceToken : (clientCred.deviceToken || null);
 
-  // If access code is configured on an external_link, require either verified deviceToken or matching accessCode param/header
+  // If access code is configured on an external_link, bind inline PIN proof to (share.id, share.accessCodeHash);
+  // persist verified PIN state strictly AFTER full document access + plugin redeem authorization succeed.
+  let verifiedPin: { shareId: string; accessCodeHash: string } | null = null;
+  let pinTokenToRecord: string | null = null;
   if (share.shareMode !== 'magic_invite' && share.accessCodeHash) {
     const suppliedCode = c.req.query('accessCode')?.trim() || c.req.header('x-doc-access-code')?.trim() || '';
     const codeMatches = Boolean(suppliedCode && sha256Hex(suppliedCode) === share.accessCodeHash);
     if (codeMatches) {
+      verifiedPin = { shareId: share.id, accessCodeHash: share.accessCodeHash };
       if (clientCred.migratedLegacyUserCookie && auth?.userId) {
-        recordVerifiedExternalSharePin(share.id, share.accessCodeHash, `user:${auth.userId}`);
+        pinTokenToRecord = `user:${auth.userId}`;
       } else {
         if (!deviceToken) {
           deviceToken = `dpin_inline.${sha256Hex(`doc-pin-proof:v1:${share.id}:${share.accessCodeHash}:inline`)}`;
         }
-        recordVerifiedExternalSharePin(share.id, share.accessCodeHash, deviceToken);
+        pinTokenToRecord = deviceToken;
       }
     }
   }
@@ -516,11 +583,18 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
     userId: auth?.userId ?? null,
     externalShareToken: rawToken,
     deviceToken,
+    verifiedPin,
     filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
   });
 
   if (!access.allowed || !access.role) {
     return c.json({ error: 'forbidden', reason: access.reason ?? 'access_denied' }, 403);
+  }
+
+  if (verifiedPin && pinTokenToRecord && access.shareId === verifiedPin.shareId) {
+    recordVerifiedExternalSharePin(verifiedPin.shareId, verifiedPin.accessCodeHash, pinTokenToRecord);
   }
 
   if (clientCred.migratedLegacyUserCookie && auth?.userId) {
@@ -589,6 +663,8 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
         externalShareToken: rawToken,
         deviceToken,
         filePath: entryPath,
+        userSva: auth?.sva ?? null,
+        userIssuedAt: auth?.issuedAt ?? null,
       });
       if (!entryAccess.allowed) continue;
       annotatedEntries.push({
@@ -905,7 +981,11 @@ documentSharingRoutes.post('/doc-shares/magic-invite/:token/redeem', async (c): 
 
   const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
   const accessCode = typeof body.accessCode === 'string' ? body.accessCode : null;
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.identityChanged || authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
 
   const result = await redeemMagicInviteShare(c.env.DB, {
     rawToken,
@@ -951,7 +1031,11 @@ documentSharingRoutes.get('/server/:id/doc-shares/browse', async (c): Promise<Re
     return c.json({ error: 'invalid_path' }, 400);
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.identityChanged || authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
   const shareToken = extractShareToken(c);
   const deviceToken = extractDeviceToken(c);
 
@@ -961,6 +1045,8 @@ documentSharingRoutes.get('/server/:id/doc-shares/browse', async (c): Promise<Re
     externalShareToken: shareToken,
     deviceToken,
     filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
   });
 
   if (!access.allowed || !access.role) {
@@ -1009,6 +1095,8 @@ documentSharingRoutes.get('/server/:id/doc-shares/browse', async (c): Promise<Re
         externalShareToken: shareToken,
         deviceToken,
         filePath: entryPath,
+        userSva: auth?.sva ?? null,
+        userIssuedAt: auth?.issuedAt ?? null,
       });
       if (!entryAccess.allowed) continue;
       entries.push({
@@ -1064,7 +1152,11 @@ documentSharingRoutes.post('/server/:id/doc-shares/create-item', async (c): Prom
     return c.json({ error: 'invalid_path' }, 400);
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.identityChanged || authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
   const shareToken =
     (typeof body.shareToken === 'string' && body.shareToken.trim()) ||
     extractShareToken(c);
@@ -1079,6 +1171,8 @@ documentSharingRoutes.post('/server/:id/doc-shares/create-item', async (c): Prom
     externalShareToken: shareToken,
     deviceToken,
     filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
   });
 
   if (!access.allowed) {

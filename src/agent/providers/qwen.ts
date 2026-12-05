@@ -39,6 +39,7 @@ import { DEFAULT_TRANSPORT_EFFORT, QWEN_EFFORT_LEVELS, type TransportEffortLevel
 import logger from '../../util/logger.js';
 import { inferContextWindow } from '../../util/model-context.js';
 import { composeProviderSystemText, getProviderSystemTextParts, composeProviderSystemTextSpanned } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { normalizeTransportCwd, resolveExecutableForSpawn } from '../transport-paths.js';
 import {
   SESSION_CONTROL_METADATA_COMMAND_FIELD,
@@ -932,7 +933,6 @@ export class QwenProvider implements TransportProvider {
     const payload = normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt);
     state.runtimeActivityGeneration = payload.activityGeneration;
     const isCompactControl = isSessionCompactCommandText(payload.userMessage);
-    const providerPayload = isCompactControl ? toQwenCompactPayload(payload) : payload;
     const compactCompletionMetadata = isCompactControl
       ? {
           [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact',
@@ -941,6 +941,10 @@ export class QwenProvider implements TransportProvider {
         }
       : undefined;
 
+    const settingsPath = await this.ensureSettingsPath(state);
+    // Re-materialize right after async settings preparation and before building CLI spawn args.
+    const effectiveBasePayload = rematerializeOutboundPayload(payload);
+    const providerPayload = isCompactControl ? toQwenCompactPayload(effectiveBasePayload) : effectiveBasePayload;
     const args = [
       '-p', providerPayload.assembledMessage,
       '--output-format', 'stream-json',
@@ -984,7 +988,6 @@ export class QwenProvider implements TransportProvider {
       args.push('--session-id', state.qwenConversationId);
     }
 
-    const settingsPath = await this.ensureSettingsPath(state);
     // Decided after the last await and immediately before the spawn, so the
     // turn process carries exactly the fence recorded for it.
     const nativeAgentsFenced = this.nativeAgentFence.required(sessionId, state.imcodesSessionName);

@@ -5,8 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   installMacosAideskAppFromArchive,
   MACOS_AIDESK_APP_NAME,
+  MACOS_COMPUTER_USE_LEGACY_EXECUTABLE,
   macosComputerUseAppBundleForExecutable,
+  parseDarwinMajorVersion,
   prepareMacosComputerUseRuntime,
+  resolveMacosAideskHelperExecutable,
+  selectMacosOpenComputerUseExecutable,
   validateMacosComputerUseArchiveEntries,
   verifyMacosComputerUseExecutable,
   type MacosComputerUseRuntime,
@@ -31,13 +35,22 @@ async function writeExtractedApp(destinationRoot: string, executableBytes: strin
   await writeFile(join(app, 'Contents', 'MacOS', 'OpenComputerUse'), executableBytes, { mode: 0o755 });
 }
 
-async function writeExtractedAiDesk(destinationRoot: string, executableBytes: string): Promise<void> {
+async function writeExtractedAiDesk(
+  destinationRoot: string,
+  executableBytes: string,
+  options: { includeLegacyHelper?: boolean } = {},
+): Promise<void> {
   const app = join(destinationRoot, MACOS_AIDESK_APP_NAME);
   await mkdir(join(app, 'Contents', 'MacOS'), { recursive: true });
+  await mkdir(join(app, 'Contents', 'Helpers'), { recursive: true });
   await mkdir(join(app, 'Contents', '_CodeSignature'), { recursive: true });
   await writeFile(join(app, 'Contents', 'Info.plist'), '<plist>aidesk-signed</plist>');
   await writeFile(join(app, 'Contents', '_CodeSignature', 'CodeResources'), 'imcodes-developer-id-seal');
   await writeFile(join(app, 'Contents', 'MacOS', 'aidesk-agent'), executableBytes, { mode: 0o755 });
+  await writeFile(join(app, 'Contents', 'Helpers', 'OpenComputerUse'), 'official-ocu', { mode: 0o755 });
+  if (options.includeLegacyHelper) {
+    await writeFile(join(app, 'Contents', 'Helpers', MACOS_COMPUTER_USE_LEGACY_EXECUTABLE), 'legacy-ocu', { mode: 0o755 });
+  }
 }
 
 afterEach(async () => {
@@ -341,5 +354,119 @@ describe('macOS Computer Use runtime boundary', () => {
       verifyCodeSignature: async () => {},
       verifyAppBundle: async () => {},
     })).rejects.toThrow('computer_use_runtime_root_not_directory');
+  });
+
+  it('routes Darwin 21-22 (macOS 12-13) to OpenComputerUseLegacy and keeps Darwin >= 23 (macOS 14+) on official OpenComputerUse', async () => {
+    expect(parseDarwinMajorVersion('21.6.0')).toBe(21);
+    expect(parseDarwinMajorVersion('22.6.0')).toBe(22);
+    expect(parseDarwinMajorVersion('23.0.0')).toBe(23);
+    expect(parseDarwinMajorVersion('6.8.0-generic')).toBe(6);
+    expect(parseDarwinMajorVersion('')).toBeNull();
+
+    expect(selectMacosOpenComputerUseExecutable('21.6.0')).toBe('OpenComputerUseLegacy');
+    expect(selectMacosOpenComputerUseExecutable('22.6.0')).toBe('OpenComputerUseLegacy');
+    expect(selectMacosOpenComputerUseExecutable('23.0.0')).toBe('OpenComputerUse');
+    expect(selectMacosOpenComputerUseExecutable('24.5.0')).toBe('OpenComputerUse');
+    expect(selectMacosOpenComputerUseExecutable('25.2.0')).toBe('OpenComputerUse');
+
+    const dir = await tempDir();
+    await writeExtractedAiDesk(dir, 'aidesk-v1', { includeLegacyHelper: true });
+    const app = join(dir, MACOS_AIDESK_APP_NAME);
+    const dispatcher = join(app, 'Contents', 'MacOS', 'aidesk-agent');
+    const officialHelper = join(app, 'Contents', 'Helpers', 'OpenComputerUse');
+    const legacyHelper = join(app, 'Contents', 'Helpers', 'OpenComputerUseLegacy');
+    expect(resolveMacosAideskHelperExecutable(app, '21.6.0')).toBe(legacyHelper);
+    expect(resolveMacosAideskHelperExecutable(app, '23.0.0')).toBe(officialHelper);
+
+    // Direct Contents/Helpers/* overrides must be rejected so single-app TCC & native Darwin routing are never bypassed
+    expect(macosComputerUseAppBundleForExecutable(officialHelper)).toBeNull();
+    expect(macosComputerUseAppBundleForExecutable(legacyHelper)).toBeNull();
+    expect(macosComputerUseAppBundleForExecutable(dispatcher)).toBe(app);
+
+    const verify = vi.fn(async () => {});
+    await expect(verifyMacosComputerUseExecutable(dispatcher, verify, '21.6.0')).resolves.toBeUndefined();
+    await expect(verifyMacosComputerUseExecutable(dispatcher, verify, '23.0.0')).resolves.toBeUndefined();
+    await expect(verifyMacosComputerUseExecutable(officialHelper, verify, '23.0.0'))
+      .rejects.toThrow('signed_macos_open_computer_use_helper_authenticity_failed');
+    await expect(verifyMacosComputerUseExecutable(legacyHelper, verify, '21.6.0'))
+      .rejects.toThrow('signed_macos_open_computer_use_helper_authenticity_failed');
+    expect(verify).toHaveBeenCalledWith(app);
+
+    // Standalone Open Computer Use.app succeeds on Darwin >= 23 and fails on Darwin 21-22
+    const standaloneDir = await tempDir();
+    await writeExtractedApp(standaloneDir, 'ocu-standalone');
+    const standaloneExe = join(standaloneDir, 'Open Computer Use.app', 'Contents', 'MacOS', 'OpenComputerUse');
+    await expect(verifyMacosComputerUseExecutable(standaloneExe, async () => {}, '23.0.0')).resolves.toBeUndefined();
+    await expect(verifyMacosComputerUseExecutable(standaloneExe, async () => {}, '21.6.0'))
+      .rejects.toThrow('macos_legacy_open_computer_use_helper_unavailable');
+
+    // Reject bundles missing OpenComputerUseLegacy on macOS 12-13, while allowing them on macOS 14+
+    const incompleteDir = await tempDir();
+    await writeExtractedAiDesk(incompleteDir, 'aidesk-v1', { includeLegacyHelper: false });
+    const incompleteExe = join(incompleteDir, MACOS_AIDESK_APP_NAME, 'Contents', 'MacOS', 'aidesk-agent');
+    await expect(verifyMacosComputerUseExecutable(incompleteExe, async () => {}, '21.6.0'))
+      .rejects.toThrow('macos_legacy_open_computer_use_helper_unavailable');
+    await expect(verifyMacosComputerUseExecutable(incompleteExe, async () => {}, '23.0.0'))
+      .resolves.toBeUndefined();
+
+    // prepareMacosComputerUseRuntime fails clearly on Darwin < 23 when OpenComputerUseLegacy is missing, and succeeds when present
+    const runtimeRoot = join(dir, 'rt');
+    const sourceNode = join(dir, 'node');
+    const sourceArchive = join(dir, 'ocu.zip');
+    await writeFile(sourceNode, 'node-v1', { mode: 0o755 });
+    await writeFile(sourceArchive, 'archive-v1');
+    await expect(prepareMacosComputerUseRuntime(sourceNode, sourceArchive, {
+      runtimeRoot,
+      darwinRelease: '21.6.0',
+      extractAppArchive: async (_archive, destination) => writeExtractedAiDesk(destination, 'aidesk-no-legacy', { includeLegacyHelper: false }),
+      verifyCodeSignature: async () => {},
+      verifyAppBundle: async () => {},
+    })).rejects.toThrow('macos_legacy_open_computer_use_helper_unavailable');
+
+    const okRuntime = await prepareMacosComputerUseRuntime(sourceNode, sourceArchive, {
+      runtimeRoot: join(dir, 'rt-ok'),
+      darwinRelease: '21.6.0',
+      extractAppArchive: async (_archive, destination) => writeExtractedAiDesk(destination, 'aidesk-with-legacy', { includeLegacyHelper: true }),
+      verifyCodeSignature: async () => {},
+      verifyAppBundle: async () => {},
+    });
+    expect(okRuntime.openComputerUseExecutable).toBe(
+      join(dir, 'rt-ok', MACOS_AIDESK_APP_NAME, 'Contents', 'MacOS', 'aidesk-agent'),
+    );
+  });
+
+  it('keeps generic installMacosAideskAppFromArchive working on Darwin 21 without OpenComputerUseLegacy while rejecting OCU prep on the same sidecar', async () => {
+    const dir = await tempDir();
+    const installRoot = join(dir, 'shared-aidesk');
+    const sourceNode = join(dir, 'node');
+    const legacyFreeArchive = join(dir, 'aidesk-legacy-free.zip');
+    await writeFile(sourceNode, 'node-v1', { mode: 0o755 });
+    await writeFile(legacyFreeArchive, 'aidesk-archive-without-legacy', { mode: 0o644 });
+
+    const extractAppArchive = vi.fn(async (_archive: string, destination: string) => {
+      await writeExtractedAiDesk(destination, 'aidesk-rd-only', { includeLegacyHelper: false });
+    });
+    const verifyAppBundle = vi.fn(async () => {});
+
+    // Remote Desktop sidecar install & digest reuse succeed even on Darwin 21 when OpenComputerUseLegacy is absent
+    const installed = await installMacosAideskAppFromArchive(legacyFreeArchive, installRoot, {
+      extractAppArchive,
+      verifyAppBundle,
+    });
+    expect(installed).toBe(join(installRoot, MACOS_AIDESK_APP_NAME));
+    await expect(installMacosAideskAppFromArchive(legacyFreeArchive, installRoot, {
+      extractAppArchive,
+      verifyAppBundle,
+    })).resolves.toBe(installed);
+    expect(extractAppArchive).toHaveBeenCalledTimes(1);
+
+    // Computer Use preparation on Darwin 21 using that same legacy-free archive / cached install must still fail closed
+    await expect(prepareMacosComputerUseRuntime(sourceNode, legacyFreeArchive, {
+      runtimeRoot: installRoot,
+      darwinRelease: '21.6.0',
+      extractAppArchive,
+      verifyCodeSignature: async () => {},
+      verifyAppBundle,
+    })).rejects.toThrow('macos_legacy_open_computer_use_helper_unavailable');
   });
 });

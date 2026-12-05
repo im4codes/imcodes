@@ -13,16 +13,26 @@ const subjects: Array<[string, MachineAccessSubject, boolean, boolean]> = [
 describe.each(subjects)('%s real access', (_name, subject, mayView, mayExecute) => {
   it.each(Object.values(MACHINE_ACTION))('participant vs owner turn for %s', (action) => {
     const expected = action === MACHINE_ACTION.LIST || action === MACHINE_ACTION.VIEW
-        ? mayView
-        : action === MACHINE_ACTION.FILE_LIST && subject.accessSource === S.GROUP && subject.accessRole === 'participant'
-          ? true
-          : mayExecute;
-    expect(evaluateMachineAction(subject, action).allowed).toBe(expected);
-    // With provenance absent, grant rules are identical except the exact exec_remote action.
+      ? mayView
+      : mayExecute;
+    const participantTurnDecision = evaluateMachineAction(subject, action);
+    expect(participantTurnDecision.allowed).toBe(expected);
+    if (!expected && subject.accessRole === 'viewer') {
+      expect(participantTurnDecision).toEqual({ allowed: false, reason: D.NO_ACCESS });
+    }
+    const nonParticipantTurnExpected =
+      subject.accessRole === 'participant'
+      && action !== MACHINE_ACTION.LIST
+      && action !== MACHINE_ACTION.VIEW
+        ? true
+        : expected;
     const ownerTurn = evaluateMachineAction({ ...subject, participantTurn: false }, action);
-    expect(ownerTurn.allowed).toBe(expected);
+    expect(ownerTurn.allowed).toBe(nonParticipantTurnExpected);
     const switchedOff = evaluateMachineAction({ ...subject, execEnabled: false }, action);
     expect(switchedOff.allowed).toBe(action === MACHINE_ACTION.LIST && mayView);
+    if (action !== MACHINE_ACTION.LIST && mayView) {
+      expect(switchedOff).toEqual({ allowed: false, reason: D.EXEC_DISABLED });
+    }
   });
 });
 it('computer shell is not exec_remote, unknown verbs retain execute-class grant checks', () => {

@@ -10,7 +10,11 @@ import {
 import { createHash } from 'node:crypto';
 import { sendCommandText } from '../../shared/send-command-mode.js';
 import { readSenderOwnerMachineAuthority, readSenderParticipantTurn } from './sender-participant-turn.js';
-import { bindProcessSharedMachineActivity } from './shared-machine-authority-context.js';
+import {
+  allocateTurnAuthorityIssueSeq,
+  bindProcessSharedMachineActivity,
+  captureTurnAuthorityFence,
+} from './shared-machine-authority-context.js';
 import { SHARED_MACHINE_ACTIVITY_KIND } from '../../shared/shared-machine-authority.js';
 import { createSendDispatchId, createSendMessageId, type SendDispatchId, type SendMessageId } from '../../shared/send-message-id.js';
 import { attachDaemonUserNotice, DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
@@ -42,6 +46,7 @@ import {
 import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import { EXECUTION_CLONE_KIND } from '../../shared/execution-clone.js';
 import { isValidImcodesSessionName, resolveEffectiveProjectName, resolveRuntimeScope } from '../../shared/session-scope.js';
+import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import { getSession as getStoredSession, type SessionRecord } from '../store/session-store.js';
 import { drainTransportResendQueueForDispatch, ensureTransportRuntimeForPendingResend, getTransportRuntime } from '../agent/session-manager.js';
@@ -240,6 +245,31 @@ export function buildServerMemberSharedActorOption(
   };
 }
 
+/**
+ * External CLI (`imcodes send` without a managed session identity) must stay usable for
+ * local collaboration and restricted cron creation while running the receiving turn under
+ * least-privilege participant restriction with zero machine/owner authority.
+ */
+export function buildExternalCliSharedActorOption(
+  from: string,
+  target: SessionRecord,
+  actionId: string,
+  now: number,
+): SessionDispatchActorOption {
+  const actorDisplay = from.trim() || IMCODES_EXTERNAL_CLI_SENDER;
+  return {
+    sharedActor: buildServerMemberActorEnvelope(
+      { userId: IMCODES_EXTERNAL_CLI_SENDER, sessionName: actorDisplay },
+      undefined,
+      target,
+      actionId,
+      now,
+      IMCODES_EXTERNAL_CLI_SENDER,
+      'participant',
+    ),
+  };
+}
+
 function buildServerMemberActorEnvelope(
   caller: SessionDispatchRuntimeCaller,
   callerRecord: SessionRecord | undefined,
@@ -316,6 +346,17 @@ export async function dispatchSessionMessage(
   message: string,
   options: SessionDispatchMessageOptions,
 ): Promise<SessionDispatchMessageResult> {
+  const authorityIssueSeq = (options.sharedMachineAuthority || options.ownerMachineAuthority)
+    ? allocateTurnAuthorityIssueSeq()
+    : undefined;
+  const authorityFence = captureTurnAuthorityFence();
+  const liveAuthorityFields = () => authorityFence.isCurrent()
+    ? {
+        ...(options.sharedMachineAuthority ? { sharedMachineAuthority: options.sharedMachineAuthority } : {}),
+        ...(options.ownerMachineAuthority ? { ownerMachineAuthority: options.ownerMachineAuthority } : {}),
+        ...(authorityIssueSeq !== undefined ? { authorityIssueSeq } : {}),
+      }
+    : {};
   // Urgent control: /stop stops the target immediately and never rides any send queue.
   if (isSessionControlCommandText(message.trim(), 'stop')) {
     const { stopSessionNow } = await import('./command-handler.js');
@@ -376,8 +417,7 @@ export async function dispatchSessionMessage(
         clientMessageId: options.messageId,
         ...(options.command ? { commandMode: true as const } : {}),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
-        ...(options.sharedMachineAuthority ? { sharedMachineAuthority: options.sharedMachineAuthority } : {}),
-        ...(options.ownerMachineAuthority ? { ownerMachineAuthority: options.ownerMachineAuthority } : {}),
+        ...liveAuthorityFields(),
         ...(options.messageOrigin ? { messageOrigin: options.messageOrigin } : {}),
         ...(options.queueSupervisionReference ? { supervisionReference: options.queueSupervisionReference } : {}),
         ...(options.suppressTimeline ? { timelineCommitted: true } : {}),
@@ -405,7 +445,9 @@ export async function dispatchSessionMessage(
       return 'queued';
     }
     if (!runtime?.providerSessionId) {
-      if (options.emergency) {
+      const hasPendingQuestion = typeof (runtime as { hasPendingAskQuestion?: () => boolean } | undefined)?.hasPendingAskQuestion === 'function'
+        && Boolean((runtime as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion());
+      if (options.emergency && !hasPendingQuestion) {
         clearResend(target.name, 'user_stopped');
       }
       const queued = enqueueResend(target.name, {
@@ -416,8 +458,7 @@ export async function dispatchSessionMessage(
         clientMessageId: options.messageId,
         ...(options.command ? { commandMode: true as const } : {}),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
-        ...(options.sharedMachineAuthority ? { sharedMachineAuthority: options.sharedMachineAuthority } : {}),
-        ...(options.ownerMachineAuthority ? { ownerMachineAuthority: options.ownerMachineAuthority } : {}),
+        ...liveAuthorityFields(),
         ...(options.messageOrigin ? { messageOrigin: options.messageOrigin } : {}),
         ...(options.queueSupervisionReference ? { supervisionReference: options.queueSupervisionReference } : {}),
         ...(options.suppressTimeline ? { timelineCommitted: true } : {}),
@@ -438,13 +479,15 @@ export async function dispatchSessionMessage(
       return 'queued';
     }
     if (deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND) {
+      const hasPendingQuestion = (): boolean => typeof (runtime as { hasPendingAskQuestion?: () => boolean }).hasPendingAskQuestion === 'function'
+        && (runtime as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion();
+      const hadPendingQuestionBeforeAppend = hasPendingQuestion();
       const appendExternal = runtime.appendExternalMessageToActiveTurn;
       const privateMetadata = {
         timelineCommitted: options.suppressTimeline === true,
         ...originMetadata(options),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
-        ...(options.sharedMachineAuthority ? { sharedMachineAuthority: options.sharedMachineAuthority } : {}),
-        ...(options.ownerMachineAuthority ? { ownerMachineAuthority: options.ownerMachineAuthority } : {}),
+        ...liveAuthorityFields(),
       };
       const commandPrivateMetadata = Object.keys(privateMetadata).length > 0 ? privateMetadata : undefined;
       const result = typeof appendExternal === 'function'
@@ -460,7 +503,10 @@ export async function dispatchSessionMessage(
       if (result !== 'sent' && result !== 'appended' && result !== 'queued') {
         // Unsupported providers and active-turn races retain the old durable
         // delivery guarantee. Prefer append, but never drop a peer message.
-        const shouldStop = options.emergency || deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
+        // Never cancel or preempt a session currently awaiting a human ask_question.
+        const blockedByPendingQuestion = hadPendingQuestionBeforeAppend || hasPendingQuestion();
+        const shouldStop = !blockedByPendingQuestion
+          && (options.emergency || deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND);
         if (shouldStop) {
           if (typeof (runtime as { clearPendingMessages?: (reason: string) => unknown }).clearPendingMessages === 'function') {
             (runtime as { clearPendingMessages: (reason: string) => unknown }).clearPendingMessages('user_stopped');
@@ -473,8 +519,7 @@ export async function dispatchSessionMessage(
           deliveryMode,
           ...(shouldStop ? { queuePlacement: 'front' as const, emergency: true as const } : {}),
           ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
-          ...(options.sharedMachineAuthority ? { sharedMachineAuthority: options.sharedMachineAuthority } : {}),
-          ...(options.ownerMachineAuthority ? { ownerMachineAuthority: options.ownerMachineAuthority } : {}),
+          ...liveAuthorityFields(),
           ...(options.suppressTimeline ? { timelineCommitted: true } : {}),
           ...(options.queueSupervisionReference
             ? { supervisionReference: options.queueSupervisionReference }
@@ -517,16 +562,14 @@ export async function dispatchSessionMessage(
     const result = options.suppressTimeline
       ? runtime.send(message, options.messageId, undefined, undefined, {
           ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
-        ...(options.sharedMachineAuthority ? { sharedMachineAuthority: options.sharedMachineAuthority } : {}),
-        ...(options.ownerMachineAuthority ? { ownerMachineAuthority: options.ownerMachineAuthority } : {}),
+        ...liveAuthorityFields(),
           timelineCommitted: true,
           ...originMetadata(options),
         })
       : options.sharedActor || options.ownerMachineAuthority
       ? runtime.send(message, options.messageId, undefined, undefined, {
           ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
-          ...(options.sharedMachineAuthority ? { sharedMachineAuthority: options.sharedMachineAuthority } : {}),
-          ...(options.ownerMachineAuthority ? { ownerMachineAuthority: options.ownerMachineAuthority } : {}),
+          ...liveAuthorityFields(),
           ...originMetadata(options),
         })
       : options.messageOrigin || options.command
@@ -564,20 +607,28 @@ export async function dispatchSessionMessage(
   }
   // A participant-stamped message makes this process session's next turn a participant turn;
   // an authenticated owner-turn message carries ownerMachineAuthority when no participant is involved.
+  const fenceValid = authorityFence.isCurrent();
   const processAuthorityBinding = target.sessionInstanceId && target.runtimeEpoch
     ? options.sharedActor?.effectiveActorRole === 'participant'
       ? bindProcessSharedMachineActivity(
           target.name,
           { sessionInstanceId: target.sessionInstanceId, runtimeEpoch: target.runtimeEpoch },
-          { kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT, actorUserId: options.sharedActor.actorUserId, authority: options.sharedMachineAuthority },
-          { sessionRunning: target.state === 'running' },
+          {
+            kind: SHARED_MACHINE_ACTIVITY_KIND.PARTICIPANT,
+            actorUserId: options.sharedActor.actorUserId,
+            ...(fenceValid && options.sharedMachineAuthority ? { authority: options.sharedMachineAuthority } : {}),
+          },
+          {
+            sessionRunning: target.state === 'running',
+            ...(fenceValid && authorityIssueSeq !== undefined ? { issueSeq: authorityIssueSeq } : {}),
+          },
         )
-      : options.ownerMachineAuthority
+      : fenceValid && options.ownerMachineAuthority
         ? bindProcessSharedMachineActivity(
             target.name,
             { sessionInstanceId: target.sessionInstanceId, runtimeEpoch: target.runtimeEpoch },
             { kind: SHARED_MACHINE_ACTIVITY_KIND.OWNER, authority: options.ownerMachineAuthority },
-            { sessionRunning: target.state === 'running' },
+            { sessionRunning: target.state === 'running', ...(authorityIssueSeq !== undefined ? { issueSeq: authorityIssueSeq } : {}) },
           )
         : null
     : null;

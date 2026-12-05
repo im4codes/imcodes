@@ -18,6 +18,12 @@ import {
   LocalCloudDocStorage,
   type CloudDocStorage,
 } from '../src/storage/cloud-doc-storage.js';
+import { buildCloudDocBytesFromContent } from '../src/services/cloud-doc-content.js';
+import {
+  __setLoadedEnterpriseServerPluginForTests,
+  EnterpriseSchemaGuardError,
+} from '../src/enterprise-host.js';
+import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
 import {
   listRecentDocumentsRaw,
   type CloudDocFolderRow,
@@ -33,6 +39,16 @@ import {
 
 const JWT_KEY = 'cloud-docs-test-signing-key-32chars-minimum!';
 const OO_SECRET = 'cloud-docs-onlyoffice-jwt-secret-32chars!';
+
+export interface InMemoryTransactionTrace {
+  id: string;
+  tx: Database;
+  queries: Array<{ sql: string; params?: unknown[] }>;
+  executes: Array<{ sql: string; params?: unknown[] }>;
+  committed: boolean;
+  rolledBack: boolean;
+  error?: unknown;
+}
 
 function createInMemoryCloudDocsDb() {
   const users = new Map<string, { id: string; username: string; display_name: string; status: string; sessions_valid_after: number; is_admin: boolean }>([
@@ -70,6 +86,26 @@ function createInMemoryCloudDocsDb() {
   const docs = new Map<string, CloudDocRow>();
   const recents = new Map<string, RecentDocumentRow>();
   const shares = new Map<string, CloudDocShareRow>();
+  const editorSessions = new Map<string, {
+    doc_id: string;
+    session_key: string;
+    session_id: string;
+    engine: string;
+    status: string;
+    room_id?: string | null;
+    policy_v: number;
+    expires_at: number;
+    last_seen_at: number;
+  }>();
+  const wopiLocks = new Map<string, {
+    file_id: string;
+    doc_id: string | null;
+    lock_id: string;
+    lock_instance_id?: string | null;
+    base_version: number | null;
+    expires_at: number;
+    updated_at: number;
+  }>();
   const documentShares: Array<{
     id: string;
     server_id: string;
@@ -88,6 +124,7 @@ function createInMemoryCloudDocsDb() {
 
   let failNextDocInsertMode: 'none' | 'pre_commit' | 'ambiguous' = 'none';
   let failNextDocCommitMode: 'none' | 'pre_commit' | 'ambiguous' = 'none';
+  let appliedEeMigration = 0;
 
   const db: Database = {
     query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
@@ -122,6 +159,59 @@ function createInMemoryCloudDocsDb() {
         const teamId = params[0] as string;
         return [...shares.values()]
           .filter((r) => r.revoked_at === null && r.share_mode === 'team' && r.target_team_id === teamId) as unknown as T[];
+      }
+
+      if (s.includes("FROM cloud_doc_shares WHERE revoked_at IS NULL AND share_mode = 'team' AND target_team_id = ANY($1::text[])")) {
+        const teamIds = new Set((params[0] as string[]) ?? []);
+        return [...shares.values()]
+          .filter((r) => r.revoked_at === null && r.share_mode === 'team' && r.target_team_id && teamIds.has(r.target_team_id)) as unknown as T[];
+      }
+
+      if (s === 'SELECT DISTINCT user_id FROM cloud_doc_folders WHERE id = ANY($1::text[])') {
+        const ids = new Set((params[0] as string[]) ?? []);
+        const ownerIds = [...new Set([...folders.values()].filter((f) => ids.has(f.id)).map((f) => f.user_id))];
+        return ownerIds.map((user_id) => ({ user_id })) as unknown as T[];
+      }
+
+      if (s === 'SELECT DISTINCT user_id FROM cloud_docs WHERE id = ANY($1::text[])') {
+        const ids = new Set((params[0] as string[]) ?? []);
+        const ownerIds = [...new Set([...docs.values()].filter((d) => ids.has(d.id)).map((d) => d.user_id))];
+        return ownerIds.map((user_id) => ({ user_id })) as unknown as T[];
+      }
+
+      if (s.includes('FROM users WHERE id = ANY($1::text[])')) {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return [...users.values()].filter((u) => ids.has(u.id)) as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_doc_folders WHERE user_id = ANY($1::text[])')) {
+        const userIds = new Set((params[0] as string[]) ?? []);
+        return [...folders.values()]
+          .filter((f) => userIds.has(f.user_id))
+          .sort((a, b) => a.name.localeCompare(b.name)) as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_docs WHERE user_id = ANY($1::text[])')) {
+        const userIds = new Set((params[0] as string[]) ?? []);
+        return [...docs.values()]
+          .filter((d) => userIds.has(d.user_id))
+          .sort((a, b) => Number(b.updated_at) - Number(a.updated_at)) as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_doc_folders WHERE user_id = $1 AND parent_id = ANY($2::text[])')) {
+        const [userId, parentIds] = params as [string, string[]];
+        const parentSet = new Set(parentIds ?? []);
+        return [...folders.values()]
+          .filter((f) => f.user_id === userId && f.parent_id !== null && parentSet.has(f.parent_id))
+          .sort((a, b) => a.id.localeCompare(b.id)) as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[])')) {
+        const [userId, folderIds] = params as [string, string[]];
+        const folderSet = new Set(folderIds ?? []);
+        return [...docs.values()]
+          .filter((d) => d.user_id === userId && d.folder_id !== null && folderSet.has(d.folder_id))
+          .sort((a, b) => a.id.localeCompare(b.id)) as unknown as T[];
       }
 
       if (s.includes('FROM cloud_doc_folders WHERE user_id = $1')) {
@@ -190,6 +280,27 @@ function createInMemoryCloudDocsDb() {
         return rows as unknown as T[];
       }
 
+      if (s.includes('FROM cloud_doc_wopi_locks WHERE doc_id = $1')) {
+        const [docId, now] = params as [string, number];
+        return [...wopiLocks.values()].filter((r) => r.doc_id === docId && Number(r.expires_at) > now) as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1')) {
+        const [docId, now] = params as [string, number];
+        return [...editorSessions.values()].filter((r) => r.doc_id === docId && r.status !== 'closed' && Number(r.expires_at) > now) as unknown as T[];
+      }
+      if (s.startsWith("UPDATE cloud_doc_editor_sessions SET status = 'closed'")) {
+        const [docId, roomId] = params as [string, string];
+        const out: T[] = [];
+        for (const r of editorSessions.values()) {
+          if (r.doc_id === docId && (r.room_id === roomId || r.session_key === roomId || r.engine === roomId) && r.status !== 'closed') {
+            r.status = 'closed';
+            out.push(r as unknown as T);
+          }
+        }
+        return out;
+      }
+
       if (s.includes('FROM document_shares WHERE server_id = $1')) {
         const [serverId, now, userId] = params as [string, number, string];
         return documentShares.filter((r) =>
@@ -210,6 +321,20 @@ function createInMemoryCloudDocsDb() {
 
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const s = sql.replace(/\s+/g, ' ').trim();
+
+      if (s.includes("to_regclass('_migrations')")) {
+        return { rel: '_migrations' } as unknown as T;
+      }
+
+      if (s.includes('pg_advisory_xact_lock')) {
+        return { pg_advisory_xact_lock: '' } as unknown as T;
+      }
+
+      if (s.includes('from _migrations') || s.includes('FROM _migrations')) {
+        return (appliedEeMigration > 0
+          ? { ee_count: appliedEeMigration, min_ee: 1, max_ee: appliedEeMigration }
+          : { ee_count: 0, min_ee: null, max_ee: 0 }) as unknown as T;
+      }
 
       // User lookup (exact match or resolveUserByIdentifier)
       if (s.includes('WHERE id = $1 OR lower(username) = lower($1)')) {
@@ -352,6 +477,42 @@ function createInMemoryCloudDocsDb() {
         return (d ? { ...d } : null) as unknown as T | null;
       }
 
+      if (s.includes('FROM cloud_doc_wopi_locks WHERE file_id = $1')) {
+        const [fileId] = params as [string];
+        const row = wopiLocks.get(fileId);
+        return (row ? { ...row } : null) as unknown as T | null;
+      }
+
+      if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND session_key = $2 AND session_id = $3')) {
+        const [docId, sessionKey, sessionId] = params as [string, string, string];
+        const row = editorSessions.get(`${docId}:${sessionKey}:${sessionId}`);
+        return (row ? { ...row } : null) as unknown as T | null;
+      }
+
+      if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND session_key = $2') && s.includes('LIMIT 1')) {
+        const [docId, sessionKey] = params as [string, string];
+        const row = [...editorSessions.values()].find(
+          (r) => r.doc_id === docId && r.session_key === sessionKey && r.status !== 'closed' && r.room_id,
+        );
+        return (row ? { ...row } : null) as unknown as T | null;
+      }
+
+      if (s.startsWith('UPDATE cloud_doc_editor_sessions SET status =')) {
+        const [docId, sessionKey, sessionId, now] = params as [string, string, string, number];
+        const key = `${docId}:${sessionKey}:${sessionId}`;
+        const row = editorSessions.get(key);
+        if (row && row.status !== 'closed' && Number(row.expires_at) > now) {
+          row.status = 'room_active';
+          row.last_seen_at = now;
+          return { ...row } as unknown as T;
+        }
+        return null;
+      }
+
+      if (s.includes('FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: false, updated_at: '0' } as unknown as T;
+      }
+
       if (s.startsWith('INSERT INTO cloud_docs')) {
         const mode = failNextDocInsertMode;
         failNextDocInsertMode = 'none';
@@ -360,9 +521,20 @@ function createInMemoryCloudDocsDb() {
           err.code = '23505';
           throw err;
         }
-        const [id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256, storage_key, doc_version, created_at, updated_at, last_opened_at] =
-          params as [string, string, string | null, string, string, string, number, string, string, number, number, number, number | null];
-        const row: CloudDocRow = { id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256, storage_key, doc_version, created_at, updated_at, last_opened_at };
+        const [
+          id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+          storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source,
+          created_at, updated_at, last_opened_at,
+        ] = params as [
+          string, string, string | null, string, string, string, number, string,
+          string, number, 'auto' | 'pin' | 'exclude', string, 'auto' | 'manual',
+          number, number, number | null,
+        ];
+        const row: CloudDocRow = {
+          id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+          storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source,
+          created_at, updated_at, last_opened_at,
+        };
         docs.set(id, row);
         if (mode === 'ambiguous') {
           throw new Error('simulated_post_commit_connection_drop');
@@ -387,26 +559,7 @@ function createInMemoryCloudDocsDb() {
           id,
           userId,
           expectedVersion,
-          nextName,
-          nextExt,
-          nextMimeType,
-          hasFolderId,
-          nextFolderId,
-        ] = params as [
-          string,
-          number,
-          string,
-          number,
-          number,
-          string,
-          string,
-          number,
-          string | null | undefined,
-          string | null | undefined,
-          string | null | undefined,
-          boolean | undefined,
-          string | null | undefined,
-        ];
+        ] = params as [string, number, string, number, number, string, string, number];
         const row = docs.get(id);
         if (!row || row.user_id !== userId || Number(row.doc_version) !== expectedVersion) {
           return null;
@@ -416,26 +569,64 @@ function createInMemoryCloudDocsDb() {
         row.content_sha256 = content_sha256;
         row.doc_version = doc_version;
         row.updated_at = updated_at;
-        if (typeof nextName === 'string') row.name = nextName;
-        if (typeof nextExt === 'string') row.ext = nextExt;
-        if (typeof nextMimeType === 'string') row.mime_type = nextMimeType;
-        if (hasFolderId === true) row.folder_id = nextFolderId ?? null;
+        const setPart = s.slice(s.indexOf('SET ') + 4, s.indexOf(' WHERE '));
+        const nameMatch = /\bname = \$(\d+)/.exec(setPart);
+        if (nameMatch) row.name = params[Number(nameMatch[1]) - 1] as string;
+        const extMatch = /\bext = \$(\d+)/.exec(setPart);
+        if (extMatch) row.ext = params[Number(extMatch[1]) - 1] as string;
+        const mimeMatch = /\bmime_type = \$(\d+)/.exec(setPart);
+        if (mimeMatch) row.mime_type = params[Number(mimeMatch[1]) - 1] as string;
+        const folderMatch = /\bfolder_id = \$(\d+)/.exec(setPart);
+        if (folderMatch) row.folder_id = params[Number(folderMatch[1]) - 1] as string | null;
+        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto'.*? THEN \$(\d+)/.exec(setPart);
+        if (autoSummaryMatch && (row.ai_summary_source ?? 'auto') === 'auto') {
+          row.ai_summary = params[Number(autoSummaryMatch[1]) - 1] as string;
+        }
         if (mode === 'ambiguous') {
           throw new Error('simulated_post_commit_returning_failure');
         }
         return { ...row } as unknown as T;
       }
 
-      if (s.startsWith('UPDATE cloud_docs SET name = $1')) {
-        const [name, ext, mime_type, folder_id, updated_at, id, userId, expectedVersion] =
-          params as [string, string, string, string | null, number, string, string, number];
+      if (s.startsWith('UPDATE cloud_docs SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
+        const verMatch = /\bdoc_version = \$(\d+)/.exec(wherePart);
+        const id = params[Number(idMatch![1]) - 1] as string;
         const row = docs.get(id);
-        if (!row || row.user_id !== userId || Number(row.doc_version) !== expectedVersion) return null;
-        row.name = name;
-        row.ext = ext;
-        row.mime_type = mime_type;
-        row.folder_id = folder_id;
-        row.updated_at = updated_at;
+        if (!row) return null;
+        if (userMatch && row.user_id !== (params[Number(userMatch[1]) - 1] as string)) return null;
+        if (verMatch && Number(row.doc_version) !== (params[Number(verMatch[1]) - 1] as number)) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          const col = m[1]!;
+          const val = params[Number(m[2]) - 1];
+          (row as unknown as Record<string, unknown>)[col] = val;
+        }
+        if (setPart.includes('write_lease_token = NULL')) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
+        }
+        return { ...row } as unknown as T;
+      }
+
+      if (s.startsWith('UPDATE cloud_doc_folders SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
+        const id = params[Number(idMatch![1]) - 1] as string;
+        const userId = params[Number(userMatch![1]) - 1] as string;
+        const row = folders.get(id);
+        if (!row || row.user_id !== userId) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          const col = m[1]!;
+          const val = params[Number(m[2]) - 1];
+          (row as unknown as Record<string, unknown>)[col] = val;
+        }
         return { ...row } as unknown as T;
       }
 
@@ -453,6 +644,15 @@ function createInMemoryCloudDocsDb() {
       if (s.startsWith('INSERT INTO cloud_doc_folders')) {
         const [id, user_id, parent_id, name, created_at, updated_at] = params as [string, string, string | null, string, number, number];
         folders.set(id, { id, user_id, parent_id, name, created_at, updated_at });
+        return { changes: 1 };
+      }
+
+      if (s.startsWith('UPDATE cloud_doc_folders SET ai_index_mode = $1')) {
+        const [ai_index_mode, updated_at, id, userId] = params as ['auto' | 'pin' | 'exclude', number, string, string];
+        const row = folders.get(id);
+        if (!row || row.user_id !== userId) return { changes: 0 };
+        row.ai_index_mode = ai_index_mode;
+        row.updated_at = updated_at;
         return { changes: 1 };
       }
 
@@ -514,6 +714,15 @@ function createInMemoryCloudDocsDb() {
         row.mime_type = mime_type;
         row.folder_id = folder_id;
         row.updated_at = updated_at;
+        return { changes: 1 };
+      }
+
+      if (s.startsWith('UPDATE cloud_docs SET ai_index_mode = $1')) {
+        const [ai_index_mode, ai_summary, id, userId] = params as ['auto' | 'pin' | 'exclude', string, string, string];
+        const row = docs.get(id);
+        if (!row || row.user_id !== userId) return { changes: 0 };
+        row.ai_index_mode = ai_index_mode;
+        row.ai_summary = ai_summary;
         return { changes: 1 };
       }
 
@@ -629,12 +838,150 @@ function createInMemoryCloudDocsDb() {
         return { changes: 0 };
       }
 
+      if (s.startsWith('INSERT INTO cloud_doc_editor_sessions')) {
+        const [doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at] = params as [
+          string, string, string, string, string, string | null, number, number, number,
+        ];
+        const key = `${doc_id}:${session_key}:${session_id}`;
+        const prev = editorSessions.get(key);
+        if (prev?.status === 'closed') return { changes: 1 };
+        editorSessions.set(key, {
+          doc_id,
+          session_key,
+          session_id,
+          engine,
+          status: prev?.status === 'room_active' ? 'room_active' : status,
+          room_id: prev?.room_id ?? room_id,
+          policy_v,
+          expires_at: prev ? Math.max(prev.expires_at, expires_at) : expires_at,
+          last_seen_at: prev ? Math.max(prev.last_seen_at, last_seen_at) : last_seen_at,
+        });
+        return { changes: 1 };
+      }
+      if (s.startsWith('UPDATE cloud_doc_editor_sessions SET status =')) {
+        const [docId, roomId, expires_at, last_seen_at] = params as [string, string, number, number];
+        for (const row of editorSessions.values()) {
+          if (row.doc_id === docId && (row.room_id === roomId || row.session_key === roomId) && row.status !== 'closed') {
+            row.status = 'room_active';
+            row.expires_at = Math.max(row.expires_at, expires_at);
+            row.last_seen_at = last_seen_at;
+          }
+        }
+        return { changes: 1 };
+      }
+      if (s.startsWith('DELETE FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND session_key = $2')) {
+        const [docId, sessionKey] = params as [string, string];
+        for (const [id, row] of editorSessions.entries()) {
+          if (row.doc_id === docId && row.session_key === sessionKey) editorSessions.delete(id);
+        }
+        return { changes: 1 };
+      }
+      if (s.startsWith('DELETE FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND engine = $2')) {
+        const [docId, engine] = params as [string, string];
+        for (const [id, row] of editorSessions.entries()) {
+          if (row.doc_id === docId && row.engine === engine) editorSessions.delete(id);
+        }
+        return { changes: 1 };
+      }
+      if (s.startsWith('UPDATE cloud_docs SET write_lease_token = NULL')) {
+        const [docId] = params as [string];
+        const row = docs.get(docId);
+        if (row) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
+        }
+        return { changes: row ? 1 : 0 };
+      }
+      if (s.startsWith('INSERT INTO cloud_doc_wopi_locks')) {
+        const [file_id, doc_id, lock_id, base_version, expires_at, updated_at, lock_instance_id] = params as [
+          string, string | null, string, number | null, number, number, string | null,
+        ];
+        const prev = wopiLocks.get(file_id);
+        wopiLocks.set(file_id, {
+          file_id,
+          doc_id,
+          lock_id,
+          lock_instance_id: lock_instance_id ?? prev?.lock_instance_id ?? null,
+          base_version,
+          expires_at,
+          updated_at,
+        });
+        return { changes: 1 };
+      }
+      if (s.startsWith('DELETE FROM cloud_doc_wopi_locks WHERE file_id = $1')) {
+        wopiLocks.delete(params[0] as string);
+        return { changes: 1 };
+      }
+
       return { changes: 0 };
     },
 
     exec: async () => {},
-    transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => fn(db),
+    transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
+      const snapshotShares = new Map([...shares].map(([k, v]) => [k, { ...v }]));
+      const snapshotDocs = new Map([...docs].map(([k, v]) => [k, { ...v }]));
+      const snapshotFolders = new Map([...folders].map(([k, v]) => [k, { ...v }]));
+      const snapshotRecents = new Map([...recents].map(([k, v]) => [k, { ...v }]));
+
+      const trace: InMemoryTransactionTrace = {
+        id: `tx_${Math.random().toString(36).slice(2, 10)}`,
+        tx: null as unknown as Database,
+        queries: [],
+        executes: [],
+        committed: false,
+        rolledBack: false,
+      };
+
+      const tx: Database = {
+        query: async <R = unknown>(sql: string, params: unknown[] = []): Promise<R[]> => {
+          trace.queries.push({ sql, params });
+          return db.query<R>(sql, params);
+        },
+        queryOne: async <R = unknown>(sql: string, params: unknown[] = []): Promise<R | null> => {
+          trace.queries.push({ sql, params });
+          return db.queryOne<R>(sql, params);
+        },
+        execute: async (sql: string, params: unknown[] = []): Promise<{ changes: number }> => {
+          trace.executes.push({ sql, params });
+          return db.execute(sql, params);
+        },
+        exec: async (sql: string): Promise<void> => {
+          trace.executes.push({ sql });
+          return db.exec(sql);
+        },
+        transaction: async <R>(nestedFn: (nestedTx: Database) => Promise<R>): Promise<R> => {
+          return nestedFn(tx);
+        },
+      } as unknown as Database;
+
+      trace.tx = tx;
+      transactionTraces.push(trace);
+
+      try {
+        const result = await fn(tx);
+        trace.committed = true;
+        return result;
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('simulated_post_commit_')) {
+          trace.committed = true;
+          throw err;
+        }
+        trace.rolledBack = true;
+        trace.error = err;
+        shares.clear();
+        for (const [k, v] of snapshotShares) shares.set(k, { ...v });
+        docs.clear();
+        for (const [k, v] of snapshotDocs) docs.set(k, { ...v });
+        folders.clear();
+        for (const [k, v] of snapshotFolders) folders.set(k, { ...v });
+        recents.clear();
+        for (const [k, v] of snapshotRecents) recents.set(k, { ...v });
+        throw err;
+      }
+    },
   } as unknown as Database;
+
+  const transactionTraces: InMemoryTransactionTrace[] = [];
 
   return {
     db,
@@ -653,6 +1000,10 @@ function createInMemoryCloudDocsDb() {
     setFailNextDocInsertMode: (mode: 'none' | 'pre_commit' | 'ambiguous') => { failNextDocInsertMode = mode; },
     setFailNextDocCommit: (v: boolean) => { failNextDocCommitMode = v ? 'pre_commit' : 'none'; },
     setFailNextDocCommitMode: (mode: 'none' | 'pre_commit' | 'ambiguous') => { failNextDocCommitMode = mode; },
+    setAppliedEeMigration: (v: number) => { appliedEeMigration = v; },
+    getTransactionTraces: () => transactionTraces,
+    getLastTransactionTrace: () => transactionTraces[transactionTraces.length - 1] ?? null,
+    clearTransactionTraces: () => { transactionTraces.length = 0; },
   };
 }
 
@@ -675,6 +1026,14 @@ describe('cloud docs & recent documents', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'imcodes-cloud-docs-test-'));
     storage = new LocalCloudDocStorage(tmpDir);
     memDb = createInMemoryCloudDocsDb();
+    const origFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/coauthoring/CommandService.ashx')) {
+        return new Response(JSON.stringify({ error: 1 }), { status: 200 });
+      }
+      return origFetch(input, init);
+    });
     const env: Env = {
       DB: memDb.db,
       DATABASE_URL: 'postgres://localhost/test',
@@ -692,6 +1051,7 @@ describe('cloud docs & recent documents', () => {
   });
 
   afterEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
     const b = WsBridge.get('srv-1') as unknown as { daemonWs: unknown; authenticated: boolean };
     b.daemonWs = null;
     b.authenticated = false;
@@ -919,9 +1279,17 @@ describe('cloud docs & recent documents', () => {
     const afterFailFiles = fs.readdirSync(path.join(tmpDir, 'owner-1'));
     expect(afterFailFiles).toHaveLength(1);
 
-    // 5. ForceSave (status 6) updates bytes keeping doc_version=1, then FinalSave (status 2) bumps doc_version -> 2
+    // 5. ForceSave (status 6) updates bytes keeping doc_version=1 & refreshes rule summary + schedules LLM summary,
+    //    then FinalSave (status 2) bumps doc_version -> 2
+    __setLoadedEnterpriseServerPluginForTests({
+      runServerTextCompletion: vi.fn().mockResolvedValue({
+        text: 'ONLYOFFICE forcesave LLM summary. Dropped extra sentence.',
+        model: 'org-model',
+      }),
+    } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+    const forceBytes = await buildCloudDocBytesFromContent('.docx', 'ForceSave paragraph summary.');
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(Buffer.from('force-saved-bytes'), { status: 200 }),
+      new Response(forceBytes, { status: 200 }),
     );
     const forceJwt = signJwt({ status: 6, url: 'http://onlyoffice:80/cache/fs.docx', key: docKey }, ooSecret, 300);
     const forceRes = await app.request(callbackUrl, {
@@ -930,6 +1298,10 @@ describe('cloud docs & recent documents', () => {
       body: JSON.stringify({ token: forceJwt }),
     });
     expect(forceRes.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(memDb.docs.get(doc.id)?.ai_summary).toBe('ONLYOFFICE forcesave LLM summary.');
+    });
+    __setLoadedEnterpriseServerPluginForTests(null);
 
     // Concurrent final saves: one succeeds (200), the stale second sees bumped doc_version (409)
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
@@ -1731,7 +2103,7 @@ describe('cloud docs & recent documents', () => {
     expect(preForceRes.status).toBe(500);
     expect(await storage.exists(committedDoc.storage_key)).toBe(true);
 
-    // Status 6 with ambiguous post-commit error -> row & blob stay readable
+    // Status 6 with ambiguous post-commit error -> SELECT storage_key recovery treats committed write as 200 & preserves blob
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(Buffer.from('force-save-ambiguous'), { status: 200 }),
     );
@@ -1742,14 +2114,14 @@ describe('cloud docs & recent documents', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: ambForceJwt }),
     });
-    expect(ambForceRes.status).toBe(500);
+    expect(ambForceRes.status).toBe(200);
     const dlAfterForce = await app.request(`/api/cloud-docs/${committedDoc.id}/download`, {
       headers: bearerHeader('owner-1'),
     });
     expect(dlAfterForce.status).toBe(200);
     expect(await dlAfterForce.text()).toBe('force-save-ambiguous');
 
-    // Status 2 with ambiguous post-commit error: DB already moved to v2/storage_key=v2 -> v2 blob MUST NOT be deleted!
+    // Status 2 with ambiguous post-commit error: DB already moved to v2/storage_key=v2 -> recovery treats as 200 & v2 blob MUST NOT be deleted!
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(Buffer.from('final-v2-committed'), { status: 200 }),
     );
@@ -1760,7 +2132,7 @@ describe('cloud docs & recent documents', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: ambFinalJwt }),
     });
-    expect(ambFinalRes.status).toBe(500);
+    expect(ambFinalRes.status).toBe(200);
     expect(Number(memDb.docs.get(committedDoc.id)?.doc_version)).toBe(2);
     const dlAfterAmbFinal = await app.request(`/api/cloud-docs/${committedDoc.id}/download`, {
       headers: bearerHeader('owner-1'),
@@ -1877,7 +2249,7 @@ describe('cloud docs & recent documents', () => {
     });
   });
 
-  it('aborts oversized streams early without full buffering on callback & upload (exact bounds, spoofed Content-Length, mid-stream error)', async () => {
+  it('aborts oversized streams early without full buffering on callback & upload (exact bounds, spoofed Content-Length, mid-stream error)', { timeout: 20_000 }, async () => {
     const createRes = await app.request('/api/cloud-docs/blank', {
       method: 'POST',
       headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
@@ -2786,5 +3158,819 @@ describe('cloud docs & recent documents', () => {
     const ooFileRes = await app.request(new URL(cfg.config.document.url).pathname);
     expect(ooFileRes.status).toBe(200);
     assertRfc5987Disposition(ooFileRes.headers.get('content-disposition'), 'inline');
+  });
+
+  describe('Enterprise Cloud Doc Share Seam & Schema Guard', () => {
+    it('succeeds in standalone public mode (plugin === null) with 201 and commits exactly once in tx', async () => {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      memDb.setAppliedEeMigration(0);
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'StandaloneShare.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      memDb.clearTransactionTraces();
+
+      const shareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+        }),
+      });
+      expect(shareRes.status).toBe(201);
+      const { share } = (await shareRes.json()) as { share: { id: string; targetUserId?: string } };
+      expect(share.targetUserId).toBe('user-bob');
+      expect(memDb.shares.has(share.id)).toBe(true);
+      expect(memDb.shares.get(share.id)?.target_user_id).toBe('user-bob');
+
+      // Verify transaction boundary & commit
+      expect(memDb.getTransactionTraces().length).toBe(1);
+      const trace = memDb.getLastTransactionTrace();
+      expect(trace).toBeTruthy();
+      expect(trace!.committed).toBe(true);
+      expect(trace!.rolledBack).toBe(false);
+      expect(trace!.tx).not.toBe(memDb.db);
+
+      // Verify schema guard, doc lock/ownership check, user target resolution, and share insertion all used tx
+      const normSql = (s: string) => s.replace(/\s+/g, ' ').trim();
+      expect(trace!.queries.some((q) => normSql(q.sql).includes('pg_advisory_xact_lock'))).toBe(true);
+      expect(trace!.queries.some((q) => normSql(q.sql).includes('FROM cloud_docs WHERE id = $1 FOR UPDATE'))).toBe(true);
+      expect(trace!.queries.some((q) => normSql(q.sql).includes('SELECT id, status FROM users WHERE id = $1'))).toBe(true);
+      expect(trace!.queries.some((q) => normSql(q.sql).includes('FROM cloud_doc_shares'))).toBe(true);
+      expect(trace!.executes.some((e) => normSql(e.sql).includes('INSERT INTO cloud_doc_shares'))).toBe(true);
+    });
+
+    it('returns 503 enterprise_plugin_required when ee migration exists but plugin is null, triggering rollback', async () => {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      memDb.setAppliedEeMigration(1);
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'EeGuardTest.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      const sharesBefore = memDb.shares.size;
+      memDb.clearTransactionTraces();
+
+      const shareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+        }),
+      });
+      expect(shareRes.status).toBe(503);
+      expect(await shareRes.json()).toEqual({ error: 'enterprise_plugin_required' });
+      expect(memDb.shares.size).toBe(sharesBefore);
+
+      // Verify transaction boundary & rollback
+      expect(memDb.getTransactionTraces().length).toBe(1);
+      const trace = memDb.getLastTransactionTrace();
+      expect(trace).toBeTruthy();
+      expect(trace!.committed).toBe(false);
+      expect(trace!.rolledBack).toBe(true);
+      expect(trace!.error).toBeInstanceOf(EnterpriseSchemaGuardError);
+      expect((trace!.error as EnterpriseSchemaGuardError).code).toBe('enterprise_plugin_required');
+    });
+
+    it('denies share with plugin authorizeCloudDocShareInTx returning 403 or 409, rolling back transaction and speculative writes', async () => {
+      let authorizedTx: Database | null = null;
+      const mockPlugin: EnterpriseServerPlugin = {
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        authorizeCloudDocShareInTx: async (tx, ctx) => {
+          authorizedTx = tx;
+          // Perform a speculative in-transaction write to verify causal transactional rollback
+          await tx.execute(
+            `INSERT INTO cloud_doc_shares (id, target_kind, target_id, share_mode, target_team_id, target_user_id, role, allow_download, created_by, created_at, updated_at) VALUES ('cds_speculative_deny', 'doc', '${ctx.targetUserId}', 'user', NULL, '${ctx.targetUserId}', 'viewer', false, 'owner-1', 1, 1)`,
+          );
+          if (ctx.targetUserId === 'user-bob') {
+            return { allowed: false, status: 403, error: 'enterprise_cross_tenant_share_forbidden' };
+          }
+          if (ctx.targetUserId === 'user-carol') {
+            return { allowed: false, status: 409, error: 'enterprise_share_conflict' };
+          }
+          return { allowed: true };
+        },
+      };
+      __setLoadedEnterpriseServerPluginForTests(mockPlugin);
+      memDb.setAppliedEeMigration(1);
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'PluginDenyTest.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      const sharesBefore = memDb.shares.size;
+      memDb.clearTransactionTraces();
+
+      // 403 case
+      const res403 = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+        }),
+      });
+      expect(res403.status).toBe(403);
+      expect(await res403.json()).toEqual({ error: 'enterprise_cross_tenant_share_forbidden' });
+
+      const trace403 = memDb.getLastTransactionTrace();
+      expect(trace403).toBeTruthy();
+      expect(trace403!.committed).toBe(false);
+      expect(trace403!.rolledBack).toBe(true);
+      expect(authorizedTx).toBe(trace403!.tx);
+      expect(authorizedTx).not.toBe(memDb.db);
+      // Speculative in-tx write was rolled back and is not in memDb.shares
+      expect(memDb.shares.has('cds_speculative_deny')).toBe(false);
+      expect(memDb.shares.size).toBe(sharesBefore);
+
+      // 409 case
+      memDb.clearTransactionTraces();
+      const res409 = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-carol',
+          role: 'editor',
+        }),
+      });
+      expect(res409.status).toBe(409);
+      expect(await res409.json()).toEqual({ error: 'enterprise_share_conflict' });
+
+      const trace409 = memDb.getLastTransactionTrace();
+      expect(trace409).toBeTruthy();
+      expect(trace409!.committed).toBe(false);
+      expect(trace409!.rolledBack).toBe(true);
+      expect(memDb.shares.has('cds_speculative_deny')).toBe(false);
+      expect(memDb.shares.size).toBe(sharesBefore);
+    });
+
+    it('resolves directory user via plugin.resolveLoginUser fallback and authorizes share in same transaction', async () => {
+      let resolvedTx: Database | null = null;
+      let authorizedTx: Database | null = null;
+      const mockPlugin: EnterpriseServerPlugin = {
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        resolveLoginUser: async (tx, identifier) => {
+          resolvedTx = tx;
+          if (identifier === 'david@acme.corp') {
+            return {
+              id: 'user-david-ee',
+              username: 'david@acme.corp',
+              display_name: 'David Acme',
+              status: 'active',
+              is_admin: false,
+              sessions_valid_after: 0,
+            };
+          }
+          return null;
+        },
+        authorizeCloudDocShareInTx: async (tx, ctx) => {
+          authorizedTx = tx;
+          expect(ctx.actorUserId).toBe('owner-1');
+          expect(ctx.targetUserId).toBe('user-david-ee');
+          expect(ctx.shareMode).toBe('user');
+          return { allowed: true };
+        },
+      };
+      __setLoadedEnterpriseServerPluginForTests(mockPlugin);
+      memDb.setAppliedEeMigration(1);
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'EnterpriseDirectoryShare.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      memDb.clearTransactionTraces();
+
+      const shareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUsername: 'david@acme.corp',
+          role: 'editor',
+          allowDownload: true,
+        }),
+      });
+      expect(shareRes.status).toBe(201);
+      const { share } = (await shareRes.json()) as { share: { id: string; targetUserId?: string; role: string } };
+      expect(share.targetUserId).toBe('user-david-ee');
+      expect(share.role).toBe('editor');
+      expect(memDb.shares.get(share.id)?.target_user_id).toBe('user-david-ee');
+
+      // Verify single transaction commit and that both plugin callbacks received the transaction tx
+      expect(memDb.getTransactionTraces().length).toBe(1);
+      const trace = memDb.getLastTransactionTrace();
+      expect(trace).toBeTruthy();
+      expect(trace!.committed).toBe(true);
+      expect(trace!.rolledBack).toBe(false);
+      expect(trace!.tx).not.toBe(memDb.db);
+      expect(resolvedTx).toBe(trace!.tx);
+      expect(authorizedTx).toBe(trace!.tx);
+    });
+
+    it('unifies GET /cloud-docs/teams and POST /cloud-docs/shares via resolveCloudDocShareableTeams with identical context and OSS fallback', async () => {
+      memDb.teams.set('team-managed-sub', { id: 'team-managed-sub', name: 'Managed Subteam', owner_id: 'user-carol' });
+      memDb.teams.set('team-unlisted', { id: 'team-unlisted', name: 'Other Org', owner_id: 'user-carol' });
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'TeamUnified.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      // 1. Without plugin: OSS returns only direct team (`team-1`) and rejects non-member team (`team-managed-sub`)
+      const ossListRes = await app.request('/api/cloud-docs/teams', {
+        headers: bearerHeader('owner-1'),
+      });
+      expect(ossListRes.status).toBe(200);
+      expect(await ossListRes.json()).toEqual({
+        teams: [{ id: 'team-1', name: 'Ops Group', role: 'owner' }],
+      });
+
+      const ossRejectRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'team-managed-sub',
+          role: 'viewer',
+        }),
+      });
+      expect(ossRejectRes.status).toBe(403);
+
+      // 2. Plugin returning null keeps exact OSS behavior
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        resolveCloudDocShareableTeams: async () => null,
+      });
+      const nullPluginList = await app.request('/api/cloud-docs/teams', {
+        headers: bearerHeader('owner-1'),
+      });
+      expect(await nullPluginList.json()).toEqual({
+        teams: [{ id: 'team-1', name: 'Ops Group', role: 'owner' }],
+      });
+      const nullPluginPost = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'team-managed-sub',
+          role: 'viewer',
+        }),
+      });
+      expect(nullPluginPost.status).toBe(403);
+
+      // 3. Plugin returning extra authorized teams receives identical (userId, docId=undefined) context in GET & POST
+      const resolverCalls: Array<{ route: string; userId: string; docId: string | undefined }> = [];
+      let currentRoute = 'GET /teams';
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        resolveCloudDocShareableTeams: async (_db, userId, docId) => {
+          resolverCalls.push({ route: currentRoute, userId, docId });
+          // Intentional adversarial check: only authorize if caller context matches GET /teams (no docId skew)
+          if (docId !== undefined) return [];
+          return [{ id: 'team-managed-sub', name: 'Managed Subteam', role: 'admin' }];
+        },
+      });
+
+      const pluginListRes = await app.request('/api/cloud-docs/teams', {
+        headers: bearerHeader('owner-1'),
+      });
+      expect(pluginListRes.status).toBe(200);
+      expect(await pluginListRes.json()).toEqual({
+        teams: [
+          { id: 'team-managed-sub', name: 'Managed Subteam', role: 'admin' },
+          { id: 'team-1', name: 'Ops Group', role: 'owner' },
+        ],
+      });
+
+      currentRoute = 'POST /shares';
+      const pluginPostManaged = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'team-managed-sub',
+          role: 'viewer',
+        }),
+      });
+      expect(pluginPostManaged.status).toBe(201);
+
+      // Direct-member team stays shareable alongside plugin teams, while unlisted team stays rejected
+      const pluginPostDirect = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'team-1',
+          role: 'viewer',
+        }),
+      });
+      expect(pluginPostDirect.status).toBe(201);
+
+      const pluginPostUnlisted = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'team-unlisted',
+          role: 'viewer',
+        }),
+      });
+      expect(pluginPostUnlisted.status).toBe(403);
+
+      expect(resolverCalls).toEqual([
+        { route: 'GET /teams', userId: 'owner-1', docId: undefined },
+        { route: 'POST /shares', userId: 'owner-1', docId: undefined },
+        { route: 'POST /shares', userId: 'owner-1', docId: undefined },
+        { route: 'POST /shares', userId: 'owner-1', docId: undefined },
+      ]);
+
+      // 4. Eligibility parity boundary: authorizeCloudDocShareInTx keeps independent 403/409
+      // write-time enforcement even when listShareableTeams still lists the candidate team.
+      let policyDeniesManagedTeam = true;
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        resolveCloudDocShareableTeams: async () => [
+          { id: 'team-managed-sub', name: 'Managed Subteam', role: 'admin' },
+        ],
+        authorizeCloudDocShareInTx: async (_tx, ctx) => {
+          if (policyDeniesManagedTeam && ctx.targetTeamId === 'team-managed-sub') {
+            return { allowed: false, status: 403, error: 'enterprise_share_policy_denied' };
+          }
+          return { allowed: true };
+        },
+      });
+      const parityListWhileDenied = await app.request('/api/cloud-docs/teams', {
+        headers: bearerHeader('owner-1'),
+      });
+      expect(parityListWhileDenied.status).toBe(200);
+      expect(((await parityListWhileDenied.json()) as { teams: Array<{ id: string }> }).teams.map((t) => t.id)).toContain('team-managed-sub');
+      const policyDeniedPost = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'team-managed-sub',
+          role: 'viewer',
+        }),
+      });
+      expect(policyDeniedPost.status).toBe(403);
+      expect(await policyDeniedPost.json()).toEqual({ error: 'enterprise_share_policy_denied' });
+      policyDeniesManagedTeam = false;
+    });
+
+    it('preserves OSS updatedAt refresh on duplicate POST without plugin while skipping hook on exact no-op with plugin', async () => {
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'RepeatShareNoop.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      const baseNow = Date.now();
+      const nowSpy = vi.spyOn(Date, 'now');
+      nowSpy.mockReturnValue(baseNow);
+
+      // 1. Standalone OSS (plugin === null): initial POST + later duplicate POST must still execute UPDATE and bump updatedAt
+      __setLoadedEnterpriseServerPluginForTests(null);
+      const ossFirstRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      expect(ossFirstRes.status).toBe(201);
+      const { share: ossFirstShare } = (await ossFirstRes.json()) as { share: { id: string; updatedAt: number } };
+
+      nowSpy.mockReturnValue(baseNow + 5000);
+      memDb.clearTransactionTraces();
+      const ossRepeatRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      expect(ossRepeatRes.status).toBe(201);
+      const { share: ossRepeatShare } = (await ossRepeatRes.json()) as { share: { id: string; updatedAt: number } };
+      expect(ossRepeatShare.id).toBe(ossFirstShare.id);
+      expect(ossRepeatShare.updatedAt).toBe(baseNow + 5000);
+      expect(ossRepeatShare.updatedAt).toBeGreaterThan(ossFirstShare.updatedAt);
+      expect(
+        memDb.getLastTransactionTrace()!.executes.some((e) => e.sql.includes('UPDATE cloud_doc_shares')),
+      ).toBe(true);
+
+      // 2. With plugin: exact duplicate POST also refreshes updatedAt, while suppressing onCloudDocShareChangedInTx
+      const hookCalls: unknown[] = [];
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        onCloudDocShareChangedInTx: async (_tx, change) => {
+          hookCalls.push(change);
+        },
+      });
+      nowSpy.mockReturnValue(baseNow + 10000);
+      const pluginRepeatRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      expect(pluginRepeatRes.status).toBe(201);
+      const { share: pluginRepeatShare } = (await pluginRepeatRes.json()) as { share: { id: string; updatedAt: number } };
+      expect(pluginRepeatShare.id).toBe(ossFirstShare.id);
+      expect(pluginRepeatShare.updatedAt).toBe(baseNow + 10000);
+      expect(hookCalls).toHaveLength(0);
+    });
+
+    it('invokes onCloudDocShareChangedInTx in-tx across grant, allowDownload update, role change, revoke, doc delete, and folder delete while skipping exact no-ops and rolling back on throw', async () => {
+      const recorded: Array<{ change: unknown; tx: Database }> = [];
+      let throwNextChange = false;
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        onCloudDocShareChangedInTx: async (tx, change) => {
+          recorded.push({ change, tx });
+          if (throwNextChange) {
+            throwNextChange = false;
+            throw new Error('simulated_outbox_hook_failure');
+          }
+        },
+      });
+
+      const docRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'HookLifecycle.docx' }),
+      });
+      const { doc } = (await docRes.json()) as { doc: { id: string } };
+
+      // 1. Throwing on initial grant rolls back share completely
+      throwNextChange = true;
+      memDb.clearTransactionTraces();
+      const failedGrant = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'editor',
+          allowDownload: true,
+        }),
+      });
+      expect(failedGrant.status).toBe(500);
+      expect(memDb.shares.size).toBe(0);
+      expect(memDb.getLastTransactionTrace()?.rolledBack).toBe(true);
+      recorded.length = 0;
+
+      // 2. Grant user share -> changeKind='grant'
+      const grantRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'editor',
+          allowDownload: true,
+        }),
+      });
+      expect(grantRes.status).toBe(201);
+      const { share } = (await grantRes.json()) as { share: { id: string } };
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0]!.tx).not.toBe(memDb.db);
+      expect(recorded[0]!.change).toEqual({
+        changeKind: 'grant',
+        actorUserId: 'owner-1',
+        targetKind: 'doc',
+        targetId: doc.id,
+        shareId: share.id,
+        shareMode: 'user',
+        targetTeamId: null,
+        targetUserId: 'user-bob',
+        previousRole: null,
+        newRole: 'editor',
+        previousAllowDownload: null,
+        newAllowDownload: true,
+      });
+
+      // 3. Exact no-op (same role='editor', same allowDownload=true) -> hook skipped, HTTP 201 returned
+      const noopRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'editor',
+          allowDownload: true,
+        }),
+      });
+      expect(noopRes.status).toBe(201);
+      expect(recorded).toHaveLength(1);
+
+      // 4. Same role (`editor`) changing ONLY allowDownload=false -> real change (`changeKind='update'`)
+      const dlUpdateRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'editor',
+          allowDownload: false,
+        }),
+      });
+      expect(dlUpdateRes.status).toBe(201);
+      expect(recorded).toHaveLength(2);
+      expect(recorded[1]!.change).toMatchObject({
+        changeKind: 'update',
+        previousRole: 'editor',
+        newRole: 'editor',
+        previousAllowDownload: true,
+        newAllowDownload: false,
+      });
+
+      // 5. Role downgrade (`editor -> viewer`), throw rolls back cleanly, then succeed
+      throwNextChange = true;
+      const failedDowngrade = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+          allowDownload: false,
+        }),
+      });
+      expect(failedDowngrade.status).toBe(500);
+      expect(memDb.shares.get(share.id)?.role).toBe('editor');
+
+      const downgradeRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+          allowDownload: false,
+        }),
+      });
+      expect(downgradeRes.status).toBe(201);
+      expect(recorded.at(-1)?.change).toMatchObject({
+        changeKind: 'update',
+        previousRole: 'editor',
+        newRole: 'viewer',
+        previousAllowDownload: false,
+        newAllowDownload: false,
+      });
+
+      // 6. Revoke: throwing hook rolls back `revoked_at`, then succeeding revoke records old role & null newRole
+      throwNextChange = true;
+      const failedRevoke = await app.request(`/api/cloud-docs/shares/${share.id}`, {
+        method: 'DELETE',
+        headers: bearerHeader('owner-1'),
+      });
+      expect(failedRevoke.status).toBe(500);
+      expect(memDb.shares.get(share.id)?.revoked_at).toBeNull();
+
+      const revokeRes = await app.request(`/api/cloud-docs/shares/${share.id}`, {
+        method: 'DELETE',
+        headers: bearerHeader('owner-1'),
+      });
+      expect(revokeRes.status).toBe(200);
+      expect(memDb.shares.get(share.id)?.revoked_at).not.toBeNull();
+      expect(recorded.at(-1)?.change).toEqual({
+        changeKind: 'revoke',
+        actorUserId: 'owner-1',
+        targetKind: 'doc',
+        targetId: doc.id,
+        shareId: share.id,
+        shareMode: 'user',
+        targetTeamId: null,
+        targetUserId: 'user-bob',
+        previousRole: 'viewer',
+        newRole: null,
+        previousAllowDownload: false,
+        newAllowDownload: null,
+      });
+
+      // 7. Re-share then delete doc -> changeKind='doc_delete' (rollback if hook throws, commit when clean)
+      const reGrant = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'team-1',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      expect(reGrant.status).toBe(201);
+      const { share: teamShare } = (await reGrant.json()) as { share: { id: string } };
+
+      throwNextChange = true;
+      const failedDocDelete = await app.request(`/api/cloud-docs/${doc.id}`, {
+        method: 'DELETE',
+        headers: bearerHeader('owner-1'),
+      });
+      expect(failedDocDelete.status).toBe(500);
+      expect(memDb.docs.has(doc.id)).toBe(true);
+      expect(memDb.shares.has(teamShare.id)).toBe(true);
+
+      const docDeleteRes = await app.request(`/api/cloud-docs/${doc.id}`, {
+        method: 'DELETE',
+        headers: bearerHeader('owner-1'),
+      });
+      expect(docDeleteRes.status).toBe(200);
+      expect(memDb.docs.has(doc.id)).toBe(false);
+      expect(recorded.at(-1)?.change).toMatchObject({
+        changeKind: 'doc_delete',
+        targetKind: 'doc',
+        targetId: doc.id,
+        shareId: teamShare.id,
+        shareMode: 'team',
+        targetTeamId: 'team-1',
+        previousRole: 'viewer',
+        newRole: null,
+      });
+
+      // 8. Nested folder tree delete (parent -> child -> doc) locks descendants BEFORE reading activeShares
+      const folderRes = await app.request('/api/cloud-docs/folders', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'SharedFolder' }),
+      });
+      const { folder } = (await folderRes.json()) as { folder: { id: string } };
+      const childFolderRes = await app.request('/api/cloud-docs/folders', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'NestedChild', parentId: folder.id }),
+      });
+      const { folder: childFolder } = (await childFolderRes.json()) as { folder: { id: string } };
+      const nestedDocRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'NestedLeaf.docx', folderId: childFolder.id }),
+      });
+      const { doc: nestedDoc } = (await nestedDocRes.json()) as { doc: { id: string } };
+
+      const folderShareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'folder',
+          targetId: folder.id,
+          shareMode: 'team',
+          targetTeamId: 'team-1',
+          role: 'editor',
+          allowDownload: false,
+        }),
+      });
+      const { share: folderShare } = (await folderShareRes.json()) as { share: { id: string } };
+      const nestedDocShareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: nestedDoc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      const { share: nestedDocShare } = (await nestedDocShareRes.json()) as { share: { id: string } };
+
+      recorded.length = 0;
+      memDb.clearTransactionTraces();
+      const folderDeleteRes = await app.request(`/api/cloud-docs/folders/${folder.id}`, {
+        method: 'DELETE',
+        headers: bearerHeader('owner-1'),
+      });
+      expect(folderDeleteRes.status).toBe(200);
+      expect(recorded).toHaveLength(2);
+      expect(recorded[0]!.change).toMatchObject({
+        changeKind: 'folder_delete',
+        targetKind: 'doc',
+        targetId: nestedDoc.id,
+        shareId: nestedDocShare.id,
+        previousRole: 'viewer',
+        newRole: null,
+      });
+      expect(recorded[1]!.change).toMatchObject({
+        changeKind: 'folder_delete',
+        targetKind: 'folder',
+        targetId: folder.id,
+        shareId: folderShare.id,
+        targetTeamId: 'team-1',
+        previousRole: 'editor',
+        newRole: null,
+        previousAllowDownload: false,
+        newAllowDownload: null,
+      });
+      const folderDelTrace = memDb.getLastTransactionTrace()!;
+      const normSql = (s: string) => s.replace(/\s+/g, ' ').trim();
+      const lockFoldersIdx = folderDelTrace.queries.findIndex((q) =>
+        normSql(q.sql).includes('FROM cloud_doc_folders WHERE user_id = $1 AND parent_id = ANY($2::text[]) ORDER BY id ASC FOR UPDATE'),
+      );
+      const lockDocsIdx = folderDelTrace.queries.findIndex((q) =>
+        normSql(q.sql).includes('FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[]) ORDER BY id ASC FOR UPDATE'),
+      );
+      const readSharesIdx = folderDelTrace.queries.findIndex((q) =>
+        normSql(q.sql).includes('FROM cloud_doc_shares WHERE target_kind = $1 AND target_id = $2'),
+      );
+      expect(lockFoldersIdx).toBeGreaterThanOrEqual(0);
+      expect(lockDocsIdx).toBeGreaterThan(lockFoldersIdx);
+      expect(readSharesIdx).toBeGreaterThan(lockDocsIdx);
+    });
   });
 });

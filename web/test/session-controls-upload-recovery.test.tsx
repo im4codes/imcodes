@@ -12,6 +12,7 @@ import {
   persistPendingUploadFile,
   resetPendingUploadStoreForTests,
 } from '../src/pending-upload-store.js';
+import * as pendingUploadStore from '../src/pending-upload-store.js';
 import type { SessionInfo } from '../src/types.js';
 
 const { directMocks, stableT, stableI18n } = vi.hoisted(() => ({
@@ -102,9 +103,11 @@ vi.mock('../src/api.js', () => ({
   onUserPrefChanged: vi.fn(() => () => {}),
 }));
 
-import { SessionControls, resetPendingUploadRecoveryForTests } from '../src/components/SessionControls.js';
+import { SessionControls, __composerUploadProgressForTests, resetPendingUploadRecoveryForTests } from '../src/components/SessionControls.js';
 import { DirectFileTransferFailure } from '../src/direct-file-transfer.js';
 import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
+import { installNativeAppResumeRefresh } from '../src/app-resume-refresh.js';
+import { setFileRelayUser, setServerR2RelayEnabled } from '../src/r2-relay-preference.js';
 import { resetUploadLifecycleForTests } from '../src/upload-suspend-wait.js';
 
 const makeQuickData = () => ({
@@ -167,14 +170,49 @@ function setVisibility(state: 'visible' | 'hidden') {
   });
 }
 
+async function installTestNativeAppState() {
+  let appStateChange!: (state: { isActive: boolean }) => void;
+  const dispose = await installNativeAppResumeRefresh(true, vi.fn(), {
+    addListener: async (_eventName, listener) => {
+      appStateChange = listener;
+      return { remove: vi.fn() };
+    },
+  });
+  return { appStateChange, dispose };
+}
+
+async function chooseR2File(file: File) {
+  const input = screen.getByTestId('composer-r2-upload-input');
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  await act(async () => {
+    fireEvent(input, new Event('change', { bubbles: true }));
+  });
+}
+
+// Wait for the actual lifecycle transition, not repeated accessible-role
+// queries over the large composer DOM while IndexedDB is still persisting.
+function waitForUploadState(
+  key: string,
+  matches: (uploads: ReturnType<typeof __composerUploadProgressForTests.getSnapshot>['uploads']) => boolean,
+): Promise<void> {
+  if (matches(__composerUploadProgressForTests.getSnapshot(key).uploads)) return Promise.resolve();
+  return new Promise(resolve => {
+    const unsubscribe = __composerUploadProgressForTests.subscribe(key, ({ uploads }) => {
+      if (!matches(uploads)) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
 describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', () => {
   const prevCapacitor = (globalThis as { Capacitor?: unknown }).Capacitor;
 
   beforeEach(async () => {
     localStorage.clear();
     sessionStorage.clear();
-    resetPendingUploadStoreForTests();
     resetPendingUploadRecoveryForTests();
+    resetPendingUploadStoreForTests();
     resetUploadLifecycleForTests();
     vi.stubGlobal('indexedDB', new IDBFactory());
     vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -189,8 +227,10 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
 
   afterEach(async () => {
     cleanup();
-    resetPendingUploadStoreForTests();
+    setFileRelayUser(null);
+    setServerR2RelayEnabled(false);
     resetPendingUploadRecoveryForTests();
+    resetPendingUploadStoreForTests();
     resetUploadLifecycleForTests();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -198,6 +238,191 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     sessionStorage.clear();
     setVisibility('visible');
     (globalThis as { Capacitor?: unknown }).Capacitor = prevCapacitor;
+  });
+
+  it('labels relay preparation and transport phases, and cancels before a stalled storage open can send', async () => {
+    setServerR2RelayEnabled(true);
+    const activeSession = makeSession('relay-phase');
+    render(<SessionControls ws={makeWs() as never} connected activeSession={activeSession}
+      quickData={makeQuickData() as never} serverId="srv-1" />);
+    const openRequest = {} as IDBOpenDBRequest;
+    vi.stubGlobal('indexedDB', { open: () => openRequest });
+    resetPendingUploadStoreForTests();
+    await chooseR2File(new File(['fixture'], 'fixture.png', { type: 'image/png' }));
+    expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.preparing');
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel fixture.png' }));
+    await act(async () => {
+      openRequest.onblocked?.call(openRequest, new Event('blocked') as IDBVersionChangeEvent);
+    });
+    await waitFor(() => expect(screen.queryByTestId('composer-upload-row')).toBeNull());
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    resetPendingUploadStoreForTests();
+    let finish!: (value: unknown) => void;
+    directMocks.uploadFileWithDirectFallback.mockImplementation((options) => {
+      options.onR2Phase?.('staging');
+      return new Promise(resolve => { finish = resolve; });
+    });
+    await chooseR2File(new File(['other'], 'other.png', { type: 'image/png' }));
+    await waitFor(() => expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.staging'));
+    const options = directMocks.uploadFileWithDirectFallback.mock.calls[0][0];
+    expect(options.preferRelay).toBe(true);
+    await act(async () => options.onR2Phase?.('uploading'));
+    expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.uploading');
+    await act(async () => options.onR2Phase?.('committing'));
+    expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.committing');
+    await act(async () => finish({ ok: true, attachment: { id: 'done', daemonPath: '/tmp/fixture.png' } }));
+    await waitFor(() => expect(screen.queryByTestId('composer-upload-row')).toBeNull());
+    expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledOnce();
+  });
+
+  it('starts a waiting R2 upload exactly once on native-only foreground resume', async () => {
+    const { appStateChange, dispose } = await installTestNativeAppState();
+    setServerR2RelayEnabled(true);
+    try {
+      const activeSession: SessionInfo = {
+        ...makeSession('native-relay'),
+        sharedState: { targetKind: 'main', effectiveRole: 'participant', status: 'active' },
+      };
+      render(
+        <SessionControls
+          ws={makeWs() as never}
+          connected
+          activeSession={activeSession}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      directMocks.uploadFileWithDirectFallback.mockResolvedValue({
+        ok: true,
+        attachment: { id: 'native-relay-attachment', daemonPath: '/tmp/native-relay.txt' },
+      });
+
+      appStateChange({ isActive: false });
+      const file = new File(['native foreground fixture'], 'native-relay.txt', { type: 'text/plain' });
+      await chooseR2File(file);
+      const key = 'composer:session:native-relay';
+      await waitFor(() => {
+        expect(__composerUploadProgressForTests.getSnapshot(key).uploads[0]?.waitingForConnection).toBe(true);
+      });
+      const [pending] = await listPendingUploadsForKey(key, 'srv-1');
+      expect(pending?.meta).toMatchObject({ sessionName: 'native-relay', preferRelay: true });
+      expect(screen.getByTestId('composer-upload-progress').textContent).toBe('0%');
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+      setVisibility('hidden');
+      await act(async () => appStateChange({ isActive: true }));
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+      setVisibility('visible');
+      const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+      await act(async () => appStateChange({ isActive: true }));
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+      online.mockRestore();
+
+      await act(async () => {
+        appStateChange({ isActive: true });
+        appStateChange({ isActive: true });
+      });
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          serverId: 'srv-1',
+          sessionName: 'native-relay',
+          clientUploadId: pending.meta.clientUploadId,
+          preferRelay: true,
+          file: expect.objectContaining({ name: file.name, size: file.size }),
+        }),
+      );
+      await waitFor(async () => expect(await listPendingUploadsForKey(key, 'srv-1')).toHaveLength(0));
+    } finally {
+      dispose();
+    }
+  });
+
+  it.each(['cancel', 'switch session', 'switch server', 'switch account'] as const)(
+    'does not wake the original waiting upload on native resume after %s',
+    async (change) => {
+      const { appStateChange, dispose } = await installTestNativeAppState();
+      setFileRelayUser('uploader');
+      setServerR2RelayEnabled(true);
+      try {
+        const props = {
+          ws: makeWs() as never,
+          connected: true,
+          activeSession: makeSession('native-waiting'),
+          quickData: makeQuickData() as never,
+          serverId: 'srv-1',
+        };
+        const { container, rerender } = render(<SessionControls {...props} />);
+        const key = 'composer:session:native-waiting';
+        appStateChange({ isActive: false });
+        await chooseR2File(new File(['queued attachment'], 'waiting.txt'));
+        await waitFor(() => {
+          expect(__composerUploadProgressForTests.getSnapshot(key).uploads[0]?.waitingForConnection).toBe(true);
+        });
+
+        if (change === 'cancel') {
+          fireEvent.click(container.querySelector('.composer-upload-cancel')!);
+          await waitFor(async () => expect(await listPendingUploadsForKey(key, 'srv-1')).toHaveLength(0));
+        } else if (change === 'switch account') {
+          await act(async () => setFileRelayUser('another-user'));
+        } else if (change === 'switch session') {
+          rerender(<SessionControls {...props} activeSession={makeSession('another-session')} />);
+        } else {
+          rerender(<SessionControls {...props} serverId="srv-2" />);
+        }
+
+        await act(async () => appStateChange({ isActive: true }));
+        expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+      } finally {
+        dispose();
+      }
+    },
+  );
+
+  it('starts the original upload once when native resume arrives during file persistence', async () => {
+    const { appStateChange, dispose } = await installTestNativeAppState();
+    setServerR2RelayEnabled(true);
+    try {
+      render(
+        <SessionControls
+          ws={makeWs() as never}
+          connected
+          activeSession={makeSession('native-persisting')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      directMocks.uploadFileWithDirectFallback.mockResolvedValue({
+        ok: true,
+        attachment: { id: 'persisting-attachment', daemonPath: '/tmp/native-persisting.txt' },
+      });
+      const bytes = new TextEncoder().encode('native early resume');
+      const file = new File([bytes], 'native-persisting.txt');
+      const chunk = file.slice();
+      let finishRead!: (value: ArrayBuffer) => void;
+      const read = vi.fn(() => new Promise<ArrayBuffer>((resolve) => { finishRead = resolve; }));
+      Object.defineProperty(chunk, 'arrayBuffer', { value: read });
+      vi.spyOn(file, 'slice').mockReturnValue(chunk);
+
+      appStateChange({ isActive: false });
+      await chooseR2File(file);
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+      await act(async () => appStateChange({ isActive: true }));
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+      finishRead(bytes.buffer);
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+      await act(async () => appStateChange({ isActive: true }));
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+      await waitFor(async () => {
+        expect(await listPendingUploadsForKey('composer:session:native-persisting', 'srv-1')).toHaveLength(0);
+      });
+    } finally {
+      dispose();
+    }
   });
 
   it('persists native upload into IndexedDB and auto-retries with same clientUploadId on foreground resume', async () => {
@@ -703,7 +928,163 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         serverId="srv-1"
       />,
     );
-    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await waitForUploadState('composer:session:sess-a', uploads => uploads.length === 0);
+    });
+    expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+    expect(await listPendingUploadsForKey('composer:session:sess-a', 'srv-1')).toHaveLength(0);
+  });
+
+  it.each(['manual retry', 'online retry', 'dismiss'] as const)(
+    'blocks sending with an incomplete multi-file batch until %s',
+    async (recovery) => {
+      const uploadResult = (name: string) => ({
+        ok: true,
+        attachment: {
+          id: name,
+          source: 'upload',
+          serverId: 'srv-1',
+          daemonPath: `/tmp/${name}`,
+          originalName: name,
+          size: 1,
+          createdAt: '2026-11-15T00:00:00.000Z',
+          downloadable: true,
+        },
+      });
+      const retried = Promise.withResolvers<ReturnType<typeof uploadResult>>();
+      const retryStarted = Promise.withResolvers<void>();
+      const session = makeSession('batch-' + recovery.replace(' ', '-'));
+      const key = 'composer:session:' + session.name;
+      let failedFileAttempts = 0;
+      directMocks.uploadFileWithDirectFallback.mockImplementation(async ({ file }: { file: File }) => {
+        if (file.name === 'ready.txt') return uploadResult(file.name);
+        if (++failedFileAttempts === 1) throw new Error('network error');
+        retryStarted.resolve();
+        return retried.promise;
+      });
+      const ws = makeWs();
+      render(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={session}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      const input = screen.getByRole('textbox');
+      input.textContent = 'keep this draft';
+      fireEvent.input(input);
+      const send = screen.getByRole<HTMLButtonElement>('button', { name: 'common.send' });
+      try {
+        await act(async () => {
+          fireEvent.paste(input, {
+            clipboardData: {
+              files: [new File(['a'], 'ready.txt'), new File(['b'], 'failed.txt')],
+              getData: () => '',
+            },
+          });
+          await waitForUploadState(key, uploads =>
+            uploads.some(item => item.name === 'ready.txt' && item.status === 'done')
+            && uploads.some(item => item.name === 'failed.txt' && item.status === 'error'));
+        });
+
+        const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry: failed.txt' });
+        const dismiss = screen.getByRole<HTMLButtonElement>('button', { name: 'upload.dismiss_failure: failed.txt' });
+        expect(retry.disabled).toBe(false);
+        expect(dismiss.disabled).toBe(false);
+        expect(send.disabled).toBe(true);
+        fireEvent.click(send);
+        fireEvent.keyDown(input, { key: 'Enter' });
+        expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+        expect(screen.getByText('upload.send_blocked_failed')).toBeTruthy();
+
+        if (recovery === 'dismiss') {
+          fireEvent.click(dismiss);
+        } else {
+          const observed: string[][] = [];
+          const unsubscribe = __composerUploadProgressForTests.subscribe(key, ({ uploads }) => {
+            observed.push(uploads.filter((item) => item.name === 'failed.txt').map((item) => item.status));
+          });
+          try {
+            await act(async () => {
+              if (recovery === 'manual retry') fireEvent.click(retry);
+              else window.dispatchEvent(new Event('online'));
+              await retryStarted.promise;
+            });
+            expect(failedFileAttempts).toBe(2);
+            expect(observed[0]).toEqual(['uploading']);
+            expect(observed.every((statuses) => statuses.includes('uploading'))).toBe(true);
+            expect(send.disabled).toBe(true);
+            fireEvent.keyDown(input, { key: 'Enter' });
+            expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+            expect(screen.getByText('upload.uploading')).toBeTruthy();
+          } finally {
+            unsubscribe();
+          }
+        }
+      } finally {
+        // Settle the deferred transport even if an earlier assertion fails.
+        await act(async () => { retried.resolve(uploadResult('failed.txt')); });
+      }
+
+      await act(async () => {
+        await waitForUploadState(key, uploads => uploads.length === 0);
+      });
+      expect(send.disabled).toBe(false);
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls.map(([options]) => [options.sessionName, options.file.name]).sort()).toEqual(
+        (recovery === 'dismiss' ? ['failed.txt', 'ready.txt'] : ['failed.txt', 'failed.txt', 'ready.txt']).map(name => [session.name, name]),
+      );
+      expect(await listPendingUploadsForKey(key, 'srv-1')).toHaveLength(0);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      const paths = recovery === 'dismiss' ? '#1:(/tmp/ready.txt)' : '#1:(/tmp/ready.txt) #2:(/tmp/failed.txt)';
+      expect(ws.sendSessionCommandUrgent).toHaveBeenCalledExactlyOnceWith('send', expect.objectContaining({
+        text: `${paths} keep this draft`,
+      }));
+    },
+  );
+
+  it('cancels late persistence during test teardown before it reaches the next transport mock', async () => {
+    const started = Promise.withResolvers<void>();
+    const read = Promise.withResolvers<ArrayBuffer>();
+    const finished = Promise.withResolvers<void>();
+    const persist = pendingUploadStore.persistPendingUploadFile;
+    vi.spyOn(pendingUploadStore, 'persistPendingUploadFile').mockImplementation(async options => {
+      try {
+        return await persist(options);
+      } finally {
+        finished.resolve();
+      }
+    });
+    const file = new File(['delayed'], 'late.txt');
+    const chunk = file.slice();
+    Object.defineProperty(chunk, 'arrayBuffer', {
+      value: () => {
+        started.resolve();
+        return read.promise;
+      },
+    });
+    vi.spyOn(file, 'slice').mockReturnValue(chunk);
+    render(<SessionControls ws={makeWs() as never} connected activeSession={makeSession('late-persist')}
+      quickData={makeQuickData() as never} serverId="srv-1" />);
+    try {
+      await act(async () => {
+        fireEvent.paste(screen.getByRole('textbox'), {
+          clipboardData: { files: [file], getData: () => '' },
+        });
+        await started.promise;
+      });
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+      cleanup();
+      resetPendingUploadRecoveryForTests();
+    } finally {
+      await act(async () => {
+        read.resolve(new TextEncoder().encode('delayed').buffer);
+        await finished.promise;
+      });
+    }
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+    expect(await listPendingUploadsForKey('composer:session:late-persist', 'srv-1')).toHaveLength(0);
   });
 
   it('updateComposerUploadProgress skips listener notification when progress and speedBps are unchanged', async () => {
@@ -712,6 +1093,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     const baseTime = 1_000_000;
     __composerUploadProgressForTests.addItems(key, [{
       id: 'up-1',
+      scope: { userId: null, serverId: 'srv-progress', sessionName: 'sess-progress' },
       name: 'huge.mp4',
       progress: 12,
       status: 'uploading',
@@ -739,6 +1121,136 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       expect(listener.mock.calls[0]?.[0].uploads[0]?.progress).toBe(13);
     } finally {
       unsub();
+    }
+  });
+
+  it('preserves preferRelay=true from dedicated R2 Relay Upload button across offline queueing, manual retry, and reload IDB recovery', async () => {
+    const { setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
+    try {
+      setServerR2RelayEnabled(true);
+      const ws = makeWs();
+      const file = new File(['offline-r2'], 'offline-r2.bin', { type: 'application/octet-stream' });
+
+      // 1) Offline queue via composer-r2-upload-btn -> reconnects -> first call receives preferRelay: true
+      directMocks.uploadFileWithDirectFallback
+        .mockRejectedValueOnce(new Error('transient relay error'))
+        .mockResolvedValueOnce({
+          ok: true,
+          attachment: {
+            id: 'att-r2-retry-ok',
+            source: 'upload',
+            serverId: 'srv-1',
+            daemonPath: '/tmp/offline-r2.bin',
+            originalName: 'offline-r2.bin',
+            size: file.size,
+            createdAt: '2026-11-16T00:00:00.000Z',
+            downloadable: true,
+          },
+        });
+
+      const { rerender, unmount } = render(
+        <SessionControls
+          ws={{ ...ws, connected: false } as never}
+          connected={false}
+          activeSession={makeSession('r2-offline')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      Object.defineProperty(r2Input, 'files', { configurable: true, value: [file] });
+      await act(async () => {
+        fireEvent(r2Input, new Event('change', { bubbles: true }));
+      });
+
+      await act(async () => {
+        await waitForUploadState('composer:session:r2-offline', uploads => uploads.some(item => item.waitingForConnection));
+      });
+      expect(screen.getAllByTestId('composer-upload-row')).toHaveLength(1);
+      expect(await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1')).toHaveLength(1);
+      expect((await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1'))[0]?.meta.preferRelay).toBe(true);
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+      // Reconnect -> waiting item starts with preferRelay: true
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('r2-offline')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).toMatchObject({
+        serverId: 'srv-1',
+        preferRelay: true,
+      });
+
+      // Manual retry of the failed item also preserves preferRelay: true
+      await act(async () => {
+        await waitForUploadState('composer:session:r2-offline', uploads => uploads.some(item => item.status === 'error'));
+      });
+      const retryBtn = screen.getByRole('button', { name: 'Retry: offline-r2.bin' });
+      fireEvent.click(retryBtn);
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls[1]?.[0]).toMatchObject({
+        serverId: 'srv-1',
+        preferRelay: true,
+      });
+      await waitFor(async () => expect(await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1')).toHaveLength(0));
+      unmount();
+
+      // 2) Cold reload recovery restores meta.preferRelay: true, while legacy record without preferRelay stays direct-first
+      directMocks.uploadFileWithDirectFallback.mockReset();
+      directMocks.uploadFileWithDirectFallback.mockResolvedValue({
+        ok: true,
+        attachment: {
+          id: 'att-r2-cold',
+          source: 'upload',
+          serverId: 'srv-1',
+          daemonPath: '/tmp/recovered.bin',
+          originalName: 'recovered.bin',
+          size: 4,
+          createdAt: '2026-11-16T00:00:00.000Z',
+          downloadable: true,
+        },
+      });
+      await persistPendingUploadFile({
+        clientUploadId: 'cid-cold-r2-true',
+        serverId: 'srv-1',
+        sessionName: '',
+        composerKey: 'composer:session:r2-cold',
+        file: new File(['r2'], 'cold-r2.bin'),
+        preferRelay: true,
+      });
+      await persistPendingUploadFile({
+        clientUploadId: 'cid-cold-legacy',
+        serverId: 'srv-1',
+        sessionName: '',
+        composerKey: 'composer:session:r2-cold',
+        file: new File(['dr'], 'cold-legacy.bin'),
+      });
+
+      render(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('r2-cold')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+      const callsById = new Map(
+        directMocks.uploadFileWithDirectFallback.mock.calls.map((c) => [c[0]?.clientUploadId, c[0]]),
+      );
+      expect(callsById.get('cid-cold-r2-true')?.preferRelay).toBe(true);
+      expect(callsById.get('cid-cold-legacy')?.preferRelay).toBeUndefined();
+    } finally {
+      setServerR2RelayEnabled(false);
     }
   });
 });

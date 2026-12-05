@@ -318,4 +318,30 @@ describe('TransportSessionRuntime command mode', () => {
     await runtime.kill({ preserveTransportQueue: true });
   }, 30_000);
 
+  it('appends messages starting with Unix paths natively while blocking unsupported control commands', async () => {
+    const { runtime, provider } = await nativeAppendHarness('deck_unix_path_append');
+    const unixPathMsg = '/www/ztx-new/secrets/admin-credentials.json 下载到本机';
+    expect(runtime.send(unixPathMsg, 'unix-path-1', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+    expect(runtime.send('/handoff', 'ctrl-handoff', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+    expect(runtime.send('/fast on', 'ctrl-fast', undefined, undefined, { deliveryMode: 'append' })).toBe('queued');
+
+    await vi.waitFor(() => {
+      expect(provider.notifyActiveDelegation).toHaveBeenCalledWith(
+        'provider-session-1',
+        expect.objectContaining({ text: unixPathMsg }),
+      );
+    }, { timeout: 5_000 });
+
+    const snapshot = getTransportQueueStore().readSnapshotForRecipient('deck_unix_path_append', null);
+    const handoffEntry = snapshot.pendingMessageEntries.find((entry) => entry.clientMessageId === 'ctrl-handoff');
+    const fastEntry = snapshot.pendingMessageEntries.find((entry) => entry.clientMessageId === 'ctrl-fast');
+    expect(runtime.pendingEntries.map((entry) => entry.clientMessageId)).toEqual(['ctrl-handoff', 'ctrl-fast']);
+    expect(handoffEntry?.appendFallbackReason).toBe('control_unsupported');
+    expect(fastEntry?.appendFallbackReason).toBe('control_unsupported');
+
+    await expect(runtime.appendPendingMessagesToActiveTurn(['ctrl-handoff'], 'handoff-note')).resolves.toEqual({ status: 'control_unsupported' });
+    await expect(runtime.appendPendingMessagesToActiveTurn(['ctrl-fast'], 'fast-note')).resolves.toEqual({ status: 'control_unsupported' });
+    await runtime.kill();
+  });
+
 });

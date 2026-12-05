@@ -29,7 +29,11 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import { resetConfigCache, setDaemonAutoUpgrade } from '../../src/config.js';
 import {
   DAEMON_STARTUP_PHASES,
   DAEMON_UPGRADE_BLOCK_REASON,
@@ -161,7 +165,12 @@ vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
-    writeFileSync: vi.fn(captureWriteFileSync),
+    writeFileSync: vi.fn((path: any, data: any, options?: any) => {
+      if (typeof path === 'string' && path.includes('imcodes-upgrade-gate-cfg-')) {
+        return actual.writeFileSync(path, data, options);
+      }
+      return captureWriteFileSync(path, data);
+    }),
     // The staged POSIX upgrade copies its installer into the (mocked, never created) script dir.
     copyFileSync: vi.fn(),
     mkdtempSync: vi.fn(() => '/tmp/imcodes-upgrade-gate-test'),
@@ -294,7 +303,14 @@ vi.mock('../../src/daemon/openspec-auto-deliver-orchestrator.js', async (importO
   };
 });
 
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
+import * as daemonRuntimeUpgrade from '../../src/daemon/daemon-runtime-upgrade.js';
+import * as directFileTransfer from '../../src/daemon/direct-file-transfer.js';
+import { DaemonRemoteDesktop } from '../../src/daemon/remote-desktop-daemon.js';
+import { setDaemonRemoteDesktop } from '../../src/daemon/remote-desktop-registry.js';
+import { REMOTE_DESKTOP_MSG, REMOTE_DESKTOP_TERMINAL_REASON } from '../../shared/remote-desktop.js';
 import { registerMasterCompaction, resumeAcceptingMasterCompactions } from '../../src/daemon/master-compaction-registry.js';
 import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
 import { __beginUpgradeReadinessTrackingForTests, __resetUpgradeReadinessForTests } from '../../src/daemon/upgrade-readiness.js';
@@ -774,6 +790,58 @@ describe('daemon.upgrade: forced manual upgrade skips only the busy gates', () =
     expect(mocks.spawnCalls).toEqual([]);
   });
 
+  it('picks up live config.yaml autoUpgrade toggles without restarting, leaves manual upgrades open, and keeps env override', async () => {
+    const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const isolatedHome = realFs.mkdtempSync(join(tmpdir(), 'imcodes-upgrade-gate-cfg-'));
+    process.env.IMCODES_HOME = isolatedHome;
+    resetConfigCache();
+    cleanups.push(() => {
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      resetConfigCache();
+      rmSync(isolatedHome, { recursive: true, force: true });
+    });
+
+    setDaemonAutoUpgrade(false);
+    const blockedLink = await run({ source: 'auto' });
+    expect(getBlockedMessage(blockedLink)).toEqual({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED,
+      disabledBy: 'config',
+    });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    // Manual forced upgrades remain unaffected while config.yaml disables auto-upgrade.
+    const manualLink = await run({ source: 'manual', [DAEMON_UPGRADE_FORCE_FIELD]: true });
+    await waitForCondition(() => mocks.spawnCalls.length > 0, 5000);
+    expect(getBlockedMessage(manualLink)).toBeUndefined();
+    expect(mocks.spawnCalls).toHaveLength(1);
+    mocks.spawnedChildren[0]?.emit('exit', 1, null);
+    mocks.spawnCalls.length = 0;
+    mocks.spawnedChildren.length = 0;
+
+    // IMCODES_DISABLE_AUTO_UPGRADE still overrides config.yaml true -> disabledBy: 'env'.
+    setDaemonAutoUpgrade(true);
+    process.env.IMCODES_DISABLE_AUTO_UPGRADE = '1';
+    const envBlockedLink = await run({ source: 'auto' });
+    expect(getBlockedMessage(envBlockedLink)).toEqual({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.AUTO_UPGRADE_DISABLED,
+      disabledBy: 'env',
+    });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    // Clearing the env var with config.yaml=true unblocks source:auto live without restarting.
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+    const resumedLink = await run({ source: 'auto' });
+    await waitForCondition(() => mocks.spawnCalls.length > 0, 5000);
+    expect(getBlockedMessage(resumedLink)).toBeUndefined();
+    expect(mocks.spawnCalls).toHaveLength(1);
+    mocks.spawnedChildren[0]?.emit('exit', 1, null);
+    resumeAcceptingMasterCompactions();
+  });
+
   it('keeps the safety pre-flights for a forced upgrade: it never downgrades', async () => {
     addTransportSession('deck_force_brain', { status: 'thinking' });
     // 0.0.1 is older than the running daemon: refused with or without force.
@@ -1050,7 +1118,9 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
     __resetUpgradeReadinessForTests();
   });
   afterEach(() => {
+    setDaemonRemoteDesktop(null);
     __resetUpgradeReadinessForTests();
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
@@ -1138,5 +1208,286 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
 
   it('a process that never began tracking (CLI, tools, tests) is not held', async () => {
     await proceeded(await run({ source: 'auto' }));
+  });
+
+  it('blocks non-forced upgrades while Remote Desktop has active connections (immune to MAX_UPGRADE_DEFER_MS) and closes mid-download TOCTOU', async () => {
+    let rdActive = true;
+    setDaemonRemoteDesktop({ hasActiveConnections: () => rdActive } as never);
+
+    // 1) Initial busy gate blocks auto and unforced manual (even after long deferral — never overridden by MAX_UPGRADE_DEFER_MS).
+    const autoLink = await run({ source: 'auto' });
+    expect(getBlockedMessage(autoLink)).toMatchObject({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    const manualUnforced = await run({ source: 'manual' });
+    expect(getBlockedMessage(manualUnforced)).toMatchObject({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    // 2) TOCTOU: RD is idle at initial gate, then becomes active during async registry/R2 download -> blocks right before spawn WITHOUT calling quiesceDirectFileTransferNative!
+    const quiesceSpy = vi.spyOn(directFileTransfer, 'quiesceDirectFileTransferNative');
+    quiesceSpy.mockClear();
+    rdActive = false;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      rdActive = true; // RD connects mid-download!
+      return new Response(JSON.stringify({ version: '99.99.99-test' }), { status: 200 });
+    }));
+    const toctouLink = await run({ source: 'auto', targetVersion: 'latest' });
+    await waitForCondition(() => Boolean(getBlockedMessage(toctouLink)), 5000).catch(() => {});
+    expect(getBlockedMessage(toctouLink)).toMatchObject({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY });
+    expect(mocks.spawnCalls).toEqual([]);
+    expect(quiesceSpy).not.toHaveBeenCalled();
+
+    // 2b) Once RD becomes idle, repeated upgrade completes download -> quiesceDirectFileTransferNative ONCE -> spawns ONCE!
+    rdActive = false;
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ version: '99.99.99-test' }), { status: 200 })));
+    const idleRetryLink = await run({ source: 'auto', targetVersion: 'latest' });
+    await proceeded(idleRetryLink);
+    expect(quiesceSpy).toHaveBeenCalledTimes(1);
+
+    // 3) Explicit manual force:true still honors operator confirmation even when RD is active.
+    const forcedLink = await run({ source: 'manual', [DAEMON_UPGRADE_FORCE_FIELD]: true });
+    await proceeded(forcedLink);
+  });
+
+  it('releases RD commit fence on POSIX child exit (75 & 0) and error while isolating newer overlapping fences', async () => {
+    const rdSent: Array<Record<string, unknown>> = [];
+    const rd = new DaemonRemoteDesktop({
+      platform: 'win32',
+      arch: 'x64',
+      root: '/tmp/nonexistent-rd-fence-posix',
+      trustedSignerSha256: 'a'.repeat(64),
+      send: (msg) => { rdSent.push(msg); },
+      resolveArtifact: () => null,
+      createHost: () => ({
+        handle: async () => true,
+        close: () => {},
+        hasTrackedSessions: () => false,
+        activeConnections: () => [],
+      }),
+    });
+    setDaemonRemoteDesktop(rd);
+
+    // 1) Exit 75 (install failure): fenced while running, does NOT release overlapping newer fence, restores PREPARE once all released.
+    await proceeded(await run({ source: 'auto', targetVersion: '99.99.99-test' }));
+    rdSent.length = 0;
+    await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'req-1', sessionId: 'sess-1', capability: 'cap-1' });
+    expect(rdSent.at(-1)).toMatchObject({ type: REMOTE_DESKTOP_MSG.TERMINAL, reason: REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE });
+
+    const overlappingRelease = rd.tryAcquireUpgradeCommitFence();
+    expect(overlappingRelease).not.toBeNull();
+    mocks.spawnedChildren[0]!.emit('exit', 75, null);
+    await flushAsync();
+    expect(mocks.upgradeBlockedReport).toHaveBeenCalledTimes(1);
+    rdSent.length = 0;
+    await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'req-2', sessionId: 'sess-2', capability: 'cap-2' });
+    expect(rdSent.at(-1)).toMatchObject({ type: REMOTE_DESKTOP_MSG.TERMINAL, reason: REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE });
+
+    overlappingRelease!();
+    rdSent.length = 0;
+    await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'req-3', sessionId: 'sess-3', capability: 'cap-3' });
+    expect(rdSent.some((m) => m.reason === REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE)).toBe(false);
+
+    // 2) Exit 0 (no-op / downgrade refused without restart): releases fence cleanly.
+    mocks.spawnCalls.length = 0;
+    mocks.spawnedChildren.length = 0;
+    await proceeded(await run({ source: 'auto', targetVersion: '99.99.99-test' }));
+    mocks.spawnedChildren[0]!.emit('exit', 0, null);
+    rdSent.length = 0;
+    await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'req-4', sessionId: 'sess-4', capability: 'cap-4' });
+    expect(rdSent.some((m) => m.reason === REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE)).toBe(false);
+
+    // 3) Async spawn error event: releases fence cleanly.
+    mocks.spawnCalls.length = 0;
+    mocks.spawnedChildren.length = 0;
+    await proceeded(await run({ source: 'auto', targetVersion: '99.99.99-test' }));
+    mocks.spawnedChildren[0]!.emit('error', new Error('spawn_enoent'));
+    rdSent.length = 0;
+    await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'req-5', sessionId: 'sess-5', capability: 'cap-5' });
+    expect(rdSent.some((m) => m.reason === REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE)).toBe(false);
+  });
+
+  it('tracks bundled handoff_uncertain and Windows upgrade-result.json termination accurately before releasing RD commit fence', async () => {
+    const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const fsMod = await import('node:fs');
+    const realDir = realFs.mkdtempSync(join(tmpdir(), 'imcodes-gate-result-'));
+    const rdSent: Array<Record<string, unknown>> = [];
+    const rd = new DaemonRemoteDesktop({
+      platform: 'win32',
+      arch: 'x64',
+      root: '/tmp/nonexistent-rd-fence-bundled',
+      trustedSignerSha256: 'a'.repeat(64),
+      send: (msg) => { rdSent.push(msg); },
+      resolveArtifact: () => null,
+      createHost: () => ({
+        handle: async () => true,
+        close: () => {},
+        hasTrackedSessions: () => false,
+        activeConnections: () => [],
+      }),
+    });
+    setDaemonRemoteDesktop(rd);
+
+    const origPlatform = process.platform;
+    try {
+      // 1) Bundled handoff_uncertain stays fenced until switch-result.json confirms terminal rolled_back/failed.
+      vi.spyOn(daemonRuntimeUpgrade, 'inspectDaemonRuntimeMode').mockReturnValue({
+        mode: 'bundled',
+        activeRoot: join(realDir, 'rt'),
+        entryScriptPath: join(realDir, 'rt', 'current', 'package', 'dist', 'src', 'index.js'),
+        target: 'linux-x64',
+      } as never);
+      vi.spyOn(daemonRuntimeUpgrade, 'upgradeBundledDaemonRuntime').mockImplementation(async (opts) => {
+        await opts.beforeDetachedHandoff?.();
+        return {
+          status: 'handoff_uncertain',
+          handoffState: 'uncertain',
+          targetVersion: '99.99.99-test',
+          runtimeRoot: join(realDir, 'rt'),
+          releaseDir: join(realDir, 'rt', 'releases', '99.99.99-test'),
+          currentLink: join(realDir, 'rt', 'current'),
+          writableRootKind: 'state_home',
+          detachedScriptDir: realDir,
+          detachedIsolationMode: 'systemd_run',
+          runnerId: 'runner-1',
+          dispatchStage: 'systemd_run',
+          message: 'uncertain',
+        };
+      });
+
+      const bundledLink = await run({ source: 'auto', targetVersion: '99.99.99-test' });
+      await waitForCondition(() => bundledLink.send.mock.calls.some((c) => c[0]?.type === DAEMON_MSG.UPGRADING), 5000);
+      expect(bundledLink.send.mock.calls.map((c) => c[0])).toContainEqual(expect.objectContaining({ type: DAEMON_MSG.UPGRADING }));
+
+      // Still fenced before switch-result.json exists.
+      rdSent.length = 0;
+      await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'b-1', sessionId: 'sb-1', capability: 'cap-b' });
+      expect(rdSent.at(-1)).toMatchObject({ type: REMOTE_DESKTOP_MSG.TERMINAL, reason: REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE });
+
+      // Write rolled_back receipt -> watcher unlocks RD fence.
+      realFs.writeFileSync(join(realDir, 'switch-result.json'), JSON.stringify({ status: 'rolled_back' }));
+      await waitForCondition(() => (rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth === 0, 3000, 25);
+
+      // Verify PREPARE now passes past the fence.
+      rdSent.length = 0;
+      await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'b-2', sessionId: 'sb-2', capability: 'cap-b' });
+      expect(rdSent.some((m) => m.reason === REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE)).toBe(false);
+
+      // 2) Windows legacy upgrade-result.json ('refused' / 'failed') releases fence after launchWindowsUpgrade.
+      vi.restoreAllMocks();
+      setDaemonRemoteDesktop(rd);
+      const winDir = join(realDir, 'win');
+      realFs.mkdirSync(winDir, { recursive: true });
+      vi.mocked(fsMod.mkdtempSync).mockReturnValueOnce(winDir);
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+
+      const winLink = await run({ source: 'auto', targetVersion: '99.99.99-test' });
+      await waitForCondition(() => winLink.send.mock.calls.some((c) => c[0]?.type === DAEMON_MSG.UPGRADING), 5000);
+      expect(winLink.send.mock.calls.map((c) => c[0])).toContainEqual(expect.objectContaining({ type: DAEMON_MSG.UPGRADING }));
+
+      // Fenced while runner hasn't written upgrade-result.json yet.
+      rdSent.length = 0;
+      await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'w-1', sessionId: 'sw-1', capability: 'cap-w' });
+      expect(rdSent.at(-1)).toMatchObject({ type: REMOTE_DESKTOP_MSG.TERMINAL, reason: REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE });
+
+      // Simulate Windows runner completion without restart (refused downgrade / failed).
+      realFs.writeFileSync(join(winDir, 'upgrade-result.json'), JSON.stringify({ status: 'refused' }));
+      await waitForCondition(() => (rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth === 0, 3000, 25);
+      rdSent.length = 0;
+      await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'w-2', sessionId: 'sw-2', capability: 'cap-w' });
+      expect(rdSent.some((m) => m.reason === REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE)).toBe(false);
+
+      // Also verify Windows wscript async error releases its fence immediately.
+      const winErrDir = join(realDir, 'win-err');
+      realFs.mkdirSync(winErrDir, { recursive: true });
+      vi.mocked(fsMod.mkdtempSync).mockReturnValueOnce(winErrDir);
+      mocks.spawnedChildren.length = 0;
+      await run({ source: 'auto', targetVersion: '99.99.99-test' });
+      await waitForCondition(() => mocks.spawnedChildren.length > 0, 5000);
+      mocks.spawnedChildren[0]!.emit('error', new Error('wscript_missing'));
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(0);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+      vi.restoreAllMocks();
+      setDaemonRemoteDesktop(null);
+      realFs.rmSync(realDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps Windows RD commit fence locked while still running past 15m, unlocks on late (>15m) terminal receipt, and unlocks when VBS launcher fails with exit 1', async () => {
+    const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const fsMod = await import('node:fs');
+    const realDir = realFs.mkdtempSync(join(tmpdir(), 'imcodes-gate-win-slow-'));
+    const rdSent: Array<Record<string, unknown>> = [];
+    const rd = new DaemonRemoteDesktop({
+      platform: 'win32',
+      arch: 'x64',
+      root: '/tmp/nonexistent-rd-fence-win-slow',
+      trustedSignerSha256: 'a'.repeat(64),
+      send: (msg) => { rdSent.push(msg); },
+      resolveArtifact: () => null,
+      createHost: () => ({
+        handle: async () => true,
+        close: () => {},
+        hasTrackedSessions: () => false,
+        activeConnections: () => [],
+      }),
+    });
+    setDaemonRemoteDesktop(rd);
+
+    const origPlatform = process.platform;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const waitReal = async (check: () => boolean, maxAttempts = 250) => {
+      for (let i = 0; i < maxAttempts; i++) {
+        if (check()) return;
+        await new Promise<void>((resolve) => {
+          const id = setInterval(() => { clearInterval(id); resolve(); }, 20);
+        });
+      }
+    };
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const winSlowDir = join(realDir, 'slow-win');
+      realFs.mkdirSync(winSlowDir, { recursive: true });
+      vi.mocked(fsMod.mkdtempSync).mockReturnValueOnce(winSlowDir);
+
+      const serverLink = { send: vi.fn() } as { send: ReturnType<typeof vi.fn> };
+      handleWebCommand({ type: 'daemon.upgrade', targetVersion: '99.99.99-test', source: 'auto' }, serverLink as any);
+      await waitReal(() => serverLink.send.mock.calls.some((c) => c[0]?.type === DAEMON_MSG.UPGRADING));
+      expect(serverLink.send.mock.calls.map((c) => c[0])).toContainEqual(expect.objectContaining({ type: DAEMON_MSG.UPGRADING }));
+
+      // 1) Still running at 16 minutes (> 15m memory freeze watchdog) without result file -> stays fenced!
+      await vi.advanceTimersByTimeAsync(16 * 60_000);
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(1);
+      rdSent.length = 0;
+      await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'wslow-1', sessionId: 'sslow-1', capability: 'cap-s' });
+      expect(rdSent.at(-1)).toMatchObject({ type: REMOTE_DESKTOP_MSG.TERMINAL, reason: REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE });
+
+      // 2) Late terminal failure (>15m, e.g. dual tgz + npm fallback finished at 16m30s) -> unlocks RD fence!
+      realFs.writeFileSync(join(winSlowDir, 'upgrade-result.json'), JSON.stringify({ status: 'failed' }));
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(0);
+      rdSent.length = 0;
+      await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'wslow-2', sessionId: 'sslow-2', capability: 'cap-s' });
+      expect(rdSent.some((m) => m.reason === REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE)).toBe(false);
+
+      // 3) VBS launched wscript successfully, WshShell.Run failed and VBS exited 1 -> unlocks immediately!
+      const winVbsFailDir = join(realDir, 'vbs-fail');
+      realFs.mkdirSync(winVbsFailDir, { recursive: true });
+      vi.mocked(fsMod.mkdtempSync).mockReturnValueOnce(winVbsFailDir);
+      mocks.spawnedChildren.length = 0;
+      const serverLink2 = { send: vi.fn() } as { send: ReturnType<typeof vi.fn> };
+      handleWebCommand({ type: 'daemon.upgrade', targetVersion: '99.99.99-test', source: 'auto' }, serverLink2 as any);
+      await waitReal(() => mocks.spawnedChildren.length > 0 && serverLink2.send.mock.calls.some((c) => c[0]?.type === DAEMON_MSG.UPGRADING));
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(1);
+      mocks.spawnedChildren[0]!.emit('exit', 1, null);
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+      vi.restoreAllMocks();
+      setDaemonRemoteDesktop(null);
+      realFs.rmSync(realDir, { recursive: true, force: true });
+    }
   });
 });

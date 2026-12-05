@@ -5,6 +5,7 @@ import { NODE_ROLE } from '../../shared/remote-exec.js';
 
 const mockResolveServerRole = vi.fn<() => Promise<'owner' | 'admin' | 'member' | 'none'>>();
 const mockResolveServerMembershipRole = vi.fn<() => Promise<'owner' | 'admin' | 'member' | 'none'>>();
+const mockResolveEffectiveShareCoverage = vi.fn();
 const mockResolveSharedMachineAuthority = vi.fn();
 const mockIsSharedOrContributedServer = vi.fn<() => Promise<boolean>>();
 const mockGetServerById = vi.fn();
@@ -37,6 +38,14 @@ vi.mock('../src/security/daemon-auth.js', () => ({
 vi.mock('../src/share/shared-machine-authority.js', () => ({
   resolveSharedMachineAuthority: (...args: unknown[]) => mockResolveSharedMachineAuthority(...args),
 }));
+
+vi.mock('../src/db/tab-sharing.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/db/tab-sharing.js')>('../src/db/tab-sharing.js');
+  return {
+    ...actual,
+    resolveEffectiveShareCoverage: (...args: unknown[]) => mockResolveEffectiveShareCoverage(...args),
+  };
+});
 
 vi.mock('../src/security/server-share-boundary.js', () => ({
   isSharedOrContributedServer: (...args: unknown[]) => mockIsSharedOrContributedServer(...args as []),
@@ -83,6 +92,11 @@ describe('participant owner-parity vs share-invite denial', () => {
     vi.clearAllMocks();
     mockResolveServerRole.mockResolvedValue('owner');
     mockResolveServerMembershipRole.mockResolvedValue('none');
+    mockResolveEffectiveShareCoverage.mockResolvedValue({
+      effectiveRole: 'participant',
+      highestShareTarget: { kind: 'server', serverId: 'srv-shared' },
+      canAccessServer: true,
+    });
     mockResolveSharedMachineAuthority.mockResolvedValue({
       kind: 'participant',
       actorUserId: 'participant-user',
@@ -96,7 +110,7 @@ describe('participant owner-parity vs share-invite denial', () => {
     mockSendOutbound.mockResolvedValue(undefined);
   });
 
-  it('ownedDaemonServerId grants whole-server participants owner parity for machine agent config routes', async () => {
+  it('ownedDaemonServerId grants whole-server participants owner parity while strictly denying viewers and non-members', async () => {
     const { ownedDaemonServerId } = await import('../src/routes/owned-daemon-request.js');
     const app = new Hono();
     app.get('/test', async (c) => {
@@ -111,9 +125,60 @@ describe('participant owner-parity vs share-invite denial', () => {
       return c.json(resolved);
     });
 
-    const res = await app.request('/test?serverId=srv-shared');
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ serverId: 'srv-shared' });
+    // Whole-server participant even when resolveServerMembershipRole === 'none' -> 200
+    const allowedParticipant = await app.request('/test?serverId=srv-shared');
+    expect(allowedParticipant.status).toBe(200);
+    expect(await allowedParticipant.json()).toEqual({ serverId: 'srv-shared' });
+
+    // Whole-server participant who also holds a plain team `'member'` role on the server -> 200 (MCP/Skills parity without widening resolveServerRole)
+    mockResolveServerMembershipRole.mockResolvedValueOnce('member');
+    mockResolveEffectiveShareCoverage.mockResolvedValueOnce({
+      effectiveRole: 'participant',
+      highestShareTarget: { kind: 'server', serverId: 'srv-shared' },
+      canAccessServer: true,
+    });
+    const allowedMemberWithWholeShare = await app.request('/test?serverId=srv-shared');
+    expect(allowedMemberWithWholeShare.status).toBe(200);
+    expect(await allowedMemberWithWholeShare.json()).toEqual({ serverId: 'srv-shared' });
+
+    // Real owner: resolveServerMembershipRole === 'owner' -> 200 (no share lookup needed)
+    mockResolveServerMembershipRole.mockResolvedValueOnce('owner');
+    mockResolveEffectiveShareCoverage.mockResolvedValueOnce(null);
+    const allowedOwner = await app.request('/test?serverId=srv-shared');
+    expect(allowedOwner.status).toBe(200);
+    expect(await allowedOwner.json()).toEqual({ serverId: 'srv-shared' });
+
+    // Viewer / non-member / session-only share / disabled user: coverage !== participant -> 403
+    mockResolveServerMembershipRole.mockResolvedValueOnce('member');
+    mockResolveEffectiveShareCoverage.mockResolvedValueOnce({
+      effectiveRole: 'viewer',
+      highestShareTarget: { kind: 'server', serverId: 'srv-shared' },
+      canAccessServer: true,
+    });
+    const deniedViewer = await app.request('/test?serverId=srv-shared');
+    expect(deniedViewer.status).toBe(403);
+    expect(await deniedViewer.json()).toEqual({ error: 'forbidden' });
+
+    mockResolveServerMembershipRole.mockResolvedValueOnce('none');
+    mockResolveEffectiveShareCoverage.mockResolvedValueOnce(null);
+    const denied = await app.request('/test?serverId=srv-shared');
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toEqual({ error: 'forbidden' });
+
+    // Verify real resolveServerRole (actual module, not mocked) keeps `'member'` strict even when whole-server participant share exists
+    const actualAuth = await vi.importActual<typeof import('../src/security/authorization.js')>('../src/security/authorization.js');
+    const fakeMemberWithShareDb = {
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM servers')) {
+          return { user_id: 'owner-user', owner_status: 'active', actor_status: 'active' };
+        }
+        if (sql.includes('FROM machine_groups')) {
+          return { role: 'member' };
+        }
+        return null;
+      }),
+    };
+    expect(await actualAuth.resolveServerRole(fakeMemberWithShareDb as never, 'srv-shared', 'participant-user')).toBe('member');
   });
 
   it('serverRoutes blocks whole-server participant rename/delete and blocks participant_daemon on daemon config/binding routes while keeping runtime-config read', async () => {

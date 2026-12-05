@@ -22,6 +22,14 @@ export const SYNCED_PROJECTION_MEMORY_SCOPES = [
 ] as const satisfies readonly (OwnerPrivateMemoryScope | ReplicableSharedProjectionScope)[];
 export type SharedContextProjectionScope = (typeof SYNCED_PROJECTION_MEMORY_SCOPES)[number];
 
+export const MEMORY_RETIREMENT_ALLOW = 'GET, POST';
+export const MEMORY_RETIREMENT_EVENT = {
+  archive: 'memory_archive',
+  delete: 'memory_delete',
+  supersede: 'memory_supersede',
+} as const;
+export const MEMORY_RETIREMENT_ALREADY_DELETED = 'already_deleted';
+
 export const SEARCH_REQUEST_SCOPE_ALIASES = ['owner_private', 'shared', 'all_authorized'] as const;
 export type SearchRequestScopeAlias = (typeof SEARCH_REQUEST_SCOPE_ALIASES)[number];
 export type SearchRequestScope = SearchRequestScopeAlias | MemoryScope;

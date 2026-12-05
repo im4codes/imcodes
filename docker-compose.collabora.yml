@@ -1,0 +1,35 @@
+# Collabora Online deployment overlay.
+# Extends docker-compose.yml with a containerized Collabora Online Development Edition (CODE) instance.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.collabora.yml up -d
+
+services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+      ONLYOFFICE_ENABLED: "false"
+      COLLABORA_ENABLED: "true"
+      COLLABORA_PUBLIC_URL: "${COLLABORA_PUBLIC_URL:-https://${DOMAIN}/collabora}"
+      COLLABORA_INTERNAL_URL: "${COLLABORA_INTERNAL_URL:-http://collabora:9980}"
+      COLLABORA_WOPI_SECRET: "${COLLABORA_WOPI_SECRET:-}"
+      COLLABORA_WOPI_HOST_URL: "${COLLABORA_WOPI_HOST_URL:-http://server:${COLLABORA_WOPI_INTERNAL_PORT:-19139}}"
+      COLLABORA_WOPI_INTERNAL_HOST: "${COLLABORA_WOPI_INTERNAL_HOST:-0.0.0.0}"
+      COLLABORA_WOPI_INTERNAL_PORT: "${COLLABORA_WOPI_INTERNAL_PORT:-19139}"
+
+  onlyoffice:
+    profiles:
+      - onlyoffice-disabled
+
+  collabora:
+    image: collabora/code:latest
+    restart: unless-stopped
+    cap_add:
+      - MKNOD
+    environment:
+      aliasgroup1: "https://${DOMAIN}:443,http://server:${COLLABORA_WOPI_INTERNAL_PORT:-19139}"
+      server_name: "${DOMAIN}"
+      DONT_GEN_SSL_CERT: "true"
+      extra_params: "--o:ssl.enable=false --o:ssl.termination=true --o:net.service_root=/collabora --o:welcome.enable=false"
+    volumes:
+      - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro
+      - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro

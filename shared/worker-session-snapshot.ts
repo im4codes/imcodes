@@ -36,6 +36,7 @@ export interface WorkerSessionSnapshot {
   active_model?: string | null;
   effort?: TransportEffortLevel | null;
   transport_config?: Record<string, unknown> | null;
+  updated_at?: number | null;
 }
 
 export interface WorkerSubSessionSnapshot {
@@ -48,6 +49,7 @@ export interface WorkerSubSessionSnapshot {
   active_model?: string | null;
   effort?: TransportEffortLevel | null;
   transport_config?: Record<string, unknown> | null;
+  updated_at?: number | null;
 }
 
 export interface WorkerSessionSnapshotCompleteResponse {
@@ -132,6 +134,10 @@ function normalizeEffort(value: unknown, field: string, issues: string[]): Trans
   return undefined;
 }
 
+function normalizeNumericTimestamp(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
 export function normalizeWorkerSessionRows(input: unknown): NormalizedRows<WorkerSessionSnapshot> {
   if (!Array.isArray(input)) return { ok: false, rows: [], issues: ['sessions: expected array'] };
   const rows: WorkerSessionSnapshot[] = [];
@@ -164,6 +170,7 @@ export function normalizeWorkerSessionRows(input: unknown): NormalizedRows<Worke
     const activeModel = optionalString(item.active_model, `${prefix}.active_model`, issues);
     const effort = normalizeEffort(item.effort, `${prefix}.effort`, issues);
     const transportConfig = parseTransportConfig(item.transport_config, `${prefix}.transport_config`, issues);
+    const updatedAt = normalizeNumericTimestamp(item.updated_at);
 
     if (
       typeof name === 'string'
@@ -186,6 +193,7 @@ export function normalizeWorkerSessionRows(input: unknown): NormalizedRows<Worke
         ...(activeModel !== undefined ? { active_model: activeModel } : {}),
         ...(effort !== undefined ? { effort } : {}),
         ...(transportConfig !== undefined ? { transport_config: transportConfig } : {}),
+        ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
       });
     }
   });
@@ -219,6 +227,7 @@ export function normalizeWorkerSubSessionRows(input: unknown): NormalizedRows<Wo
     const activeModel = optionalString(item.active_model, `${prefix}.active_model`, issues);
     const effort = normalizeEffort(item.effort, `${prefix}.effort`, issues);
     const transportConfig = parseTransportConfig(item.transport_config, `${prefix}.transport_config`, issues);
+    const updatedAt = normalizeNumericTimestamp(item.updated_at);
 
     if (typeof id === 'string' && id.length > 0 && typeof type === 'string' && isSessionAgentType(type)) {
       rows.push({
@@ -231,6 +240,7 @@ export function normalizeWorkerSubSessionRows(input: unknown): NormalizedRows<Wo
         ...(activeModel !== undefined ? { active_model: activeModel } : {}),
         ...(effort !== undefined ? { effort } : {}),
         ...(transportConfig !== undefined ? { transport_config: transportConfig } : {}),
+        ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
       });
     }
   });

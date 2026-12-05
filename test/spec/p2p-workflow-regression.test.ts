@@ -2452,7 +2452,12 @@ describe('p2p-workflow reverse-regression', () => {
     const bridge = read('server/src/ws/bridge.ts');
     const handlerAnchor = bridge.text.indexOf('handleBrowserConnection(ws: WebSocket');
     expect(handlerAnchor, 'handleBrowserConnection must exist in bridge').toBeGreaterThan(0);
-    const handlerWindow = bridge.text.slice(handlerAnchor, handlerAnchor + 4000);
+    const subAfterAnchor = bridge.text.slice(handlerAnchor);
+    const nextMethodMatch = subAfterAnchor.slice(1).match(/\n  (?:private |public |protected )?(?:async )?[a-zA-Z_$][\w$]*\(/);
+    const handlerEnd = nextMethodMatch?.index != null
+      ? handlerAnchor + 1 + nextMethodMatch.index
+      : bridge.text.length;
+    const handlerWindow = bridge.text.slice(handlerAnchor, handlerEnd);
     expect(
       /this\.daemonP2pWorkflowCapabilities/.test(handlerWindow),
       'handleBrowserConnection must inspect the cached daemon capabilities',

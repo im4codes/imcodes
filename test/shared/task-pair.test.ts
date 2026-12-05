@@ -6,6 +6,7 @@ import {
   TASK_PAIR_ECONOMY_POOL_SHORT_RULE,
   TASK_PAIR_NEEDS_DECISION_RULE,
   TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
+  TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE,
   TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT,
   TASK_PAIR_AUDITOR_PROPOSAL_RULE,
   TASK_PAIR_BRAIN_REPORTING_RULE,
@@ -979,6 +980,10 @@ describe('pair contract consistency regressions', () => {
 
   it('keeps NEEDS_DECISION the sole idle-Brain exception without teaching lifecycle markers', () => {
     expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('sole Brain-only heartbeat-pause marker exception');
+    expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('`ask_question` / `AskUserQuestion` / `request_user_input`');
+    expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('first marked `(Recommended)`');
+    expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('iOS Lock Screen / Watch prompts and auto-preselects the recommended option');
+    expect(TASK_PAIR_NEEDS_DECISION_RULE).toContain('fall back to plain text only if no interactive question tool exists');
     expect(TASK_PAIR_BRAIN_MCP_ONLY_RULE).toContain('sole idle-Brain heartbeat-pause exception');
     expect(TASK_PAIR_BRAIN_MCP_ONLY_RULE).toContain('never for pair lifecycle');
     expect(TASK_PAIR_BRAIN_MCP_ONLY_RULE).not.toMatch(/<!--\s*IMCODES_TASK/);
@@ -1029,5 +1034,18 @@ describe('pair contract consistency regressions', () => {
     });
     expect(mcpRejected.intents).toEqual([]);
     expect(mcpRejected.pair?.capCounts.policy_rejection).toBeUndefined();
+  });
+
+  it('includes unconfigured execution pool auto-config, known reuse, unknown research, and empty-preset ask-user boundary in Brain contract', () => {
+    const contract = buildTaskPairMarkerContract();
+    expect(contract).toContain(TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE);
+    expect(contract).toContain('execution_pool_get');
+    expect(contract).toContain('execution_pool_set');
+    expect(contract).toContain('learnedModelTiers');
+    expect(contract).toContain('unknownModels');
+    expect(contract).toContain('search_web');
+    expect(contract).toContain('recommended: true');
+    expect(contract).toContain('recommendedPresets is empty');
+    expect(contract).toContain('Settings → Execution Pool');
   });
 });

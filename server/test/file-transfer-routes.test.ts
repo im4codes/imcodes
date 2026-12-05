@@ -1,18 +1,30 @@
-import { R2_RELAY_MSG, R2_RELAY_PHASE, R2_RELAY_LIMITS } from '../../shared/r2-relay.js';
+import { R2_RELAY_ERROR, R2_RELAY_MSG, R2_RELAY_PHASE, R2_RELAY_LIMITS } from '../../shared/r2-relay.js';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
+import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
+import { ACCEPT_ENCODING_HEADER, CONTENT_ENCODING_HEADER } from '../../shared/http-header-names.js';
 import {
   FILE_TRANSFER_LIMITS,
+  fileTransferUploadTimeoutMs,
   FILE_TRANSFER_DIRECTORY_CAPABILITY,
   FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY,
   FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
   FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
   FILE_TRANSFER_PATH_MAX_BYTES,
   FILE_TRANSFER_MSG,
+  FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
   FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
   FILE_TRANSFER_RELAY_HEADER,
   formatFileTransferRangeRequest,
 } from '../../shared/transport/file-transfer.js';
+import {
+  createProjectFileHandle,
+  handleFileDownload,
+  handleFileUpload,
+} from '../../src/daemon/file-transfer-handler.js';
 import { DIRECT_FILE_TRANSFER_UPLOAD_RECOVERY_CAPABILITY } from '../../shared/direct-file-transfer.js';
 import {
   MACHINE_DIRECT_FILE_TRANSFER_CAPABILITY,
@@ -48,6 +60,16 @@ vi.mock('../src/security/authorization.js', () => ({
     }
     return next();
   },
+  resolveAuthOutcomeFresh: async (c: { req: { header: (name: string) => string | undefined } }) => {
+    if (!c.req.header('Authorization')) return { auth: null };
+    return {
+      auth: {
+        userId: 'user-1',
+        role: 'owner',
+        ...(c.req.header('X-Server-Id') ? { nodeRole: 'full', serverId: c.req.header('X-Server-Id')! } : {}),
+      },
+    };
+  },
   resolveServerRole: vi.fn().mockResolvedValue('owner'),
 }));
 
@@ -77,6 +99,7 @@ vi.mock('../src/security/crypto.js', () => ({
 }));
 
 import { fileTransferRoutes } from '../src/routes/file-transfer.js';
+import logger from '../src/util/logger.js';
 
 function makeApp(serverUrl = 'http://localhost', r2Enabled = false): Hono {
   const app = new Hono();
@@ -107,6 +130,15 @@ function mockSharedFileAccess(role: 'viewer' | 'participant'): void {
       coverage: { target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_project_brain' } },
     },
   });
+}
+
+function stagedObjectHead(init: RequestInit | undefined, size: number, compressible = true): Response {
+  const encoding = new Headers(init?.headers).get(ACCEPT_ENCODING_HEADER);
+  // R2 can omit Content-Length when it negotiates compression for text objects.
+  const headers: HeadersInit = compressible && encoding !== 'identity'
+    ? { [CONTENT_ENCODING_HEADER]: 'gzip' }
+    : { 'content-length': String(size) };
+  return new Response(null, { headers });
 }
 
 describe('file-transfer upload route', () => {
@@ -229,13 +261,59 @@ describe('file-transfer upload route', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it('rejects R2 upload size mismatches before daemon fetch', async () => {
+  it.each([
+    { filename: 'page.html', size: 456_300, compressible: true },
+    { filename: 'notes.md', size: 456_300, compressible: true },
+    { filename: 'image.png', size: 456_300, compressible: false },
+    { filename: 'empty.bin', size: 0, compressible: false },
+  ])('commits R2 upload $filename using identity HEAD and preserves name and size', async ({ filename, size, compressible }) => {
     const app = makeApp('http://localhost', true);
-    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', { method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ filename: 'a.bin', size: 5 }) });
+    const headers = { Authorization: 'Bearer test' };
+    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers, body: JSON.stringify({ filename, size }),
+    });
+    expect(staged.status).toBe(200);
     const { id } = await staged.json() as { id: string };
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { headers: { 'content-length': '6' } })));
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => stagedObjectHead(init, size, compressible));
+    vi.stubGlobal('fetch', fetch);
     try {
-      expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers: { Authorization: 'Bearer test' } })).status).toBe(400);
+      const commit = await app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers });
+      expect(commit.status).toBe(200);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls[0]![1].method).toBe('HEAD');
+      expect(new Headers(fetch.mock.calls[0]![1].headers).get(ACCEPT_ENCODING_HEADER)).toBe('identity');
+      expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1);
+      expect(sendFileTransferRequestMock.mock.calls[0]![1]).toMatchObject({
+        type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+        originalName: filename,
+        size,
+      });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each([
+    { size: 5, length: '6' },
+    { size: 0, length: undefined },
+    { size: 0, length: '' },
+    { size: 0, length: '0x0' },
+    { size: 0, length: '0e0' },
+    { size: 0, length: '0, 0' },
+    { size: 0, length: '9007199254740992' },
+  ])('rejects invalid R2 HEAD length $length for $size bytes before daemon fetch', async ({ size, length }) => {
+    const app = makeApp('http://localhost', true);
+    const headers = { Authorization: 'Bearer test' };
+    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers, body: JSON.stringify({ filename: 'a.bin', size }),
+    });
+    expect(staged.status).toBe(200);
+    const { id } = await staged.json() as { id: string };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, {
+      headers: length === undefined ? {} : { 'content-length': length },
+    })));
+    try {
+      const commit = await app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers });
+      expect(commit.status).toBe(400);
+      await expect(commit.json()).resolves.toEqual({ error: R2_RELAY_ERROR.INVALID });
       expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
@@ -697,7 +775,7 @@ describe('file-transfer upload route', () => {
     );
   });
 
-  it('allows a group participant to browse a controlled-node directory without file-fetch authority', async () => {
+  it('allows a group participant to browse a controlled-node directory without extra exec_granted', async () => {
     queryOneMock.mockResolvedValue({ user_id: 'owner-1', node_role: 'controlled', exec_enabled: true, revoked_at: null, access_role: 'participant', access_source: 'group', exec_granted: false });
     sendFileTransferRequestMock.mockResolvedValueOnce({
       type: FILE_TRANSFER_MSG.DIRECTORY_LIST_DONE,
@@ -724,6 +802,40 @@ describe('file-transfer upload route', () => {
       undefined,
       1,
     );
+  });
+
+  it('allows a direct participant to browse a controlled-node directory without extra exec_granted', async () => {
+    queryOneMock.mockResolvedValue({ user_id: 'owner-1', node_role: 'controlled', exec_enabled: true, revoked_at: null, access_role: 'participant', access_source: 'share', exec_granted: false });
+    sendFileTransferRequestMock.mockResolvedValueOnce({
+      type: FILE_TRANSFER_MSG.DIRECTORY_LIST_DONE,
+      requestId: 'a'.repeat(32),
+      path: ':drives:',
+      resolvedPath: '__imcodes_windows_drives__',
+      entries: [{ name: 'C:\\', path: 'C:\\', isDir: true, hidden: false }],
+    });
+    const res = await makeApp().request('/api/server/controlled-1/machine-file-list', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer browser', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: ':drives:' }),
+    });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({
+      ok: true,
+      resolvedPath: '__imcodes_windows_drives__',
+      entries: [{ name: 'C:\\', path: 'C:\\', isDir: true, hidden: false }],
+    });
+  });
+
+  it('denies directory browsing when the controlled node exec_enabled switch is off', async () => {
+    queryOneMock.mockResolvedValue({ user_id: 'owner-1', node_role: 'controlled', exec_enabled: false, revoked_at: null, access_role: 'participant', access_source: 'group', exec_granted: false });
+    const res = await makeApp().request('/api/server/controlled-1/machine-file-list', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer browser', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: ':drives:' }),
+    });
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toEqual({ error: 'exec_disabled' });
+    expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
   });
 
   it('keeps an explicit viewer denied for controlled-node directory browsing', async () => {
@@ -2027,5 +2139,1015 @@ describe('file-transfer download route: nothing renders as a document on the app
     expect(zip.headers.get('content-disposition')).toMatch(/^attachment; filename="bundle.zip"/);
     const text = await downloadInline('text/plain', '说明.txt', 'hello');
     expect(text.headers.get('content-disposition')).toContain("filename*=UTF-8''%E8%AF%B4%E6%98%8E.txt");
+  });
+});
+
+describe('F1 sharedActor server->daemon propagation and capability gating', () => {
+  beforeEach(() => {
+    sendFileTransferRequestMock.mockReset();
+    isDaemonConnectedMock.mockReset().mockReturnValue(true);
+    hasDaemonCapabilityMock.mockReset().mockReturnValue(true);
+    daemonConnectionGenerationMock.mockReset().mockReturnValue(1);
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    mockResolveHttpShareAccess.mockReset().mockResolvedValue({ membership: 'none', actor: { kind: 'none', effectiveActorRole: null, coverage: null } });
+    mockResolveHttpShareAccessForCoveredSession.mockReset();
+    queryOneMock.mockReset().mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM users')) return { id: 'user-1', status: 'active' };
+      return { user_id: 'user-1', node_role: 'full', exec_enabled: true, revoked_at: null, access_role: 'owner', access_source: 'owner', exec_granted: false };
+    });
+  });
+
+  function mockShareRole(role: 'participant' | 'owner', kind: 'main' | 'server' = 'main') {
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'share-denied' });
+    const coverage = kind === 'server'
+      ? { target: { kind: 'server', serverId: 'srv-1' } }
+      : { target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_project_brain' } };
+    const result = {
+      membership: 'none',
+      actor: { kind: 'share', effectiveActorRole: role, coverage },
+    };
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue(result);
+    mockResolveHttpShareAccess.mockResolvedValue(result);
+  }
+
+  it('attaches sharedActor across upload_fetch, inline file.upload, download-token, download_stream, base64 download, and R2 relay for participants while omitting for owners', async () => {
+    mockShareRole('participant', 'main');
+    sendFileTransferRequestMock.mockResolvedValue({
+      type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+      attachment: { id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt', source: 'upload', daemonPath: '/tmp/upload.txt', downloadable: true },
+    });
+
+    // 1) POST /upload -> file.upload_fetch
+    const form1 = new FormData();
+    form1.append('file', new File(['hi'], 'hi.txt', { type: 'text/plain' }));
+    const upFetchRes = await makeApp().request('/api/server/srv-1/upload?sessionName=deck_project_brain', {
+      method: 'POST', headers: { Authorization: 'Bearer test' }, body: form1,
+    });
+    expect(upFetchRes.status).toBe(200);
+    expect(sendFileTransferRequestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      sessionName: 'deck_project_brain',
+      sharedActor: {
+        actorUserId: 'user-1',
+        origin: 'shared-tab',
+        effectiveActorRole: 'participant',
+      },
+    });
+
+    // 2) POST /upload fallback -> legacy file.upload (still requires sharedActor capability)
+    hasDaemonCapabilityMock.mockImplementation((cap) => cap !== FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY);
+    const form2 = new FormData();
+    form2.append('file', new File(['hi2'], 'hi2.txt', { type: 'text/plain' }));
+    const upInlineRes = await makeApp().request('/api/server/srv-1/upload?sessionName=deck_project_brain', {
+      method: 'POST', headers: { Authorization: 'Bearer test' }, body: form2,
+    });
+    expect(upInlineRes.status).toBe(200);
+    expect(sendFileTransferRequestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+      type: 'file.upload',
+      sessionName: 'deck_project_brain',
+      sharedActor: {
+        actorUserId: 'user-1',
+        origin: 'shared-tab',
+        effectiveActorRole: 'participant',
+      },
+    });
+
+    // 3) POST /download-token + GET /download?token=... -> file.download_stream & base64 file.download
+    hasDaemonCapabilityMock.mockReturnValue(true);
+    mockShareRole('participant', 'server');
+    const tokRes = await makeApp().request('/api/server/srv-1/uploads/abc123/download-token?sessionName=deck_project_brain', {
+      method: 'POST', headers: { Authorization: 'Bearer test' },
+    });
+    expect(tokRes.status).toBe(200);
+    const { token } = await tokRes.json() as { token: string };
+
+    // Disable streamed download capability to test legacy file.download carrying sharedActor through token
+    hasDaemonCapabilityMock.mockImplementation((cap) => cap !== FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY);
+    sendFileTransferRequestMock.mockResolvedValueOnce({
+      type: FILE_TRANSFER_MSG.DOWNLOAD_DONE,
+      content: Buffer.from('token-dl').toString('base64'),
+      mime: 'text/plain',
+      filename: 'token.txt',
+    });
+    const dlBase64Res = await makeApp().request(`/api/server/srv-1/uploads/abc123/download?token=${token}`);
+    expect(dlBase64Res.status).toBe(200);
+    expect(sendFileTransferRequestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+      type: FILE_TRANSFER_MSG.DOWNLOAD,
+      sharedActor: {
+        actorUserId: 'user-1',
+        origin: 'shared-server',
+        effectiveActorRole: 'participant',
+      },
+    });
+
+    // Streamed download path carries sharedActor too
+    hasDaemonCapabilityMock.mockReturnValue(true);
+    const app = makeApp();
+    sendFileTransferRequestMock.mockImplementationOnce((_reqId, msg) => {
+      const uploadUrl = new URL((msg as { uploadUrl: string }).uploadUrl);
+      void app.request(`${uploadUrl.pathname}${uploadUrl.search}`, {
+        method: 'PUT', headers: { [FILE_TRANSFER_RELAY_HEADER.CONTENT_TYPE]: 'text/plain' }, body: 'streamed',
+      });
+      return Promise.resolve({ type: FILE_TRANSFER_MSG.DOWNLOAD_DONE, mime: 'text/plain', filename: 'streamed.txt' });
+    });
+    const dlStreamRes = await app.request('/api/server/srv-1/uploads/abc123/download?sessionName=deck_project_brain', {
+      headers: { Authorization: 'Bearer test' },
+    });
+    expect(dlStreamRes.status).toBe(200);
+    expect(sendFileTransferRequestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+      type: FILE_TRANSFER_MSG.DOWNLOAD_STREAM,
+      sharedActor: {
+        actorUserId: 'user-1',
+        origin: 'shared-server',
+        effectiveActorRole: 'participant',
+      },
+    });
+
+    // 4) R2 relay upload commit & R2 download
+    const r2App = makeApp('http://localhost', true);
+    const stageRes = await r2App.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+      method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ filename: 'r2.txt', size: 4 }),
+    });
+    expect(stageRes.status).toBe(200);
+    const { id: r2Id } = await stageRes.json() as { id: string };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { headers: { 'content-length': '4' } })));
+    try {
+      sendFileTransferRequestMock.mockResolvedValueOnce({
+        type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+        attachment: { id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt', source: 'upload', daemonPath: '/tmp/r2.txt', downloadable: true },
+      });
+      const r2CommitRes = await r2App.request(`/api/server/srv-1/r2-relay/uploads/${r2Id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      expect(r2CommitRes.status).toBe(200);
+      expect(sendFileTransferRequestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+        type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant' },
+      });
+
+      sendFileTransferRequestMock.mockResolvedValueOnce({ type: R2_RELAY_MSG.DONE, filename: 'r2.txt', size: 4 });
+      const r2DlRes = await r2App.request(`/api/server/srv-1/r2-relay/downloads/${'b'.repeat(32)}`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      expect(r2DlRes.status).toBe(200);
+      expect(sendFileTransferRequestMock.mock.calls.at(-1)?.[1]).toMatchObject({
+        type: R2_RELAY_MSG.DOWNLOAD,
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant' },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // 5) Owner requests never attach sharedActor
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    mockResolveHttpShareAccess.mockResolvedValue({ membership: 'none', actor: { kind: 'none', effectiveActorRole: null, coverage: null } });
+    sendFileTransferRequestMock.mockResolvedValueOnce({
+      type: FILE_TRANSFER_MSG.DOWNLOAD_DONE,
+      content: Buffer.from('owner-dl').toString('base64'),
+      mime: 'text/plain',
+      filename: 'owner.txt',
+    });
+    hasDaemonCapabilityMock.mockImplementation((cap) => cap !== FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY);
+    const ownerDlRes = await makeApp().request('/api/server/srv-1/uploads/abc123/download?sessionName=deck_project_brain', {
+      headers: { Authorization: 'Bearer test' },
+    });
+    expect(ownerDlRes.status).toBe(200);
+    expect(sendFileTransferRequestMock.mock.calls.at(-1)?.[1]).not.toHaveProperty('sharedActor');
+  });
+
+  it('fails closed with 409 capability_unavailable for participants on old daemons while preserving owner transfers', async () => {
+    mockShareRole('participant', 'main');
+    hasDaemonCapabilityMock.mockImplementation((cap) => cap !== FILE_TRANSFER_SHARED_ACTOR_CAPABILITY);
+
+    const form = new FormData();
+    form.append('file', new File(['hi'], 'hi.txt', { type: 'text/plain' }));
+    expect((await makeApp().request('/api/server/srv-1/upload?sessionName=deck_project_brain', {
+      method: 'POST', headers: { Authorization: 'Bearer test' }, body: form,
+    })).status).toBe(409);
+
+    expect((await makeApp().request('/api/server/srv-1/uploads/abc123/download-token?sessionName=deck_project_brain', {
+      method: 'POST', headers: { Authorization: 'Bearer test' },
+    })).status).toBe(409);
+
+    expect((await makeApp().request('/api/server/srv-1/uploads/abc123/download?sessionName=deck_project_brain', {
+      headers: { Authorization: 'Bearer test' },
+    })).status).toBe(409);
+
+    expect((await makeApp('http://localhost', true).request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+      method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ filename: 'a.txt', size: 2 }),
+    })).status).toBe(409);
+
+    expect((await makeApp('http://localhost', true).request(`/api/server/srv-1/r2-relay/downloads/${'b'.repeat(32)}?sessionName=deck_project_brain`, {
+      method: 'POST', headers: { Authorization: 'Bearer test' },
+    })).status).toBe(409);
+
+    expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+
+    // Owner still succeeds when daemon lacks FILE_TRANSFER_SHARED_ACTOR_CAPABILITY
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    hasDaemonCapabilityMock.mockImplementation((cap) => cap !== FILE_TRANSFER_SHARED_ACTOR_CAPABILITY && cap !== FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY);
+    sendFileTransferRequestMock.mockResolvedValueOnce({
+      type: FILE_TRANSFER_MSG.DOWNLOAD_DONE,
+      content: Buffer.from('owner-old-daemon').toString('base64'),
+      mime: 'text/plain',
+      filename: 'old.txt',
+    });
+    const ownerRes = await makeApp().request('/api/server/srv-1/uploads/abc123/download?sessionName=deck_project_brain', {
+      headers: { Authorization: 'Bearer test' },
+    });
+    expect(ownerRes.status).toBe(200);
+  });
+
+  it('wires real server file-transfer routes into daemon handlers so participant sensitive downloads/uploads fail with 403 while owners succeed', async () => {
+    const tmpDir = await mkdtemp(path.join(tmpdir(), 'imcodes-f1-e2e-'));
+    try {
+      const certPath = path.join(tmpDir, 'cert.pem');
+      const certContent = '-----BEGIN PRIVATE KEY-----\nSECRET\n';
+      await writeFile(certPath, certContent);
+      const handle = createProjectFileHandle(certPath as never, 'cert.pem', 'application/x-pem-file', Buffer.byteLength(certContent));
+      const sshDir = path.join(tmpDir, '.ssh');
+
+      sendFileTransferRequestMock.mockImplementation(async (_reqId, rawCmd) => {
+        const cmd = rawCmd as Record<string, unknown>;
+        const sent: Array<Record<string, unknown>> = [];
+        const link = { send: (msg: unknown) => sent.push(msg as Record<string, unknown>), sendBinary: vi.fn() };
+        if (cmd.type === FILE_TRANSFER_MSG.DOWNLOAD) {
+          await handleFileDownload(cmd as never, link as never);
+          return sent.at(-1)!;
+        }
+        if (cmd.type === 'file.upload') {
+          await handleFileUpload(cmd as never, link as never);
+          return sent.at(-1)!;
+        }
+        throw new Error(`Unexpected daemon command: ${String(cmd.type)}`);
+      });
+
+      // Participant download on sensitive project file -> daemon enforces sensitive_path_forbidden -> server returns 403
+      mockShareRole('participant', 'main');
+      hasDaemonCapabilityMock.mockImplementation((cap) =>
+        cap !== FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY && cap !== FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY);
+      const dlParticipant = await makeApp().request(`/api/server/srv-1/uploads/${handle.id}/download?sessionName=deck_project_brain`, {
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(dlParticipant.status).toBe(403);
+      await expect(dlParticipant.json()).resolves.toMatchObject({ error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+
+      // Participant upload targeting sensitive directory -> daemon enforces sensitive_path_forbidden -> server returns 403
+      await handleFileUpload({
+        type: 'file.upload',
+        uploadId: 'direct-up-check',
+        filename: 'd'.repeat(32) + '.txt',
+        originalName: 'id_ed25519',
+        mime: 'text/plain',
+        size: 16,
+        content: Buffer.from('ssh-ed25519 AAAA', 'utf8').toString('base64'),
+        destinationDirectory: sshDir,
+        sharedActor: {
+          actorUserId: 'user-1',
+          actorDisplayName: 'Guest',
+          origin: 'shared-tab',
+          effectiveActorRole: 'participant',
+          actionId: 'a1',
+          primaryShareId: 's1',
+          authorizedAt: Date.now(),
+          queuedAt: Date.now(),
+          snapshot: {
+            target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_project_brain' },
+            effectiveRole: 'participant',
+            historyCutoffAt: Date.now(),
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['s1'],
+            primaryShareId: 's1',
+            authorizedAt: Date.now(),
+          },
+        },
+      } as never, {
+        send: (msg: Record<string, unknown>) => {
+          expect(msg).toMatchObject({ type: FILE_TRANSFER_MSG.UPLOAD_ERROR, code: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+        },
+        sendBinary: vi.fn(),
+      } as never);
+
+      // Owner download on the same sensitive attachment succeeds
+      mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+      const dlOwner = await makeApp().request(`/api/server/srv-1/uploads/${handle.id}/download?sessionName=deck_project_brain`, {
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(dlOwner.status).toBe(200);
+      await expect(dlOwner.text()).resolves.toContain('BEGIN PRIVATE KEY');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves sensitive_path_forbidden on R2 download NDJSON error frames and R2 upload commit while keeping owner/generic fallback intact (F1-R2)', async () => {
+    hasDaemonCapabilityMock.mockReturnValue(true);
+    mockShareRole('participant', 'main');
+    const app = makeApp('http://localhost', true);
+
+    // 1) R2 download receives daemon file.download_error with sensitive_path_forbidden -> NDJSON frame keeps sensitive_path_forbidden
+    sendFileTransferRequestMock.mockResolvedValueOnce({
+      type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR,
+      downloadId: 'dl-r2-priv',
+      message: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+    });
+    const r2Denied = await app.request(`/api/server/srv-1/r2-relay/downloads/${'d'.repeat(32)}?sessionName=deck_project_brain`, {
+      method: 'POST', headers: { Authorization: 'Bearer test' },
+    });
+    expect(r2Denied.status).toBe(200);
+    const deniedLines = (await r2Denied.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(deniedLines).toEqual([{ phase: R2_RELAY_PHASE.ERROR, error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }]);
+
+    // 2) R2 download generic failure still emits r2_relay_failed
+    sendFileTransferRequestMock.mockRejectedValueOnce(new Error('network_reset'));
+    const r2GenericErr = await app.request(`/api/server/srv-1/r2-relay/downloads/${'e'.repeat(32)}?sessionName=deck_project_brain`, {
+      method: 'POST', headers: { Authorization: 'Bearer test' },
+    });
+    expect(r2GenericErr.status).toBe(200);
+    const genericLines = (await r2GenericErr.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(genericLines).toEqual([{ phase: R2_RELAY_PHASE.ERROR, error: 'r2_relay_failed' }]);
+
+    // 3) Owner R2 download still returns ready signed URL
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    sendFileTransferRequestMock.mockResolvedValueOnce({ type: R2_RELAY_MSG.DONE, filename: 'ok.txt', size: 3 });
+    const r2Owner = await app.request(`/api/server/srv-1/r2-relay/downloads/${'f'.repeat(32)}?sessionName=deck_project_brain`, {
+      method: 'POST', headers: { Authorization: 'Bearer test' },
+    });
+    const ownerLines = (await r2Owner.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(ownerLines[0]).toMatchObject({ phase: R2_RELAY_PHASE.READY });
+
+    // 4) R2 upload commit receiving sensitive_path_forbidden returns 403
+    mockShareRole('participant', 'main');
+    const stageRes = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+      method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ filename: 'id_rsa', size: 4 }),
+    });
+    const { id: upId } = await stageRes.json() as { id: string };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { headers: { 'content-length': '4' } })));
+    try {
+      sendFileTransferRequestMock.mockResolvedValueOnce({
+        type: FILE_TRANSFER_MSG.UPLOAD_ERROR,
+        code: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+        error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+      });
+      const commitDenied = await app.request(`/api/server/srv-1/r2-relay/uploads/${upId}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      expect(commitDenied.status).toBe(403);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('recovers multipart creation from transient R2 failures and logs an exhausted HTTP status', async () => {
+    const app = makeApp('http://localhost', true);
+    const stage = (filename: string) => app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test' },
+      body: JSON.stringify({ filename, size: R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 1, multipart: true }),
+    });
+    const fetch = vi.fn(async () => new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>r2-retried</UploadId></InitiateMultipartUploadResult>'));
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(logger.warn).mockClear();
+    try {
+      const recovered = await stage('retry-create.zip');
+      expect(recovered.status).toBe(200);
+      await expect(recovered.json()).resolves.toMatchObject({ mode: 'multipart', resumed: false });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(logger.warn).not.toHaveBeenCalled();
+
+      const failed = await stage('failed-create.zip');
+      expect(failed.status).toBe(502);
+      await expect(failed.json()).resolves.toEqual({ error: R2_RELAY_ERROR.FAILED });
+      expect(fetch).toHaveBeenCalledTimes(5);
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { serverId: 'srv-1', operation: 'create_multipart', err: 'r2_status_503' }, 'R2 relay request failed',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not retry ListParts 404 and logs the actual failure of the fallback HEAD without credentials', async () => {
+    const app = makeApp('http://localhost', true);
+    const body = { filename: 'resume-head.zip', size: R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 1, multipart: true };
+    const stage = (resumeUploadId?: string) => app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ ...body, resumeUploadId }),
+    });
+    const fetch = vi.fn(async (_url: string, _init: RequestInit): Promise<Response> => {
+      throw new TypeError('https://example.test/?X-Amz-Signature=fake-signature', {
+        cause: { accessKeyId: 'fake-access', secretAccessKey: 'fake-secret', authorization: 'fake-auth' },
+      });
+    }).mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>r2-resume</UploadId></InitiateMultipartUploadResult>'))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(logger.warn).mockClear();
+    try {
+      const staged = await stage();
+      expect(staged.status).toBe(200);
+      const { id } = await staged.json() as { id: string };
+      const failed = await stage(id);
+      expect(failed.status).toBe(502);
+      expect(fetch.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'GET', 'HEAD', 'HEAD', 'HEAD']);
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { serverId: 'srv-1', operation: 'resume_head', err: 'r2_network_error' }, 'R2 relay request failed',
+      );
+
+      // An inconclusive HEAD preserves the ticket so resume can confirm the completed object later.
+      fetch.mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockImplementationOnce(async (_url, init) => stagedObjectHead(init, body.size));
+      const resumed = await stage(id);
+      expect(resumed.status).toBe(200);
+      await expect(resumed.json()).resolves.toMatchObject({ id, resumed: true, completed: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('handles commit HEAD 404 on the first attempt and logs exhausted preflight retries', async () => {
+    const app = makeApp('http://localhost', true);
+    const headers = { Authorization: 'Bearer test' };
+    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers, body: JSON.stringify({ filename: 'commit-head.txt', size: 4 }),
+    });
+    expect(staged.status).toBe(200);
+    const { id } = await staged.json() as { id: string };
+    const commit = () => app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers });
+    const fetch = vi.fn(async () => new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(logger.warn).mockClear();
+    try {
+      expect((await commit()).status).toBe(400);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(logger.warn).not.toHaveBeenCalled();
+
+      const failed = await commit();
+      expect(failed.status).toBe(502);
+      await expect(failed.json()).resolves.toEqual({ error: R2_RELAY_ERROR.FAILED });
+      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { serverId: 'srv-1', operation: 'commit', err: 'r2_status_502' }, 'R2 relay request failed',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps the commit ticket retryable after the HEAD deadline aborts the request', async () => {
+    const app = makeApp('http://localhost', true);
+    const headers = { Authorization: 'Bearer test' };
+    const staged = await app.request('/api/server/srv-1/r2-relay/uploads', {
+      method: 'POST', headers, body: JSON.stringify({ filename: 'retry.md', size: 4 }),
+    });
+    expect(staged.status).toBe(200);
+    const { id } = await staged.json() as { id: string };
+    const commit = () => app.request(`/api/server/srv-1/r2-relay/uploads/${id}/commit`, { method: 'POST', headers });
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => stagedObjectHead(init, 4))
+      .mockImplementationOnce(async (_url, init) => {
+        expect(init.signal).toBe(deadline.signal);
+        deadline.abort(new DOMException('HEAD timed out', 'TimeoutError'));
+        throw deadline.signal.reason;
+      });
+    vi.stubGlobal('fetch', fetch);
+    vi.mocked(logger.warn).mockClear();
+    try {
+      const failed = await commit();
+      expect(failed.status).toBe(502);
+      expect(timeout).toHaveBeenCalledWith(15_000);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+        { serverId: 'srv-1', operation: 'commit', err: 'r2_timeout' }, 'R2 relay request failed',
+      );
+
+      sendFileTransferRequestMock.mockResolvedValueOnce({
+        type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+        attachment: { id: 'retry-md', originalName: 'retry.md', size: 4 },
+      });
+      const retried = await commit();
+      expect(retried.status).toBe(200);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1);
+    } finally {
+      timeout.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('supports resumable R2 multipart uploads, part batch signing, 409 missingParts, idempotent commit, NDJSON progress, and delete abort', async () => {
+    const app = makeApp('http://localhost', true);
+    const largeSize = R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 123; // 2 parts: 8 MiB + 123 bytes
+    const part1Size = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const part2Size = 123;
+
+    // 1) Boundary check: exact threshold stays single-PUT even with multipart: true
+    const thresholdStage = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test' },
+      body: JSON.stringify({ filename: 'exact.bin', size: R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES, multipart: true }),
+    });
+    expect(thresholdStage.status).toBe(200);
+    expect(await thresholdStage.json()).toMatchObject({ url: expect.any(String) });
+
+    const fetchMock = vi.fn()
+      // CreateMultipartUpload
+      .mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>s3-mp-route-1</UploadId></InitiateMultipartUploadResult>'))
+      // Resume ListParts (returns only part 1)
+      .mockResolvedValueOnce(new Response(`<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part></ListPartsResult>`))
+      // Commit #1 ListParts (part 2 missing -> 409)
+      .mockResolvedValueOnce(new Response(`<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part></ListPartsResult>`))
+      // Commit #2 ListParts (both parts present) + CompleteMultipartUpload
+      .mockResolvedValueOnce(new Response(`<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`))
+      .mockResolvedValueOnce(new Response('<CompleteMultipartUploadResult><ETag>"final"</ETag></CompleteMultipartUploadResult>'));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      // 2) Multipart init for >8 MiB
+      const stage1 = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'big.zip', size: largeSize, clientUploadId: 'cid-mp-1', multipart: true }),
+      });
+      expect(stage1.status).toBe(200);
+      const s1Body = await stage1.json() as { id: string; mode: string; partSize: number; totalParts: number; uploadedParts: number[]; resumed: boolean };
+      expect(s1Body).toEqual({
+        id: expect.any(String),
+        mode: 'multipart',
+        partSize: part1Size,
+        totalParts: 2,
+        uploadedParts: [],
+        resumed: false,
+      });
+
+      // 3) Part batch signing + bounds + cross-session 403
+      expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/parts?sessionName=deck_other_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ partNumbers: [1] }),
+      })).status).toBe(403);
+      for (const badBody of [{ partNumbers: [] }, { partNumbers: [0] }, { partNumbers: [3] }, { partNumbers: [1, 1] }]) {
+        expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/parts?sessionName=deck_project_brain`, {
+          method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify(badBody),
+        })).status).toBe(400);
+      }
+      const partsRes = await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/parts?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' }, body: JSON.stringify({ partNumbers: [1, 2] }),
+      });
+      expect(partsRes.status).toBe(200);
+      const partsJson = await partsRes.json() as { parts: Array<{ partNumber: number; url: string; contentLength: number }> };
+      expect(partsJson.parts).toHaveLength(2);
+      expect(partsJson.parts[0]).toMatchObject({ partNumber: 1, contentLength: part1Size });
+      expect(partsJson.parts[1]).toMatchObject({ partNumber: 2, contentLength: part2Size });
+
+      // 4) Resume reuses existing multipart ticket and skips already-uploaded part 1
+      const stageResume = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'big.zip', size: largeSize, clientUploadId: 'cid-mp-1', multipart: true, resumeUploadId: s1Body.id }),
+      });
+      expect(stageResume.status).toBe(200);
+      expect(await stageResume.json()).toEqual({
+        id: s1Body.id,
+        mode: 'multipart',
+        partSize: part1Size,
+        totalParts: 2,
+        uploadedParts: [1],
+        resumed: true,
+      });
+
+      // 5) Commit with missing part 2 returns 409 incomplete without touching daemon
+      const incompleteCommit = await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test', Accept: 'application/x-ndjson' },
+      });
+      expect(incompleteCommit.status).toBe(409);
+      expect(await incompleteCommit.json()).toEqual({ error: 'r2_relay_incomplete', missingParts: [2] });
+      expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+
+      // 6) Streaming NDJSON commit completes via R2 ListParts ETags and emits progress -> done
+      sendFileTransferRequestMock.mockImplementationOnce(async (_id, _cmd, _timeout, onProgress) => {
+        onProgress?.({ type: 'file.upload_progress', loaded: 4_000_000, total: largeSize });
+        return {
+          type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+          attachment: {
+            id: 'att-mp-1', source: 'upload', serverId: '', daemonPath: '/uploads/big.zip',
+            originalName: 'big.zip', size: largeSize, createdAt: new Date().toISOString(), downloadable: true,
+          },
+        };
+      });
+      const streamCommit = await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test', Accept: 'application/x-ndjson' },
+      });
+      expect(streamCommit.status).toBe(200);
+      expect(streamCommit.headers.get('content-type')).toContain('application/x-ndjson');
+      const frames = (await streamCommit.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(frames[0]).toMatchObject({ phase: R2_RELAY_PHASE.PREPARING, loadedBytes: 0, totalBytes: largeSize });
+      expect(frames.some((f) => f.phase === R2_RELAY_PHASE.PREPARING && f.loadedBytes === 4_000_000)).toBe(true);
+      expect(frames.at(-1)).toMatchObject({
+        phase: R2_RELAY_PHASE.DONE,
+        ok: true,
+        attachment: { id: 'att-mp-1', serverId: 'srv-1' },
+      });
+
+      // 7) Idempotent repeat commit returns cached attachment without a second daemon pull
+      const repeatCommit = await app.request(`/api/server/srv-1/r2-relay/uploads/${s1Body.id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      expect(repeatCommit.status).toBe(200);
+      expect(await repeatCommit.json()).toMatchObject({ ok: true, attachment: { id: 'att-mp-1' } });
+      expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1);
+
+      // 8) Explicit DELETE aborts incomplete multipart upload (with cross-session 403 check)
+      fetchMock
+        .mockResolvedValueOnce(new Response('<InitiateMultipartUploadResult><UploadId>s3-mp-del</UploadId></InitiateMultipartUploadResult>'))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      const stageDel = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'cancel.zip', size: largeSize, clientUploadId: 'cid-mp-del', multipart: true }),
+      });
+      const { id: delId } = await stageDel.json() as { id: string };
+      expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${delId}?sessionName=deck_other_brain`, {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      })).status).toBe(403);
+      const delRes = await app.request(`/api/server/srv-1/r2-relay/uploads/${delId}?sessionName=deck_project_brain`, {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      });
+      expect(delRes.status).toBe(200);
+      expect(fetchMock.mock.calls.at(-1)![1]).toMatchObject({ method: 'DELETE' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('coalesces concurrent multipart stage/commit, recovers lost Complete responses via HEAD, and disables proxy buffering during streaming heartbeat', async () => {
+    const app = makeApp('http://localhost', true);
+    const largeSize = R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 256;
+    const part1Size = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const part2Size = 256;
+
+    // 1) Coalesced concurrent stage: single CreateMultipartUpload even under concurrent identical callers
+    let resolveCreate!: (res: Response) => void;
+    let createCalls = 0;
+    const fetchMock = vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+        createCalls += 1;
+        return new Promise<Response>((resolve) => { resolveCreate = resolve; });
+      }
+      if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+        return Promise.resolve(new Response(
+          `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`,
+        ));
+      }
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const stageReq = () => app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'race.zip', size: largeSize, clientUploadId: 'cid-race-1', multipart: true }),
+      });
+      const p1 = stageReq();
+      const p2 = stageReq();
+      await vi.waitFor(() => expect(createCalls).toBe(1));
+      resolveCreate(new Response('<InitiateMultipartUploadResult><UploadId>s3-coal-1</UploadId></InitiateMultipartUploadResult>'));
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      const b1 = await r1.json() as { id: string };
+      const b2 = await r2.json() as { id: string };
+      expect(b1.id).toBe(b2.id);
+      expect(createCalls).toBe(1);
+
+      // 2) Lost Complete response + retried Complete 404 recovers via HEAD without recreating upload
+      let stagePhase: 'complete_dropped' | 'lost_404' = 'complete_dropped';
+      let completeCalls = 0;
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+          if (stagePhase === 'lost_404') return Promise.resolve(new Response('NoSuchUpload', { status: 404 }));
+          return Promise.resolve(new Response(
+            `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`,
+          ));
+        }
+        if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+          completeCalls += 1;
+          if (stagePhase === 'lost_404') return Promise.resolve(new Response('NoSuchUpload', { status: 404 }));
+          stagePhase = 'lost_404';
+          return Promise.reject(new TypeError('socket hang up'));
+        }
+        if (init?.method === 'HEAD') {
+          return Promise.resolve(stagedObjectHead(init, largeSize));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      // After the lost response the same upload is already complete; HEAD confirms the object exists.
+      sendFileTransferRequestMock.mockResolvedValueOnce({
+        type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+        attachment: { id: 'att-head-rec', source: 'upload', serverId: '', daemonPath: '/uploads/race.zip', originalName: 'race.zip', size: largeSize, createdAt: new Date().toISOString(), downloadable: true },
+      });
+      const recCommit = await app.request(`/api/server/srv-1/r2-relay/uploads/${b1.id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      expect(recCommit.status).toBe(200);
+      expect(completeCalls).toBe(2);
+
+      // Re-staging same upload after R2 completion sees completed: true via HEAD (never deletes ticket)
+      const stageCompleted = await stageReq();
+      expect(stageCompleted.status).toBe(200);
+      expect(await stageCompleted.json()).toMatchObject({ id: b1.id, resumed: true, completed: true });
+
+      // 3) Concurrent commits join single Complete + single daemon pull, AND NDJSON emits immediate frame + heartbeat while pending
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+          return Promise.resolve(new Response('<InitiateMultipartUploadResult><UploadId>s3-hb-1</UploadId></InitiateMultipartUploadResult>'));
+        }
+        if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+          return Promise.resolve(new Response(
+            `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`,
+          ));
+        }
+        if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+          completeCalls += 1;
+          return new Promise<Response>(() => {});
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      completeCalls = 0;
+      sendFileTransferRequestMock.mockReset();
+
+      const stageHb = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'hb.zip', size: largeSize, clientUploadId: 'cid-hb-1', multipart: true }),
+      });
+      const { id: hbId } = await stageHb.json() as { id: string };
+
+      let resolveComplete!: (res: Response) => void;
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+          return Promise.resolve(new Response(
+            `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`,
+          ));
+        }
+        if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+          completeCalls += 1;
+          return new Promise<Response>((resolve) => { resolveComplete = resolve; });
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+
+      vi.useFakeTimers();
+      try {
+        const streamRes = await app.request(`/api/server/srv-1/r2-relay/uploads/${hbId}/commit?sessionName=deck_project_brain`, {
+          method: 'POST', headers: { Authorization: 'Bearer test', Accept: 'application/x-ndjson' },
+        });
+        expect(streamRes.status).toBe(200);
+        expect(streamRes.headers.get('x-accel-buffering')).toBe('no');
+        expect(streamRes.headers.get('cache-control')).toContain('no-transform');
+
+        // Frame #1 arrives immediately while CompleteMultipartUpload is STILL pending!
+        const reader = streamRes.body!.getReader();
+        const decoder = new TextDecoder();
+        const firstRead = await reader.read();
+        const frame1 = JSON.parse(decoder.decode(firstRead.value).trim());
+        expect(frame1).toMatchObject({ phase: R2_RELAY_PHASE.PREPARING, loadedBytes: 0, totalBytes: largeSize });
+
+        // Concurrent commit joins same in-flight Complete without issuing a second CompleteMultipartUpload
+        const joinCommit = app.request(`/api/server/srv-1/r2-relay/uploads/${hbId}/commit?sessionName=deck_project_brain`, {
+          method: 'POST', headers: { Authorization: 'Bearer test' },
+        });
+        await vi.waitFor(() => expect(completeCalls).toBe(1));
+
+        // Silent heartbeat arrives during pending Complete/daemon pull BEFORE settling
+        await vi.advanceTimersByTimeAsync(R2_RELAY_LIMITS.COMMIT_HEARTBEAT_MS + 50);
+        const secondRead = await reader.read();
+        const frame2 = JSON.parse(decoder.decode(secondRead.value).trim());
+        expect(frame2).toMatchObject({ phase: R2_RELAY_PHASE.PREPARING, loadedBytes: 0 });
+
+        let resolveDaemon!: (v: unknown) => void;
+        sendFileTransferRequestMock.mockImplementationOnce(() => new Promise((r) => { resolveDaemon = r; }));
+        resolveComplete(new Response('<CompleteMultipartUploadResult><ETag>"final"</ETag></CompleteMultipartUploadResult>'));
+        await vi.waitFor(() => expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1));
+        resolveDaemon({
+          type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+          attachment: { id: 'att-hb', source: 'upload', serverId: '', daemonPath: '/uploads/hb.zip', originalName: 'hb.zip', size: largeSize, createdAt: new Date().toISOString(), downloadable: true },
+        });
+
+        const restText = decoder.decode((await reader.read()).value);
+        expect(JSON.parse(restText.trim())).toMatchObject({ phase: R2_RELAY_PHASE.DONE, ok: true, attachment: { id: 'att-hb' } });
+        const joinedJson = await (await joinCommit).json() as { ok: boolean; attachment: { id: string } };
+        expect(joinedJson).toMatchObject({ ok: true, attachment: { id: 'att-hb' } });
+        expect(completeCalls).toBe(1);
+        expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('supports daemon-offline cancel, pre-stage/in-flight-commit cancel coordination, and scales daemon staging GET TTL for 1–2 GiB uploads', async () => {
+    const app = makeApp('http://localhost', true);
+    const size1GiB = 1024 * 1024 * 1024;
+    const partSize = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const partsXml = (total: number) => {
+      const items: string[] = [];
+      for (let p = 1; p <= total; p++) {
+        const len = p < total ? partSize : (size1GiB % partSize || partSize);
+        items.push(`<Part><PartNumber>${p}</PartNumber><ETag>"e${p}"</ETag><Size>${len}</Size></Part>`);
+      }
+      return `<ListPartsResult><IsTruncated>false</IsTruncated>${items.join('')}</ListPartsResult>`;
+    };
+
+    // 1) Daemon offline DELETE aborts R2 multipart upload without 503
+    let abortCount = 0;
+    let resolvePendingComplete!: (r: Response) => void;
+    let deletedKeys = 0;
+    const fetchMock = vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+        return Promise.resolve(new Response('<InitiateMultipartUploadResult><UploadId>s3-cancel-race</UploadId></InitiateMultipartUploadResult>'));
+      }
+      if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+        return Promise.resolve(new Response(partsXml(Math.ceil(size1GiB / partSize))));
+      }
+      if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+        return new Promise<Response>((resolve) => { resolvePendingComplete = resolve; });
+      }
+      if (init?.method === 'DELETE' && url.searchParams.has('uploadId')) {
+        abortCount += 1;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (init?.method === 'DELETE') {
+        deletedKeys += 1;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const stOffline = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'offline.zip', size: size1GiB, clientUploadId: 'cid-offline-del', multipart: true }),
+      });
+      const { id: offId } = await stOffline.json() as { id: string };
+      isDaemonConnectedMock.mockReturnValue(false);
+      const offlineDel = await app.request(`/api/server/srv-1/r2-relay/uploads/${offId}?sessionName=deck_project_brain`, {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      });
+      expect(offlineDel.status).toBe(200);
+      expect(abortCount).toBe(1);
+
+      // 2) Cancel during pending Complete blocks any daemon pull and cleans completed R2 object
+      isDaemonConnectedMock.mockReturnValue(true);
+      sendFileTransferRequestMock.mockReset();
+      const stRace = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'commit-cancel.zip', size: size1GiB, clientUploadId: 'cid-commit-cancel', multipart: true }),
+      });
+      const { id: raceId } = await stRace.json() as { id: string };
+      const pendingCommit = app.request(`/api/server/srv-1/r2-relay/uploads/${raceId}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      await vi.waitFor(() => expect(resolvePendingComplete).toBeTypeOf('function'));
+      const cancelDuringCommit = app.request(`/api/server/srv-1/r2-relay/uploads/${raceId}?sessionName=deck_project_brain`, {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      });
+      resolvePendingComplete(new Response('<CompleteMultipartUploadResult><ETag>"done"</ETag></CompleteMultipartUploadResult>'));
+      expect((await cancelDuringCommit).status).toBe(200);
+      expect((await pendingCommit).status).toBe(409);
+      expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+      expect(deletedKeys).toBe(1);
+
+      // 3) Pre-stage cancel by clientUploadId aborts in-flight CreateMultipartUpload
+      let resolvePreCreate!: (r: Response) => void;
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+          return new Promise<Response>((resolve) => { resolvePreCreate = resolve; });
+        }
+        if (init?.method === 'DELETE' && url.searchParams.has('uploadId')) {
+          abortCount += 1;
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      const preStageReq = app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'pre.zip', size: size1GiB, clientUploadId: 'cid-pre-cancel', multipart: true }),
+      });
+      await vi.waitFor(() => expect(resolvePreCreate).toBeTypeOf('function'));
+      const preDel = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain&clientUploadId=cid-pre-cancel', {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      });
+      expect(preDel.status).toBe(200);
+      resolvePreCreate(new Response('<InitiateMultipartUploadResult><UploadId>s3-pre-abort</UploadId></InitiateMultipartUploadResult>'));
+      expect((await preStageReq).status).toBe(409);
+      expect(abortCount).toBe(2);
+
+      // 4) Large 1 GiB commit mints staging GET URL TTL covering daemon timeout budget (> 900s)
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+          return Promise.resolve(new Response('<InitiateMultipartUploadResult><UploadId>s3-1g</UploadId></InitiateMultipartUploadResult>'));
+        }
+        if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+          return Promise.resolve(new Response(partsXml(Math.ceil(size1GiB / partSize))));
+        }
+        if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+          return Promise.resolve(new Response('<CompleteMultipartUploadResult><ETag>"1g"</ETag></CompleteMultipartUploadResult>'));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      sendFileTransferRequestMock.mockResolvedValueOnce({
+        type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+        attachment: { id: 'att-1g', source: 'upload', serverId: '', daemonPath: '/uploads/1g.zip', originalName: '1g.zip', size: size1GiB, createdAt: new Date().toISOString(), downloadable: true },
+      });
+      const st1g = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: '1g.zip', size: size1GiB, clientUploadId: 'cid-1gib-test', multipart: true }),
+      });
+      expect(st1g.status).toBe(200);
+      const { id: id1g } = await st1g.json() as { id: string };
+      expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${id1g}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      })).status).toBe(200);
+      const uploadFetchCmd = sendFileTransferRequestMock.mock.calls[0]![1] as { downloadUrl: string };
+      const expiresSec = Number(new URL(uploadFetchCmd.downloadUrl).searchParams.get('X-Amz-Expires'));
+      expect(expiresSec).toBeGreaterThan(R2_RELAY_LIMITS.URL_TTL_SECONDS);
+      expect(expiresSec).toBeGreaterThanOrEqual(Math.ceil(fileTransferUploadTimeoutMs(size1GiB) / 1000));
+      expect(expiresSec).toBeLessThanOrEqual(R2_RELAY_LIMITS.OBJECT_TTL_MS / 1000);
+
+      // 5) Owner HTTP disconnect during shared CreateMultipartUpload preserves ticket & R2 session for live joined waiter
+      let resolveSharedCreate: ((r: Response) => void) | undefined;
+      let sharedAbortCalls = 0;
+      let sharedCreateCalls = 0;
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+          sharedCreateCalls += 1;
+          return new Promise<Response>((resolve) => { resolveSharedCreate = resolve; });
+        }
+        if (init?.method === 'DELETE' && url.searchParams.has('uploadId')) {
+          sharedAbortCalls += 1;
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+
+      const ownerController = new AbortController();
+      const ownerStageReq = app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        signal: ownerController.signal,
+        body: JSON.stringify({ filename: 'shared-waiter.zip', size: size1GiB, clientUploadId: 'cid-shared-waiter', multipart: true }),
+      });
+      await vi.waitFor(() => expect(resolveSharedCreate).toBeTypeOf('function'));
+
+      const beforeJoinQueryCount = queryOneMock.mock.calls.length;
+      const joinedWaiterReq = app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'shared-waiter.zip', size: size1GiB, clientUploadId: 'cid-shared-waiter', multipart: true }),
+      });
+      // Wait until the joined waiter has cleared auth + body parsing and incremented inFlight.waiters
+      await vi.waitFor(() => expect(queryOneMock.mock.calls.length).toBeGreaterThan(beforeJoinQueryCount));
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Owner HTTP request disconnects while joined waiter remains connected
+      ownerController.abort();
+      resolveSharedCreate!(new Response('<InitiateMultipartUploadResult><UploadId>s3-shared-live</UploadId></InitiateMultipartUploadResult>'));
+
+      expect((await ownerStageReq).status).toBe(409);
+      const joinedWaiterRes = await joinedWaiterReq;
+      expect(joinedWaiterRes.status).toBe(200);
+      const joinedWaiterBody = await joinedWaiterRes.json() as { id: string };
+      expect(sharedCreateCalls).toBe(1);
+      expect(sharedAbortCalls).toBe(0);
+
+      // Joined waiter can still request part URLs from the preserved shared ticket
+      const partsAfterOwnerDrop = await app.request(`/api/server/srv-1/r2-relay/uploads/${joinedWaiterBody.id}/parts?sessionName=deck_project_brain`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ partNumbers: [1] }),
+      });
+      expect(partsAfterOwnerDrop.status).toBe(200);
+      expect(sharedAbortCalls).toBe(0);
+
+      // Explicit DELETE still cleans up the shared session when invoked
+      const explicitDel = await app.request(`/api/server/srv-1/r2-relay/uploads/${joinedWaiterBody.id}?sessionName=deck_project_brain`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(explicitDel.status).toBe(200);
+      expect(sharedAbortCalls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

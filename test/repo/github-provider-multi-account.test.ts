@@ -73,7 +73,7 @@ describe('GitHubProvider multi-account gh auth resolution', () => {
 
   it('resolves non-active owner token via gh auth token --user and injects GH_TOKEN across all GitHubProvider methods', async () => {
     const im4Token = 'gho_im4codes_secret_token_999';
-    const rockToken = 'gho_rockkoca_active_token_111';
+    const rockToken = 'gho_rockdev_active_token_111';
     const tokenCalls: string[] = [];
 
     const mockExec = async (file: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
@@ -88,7 +88,7 @@ describe('GitHubProvider multi-account gh auth resolution', () => {
         const user = userIdx >= 0 ? args[userIdx + 1] : '';
         tokenCalls.push(user);
         if (user === 'im4codes') return { stdout: `${im4Token}\n`, stderr: '' };
-        if (user === 'rockkoca') return { stdout: `${rockToken}\n`, stderr: '' };
+        if (user === 'rockdev') return { stdout: `${rockToken}\n`, stderr: '' };
         throw makeGhError({ exitCode: 1, stderr: 'unknown user' });
       }
 
@@ -286,7 +286,7 @@ describe('GitHubProvider multi-account gh auth resolution', () => {
           stdout: JSON.stringify({
             hosts: {
               'github.com': [
-                { login: 'rockkoca', state: 'success', active: true },
+                { login: 'rockdev', state: 'success', active: true },
                 { login: 'broken', state: 'error', active: false },
                 { login: 'alice', state: 'success', active: false },
                 { login: 'bob', state: 'success', active: false },
@@ -313,7 +313,7 @@ describe('GitHubProvider multi-account gh auth resolution', () => {
     const first = await provider.listActions();
     expect(first.items).toHaveLength(1);
     expect(statusCalls).toBe(1);
-    // rockkoca (active) and broken (error state) were skipped
+    // rockdev (active) and broken (error state) were skipped
     expect(tokenRequests).toEqual(['my-org', 'alice', 'bob']);
 
     // Second call uses cached bobToken directly without calling auth status or auth token again
@@ -385,7 +385,7 @@ describe('GitHubProvider multi-account gh auth resolution', () => {
             stdout: JSON.stringify({
               hosts: {
                 'github.com': [
-                  { login: 'rockkoca', state: 'success', active: true },
+                  { login: 'rockdev', state: 'success', active: true },
                   { login: 'alice', state: 'success', active: false },
                   { login: 'charlie', state: 'success', active: false },
                   { login: 'bob', state: 'success', active: false },

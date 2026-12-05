@@ -1,13 +1,34 @@
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
+import { isMemoryScope, isSharedProjectionScope, MEMORY_RETIREMENT_ALLOW, MEMORY_RETIREMENT_ALREADY_DELETED } from '../../shared/memory-scope.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { SESSION_INCOGNITO_MEMORY_DISABLED } from '../../shared/session-incognito-types.js';
 import { TASK_PAIR_DECISION_LIMITS, validateTaskPairDecisionDetails, type TaskPairDecisionDetails } from '../../shared/task-pair-decision.js';
 import { splitCliArgs } from '../cli/cloud-docs.js';
 import type { CloudDocsToolDeps } from './cloud-docs-mcp-deps.js';
+import {
+  PORT_FORWARD_LIMITS,
+  PORT_FORWARD_TRANSPORTS,
+  PORT_FORWARD_TRANSPORT_PREFS,
+  validatePortForwardHost,
+  validatePortForwardNodeRef,
+  validatePortForwardPort,
+  validatePortForwardTransportPref,
+  validatePortForwardTtlSeconds,
+  type PortForwardTransportPref,
+  type PortForwardTunnelSummary,
+} from '../../shared/port-forward.js';
 import { readSessionTextMessages, readSessionSummaries, readSessionToolEvents, resolveHistorySession, canReadSessionHistory } from './session-history.js';
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from '../../shared/session-history.js';
 import { pausePair, resumePair, initialPairWait, validatePairDependencies } from './task-pairs/suspension.js';
 import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES } from '../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS, type TaskPairTitleTurn } from '../../shared/task-pair-title-access.js';
+import {
+  ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID,
+  ENTERPRISE_DELEGATION_ATTR_SOURCE,
+  ENTERPRISE_DELEGATION_TRUSTED_SOURCE,
+  buildEnterpriseDelegationIdempotencyKey,
+  isReservedEnterpriseDelegationKey,
+} from '../../shared/enterprise-delegation.js';
 import { installMcpErrorResultBoundary } from './mcp-error-result-boundary.js';
 import { withPairsLegacyTools } from './task-pairs/legacy-tools.js';
 import { SEND_COMMAND_DESCRIPTION, SEND_COMMAND_FIELD } from '../../shared/send-command-mode.js';
@@ -21,7 +42,7 @@ import { runExclusive } from '../util/keyed-mutex.js';
 import logger from '../util/logger.js';
 import { randomUUID } from 'node:crypto';
 import { hasAuditedPairChecklistItem, parseTaskPairChecklist, taskPairChecklistCounts, updateTaskPairChecklist } from '../../shared/task-pair-checklist.js';
-import { isTerminalTaskPairStatus, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
+import { isTerminalTaskPairStatus, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
 import { TASK_PAIR_WORKSPACE_PICK_GUIDANCE, taskPairWorkspaceCreateNote } from '../../shared/task-pair-workspace.js';
 import { Cron } from 'croner';
 import { z } from 'zod';
@@ -171,7 +192,9 @@ import { deriveMemoryToolCaller, type McpRuntimeCaller } from './memory-mcp-call
 import { AMBIGUOUS_PARTICIPANT_ACTOR } from './sender-participant-turn.js';
 import { memoryGetSources } from '../context/memory-read-tools.js';
 import { getMemorySourcesOrchestrated, type GetSourcesOrchestratorResult, type OrchestratorDeps } from './memory-get-sources-orchestrator.js';
-import { listMcpMemorySummaries, searchMcpMemoryRecall, type MemoryMcpListProjectionClass, type MemoryMcpSearchHit, type MemoryMcpSearchOptions, type MemoryMcpSearchResult } from './memory-mcp-search.js';
+import { listMcpMemorySummaries, resolveMemoryMcpCredentials, searchMcpMemoryRecall, type MemoryMcpListProjectionClass, type MemoryMcpSearchHit, type MemoryMcpSearchOptions, type MemoryMcpSearchResult } from './memory-mcp-search.js';
+import { projectionOwnerCache } from './memory-projection-owner-cache.js';
+import { DaemonSharedMachineAuthorityError, resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
 import type { MemorySearchQuery } from '../context/memory-search.js';
 import { saveObservation, savePreference } from '../context/memory-write-tools.js';
 import { serializeContextNamespace } from '../context/context-keys.js';
@@ -228,7 +251,7 @@ import { resolveSupervisionIntent } from './supervision-intent-ops.js';
 import { supervisionCallerParticipates } from './supervision-mcp-tools.js';
 import { getTaskPairStore } from './task-pairs/store.js';
 import { captureTaskPairCallerAuthority } from './task-pairs/service.js';
-import type { StoredTaskPair } from './task-pairs/store.js';
+import type { StoredTaskPair, TaskPairEventRecord } from './task-pairs/store.js';
 import { compareQueuedTaskPairs, type TaskPairState } from '../../shared/task-pair.js';
 import { getCallbackTaskStore, type CallbackTaskStore } from './callback-task-store.js';
 import {
@@ -378,6 +401,16 @@ export interface MemoryMcpToolDeps {
   pairTitleTurn?: () => Promise<TaskPairTitleTurn>;
   /** MCP child only: hand legacy supervision tool calls to the daemon (pairs engine). */
   legacyToolForwarder?: import('./task-pairs/legacy-tools.js').TaskPairLegacyToolForwarder;
+  /** Production stdio seam: execute execution_pool_get/set in the daemon process so pools update synchronously. */
+  invokeDaemonExecutionPoolTool?: (
+    name: import('../../shared/execution-pool-mcp.js').ExecutionPoolMcpToolName,
+    input?: unknown,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  /** Production stdio seam: execute p2p_* in the daemon process where activeRuns & ServerLink live. */
+  invokeDaemonP2pTool?: (
+    name: import('../../shared/p2p-mcp-tools.js').P2pMcpToolName,
+    input?: unknown,
+  ) => Promise<Record<string, unknown>> | Record<string, unknown>;
   /**
    * Production stdio seam: execute memory-owning tools in the daemon process,
    * whose process-wide context-store and embedding workers are shared by all
@@ -439,6 +472,7 @@ export interface MemoryMcpToolDeps {
   listVerificationAliases?: typeof aliasMcpList;
   verificationClientOptions?: VerificationMachineClientOptions;
   aliasClientOptions?: AliasMcpClientOptions;
+  voiceHotwordsClientOptions?: import('./voice-hotwords-mcp-client.js').VoiceHotwordsMcpClientOptions;
   memorySearchOptions?: MemoryMcpSearchOptions;
   applyEffectiveIdentity?: (
     sessionName: string,
@@ -555,6 +589,18 @@ export type MachineFileToolResult =
   | { ok: true; size: number; attachmentId: string; transport: MachineFileTransferTransport; remotePath?: string; destinationPath?: string }
   | { ok: false; reason: MCPErrorReason; error?: string };
 
+export type PortForwardOpenToolResult =
+  | { ok: true; tunnel: PortForwardTunnelSummary }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
+export type PortForwardListToolResult =
+  | { ok: true; tunnels: PortForwardTunnelSummary[] }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
+export type PortForwardCloseToolResult =
+  | { ok: true; closedCount: number; closedTunnelIds: string[] }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
 export interface MachineToolDeps {
   listMachines: (input: { includeOffline?: boolean }) => Promise<MachineSummaryForTool[]> | MachineSummaryForTool[];
   execRemote: (input: {
@@ -584,6 +630,27 @@ export interface MachineToolDeps {
     timeoutMs?: number;
     signal?: AbortSignal;
   }) => Promise<ComputerUseToolResult> | ComputerUseToolResult;
+  portForwardOpen?: (input: {
+    listenNode?: string;
+    targetNode: string;
+    listenPort?: number;
+    targetHost?: string;
+    targetPort: number;
+    ttlSeconds?: number;
+    transport?: PortForwardTransportPref;
+    label?: string;
+    signal?: AbortSignal;
+  }) => Promise<PortForwardOpenToolResult> | PortForwardOpenToolResult;
+  portForwardList?: (input: {
+    node?: string;
+    signal?: AbortSignal;
+  }) => Promise<PortForwardListToolResult> | PortForwardListToolResult;
+  portForwardClose?: (input: {
+    tunnelId?: string;
+    all?: boolean;
+    node?: string;
+    signal?: AbortSignal;
+  }) => Promise<PortForwardCloseToolResult> | PortForwardCloseToolResult;
 }
 
 export interface MachineListToolSuccess extends Record<string, unknown> {
@@ -1635,7 +1702,7 @@ async function resolveProjectionRefArg(
   return resolved.id;
 }
 
-type MemoryRefTarget = { kind: 'projection' | 'observation'; id: string };
+type MemoryRefTarget = { kind: 'projection' | 'observation'; id: string; namespace?: ContextNamespace };
 
 async function resolveMemoryRefArg(
   args: Record<string, unknown>,
@@ -1653,7 +1720,7 @@ async function resolveMemoryRefArg(
   if (!resolved) {
     return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'memory is not available in the caller namespace');
   }
-  return { kind: resolved.kind, id: resolved.id };
+  return { kind: resolved.kind, id: resolved.id, ...(resolved.namespace ? { namespace: resolved.namespace } : {}) };
 }
 
 function isMemoryRefTarget(value: MemoryRefTarget | ToolResult): value is MemoryRefTarget {
@@ -1670,7 +1737,14 @@ async function loadManageableProjection(
   if (scopedCaller.isParticipantTurn && scopedCaller.userId === AMBIGUOUS_PARTICIPANT_ACTOR) {
     return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'participant identity is ambiguous');
   }
-  const projection = await getProcessedProjectionById(projectionId);
+  return validateManageableProjection(await getProcessedProjectionById(projectionId), scopedCaller, projectId);
+}
+
+function validateManageableProjection(
+  projection: ProcessedContextProjection | undefined,
+  scopedCaller: McpRuntimeCaller,
+  projectId: string,
+): ProcessedContextProjection | ToolResult {
   if (
     !projection
     || !canManageProjectionNamespace(
@@ -1834,20 +1908,9 @@ function savePairBrief(pair: NonNullable<ReturnType<typeof pairChecklistTarget>>
   return saved;
 }
 
-export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: MemoryMcpToolDeps = {}): Record<MemoryMcpToolName, MemoryMcpToolHandler> {
-  const participantSearchOptions: MemoryMcpSearchOptions | undefined = caller.isParticipantTurn
-    ? {
-      requireSharedMachineAuthority: true,
-      loadSharedMachineAuthority: async () => caller.participantAuthority ?? null,
-      ...(deps.memorySearchOptions ?? {}),
-    }
-    : deps.memorySearchOptions;
-  const searchMemory: MemoryMcpSearch = deps.searchMemory
-    ?? ((q) => searchMcpMemoryRecall(q, participantSearchOptions));
-  const listMemorySummaries: MemoryMcpListSummaries = deps.listMemorySummaries
-    ?? ((q) => listMcpMemorySummaries(q, participantSearchOptions));
+function createSendSessionsLoader(caller: McpRuntimeCaller, deps: MemoryMcpToolDeps): () => Promise<SessionRecord[]> {
   let lastGoodSendSessions: SessionRecord[] | null = null;
-  const sendSessions = async (): Promise<SessionRecord[]> => {
+  return async (): Promise<SessionRecord[]> => {
     // Keep the in-memory directory before disk refresh. A valid but stale
     // sessions.json snapshot can omit one live SDK/tmux session without being
     // empty or malformed; replacing the whole store made that target vanish
@@ -1870,6 +1933,435 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     }
     return selected;
   };
+}
+
+interface TrustedEnterpriseDelegationCreateContext {
+  dispatchId: string;
+}
+
+function createPairSupportHelpers(
+  caller: McpRuntimeCaller,
+  sendSessions: () => Promise<SessionRecord[]>,
+) {
+  const pairCallerContext = async (): Promise<
+    { status: 'ok'; project: string; sessions: SessionRecord[] } | { status: 'error'; result: ToolResult }
+  > => {
+    if (!caller.sessionName) return { status: 'error', result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'bound caller session is unavailable') };
+    const sessions = await sendSessions();
+    const record = sessions.find((session) => session.name === caller.sessionName);
+    if (!record) return { status: 'error', result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'live caller session is unavailable') };
+    const project = resolveEffectiveProjectName(record, sessions) ?? record.projectName;
+    if (!project) return { status: 'error', result: error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'caller project is unavailable') };
+    return { status: 'ok', project, sessions };
+  };
+
+  /** What the Brain can expect of a pair in this project: the supervision setting, whether the daemon watches it, and what that means. */
+  const supervisionFields = (project: string): { supervision: 'on' | 'off'; heartbeat: boolean; supervisionNote?: string } => {
+    const status = taskPairSupervisionStatus(project);
+    return { ...status, ...(status.heartbeat ? {} : { supervisionNote: TASK_PAIR_MANUAL_MODE_NOTE }) };
+  };
+
+  /** The pair's assigned sessions that are not a live participant right now (missing from the store, stopped, errored, no runtime), by name. */
+  const pairParticipantsNotLive = (state: { executor?: string; auditor?: string }): Array<{ role: 'executor' | 'auditor'; session: string; problem: string }> => {
+    const problems: Array<{ role: 'executor' | 'auditor'; session: string; problem: string }> = [];
+    for (const [role, session] of [['executor', state.executor], ['auditor', state.auditor]] as const) {
+      if (!session || session === TASK_PAIR_NO_AUDITOR) continue;
+      // Existing and restored sessions may restore their runtime lazily on the first delivery, so only existence and state are demanded here;
+      // a session this call created had its runtime verified when it was created.
+      const problem = pairSessionNotLiveReason(getSession(session), () => true);
+      if (problem) problems.push({ role, session, problem });
+    }
+    return problems;
+  };
+
+  const sessionNotLiveError = (taskId: string, problems: ReturnType<typeof pairParticipantsNotLive>, extra: Record<string, unknown> = {}): ToolResult => ({
+    ...error(
+      MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      `session_not_live: ${problems.map((entry) => `${entry.role} ${entry.session}: ${entry.problem}`).join('; ')}`,
+    ),
+    failure: 'session_not_live',
+    taskId,
+    sessionsNotLive: problems,
+    ...extra,
+  });
+
+  /** A pair that was persisted but whose sessions turned out not to be live: cancelled (never left "dispatched" at a missing session), created sessions removed. */
+  const cancelPairNotLive = async (
+    project: string,
+    brainName: string,
+    taskId: string,
+    eventId: string,
+    problems: ReturnType<typeof pairParticipantsNotLive>,
+    created: readonly import('./task-pairs/session-creation.js').CreatedPairSession[],
+  ): Promise<ToolResult> => {
+    let cancelled = false;
+    try {
+      cancelled = !!taskPairService.applyMarker({
+        project, writer: brainName,
+        marker: { verb: 'CANCEL', knownVerb: 'CANCEL', taskId, attrs: {} },
+        source: 'mcp', eventId: `${eventId}:cancel-not-live`,
+      });
+    } catch (cancelError) {
+      logger.warn({ err: cancelError, taskId }, 'pair_create: could not cancel a pair whose sessions are not live');
+    }
+    await discardCreatedPairSessions(created);
+    return sessionNotLiveError(taskId, problems, { pairCancelled: cancelled, nothingDispatched: true });
+  };
+
+  const openPairParticipantConflict = (
+    sessionName: string,
+    currentTaskId: string,
+    dependencies: readonly string[] = [],
+  ): { taskId: string; status: string; role: 'executor' | 'auditor' } | undefined => {
+    const conflict = getTaskPairStore().findOpenPairParticipantConflict(sessionName, {
+      exceptTaskId: currentTaskId,
+      dependsOn: dependencies,
+    });
+    return conflict
+      ? { taskId: conflict.pair.state.taskId, status: conflict.pair.state.status, role: conflict.role }
+      : undefined;
+  };
+
+  const openPairReuseError = (
+    role: 'executor' | 'auditor',
+    sessionName: string,
+    conflict: { taskId: string; status: string; role: 'executor' | 'auditor' },
+  ): ToolResult => error(
+    MCP_ERROR_REASONS.VALIDATION_FAILED,
+    `${role} ${sessionName} is already assigned as ${conflict.role} in open pair ${conflict.taskId} (status: ${conflict.status}). Omit executor/auditor so the configured execution pool selects free idle sessions, or pick an idle session with inOpenPair=false.`,
+  );
+
+  const deliverStructuredPairBriefs = async (project: string, taskId: string, requestEventId: string) => {
+    return runExclusive(`pair-brief-delivery:${project}:${taskId}:${requestEventId}`, async () => {
+      const store = getTaskPairStore();
+      if (store.getPair(project, taskId)?.state.status === 'queued') return [];
+      const finalDeliveryEffects = ['sent', 'queued', 'skipped_pending'] as const;
+      const retryRoles = new Set<'executor' | 'auditor'>();
+      for (const role of ['executor', 'auditor'] as const) {
+        const deliveryEvent = store.getEventById(`${requestEventId}:delivery:${role}`);
+        const matchesDelivery = deliveryEvent !== null
+          && deliveryEvent.project === project
+          && deliveryEvent.taskId === taskId
+          && deliveryEvent.verb === TASK_PAIR_MCP_DELIVERY_EVENT
+          && deliveryEvent.attrs.requestEventId === requestEventId
+          && deliveryEvent.attrs.role === role;
+        const status = matchesDelivery ? deliveryEvent.attrs.status : undefined;
+        if (!status || !(finalDeliveryEffects as readonly string[]).includes(status)) {
+          retryRoles.add(role);
+        }
+      }
+      if (retryRoles.size === 0) return [];
+      const receipts = await taskPairService.briefParticipantsWithReceipts(project, taskId, retryRoles);
+      for (const receipt of receipts) {
+        store.upsertEvent(
+          {
+            id: `${requestEventId}:delivery:${receipt.role}`,
+            project, taskId, writer: 'daemon', role: receipt.role,
+            verb: TASK_PAIR_MCP_DELIVERY_EVENT,
+            attrs: { requestEventId, role: receipt.role, target: receipt.target, status: receipt.status },
+            effect: receipt.status, unusual: receipt.status === 'failed' || receipt.status === 'no_session',
+            source: 'mcp', at: Date.now(),
+          },
+          { unlessExistingEffects: finalDeliveryEffects },
+        );
+      }
+      // Each receipt says whether the target is a live session right now, so "queued" can never be read as "a session is there".
+      return receipts.map((receipt) => ({ ...receipt, live: !pairSessionNotLiveReason(getSession(receipt.target), () => true) }));
+    });
+  };
+
+  const executePairCreate = async (
+    input: unknown,
+    trustedDelegation?: TrustedEnterpriseDelegationCreateContext,
+  ): Promise<ToolResult> => {
+    const context = await pairCallerContext();
+    if (context.status === 'error') return context.result;
+    if (!caller.sessionName || projectBrainSession(context.project) !== caller.sessionName) {
+      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_create requires the authoritative project Brain');
+    }
+    // Supervision mode never gates a manual pair: only a project without a Brain session cannot run one.
+    if (!isTaskPairsAvailable(context.project)) {
+      return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `project '${context.project}' has no Brain session, so pair_create cannot start a pair here`);
+    }
+    const brainName = caller.sessionName;
+    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'idempotencyKey', 'dependsOn']);
+    const executorArg = stringArg(args, 'executor');
+    const workspaceArg = stringArg(args, 'workspace');
+    // An unknown value is refused before anything is created or persisted.
+    if (workspaceArg !== undefined && !isTaskPairWorkspaceRequest(workspaceArg)) {
+      return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `workspace must be one of ${TASK_PAIR_WORKSPACE_REQUESTS.join(', ')} (got "${workspaceArg}"). ${TASK_PAIR_WORKSPACE_PICK_GUIDANCE}`);
+    }
+    const workspaceRequest: TaskPairWorkspaceRequest = workspaceArg ?? 'auto';
+    const brief = stringArg(args, 'brief');
+    if (!brief) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'brief is required');
+    const auditorArg = stringArg(args, 'auditor');
+    const auditorModelArg = stringArg(args, 'auditorModel');
+    if ((auditorArg !== undefined && auditorArg === executorArg) || (executorArg && executorArg === caller.sessionName) || (auditorArg && auditorArg !== TASK_PAIR_NO_AUDITOR && auditorArg === caller.sessionName)) {
+      return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'executor, auditor, and Brain must be distinct');
+    }
+    const rawIdempotencyKey = stringArg(args, 'idempotencyKey');
+    const rawTaskId = stringArg(args, 'taskId');
+    if (!trustedDelegation) {
+      if (isReservedEnterpriseDelegationKey(rawIdempotencyKey) || isReservedEnterpriseDelegationKey(rawTaskId)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'ee_dispatch: key prefix is reserved for trusted enterprise delegation');
+      }
+    } else {
+      const dispatchId = trustedDelegation.dispatchId.trim();
+      const expectedKey = buildEnterpriseDelegationIdempotencyKey(dispatchId);
+      if (!dispatchId || rawIdempotencyKey !== expectedKey || isReservedEnterpriseDelegationKey(rawTaskId)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'invalid trusted enterprise delegation provenance parameters');
+      }
+    }
+    const trustedEventAttrs: Record<string, string> | undefined = trustedDelegation
+      ? {
+          [ENTERPRISE_DELEGATION_ATTR_SOURCE]: ENTERPRISE_DELEGATION_TRUSTED_SOURCE,
+          [ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID]: trustedDelegation.dispatchId.trim(),
+        }
+      : undefined;
+    const idempotencyKey = rawIdempotencyKey;
+    const taskId = rawTaskId
+      ?? taskPairService.mintTaskId(context.project, idempotencyKey ? `${caller.sessionName}\0${idempotencyKey}` : undefined);
+    let dependencies: string[] = [];
+    try { if (args.dependsOn !== undefined) dependencies = validatePairDependencies(context.project, taskId, args.dependsOn); } catch (err) { return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'invalid dependencies'); }
+    const eventId = `mcp:pair-create:${context.project}:${idempotencyKey ?? taskId}`;
+    const store = getTaskPairStore();
+    if (store.hasEvent(eventId)) {
+      if (trustedDelegation) {
+        const existingEvent = store.getEventById(eventId);
+        if (
+          !existingEvent
+          || existingEvent.taskId !== taskId
+          || existingEvent.attrs?.[ENTERPRISE_DELEGATION_ATTR_SOURCE] !== ENTERPRISE_DELEGATION_TRUSTED_SOURCE
+          || existingEvent.attrs?.[ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID] !== trustedDelegation.dispatchId.trim()
+        ) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'existing creation event lacks trusted enterprise delegation provenance');
+        }
+      }
+      const replay = store.getPair(context.project, taskId);
+      if (!replay) return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair create replay has no persisted pair');
+      // A replay never reports success for a pair that was cancelled, or whose sessions are gone: it says so, by name.
+      if (replay.state.status === 'cancelled') {
+        return { ...error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'this pair_create was cancelled (its sessions were not live); retry with a new idempotencyKey'), failure: 'pair_cancelled', taskId, nothingDispatched: true };
+      }
+      const replayProblems = isTerminalTaskPairStatus(replay.state.status) ? [] : pairParticipantsNotLive(replay.state);
+      if (replayProblems.length > 0) return sessionNotLiveError(taskId, replayProblems, { idempotentReplay: true });
+      captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
+      const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
+      return { status: 'ok', taskId, idempotentReplay: true, state: replay.state.status, ...supervisionFields(context.project), deliveries };
+    }
+    if (store.getPair(context.project, taskId)) {
+      return error(MCP_ERROR_REASONS.REVISION_CONFLICT, 'taskId already belongs to a different persisted pair; use its existing lifecycle');
+    }
+    const isUnauditedPairCreate = auditorArg === TASK_PAIR_NO_AUDITOR
+      || (!auditorArg && auditorModelArg === TASK_PAIR_NO_AUDITOR);
+    if (!isUnauditedPairCreate && !hasAuditedPairChecklistItem(brief)) {
+      return error(
+        MCP_ERROR_REASONS.VALIDATION_FAILED,
+        'audited pair_create brief must include at least one unchecked "- [ ][ ] <acceptance item>" line outside code fences (plus how to verify it); use auditor="none" only for intentionally unaudited tasks',
+      );
+    }
+    return runExclusive(`pair-create:${context.project}:${brainName}`, async () => {
+      const title = stringArg(args, 'title');
+      const executorModel = stringArg(args, 'executorModel');
+      const auditorModel = auditorModelArg;
+      const executionPool = stringArg(args, 'executionPool') as 'primary' | 'economy' | undefined;
+      for (const [role, named] of [['executor', executorArg], ['auditor', auditorArg]] as const) {
+        if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
+        const conflict = openPairParticipantConflict(named, taskId, dependencies);
+        if (conflict) return openPairReuseError(role, named, conflict);
+      }
+      // Settle every role the caller did not name: reuse idle sessions, or create the missing ones (the no-pool default rule, or an
+      // explicit createExecutor/createAuditor). Failure creates nothing and persists nothing.
+      const ensured = await ensurePairSessions({
+        brain: brainName, project: context.project, taskId, title, dependsOn: dependencies,
+        executor: executorArg, auditor: auditorArg, executorModel, auditorModel,
+        createExecutor: createSpecArg(args, 'createExecutor'), createAuditor: createSpecArg(args, 'createAuditor'),
+      });
+      if (!ensured.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `pair_create did nothing: ${ensured.error}`);
+      // From here on every failure removes the sessions this call created: nothing is persisted, so nothing may be left behind.
+      const abort = async (result: ToolResult): Promise<ToolResult> => { await discardCreatedPairSessions(ensured.created); return result; };
+      const executor = executorArg ?? ensured.executor;
+      const auditor = auditorArg ?? ensured.auditor;
+      if ((auditor !== undefined && auditor === executor) || (executor && executor === brainName) || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && auditor === brainName)) {
+        return abort(error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'executor, auditor, and Brain must be distinct'));
+      }
+      for (const [role, named] of [['executor', executor], ['auditor', auditor]] as const) {
+        if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
+        const conflict = openPairParticipantConflict(named, taskId, dependencies);
+        if (conflict) return abort(openPairReuseError(role, named, conflict));
+      }
+      const byName = new Map(context.sessions.map((session) => [session.name, getSession(session.name) ?? session]));
+      for (const entry of ensured.created) { const record = getSession(entry.session); if (record) byName.set(entry.session, record); }
+      const executorRecord = executor ? byName.get(executor) : undefined;
+      if (executor) {
+        if (!executorRecord) return abort(error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'executor session not found'));
+        if (executorRecord.projectName !== context.project) return abort(error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'executor is outside the caller project'));
+        if (executorRecord.state === 'stopped' || executorRecord.state === 'error') {
+          return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `executor is ${executorRecord.state}`));
+        }
+      }
+      if (auditor && auditor !== TASK_PAIR_NO_AUDITOR) {
+        const auditorRecord = byName.get(auditor);
+        if (!auditorRecord) return abort(error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'auditor session not found'));
+        if (auditorRecord.projectName !== context.project) return abort(error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'auditor is outside the caller project'));
+        if (auditorRecord.state === 'stopped' || auditorRecord.state === 'error') {
+          return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `auditor is ${auditorRecord.state}`));
+        }
+      }
+      const busyTarget = executorRecord?.state === 'running'
+        || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && byName.get(auditor)?.state === 'running');
+      const transition = dependencies.length > 0 || busyTarget || !executor || !auditor
+        ? taskPairService.applyMarker({
+            project: context.project,
+            writer: brainName,
+            ...(dependencies.length ? { initialScheduling: initialPairWait(brainName, dependencies) } : {}),
+            marker: {
+              verb: 'QUEUE', knownVerb: 'QUEUE', taskId,
+              attrs: {
+                ...(executor ? { executor } : {}),
+                ...(auditor ? { auditor } : {}),
+                ...(title ? { title } : {}),
+                ...(executorModel ? { executormodel: executorModel } : {}),
+                ...(auditorModel ? { auditormodel: auditorModel } : {}),
+                ...(executionPool ? { pool: executionPool } : {}),
+                ...(workspaceRequest !== 'auto' ? { workspace: workspaceRequest } : {}),
+              },
+              brief,
+            },
+            source: 'mcp', eventId,
+            ...(trustedEventAttrs ? { trustedEventAttrs } : {}),
+          })
+        : taskPairService.implicitDispatch({
+            project: context.project,
+            sender: brainName,
+            target: executor,
+            taskId,
+            auditor,
+            title,
+            titleExplicit: args.title !== undefined,
+            executorModel,
+            auditorModel,
+            executionPool,
+            workspace: workspaceRequest,
+            brief,
+            hasObjective: true,
+            structuredPairCreate: true,
+            eventId,
+            suppressAutomaticBrief: true,
+            ...(trustedEventAttrs ? { trustedEventAttrs } : {}),
+          });
+      // Any unsettled role (executor or auditor) starts through the queue right away so the pool or no-pool default picks it.
+      const persistedBeforeDelivery = store.getPair(context.project, taskId);
+      if (transition && persistedBeforeDelivery) {
+        captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
+      }
+      if (dependencies.length) await taskPairAutomation.reconcileSuspensions();
+      if ((!executor || !auditor) && dependencies.length === 0 && !busyTarget && transition) await taskPairAutomation.runQueue(context.project, brainName);
+      const stored = store.getPair(context.project, taskId);
+      if (!transition || !stored) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
+      // The gate between "persisted" and "dispatched": every assigned session is verified live NOW (it exists, is not stopped/errored,
+      // a transport session has its runtime), and only then does a brief go out. A miss cancels the pair and says which session.
+      const beforeDelivery = store.getPair(context.project, taskId) ?? stored;
+      if (beforeDelivery.state.status !== 'queued') {
+        const problems = pairParticipantsNotLive(beforeDelivery.state);
+        if (problems.length > 0) return cancelPairNotLive(context.project, brainName, taskId, eventId, problems, ensured.created);
+      }
+      const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
+      const unreachable = deliveries.filter((receipt) => receipt.status === 'no_session');
+      if (unreachable.length > 0) {
+        return cancelPairNotLive(context.project, brainName, taskId, eventId, unreachable.map((receipt) => ({ role: receipt.role, session: receipt.target, problem: 'the session does not exist' })), ensured.created);
+      }
+      const latest = store.getPair(context.project, taskId) ?? stored;
+      const executionSelection = describeExecutionSelection(brainName, latest.state, { executorNamed: !!executorArg || !!executorModel, auditorNamed: !!auditorArg || !!auditorModel }, {}, ensured.created);
+      return {
+        status: 'ok', taskId, idempotentReplay: false, created: transition.effect === 'created', state: latest.state.status,
+        workspace: { requested: latest.state.workspaceKind ?? 'auto', note: taskPairWorkspaceCreateNote(latest.state.workspaceKind ?? 'auto') },
+        ...supervisionFields(context.project), executionSelection, deliveries,
+      };
+    });
+  };
+
+  return {
+    pairCallerContext,
+    supervisionFields,
+    pairParticipantsNotLive,
+    sessionNotLiveError,
+    cancelPairNotLive,
+    openPairParticipantConflict,
+    openPairReuseError,
+    deliverStructuredPairBriefs,
+    executePairCreate,
+  };
+}
+
+/**
+ * Trusted internal TS-only entry point for WS `enterprise.delegation`.
+ * Never exposed on MCP tool handlers or schemas; injects reserved trusted provenance attrs
+ * into the persisted pair creation event inside the atomic creation transaction.
+ */
+export async function createTrustedEnterpriseDelegationPair(
+  caller: McpRuntimeCaller,
+  deps: MemoryMcpToolDeps,
+  input: {
+    dispatchId: string;
+    taskId?: string;
+    title?: string;
+    brief: string;
+    workspace?: string;
+    executor?: string;
+    auditor?: string;
+    executorModel?: string;
+    auditorModel?: string;
+    executionPool?: 'primary' | 'economy';
+  },
+): Promise<ToolResult> {
+  const dispatchId = input.dispatchId.trim();
+  if (!dispatchId) {
+    return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'dispatchId is required');
+  }
+  const sendSessions = createSendSessionsLoader(caller, deps);
+  const { executePairCreate } = createPairSupportHelpers(caller, sendSessions);
+  return executePairCreate(
+    {
+      title: input.title,
+      brief: input.brief,
+      idempotencyKey: buildEnterpriseDelegationIdempotencyKey(dispatchId),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
+      ...(input.executor !== undefined ? { executor: input.executor } : {}),
+      ...(input.auditor !== undefined ? { auditor: input.auditor } : {}),
+      ...(input.executorModel !== undefined ? { executorModel: input.executorModel } : {}),
+      ...(input.auditorModel !== undefined ? { auditorModel: input.auditorModel } : {}),
+      ...(input.executionPool !== undefined ? { executionPool: input.executionPool } : {}),
+    },
+    { dispatchId },
+  );
+}
+
+export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: MemoryMcpToolDeps = {}): Record<MemoryMcpToolName, MemoryMcpToolHandler> {
+  const participantSearchOptions: MemoryMcpSearchOptions | undefined = caller.isParticipantTurn
+    ? {
+      requireSharedMachineAuthority: true,
+      loadSharedMachineAuthority: async () => caller.participantAuthority ?? null,
+      ...(deps.memorySearchOptions ?? {}),
+    }
+    : deps.memorySearchOptions;
+  const searchMemory: MemoryMcpSearch = deps.searchMemory
+    ?? ((q) => searchMcpMemoryRecall(q, participantSearchOptions));
+  const listMemorySummaries: MemoryMcpListSummaries = deps.listMemorySummaries
+    ?? ((q) => listMcpMemorySummaries(q, participantSearchOptions));
+  const sendSessions = createSendSessionsLoader(caller, deps);
+  const {
+    pairCallerContext,
+    supervisionFields,
+    pairParticipantsNotLive,
+    sessionNotLiveError,
+    cancelPairNotLive,
+    openPairParticipantConflict,
+    openPairReuseError,
+    deliverStructuredPairBriefs,
+    executePairCreate,
+  } = createPairSupportHelpers(caller, sendSessions);
   const sendDepsWithSessions = (sessions: SessionRecord[], extra: Partial<SendToolDeps> = {}): SendToolDeps => ({
     ...deps.sendDeps,
     ...extra,
@@ -1889,27 +2381,144 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       return combined;
     },
   });
-  const pairCallerContext = async (): Promise<
-    { status: 'ok'; project: string; sessions: SessionRecord[] } | { status: 'error'; result: ToolResult }
-  > => {
-    if (!caller.sessionName) return { status: 'error', result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'bound caller session is unavailable') };
-    const sessions = await sendSessions();
-    const record = sessions.find((session) => session.name === caller.sessionName);
-    if (!record) return { status: 'error', result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'live caller session is unavailable') };
-    const project = resolveEffectiveProjectName(record, sessions) ?? record.projectName;
-    if (!project) return { status: 'error', result: error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'caller project is unavailable') };
-    return { status: 'ok', project, sessions };
-  };
-  const structuredPairLifecycleEventId = (
+  const isSameRoundLegacyLifecycleMatch = (
+    store: ReturnType<typeof getTaskPairStore>,
     project: string,
     taskId: string,
-    verb: 'DONE' | 'CANCEL' | 'REASSIGN' | 'NEXT_ROUND' | 'PASS' | 'REWORK',
+    verb: 'PASS' | 'REWORK' | 'NEXT_ROUND' | 'REASSIGN',
     attrs: Record<string, string>,
-    idempotencyKey?: string,
-  ): string => {
-    const stableAttrs = Object.entries(attrs).sort(([left], [right]) => left.localeCompare(right));
-    const key = idempotencyKey?.trim() || JSON.stringify(stableAttrs);
-    return `mcp:pair-${verb.toLowerCase()}:${project}:${taskId}:${key}`;
+    state: TaskPairState,
+    legacy: TaskPairEventRecord,
+  ): boolean => {
+    if (legacy.verb !== verb || (legacy.unusual && legacy.effect === 'recorded')) return false;
+    if (verb === 'PASS' || verb === 'REWORK') {
+      const appliedVerdict = legacy.effect === 'verdict' || legacy.effect === 'verdict_held';
+      if (!appliedVerdict) return false;
+      if (legacy.attrs.__round !== String(state.round)) return false;
+      if ((legacy.attrs.__head ?? '') !== (state.material?.head ?? '')) return false;
+      if (state.status === 'in_audit' && legacy.effect !== 'verdict_held') return false;
+      return true;
+    }
+    if (verb === 'NEXT_ROUND') {
+      if (legacy.effect !== 'next_round') return false;
+      if (state.status === 'passed' || state.material !== undefined || state.passRound !== undefined) return false;
+      const newerNextRound = store.listEvents(project, taskId).some((event) =>
+        event.id !== legacy.id && event.verb === 'NEXT_ROUND' && event.effect === 'next_round' && event.at > legacy.at,
+      );
+      return !newerNextRound;
+    }
+    if (legacy.effect !== 'reassigned' && legacy.effect !== 'reassigned_auditor') return false;
+    if (attrs.executor !== undefined && state.executor !== attrs.executor) return false;
+    if (attrs.auditor !== undefined && state.auditor !== attrs.auditor) return false;
+    if (attrs.executormodel !== undefined && state.executorModel !== attrs.executormodel) return false;
+    if (attrs.auditormodel !== undefined && state.auditorModel !== attrs.auditormodel) return false;
+    if (attrs.pool !== undefined && state.executorPool !== attrs.pool) return false;
+    const superseded = store.listEvents(project, taskId).some((event) => {
+      if (event.id === legacy.id) return false;
+      if ((event.verb === 'REASSIGN' && (event.effect === 'reassigned' || event.effect === 'reassigned_auditor')) && event.at >= legacy.at) {
+        return true;
+      }
+      if ((event.verb === 'READY_FOR_AUDIT' && event.toStatus === 'in_audit') && event.at > legacy.at) {
+        return true;
+      }
+      if ((event.verb === 'NEXT_ROUND' && event.effect === 'next_round') && event.at > legacy.at) {
+        return true;
+      }
+      return false;
+    });
+    return !superseded;
+  };
+  const resolveNonRejectedCanonicalEvent = (
+    store: ReturnType<typeof getTaskPairStore>,
+    canonicalEventId: string,
+  ): { eventId: string; replay: boolean } => {
+    let candidateId = canonicalEventId;
+    for (let hop = 0; hop < 8; hop += 1) {
+      const existing = store.getEventById(candidateId);
+      if (!existing) return { eventId: candidateId, replay: false };
+      if (!(existing.unusual && existing.effect === 'recorded')) {
+        return { eventId: candidateId, replay: true };
+      }
+      candidateId = `${canonicalEventId}:after-rejected:${existing.at}${hop > 0 ? `:${hop}` : ''}`;
+    }
+    return { eventId: `${canonicalEventId}:after-rejected:${Date.now()}:${randomUUID()}`, replay: false };
+  };
+  const resolveStructuredPairLifecycleEvent = (input: {
+    project: string;
+    taskId: string;
+    verb: 'DONE' | 'CANCEL' | 'REASSIGN' | 'NEXT_ROUND' | 'PASS' | 'REWORK';
+    attrs: Record<string, string>;
+    idempotencyKey?: string;
+    pair?: StoredTaskPair;
+  }): { eventId: string; replay: boolean } => {
+    const store = getTaskPairStore();
+    const explicitKey = input.idempotencyKey?.trim();
+    if (explicitKey) {
+      const eventId = `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${explicitKey}`;
+      return { eventId, replay: store.hasEvent(eventId) };
+    }
+    const stableAttrs = Object.entries(input.attrs).sort(([left], [right]) => left.localeCompare(right));
+    const attrsKey = JSON.stringify(stableAttrs);
+    const state = input.pair?.state;
+    const deliveryRound = state ? taskPairDeliveryRound(state) : 1;
+    const round = state?.round ?? 0;
+
+    let canonicalEventId: string;
+    if (input.verb === 'PASS' || input.verb === 'REWORK') {
+      const material = state?.material;
+      const materialScope = material
+        ? {
+            ...(material.worktree ? { worktree: material.worktree } : {}),
+            ...(material.head ? { head: material.head } : {}),
+            ...(material.base ? { base: material.base } : {}),
+            ...(material.path ? { path: material.path } : {}),
+            ...(material.files ? { files: material.files } : {}),
+            ...(material.report ? { report: true } : {}),
+          }
+        : null;
+      canonicalEventId = `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${JSON.stringify({
+        deliveryRound,
+        round,
+        material: materialScope,
+        attrs: stableAttrs,
+      })}`;
+    } else if (input.verb === 'NEXT_ROUND') {
+      // NEXT_ROUND increments deliveryRound and clears material/passRound while keeping round unchanged until the next READY_FOR_AUDIT.
+      const effectiveDeliveryRound = state && state.status !== 'passed'
+        && deliveryRound > 1 && !state.material && state.passRound === undefined
+        ? deliveryRound - 1
+        : deliveryRound;
+      canonicalEventId = `mcp:pair-next_round:${input.project}:${input.taskId}:${JSON.stringify({
+        deliveryRound: effectiveDeliveryRound,
+        round,
+        attrs: stableAttrs,
+      })}`;
+    } else if (input.verb === 'REASSIGN') {
+      canonicalEventId = `mcp:pair-reassign:${input.project}:${input.taskId}:${JSON.stringify({
+        deliveryRound,
+        round,
+        attrs: stableAttrs,
+      })}`;
+    } else {
+      canonicalEventId = `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${attrsKey}`;
+    }
+
+    const canonical = resolveNonRejectedCanonicalEvent(store, canonicalEventId);
+    if (canonical.replay) {
+      return canonical;
+    }
+
+    // Bounded upgrade compatibility: recognize a pre-upgrade default key ONLY when
+    // its persisted transition still matches this exact same round/result.
+    if (state && (input.verb === 'PASS' || input.verb === 'REWORK' || input.verb === 'NEXT_ROUND' || input.verb === 'REASSIGN')) {
+      const legacyEventId = `mcp:pair-${input.verb.toLowerCase()}:${input.project}:${input.taskId}:${attrsKey}`;
+      const legacy = store.getEventById(legacyEventId);
+      if (legacy && isSameRoundLegacyLifecycleMatch(store, input.project, input.taskId, input.verb, input.attrs, state, legacy)) {
+        return { eventId: legacyEventId, replay: true };
+      }
+    }
+
+    return canonical;
   };
   const applyStructuredPairLifecycle = async (input: {
     project: string;
@@ -1918,6 +2527,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     attrs: Record<string, string>;
     idempotencyKey?: string;
     turnText?: string;
+    structuredAuditDetails?: import('../../shared/task-pair.js').TaskPairAuditDetails;
     authorize: (pair: StoredTaskPair) => ToolResult | undefined;
   }): Promise<ToolResult> => {
     const store = getTaskPairStore();
@@ -1925,8 +2535,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     if (!stored) return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'task pair not found');
     const authorization = input.authorize(stored);
     if (authorization) return authorization;
-    const eventId = structuredPairLifecycleEventId(input.project, input.taskId, input.verb, input.attrs, input.idempotencyKey);
-    const replay = store.hasEvent(eventId);
+    const { eventId, replay } = resolveStructuredPairLifecycleEvent({
+      project: input.project,
+      taskId: input.taskId,
+      verb: input.verb,
+      attrs: input.attrs,
+      idempotencyKey: input.idempotencyKey,
+      pair: stored,
+    });
     captureTaskPairCallerAuthority(input.project, input.taskId, caller.sessionName, { caller });
     const transition = taskPairService.applyMarker({
       project: input.project,
@@ -1934,8 +2550,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       marker: { verb: input.verb, knownVerb: input.verb, taskId: input.taskId, attrs: input.attrs },
       source: 'mcp',
       eventId,
+      ...(!input.idempotencyKey?.trim() ? { isolateRejectedEventId: true } : {}),
       suppressAutomaticBrief: false,
       ...(input.turnText ? { turnText: input.turnText } : {}),
+      ...(input.structuredAuditDetails ? { structuredAuditDetails: input.structuredAuditDetails } : {}),
     });
     if (transition.settled) await transition.settled;
     const after = store.getPair(input.project, input.taskId);
@@ -2018,103 +2636,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       waitingReason: state.flags.includes('waiting_for_capacity') ? (state.capacityWaitReason ?? null) : null,
     };
   };
-  /** What the Brain can expect of a pair in this project: the supervision setting, whether the daemon watches it, and what that means. */
-  const supervisionFields = (project: string): { supervision: 'on' | 'off'; heartbeat: boolean; supervisionNote?: string } => {
-    const status = taskPairSupervisionStatus(project);
-    return { ...status, ...(status.heartbeat ? {} : { supervisionNote: TASK_PAIR_MANUAL_MODE_NOTE }) };
-  };
-  /** The pair's assigned sessions that are not a live participant right now (missing from the store, stopped, errored, no runtime), by name. */
-  const pairParticipantsNotLive = (state: { executor?: string; auditor?: string }): Array<{ role: 'executor' | 'auditor'; session: string; problem: string }> => {
-    const problems: Array<{ role: 'executor' | 'auditor'; session: string; problem: string }> = [];
-    for (const [role, session] of [['executor', state.executor], ['auditor', state.auditor]] as const) {
-      if (!session || session === TASK_PAIR_NO_AUDITOR) continue;
-      // Existing and restored sessions may restore their runtime lazily on the first delivery, so only existence and state are demanded here;
-      // a session this call created had its runtime verified when it was created.
-      const problem = pairSessionNotLiveReason(getSession(session), () => true);
-      if (problem) problems.push({ role, session, problem });
-    }
-    return problems;
-  };
-  const sessionNotLiveError = (taskId: string, problems: ReturnType<typeof pairParticipantsNotLive>, extra: Record<string, unknown> = {}): ToolResult => ({
-    ...error(
-      MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
-      `session_not_live: ${problems.map((entry) => `${entry.role} ${entry.session}: ${entry.problem}`).join('; ')}`,
-    ),
-    failure: 'session_not_live',
-    taskId,
-    sessionsNotLive: problems,
-    ...extra,
-  });
-  /** A pair that was persisted but whose sessions turned out not to be live: cancelled (never left "dispatched" at a missing session), created sessions removed. */
-  const cancelPairNotLive = async (
-    project: string,
-    brainName: string,
-    taskId: string,
-    eventId: string,
-    problems: ReturnType<typeof pairParticipantsNotLive>,
-    created: readonly import('./task-pairs/session-creation.js').CreatedPairSession[],
-  ): Promise<ToolResult> => {
-    let cancelled = false;
-    try {
-      cancelled = !!taskPairService.applyMarker({
-        project, writer: brainName,
-        marker: { verb: 'CANCEL', knownVerb: 'CANCEL', taskId, attrs: {} },
-        source: 'mcp', eventId: `${eventId}:cancel-not-live`,
-      });
-    } catch (cancelError) {
-      logger.warn({ err: cancelError, taskId }, 'pair_create: could not cancel a pair whose sessions are not live');
-    }
-    await discardCreatedPairSessions(created);
-    return sessionNotLiveError(taskId, problems, { pairCancelled: cancelled, nothingDispatched: true });
-  };
-  const openPairParticipantConflict = (
-    sessionName: string,
-    currentTaskId: string,
-    dependencies: readonly string[] = [],
-  ): { taskId: string; status: string; role: 'executor' | 'auditor' } | undefined => {
-    const conflict = getTaskPairStore().findOpenPairParticipantConflict(sessionName, {
-      exceptTaskId: currentTaskId,
-      dependsOn: dependencies,
-    });
-    return conflict
-      ? { taskId: conflict.pair.state.taskId, status: conflict.pair.state.status, role: conflict.role }
-      : undefined;
-  };
-  const openPairReuseError = (
-    role: 'executor' | 'auditor',
-    sessionName: string,
-    conflict: { taskId: string; status: string; role: 'executor' | 'auditor' },
-  ): ToolResult => error(
-    MCP_ERROR_REASONS.VALIDATION_FAILED,
-    `${role} ${sessionName} is already assigned as ${conflict.role} in open pair ${conflict.taskId} (status: ${conflict.status}). Omit executor/auditor so the configured execution pool selects free idle sessions, or pick an idle session with inOpenPair=false.`,
-  );
-  const deliverStructuredPairBriefs = async (project: string, taskId: string, requestEventId: string) => {
-    const store = getTaskPairStore();
-    if (store.getPair(project, taskId)?.state.status === 'queued') return [];
-    const prior = store.listEvents(project, taskId, 200)
-      .filter((event) => event.verb === TASK_PAIR_MCP_DELIVERY_EVENT && event.attrs.requestEventId === requestEventId);
-    const delivered = new Map(prior.map((event) => [event.attrs.role, event.attrs.status]));
-    const retryRoles = new Set<'executor' | 'auditor'>();
-    for (const role of ['executor', 'auditor'] as const) {
-      const status = delivered.get(role);
-      if (!status || (status !== 'sent' && status !== 'queued' && status !== 'skipped_pending')) retryRoles.add(role);
-    }
-    if (retryRoles.size === 0) return [];
-    const receipts = await taskPairService.briefParticipantsWithReceipts(project, taskId, retryRoles);
-    for (const receipt of receipts) {
-      store.recordEvent({
-        id: `${requestEventId}:delivery:${receipt.role}`,
-        project, taskId, writer: 'daemon', role: receipt.role,
-        verb: TASK_PAIR_MCP_DELIVERY_EVENT,
-        attrs: { requestEventId, role: receipt.role, target: receipt.target, status: receipt.status },
-        effect: receipt.status, unusual: receipt.status === 'failed' || receipt.status === 'no_session',
-        source: 'mcp', at: Date.now(),
-      });
-    }
-    // Each receipt says whether the target is a live session right now, so "queued" can never be read as "a session is there".
-    return receipts.map((receipt) => ({ ...receipt, live: !pairSessionNotLiveReason(getSession(receipt.target), () => true) }));
-  };
-  // Orchestrated path is the production wiring; the legacy `getMemorySources`
+    // Orchestrated path is the production wiring; the legacy `getMemorySources`
   // dep is retained for tests that only want to verify the local SQLite
   // branch without involving cache/cloud resolution.
   const orchestrator = deps.getMemorySourcesOrchestrator
@@ -2145,6 +2667,119 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     ?? ((id: string) => contextStoreClient().run<boolean>('restoreArchivedMemory', [id]));
   const deleteMemory = deps.deleteMemory
     ?? ((id: string) => contextStoreClient().run<boolean>('deleteMemory', [id]));
+
+  async function requestCloudProjection(path: string, body?: Record<string, unknown>): Promise<Response | ToolResult | null> {
+    const options: MemoryMcpSearchOptions = {
+      ...participantSearchOptions,
+      loadSharedMachineAuthority: participantSearchOptions?.loadSharedMachineAuthority ?? deps.cronOptions?.loadSharedMachineAuthority,
+    };
+    try {
+      const credentials = await resolveMemoryMcpCredentials(options);
+      const requireAuthority = caller.isParticipantTurn || options.requireSharedMachineAuthority;
+      if (!credentials?.workerUrl || !credentials.serverId || !credentials.token) {
+        return requireAuthority ? error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable') : null;
+      }
+      const headers = await resolveDaemonServerAuthHeaders(credentials, {
+        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+        ...(body ? { extraHeaders: { 'Content-Type': 'application/json' } } : {}),
+      });
+      if (requireAuthority && !headers[SHARED_MACHINE_AUTHORITY_HEADER]) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
+      }
+      const fetchImpl = options.fetchImpl ?? fetch;
+      const url = `${credentials.workerUrl.replace(/\/+$/, '')}${path}`;
+      const request: RequestInit = {
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      };
+      if (body) {
+        const capability = await fetchImpl(url, { ...request, method: 'GET' });
+        if (capability.status === 401 || capability.status === 403) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'cloud memory mutation not authorized');
+        }
+        if (capability.status !== 204 || capability.headers.get('Allow') !== MEMORY_RETIREMENT_ALLOW) {
+          return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud server does not confirm project-scoped memory retirement');
+        }
+      }
+      const response = await fetchImpl(url, {
+        ...request,
+        ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+      });
+      if (response.status === 401 || response.status === 403) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'cloud memory mutation not authorized');
+      }
+      return response;
+    } catch (err) {
+      return err instanceof DaemonSharedMachineAuthorityError
+        ? error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable')
+        : error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud memory request failed');
+    }
+  }
+
+  async function retireProjection(
+    projectionId: string,
+    scopedCaller: McpRuntimeCaller,
+    action: 'archive' | 'delete',
+    options: { reason?: string; expectedScope?: ContextNamespace['scope'] } = {},
+  ): Promise<ToolResult> {
+    const projectId = callerProjectId(scopedCaller);
+    if (!projectId) return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, MEMORY_PROJECT_SCOPE_REASON.UNAVAILABLE);
+    if (scopedCaller.isParticipantTurn && (!scopedCaller.userId.trim() || scopedCaller.userId === AMBIGUOUS_PARTICIPANT_ACTOR)) {
+      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'participant identity is ambiguous');
+    }
+    const projection = await getProcessedProjectionById(projectionId);
+    const scope = projection?.namespace.scope ?? options.expectedScope;
+    if (scopedCaller.isParticipantTurn && scope === 'personal') {
+      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal memory cannot be retired during a shared-session participant turn');
+    }
+    if (projection) {
+      const validated = validateManageableProjection(projection, scopedCaller, projectId);
+      if (isToolResultValue(validated)) return validated;
+      if (options.expectedScope && scope !== options.expectedScope) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'projection scope changed before retirement');
+      }
+    }
+
+    const response = await requestCloudProjection(`/api/shared-context/memory/${encodeURIComponent(projectionId)}/retire`, {
+      action,
+      expectedProjectId: projectId,
+      ...(scope ? { expectedScope: scope } : {}),
+      ...(options.reason ? { reason: options.reason } : {}),
+    });
+    if (response && !(response instanceof Response)) return response;
+    let cloudChanged = false;
+    let cloudRetired = false;
+    if (!response || response.status === 404) {
+      if (!projection || scopedCaller.isParticipantTurn) {
+        return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'projection is not available in the caller project');
+      }
+    } else {
+      const body = await response.json().catch(() => null) as { ok?: boolean; id?: string; changed?: boolean; error?: string } | null;
+      if (response.ok && body?.ok === true && body.id === projectionId) {
+        cloudChanged = body.changed !== false;
+        cloudRetired = true;
+      } else if (response.status === 409 && body?.error === MEMORY_RETIREMENT_ALREADY_DELETED) {
+        cloudRetired = true;
+      } else {
+        return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud memory retirement could not be confirmed');
+      }
+    }
+
+    let localChanged = false;
+    try {
+      if (projection) localChanged = await (action === 'archive' ? archiveMemory : deleteMemory)(projectionId);
+    } catch {
+      return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'local memory retirement failed');
+    } finally {
+      if (cloudRetired || localChanged) {
+        projectionOwnerCache.delete(projectionId);
+        publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId, namespace: projection?.namespace });
+      }
+    }
+    return { status: 'ok', projectionId, changed: cloudChanged || localChanged };
+  }
+
   const updateProcessedProjectionSummary = deps.updateProcessedProjectionSummary
     ?? ((input: Parameters<NonNullable<MemoryMcpToolDeps['updateProcessedProjectionSummary']>>[0]) => (
       contextStoreClient().run<ProcessedContextProjection | null>('updateProcessedProjectionSummary', [input])
@@ -2804,11 +3439,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const scopedCaller = scopedCallerForDeps(caller, deps);
       const projectionId = await resolveProjectionRefArg(args, scopedCaller.namespace);
       if (typeof projectionId !== 'string') return projectionId;
-      const projection = await loadManageableProjection(projectionId, scopedCaller, getProcessedProjectionById);
-      if (isToolResultValue(projection)) return projection;
-      const changed = await archiveMemory(projectionId);
-      if (changed) publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId, namespace: projection.namespace });
-      return { status: 'ok', projectionId, changed };
+      return retireProjection(projectionId, scopedCaller, 'archive');
     },
     [MEMORY_MCP_TOOL_NAMES.RESTORE_MEMORY]: async (input) => {
       const gate = memorySurfaceGate(deps);
@@ -2847,11 +3478,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
         return { status: 'ok', observationId: target.id, changed };
       }
-      const projection = await loadManageableProjection(target.id, scopedCaller, getProcessedProjectionById);
-      if (isToolResultValue(projection)) return projection;
-      const changed = await deleteMemory(target.id);
-      if (changed) publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId: target.id, namespace: projection.namespace });
-      return { status: 'ok', projectionId: target.id, changed };
+      return retireProjection(target.id, scopedCaller, 'delete');
     },
     [MEMORY_MCP_TOOL_NAMES.UPDATE_MEMORY]: async (input) => {
       const gate = memorySurfaceGate(deps);
@@ -2905,13 +3532,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const scopedCaller = scopedCallerForDeps(caller, deps);
       const projectionId = await resolveProjectionRefArg(args, scopedCaller.namespace);
       if (typeof projectionId !== 'string') return projectionId;
+      if (feedback === 'not_relevant') {
+        const retired = await retireProjection(projectionId, scopedCaller, 'archive', {
+          reason: stringArg(args, 'reason') ?? feedback,
+        });
+        return retired.status === 'ok' ? { ...retired, feedback, action: 'archived' } : retired;
+      }
       const projection = await loadManageableProjection(projectionId, scopedCaller, getProcessedProjectionById);
       if (isToolResultValue(projection)) return projection;
-      if (feedback === 'not_relevant') {
-        const changed = await archiveMemory(projectionId);
-        if (changed) publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId, namespace: projection.namespace });
-        return { status: 'ok', projectionId, feedback, action: 'archived', changed };
-      }
       await recordMemoryHits([projectionId]);
       publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId, namespace: projection.namespace });
       return { status: 'ok', projectionId, feedback, action: 'hit_recorded', changed: true };
@@ -2922,42 +3550,235 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (caller.isParticipantTurn && (!caller.userId.trim() || caller.userId === AMBIGUOUS_PARTICIPANT_ACTOR)) {
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'participant identity is ambiguous or unavailable for saving observations');
       }
-      const args = pickAllowedMcpArgs(input, ['content', 'tags', 'turnId', 'idempotencyKey', 'replacesRef']);
+      const args = pickAllowedMcpArgs(input, ['content', 'tags', 'turnId', 'idempotencyKey', 'replacesRef', 'targetScope']);
+      const targetScopeArg = stringArg(args, 'targetScope');
+      if (caller.isParticipantTurn && targetScopeArg === 'personal') {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal observations are not available during a shared-session participant turn');
+      }
       const replacesRef = stringArg(args, 'replacesRef');
+      let pendingReplaces: { kind: 'observation' | 'projection'; id: string; scope?: string; namespace?: ContextNamespace } | null = null;
+      let scopedCallerForReplaces: ReturnType<typeof scopedCallerForDeps> | null = null;
       if (replacesRef) {
         const scopedCaller = scopedCallerForDeps(caller, deps);
-        const resolvedReplaces = await resolveMemoryRefArg({ ref: replacesRef }, scopedCaller.namespace);
-        if (isMemoryRefTarget(resolvedReplaces)) {
-          if (resolvedReplaces.kind === 'observation') {
-            const observation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [resolvedReplaces.id]);
-            if (observation) {
-              const scopeError = await checkObservationMutationScope(observation, scopedCaller);
-              if (scopeError) return scopeError;
-              await getContextStoreClient().run('deleteContextObservation', [resolvedReplaces.id]).catch(() => {});
-              publishRuntimeMemoryCacheInvalidation({ kind: 'observation', observationId: resolvedReplaces.id, namespace: scopedCaller.namespace });
+        scopedCallerForReplaces = scopedCaller;
+        let resolvedReplaces = await resolveMemoryRefArg({ ref: replacesRef }, scopedCaller.namespace);
+        if (!isMemoryRefTarget(resolvedReplaces) && scopedCaller.namespace.projectId) {
+          const sharedScopes: Array<'project_shared' | 'workspace_shared' | 'org_shared'> = ['project_shared', 'workspace_shared', 'org_shared'];
+          for (const candidateScope of sharedScopes) {
+            if (candidateScope === scopedCaller.namespace.scope) continue;
+            const candidateNs: ContextNamespace = { ...scopedCaller.namespace, scope: candidateScope };
+            const alt = await resolveMemoryRefArg({ ref: replacesRef }, candidateNs);
+            if (isMemoryRefTarget(alt)) {
+              resolvedReplaces = alt;
+              break;
             }
+          }
+        }
+        if (!isMemoryRefTarget(resolvedReplaces)) {
+          return resolvedReplaces;
+        }
+        if (resolvedReplaces.kind === 'observation') {
+          if (targetScopeArg && isMemoryScope(targetScopeArg) && isSharedProjectionScope(targetScopeArg)) {
+            return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `targetScope (${targetScopeArg}) conflicts with local observation replacement`);
+          }
+          const observation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [resolvedReplaces.id]);
+          if (observation) {
+            const scopeError = await checkObservationMutationScope(observation, scopedCaller);
+            if (scopeError) return scopeError;
+            if (targetScopeArg && targetScopeArg !== observation.scope) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `targetScope (${targetScopeArg}) conflicts with replaced observation scope (${observation.scope})`);
+            }
+            pendingReplaces = { kind: 'observation', id: resolvedReplaces.id };
+          }
+        } else {
+          const projection = await getProcessedProjectionById(resolvedReplaces.id);
+          if (projection) {
+            if (scopedCaller.isParticipantTurn && projection.namespace.scope === 'personal') {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal memory cannot be replaced during a shared-session participant turn');
+            }
+            const effectiveManageCaller = (
+              isSharedProjectionScope(projection.namespace.scope)
+              && projection.namespace.scope !== scopedCaller.namespace.scope
+            )
+              ? { ...scopedCaller, namespace: { ...scopedCaller.namespace, scope: projection.namespace.scope } }
+              : scopedCaller;
+            const manageable = await loadManageableProjection(resolvedReplaces.id, effectiveManageCaller, getProcessedProjectionById);
+            if (isToolResultValue(manageable)) return manageable;
+            if (targetScopeArg && targetScopeArg !== projection.namespace.scope) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `targetScope (${targetScopeArg}) conflicts with replaced projection scope (${projection.namespace.scope})`);
+            }
+            pendingReplaces = { kind: 'projection', id: resolvedReplaces.id, scope: projection.namespace.scope, namespace: projection.namespace };
+          } else if (
+            (resolvedReplaces.namespace && isSharedProjectionScope(resolvedReplaces.namespace.scope))
+            || isSharedProjectionScope(scopedCaller.namespace.scope)
+            || (targetScopeArg && isMemoryScope(targetScopeArg) && isSharedProjectionScope(targetScopeArg))
+          ) {
+            const inferredRemoteNs = resolvedReplaces.namespace ?? (
+              isSharedProjectionScope(scopedCaller.namespace.scope) ? scopedCaller.namespace : undefined
+            );
+            if (targetScopeArg && inferredRemoteNs && targetScopeArg !== inferredRemoteNs.scope) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `targetScope (${targetScopeArg}) conflicts with replaced projection scope (${inferredRemoteNs.scope})`);
+            }
+            // Remote-origin shared projection may live on cloud without a local SQLite row.
+            const effectiveRemoteScope = targetScopeArg ?? inferredRemoteNs?.scope ?? scopedCaller.namespace.scope;
+            pendingReplaces = {
+              kind: 'projection',
+              id: resolvedReplaces.id,
+              scope: effectiveRemoteScope,
+              ...(inferredRemoteNs ? { namespace: inferredRemoteNs } : {}),
+            };
           } else {
-            const projection = scopedCaller.isParticipantTurn
-              ? await loadManageableProjection(resolvedReplaces.id, scopedCaller, getProcessedProjectionById)
-              : undefined;
-            if (projection && isToolResultValue(projection)) return projection;
-            try {
-              await deleteMemory(resolvedReplaces.id);
-            } catch {}
-            publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId: resolvedReplaces.id, namespace: scopedCaller.namespace });
+            if (scopedCaller.isParticipantTurn || (targetScopeArg && targetScopeArg !== 'personal')) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal projection replacement is outside the caller scope');
+            }
+            const projectId = callerProjectId(scopedCaller);
+            if (!projectId) return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, MEMORY_PROJECT_SCOPE_REASON.UNAVAILABLE);
+            // Check the cloud-only target before saving a replacement, and bind the later
+            // retirement to the same project and scope inside the server's transaction.
+            const query = new URLSearchParams({ projectionId: resolvedReplaces.id, projectId });
+            const response = await requestCloudProjection(`/api/memory/projection-owner?${query}`);
+            if (response && !(response instanceof Response)) return response;
+            if (!response || response.status === 404) {
+              return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'projection is not available in the caller project');
+            }
+            const owner = response.ok
+              ? await response.json().catch(() => null) as { scope?: string; projectId?: string } | null
+              : null;
+            if (!owner) return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'cloud projection could not be verified');
+            if (owner.scope !== 'personal' || owner.projectId !== projectId) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'projection is outside the caller project or personal scope');
+            }
+            pendingReplaces = { kind: 'projection', id: resolvedReplaces.id, scope: 'personal' };
           }
         }
       }
       const memoryCallerInstance = memoryCaller();
-      const result = await saveObservationTool(pickAllowedMcpArgs(args, ['content', 'tags', 'turnId', 'idempotencyKey']), memoryCallerInstance) as unknown as ToolResult;
+      const loadAuthority = deps.cronOptions?.loadSharedMachineAuthority
+        ?? deps.memorySearchOptions?.loadSharedMachineAuthority
+        ?? (caller.isParticipantTurn ? async () => caller.participantAuthority ?? null : undefined);
+      const loadCreds = async () => {
+        const loaded = deps.memorySearchOptions?.loadCredentials
+          ? await deps.memorySearchOptions.loadCredentials()
+          : await (await import('../bind/bind-flow.js')).loadCredentials();
+        return loaded ?? null;
+      };
+      const pendingSharedScope = (
+        pendingReplaces?.kind === 'projection'
+        && pendingReplaces.scope
+        && isMemoryScope(pendingReplaces.scope)
+        && isSharedProjectionScope(pendingReplaces.scope)
+      )
+        ? pendingReplaces.scope
+        : undefined;
+      const effectiveTargetScope = targetScopeArg ?? pendingSharedScope;
+      const isSharedTargetScope = effectiveTargetScope === 'project_shared' || effectiveTargetScope === 'workspace_shared' || effectiveTargetScope === 'org_shared';
+      const atomicSupersedeTargetId = (
+        pendingReplaces?.kind === 'projection'
+        && (Boolean(pendingSharedScope) || isSharedTargetScope)
+      )
+        ? pendingReplaces.id
+        : undefined;
+      const saveObservationDeps = (isSharedTargetScope || loadAuthority || deps.memorySearchOptions?.loadCredentials || atomicSupersedeTargetId)
+        ? {
+            ...(loadAuthority ? { loadSharedMachineAuthority: loadAuthority } : {}),
+            ...(atomicSupersedeTargetId ? { supersedeTargetId: atomicSupersedeTargetId } : {}),
+            ...(pendingReplaces?.namespace ? { supersedeTargetNamespace: pendingReplaces.namespace } : {}),
+            loadCredentials: loadCreds,
+          }
+        : undefined;
+      const saveInputArgs = {
+        ...pickAllowedMcpArgs(args, ['content', 'tags', 'turnId', 'idempotencyKey']),
+        ...(effectiveTargetScope !== undefined ? { targetScope: effectiveTargetScope } : {}),
+      };
+      const result = await saveObservationTool(
+        saveInputArgs,
+        memoryCallerInstance,
+        ...(saveObservationDeps ? [saveObservationDeps] : []),
+      ) as unknown as ToolResult;
       if (result && typeof result === 'object' && 'status' in result && result.status === 'ok' && 'observationId' in result) {
         const observationId = String(result.observationId);
-        await getContextStoreClient().run('activateContextObservation', [observationId]).catch(() => {});
-        publishRuntimeMemoryCacheInvalidation({
-          kind: 'observation',
-          observationId,
-          namespace: memoryCallerInstance.namespace,
-        });
+        const savedScope = typeof (result as Record<string, unknown>).scope === 'string'
+          ? String((result as Record<string, unknown>).scope)
+          : undefined;
+        const isSharedProjection = savedScope === 'project_shared' || savedScope === 'workspace_shared' || savedScope === 'org_shared';
+        if (isSharedProjection) {
+          publishRuntimeMemoryCacheInvalidation({
+            kind: 'projection',
+            projectionId: observationId,
+            namespace: {
+              scope: savedScope,
+              projectId: memoryCallerInstance.namespace.projectId ?? '',
+              ...(memoryCallerInstance.namespace.enterpriseId ? { enterpriseId: memoryCallerInstance.namespace.enterpriseId } : {}),
+              ...(memoryCallerInstance.namespace.workspaceId ? { workspaceId: memoryCallerInstance.namespace.workspaceId } : {}),
+              userId: memoryCallerInstance.userId,
+            },
+          });
+        } else {
+          let activated = false;
+          try {
+            activated = await getContextStoreClient().run<boolean>('activateContextObservation', [observationId]);
+          } catch {
+            activated = false;
+          }
+          const currentObservation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [observationId]);
+          const isCurrentlyActive = currentObservation?.state === 'active' || currentObservation?.state === 'promoted';
+          if (!activated) {
+            if (isCurrentlyActive) {
+              (result as Record<string, unknown>).state = currentObservation?.state;
+            }
+            if (replacesRef) {
+              return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to activate observation; replacement not finished');
+            }
+            return result;
+          }
+          (result as Record<string, unknown>).state = 'active';
+          publishRuntimeMemoryCacheInvalidation({
+            kind: 'observation',
+            observationId,
+            namespace: memoryCallerInstance.namespace,
+          });
+        }
+        if (pendingReplaces && scopedCallerForReplaces) {
+          const isSelfReplacement = pendingReplaces.kind === 'observation' && pendingReplaces.id === observationId;
+          if (!isSelfReplacement) {
+            if (pendingReplaces.kind === 'observation') {
+              try {
+                const deleted = await getContextStoreClient().run<boolean>('deleteContextObservation', [pendingReplaces.id]);
+                if (deleted) {
+                  publishRuntimeMemoryCacheInvalidation({ kind: 'observation', observationId: pendingReplaces.id, namespace: scopedCallerForReplaces.namespace });
+                }
+              } catch {
+                return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to retire replaced observation');
+              }
+            } else if (
+              (pendingReplaces.scope && isMemoryScope(pendingReplaces.scope) && isSharedProjectionScope(pendingReplaces.scope))
+              || isSharedTargetScope
+            ) {
+              try {
+                // Single-op atomic shared supersede already verified and executed server-side in saveObservation.
+                const serverRetiredIds = (result as { retiredIds?: unknown }).retiredIds;
+                const supersedeConfirmedOnServer = Boolean(
+                  atomicSupersedeTargetId
+                  && Array.isArray(serverRetiredIds)
+                  && serverRetiredIds.includes(atomicSupersedeTargetId),
+                );
+                if (!supersedeConfirmedOnServer) {
+                  return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'shared supersede was not atomically confirmed by server');
+                }
+                await getContextStoreClient().run<number>('retireProcessedProjectionsByIds', [[pendingReplaces.id]]).catch(() => {});
+                await Promise.resolve(deleteMemory(pendingReplaces.id)).catch(() => false);
+                publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId: pendingReplaces.id, namespace: scopedCallerForReplaces.namespace });
+              } catch {
+                return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to retire replaced shared projection');
+              }
+            } else {
+              const retired = await retireProjection(pendingReplaces.id, scopedCallerForReplaces, 'delete', {
+                expectedScope: 'personal',
+              });
+              if (retired.status !== 'ok') return retired;
+            }
+          }
+        }
       }
       return result;
     },
@@ -3863,181 +4684,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (!Number.isInteger(limit) || limit < 1 || limit > max) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `limit must be 1..${max}`);
       return { status: 'ok', taskIds, requested: limit, decisions: getTaskPairStore().listDecisions(context.project, taskIds, limit) };
     },
-    [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: async (input) => {
-      const context = await pairCallerContext();
-      if (context.status === 'error') return context.result;
-      if (!caller.sessionName || projectBrainSession(context.project) !== caller.sessionName) {
-        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_create requires the authoritative project Brain');
-      }
-      // Supervision mode never gates a manual pair: only a project without a Brain session cannot run one.
-      if (!isTaskPairsAvailable(context.project)) {
-        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `project '${context.project}' has no Brain session, so pair_create cannot start a pair here`);
-      }
-      const brainName = caller.sessionName;
-      const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'idempotencyKey', 'dependsOn']);
-      const executorArg = stringArg(args, 'executor');
-      const workspaceArg = stringArg(args, 'workspace');
-      // An unknown value is refused before anything is created or persisted.
-      if (workspaceArg !== undefined && !isTaskPairWorkspaceRequest(workspaceArg)) {
-        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `workspace must be one of ${TASK_PAIR_WORKSPACE_REQUESTS.join(', ')} (got "${workspaceArg}"). ${TASK_PAIR_WORKSPACE_PICK_GUIDANCE}`);
-      }
-      const workspaceRequest: TaskPairWorkspaceRequest = workspaceArg ?? 'auto';
-      const brief = stringArg(args, 'brief');
-      if (!brief) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'brief is required');
-      const auditorArg = stringArg(args, 'auditor');
-      const auditorModelArg = stringArg(args, 'auditorModel');
-      if ((auditorArg !== undefined && auditorArg === executorArg) || (executorArg && executorArg === caller.sessionName) || (auditorArg && auditorArg !== TASK_PAIR_NO_AUDITOR && auditorArg === caller.sessionName)) {
-        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'executor, auditor, and Brain must be distinct');
-      }
-      const idempotencyKey = stringArg(args, 'idempotencyKey');
-      const taskId = stringArg(args, 'taskId')
-        ?? taskPairService.mintTaskId(context.project, idempotencyKey ? `${caller.sessionName}\0${idempotencyKey}` : undefined);
-      let dependencies: string[] = [];
-      try { if (args.dependsOn !== undefined) dependencies = validatePairDependencies(context.project, taskId, args.dependsOn); } catch (err) { return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'invalid dependencies'); }
-      const eventId = `mcp:pair-create:${context.project}:${idempotencyKey ?? taskId}`;
-      const store = getTaskPairStore();
-      if (store.hasEvent(eventId)) {
-        const replay = store.getPair(context.project, taskId);
-        if (!replay) return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair create replay has no persisted pair');
-        // A replay never reports success for a pair that was cancelled, or whose sessions are gone: it says so, by name.
-        if (replay.state.status === 'cancelled') {
-          return { ...error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'this pair_create was cancelled (its sessions were not live); retry with a new idempotencyKey'), failure: 'pair_cancelled', taskId, nothingDispatched: true };
-        }
-        const replayProblems = isTerminalTaskPairStatus(replay.state.status) ? [] : pairParticipantsNotLive(replay.state);
-        if (replayProblems.length > 0) return sessionNotLiveError(taskId, replayProblems, { idempotentReplay: true });
-        captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
-        const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
-        return { status: 'ok', taskId, idempotentReplay: true, state: replay.state.status, ...supervisionFields(context.project), deliveries };
-      }
-      if (store.getPair(context.project, taskId)) {
-        return error(MCP_ERROR_REASONS.REVISION_CONFLICT, 'taskId already belongs to a different persisted pair; use its existing lifecycle');
-      }
-      const isUnauditedPairCreate = auditorArg === TASK_PAIR_NO_AUDITOR
-        || (!auditorArg && auditorModelArg === TASK_PAIR_NO_AUDITOR);
-      if (!isUnauditedPairCreate && !hasAuditedPairChecklistItem(brief)) {
-        return error(
-          MCP_ERROR_REASONS.VALIDATION_FAILED,
-          'audited pair_create brief must include at least one unchecked "- [ ][ ] <acceptance item>" line outside code fences (plus how to verify it); use auditor="none" only for intentionally unaudited tasks',
-        );
-      }
-      return runExclusive(`pair-create:${context.project}:${brainName}`, async () => {
-        const title = stringArg(args, 'title');
-        const executorModel = stringArg(args, 'executorModel');
-        const auditorModel = auditorModelArg;
-        const executionPool = stringArg(args, 'executionPool') as 'primary' | 'economy' | undefined;
-        for (const [role, named] of [['executor', executorArg], ['auditor', auditorArg]] as const) {
-          if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
-          const conflict = openPairParticipantConflict(named, taskId, dependencies);
-          if (conflict) return openPairReuseError(role, named, conflict);
-        }
-        // Settle every role the caller did not name: reuse idle sessions, or create the missing ones (the no-pool default rule, or an
-        // explicit createExecutor/createAuditor). Failure creates nothing and persists nothing.
-        const ensured = await ensurePairSessions({
-          brain: brainName, project: context.project, taskId, title, dependsOn: dependencies,
-          executor: executorArg, auditor: auditorArg, executorModel, auditorModel,
-          createExecutor: createSpecArg(args, 'createExecutor'), createAuditor: createSpecArg(args, 'createAuditor'),
-        });
-        if (!ensured.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `pair_create did nothing: ${ensured.error}`);
-        // From here on every failure removes the sessions this call created: nothing is persisted, so nothing may be left behind.
-        const abort = async (result: ToolResult): Promise<ToolResult> => { await discardCreatedPairSessions(ensured.created); return result; };
-        const executor = executorArg ?? ensured.executor;
-        const auditor = auditorArg ?? ensured.auditor;
-        if ((auditor !== undefined && auditor === executor) || (executor && executor === brainName) || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && auditor === brainName)) {
-          return abort(error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'executor, auditor, and Brain must be distinct'));
-        }
-        for (const [role, named] of [['executor', executor], ['auditor', auditor]] as const) {
-          if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
-          const conflict = openPairParticipantConflict(named, taskId, dependencies);
-          if (conflict) return abort(openPairReuseError(role, named, conflict));
-        }
-        const byName = new Map(context.sessions.map((session) => [session.name, getSession(session.name) ?? session]));
-        for (const entry of ensured.created) { const record = getSession(entry.session); if (record) byName.set(entry.session, record); }
-        const executorRecord = executor ? byName.get(executor) : undefined;
-        if (executor) {
-          if (!executorRecord) return abort(error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'executor session not found'));
-          if (executorRecord.projectName !== context.project) return abort(error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'executor is outside the caller project'));
-          if (executorRecord.state === 'stopped' || executorRecord.state === 'error') {
-            return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `executor is ${executorRecord.state}`));
-          }
-        }
-        if (auditor && auditor !== TASK_PAIR_NO_AUDITOR) {
-          const auditorRecord = byName.get(auditor);
-          if (!auditorRecord) return abort(error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'auditor session not found'));
-          if (auditorRecord.projectName !== context.project) return abort(error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'auditor is outside the caller project'));
-          if (auditorRecord.state === 'stopped' || auditorRecord.state === 'error') {
-            return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `auditor is ${auditorRecord.state}`));
-          }
-        }
-        const busyTarget = executorRecord?.state === 'running'
-          || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && byName.get(auditor)?.state === 'running');
-        const transition = dependencies.length > 0 || busyTarget || !executor || !auditor
-          ? taskPairService.applyMarker({
-              project: context.project,
-              writer: brainName,
-              ...(dependencies.length ? { initialScheduling: initialPairWait(brainName, dependencies) } : {}),
-              marker: {
-                verb: 'QUEUE', knownVerb: 'QUEUE', taskId,
-                attrs: {
-                  ...(executor ? { executor } : {}),
-                  ...(auditor ? { auditor } : {}),
-                  ...(title ? { title } : {}),
-                  ...(executorModel ? { executormodel: executorModel } : {}),
-                  ...(auditorModel ? { auditormodel: auditorModel } : {}),
-                  ...(executionPool ? { pool: executionPool } : {}),
-                  ...(workspaceRequest !== 'auto' ? { workspace: workspaceRequest } : {}),
-                },
-                brief,
-              },
-              source: 'mcp', eventId,
-            })
-          : taskPairService.implicitDispatch({
-              project: context.project,
-              sender: brainName,
-              target: executor,
-              taskId,
-              auditor,
-              title,
-              titleExplicit: args.title !== undefined,
-              executorModel,
-              auditorModel,
-              executionPool,
-              workspace: workspaceRequest,
-              brief,
-              hasObjective: true,
-              structuredPairCreate: true,
-              eventId,
-              suppressAutomaticBrief: true,
-            });
-        // Any unsettled role (executor or auditor) starts through the queue right away so the pool or no-pool default picks it.
-        const persistedBeforeDelivery = store.getPair(context.project, taskId);
-        if (transition && persistedBeforeDelivery) {
-          captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
-        }
-        if (dependencies.length) await taskPairAutomation.reconcileSuspensions();
-        if ((!executor || !auditor) && dependencies.length === 0 && !busyTarget && transition) await taskPairAutomation.runQueue(context.project, brainName);
-        const stored = store.getPair(context.project, taskId);
-        if (!transition || !stored) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
-        // The gate between "persisted" and "dispatched": every assigned session is verified live NOW (it exists, is not stopped/errored,
-        // a transport session has its runtime), and only then does a brief go out. A miss cancels the pair and says which session.
-        const beforeDelivery = store.getPair(context.project, taskId) ?? stored;
-        if (beforeDelivery.state.status !== 'queued') {
-          const problems = pairParticipantsNotLive(beforeDelivery.state);
-          if (problems.length > 0) return cancelPairNotLive(context.project, brainName, taskId, eventId, problems, ensured.created);
-        }
-        const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
-        const unreachable = deliveries.filter((receipt) => receipt.status === 'no_session');
-        if (unreachable.length > 0) {
-          return cancelPairNotLive(context.project, brainName, taskId, eventId, unreachable.map((receipt) => ({ role: receipt.role, session: receipt.target, problem: 'the session does not exist' })), ensured.created);
-        }
-        const latest = store.getPair(context.project, taskId) ?? stored;
-        const executionSelection = describeExecutionSelection(brainName, latest.state, { executorNamed: !!executorArg || !!executorModel, auditorNamed: !!auditorArg || !!auditorModel }, {}, ensured.created);
-        return {
-          status: 'ok', taskId, idempotentReplay: false, created: transition.effect === 'created', state: latest.state.status,
-          workspace: { requested: latest.state.workspaceKind ?? 'auto', note: taskPairWorkspaceCreateNote(latest.state.workspaceKind ?? 'auto') },
-          ...supervisionFields(context.project), executionSelection, deliveries,
-        };
-      });
-    },
+    [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: async (input) => executePairCreate(input),
     [MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH]: async (input) => {
       const context = await pairCallerContext();
       if (context.status === 'error') return context.result;
@@ -4047,11 +4694,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const args = pickAllowedMcpArgs(input, ['taskId', 'idempotencyKey']);
       const taskId = stringArg(args, 'taskId');
       if (!taskId) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'taskId is required');
+      const idempotencyKey = stringArg(args, 'idempotencyKey');
+      if (isReservedEnterpriseDelegationKey(idempotencyKey) || isReservedEnterpriseDelegationKey(taskId)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'ee_dispatch: key prefix is reserved for trusted enterprise delegation');
+      }
       const store = getTaskPairStore();
       const stored = store.getPair(context.project, taskId);
       if (!stored || stored.state.brain !== caller.sessionName) return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'queued task pair not found');
       if (isTerminalTaskPairStatus(stored.state.status)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `cannot dispatch terminal pair (${stored.state.status})`);
-      const idempotencyKey = stringArg(args, 'idempotencyKey');
       const eventId = `mcp:pair-dispatch:${context.project}:${idempotencyKey ?? taskId}`;
       if (store.hasEvent(eventId)) {
         const replay = store.getPair(context.project, taskId);
@@ -4133,13 +4783,21 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (dest) attrs.dest = dest;
       if (integration) attrs.integration = integration;
       const verb = action === MEMORY_MCP_PAIR_CLOSE_ACTIONS[0] ? 'DONE' as const : 'CANCEL' as const;
-      const eventKey = idempotencyKey?.trim() || JSON.stringify(Object.entries(attrs).sort());
       const dismissesDoneIntegration = stored.state.status === 'done' && integration === 'dismiss';
       if (stored.state.status === 'done' && action === MEMORY_MCP_PAIR_CLOSE_ACTIONS[0] && !integration && !output && !dest) {
         if (stored.state.brain !== caller.sessionName) return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_close requires the pair Brain');
+        if (stored.state.brainAcceptedAt === undefined && stored.state.integrationDismissedAt === undefined) {
+          await applyStructuredPairLifecycle({
+            project: context.project, taskId, verb, attrs, idempotencyKey,
+            authorize: (pair) => pair.state.brain === caller.sessionName ? undefined : error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_close requires the pair Brain'),
+          });
+        }
         return { status: 'ok', taskId, state: stored.state.status, effect: 'noop', idempotentReplay: true };
       }
-      if (isTerminalTaskPairStatus(stored.state.status) && !dismissesDoneIntegration && !getTaskPairStore().hasEvent(`mcp:pair-${verb.toLowerCase()}:${context.project}:${taskId}:${eventKey}`)) {
+      const { replay: closeReplay } = resolveStructuredPairLifecycleEvent({
+        project: context.project, taskId, verb, attrs, idempotencyKey, pair: stored,
+      });
+      if (isTerminalTaskPairStatus(stored.state.status) && !dismissesDoneIntegration && !closeReplay) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `cannot ${action} terminal pair (${stored.state.status})`);
       }
       return applyStructuredPairLifecycle({
@@ -4164,7 +4822,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (Object.keys(attrs).length === 0) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'at least one role, model, or executionPool change is required');
       const stored = getTaskPairStore().getPair(context.project, taskId);
       const idempotencyKey = stringArg(args, 'idempotencyKey');
-      const replay = getTaskPairStore().hasEvent(structuredPairLifecycleEventId(context.project, taskId, 'REASSIGN', attrs, idempotencyKey));
+      const { replay } = resolveStructuredPairLifecycleEvent({
+        project: context.project, taskId, verb: 'REASSIGN', attrs, idempotencyKey, pair: stored,
+      });
       if (stored && isTerminalTaskPairStatus(stored.state.status) && !replay) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `cannot reassign terminal pair (${stored.state.status})`);
       // A named session must exist now and must not participate in another concurrent open pair.
       const namedProblems: ReturnType<typeof pairParticipantsNotLive> = [];
@@ -4205,8 +4865,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (note) attrs.note = note;
       const idempotencyKey = stringArg(args, 'idempotencyKey');
       const stored = getTaskPairStore().getPair(context.project, taskId);
-      const replay = getTaskPairStore().hasEvent(structuredPairLifecycleEventId(context.project, taskId, 'NEXT_ROUND', attrs, idempotencyKey));
+      const { replay } = resolveStructuredPairLifecycleEvent({
+        project: context.project, taskId, verb: 'NEXT_ROUND', attrs, idempotencyKey, pair: stored,
+      });
       if (stored && isTerminalTaskPairStatus(stored.state.status) && !replay) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `cannot open a round on terminal pair (${stored.state.status})`);
+      if (stored && stored.state.status !== 'passed' && !replay) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `NEXT_ROUND applies only to a passed pair (${taskId} is ${stored.state.status}); the current round is still open.`);
+      }
       return applyStructuredPairLifecycle({
         project: context.project, taskId, verb: 'NEXT_ROUND', attrs, idempotencyKey,
         authorize: (pair) => pair.state.brain === caller.sessionName ? undefined : error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_next_round requires the pair Brain'),
@@ -4232,33 +4897,56 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const reason = stringArg(args, 'reason')?.trim();
       const notice = stringArg(args, 'notice')?.trim();
       const summary = stringArg(args, 'summary')?.trim();
-      let turnText = notice || '';
-      if (!turnText) {
-        const parts: string[] = [];
-        if (summary) parts.push(`Summary: ${summary}`);
-        if (reason) parts.push(`Reason: ${reason}`);
-        if (Array.isArray(args.findings)) {
-          for (const item of args.findings) {
-            if (typeof item === 'string') {
-              parts.push(`- ${item}`);
-            } else if (item && typeof item === 'object') {
-              const rec = item as Record<string, unknown>;
-              const sev = typeof rec.severity === 'string' ? `[${rec.severity}] ` : '';
-              const sum = typeof rec.summary === 'string' ? rec.summary : '';
-              if (sev || sum) parts.push(`- ${sev}${sum}`);
+      const structuredFindings: import('../../shared/task-pair.js').TaskPairAuditFinding[] = [];
+      const turnParts: string[] = [];
+      if (summary) turnParts.push(`Summary: ${summary}`);
+      if (reason) turnParts.push(`Reason: ${reason}`);
+      if (Array.isArray(args.findings)) {
+        for (const item of args.findings) {
+          if (typeof item === 'string') {
+            const trimmed = item.trim();
+            if (!trimmed) continue;
+            structuredFindings.push({ summary: trimmed });
+            turnParts.push(`- ${trimmed}`);
+          } else if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>;
+            const finding: import('../../shared/task-pair.js').TaskPairAuditFinding = {};
+            for (const field of ['severity', 'summary', 'invariant', 'location', 'evidence', 'proposal', 'tradeoffs'] as const) {
+              const rawVal = typeof rec[field] === 'string' ? rec[field].trim() : '';
+              if (rawVal) finding[field] = rawVal;
             }
+            if (Object.keys(finding).length > 0) structuredFindings.push(finding);
+            const sev = finding.severity ? `[${finding.severity}] ` : '';
+            const sum = finding.summary ?? '';
+            if (sev || sum) turnParts.push(`- ${sev}${sum}`);
+            if (finding.location) turnParts.push(`  Location: ${finding.location}`);
+            if (finding.invariant) turnParts.push(`  Invariant: ${finding.invariant}`);
+            if (finding.evidence) turnParts.push(`  Evidence: ${finding.evidence}`);
+            if (finding.proposal) turnParts.push(`  Proposal: ${finding.proposal}`);
+            if (finding.tradeoffs) turnParts.push(`  Trade-offs: ${finding.tradeoffs}`);
           }
         }
-        if (parts.length > 0) turnText = parts.join('\n');
       }
-      const verdictKey = stringArg(args, 'idempotencyKey')?.trim() || JSON.stringify(Object.entries(attrs).sort());
-      const verdictEventId = `mcp:pair-${verdict.toLowerCase()}:${context.project}:${taskId}:${verdictKey}`;
-      if ((stored.state.status !== 'in_audit' || !stored.state.material) && !getTaskPairStore().hasEvent(verdictEventId)) {
+      const turnText = notice || turnParts.join('\n');
+      const structuredAuditDetails: import('../../shared/task-pair.js').TaskPairAuditDetails | undefined =
+        (structuredFindings.length > 0 || summary || reason)
+          ? {
+              ...(structuredFindings.length > 0 ? { findings: structuredFindings } : {}),
+              ...(summary ? { summary } : {}),
+              ...(reason ? { reason } : {}),
+            }
+          : undefined;
+      const idempotencyKey = stringArg(args, 'idempotencyKey');
+      const { replay: verdictReplay } = resolveStructuredPairLifecycleEvent({
+        project: context.project, taskId, verb: verdict, attrs, idempotencyKey, pair: stored,
+      });
+      if ((stored.state.status !== 'in_audit' || !stored.state.material) && !verdictReplay) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'pair_verdict requires a material-backed in_audit round');
       }
       return applyStructuredPairLifecycle({
-        project: context.project, taskId, verb: verdict, attrs, idempotencyKey: stringArg(args, 'idempotencyKey'),
+        project: context.project, taskId, verb: verdict, attrs, idempotencyKey,
         ...(turnText ? { turnText } : {}),
+        ...(structuredAuditDetails ? { structuredAuditDetails } : {}),
         authorize: (pair) => pair.state.auditor === caller.sessionName ? undefined : error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_verdict requires the assigned auditor'),
       });
     },
@@ -5420,6 +6108,145 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         ...(result.data !== undefined ? { data: result.data } : {}),
       };
     },
+    [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN]: async (input, context) => {
+      if (!deps.machineDeps?.portForwardOpen) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'port forwarding is not available on this node');
+      const args = pickAllowedMcpArgs(input, ['listenNode', 'targetNode', 'listenPort', 'targetHost', 'targetPort', 'ttlSeconds', 'transport', 'label']);
+      const targetNode = validatePortForwardNodeRef(args.targetNode);
+      if (!targetNode) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetNode is required');
+      const targetPort = validatePortForwardPort(args.targetPort, false);
+      if (targetPort === null) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetPort must be an integer in [1, 65535]');
+      let listenNode: string | undefined;
+      if (args.listenNode !== undefined) {
+        const validated = validatePortForwardNodeRef(args.listenNode);
+        if (!validated) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'invalid listenNode');
+        listenNode = validated;
+      }
+      let listenPort: number | undefined;
+      if (args.listenPort !== undefined) {
+        const validated = validatePortForwardPort(args.listenPort, true);
+        if (validated === null) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'listenPort must be an integer in [0, 65535]');
+        listenPort = validated;
+      }
+      let targetHost: string | undefined;
+      if (args.targetHost !== undefined) {
+        const validated = validatePortForwardHost(args.targetHost);
+        if (!validated) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'invalid targetHost');
+        targetHost = validated;
+      }
+      let ttlSeconds: number | undefined;
+      if (args.ttlSeconds !== undefined) {
+        const validated = validatePortForwardTtlSeconds(args.ttlSeconds);
+        if (validated === null) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `ttlSeconds must be an integer in [${PORT_FORWARD_LIMITS.MIN_TTL_SECONDS}, ${PORT_FORWARD_LIMITS.MAX_TTL_SECONDS}]`);
+        ttlSeconds = validated;
+      }
+      let transport: PortForwardTransportPref | undefined;
+      if (args.transport !== undefined) {
+        const validated = validatePortForwardTransportPref(args.transport);
+        if (!validated) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'transport must be auto, p2p_only, or relay');
+        transport = validated;
+      }
+      const label = stringArg(args, 'label');
+      if (args.label !== undefined && typeof args.label !== 'string') {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'label must be a string');
+      }
+      if (label && label.length > PORT_FORWARD_LIMITS.MAX_LABEL_LENGTH) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `label must be at most ${PORT_FORWARD_LIMITS.MAX_LABEL_LENGTH} characters`);
+      }
+
+      const result = await deps.machineDeps.portForwardOpen({
+        ...(listenNode !== undefined ? { listenNode } : {}),
+        targetNode,
+        ...(listenPort !== undefined ? { listenPort } : {}),
+        ...(targetHost !== undefined ? { targetHost } : {}),
+        targetPort,
+        ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+        ...(transport !== undefined ? { transport } : {}),
+        ...(label !== undefined ? { label } : {}),
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      const t = result.tunnel;
+      return {
+        status: 'ok',
+        tunnelId: t.tunnelId,
+        listenNode: t.listenNode,
+        ...(t.listenNodeId ? { listenNodeId: t.listenNodeId } : {}),
+        listenHost: t.listenHost,
+        listenPort: t.listenPort,
+        localEndpoint: t.localEndpoint,
+        targetNode: t.targetNode,
+        ...(t.targetNodeId ? { targetNodeId: t.targetNodeId } : {}),
+        targetHost: t.targetHost,
+        targetPort: t.targetPort,
+        transportMode: t.transportMode,
+        expiresAt: t.expiresAt,
+        ...(t.label ? { label: t.label } : {}),
+      };
+    },
+    [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST]: async (input, context) => {
+      if (!deps.machineDeps?.portForwardList) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'port forwarding is not available on this node');
+      const args = pickAllowedMcpArgs(input, ['node']);
+      let node: string | undefined;
+      if (args.node !== undefined) {
+        const validated = validatePortForwardNodeRef(args.node);
+        if (!validated) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'invalid node filter');
+        node = validated;
+      }
+      const result = await deps.machineDeps.portForwardList({
+        ...(node !== undefined ? { node } : {}),
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return {
+        status: 'ok',
+        tunnels: result.tunnels.map((t) => ({
+          tunnelId: t.tunnelId,
+          listenNode: t.listenNode,
+          ...(t.listenNodeId ? { listenNodeId: t.listenNodeId } : {}),
+          listenHost: t.listenHost,
+          listenPort: t.listenPort,
+          localEndpoint: t.localEndpoint,
+          targetNode: t.targetNode,
+          ...(t.targetNodeId ? { targetNodeId: t.targetNodeId } : {}),
+          targetHost: t.targetHost,
+          targetPort: t.targetPort,
+          transportMode: t.transportMode,
+          activeConnections: t.activeConnections,
+          bytesSent: t.bytesSent,
+          bytesReceived: t.bytesReceived,
+          createdAt: t.createdAt,
+          expiresAt: t.expiresAt,
+          ...(t.label ? { label: t.label } : {}),
+        })),
+      };
+    },
+    [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE]: async (input, context) => {
+      if (!deps.machineDeps?.portForwardClose) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'port forwarding is not available on this node');
+      const args = pickAllowedMcpArgs(input, ['tunnelId', 'all', 'node']);
+      const tunnelId = stringArg(args, 'tunnelId');
+      const all = boolArg(args, 'all') ?? false;
+      let node: string | undefined;
+      if (args.node !== undefined) {
+        const validated = validatePortForwardNodeRef(args.node);
+        if (!validated) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'invalid node filter');
+        node = validated;
+      }
+      if (!tunnelId && !all) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'tunnelId or all=true is required');
+      }
+      const result = await deps.machineDeps.portForwardClose({
+        ...(tunnelId ? { tunnelId } : {}),
+        ...(all ? { all: true } : {}),
+        ...(node !== undefined ? { node } : {}),
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return {
+        status: 'ok',
+        closedCount: result.closedCount,
+        closedTunnelIds: result.closedTunnelIds,
+      };
+    },
   };
   if (deps.invokeDaemonMemoryTool) {
     for (const name of MEMORY_MCP_DAEMON_TOOL_NAMES) {
@@ -5606,6 +6433,7 @@ const schemas = {
     turnId: z.string().optional().describe('Source turn/event id.'),
     idempotencyKey: z.string().optional().describe('Retry key.'),
     replacesRef: z.string().optional().describe('Optional observation or projection reference to delete atomically when replacing.'),
+    targetScope: z.enum(['user_private', 'personal', 'project_shared', 'workspace_shared', 'org_shared']).optional().describe('Optional target scope; defaults to private user_private.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE]: z.object({
     text: z.string().describe('Stable preference text.'),
@@ -5964,6 +6792,24 @@ const schemas = {
     args: z.array(z.string()).optional(),
     command: z.string().optional(),
   }),
+  [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN]: z.strictObject({
+    targetNode: z.string().min(1).max(128),
+    targetPort: z.number().int().min(1).max(65_535),
+    listenNode: z.string().min(1).max(128).optional(),
+    listenPort: z.number().int().min(0).max(65_535).optional(),
+    targetHost: z.string().min(1).max(PORT_FORWARD_LIMITS.MAX_HOST_LENGTH).optional(),
+    ttlSeconds: z.number().int().min(PORT_FORWARD_LIMITS.MIN_TTL_SECONDS).max(PORT_FORWARD_LIMITS.MAX_TTL_SECONDS).optional(),
+    transport: z.enum(PORT_FORWARD_TRANSPORT_PREFS).optional(),
+    label: z.string().max(PORT_FORWARD_LIMITS.MAX_LABEL_LENGTH).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST]: z.strictObject({
+    node: z.string().min(1).max(128).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE]: z.strictObject({
+    tunnelId: z.string().min(1).max(64).optional(),
+    all: z.boolean().optional(),
+    node: z.string().min(1).max(128).optional(),
+  }),
 } as const;
 
 /**
@@ -6044,6 +6890,49 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     if ((value.outcome === 'completed' || value.outcome === 'tool_error') !== (value.result !== undefined)) {
       ctx.addIssue({ code: 'custom', message: 'computer_use_call outcome/result mismatch' });
     }
+  }),
+  [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN]: z.strictObject({
+    status: z.literal('ok'),
+    tunnelId: z.string().min(1),
+    listenNode: z.string().min(1),
+    listenNodeId: z.string().min(1).optional(),
+    listenHost: z.literal(PORT_FORWARD_LIMITS.LISTEN_HOST),
+    listenPort: z.number().int().min(1).max(65_535),
+    localEndpoint: z.string().min(1),
+    targetNode: z.string().min(1),
+    targetNodeId: z.string().min(1).optional(),
+    targetHost: z.string().min(1),
+    targetPort: z.number().int().min(1).max(65_535),
+    transportMode: z.enum(PORT_FORWARD_TRANSPORTS),
+    expiresAt: z.number().nonnegative(),
+    label: z.string().optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST]: z.strictObject({
+    status: z.literal('ok'),
+    tunnels: z.array(z.strictObject({
+      tunnelId: z.string().min(1),
+      listenNode: z.string().min(1),
+      listenNodeId: z.string().min(1).optional(),
+      listenHost: z.literal(PORT_FORWARD_LIMITS.LISTEN_HOST),
+      listenPort: z.number().int().min(1).max(65_535),
+      localEndpoint: z.string().min(1),
+      targetNode: z.string().min(1),
+      targetNodeId: z.string().min(1).optional(),
+      targetHost: z.string().min(1),
+      targetPort: z.number().int().min(1).max(65_535),
+      transportMode: z.enum(PORT_FORWARD_TRANSPORTS),
+      activeConnections: z.number().int().nonnegative(),
+      bytesSent: z.number().int().nonnegative(),
+      bytesReceived: z.number().int().nonnegative(),
+      createdAt: z.number().nonnegative(),
+      expiresAt: z.number().nonnegative(),
+      label: z.string().optional(),
+    })).max(PORT_FORWARD_LIMITS.MAX_LIST_TUNNELS),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE]: z.strictObject({
+    status: z.literal('ok'),
+    closedCount: z.number().int().nonnegative(),
+    closedTunnelIds: z.array(z.string()),
   }),
 } as const;
 

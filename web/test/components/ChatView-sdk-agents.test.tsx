@@ -21,6 +21,7 @@ import {
   SDK_AGENTS_AUTO_OPEN_DELAY_MS,
 } from '../../src/timeline/sdk-agents-panel-stability.js';
 import { UI_SCALE_EVENT } from '../../src/ui-scale.js';
+import { markTimelineHistoryReset, markTimelineTailUpdate } from '../../src/timeline/timeline-history-meta.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
 
 const showToolCallsPref = vi.hoisted(() => ({
@@ -1097,5 +1098,94 @@ describe('ChatView SDK agents panel', () => {
     } finally {
       clearTimeoutSpy.mockRestore();
     }
+  });
+
+  it('retires running SDK subagent rows on parent session.state idle/error without tool.result while keeping backgrounded agents active', () => {
+    const running = makeSdkEvent('sdk-fg', makeMeta({
+      canonicalKey: 'claude:deck_agents:fg-1',
+      taskId: 'fg-1',
+    }));
+    const backgrounded = makeSdkEvent('sdk-bg', makeMeta({
+      canonicalKey: 'claude:deck_agents:bg-1',
+      taskId: 'bg-1',
+      backgrounded: true,
+    }));
+    const idleFinish: TimelineEvent = {
+      eventId: 'state-idle-1',
+      sessionId: 'deck_agents',
+      ts: Date.now() + 10,
+      seq: 2,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'session.state',
+      hidden: true,
+      payload: { state: 'idle' },
+    };
+
+    // Initial history with running foreground task + parent idle (no tool.result): badge must be 0.
+    let timeline = markTimelineHistoryReset([running, idleFinish]);
+    const view = render(<ChatView events={timeline} loading={false} sessionId="deck_agents" />);
+    expect(view.container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('0');
+
+    // Incremental foreground run -> parent error without tool.result transitions badge 1 -> 0.
+    const running2 = makeSdkEvent('sdk-fg-2', makeMeta({
+      canonicalKey: 'claude:deck_agents:fg-2',
+      taskId: 'fg-2',
+    }));
+    timeline = markTimelineTailUpdate(timeline, [...timeline, running2], timeline.length);
+    view.rerender(<ChatView events={timeline} loading={false} sessionId="deck_agents" />);
+    expect(view.container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('1');
+
+    const errorFinish: TimelineEvent = {
+      ...idleFinish,
+      eventId: 'state-error-2',
+      ts: Date.now() + 20,
+      seq: 3,
+      payload: { state: 'error' },
+    };
+    timeline = markTimelineTailUpdate(timeline, [...timeline, errorFinish], timeline.length);
+    view.rerender(<ChatView events={timeline} loading={false} sessionId="deck_agents" />);
+    expect(view.container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('0');
+
+    // Backgrounded subagent remains active even after parent session.state idle.
+    timeline = markTimelineHistoryReset([running, backgrounded, idleFinish]);
+    view.rerender(<ChatView events={timeline} loading={false} sessionId="deck_agents" />);
+    expect(view.container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('1');
+  });
+
+  it('retires Codex collab wrapper rows on the first subsequent assistant.text response and keeps badge 0 across streaming updates', () => {
+    const wrapper = makeSdkEvent('codex-wrapper-1', makeMeta({
+      provider: SDK_SUBAGENT_PROVIDERS.CODEX_SDK,
+      providerKind: SDK_SUBAGENT_PROVIDER_KINDS.CODEX_COLLAB_AGENT,
+      canonicalKey: 'codex:deck_agents:wrapper-1',
+      taskId: 'wrapper-1',
+    }));
+    let timeline = markTimelineHistoryReset([wrapper]);
+    const view = render(<ChatView events={timeline} loading={false} sessionId="deck_agents" />);
+    expect(view.container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('1');
+
+    const reply1: TimelineEvent = {
+      eventId: 'codex-reply-1',
+      sessionId: 'deck_agents',
+      ts: Date.now() + 10,
+      seq: 2,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'assistant.text',
+      payload: { text: 'First visible chunk', streaming: true },
+    };
+    timeline = markTimelineTailUpdate(timeline, [...timeline, reply1], timeline.length);
+    view.rerender(<ChatView events={timeline} loading={false} sessionId="deck_agents" />);
+    expect(view.container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('0');
+
+    const reply1Chunk2: TimelineEvent = {
+      ...reply1,
+      payload: { text: 'First visible chunk + more', streaming: false },
+    };
+    timeline = markTimelineTailUpdate(timeline, [...timeline.slice(0, -1), reply1Chunk2], timeline.length - 1);
+    view.rerender(<ChatView events={timeline} loading={false} sessionId="deck_agents" />);
+    expect(view.container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('0');
   });
 });

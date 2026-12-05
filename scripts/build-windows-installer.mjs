@@ -34,7 +34,7 @@ import {
 export function renderWindowsPhaseAInstallerPs1({ version, cliWrapperContent, minVersion = '', trustedSignerSha256 = '' }) {
   const wrapperB64 = Buffer.from(cliWrapperContent, 'utf8').toString('base64');
   return `param(
-  [ValidateSet('Probe', 'Plan', 'PreInstall', 'PostInstall', 'CleanupTmp', 'Rollback')]
+  [ValidateSet('Probe', 'Plan', 'PreInstall', 'PostInstall', 'InstallOpenCode', 'CleanupTmp', 'Rollback')]
   [string]$Mode = 'Plan',
 
   [string]$Version = ${JSON.stringify(version)},
@@ -53,11 +53,14 @@ export function renderWindowsPhaseAInstallerPs1({ version, cliWrapperContent, mi
   [string]$ServiceHookScript = '',
   [string]$SchtasksExe = '',
   [string]$ProcessProbeScript = '',
+  [string]$OpenCodeInstallHook = '',
+  [string]$DefaultAgentClisInstallHook = '',
   [string]$LogPath = '',
   [int]$TempMaxAgeHours = 24,
   [switch]$ForceTakeover,
   [switch]$AllowSystemRoot,
-  [switch]$ApplyServices
+  [switch]$ApplyServices,
+  [switch]$SkipOpenCode
 )
 
 $ErrorActionPreference = 'Stop'
@@ -292,10 +295,12 @@ $UserStateDir = Join-Path $HomeDir '.imcodes'
 $ReleaseDir = Join-Path (Join-Path $RuntimeRoot 'releases') $Version
 $CurrentDir = Join-Path $RuntimeRoot 'current'
 
-foreach ($tp in @($RuntimeRoot, $NodeRoot, $SnapshotDir, $UserStateDir, $ReleaseDir)) {
+$containerTargets = if ($Mode -eq 'InstallOpenCode') { @($RuntimeRoot, $UserStateDir, $ReleaseDir) } else { @($RuntimeRoot, $NodeRoot, $SnapshotDir, $UserStateDir, $ReleaseDir) }
+foreach ($tp in $containerTargets) {
   Assert-SafeTargetPath $tp $RealProfile
 }
-foreach ($ep in @($CliWrapperPath, $AutostartPath, $StartMenuShortcutPath, $DesktopShortcutPath, $CurrentDir)) {
+$entryTargets = if ($Mode -eq 'InstallOpenCode') { @($CurrentDir) } else { @($CliWrapperPath, $AutostartPath, $StartMenuShortcutPath, $DesktopShortcutPath, $CurrentDir) }
+foreach ($ep in $entryTargets) {
   Assert-SafeTargetPath $ep $RealProfile -EntryMode
 }
 if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
@@ -303,6 +308,10 @@ if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
   $script:InstallerLogFile = $LogPath
 } elseif ($Mode -in @('PreInstall', 'PostInstall', 'Rollback')) {
   $defaultLog = Join-Path $NodeRoot ('installer-' + $Mode.ToLowerInvariant() + '.log')
+  Assert-SafeTargetPath $defaultLog $RealProfile -EntryMode
+  $script:InstallerLogFile = $defaultLog
+} elseif ($Mode -eq 'InstallOpenCode') {
+  $defaultLog = Join-Path $UserStateDir 'installer-opencode.log'
   Assert-SafeTargetPath $defaultLog $RealProfile -EntryMode
   $script:InstallerLogFile = $defaultLog
 }
@@ -1552,6 +1561,419 @@ if ($Mode -eq 'Rollback') {
   }
 }
 
+function Add-UserPathEntry([string]$DirPath) {
+  if ([string]::IsNullOrWhiteSpace($DirPath)) { return }
+  $curPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  if ([string]::IsNullOrWhiteSpace($curPath)) {
+    [Environment]::SetEnvironmentVariable('Path', $DirPath, 'User')
+  } elseif (($curPath.Split(';') | Where-Object { $_ -and ($_.TrimEnd('\\').ToLowerInvariant() -eq $DirPath.TrimEnd('\\').ToLowerInvariant()) }).Count -eq 0) {
+    [Environment]::SetEnvironmentVariable('Path', "$curPath;$DirPath", 'User')
+  }
+}
+
+function Test-IsElevatedOrSystemProcess {
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($null -ne $id.User -and $id.User.Value -eq 'S-1-5-18') { return $true }
+    $principal = New-Object Security.Principal.WindowsPrincipal($id)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {
+    return $true
+  }
+}
+
+function Test-PathHasReparsePoint([string]$CandidatePath) {
+  if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $false }
+  if (Test-Path -LiteralPath $CandidatePath) {
+    try {
+      $item = Get-Item -LiteralPath $CandidatePath -Force -ErrorAction Stop
+      if ($null -ne $item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $true }
+    } catch {}
+  } else {
+    try {
+      $attrs = [System.IO.File]::GetAttributes($CandidatePath)
+      if ([int]$attrs -ne -1 -and ($attrs -band [System.IO.FileAttributes]::ReparsePoint)) { return $true }
+    } catch {}
+  }
+  return $false
+}
+
+function Format-OpenCodeLogDetail([string]$RawOutput) {
+  if ([string]::IsNullOrWhiteSpace($RawOutput)) { return '' }
+  $clean = (($RawOutput -replace "[\\r\\n]+", ' | ').Trim())
+  if ($clean.Length -gt 500) { $clean = $clean.Substring(0, 500) + '...' }
+  return $clean
+}
+
+function Test-WindowsCliPathsSafe([string]$Label, [string[]]$CheckPaths, [switch]$Quiet) {
+  foreach ($chk in $CheckPaths) {
+    if (Test-PathHasReparsePoint $chk) {
+      if (-not $Quiet) {
+        Write-InstallerLog ("WARNING: refusing symlink/reparse $Label target $chk; skipping $Label install (non-blocking)")
+      }
+      return $false
+    }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
+    try {
+      foreach ($chk in $CheckPaths) {
+        Assert-SafeTargetPath $chk $RealProfile -EntryMode
+      }
+    } catch {
+      if (-not $Quiet) {
+        Write-InstallerLog ("WARNING: unsafe $Label target path in isolated mode: " + $_.Exception.Message)
+      }
+      return $false
+    }
+  }
+  return $true
+}
+
+function Add-InstalledCliUserPathEntries([string]$HomeRoot) {
+  if (-not ($AllowSystemRoot -and [string]::IsNullOrWhiteSpace($IsolatedRoot))) { return }
+  $ocBaseDir = Join-Path $HomeRoot '.opencode'
+  $ocBinDir = Join-Path $ocBaseDir 'bin'
+  $ocExePath = Join-Path $ocBinDir 'opencode.exe'
+  $codexBaseDir = Join-Path $HomeRoot '.codex'
+  $codexBinDir = Join-Path $codexBaseDir 'bin'
+  $codexExePath = Join-Path $codexBinDir 'codex.exe'
+  $localBaseDir = Join-Path $HomeRoot '.local'
+  $localBinDir = Join-Path $localBaseDir 'bin'
+  $claudeExePath = Join-Path $localBinDir 'claude.exe'
+  $agyExePath = Join-Path $localBinDir 'agy.exe'
+  if ((Test-WindowsCliPathsSafe 'OpenCode' @($ocBaseDir, $ocBinDir, $ocExePath) -Quiet) -and (Test-Path -LiteralPath $ocExePath -PathType Leaf)) {
+    try { Add-UserPathEntry $ocBinDir } catch { Write-InstallerLog ("WARNING: Failed to add $ocBinDir to User PATH: " + $_.Exception.Message) }
+  }
+  if ((Test-WindowsCliPathsSafe 'Codex' @($codexBaseDir, $codexBinDir, $codexExePath) -Quiet) -and (Test-Path -LiteralPath $codexExePath -PathType Leaf)) {
+    try { Add-UserPathEntry $codexBinDir } catch { Write-InstallerLog ("WARNING: Failed to add $codexBinDir to User PATH: " + $_.Exception.Message) }
+  }
+  $claudeSafe = (Test-WindowsCliPathsSafe 'Claude' @($localBaseDir, $localBinDir, $claudeExePath) -Quiet) -and (Test-Path -LiteralPath $claudeExePath -PathType Leaf)
+  $agySafe = (Test-WindowsCliPathsSafe 'Antigravity' @($localBaseDir, $localBinDir, $agyExePath) -Quiet) -and (Test-Path -LiteralPath $agyExePath -PathType Leaf)
+  if ($claudeSafe -or $agySafe) {
+    try { Add-UserPathEntry $localBinDir } catch { Write-InstallerLog ("WARNING: Failed to add $localBinDir to User PATH: " + $_.Exception.Message) }
+  }
+}
+
+function Install-DefaultAgentClisBestEffort {
+  try {
+    $skipAllRaw = [string]$env:IMCODES_SKIP_AGENT_CLIS
+    if ($skipAllRaw -and ($skipAllRaw.Trim() -imatch '^(1|true|yes)$')) {
+      Write-InstallerLog 'Skipping default agent CLI installs (IMCODES_SKIP_AGENT_CLIS)'
+      return
+    }
+    $hookPath = if (-not [string]::IsNullOrWhiteSpace($DefaultAgentClisInstallHook)) { $DefaultAgentClisInstallHook } else { [string]$env:IMCODES_DEFAULT_CLIS_INSTALL_HOOK }
+    $hasHook = (-not [string]::IsNullOrWhiteSpace($hookPath)) -and (Test-Path -LiteralPath $hookPath -PathType Leaf)
+    $codexBaseDir = Join-Path $HomeDir '.codex'
+    $codexBinDir = Join-Path $codexBaseDir 'bin'
+    $codexExePath = Join-Path $codexBinDir 'codex.exe'
+    $localBaseDir = Join-Path $HomeDir '.local'
+    $localBinDir = Join-Path $localBaseDir 'bin'
+    $claudeExePath = Join-Path $localBinDir 'claude.exe'
+    $agyExePath = Join-Path $localBinDir 'agy.exe'
+
+    $skipCodex = ([string]$env:IMCODES_SKIP_CODEX).Trim() -imatch '^(1|true|yes)$'
+    $skipClaude = ([string]$env:IMCODES_SKIP_CLAUDE).Trim() -imatch '^(1|true|yes)$'
+    $skipAgy = ([string]$env:IMCODES_SKIP_AGY).Trim() -imatch '^(1|true|yes)$'
+    $unsafeAny = $false
+
+    if (-not $skipCodex) {
+      if (-not (Test-WindowsCliPathsSafe 'Codex' @($codexBaseDir, $codexBinDir, $codexExePath))) { $skipCodex = $true; $unsafeAny = $true }
+    }
+    if (-not $skipClaude) {
+      if (-not (Test-WindowsCliPathsSafe 'Claude' @($localBaseDir, $localBinDir, $claudeExePath))) { $skipClaude = $true; $unsafeAny = $true }
+    }
+    if (-not $skipAgy) {
+      if (-not (Test-WindowsCliPathsSafe 'Antigravity' @($localBaseDir, $localBinDir, $agyExePath))) { $skipAgy = $true; $unsafeAny = $true }
+    }
+    if ($hasHook -and $unsafeAny) {
+      return
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($IsolatedRoot) -and (-not $hasHook)) {
+      $hasNpmReg = -not [string]::IsNullOrWhiteSpace([string]$env:IMCODES_NPM_REGISTRY)
+      if (-not $skipCodex -and (-not $hasNpmReg) -and [string]::IsNullOrWhiteSpace([string]$env:IMCODES_CODEX_REGISTRY)) { $skipCodex = $true }
+      if (-not $skipClaude -and (-not $hasNpmReg) -and [string]::IsNullOrWhiteSpace([string]$env:IMCODES_CLAUDE_REGISTRY)) { $skipClaude = $true }
+      if (-not $skipAgy -and [string]::IsNullOrWhiteSpace([string]$env:IMCODES_AGY_MANIFEST_BASE_URL)) { $skipAgy = $true }
+    }
+    if ($skipCodex -and $skipClaude -and $skipAgy -and (-not $hasHook)) {
+      return
+    }
+    if (Test-IsElevatedOrSystemProcess) {
+      Write-InstallerLog 'WARNING: unable to confirm non-elevated target user context; skipping default agent CLI install (non-blocking)'
+      return
+    }
+
+    $runtimeBinBase = if (Test-Path -LiteralPath (Join-Path $ReleaseDir 'node.exe') -PathType Leaf) { $ReleaseDir } else { $CurrentDir }
+    $nodeExe = Join-Path $runtimeBinBase 'node.exe'
+    $agentClisJs = Join-Path $runtimeBinBase 'package\\dist\\src\\node\\install-default-agent-clis.js'
+
+    $execExe = ''
+    $execArgs = @()
+    $isHookRun = $false
+
+    if ($hasHook) {
+      $isHookRun = $true
+      $execExe = $hookPath
+      $execArgs = @('-HomeDir', $HomeDir)
+    } elseif ((Test-Path -LiteralPath $nodeExe -PathType Leaf) -and (Test-Path -LiteralPath $agentClisJs -PathType Leaf)) {
+      $execExe = $nodeExe
+      $execArgs = @($agentClisJs, '--home', $HomeDir, '--skip-opencode')
+      if ($skipCodex) { $execArgs += '--skip-codex' }
+      if ($skipClaude) { $execArgs += '--skip-claude' }
+      if ($skipAgy) { $execArgs += '--skip-agy' }
+      if (-not [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
+        $isoReg = [string]$env:IMCODES_NPM_REGISTRY
+        if (-not [string]::IsNullOrWhiteSpace($isoReg)) {
+          $execArgs += @('--registry', $isoReg)
+        }
+        $isoAgyBase = [string]$env:IMCODES_AGY_MANIFEST_BASE_URL
+        if (-not [string]::IsNullOrWhiteSpace($isoAgyBase)) {
+          $execArgs += @('--agy-manifest-base-url', $isoAgyBase)
+        }
+        $execArgs += @('--no-fallback', '--isolated-test')
+      }
+    } else {
+      return
+    }
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $rawOut = (& $execExe @execArgs 2>&1 | Out-String)
+      $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+
+    $detail = Format-OpenCodeLogDetail $rawOut
+    if ($exitCode -ne 0) {
+      $label = if ($isHookRun) { 'Default agent CLI install hook' } else { 'Default agent CLI install' }
+      $suffix = if (-not [string]::IsNullOrWhiteSpace($detail)) { ': ' + $detail } else { '' }
+      Write-InstallerLog ("WARNING: $label failed exit=$exitCode (non-blocking)" + $suffix)
+    } elseif (-not [string]::IsNullOrWhiteSpace($detail)) {
+      Write-InstallerLog ("Default agent CLIs: " + $detail)
+    }
+
+    Add-InstalledCliUserPathEntries $HomeDir
+  } catch {
+    Write-InstallerLog ("WARNING: Default agent CLI install failed (non-blocking): " + $_.Exception.Message)
+  }
+}
+
+function Install-OpenCodeCliBestEffort {
+  try {
+    if ($SkipOpenCode) {
+      Write-InstallerLog 'Skipping OpenCode CLI install (-SkipOpenCode)'
+      return
+    }
+    $skipAllRaw = [string]$env:IMCODES_SKIP_AGENT_CLIS
+    if ($skipAllRaw -and ($skipAllRaw.Trim() -imatch '^(1|true|yes)$')) {
+      Write-InstallerLog 'Skipping OpenCode CLI install (IMCODES_SKIP_AGENT_CLIS)'
+      return
+    }
+    $hookPath = if (-not [string]::IsNullOrWhiteSpace($OpenCodeInstallHook)) { $OpenCodeInstallHook } else { [string]$env:IMCODES_OPENCODE_INSTALL_HOOK }
+    $agentHookPath = if (-not [string]::IsNullOrWhiteSpace($DefaultAgentClisInstallHook)) { $DefaultAgentClisInstallHook } else { [string]$env:IMCODES_DEFAULT_CLIS_INSTALL_HOOK }
+    $runtimeBinBase = if (Test-Path -LiteralPath (Join-Path $ReleaseDir 'node.exe') -PathType Leaf) { $ReleaseDir } else { $CurrentDir }
+    $nodeExe = Join-Path $runtimeBinBase 'node.exe'
+    $ocInstallerJs = Join-Path $runtimeBinBase 'package\\dist\\src\\node\\install-opencode-cli.js'
+    $agentClisJs = Join-Path $runtimeBinBase 'package\\dist\\src\\node\\install-default-agent-clis.js'
+
+    $ocBaseDir = Join-Path $HomeDir '.opencode'
+    $ocBinDir = Join-Path $ocBaseDir 'bin'
+    $ocExePath = Join-Path $ocBinDir 'opencode.exe'
+
+    # Concurrent unified path when no explicit hooks are configured and install-default-agent-clis.js exists.
+    if ([string]::IsNullOrWhiteSpace($hookPath) -and [string]::IsNullOrWhiteSpace($agentHookPath) -and (Test-Path -LiteralPath $nodeExe -PathType Leaf) -and (Test-Path -LiteralPath $agentClisJs -PathType Leaf)) {
+      if (Test-IsElevatedOrSystemProcess) {
+        Write-InstallerLog 'WARNING: unable to confirm non-elevated target user context; skipping default agent CLI install (non-blocking)'
+        return
+      }
+      $codexBaseDir = Join-Path $HomeDir '.codex'
+      $codexBinDir = Join-Path $codexBaseDir 'bin'
+      $codexExePath = Join-Path $codexBinDir 'codex.exe'
+      $localBaseDir = Join-Path $HomeDir '.local'
+      $localBinDir = Join-Path $localBaseDir 'bin'
+      $claudeExePath = Join-Path $localBinDir 'claude.exe'
+      $agyExePath = Join-Path $localBinDir 'agy.exe'
+
+      $skipOc = ([string]$env:IMCODES_SKIP_OPENCODE).Trim() -imatch '^(1|true|yes)$'
+      $skipCodex = ([string]$env:IMCODES_SKIP_CODEX).Trim() -imatch '^(1|true|yes)$'
+      $skipClaude = ([string]$env:IMCODES_SKIP_CLAUDE).Trim() -imatch '^(1|true|yes)$'
+      $skipAgy = ([string]$env:IMCODES_SKIP_AGY).Trim() -imatch '^(1|true|yes)$'
+
+      if (-not $skipOc) {
+        foreach ($ocCheckPath in @($ocBaseDir, $ocBinDir, $ocExePath)) {
+          if (Test-PathHasReparsePoint $ocCheckPath) {
+            Write-InstallerLog ("WARNING: refusing symlink/reparse OpenCode target $ocCheckPath; skipping OpenCode CLI install (non-blocking)")
+            $skipOc = $true
+            break
+          }
+        }
+        if (-not $skipOc -and (-not [string]::IsNullOrWhiteSpace($IsolatedRoot))) {
+          try {
+            Assert-SafeTargetPath $ocBaseDir $RealProfile -EntryMode
+            Assert-SafeTargetPath $ocBinDir $RealProfile -EntryMode
+            Assert-SafeTargetPath $ocExePath $RealProfile -EntryMode
+          } catch {
+            Write-InstallerLog ("WARNING: unsafe OpenCode target path in isolated mode: " + $_.Exception.Message)
+            $skipOc = $true
+          }
+        }
+      }
+      if (-not $skipCodex) { $skipCodex = -not (Test-WindowsCliPathsSafe 'Codex' @($codexBaseDir, $codexBinDir, $codexExePath)) }
+      if (-not $skipClaude) { $skipClaude = -not (Test-WindowsCliPathsSafe 'Claude' @($localBaseDir, $localBinDir, $claudeExePath)) }
+      if (-not $skipAgy) { $skipAgy = -not (Test-WindowsCliPathsSafe 'Antigravity' @($localBaseDir, $localBinDir, $agyExePath)) }
+
+      if (-not [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
+        $hasNpmReg = -not [string]::IsNullOrWhiteSpace([string]$env:IMCODES_NPM_REGISTRY)
+        if (-not $skipOc -and (-not $hasNpmReg) -and [string]::IsNullOrWhiteSpace([string]$env:IMCODES_OPENCODE_REGISTRY)) { $skipOc = $true }
+        if (-not $skipCodex -and (-not $hasNpmReg) -and [string]::IsNullOrWhiteSpace([string]$env:IMCODES_CODEX_REGISTRY)) { $skipCodex = $true }
+        if (-not $skipClaude -and (-not $hasNpmReg) -and [string]::IsNullOrWhiteSpace([string]$env:IMCODES_CLAUDE_REGISTRY)) { $skipClaude = $true }
+        if (-not $skipAgy -and [string]::IsNullOrWhiteSpace([string]$env:IMCODES_AGY_MANIFEST_BASE_URL)) { $skipAgy = $true }
+      }
+      if ($skipOc -and $skipCodex -and $skipClaude -and $skipAgy) {
+        return
+      }
+
+      $execArgs = @($agentClisJs, '--home', $HomeDir)
+      if ($skipOc) { $execArgs += '--skip-opencode' }
+      if ($skipCodex) { $execArgs += '--skip-codex' }
+      if ($skipClaude) { $execArgs += '--skip-claude' }
+      if ($skipAgy) { $execArgs += '--skip-agy' }
+      if (-not [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
+        $isoReg = [string]$env:IMCODES_NPM_REGISTRY
+        if (-not [string]::IsNullOrWhiteSpace($isoReg)) { $execArgs += @('--registry', $isoReg) }
+        $isoAgyBase = [string]$env:IMCODES_AGY_MANIFEST_BASE_URL
+        if (-not [string]::IsNullOrWhiteSpace($isoAgyBase)) { $execArgs += @('--agy-manifest-base-url', $isoAgyBase) }
+        $execArgs += @('--no-fallback', '--isolated-test')
+      }
+
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      try {
+        $rawOut = (& $nodeExe @execArgs 2>&1 | Out-String)
+        $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+      $detail = Format-OpenCodeLogDetail $rawOut
+      if ($exitCode -ne 0) {
+        $suffix = if (-not [string]::IsNullOrWhiteSpace($detail)) { ': ' + $detail } else { '' }
+        Write-InstallerLog ("WARNING: Default agent CLI install failed exit=$exitCode (non-blocking)" + $suffix)
+      } elseif (-not [string]::IsNullOrWhiteSpace($detail)) {
+        Write-InstallerLog ("Default agent CLIs: " + $detail)
+      }
+      Add-InstalledCliUserPathEntries $HomeDir
+      return
+    }
+
+    # Explicit hook or OpenCode-only fallback branch: launch OpenCode concurrently with DefaultAgentClis when both run.
+    $runOpenCode = $true
+    $skipRaw = [string]$env:IMCODES_SKIP_OPENCODE
+    if ($skipRaw -and ($skipRaw.Trim() -imatch '^(1|true|yes)$')) {
+      Write-InstallerLog 'Skipping OpenCode CLI install (IMCODES_SKIP_OPENCODE)'
+      $runOpenCode = $false
+    }
+    if ($runOpenCode -and (-not [string]::IsNullOrWhiteSpace($IsolatedRoot)) -and [string]::IsNullOrWhiteSpace($hookPath) -and [string]::IsNullOrWhiteSpace($env:IMCODES_OPENCODE_REGISTRY) -and [string]::IsNullOrWhiteSpace($env:IMCODES_NPM_REGISTRY)) {
+      Write-InstallerLog 'Skipping OpenCode CLI install in isolated test mode'
+      $runOpenCode = $false
+    }
+    if ($runOpenCode) {
+      foreach ($ocCheckPath in @($ocBaseDir, $ocBinDir, $ocExePath)) {
+        if (Test-PathHasReparsePoint $ocCheckPath) {
+          Write-InstallerLog ("WARNING: refusing symlink/reparse OpenCode target $ocCheckPath; skipping OpenCode CLI install (non-blocking)")
+          $runOpenCode = $false
+          break
+        }
+      }
+    }
+    if ($runOpenCode) {
+      if (-not [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
+        Assert-SafeTargetPath $ocBaseDir $RealProfile -EntryMode
+        Assert-SafeTargetPath $ocBinDir $RealProfile -EntryMode
+        Assert-SafeTargetPath $ocExePath $RealProfile -EntryMode
+      }
+      if (Test-IsElevatedOrSystemProcess) {
+        Write-InstallerLog 'WARNING: unable to confirm non-elevated target user context; skipping OpenCode CLI install (non-blocking)'
+        $runOpenCode = $false
+      }
+    }
+
+    $execExe = ''
+    $execArgs = @()
+    $isHookRun = $false
+    if ($runOpenCode) {
+      if (-not [string]::IsNullOrWhiteSpace($hookPath) -and (Test-Path -LiteralPath $hookPath -PathType Leaf)) {
+        $isHookRun = $true
+        $execExe = $hookPath
+        $execArgs = @('-HomeDir', $HomeDir)
+      } elseif ((Test-Path -LiteralPath $nodeExe -PathType Leaf) -and (Test-Path -LiteralPath $ocInstallerJs -PathType Leaf)) {
+        $execExe = $nodeExe
+        $execArgs = @($ocInstallerJs, '--home', $HomeDir, '--strict')
+        if (-not [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
+          $ocIsoReg = if (-not [string]::IsNullOrWhiteSpace([string]$env:IMCODES_OPENCODE_REGISTRY)) { [string]$env:IMCODES_OPENCODE_REGISTRY } else { [string]$env:IMCODES_NPM_REGISTRY }
+          $execArgs += @('--registry', $ocIsoReg, '--no-fallback', '--isolated-test')
+        }
+      } else {
+        $runOpenCode = $false
+      }
+    }
+
+    $ocPs = $null
+    $ocAsync = $null
+    if ($runOpenCode) {
+      try {
+        $ocPs = [System.Management.Automation.PowerShell]::Create()
+        [void]$ocPs.AddScript('param($Exe, $ArgsList); $ErrorActionPreference = "Continue"; $out = (& $Exe @ArgsList 2>&1 | Out-String); $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }; [pscustomobject]@{ out = $out; exitCode = $code }')
+        [void]$ocPs.AddArgument($execExe)
+        [void]$ocPs.AddArgument($execArgs)
+        $ocAsync = $ocPs.BeginInvoke()
+      } catch {
+        if ($ocPs) { $ocPs.Dispose(); $ocPs = $null }
+        $ocAsync = $null
+      }
+    }
+
+    Install-DefaultAgentClisBestEffort
+
+    if ($ocPs -and $ocAsync) {
+      try {
+        $resCollection = $ocPs.EndInvoke($ocAsync)
+        $ocResult = if ($resCollection -and $resCollection.Count -gt 0) { $resCollection[0] } else { $null }
+        $rawOut = if ($ocResult) { [string]$ocResult.out } else { '' }
+        $exitCode = if ($ocResult -and $null -ne $ocResult.exitCode) { [int]$ocResult.exitCode } else { 0 }
+        $detail = Format-OpenCodeLogDetail $rawOut
+        if ($exitCode -ne 0) {
+          $label = if ($isHookRun) { 'OpenCode CLI install hook' } else { 'OpenCode CLI install' }
+          $suffix = if (-not [string]::IsNullOrWhiteSpace($detail)) { ': ' + $detail } else { '' }
+          Write-InstallerLog ("WARNING: $label failed exit=$exitCode (non-blocking)" + $suffix)
+        } elseif (-not [string]::IsNullOrWhiteSpace($detail)) {
+          Write-InstallerLog ("OpenCode CLI: " + $detail)
+        }
+      } catch {
+        Write-InstallerLog ("WARNING: OpenCode CLI install failed (non-blocking): " + $_.Exception.Message)
+      } finally {
+        $ocPs.Dispose()
+      }
+      Add-InstalledCliUserPathEntries $HomeDir
+    }
+  } catch {
+    Write-InstallerLog ("WARNING: OpenCode CLI install failed (non-blocking): " + $_.Exception.Message)
+  }
+}
+
+if ($Mode -eq 'InstallOpenCode') {
+  try {
+    Write-InstallerLog "Starting InstallOpenCode version=$Version homeDir=$HomeDir"
+    Install-OpenCodeCliBestEffort
+    Write-InstallerLog 'Completed InstallOpenCode'
+    exit 0
+  } catch {
+    Write-InstallerLog ("WARNING: InstallOpenCode failed (non-blocking): " + $_.Exception.Message)
+    exit 0
+  }
+}
+
 $plan = Invoke-PhaseAProbe
 if ($Mode -eq 'PreInstall') {
   try {
@@ -1635,13 +2057,7 @@ if (Test-Path -LiteralPath $installedNodeExe -PathType Leaf) {
   Sync-WindowsAideskShortcut $DesktopShortcutPath $installedNodeExe '--open-local-panel' $shortcutIconLocation $isCleanInstall
 }
 if ($AllowSystemRoot -and [string]::IsNullOrWhiteSpace($IsolatedRoot)) {
-  $cliBinDir = Split-Path -Parent $CliWrapperPath
-  $curPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if ([string]::IsNullOrWhiteSpace($curPath)) {
-    [Environment]::SetEnvironmentVariable('Path', $cliBinDir, 'User')
-  } elseif (($curPath.Split(';') | Where-Object { $_ -and ($_.TrimEnd('\\').ToLowerInvariant() -eq $cliBinDir.TrimEnd('\\').ToLowerInvariant()) }).Count -eq 0) {
-    [Environment]::SetEnvironmentVariable('Path', "$curPath;$cliBinDir", 'User')
-  }
+  Add-UserPathEntry (Split-Path -Parent $CliWrapperPath)
 }
 function Ensure-WindowsReleasePublisherTrust([string]$TargetPath, [string]$ExpectedSha256) {
   if ([string]::IsNullOrWhiteSpace($TargetPath) -or -not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) { return }
@@ -1789,6 +2205,7 @@ function Test-RemoteDesktopWorkerManifestIntegrity {
 
 Install-RemoteDesktopVirtualDisplay
 Test-RemoteDesktopWorkerManifestIntegrity
+Install-OpenCodeCliBestEffort
 Remove-Item -LiteralPath (Join-Path $NodeRoot 'upgrade-in-progress.json') -Force -ErrorAction SilentlyContinue
 if ($ApplyServices) {
   Register-WindowsServices $plan $stoppedDaemon
@@ -1881,7 +2298,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ${filesEntries.join('\n')}
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode PostInstall -AllowSystemRoot -ApplyServices -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"" -NodeRoot ""{commonappdata}\\imcodes-node"" -CliWrapperPath ""{localappdata}\\imcodes\\bin\\imcodes.cmd"" -StagedCliWrapper ""{app}\\imcodes.cmd.staged"" -LogPath ""{commonappdata}\\imcodes-node\\installer-postinstall.log"""; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode InstallOpenCode -AllowSystemRoot -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"""; Flags: runhidden waituntilterminated runasoriginaluser
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode PostInstall -AllowSystemRoot -SkipOpenCode -ApplyServices -Version ""${version}"" -RuntimeRoot ""{commonpf}\\IM.codes\\daemon-runtime"" -NodeRoot ""{commonappdata}\\imcodes-node"" -CliWrapperPath ""{localappdata}\\imcodes\\bin\\imcodes.cmd"" -StagedCliWrapper ""{app}\\imcodes.cmd.staged"" -LogPath ""{commonappdata}\\imcodes-node\\installer-postinstall.log"""; Flags: runhidden waituntilterminated
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\imcodes-windows-installer.ps1"" -Mode Rollback -AllowSystemRoot -ApplyServices -SnapshotDir ""{commonappdata}\\imcodes-node\\installer-rollback-${version}"" -LogPath ""{commonappdata}\\imcodes-node\\installer-rollback.log"""; Flags: runhidden waituntilterminated; RunOnceId: "IMCodesDesktopRollback"

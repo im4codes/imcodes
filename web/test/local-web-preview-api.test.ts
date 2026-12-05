@@ -3,7 +3,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-describe('createLocalWebPreview', () => {
+describe('local TCP tunnel API helpers', () => {
   beforeEach(() => {
     vi.resetModules();
     document.cookie = 'rcc_csrf=test-csrf';
@@ -15,35 +15,48 @@ describe('createLocalWebPreview', () => {
     document.cookie = 'rcc_csrf=; Max-Age=0; path=/';
   });
 
-  it('unwraps the nested preview payload returned by the server', async () => {
+  it('requests a single-use ticket from /api/server/:id/tcp-tunnel/ticket', async () => {
     const fetchMock = vi.mocked(fetch);
-    fetchMock.mockResolvedValue(new Response(JSON.stringify({
-      ok: true,
-      preview: {
-        id: 'preview-123',
-        url: '/api/server/server-1/local-web/preview-123/docs',
-        accessToken: 'preview-token-123',
-        serverId: 'server-1',
-        port: 3000,
-        path: '/docs',
-        expiresAt: '2026-03-29T00:00:00.000Z',
-      },
-    }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    }));
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          ticket: 'ticket-abc-123',
+          serverId: 'server-1',
+          port: 3000,
+          wsPath: '/api/server/server-1/tcp-tunnel',
+          expiresAt: 1_800_000_000_000,
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      ),
+    );
 
-    const { createLocalWebPreview } = await import('../src/api.js');
-    const result = await createLocalWebPreview('server-1', 3000, '/docs');
+    const { requestLocalTcpTunnelTicket } = await import('../src/api.js');
+    const result = await requestLocalTcpTunnelTicket('server-1', 3000);
 
     expect(result).toEqual({
-      previewId: 'preview-123',
-      previewUrl: '/api/server/server-1/local-web/preview-123/docs',
-      previewAccessToken: 'preview-token-123',
+      ok: true,
+      ticket: 'ticket-abc-123',
       serverId: 'server-1',
       port: 3000,
-      path: '/docs',
-      expiresAt: '2026-03-29T00:00:00.000Z',
+      wsPath: '/api/server/server-1/tcp-tunnel',
+      expiresAt: 1_800_000_000_000,
     });
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('/api/server/server-1/tcp-tunnel/ticket');
+  });
+
+  it('builds ws:// or wss:// tunnel WebSocket URL from configured server base URL', async () => {
+    const { buildLocalTcpTunnelWsUrl, configure } = await import('../src/api.js');
+    configure('https://app.im.codes/');
+    expect(buildLocalTcpTunnelWsUrl('/api/server/srv%201/tcp-tunnel', 't+1')).toBe(
+      'wss://app.im.codes/api/server/srv%201/tcp-tunnel?ticket=t%2B1',
+    );
+    configure('http://127.0.0.1:19138/');
+    expect(buildLocalTcpTunnelWsUrl('/api/server/srv1/tcp-tunnel', 't2')).toBe(
+      'ws://127.0.0.1:19138/api/server/srv1/tcp-tunnel?ticket=t2',
+    );
   });
 });

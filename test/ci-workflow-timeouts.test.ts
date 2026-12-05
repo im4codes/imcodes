@@ -7,7 +7,7 @@
  * network is bounded, and none of that may be dropped by a later edit.
  */
 import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -21,7 +21,7 @@ const GITHUB_MAX_JOB_MINUTES = 360;
 /** The slack a job needs on top of a deliberate wait before it may be cut off. */
 const WAIT_SLACK_MINUTES = 10;
 
-type Step = { name?: string; run?: string; env?: Record<string, unknown>; 'timeout-minutes'?: unknown };
+type Step = { id?: string; if?: string; name?: string; uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, unknown>; 'timeout-minutes'?: unknown };
 type Job = { 'timeout-minutes'?: unknown; env?: Record<string, unknown>; steps?: Step[]; needs?: string | string[] };
 type Workflow = { jobs: Record<string, Job> };
 
@@ -115,17 +115,85 @@ describe('runner context is only used where a runner exists', () => {
   });
 });
 
+const CHROMIUM_SHELL_COLD_BYTES = 123_000_000;
+const SLOW_CDN_BYTES_PER_SEC = 101_000;
+const MIN_PREP_AND_TEST_HEADROOM_MINUTES = 15;
+
+function retryBudgetMinutes(attempts: number, attemptSeconds: number): number {
+  let sleepSeconds = 0;
+  for (let i = 1; i < attempts; i += 1) sleepSeconds += i * 5;
+  return Math.ceil((attempts * (attemptSeconds + 15) + sleepSeconds) / 60);
+}
+
+function playwrightBudgetViolations(jobName: string, job: Job): string[] {
+  const issues: string[] = [];
+  const steps = job.steps ?? [];
+  const depsStep = steps.find((candidate) => /playwright install-deps/.test(candidate.run ?? ''));
+  const browserStep = steps.find((candidate) => /playwright install(?!-deps)\b/.test(candidate.run ?? ''));
+  if (!depsStep || !browserStep) {
+    issues.push(`${jobName}: missing split install-deps / install steps`);
+    return issues;
+  }
+  const depsMatch = /ci-retry\.sh\s+(\d+)\s+(\d+)\s+npx playwright install-deps chromium/.exec(depsStep.run ?? '');
+  const browserMatch = /ci-retry\.sh\s+(\d+)\s+(\d+)\s+npx playwright install\s+--only-shell\s+chromium/.exec(browserStep.run ?? '');
+  if (!depsMatch) issues.push(`${jobName}: install-deps must use ci-retry.sh`);
+  if (!browserMatch) issues.push(`${jobName}: browser install must use ci-retry.sh with --only-shell chromium`);
+  const depsStepLimit = typeof depsStep['timeout-minutes'] === 'number' ? depsStep['timeout-minutes'] : 0;
+  const browserStepLimit = typeof browserStep['timeout-minutes'] === 'number' ? browserStep['timeout-minutes'] : 0;
+  const jobLimit = typeof job['timeout-minutes'] === 'number' ? job['timeout-minutes'] : 0;
+  if (depsMatch) {
+    const needed = retryBudgetMinutes(Number(depsMatch[1]), Number(depsMatch[2]));
+    if (depsStepLimit < needed) issues.push(`${jobName}: deps step timeout (${depsStepLimit}m) < retry budget (${needed}m)`);
+  }
+  if (browserMatch) {
+    const attempts = Number(browserMatch[1]);
+    const perAttemptSec = Number(browserMatch[2]);
+    const minColdAttemptSec = Math.ceil(CHROMIUM_SHELL_COLD_BYTES / SLOW_CDN_BYTES_PER_SEC);
+    if (perAttemptSec < minColdAttemptSec) {
+      issues.push(`${jobName}: browser per-attempt timeout (${perAttemptSec}s) < 101kB/s cold-cache floor (${minColdAttemptSec}s)`);
+    }
+    const needed = retryBudgetMinutes(attempts, perAttemptSec);
+    if (browserStepLimit < needed) issues.push(`${jobName}: browser step timeout (${browserStepLimit}m) < retry budget (${needed}m)`);
+  }
+  const requiredJobMinutes = depsStepLimit + browserStepLimit + MIN_PREP_AND_TEST_HEADROOM_MINUTES;
+  if (jobLimit < requiredJobMinutes) {
+    issues.push(`${jobName}: job timeout (${jobLimit}m) < deps (${depsStepLimit}m) + browser (${browserStepLimit}m) + headroom (${MIN_PREP_AND_TEST_HEADROOM_MINUTES}m)`);
+  }
+  if (jobLimit >= GITHUB_MAX_JOB_MINUTES) {
+    issues.push(`${jobName}: job timeout (${jobLimit}m) must stay below 6h limit`);
+  }
+  return issues;
+}
+
 describe('steps that wait on the network are bounded', () => {
   const ci = () => parse(readFileSync(join(WORKFLOW_DIR, 'ci.yml'), 'utf8')) as Workflow;
 
-  it('the browser install is bounded by apt timeouts, a per-attempt limit, retries and a step limit', () => {
-    const step = (ci().jobs['web-chat-perf']!.steps ?? []).find((candidate) => /playwright install/.test(candidate.run ?? ''));
-    expect(step, 'the perf job installs a browser').toBeDefined();
-    expect(step!.run).toContain('./scripts/ci-apt-hardening.sh');
-    expect(step!.run).toMatch(/ci-retry\.sh \d+ \d+ npx playwright install/);
-    expect(typeof step!['timeout-minutes']).toBe('number');
-    // 3 attempts x 240 s plus the waits between them must fit inside the step limit.
-    expect(step!['timeout-minutes'] as number).toBeGreaterThanOrEqual(Math.ceil((3 * (240 + 15) + 15) / 60));
+  it('the browser install is bounded by apt timeouts, cold-cache CDN budget, retries, step limits, and outer job headroom', () => {
+    const job = ci().jobs['web-chat-perf']!;
+    const steps = job.steps ?? [];
+    const cacheStep = steps.find((candidate) => candidate.uses === 'actions/cache@v4' && /ms-playwright/.test(String(candidate.with?.path ?? '')));
+    const depsStep = steps.find((candidate) => /playwright install-deps/.test(candidate.run ?? ''));
+    const browserStep = steps.find((candidate) => /playwright install(?!-deps)\b/.test(candidate.run ?? ''));
+    expect(cacheStep, 'the perf job caches ~/.cache/ms-playwright').toBeDefined();
+    expect(String(cacheStep!.with?.key ?? '')).toContain('playwright-chromium-shell-');
+    expect(depsStep, 'the perf job installs Chromium system libraries').toBeDefined();
+    expect(depsStep!.run).toContain('./scripts/ci-apt-hardening.sh');
+    expect(browserStep, 'the perf job installs Chromium headless shell on cache miss').toBeDefined();
+    expect(browserStep!.if).toContain("steps.playwright_cache.outputs.cache-hit != 'true'");
+    expect(playwrightBudgetViolations('web-chat-perf', job)).toEqual([]);
+  });
+
+  it('flags cold-cache CDN timeouts and insufficient outer job headroom (counterexample)', () => {
+    const tooShortAttemptAndJob: Job = {
+      'timeout-minutes': 30,
+      steps: [
+        { 'timeout-minutes': 20, run: './scripts/ci-apt-hardening.sh\n../scripts/ci-retry.sh 3 300 npx playwright install-deps chromium' },
+        { 'timeout-minutes': 20, run: '../scripts/ci-retry.sh 3 300 npx playwright install --only-shell chromium' },
+      ],
+    };
+    const issues = playwrightBudgetViolations('counterexample', tooShortAttemptAndJob);
+    expect(issues.some((issue) => issue.includes('cold-cache floor'))).toBe(true);
+    expect(issues.some((issue) => issue.includes('job timeout (30m)'))).toBe(true);
   });
 
   it.each(loadWorkflows().map(({ file, workflow }) => [file, workflow] as const))(
@@ -163,10 +231,11 @@ async function hasGnuTimeout(): Promise<boolean> {
 }
 const RUN_SCRIPTS = process.platform !== 'win32' && await hasGnuTimeout();
 
-describe.skipIf(!RUN_SCRIPTS)('ci-retry.sh and ci-apt-hardening.sh', () => {
-  const dirs: string[] = [];
-  afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-  const scratch = () => { const dir = mkdtempSync(join(tmpdir(), 'ci-retry-')); dirs.push(dir); return dir; };
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+const scratch = () => { const dir = mkdtempSync(join(tmpdir(), 'ci-shell-')); dirs.push(dir); return dir; };
+
+describe.skipIf(!RUN_SCRIPTS)('ci-retry.sh', () => {
   const env = { ...process.env, CI_RETRY_SLEEP_SECONDS: '0' };
 
   it('kills an attempt that stalls and succeeds on the next one', async () => {
@@ -202,17 +271,22 @@ describe.skipIf(!RUN_SCRIPTS)('ci-retry.sh and ci-apt-hardening.sh', () => {
     const job = workflow.jobs['e2e-tests']!;
     const steps = job.steps ?? [];
     const setup = steps.findIndex((step) => /PLAYWRIGHT_BROWSERS_PATH/.test(step.run ?? '') && /GITHUB_ENV/.test(step.run ?? ''));
-    const install = steps.findIndex((step) => /playwright install/.test(step.run ?? ''));
+    const cache = steps.findIndex((step) => step.uses === 'actions/cache@v4' && /imcodes-playwright/.test(String(step.with?.path ?? '')));
+    const installDeps = steps.findIndex((step) => /playwright install-deps/.test(step.run ?? ''));
+    const installBrowser = steps.findIndex((step) => /playwright install(?!-deps)\b/.test(step.run ?? ''));
     const tests = steps.map((step, index) => /pipe-pane-stream|npm run test:e2e/.test(step.run ?? '') ? index : -1).filter((index) => index >= 0);
     expect(setup).toBeGreaterThanOrEqual(0);
-    expect(install).toBeGreaterThan(setup);
+    expect(cache).toBeGreaterThan(setup);
+    expect(installDeps).toBeGreaterThan(setup);
+    expect(installBrowser).toBeGreaterThan(cache);
+    expect(String(steps[cache]!.with?.key ?? '')).toContain('playwright-chromium-shell-e2e-');
+    expect(steps[installBrowser]!.if).toContain("steps.e2e_playwright_cache.outputs.cache-hit != 'true'");
     expect(tests).toHaveLength(2);
-    expect(tests.every((index) => index > install)).toBe(true);
+    expect(tests.every((index) => index > installDeps && index > installBrowser)).toBe(true);
     for (const step of steps) expect(step.env?.PLAYWRIGHT_BROWSERS_PATH).toBeUndefined();
     expect(job.env?.PLAYWRIGHT_BROWSERS_PATH).toBeUndefined();
-    expect(steps[install]!['timeout-minutes']).toBe(15);
-    expect(steps[install]!.run).toContain('./scripts/ci-apt-hardening.sh');
-    expect(steps[install]!.run).toContain('ci-retry.sh 3 240 npx playwright install --with-deps chromium');
+    expect(steps[installDeps]!.run).toContain('./scripts/ci-apt-hardening.sh');
+    expect(playwrightBudgetViolations('e2e-tests', job)).toEqual([]);
 
     const dir = scratch();
     const runnerTemp = join(dir, 'runner temp');
@@ -230,15 +304,62 @@ describe.skipIf(!RUN_SCRIPTS)('ci-retry.sh and ci-apt-hardening.sh', () => {
       expect(result.stdout).toBe(browserPath);
     }
   });
+});
 
-  it('writes the apt network timeouts to the configured directory', async () => {
+describe.skipIf(process.platform === 'win32')('ci-apt-hardening.sh', () => {
+  const args = ['scripts/ci-apt-hardening.sh'];
+
+  it('writes apt network and dpkg timeouts without probing the host in test mode', async () => {
     const dir = scratch();
-    await run('bash', ['scripts/ci-apt-hardening.sh'], { env: { ...process.env, CI_APT_CONF_DIR: dir } });
-    const conf = join(dir, '99ci-network-timeouts');
-    expect(existsSync(conf)).toBe(true);
-    const text = readFileSync(conf, 'utf8');
-    expect(text).toContain('Acquire::http::Timeout "30";');
-    expect(text).toContain('Acquire::Retries "3";');
-    writeFileSync(conf, '');
+    await run('/bin/bash', args, { env: { PATH: dir, CI_APT_CONF_DIR: dir }, timeout: 2_000 });
+    expect(readFileSync(join(dir, '99ci-network-timeouts'), 'utf8')).toBe([
+      'Acquire::http::Timeout "30";',
+      'Acquire::https::Timeout "30";',
+      'Acquire::Retries "3";',
+      'DPkg::Lock::Timeout "300";',
+      '',
+    ].join('\n'));
+  });
+
+  it('waits and rechecks when a held lock clears', async () => {
+    const dir = scratch();
+    const check = join(dir, 'check-lock');
+    const log = join(dir, 'lock-log');
+    writeFileSync(check, [
+      '#!/bin/bash',
+      'if [ -e "$LOCK_LOG" ]; then echo clear >> "$LOCK_LOG"; exit 1; fi',
+      'echo busy >> "$LOCK_LOG"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(dir, 'sleep'), '#!/bin/bash\necho "sleep $1" >> "$LOCK_LOG"\n', { mode: 0o755 });
+
+    const result = await run('/bin/bash', args, {
+      env: { PATH: dir, CI_APT_CONF_DIR: dir, CI_APT_LOCK_CHECK_CMD: check, CI_APT_LOCK_WAIT_SECONDS: '10', LOCK_LOG: log },
+      timeout: 2_000,
+    });
+    expect(readFileSync(log, 'utf8')).toBe('busy\nsleep 1\nclear\n');
+    expect(result.stdout).toContain('waiting up to 10s for apt/dpkg locks');
+    expect(result.stderr).toBe('');
+  });
+
+  it('warns and hands off to apt at the lock wait deadline', async () => {
+    const dir = scratch();
+    const check = join(dir, 'held-lock');
+    writeFileSync(check, '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+
+    const result = await run('/bin/bash', args, {
+      env: { PATH: dir, CI_APT_CONF_DIR: dir, CI_APT_LOCK_CHECK_CMD: check, CI_APT_LOCK_WAIT_SECONDS: '0' },
+      timeout: 2_000,
+    });
+    expect(result.stderr).toContain("apt lock wait reached 0s; continuing with apt's own lock timeout");
+    expect(result.stdout).toContain('apt network timeouts written');
+  });
+
+  it('requires a test config directory before using a test lock probe', async () => {
+    const error = await run('/bin/bash', args, {
+      env: { PATH: scratch(), CI_APT_LOCK_CHECK_CMD: 'check-lock' },
+      timeout: 2_000,
+    }).catch((failure: unknown) => failure);
+    expect(error).toMatchObject({ code: 2, stderr: 'ci-apt-hardening: CI_APT_LOCK_CHECK_CMD requires CI_APT_CONF_DIR\n' });
   });
 });

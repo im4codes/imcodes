@@ -7,13 +7,14 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { patchSession, patchSubSession } from '../api.js';
+import { formatCodexPresetError } from './cc-preset-form.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
 import { readCachedTransportModels, supportsDynamicTransportModels, useTransportModels } from '../hooks/useTransportModels.js';
 import type { WsClient } from '../ws-client.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, SESSION_AGENT_TYPES, TRANSPORT_SESSION_AGENT_TYPES, getSessionRuntimeType, type SessionAgentType } from '@shared/agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
-import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID, sanitizeAgyStartupModel } from '@shared/agy-agent.js';
 import { DAEMON_USER_NOTICE_CODE } from '@shared/daemon-user-notices.js';
 import { loadAgyModelPreference, saveAgyModelPreference } from '../agy-model-preference.js';
 import { isDelegationReplyCapableAgentType } from '@shared/agent-delegation.js';
@@ -26,6 +27,7 @@ import {
   buildTransportConfigWithSupervision,
   hasInvalidSessionSupervisionSnapshot,
   isSupportedSupervisionBackend,
+  type SupervisionSupportedBackend,
   normalizeSupervisorDefaultConfig,
   readSupervisionSnapshotFromTransportConfig,
   resolveSupervisionAuditBlockingSeverities,
@@ -54,10 +56,11 @@ import {
 import {
   type SessionSettingsOpenIntent,
 } from '../session-settings-open-intent.js';
-import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, mergeModelSuggestions } from '../../../src/shared/models/options.js';
+import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID, mergeModelSuggestions } from '../../../src/shared/models/options.js';
 import { getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 import { dispatchSessionModelSwitch } from '../session-model-switch.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 
 interface Props {
   serverId: string;
@@ -150,7 +153,7 @@ type SupervisionRuntimeDraft = {
   executionPools?: SupervisionExecutionPoolsConfig;
 };
 
-function labelForBackend(t: (key: string, params?: Record<string, unknown>) => string, backend: SharedContextRuntimeBackend): string {
+function labelForBackend(t: (key: string, params?: Record<string, unknown>) => string, backend: SupervisionSupportedBackend): string {
   return t({
     'claude-code-sdk': 'session.agentType.claude_code_sdk',
     'codex-sdk': 'session.agentType.codex_sdk',
@@ -521,6 +524,13 @@ export function SessionSettingsDialog({
   onSaved,
 }: Props) {
   const { t } = useTranslation();
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const effectiveSurface = nonDeveloperMode && surface !== 'supervision' ? 'session' : surface;
+  useEffect(() => {
+    if (nonDeveloperMode && surface === 'supervision') {
+      onClose();
+    }
+  }, [nonDeveloperMode, onClose, surface]);
   const isMainSession = !subSessionId && !parentSession;
   const hasPersistedSupervision = useMemo(() => !!(transportConfig && typeof transportConfig === 'object' && transportConfig.supervision), [transportConfig]);
   const hasInvalidPersistedSupervision = useMemo(
@@ -573,12 +583,12 @@ export function SessionSettingsDialog({
   }, [sessionName, subSessionId, type]);
 
   const providerDefaultModel = (nextType: string): string | null => {
-    if (nextType === 'claude-code') return CLAUDE_CODE_MODEL_IDS[0] ?? null;
+    if (nextType === 'claude-code') return DEFAULT_CLAUDE_CODE_MODEL_ID;
     if (nextType === 'codex') return CODEX_MODEL_IDS[0] ?? null;
     if (nextType === 'qwen') return getKnownQwenModelOptions()[0]?.id ?? null;
     const catalog = readCachedTransportModels(`${sessionName.trim()}\0${nextType}\0`, nextType);
     if (nextType === AGY_SDK_PROVIDER_ID) {
-      const stored = loadAgyModelPreference();
+      const stored = sanitizeAgyStartupModel(loadAgyModelPreference());
       if (stored && (!catalog?.models.length || catalog.models.some((model) => model.id === stored))) {
         return stored;
       }
@@ -864,13 +874,14 @@ export function SessionSettingsDialog({
 
   const nextTransportConfig = useMemo(() => {
     if (!canControlAutomaticSupervision) return transportConfig ?? null;
-    // Strip legacy manual-auditor target fields while transparently preserving
-    // hidden legacy snapshot fields (mode, pairEngine, runtime, limits, etc.).
+    // Strip legacy manual-auditor target fields and any Non-Developer quick override
+    // while transparently preserving Developer snapshot fields (mode, pairEngine, runtime, limits, etc.).
     const {
       auditTargetSessionName: _legacyTarget,
       auditTargetFingerprint: _legacyFingerprint,
       peerAuditPromptVersion: _legacyPeerPrompt,
       auditMode: _legacyAuditMode,
+      nonDeveloperAutoCollaboration: _nonDevIntent,
       ...preservedSupervision
     } = supervision;
     // Never replace persisted session pools with an unhydrated fallback while
@@ -926,12 +937,13 @@ export function SessionSettingsDialog({
 
   const globalDefaultsSaveBlocked = isSupportedTransport
     && canControlAutomaticSupervision
-    && surface !== 'session'
+    && !nonDeveloperMode
+    && effectiveSurface !== 'session'
     && activeEditedExecutionPools !== null
     && !supervisorDefaultsLoadedOk;
 
   const hasChanges = hasSessionChanges
-    || (surface !== 'session' && canControlAutomaticSupervision && hasGlobalDefaultsChanges);
+    || (!nonDeveloperMode && effectiveSurface !== 'session' && canControlAutomaticSupervision && hasGlobalDefaultsChanges);
 
   const renderTypeLabel = (value: string): string => {
     switch (value) {
@@ -966,14 +978,14 @@ export function SessionSettingsDialog({
     setSaving(true);
     setError('');
     try {
-      if (canControlAutomaticSupervision && surface !== 'session' && hasGlobalDefaultsChanges) {
+      if (!nonDeveloperMode && canControlAutomaticSupervision && effectiveSurface !== 'session' && hasGlobalDefaultsChanges) {
         if (!draftSupervisorDefaults) {
           throw new Error(t('session.supervision.defaultsLoadFailed'));
         }
         await supervisorDefaultsPref.save(draftSupervisorDefaults);
       }
 
-      const providerChanged = surface === 'session' && agentType !== type;
+      const providerChanged = surface !== 'supervision' && agentType !== type;
       const nextProviderModel = providerChanged
         ? (providerModelManuallySelectedRef.current ? sessionModel.trim() || null : providerDefaultModel(agentType))
         : null;
@@ -1029,7 +1041,7 @@ export function SessionSettingsDialog({
       });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatCodexPresetError(err, t, err instanceof Error ? err.message : String(err)));
     } finally {
       setSaving(false);
     }
@@ -1167,7 +1179,7 @@ export function SessionSettingsDialog({
       <div class="dialog session-settings-dialog">
         <div class="dialog-header session-settings-header">
           <span class="session-settings-title">
-            {surface === 'supervision' ? t('session.supervision.settingsTitle') : t('session.settings')}
+            {effectiveSurface === 'supervision' ? t('session.supervision.settingsTitle') : t('session.settings')}
           </span>
           <button
             type="button"
@@ -1181,7 +1193,9 @@ export function SessionSettingsDialog({
         </div>
 
         <div class="dialog-body session-settings-body">
-          {surface !== 'supervision' && <>
+          {effectiveSurface !== 'supervision' && <>
+          {!nonDeveloperMode && (
+          <>
           {/* Type */}
           <div class="session-settings-field">
             <div class="session-settings-label">{t('session.type')}</div>
@@ -1194,9 +1208,12 @@ export function SessionSettingsDialog({
               style={{ width: '100%' }}
               disabled={saving}
             >
-              {SESSION_AGENT_TYPES.filter((value) => isSessionAgentTypeSelectable(value) || value === agentType).map((value) => (
-                <option key={value} value={value} disabled={!isSessionAgentTypeSelectable(value)} hidden={!isSessionAgentTypeSelectable(value)}>{renderTypeLabel(value)}</option>
-              ))}
+              {SESSION_AGENT_TYPES.filter((value) => isSessionAgentTypeSelectable(value) || value === agentType).map((value) => {
+                const optionDisabled = !isSessionAgentTypeSelectable(value);
+                return (
+                  <option key={value} value={value} disabled={optionDisabled} hidden={optionDisabled}>{renderTypeLabel(value)}</option>
+                );
+              })}
               {agentType && !(SESSION_AGENT_TYPES as readonly string[]).includes(agentType) && (
                 <option key={agentType} value={agentType} disabled hidden>{renderTypeLabel(agentType)}</option>
               )}
@@ -1209,6 +1226,8 @@ export function SessionSettingsDialog({
               <div class="session-settings-label">{t('session.parentSession')}</div>
               <div class="session-settings-readonly">{parentSession}</div>
             </div>
+          )}
+          </>
           )}
 
           {/* Label */}
@@ -1237,14 +1256,16 @@ export function SessionSettingsDialog({
             />
           </div>
 
-          <SessionIdentityTabs
-            serverId={serverId}
-            sessionName={sessionName}
-            projectKey={projectKey}
-            pairTaskId={pairTaskId}
-            ws={ws}
-            disabled={saving}
-          />
+          {!nonDeveloperMode && (
+            <SessionIdentityTabs
+              serverId={serverId}
+              sessionName={sessionName}
+              projectKey={projectKey}
+              pairTaskId={pairTaskId}
+              ws={ws}
+              disabled={saving}
+            />
+          )}
 
           <div class="session-settings-field" data-testid="session-model-settings">
             <div class="session-settings-label">{t('session.modelSettings.label')}</div>
@@ -1316,21 +1337,22 @@ export function SessionSettingsDialog({
             )}
           </div>
 
-          {/* Working directory */}
-          <div class="session-settings-field">
-            <div class="session-settings-label">{t('session.workingDir')}</div>
-            <input
-              class="input"
-              value={initCwd}
-              style={{ width: '100%', opacity: 0.7, cursor: 'not-allowed' }}
-              disabled
-              readOnly
-              placeholder={t('session.workingDirPlaceholder')}
-            />
-          </div>
+          {!nonDeveloperMode && (
+            <div class="session-settings-field">
+              <div class="session-settings-label">{t('session.workingDir')}</div>
+              <input
+                class="input"
+                value={initCwd}
+                style={{ width: '100%', opacity: 0.7, cursor: 'not-allowed' }}
+                disabled
+                readOnly
+                placeholder={t('session.workingDirPlaceholder')}
+              />
+            </div>
+          )}
           </>}
 
-          {surface !== 'session' && <div class="session-settings-section">
+          {!nonDeveloperMode && effectiveSurface !== 'session' && <div class="session-settings-section">
             <div class="session-settings-section-title">{t('session.supervision.title')}</div>
             {supervisionPanel}
           </div>}
@@ -1340,13 +1362,14 @@ export function SessionSettingsDialog({
 
         <div class="dialog-footer session-settings-footer">
           <button type="button" class="btn btn-secondary" onClick={onClose} disabled={saving}>{t('common.cancel')}</button>
-          <button type="button" class="btn btn-primary" onClick={handleSave} disabled={saving || !hasChanges || (surface !== 'session' && (!supervisionValid || !globalDefaultsValid || globalDefaultsSaveBlocked))}>
+          <button type="button" class="btn btn-primary" onClick={handleSave} disabled={saving || !hasChanges || (!nonDeveloperMode && effectiveSurface !== 'session' && (!supervisionValid || !globalDefaultsValid || globalDefaultsSaveBlocked))}>
             {saving ? t('common.loading') : t('common.save')}
           </button>
         </div>
       </div>
     </div>
   );
+  if (nonDeveloperMode && surface === 'supervision') return null;
   return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
 }
 

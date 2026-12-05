@@ -9,6 +9,7 @@ import {
   SessionGroupCloneValidationError,
   cloneP2pConfigWithSessionRemap,
   defaultCloneTargetProjectName,
+  isCloneableDirectChildState,
   isRoleCompatibleMainSession,
   resolveCloneTargetProject,
   type CloneableMainSessionSpec,
@@ -37,6 +38,7 @@ import { sendSubSessionSync } from './subsession-sync.js';
 import { getPaneCwd } from '../agent/tmux.js';
 import { GitRemoteCloneError, cloneGitRemoteToDirectory } from './git-remote-clone.js';
 import { normalizeOptionalGitRemoteUrl } from '../../shared/git-remote-url.js';
+import { cleanupSessionSharedMachineAuthorityOnRemoval } from './shared-machine-authority-context.js';
 import { cloneTransportConfigWithoutRuntimeIdentity } from '../../shared/transport-identity-scrub.js';
 import { clearResend } from './transport-resend-queue.js';
 
@@ -226,7 +228,7 @@ async function resolveCloneableSubSessionCwd(
 function isActiveDirectChild(record: SessionRecord, sourceMainSessionName: string): boolean {
   return record.parentSession === sourceMainSessionName
     && !isHiddenSession(record)
-    && (record.state === 'running' || record.state === 'idle');
+    && isCloneableDirectChildState(record.state);
 }
 
 function skippedMembersForVisibleNonCandidates(sourceMainSessionName: string): SessionGroupCloneSkippedMember[] {
@@ -303,6 +305,11 @@ async function buildCloneSpec(
   }
   assertCloneableAgent(source);
 
+  const activeDirectChildren = listSessions().filter((record) => isActiveDirectChild(record, source.name));
+  for (const child of activeDirectChildren) {
+    assertCloneableAgent(child);
+  }
+
   const currentNames = new Set(listSessions().map((session) => session.name));
   for (const name of cmd.unavailableSessionNames ?? []) {
     if (typeof name === 'string' && name.trim()) currentNames.add(name.trim());
@@ -329,7 +336,6 @@ async function buildCloneSpec(
   const mainProjectDir = cwdOverride ?? await resolveUsableDirectory(source.projectDir, `${source.name}.projectDir`);
   assertNotCancelled(operation);
 
-  const activeDirectChildren = listSessions().filter((record) => isActiveDirectChild(record, source.name));
   const existingNamesWithAllocated = new Set(currentNames);
   const subSessions: CloneableSubSessionSpec[] = [];
   const skippedMembers = skippedMembersForVisibleNonCandidates(source.name);
@@ -664,6 +670,7 @@ async function rollbackClone(serverLink: ServerLink, resources: CreatedResources
     try {
       clearResend(sessionName, 'session_removed');
       removeSession(sessionName);
+      cleanupSessionSharedMachineAuthorityOnRemoval(sessionName);
       await persistSessionRecordAwaited(null, sessionName);
     } catch (err) {
       cleanupOk = false;
@@ -700,6 +707,7 @@ async function rollbackClone(serverLink: ServerLink, resources: CreatedResources
       try {
         clearResend(resources.clonedMainSessionName, 'session_removed');
         removeSession(resources.clonedMainSessionName);
+        cleanupSessionSharedMachineAuthorityOnRemoval(resources.clonedMainSessionName);
         await persistSessionRecordAwaited(null, resources.clonedMainSessionName);
       } catch (err) {
         cleanupOk = false;

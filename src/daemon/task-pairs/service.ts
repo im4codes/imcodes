@@ -6,10 +6,13 @@ import {
 } from '../../../shared/task-pair-close.js';
 import {
   TASK_PAIR_BRIEF_ERROR,
+  buildGlobalTaskAuditSummary,
+  extractAuditFindingsFromVerdict,
   type TaskPairBriefResponse,
 } from '../../../shared/task-pair-brief.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
-import { buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
+import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
+import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_VERSION, taskPairTitleWireAccess, isTaskPairTitleAccess } from '../../../shared/task-pair-title-access.js';
 /**
  * Marker ingestion for the `pairs` supervision engine.
@@ -63,6 +66,7 @@ import {
   taskPairWorkspaceKeptDigestMetaKey,
   TASK_PAIR_TERMINAL_FLUSH_FIELD,
   isComplexSupervisionTaskBrief,
+  isAppliedVerdict,
   applyTaskPairMarker,
   resolveTaskPairBrainWait,
   isTerminalTaskPairStatus,
@@ -131,6 +135,7 @@ import {
   buildDoneReminderMessage,
   buildNoAuditorDoneNotice,
   buildPassDoneNoticeMessage,
+  buildPassExecutorNoticeMessage,
   buildReworkNoticeMessage,
   buildBrainReopenNoticeMessage,
   buildUntitledTaskTitleRequest,
@@ -186,6 +191,12 @@ export interface ApplyMarkerInput {
   source: TaskPairEventSource;
   /** Stable id for this marker occurrence: replaying it is a no-op. */
   eventId: string;
+  /**
+   * When true (default/omitted MCP idempotencyKey), rejected attempts record
+   * under a diagnostic `:rejected:` id instead of consuming `eventId`. Explicit
+   * caller keys omit this so they persist and replay under their exact id.
+   */
+  isolateRejectedEventId?: boolean;
   now?: number;
   /**
    * The full assistant turn text this marker was scanned from, markers not
@@ -208,6 +219,10 @@ export interface ApplyMarkerInput {
   suppressAutomaticBrief?: boolean;
   /** Runtime assistant-timeline ingestion rejects new Brain pairs unless pair_create was used. */
   requireStructuredPairCreate?: boolean;
+  /** Structured audit details passed directly from MCP pair_verdict without text truncation. */
+  structuredAuditDetails?: import('../../../shared/task-pair.js').TaskPairAuditDetails;
+  /** Internal non-marker provenance attrs supplied only by trusted daemon handlers (never scanned from text markers). */
+  trustedEventAttrs?: Record<string, string>;
 }
 
 export interface TaskPairBriefDelivery {
@@ -988,6 +1003,7 @@ export class TaskPairService {
           now,
           source: input.source,
           turnText: input.turnText,
+          ...(input.structuredAuditDetails ? { structuredAuditDetails: input.structuredAuditDetails } : {}),
           ...(input.requireStructuredPairCreate ? { requireStructuredPairCreate: true } : {}),
           ...(busySessions.size > 0 ? { busySessions } : {}),
         })
@@ -1014,11 +1030,23 @@ export class TaskPairService {
     const eventRound = input.marker.knownVerb === 'READY_FOR_AUDIT'
       ? String(eventPair?.round ?? existing?.state.round ?? '')
       : String(existing?.state.round ?? eventPair?.round ?? '');
-    const eventAttrs = (input.marker.knownVerb === 'PASS' || input.marker.knownVerb === 'REWORK' || input.marker.knownVerb === 'READY_FOR_AUDIT')
-      ? { ...input.marker.attrs, __round: eventRound, __head: eventHead }
-      : input.marker.attrs;
+    const sanitizedMarkerAttrs: Record<string, string> = {};
+    for (const [attrKey, attrValue] of Object.entries(input.marker.attrs)) {
+      if (!isReservedTrustedDelegationAttrKey(attrKey)) sanitizedMarkerAttrs[attrKey] = attrValue;
+    }
+    const baseEventAttrs = (input.marker.knownVerb === 'PASS' || input.marker.knownVerb === 'REWORK' || input.marker.knownVerb === 'READY_FOR_AUDIT')
+      ? { ...sanitizedMarkerAttrs, __round: eventRound, __head: eventHead }
+      : sanitizedMarkerAttrs;
+    const eventAttrs = input.trustedEventAttrs
+      ? { ...baseEventAttrs, ...input.trustedEventAttrs }
+      : baseEventAttrs;
+    // Never let a rejected omitted-key structured MCP attempt consume the
+    // canonical default idempotency key of a future valid transition.
+    const storedEventId = input.isolateRejectedEventId && transition.unusual && transition.effect === 'recorded'
+      ? `${input.eventId}:rejected:${now}:${randomUUID()}`
+      : input.eventId;
     const event: Parameters<typeof store.recordEvent>[0] = {
-      id: input.eventId,
+      id: storedEventId,
       project: input.project,
       taskId: taskId ?? input.marker.taskId,
       writer: input.writer,
@@ -1038,11 +1066,19 @@ export class TaskPairService {
     if (transition.pair) {
       if (!existing && input.initialScheduling) transition.pair.scheduling = input.initialScheduling;
       if (transition.verdict && transition.pair.lastVerdict) {
-        const noticeText = input.turnText ? stripTaskPairMarkersForDisplay(input.turnText).trim().slice(0, 4000) : '';
+        const fullNoticeText = input.turnText ? stripTaskPairMarkersForDisplay(input.turnText).trim() : '';
+        const noticeText = fullNoticeText.slice(0, 4000);
         const auditDetails = noticeText ? parseTaskPairAuditDetails(noticeText) : undefined;
         if (noticeText && !transition.pair.lastVerdict.noticeText) transition.pair.lastVerdict.noticeText = noticeText;
+        if (fullNoticeText && !transition.pair.lastVerdict.fullNoticeText) transition.pair.lastVerdict.fullNoticeText = fullNoticeText;
         if (auditDetails && !transition.pair.lastVerdict.auditDetails) transition.pair.lastVerdict.auditDetails = auditDetails;
+        if (input.structuredAuditDetails && !transition.pair.lastVerdict.structuredDetails) {
+          transition.pair.lastVerdict.structuredDetails = input.structuredAuditDetails;
+        }
         if (auditDetails?.reason && !transition.pair.lastVerdict.reason) transition.pair.lastVerdict.reason = auditDetails.reason;
+        if (input.structuredAuditDetails?.reason && !transition.pair.lastVerdict.reason) {
+          transition.pair.lastVerdict.reason = input.structuredAuditDetails.reason;
+        }
       }
       // Any marker that reopens a terminal pair (STARTED/WORKING/QUEUE,
       // READY_FOR_AUDIT, or a new verdict) must also reopen its retained
@@ -1561,6 +1597,8 @@ export class TaskPairService {
      *  overwrites an existing pair's brief (the `existing` branch above
      *  never reaches this call at all). */
     brief?: string;
+    /** Internal non-marker provenance attrs supplied only by trusted daemon handlers. */
+    trustedEventAttrs?: Record<string, string>;
   }): TaskPairTransition | undefined {
     const project = input.project ?? projectOfSession(input.sender) ?? projectOfSession(input.target);
     if (!project || !isTaskPairsAvailable(project)) return undefined;
@@ -1695,6 +1733,7 @@ export class TaskPairService {
       source: input.structuredPairCreate ? 'mcp' : 'implicit_dispatch',
       eventId: input.eventId,
       suppressAutomaticBrief: input.suppressAutomaticBrief,
+      ...(input.trustedEventAttrs ? { trustedEventAttrs: input.trustedEventAttrs } : {}),
       // Only when named the auditor is applied immediately as before; a bare
       // dispatch with none holds the auto-pick for the grace window unless
       // this send itself carried a real objective (clearly new work, no
@@ -2068,6 +2107,9 @@ export class TaskPairService {
             break;
           case 'closed_pair_notice':
             await sendTaskPairMessage(intent.to, pair.taskId, 'closed-pair', `${pair.taskId} is ${pair.status} -- only Brain can reopen it. Your marker was recorded but not applied.`);
+            break;
+          case 'pass_notice':
+            await sendTaskPairMessage(intent.to, pair.taskId, 'pass', buildPassExecutorNoticeMessage(pair, intent.counts));
             break;
           case 'rework_notice':
             await sendTaskPairMessage(intent.to, pair.taskId, 'rework', buildReworkNoticeMessage(pair, intent.counts));
@@ -3011,18 +3053,33 @@ export class TaskPairService {
       const pair = await this.ensureWorkspace(project, taskId);
       if (!pair) return deliveries;
       if (pair.executor && (!roles || roles.has('executor'))) {
-        const status = await sendTaskPairMessage(pair.executor, pair.taskId, 'pair-brief', buildExecutorPairBrief(pair), undefined, bindings);
-        deliveries.push({ role: 'executor', target: pair.executor, status });
+        try {
+          const status = await sendTaskPairMessage(pair.executor, pair.taskId, 'pair-brief', buildExecutorPairBrief(pair), undefined, bindings);
+          deliveries.push({ role: 'executor', target: pair.executor, status });
+        } catch (error) {
+          logger.warn({ err: error, taskId, role: 'executor' }, 'task-pair: executor brief failed');
+          deliveries.push({ role: 'executor', target: pair.executor, status: 'failed' });
+        }
       }
       if (pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR && (!roles || roles.has('auditor'))) {
-        const status = await sendTaskPairMessage(pair.auditor, pair.taskId, 'auditor-assigned', buildAuditorAssignmentMessage(pair), undefined, bindings);
-        deliveries.push({ role: 'auditor', target: pair.auditor, status });
+        try {
+          const status = await sendTaskPairMessage(pair.auditor, pair.taskId, 'auditor-assigned', buildAuditorAssignmentMessage(pair), undefined, bindings);
+          deliveries.push({ role: 'auditor', target: pair.auditor, status });
+        } catch (error) {
+          logger.warn({ err: error, taskId, role: 'auditor' }, 'task-pair: auditor brief failed');
+          deliveries.push({ role: 'auditor', target: pair.auditor, status: 'failed' });
+        }
       }
     } catch (error) {
       logger.warn({ err: error, taskId }, 'task-pair: participant brief failed');
       const state = getTaskPairStore().getPair(project, taskId)?.state;
-      if (state?.executor) deliveries.push({ role: 'executor', target: state.executor, status: 'failed' });
-      if (state?.auditor && state.auditor !== TASK_PAIR_NO_AUDITOR) deliveries.push({ role: 'auditor', target: state.auditor, status: 'failed' });
+      const recordedRoles = new Set(deliveries.map((d) => d.role));
+      if (state?.executor && (!roles || roles.has('executor')) && !recordedRoles.has('executor')) {
+        deliveries.push({ role: 'executor', target: state.executor, status: 'failed' });
+      }
+      if (state?.auditor && state.auditor !== TASK_PAIR_NO_AUDITOR && (!roles || roles.has('auditor')) && !recordedRoles.has('auditor')) {
+        deliveries.push({ role: 'auditor', target: state.auditor, status: 'failed' });
+      }
     }
     return deliveries;
   }
@@ -3292,12 +3349,14 @@ export class TaskPairService {
     const briefRevision = brief
       ? createHash('sha1').update(brief).digest('hex').slice(0, 16)
       : undefined;
+    const lastAudit = extractAuditFindingsFromVerdict(stored.state.lastVerdict, stored.state.blocking);
     return {
       ok: true,
       taskId,
       brief,
       ...(briefRevision ? { briefRevision } : {}),
       checklist: taskPairChecklistCounts(brief),
+      ...(lastAudit ? { lastAudit } : {}),
       updatedAt: stored.state.updatedAt,
     };
   }
@@ -3323,16 +3382,18 @@ export function emitTaskPairTimelineEvent(
   const project = pair?.brain
     ? (brainPairs?.find((stored) => stored.state.taskId === pair.taskId)?.project ?? brainPairs?.[0]?.project ?? getSession(pair.brain)?.projectName)
     : undefined;
+  const lookupDepState = (id: string) =>
+    brainPairs?.find((stored) => stored.state.taskId === id)?.state ?? (project ? store.getPair(project, id)?.state : undefined);
   const dependencyTitles = pair?.scheduling?.dependsOn.length
-    ? buildDependencyTitleRecord(
-      pair.scheduling.dependsOn,
-      (id) => brainPairs?.find((stored) => stored.state.taskId === id)?.state ?? (project ? store.getPair(project, id)?.state : undefined),
-    )
+    ? buildDependencyTitleRecord(pair.scheduling.dependsOn, lookupDepState)
+    : undefined;
+  const completedDepIds = pair?.scheduling?.dependsOn.length
+    ? buildDependencyCompletedIds(pair.scheduling.dependsOn, lookupDepState)
     : undefined;
   const payload: TaskPairEventPayload = {
     ...base,
     ...(pair ? {
-      ...(pair.scheduling ? { scheduling: projectPairScheduling(pair.scheduling, dependencyTitles) } : {}),
+      ...(pair.scheduling ? { scheduling: projectPairScheduling(pair.scheduling, dependencyTitles, completedDepIds) } : {}),
       ...(pair.title ? { title: pair.title } : {}),
       ...(pair.titleAccess ? { titleAccess: taskPairTitleWireAccess(pair.titleAccess) } : {}),
       ...(pair.executor ? { executor: pair.executor } : {}),
@@ -3349,6 +3410,16 @@ export function emitTaskPairTimelineEvent(
       ...(pair.auditorThinking ? { auditorThinking: pair.auditorThinking } : {}),
     } : {}),
   };
+  if (base.effect === 'next_round' || base.effect === 'reopened') {
+    payload.lastAudit = null;
+  } else if (
+    pair?.lastVerdict
+    && isAppliedVerdict(pair.lastVerdict.judgement)
+    && !((base.verb === 'PASS' || base.verb === 'REWORK') && base.effect === 'recorded')
+  ) {
+    const projectedAudit = buildGlobalTaskAuditSummary(pair.lastVerdict, pair.blocking);
+    if (projectedAudit) payload.lastAudit = projectedAudit;
+  }
   if (pair?.lastVerdict) {
     if (!payload.severityCounts) payload.severityCounts = pair.lastVerdict.counts;
     if (!payload.verdictJudgement) payload.verdictJudgement = pair.lastVerdict.judgement;

@@ -152,7 +152,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           onQuote={ctx.onQuote}
           agentType={liveSub.type}
           messagePinsEnabled={false}
-          onAskAnswer={ctx.onAskAnswer ? (toolUseId, answer) => ctx.onAskAnswer!(sessionName, toolUseId, answer) : undefined}
+          onAskAnswer={ctx.onAskAnswer ? (toolUseId, answer, eventId) => ctx.onAskAnswer!(sessionName, toolUseId, answer, eventId) : undefined}
         />
       )}
       {(lastUsage || activeThinkingTs || activeToolCall || activeTimelineTurn || statusText || liveSessionState === 'running' || liveSessionState === 'idle' || liveSub.planLabel || liveSub.quotaLabel || liveSub.quotaUsageLabel || liveSub.quotaMeta) && (
@@ -369,7 +369,7 @@ registerPanelType(LOCAL_WEB_PREVIEW_PANEL_TYPE, {
 });
 
 registerPanelType(SHARED_CONTEXT_MANAGEMENT_PANEL_TYPE, {
-  title: (_panel, ctx) => ctx?.t('sharedContext.management.title') ?? 'Shared Context',
+  title: (_panel, ctx) => ctx?.t('sharedContext.management.title') ?? 'Memory',
   render: (panel, ctx) => {
     if (!hasPinnedPanelServerProvenance(panel, ctx.serverId)) {
       return <div class="sidebar-pinned-unavailable">No server selected</div>;

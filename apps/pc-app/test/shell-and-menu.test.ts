@@ -1533,6 +1533,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(worker1.stdin.write).toHaveBeenCalledWith(JSON.stringify({ cmd: 'abort' }) + '\n');
     expect(worker1.stdin.write).not.toHaveBeenCalledWith(JSON.stringify({ cmd: 'shutdown' }) + '\n');
     expect(worker1.kill).not.toHaveBeenCalled();
+    worker1.stdout.emit('data', '{"type":"end"}\n');
 
     const afterCloseInfo = await shell.voice.getRemoteProviderInfo();
     expect(afterCloseInfo).toEqual(expect.objectContaining({
@@ -1743,7 +1744,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     });
 
     // Connected to matching bound origin -> localServerId included
-    await shell.addAndSelectServer('https://deck.example.com', 'Zhinet');
+    await shell.addAndSelectServer('https://deck.example.com', 'Example Server');
     const matchingInfo = await shell.voice.getRemoteProviderInfo();
     expect(matchingInfo).toMatchObject({
       deviceName: 'M3 Laptop',

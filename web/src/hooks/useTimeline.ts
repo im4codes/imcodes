@@ -7,6 +7,7 @@ import {
 } from '../incognito-session-registry.js';
 import { createTimelineDisplayProjectionCache } from '../timeline/display-projection-cache.js';
 import { createSignalWriteBatcher } from '../signal-write-batcher.js';
+import { registerTimelineAccountCleanup } from '../timeline-account-cleanup.js';
 import {
   TIMELINE_PREFERENCE_DEPENDENT_TYPES,
   isGuaranteedVisibleTimelineEvent as sharedIsGuaranteedVisibleTimelineEvent,
@@ -110,7 +111,15 @@ import type { WsClient, TimelineEvent, ServerMessage } from '../ws-client.js';
 import { TimelineDB, type DrainCursor } from '../timeline-db.js';
 import { getTimelineStore, __resetTimelineStoresForTests } from '../stores/timeline-store.js';
 import {
+  getTimelineHistoryMeta,
+  isTimelineHistoryCanonicalOrdered,
+  markTimelineHistoryReset,
+  markTimelineTailUpdate,
+} from '../timeline/timeline-history-meta.js';
+import {
   TIMELINE_DETAIL_FIELD_PATHS,
+  isCanonicalTimelinePairOrder,
+  isUserDeletedTimelineEvent,
   mergeTimelineEvents,
   mergeTimelineEventsWithTextPriority,
   preferTimelineEvent,
@@ -1007,15 +1016,19 @@ function boundCachedEvents(events: TimelineEvent[]): TimelineEvent[] {
  * subscribers. Streaming deltas use this path so each mounted pane renders its
  * own local frame while companion panes/tabs are not fanned out on every tick. */
 function setCachedEventsLocal(cacheKey: string, events: TimelineEvent[]): void {
+  const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
   events = markPrivateTimelineEvents(cacheKey, events);
   const bounded = boundCachedEvents(events);
+  if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
   eventsCache.set(cacheKey, bounded);
   scheduleTimelineSnapshotPersist(cacheKey, bounded);
 }
 
 function setCachedEvents(cacheKey: string, events: TimelineEvent[]): void {
+  const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
   events = markPrivateTimelineEvents(cacheKey, events);
   const bounded = boundCachedEvents(events);
+  if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
   getTimelineStore(cacheKey).replace(bounded, undefined, undefined, MAX_WINDOW_CACHED_EVENTS);
   eventsCache.set(cacheKey, bounded);
   scheduleTimelineSnapshotPersist(cacheKey, bounded);
@@ -1988,7 +2001,9 @@ function getSharedTimelineBase(
   const effectiveMax = maxEvents === MAX_MEMORY_EVENTS
     ? retainedTimelineMergeLimit(shared, localEvents)
     : maxEvents;
-  return mergeTimelineEventsForWindow(shared, localEvents, effectiveMax);
+  const merged = mergeTimelineEventsForWindow(shared, localEvents, effectiveMax);
+  if (merged !== shared && merged !== localEvents) markTimelineHistoryReset(merged, true);
+  return merged;
 }
 
 /**
@@ -2137,6 +2152,11 @@ export function __clearPersistedTimelineSnapshotsForTests(): void {
     // ignore
   }
 }
+
+registerTimelineAccountCleanup(() => {
+  __resetTimelineCacheForTests();
+  __clearPersistedTimelineSnapshotsForTests();
+});
 
 function isHistoryCursorEligibleEvent(ev: TimelineEvent): boolean {
   if (!TIMELINE_HISTORY_CONTENT_TYPE_SET.has(ev.type)) return false;
@@ -2939,22 +2959,24 @@ export function useTimeline(
   // (module-level) or the localStorage tail holds. Async sources (IDB,
   // daemon WS) are still surfaced by the bootstrap effect.
   const [events, setEvents] = useState<TimelineEvent[]>(() => {
-    if (!cacheKey) return [];
+    if (!cacheKey) return markTimelineHistoryReset([]);
     const memCached = getCachedEvents(cacheKey);
-    if (memCached && memCached.length > 0) return memCached;
-    if (isIncognito) return [];
+    if (memCached && memCached.length > 0) {
+      return getTimelineHistoryMeta(memCached) ? memCached : markTimelineHistoryReset(memCached);
+    }
+    if (isIncognito) return markTimelineHistoryReset([]);
     // Fall back to the bare sessionId snapshot for rows written before
     // `selectedServerId` resolved on this page session — without this the
     // first paint after a refresh shows blank even when the snapshot is
     // present under the old key. PR-4 in .imc/discussions/e9dbc48c-dda.md.
     const rawSessionIdForFallback = sessionId && sessionId !== cacheKey ? sessionId : undefined;
     const persisted = loadPersistedTimelineSnapshotWithFallback(cacheKey, rawSessionIdForFallback);
-    if (persisted.length === 0) return [];
+    if (persisted.length === 0) return markTimelineHistoryReset([]);
     // Keep the localStorage snapshot exactly as written. During a manual page
     // refresh this may include the latest streaming assistant.text; that partial
     // local text is preferable to a blank/lost message and is replaced by the
     // final non-streaming event as soon as history/live sync catches up.
-    return persisted;
+    return markTimelineHistoryReset(persisted);
   });
   const eventsRef = useRef(events);
   eventsRef.current = events;
@@ -4760,7 +4782,11 @@ export function useTimeline(
     };
     setEvents((prev) => {
       const base = getSharedTimelineBase(cacheKeyRef.current, prev, MAX_MEMORY_EVENTS);
-      const result = [...base, event];
+      const canFastAppend = base.length === 0
+        || (isTimelineHistoryCanonicalOrdered(base) && isCanonicalTimelinePairOrder(base[base.length - 1]!, event));
+      const result = canFastAppend
+        ? markTimelineTailUpdate(base, [...base, event], base.length)
+        : markTimelineHistoryReset(mergeTimelineEventsForWindow(base, [event], retainedTimelineMergeLimit(base)), true);
       if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, result);
       return result;
     });
@@ -4850,12 +4876,78 @@ export function useTimeline(
   // event more than ten slots back. Use the canonical full merge for both
   // replacement and insertion so eventId reconciliation and ts ordering cannot
   // diverge between realtime and history paths.
+  function tryFastUpdateTimelineTail(
+    base: TimelineEvent[],
+    incoming: readonly TimelineEvent[],
+    maxEvents: number,
+  ): TimelineEvent[] | null {
+    if (
+      incoming.length === 0
+      || base.length === 0
+      || base.length > maxEvents
+      || !isTimelineHistoryCanonicalOrdered(base)
+    ) {
+      return null;
+    }
+    const windowStart = Math.max(0, base.length - 8);
+    let next: TimelineEvent[] | null = null;
+    let minChangedIndex = base.length;
+    for (const event of incoming) {
+      if (
+        event.type === 'user.message'
+        || isLocalOptimisticUserMessage(event)
+        || isUserDeletedTimelineEvent(event)
+        || getTimelineSendId(event.payload) !== undefined
+      ) {
+        return null;
+      }
+      const target = next ?? base;
+      let matchIdx = -1;
+      for (let i = target.length - 1; i >= windowStart; i -= 1) {
+        if (target[i].eventId === event.eventId) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx < 0) return null;
+      const existing = target[matchIdx];
+      if (
+        existing.type !== event.type
+        || isUserDeletedTimelineEvent(existing)
+        || getTimelineSendId(existing.payload) !== undefined
+      ) {
+        return null;
+      }
+      const preferred = preferTimelineEvent(existing, event);
+      if (preferred === existing) continue;
+      if (
+        (matchIdx > 0 && !isCanonicalTimelinePairOrder(target[matchIdx - 1]!, preferred))
+        || (matchIdx + 1 < target.length && !isCanonicalTimelinePairOrder(preferred, target[matchIdx + 1]!))
+      ) {
+        return null;
+      }
+      if (!next) next = [...base];
+      next[matchIdx] = preferred;
+      if (matchIdx < minChangedIndex) minChangedIndex = matchIdx;
+    }
+    if (!next) return base;
+    return markTimelineTailUpdate(base, next, minChangedIndex);
+  }
+
   const appendEvent = useCallback((event: TimelineEvent) => {
     setEvents((prev) => {
+      const limit = retainedTimelineMergeLimit(prev);
       const sharedBase = getSharedTimelineBase(cacheKeyRef.current, prev, MAX_MEMORY_EVENTS);
+      const fastTail = tryFastUpdateTimelineTail(sharedBase, [event], limit);
+      if (fastTail) {
+        if (fastTail === sharedBase) return sharedBase;
+        if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, fastTail);
+        return fastTail;
+      }
       const base = removeReconciledLocalUserMessages(sharedBase, [event]);
       const result = mergeTimelineEventsForWindow(base, [event], retainedTimelineMergeLimit(base));
       if (result === base) return base;
+      markTimelineHistoryReset(result, true);
       if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, result);
       return result;
     });
@@ -4884,9 +4976,22 @@ export function useTimeline(
         ? retainedTimelineMergeLimit(prev, getCachedEvents(cacheKeyRef.current ?? '') ?? [])
         : maxEvents;
       const sharedBase = getSharedTimelineBase(cacheKeyRef.current, prev, effectiveMax);
+      const fastTail = tryFastUpdateTimelineTail(sharedBase, incoming, effectiveMax);
+      if (fastTail) {
+        if (fastTail === sharedBase) return sharedBase;
+        if (cacheKeyRef.current) {
+          if (options?.updateCache === false) {
+            setCachedEventsLocal(cacheKeyRef.current, fastTail);
+          } else {
+            setCachedEvents(cacheKeyRef.current, fastTail);
+          }
+        }
+        return fastTail;
+      }
       const base = removeReconciledLocalUserMessages(sharedBase, incoming);
       const result = mergeTimelineEventsForWindow(base, incoming, effectiveMax);
       if (result === base) return base;
+      markTimelineHistoryReset(result, true);
       if (cacheKeyRef.current) {
         if (options?.updateCache === false) {
           setCachedEventsLocal(cacheKeyRef.current, result);

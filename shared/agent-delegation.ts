@@ -7,6 +7,7 @@ import { AGY_SDK_PROVIDER_ID } from './agy-agent.js';
 import { HERMES_AGENT_PROVIDER_ID } from './hermes-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from './agent-types.js';
 import { isValidImcodesSessionName } from './session-scope.js';
+import { isSlashControlCommandText } from './session-control-commands.js';
 import {
   PEER_AUDIT_ID_MAX_BYTES,
   PEER_AUDIT_DELEGATED_REPLY_STATUS,
@@ -375,6 +376,7 @@ export type AgentDelegationReplyMessageKind =
 
 export const AGENT_DELEGATION_NOTIFICATION_RESULTS = {
   DELIVERED: 'delivered',
+  QUEUED: 'queued',
   STALE: 'stale',
   UNSUPPORTED: 'unsupported',
 } as const;
@@ -474,7 +476,7 @@ const MARKED_REPLY_BLOCK_RE = new RegExp(
   'gim',
 );
 const DELEGATION_CONTROL_LINE_RE = /^.*\b(?:delegateTarget|delegationId|delegationContext|contextTail)\b\s*[:=].*$/gim;
-const UNSUPPORTED_CONTROL_TEXT_RE = /^\s*\/(?:stop\b|model\s+\S+|(?:thinking|effort)\s+\S+|clear\b|compact\b|resume\b|restart\b)/i;
+const UNSUPPORTED_CONTROL_TEXT_RE = /^\s*\/(?:stop(?:\s|$)|(?:model|thinking|effort|fast)\s+\S+|clear(?:\s|$)|compact(?:\s|$)|handoff(?:\s|$)|resume(?:\s|$)|restart(?:\s|$))/i;
 
 export function isCanonicalAgentDelegationSessionName(sessionName: string): boolean {
   return isValidImcodesSessionName(sessionName)
@@ -531,7 +533,7 @@ export function hasLegacyP2pControlToken(text: string): boolean {
 }
 
 export function isDelegationUnsupportedControlText(text: string): boolean {
-  return UNSUPPORTED_CONTROL_TEXT_RE.test(text);
+  return isSlashControlCommandText(text) && UNSUPPORTED_CONTROL_TEXT_RE.test(text);
 }
 
 /** The markers a RECEIVING agent trusts as "the daemon wrote this line" (sender identity, reply authority, completion notice). */

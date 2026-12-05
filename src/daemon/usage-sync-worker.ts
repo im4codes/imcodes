@@ -1,6 +1,6 @@
+import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import {
   USAGE_ANALYTICS_SCHEMA_VERSION,
-  USAGE_INGEST_PATH_HEADER,
   USAGE_INGEST_ROUTE_SUFFIX,
   type UsageFactResult,
   type UsageIngestEnvelope,
@@ -67,11 +67,7 @@ export function createUsageSyncWorker(options: UsageSyncWorkerOptions): UsageSyn
       };
       const response = await fetchImpl(buildIngestUrl(credentials.workerUrl, credentials.serverId), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${credentials.token}`,
-          [USAGE_INGEST_PATH_HEADER]: credentials.serverId,
-        },
+        headers: daemonServerAuthHeaders(credentials, { 'Content-Type': 'application/json' }),
         body: JSON.stringify(envelope),
       });
       if (!response.ok) {

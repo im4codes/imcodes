@@ -13,9 +13,17 @@ export async function desktopShellFixture(dirs: string[], options: {
   apt?: boolean;
   pkgMgr?: 'apt' | 'dnf' | 'yum';
   aptFailTimes?: number;
+  arch?: 'amd64' | 'arm64';
   firefox?: boolean;
   firefoxEsr?: boolean;
+  chrome?: boolean;
+  chromium?: boolean;
+  snapFirefox?: boolean;
+  snapChromium?: boolean;
+  snapChromiumPkg?: boolean;
+  debianChromiumPkg?: boolean;
   curlOk?: boolean;
+  chromeDownloadOk?: boolean;
   mozillaRepoDown?: boolean;
   failPackages?: readonly string[];
   pipewirePulse?: boolean;
@@ -24,6 +32,7 @@ export async function desktopShellFixture(dirs: string[], options: {
   fail?: string;
   readyAt?: number;
   euid?: number;
+  xdgDataHome?: string;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'imcodes-desktop-shell-'));
   dirs.push(root);
@@ -38,6 +47,29 @@ export async function desktopShellFixture(dirs: string[], options: {
   if (options.mozillaRepoDown) {
     await writeFile(join(root, 'mozilla-down'), '1');
   }
+  if (options.chrome) {
+    const p = join(root, 'bin/google-chrome');
+    await writeFile(p, '#!/bin/sh\necho "launched google-chrome $*" >> "$FIXTURE_ROOT/launched-browsers"\nexit 0\n');
+    await chmod(p, 0o755);
+  }
+  if (options.chromium) {
+    const p = join(root, 'bin/chromium');
+    await writeFile(p, '#!/bin/sh\necho "launched chromium $*" >> "$FIXTURE_ROOT/launched-browsers"\nexit 0\n');
+    await chmod(p, 0o755);
+  }
+  if (options.snapFirefox) {
+    const p = join(root, 'bin/firefox');
+    await writeFile(p, '#!/bin/sh\nexec /snap/bin/firefox "$@"\n');
+    await chmod(p, 0o755);
+  }
+  if (options.snapChromium) {
+    const p = join(root, 'bin/chromium');
+    await writeFile(p, '#!/bin/sh\nexec /snap/bin/chromium "$@"\n');
+    await chmod(p, 0o755);
+  }
+  const arch = options.arch ?? 'amd64';
+  const unameArch = arch === 'arm64' ? 'aarch64' : 'x86_64';
+  const chromeDownloadOk = options.chromeDownloadOk ?? options.curlOk ?? false;
   const initialUsers = (options.existingUsers ?? ['ai', 'ubuntu', 'debian']).join(' ');
   const pkgMgr = options.apt === false ? null : (options.pkgMgr ?? 'apt');
   const failPkgs = new Set(options.failPackages ?? []);
@@ -75,11 +107,58 @@ getent() { printf '%s:x:1001:1001::%s:/bin/bash\\n' "\${2:-ai}" "$HOME"; }
 cut() { local line; IFS= read -r line; printf '%s\\n' "$HOME"; }
 dpkg() {
   record "dpkg $*"
+  if [[ "$1" == "--print-architecture" ]]; then
+    printf '%s\\n' "${arch}"
+    return 0
+  fi
   if [[ "$1" == "-s" && "$2" == "pipewire-pulse" ]]; then
     return ${options.pipewirePulse ? 0 : 1}
   fi
   return 0
 }
+dpkg-query() {
+  record "dpkg-query $*"
+  local pkg="\${@: -1}"
+  if [[ "$pkg" == "firefox" && "${options.snapFirefox ? '1' : '0'}" -eq 1 ]]; then
+    printf '1:1snap1-0ubuntu5\\n'
+    return 0
+  fi
+  if [[ "$pkg" == "chromium" && "${options.snapChromium ? '1' : '0'}" -eq 1 ]]; then
+    printf '1:85.0.4183.83-0ubuntu2~snap1\\n'
+    return 0
+  fi
+  return 1
+}
+apt-cache() {
+  record "apt-cache $*"
+  if [[ "$1" == "show" ]]; then
+    local pkg="$2"
+    if [[ ( "$pkg" == "chromium" || "$pkg" == "chromium-browser" ) && "${options.snapChromiumPkg ? '1' : '0'}" -eq 1 ]]; then
+      printf 'Package: %s\\nVersion: 1:85.0.4183.83-0ubuntu2\\nDepends: snapd\\nDescription: transitional package - chromium -> chromium snap\\n' "$pkg"
+      return 0
+    fi
+    if [[ "$pkg" == "chromium" && "${options.debianChromiumPkg ? '1' : '0'}" -eq 1 ]]; then
+      printf 'Package: chromium\\nVersion: 130.0.6723.91-1~deb12u1\\nDescription: web browser\\n'
+      return 0
+    fi
+  fi
+  return 100
+}
+uname() {
+  if [[ "$1" == "-m" ]]; then
+    printf '%s\\n' "${unameArch}"
+    return 0
+  fi
+  printf 'Linux\\n'
+}
+readlink() {
+  if [[ "$1" == "-f" ]]; then
+    printf '%s\\n' "$2"
+    return 0
+  fi
+  return 1
+}
+snap() { record "snap $*"; return 99; }
 rpm() { record "rpm $*"; return 0; }
 _apt_resolve_sources() {
   local src_list="$FIXTURE_ROOT/etc/apt/sources.list"
@@ -165,17 +244,30 @@ _pkg_install_hook() {
   local arg
   for arg in "$@"; do
     [[ "$arg" == -* || "$arg" == "install" || "$arg" == "DPkg::Lock::Timeout="* || "$arg" == Dir::* || "$arg" == APT::* ]] && continue
-    if [[ "$fail_list" == *" $arg "* ]]; then
+    local base="\${arg##*/}"
+    if [[ "$fail_list" == *" $arg "* || "$fail_list" == *" $base "* ]]; then
+      return 100
+    fi
+    if [[ ( "$base" == google-chrome-stable*.deb || "$base" == google-chrome-stable*.rpm ) && "$fail_list" == *" google-chrome-stable "* ]]; then
       return 100
     fi
   done
   for arg in "$@"; do
+    local base="\${arg##*/}"
     if [[ "$arg" == "firefox" ]]; then
       printf '#!/bin/sh\\nexit 0\\n' > "$FIXTURE_ROOT/bin/firefox"
       /bin/chmod +x "$FIXTURE_ROOT/bin/firefox"
     elif [[ "$arg" == "firefox-esr" ]]; then
       printf '#!/bin/sh\\necho "launched firefox-esr $*" >> "$FIXTURE_ROOT/launched-browsers"\\nexit 0\\n' > "$FIXTURE_ROOT/bin/firefox-esr"
       /bin/chmod +x "$FIXTURE_ROOT/bin/firefox-esr"
+    elif [[ "$base" == google-chrome-stable*.deb || "$base" == google-chrome-stable*.rpm ]]; then
+      printf '#!/bin/sh\\necho "launched google-chrome $*" >> "$FIXTURE_ROOT/launched-browsers"\\nexit 0\\n' > "$FIXTURE_ROOT/bin/google-chrome"
+      /bin/chmod +x "$FIXTURE_ROOT/bin/google-chrome"
+      printf '#!/bin/sh\\necho "launched google-chrome-stable $*" >> "$FIXTURE_ROOT/launched-browsers"\\nexit 0\\n' > "$FIXTURE_ROOT/bin/google-chrome-stable"
+      /bin/chmod +x "$FIXTURE_ROOT/bin/google-chrome-stable"
+    elif [[ "$arg" == "chromium" || "$arg" == "chromium-browser" ]]; then
+      printf '#!/bin/sh\\necho "launched %s $*" >> "$FIXTURE_ROOT/launched-browsers"\\nexit 0\\n' "$arg" > "$FIXTURE_ROOT/bin/$arg"
+      /bin/chmod +x "$FIXTURE_ROOT/bin/$arg"
     fi
   done
   return 0
@@ -340,17 +432,31 @@ runuser() {
 }
 curl() {
   record "curl $*"
-  if [[ "${options.curlOk ? '1' : '0'}" -eq 1 && ! -f "$FIXTURE_ROOT/mozilla-down" ]]; then
-    local next_out=0 arg
-    for arg in "$@"; do
-      if [[ "$next_out" -eq 1 ]]; then
-        if [[ "$arg" == "$FIXTURE_ROOT/"* ]]; then
-          printf 'dummy-gpg-key\\n' > "$arg"
-        fi
-        break
+  local is_chrome_url=0 arg next_out=0 out_path=""
+  for arg in "$@"; do
+    if [[ "$arg" == *"dl.google.com"* ]]; then
+      is_chrome_url=1
+    fi
+    if [[ "$next_out" -eq 1 ]]; then
+      out_path="$arg"
+      next_out=0
+      continue
+    fi
+    [[ "$arg" == "-o" ]] && next_out=1
+  done
+  if [[ "$is_chrome_url" -eq 1 ]]; then
+    if [[ "${chromeDownloadOk ? '1' : '0'}" -eq 1 && ! -f "$FIXTURE_ROOT/chrome-down" ]]; then
+      if [[ -n "$out_path" && "$out_path" == "$FIXTURE_ROOT/"* ]]; then
+        printf 'dummy-chrome-pkg\\n' > "$out_path"
       fi
-      [[ "$arg" == "-o" ]] && next_out=1
-    done
+      return 0
+    fi
+    return 9
+  fi
+  if [[ "${options.curlOk ? '1' : '0'}" -eq 1 && ! -f "$FIXTURE_ROOT/mozilla-down" ]]; then
+    if [[ -n "$out_path" && "$out_path" == "$FIXTURE_ROOT/"* ]]; then
+      printf 'dummy-gpg-key\\n' > "$out_path"
+    fi
     return 0
   fi
   return 9
@@ -385,7 +491,9 @@ xdpyinfo() {
         env: {
           PATH: join(root, 'bin'), HOME: join(root, 'home'),
           TMPDIR: join(root, 'tmp'),
-          XDG_DATA_HOME: join(root, 'home/.local/share'),
+          XDG_DATA_HOME: options.xdgDataHome
+            ? (options.xdgDataHome.startsWith('/') ? options.xdgDataHome : `${root}/${options.xdgDataHome}`)
+            : join(root, 'home/.local/share'),
           XDG_DATA_DIRS: `${join(root, 'usr/local/share')}:${join(root, 'usr/share')}`,
           IMCODES_HOME: join(root, 'home/.imcodes'), CODEX_HOME: join(root, 'home/.codex'),
           BASH_ENV: shims, FIXTURE_ROOT: root, SUDO_USER: 'ai',

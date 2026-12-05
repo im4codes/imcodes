@@ -6,6 +6,7 @@ import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/pr
 import { REPO_MSG } from '@shared/repo-types.js';
 import {
   REPO_CALLBACK_PREF_KEYS,
+  createDefaultRepoCallbackConfig,
   normalizeRepoCallbackRepoConfig,
   repoCallbackServerPrefKey,
   resolveRepoCallbackPromptTemplate,
@@ -16,8 +17,15 @@ import type { CallbackTaskRecord } from '@shared/callback-types.js';
 import type { WsClient, ServerMessage } from '../src/ws-client.js';
 import { RepoPage } from '../src/pages/RepoPage.js';
 import { REPO_CALLBACK_PAGE_SIZE } from '../src/components/RepoCallbackModal.js';
-import { buildRepoCallbackTargetOptions, saveRepoCallbackRepoConfig } from '../src/repo-callback-prefs.js';
-import { getUserPref } from '../src/api.js';
+import {
+  buildRepoCallbackTargetOptions,
+  findRepoCallbackConfigKey,
+  normalizeRepoCallbackProjectDir,
+  resolveFloatingRepoPanelScope,
+  saveRepoCallbackGlobalTemplates,
+  saveRepoCallbackRepoConfig,
+} from '../src/repo-callback-prefs.js';
+import { getUserPref, saveUserPref } from '../src/api.js';
 
 const nativeMockState = vi.hoisted(() => ({
   isNative: false,
@@ -197,7 +205,7 @@ describe('RepoCallbackModal & RepoPage callback integration', () => {
         { sessionName: 'deck_sub_clone', type: 'codex-sdk', label: 'Clone', cwd: '/work/repo-a', state: 'idle', closedAt: null, executionCloneKind: 'exec', parentRunId: 'run1' },
       ],
     );
-    expect(targets.map((t) => t.sessionName)).toEqual(['deck_sub_triage']);
+    expect(targets.map((t) => t.sessionName)).toEqual(['deck_proj_brain', 'deck_sub_triage']);
 
     const { unmount } = render(
       <RepoPage
@@ -1059,5 +1067,492 @@ describe('RepoCallbackModal & RepoPage callback integration', () => {
     });
     expect(screen.getByText('Callback Item #1')).toBeTruthy();
     expect(screen.queryByText('Callback Item #11')).toBeNull();
+  });
+
+  it('includes active Brains first, normalizes trailing slashes, defaults unsaved repos to current sessionId, preserves legacy "brain" configs, and keeps edited/offline targets', async () => {
+    // 1. Multiple active Brains in same directory + trailing slash tolerance + stopped filtering + root path check
+    const multiTargets = buildRepoCallbackTargetOptions(
+      '/work/repo-multi/',
+      [
+        { name: 'deck_cd_w1', role: 'w1', label: 'Worker 1', state: 'idle', projectDir: '/work/repo-multi' },
+        { name: 'deck_cd_brain', role: 'brain', project: 'cd', state: 'idle', projectDir: '/work/repo-multi' },
+        { name: 'deck_cd1_brain', role: 'brain', label: 'Alt Brain', project: 'cd1', state: 'running', projectDir: '/work/repo-multi//' },
+        { name: 'deck_stopped_brain', role: 'brain', project: 'dead', state: 'stopped', projectDir: '/work/repo-multi' },
+        { name: 'deck_other_brain', role: 'brain', project: 'other', state: 'idle', projectDir: '/work/other' },
+      ],
+      [
+        { sessionName: 'deck_sub_worker', type: 'codex-sdk', label: 'CI Sub', cwd: '/work/repo-multi', state: 'idle', closedAt: null, parentSession: 'deck_cd_brain' },
+      ],
+    );
+    expect(multiTargets).toEqual([
+      { sessionName: 'deck_cd_brain', label: 'cd (deck_cd_brain)', state: 'idle' },
+      { sessionName: 'deck_cd1_brain', label: 'Alt Brain (deck_cd1_brain)', state: 'running' },
+      { sessionName: 'deck_cd_w1', label: 'Worker 1 (deck_cd_w1)', state: 'idle' },
+      { sessionName: 'deck_sub_worker', label: 'CI Sub (codex-sdk)', state: 'idle' },
+    ]);
+    expect(buildRepoCallbackTargetOptions('/', [{ name: 'root_brain', role: 'brain', state: 'idle', projectDir: '/' }]).map((t) => t.sessionName)).toEqual(['root_brain']);
+
+    // 2. Unsaved repo opened from sessionId="deck_cd_brain": defaults to exact sessionId and persists it
+    const ws = createMockWs();
+    const { rerender, unmount } = render(
+      <RepoPage
+        ws={ws}
+        sessionId="deck_cd_brain"
+        serverId="srv-multi"
+        projectDir="/work/repo-multi"
+        callbackTargets={multiTargets}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    let targetSelect = screen.getByLabelText('Callback target session') as HTMLSelectElement;
+    expect(targetSelect.value).toBe('deck_cd_brain');
+
+    // Saving immediately without touching dropdown persists the exact current sessionId
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      const serverPrefs = prefStore.get(repoCallbackServerPrefKey('srv-multi')) as {
+        repos: Record<string, { target: string }>;
+      };
+      expect(serverPrefs.repos['/work/repo-multi']?.target).toBe('deck_cd_brain');
+    });
+
+    // Manual edit + subsequent callbackTargets refresh MUST preserve user's edited draft.target
+    changeSelect(targetSelect, 'deck_cd1_brain');
+    await new Promise((r) => setTimeout(r, 0));
+    rerender(
+      <RepoPage
+        ws={ws}
+        sessionId="deck_cd_brain"
+        serverId="srv-multi"
+        projectDir="/work/repo-multi"
+        callbackTargets={[...multiTargets, { sessionName: 'deck_cd2_brain', label: 'cd2 (deck_cd2_brain)', state: 'idle' }]}
+      />,
+    );
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('deck_cd1_brain');
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      const serverPrefs = prefStore.get(repoCallbackServerPrefKey('srv-multi')) as {
+        repos: Record<string, { target: string }>;
+      };
+      expect(serverPrefs.repos['/work/repo-multi']?.target).toBe('deck_cd1_brain');
+    });
+    unmount();
+    cleanup();
+
+    // 3. Existing legacy config target="brain": preserves "brain" on load even when sessionId is passed, then allows switching to exact Brain ID
+    await saveRepoCallbackRepoConfig('srv-legacy', {
+      ...createDefaultRepoCallbackConfig('/work/repo-legacy'),
+      target: 'brain',
+      enabled: true,
+    });
+    const wsLegacy = createMockWs();
+    render(
+      <RepoPage
+        ws={wsLegacy}
+        sessionId="deck_cd_brain"
+        serverId="srv-legacy"
+        projectDir="/work/repo-legacy"
+        callbackTargets={multiTargets}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    targetSelect = screen.getByLabelText('Callback target session') as HTMLSelectElement;
+    expect(targetSelect.value).toBe('brain');
+
+    changeSelect(targetSelect, 'deck_cd1_brain');
+    await new Promise((r) => setTimeout(r, 0));
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      const serverPrefs = prefStore.get(repoCallbackServerPrefKey('srv-legacy')) as {
+        repos: Record<string, { target: string }>;
+      };
+      expect(serverPrefs.repos['/work/repo-legacy']?.target).toBe('deck_cd1_brain');
+    });
+    cleanup();
+
+    // 4. Saved target pointing to an offline session stays visible in <select> without resetting
+    await saveRepoCallbackRepoConfig('srv-offline', {
+      ...createDefaultRepoCallbackConfig('/work/repo-offline'),
+      target: 'deck_offline_brain',
+    });
+    const wsOffline = createMockWs();
+    render(
+      <RepoPage
+        ws={wsOffline}
+        sessionId="deck_cd_brain"
+        serverId="srv-offline"
+        projectDir="/work/repo-offline"
+        callbackTargets={[]}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('deck_offline_brain');
+    cleanup();
+
+    // 5. Missing/unmatched sessionId falls back to "brain"; late target hydration updates unsaved modal
+    const wsFallback = createMockWs();
+    const { rerender: rerenderFallback } = render(
+      <RepoPage
+        ws={wsFallback}
+        sessionId="deck_not_in_repo"
+        serverId="srv-fallback"
+        projectDir="/work/repo-fallback"
+        callbackTargets={multiTargets}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('brain');
+
+    rerenderFallback(
+      <RepoPage
+        ws={wsFallback}
+        sessionId="deck_cd_brain"
+        serverId="srv-fallback"
+        projectDir="/work/repo-fallback"
+        callbackTargets={multiTargets}
+      />,
+    );
+    await waitFor(() => {
+      expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('deck_cd_brain');
+    });
+  });
+
+  it('tracks active conversation A->B on floating RepoPage and open unsaved modal, keeps sub-session window anchored, unifies trailing-slash/root keys, protects deferred/unsaved edits, and marks delete-template saves as configured', async () => {
+    // 1. Floating RepoPage scope: main window follows activeSession A->B; sub-session window stays anchored; tabShare keeps root path
+    expect(resolveFloatingRepoPanelScope({
+      repoPanelTarget: { sessionId: 'deck_cd_brain', projectDir: '/work/repo-a', parentSubId: null },
+      activeSession: 'deck_cd1_brain',
+      activeSessionProjectDir: '/work/repo-b',
+      isTabShare: false,
+      sessionRootPath: '/__session_root__',
+    })).toEqual({
+      sessionId: 'deck_cd1_brain',
+      projectDir: '/work/repo-b',
+      parentSubId: null,
+    });
+
+    expect(resolveFloatingRepoPanelScope({
+      repoPanelTarget: { sessionId: 'deck_sub_1', projectDir: '/work/sub-wt', parentSubId: 'sub_1' },
+      activeSession: 'deck_cd1_brain',
+      activeSessionProjectDir: '/work/repo-b',
+      isTabShare: false,
+      sessionRootPath: '/__session_root__',
+    })).toEqual({
+      sessionId: 'deck_sub_1',
+      projectDir: '/work/sub-wt',
+      parentSubId: 'sub_1',
+    });
+
+    expect(resolveFloatingRepoPanelScope({
+      repoPanelTarget: { sessionId: 'deck_cd_brain', projectDir: '/__session_root__', parentSubId: null },
+      activeSession: 'deck_cd1_brain',
+      activeSessionProjectDir: '/work/repo-b',
+      isTabShare: true,
+      sessionRootPath: '/__session_root__',
+    })).toEqual({
+      sessionId: 'deck_cd1_brain',
+      projectDir: '/__session_root__',
+      parentSubId: null,
+    });
+
+    // 2. Same-directory multi-Brain open unsaved modal switches A -> B cleanly and saves B
+    const targetsAB = buildRepoCallbackTargetOptions('/work/repo-ab', [
+      { name: 'deck_cd_brain', role: 'brain', project: 'cd', state: 'idle', projectDir: '/work/repo-ab' },
+      { name: 'deck_cd1_brain', role: 'brain', project: 'cd1', state: 'idle', projectDir: '/work/repo-ab' },
+    ]);
+    const wsSwitch = createMockWs();
+    const { rerender: rerenderSwitch } = render(
+      <RepoPage
+        ws={wsSwitch}
+        sessionId="deck_cd_brain"
+        serverId="srv-ab"
+        projectDir="/work/repo-ab"
+        callbackTargets={targetsAB}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('deck_cd_brain');
+
+    rerenderSwitch(
+      <RepoPage
+        ws={wsSwitch}
+        sessionId="deck_cd1_brain"
+        serverId="srv-ab"
+        projectDir="/work/repo-ab"
+        callbackTargets={targetsAB}
+      />,
+    );
+    await waitFor(() => {
+      expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('deck_cd1_brain');
+    });
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      const serverPrefs = prefStore.get(repoCallbackServerPrefKey('srv-ab')) as {
+        repos: Record<string, { target: string }>;
+      };
+      expect(serverPrefs.repos['/work/repo-ab']?.target).toBe('deck_cd1_brain');
+    });
+    cleanup();
+
+    // 3. Trailing-slash normalization on load/save & '//' -> '/' root normalization prevents duplicate config keys
+    expect(normalizeRepoCallbackProjectDir('/')).toBe('/');
+    expect(normalizeRepoCallbackProjectDir('//')).toBe('/');
+    expect(normalizeRepoCallbackProjectDir('///')).toBe('/');
+    expect(normalizeRepoCallbackProjectDir('C:\\\\')).toBe('C:/');
+    expect(findRepoCallbackConfigKey({ '/': createDefaultRepoCallbackConfig('/') }, '//')).toBe('/');
+    expect(
+      buildRepoCallbackTargetOptions('//', [{ name: 'root_b', role: 'brain', state: 'idle', projectDir: '/' }]).map((t) => t.sessionName),
+    ).toEqual(['root_b']);
+
+    await saveRepoCallbackRepoConfig('srv-slash', {
+      ...createDefaultRepoCallbackConfig('/work/repo-slash/'),
+      target: 'brain',
+      enabled: true,
+    });
+    const wsSlash = createMockWs();
+    const slashTargets = buildRepoCallbackTargetOptions('/work/repo-slash', [
+      { name: 'deck_cd_brain', role: 'brain', project: 'cd', state: 'idle', projectDir: '/work/repo-slash/' },
+      { name: 'deck_cd1_brain', role: 'brain', project: 'cd1', state: 'idle', projectDir: '/work/repo-slash' },
+    ]);
+    render(
+      <RepoPage
+        ws={wsSlash}
+        sessionId="deck_cd_brain"
+        serverId="srv-slash"
+        projectDir="/work/repo-slash"
+        callbackTargets={slashTargets}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    const slashSelect = screen.getByLabelText('Callback target session') as HTMLSelectElement;
+    expect(slashSelect.value).toBe('brain');
+
+    changeSelect(slashSelect, 'deck_cd1_brain');
+    await new Promise((r) => setTimeout(r, 0));
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      const serverPrefs = prefStore.get(repoCallbackServerPrefKey('srv-slash')) as {
+        repos: Record<string, { projectDir: string; target: string }>;
+      };
+      expect(Object.keys(serverPrefs.repos)).toEqual(['/work/repo-slash/']);
+      expect(serverPrefs.repos['/work/repo-slash/']?.target).toBe('deck_cd1_brain');
+      expect(serverPrefs.repos['/work/repo-slash/']?.projectDir).toBe('/work/repo-slash/');
+    });
+    cleanup();
+
+    // 4. Deferred prefs loading disables controls AND preserves programmatic manual edits made in-flight
+    let resolveServerPref!: (v: unknown) => void;
+    vi.mocked(getUserPref).mockImplementation(async (key: string) => {
+      if (key === repoCallbackServerPrefKey('srv-deferred')) {
+        return await new Promise((resolve) => {
+          resolveServerPref = resolve;
+        });
+      }
+      return prefStore.get(key) ?? null;
+    });
+    const wsDeferred = createMockWs();
+    render(
+      <RepoPage
+        ws={wsDeferred}
+        sessionId="deck_cd_brain"
+        serverId="srv-deferred"
+        projectDir="/work/repo-deferred"
+        callbackTargets={targetsAB}
+      />,
+    );
+    fireEvent.click(screen.getByText('Monitor & Callback'));
+    const deferredSelect = screen.getByLabelText('Callback target session') as HTMLSelectElement;
+    expect(deferredSelect.disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Save Repo' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Save Global' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Save settings' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Even if a change event fires while deferred load is pending, resolution preserves the user's choice
+    changeSelect(deferredSelect, 'deck_cd1_brain');
+    resolveServerPref({ version: 1, repos: {} });
+    await waitFor(() => {
+      expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).disabled).toBe(false);
+    });
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('deck_cd1_brain');
+    vi.mocked(getUserPref).mockImplementation(async (key: string) => prefStore.get(key) ?? null);
+    cleanup();
+
+    // 5. Unsaved manual edit BEFORE target hydration protects selection without requiring Save first
+    const wsUnsavedEdit = createMockWs();
+    const { rerender: rerenderUnsavedEdit } = render(
+      <RepoPage
+        ws={wsUnsavedEdit}
+        sessionId="deck_cd_brain"
+        serverId="srv-unsaved-edit"
+        projectDir="/work/repo-unsaved-edit"
+        callbackTargets={targetsAB}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    const unsavedEditSelect = screen.getByLabelText('Callback target session') as HTMLSelectElement;
+    expect(unsavedEditSelect.value).toBe('deck_cd_brain');
+    changeSelect(unsavedEditSelect, 'brain');
+    await new Promise((r) => setTimeout(r, 0));
+    rerenderUnsavedEdit(
+      <RepoPage
+        ws={wsUnsavedEdit}
+        sessionId="deck_cd1_brain"
+        serverId="srv-unsaved-edit"
+        projectDir="/work/repo-unsaved-edit"
+        callbackTargets={[...targetsAB, { sessionName: 'deck_cd2_brain', label: 'cd2 (deck_cd2_brain)', state: 'idle' }]}
+      />,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('brain');
+    cleanup();
+
+    // 6. Template deletion on an UNSAVED repo (pre-populated global template, NEVER calling Save Repo first)
+    //    persists repo config and sets hasSavedConfig=true so late target updates do not override 'brain'
+    await saveRepoCallbackGlobalTemplates([
+      {
+        id: 'tpl_global_del_1',
+        name: 'Global CI Template',
+        scope: 'global',
+        eventType: 'ci_failed',
+        prompt: 'Global prompt {{title}}',
+        updatedAt: 1000,
+      },
+    ]);
+    const wsTplDel = createMockWs();
+    const { rerender: rerenderTplDel } = render(
+      <RepoPage
+        ws={wsTplDel}
+        sessionId="deck_cd_brain"
+        serverId="srv-tpl-del"
+        projectDir="/work/repo-tpl-del"
+        callbackTargets={[]}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    const ciTplSelect = screen.getByLabelText('New CI failure (Actions / Pipelines) Prompt template') as HTMLSelectElement;
+    changeSelect(ciTplSelect, 'global:tpl_global_del_1');
+    await waitFor(() => {
+      expect(screen.getByText('repo.callback_tpl_delete')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText('repo.callback_tpl_delete'));
+    await waitFor(() => {
+      expect(screen.queryByText('repo.callback_tpl_delete')).toBeNull();
+    });
+    rerenderTplDel(
+      <RepoPage
+        ws={wsTplDel}
+        sessionId="deck_cd_brain"
+        serverId="srv-tpl-del"
+        projectDir="/work/repo-tpl-del"
+        callbackTargets={targetsAB}
+      />,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('brain');
+    const tplDelPrefs = prefStore.get(repoCallbackServerPrefKey('srv-tpl-del')) as {
+      repos: Record<string, { target: string }>;
+    };
+    expect(tplDelPrefs.repos['/work/repo-tpl-del']?.target).toBe('brain');
+    cleanup();
+
+    // 7. Windows drive roots C:\ and C:/ unify on compare (while keeping C: drive-relative distinct) and reuse saved C:\ key
+    expect(normalizeRepoCallbackProjectDir('C:\\')).toBe('C:/');
+    expect(normalizeRepoCallbackProjectDir('C:/')).toBe('C:/');
+    expect(normalizeRepoCallbackProjectDir('C:\\\\')).toBe('C:/');
+    expect(normalizeRepoCallbackProjectDir('c://')).toBe('C:/');
+    expect(normalizeRepoCallbackProjectDir('C:')).toBe('C:');
+    expect(
+      buildRepoCallbackTargetOptions('C:\\', [
+        { name: 'win_root_brain', role: 'brain', project: 'win', state: 'idle', projectDir: 'C:/' },
+        { name: 'win_rel_brain', role: 'brain', project: 'rel', state: 'idle', projectDir: 'C:' },
+      ]).map((t) => t.sessionName),
+    ).toEqual(['win_root_brain']);
+
+    await saveRepoCallbackRepoConfig('srv-win-root', {
+      ...createDefaultRepoCallbackConfig('C:\\'),
+      target: 'brain',
+      enabled: true,
+    });
+    const wsWin = createMockWs();
+    const winTargets = buildRepoCallbackTargetOptions('C:/', [
+      { name: 'win_root_brain', role: 'brain', project: 'win', state: 'idle', projectDir: 'C:\\' },
+    ]);
+    render(
+      <RepoPage
+        ws={wsWin}
+        sessionId="win_root_brain"
+        serverId="srv-win-root"
+        projectDir="C:/"
+        callbackTargets={winTargets}
+      />,
+    );
+    await openModalAndAwaitPrefs();
+    const winSelect = screen.getByLabelText('Callback target session') as HTMLSelectElement;
+    expect(winSelect.value).toBe('brain');
+    changeSelect(winSelect, 'win_root_brain');
+    await new Promise((r) => setTimeout(r, 0));
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      const serverPrefs = prefStore.get(repoCallbackServerPrefKey('srv-win-root')) as {
+        repos: Record<string, { projectDir: string; target: string }>;
+      };
+      expect(Object.keys(serverPrefs.repos)).toEqual(['C:\\']);
+      expect(serverPrefs.repos['C:\\']?.target).toBe('win_root_brain');
+      expect(serverPrefs.repos['C:\\']?.projectDir).toBe('C:\\');
+    });
+    cleanup();
+
+    // 8. Strict reads: load failure blocks all writes & preserves saved target on retry; read-before-save error sends no PUT
+    await saveRepoCallbackRepoConfig('srv-strict-err', {
+      ...createDefaultRepoCallbackConfig('/work/repo-strict-err'),
+      target: 'deck_cd1_brain',
+      enabled: true,
+    });
+    vi.mocked(saveUserPref).mockClear();
+    vi.mocked(getUserPref).mockImplementation(async (_key: string, options?: { strict?: boolean }) => {
+      expect(options?.strict).toBe(true);
+      throw new Error('HTTP 500 pref unavailable');
+    });
+
+    const wsErr = createMockWs();
+    render(
+      <RepoPage
+        ws={wsErr}
+        sessionId="deck_cd_brain"
+        serverId="srv-strict-err"
+        projectDir="/work/repo-strict-err"
+        callbackTargets={targetsAB}
+      />,
+    );
+    fireEvent.click(screen.getByText('Monitor & Callback'));
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('HTTP 500 pref unavailable');
+    });
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Save settings' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Save Repo' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Save Global' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    expect(saveUserPref).not.toHaveBeenCalled();
+
+    // Reopen after network recovers -> reloads original saved deck_cd1_brain without clobbering
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    vi.mocked(getUserPref).mockImplementation(async (key: string) => prefStore.get(key) ?? null);
+    await openModalAndAwaitPrefs();
+    expect((screen.getByLabelText('Callback target session') as HTMLSelectElement).value).toBe('deck_cd1_brain');
+
+    // Read-before-save error inside saveRepoCallbackRepoConfig MUST fail before issuing PUT
+    vi.mocked(saveUserPref).mockClear();
+    vi.mocked(getUserPref).mockImplementationOnce(async (_key: string, options?: { strict?: boolean }) => {
+      expect(options?.strict).toBe(true);
+      throw new Error('HTTP 503 pre-save read failed');
+    });
+    await expect(
+      saveRepoCallbackRepoConfig('srv-strict-err', {
+        ...createDefaultRepoCallbackConfig('/work/repo-strict-err'),
+        target: 'deck_cd_brain',
+      }),
+    ).rejects.toThrow('HTTP 503 pre-save read failed');
+    expect(saveUserPref).not.toHaveBeenCalled();
   });
 });

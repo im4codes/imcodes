@@ -226,9 +226,6 @@ vi.mock('../../src/daemon/file-transfer-handler.js', () => ({
   lookupAttachment: vi.fn(() => undefined),
 }));
 
-vi.mock('../../src/daemon/preview-relay.js', () => ({
-  handlePreviewCommand: vi.fn(),
-}));
 
 vi.mock('../../src/daemon/provider-sessions.js', () => ({
   listProviderSessions: vi.fn(() => []),
@@ -273,14 +270,15 @@ vi.mock('../../src/context/summary-sync.js', async (importOriginal) => ({
   collectRecentSummarySyncCandidates: collectRecentSummarySyncCandidatesMock,
 }));
 
-vi.mock('../../src/repo/detector.js', () => ({
+vi.mock('../../src/repo/detector.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/repo/detector.js')>()),
   detectRepo: detectRepoMock,
   parseRemoteUrl: vi.fn((url: string) => {
     if (url === 'git@github.com:imcodes/codedeck.git') {
       return { host: 'github.com', owner: 'imcodes', repo: 'codedeck' };
     }
     if (url === 'ssh://git@10.20.30.211:2224/Hermit/ai_purchase2.git') {
-      return { host: '10.20.30.211', owner: 'Hermit', repo: 'ai_purchase2' };
+      return { host: '10.20.30.211:2224', owner: 'Hermit', repo: 'ai_purchase2' };
     }
     return null;
   }),
@@ -558,7 +556,7 @@ describe('handleWebCommand memory context timeline', () => {
           requestId: 'resolve-gitlab-ssh-port',
           success: true,
           status: 'resolved',
-          canonicalRepoId: '10.20.30.211/org/sample-repo',
+          canonicalRepoId: '10.20.30.211:2224/hermit/ai_purchase2',
         }));
       });
     } finally {
@@ -1505,6 +1503,34 @@ describe('handleWebCommand memory context timeline', () => {
       type: MEMORY_WS.OBSERVATION_RESPONSE,
       requestId: 'observations-bounded',
       records: [],
+    }));
+  });
+
+  it.each([true, false])('bounds daemon-local private namespaces to the verified owner (isServerOwner=%s)', async (isServerOwner) => {
+    listContextNamespacesMock.mockReturnValue([
+      { id: 'ns-daemon-local', scope: 'user_private', userId: 'daemon-local' },
+      { id: 'ns-bob-private', scope: 'user_private', userId: 'user-bob' },
+      { id: 'ns-alice-private', scope: 'user_private', userId: 'user-alice' },
+    ]);
+    listContextObservationsMock.mockReturnValue([]);
+    handleWebCommand({
+      type: MEMORY_WS.OBSERVATION_QUERY,
+      requestId: 'observations-private-bounded',
+      scope: 'user_private',
+      [MEMORY_MANAGEMENT_CONTEXT_FIELD]: {
+        actorId: 'user-bob',
+        userId: 'user-bob',
+        role: 'user',
+        source: 'server_bridge',
+        isServerOwner,
+      },
+    }, serverLink as any);
+
+    await flushAsync();
+
+    expect(listContextObservationsMock).toHaveBeenCalledWith(expect.objectContaining({
+      namespaceIds: isServerOwner ? ['ns-daemon-local', 'ns-bob-private'] : ['ns-bob-private'],
+      scope: 'user_private',
     }));
   });
 

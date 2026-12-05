@@ -9,6 +9,105 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const IOS_APP_ROOT = join(REPO_ROOT, 'web/ios/App');
 const APP_DIR = join(IOS_APP_ROOT, 'App');
 
+const DISALLOWED_PRIVATE_API_PATTERN =
+  /NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|_UI|_WK/;
+
+function isUrlRequestHeaderSetValueArgs(topLevelArgs: string): boolean {
+  return /^\s*\S[^,]*,\s*forHTTPHeaderField\s*:\s*\S[^,]*$/u.test(topLevelArgs);
+}
+
+/**
+ * Inspect top-level argument labels for each `setValue(...)` invocation so
+ * nested calls like `obj.setValue(makeValue(), forKey: "y")` cannot hide
+ * behind inner parentheses while `URLRequest.setValue(_:forHTTPHeaderField:)`
+ * remains permitted.
+ */
+function hasDisallowedPrivateApiUsage(source: string): boolean {
+  if (DISALLOWED_PRIVATE_API_PATTERN.test(source)) {
+    return true;
+  }
+
+  const callPattern = /\bsetValue\s*\(/gu;
+  for (const match of source.matchAll(callPattern)) {
+    let i = (match.index ?? 0) + match[0].length;
+    let parenDepth = 1;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    let inString = false;
+    const interpolationDepths: number[] = [];
+    let topLevelArgs = '';
+
+    while (i < source.length && parenDepth > 0) {
+      const ch = source[i];
+      if (inString) {
+        if (ch === '\\' && source[i + 1] === '(') {
+          interpolationDepths.push(parenDepth);
+          parenDepth += 1;
+          inString = false;
+          i += 2;
+          continue;
+        }
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') {
+          inString = false;
+          if (parenDepth === 1 && bracketDepth === 0 && braceDepth === 0) {
+            topLevelArgs += '"';
+          }
+        }
+        i += 1;
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = true;
+        if (parenDepth === 1 && bracketDepth === 0 && braceDepth === 0) {
+          topLevelArgs += '"';
+        }
+        i += 1;
+        continue;
+      }
+
+      if (ch === '(') {
+        parenDepth += 1;
+      } else if (ch === ')') {
+        if (
+          interpolationDepths.length > 0 &&
+          parenDepth === interpolationDepths[interpolationDepths.length - 1] + 1
+        ) {
+          interpolationDepths.pop();
+          parenDepth -= 1;
+          inString = true;
+          i += 1;
+          continue;
+        }
+        parenDepth -= 1;
+        if (parenDepth === 0) break;
+      } else if (ch === '[') {
+        bracketDepth += 1;
+      } else if (ch === ']' && bracketDepth > 0) {
+        bracketDepth -= 1;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}' && braceDepth > 0) {
+        braceDepth -= 1;
+      } else if (parenDepth === 1 && bracketDepth === 0 && braceDepth === 0) {
+        topLevelArgs += ch;
+      }
+
+      i += 1;
+    }
+
+    if (parenDepth !== 0 || !isUrlRequestHeaderSetValueArgs(topLevelArgs)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 describe('iOS UIScene lifecycle migration for iPhone Duo / foldables', () => {
   it('declares UIApplicationSceneManifest in Info.plist with single-scene resizable Main storyboard config', () => {
     const plist = readFileSync(join(APP_DIR, 'Info.plist'), 'utf8');
@@ -60,12 +159,21 @@ describe('iOS UIScene lifecycle migration for iPhone Duo / foldables', () => {
     expect(appDelegate).toContain('func handleContinueUserActivity(_ userActivity: NSUserActivity');
     expect(appDelegate).toContain('if bridge.plugin(withName: "StreamingSpeech") == nil');
     expect(appDelegate).toContain('bridge.registerPluginInstance(StreamingSpeechPlugin())');
-    expect(appDelegate).not.toMatch(/NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|setValue\(|_UI|_WK/);
+    expect(hasDisallowedPrivateApiUsage(appDelegate)).toBe(false);
+    expect(hasDisallowedPrivateApiUsage('obj.setValue(x, forKey: "y")')).toBe(true);
+    expect(hasDisallowedPrivateApiUsage('obj.setValue(x, forKeyPath: "a.b")')).toBe(true);
+    expect(hasDisallowedPrivateApiUsage('obj.setValue(makeValue(), forKey: "y")')).toBe(true);
+    expect(hasDisallowedPrivateApiUsage('obj.setValue(NSNumber(value: 1), forKeyPath: "a.b")')).toBe(true);
+    expect(hasDisallowedPrivateApiUsage('obj.setValue(foo(a, forHTTPHeaderField: "trap"), forKey: "y")')).toBe(true);
+    expect(hasDisallowedPrivateApiUsage('request.setValue("a", forHTTPHeaderField: "X"); obj.setValue(makeValue(), forKey: "y")')).toBe(true);
+    expect(hasDisallowedPrivateApiUsage('request.setValue("application/json", forHTTPHeaderField: "Content-Type")')).toBe(false);
+    expect(hasDisallowedPrivateApiUsage('request.setValue("Bearer \\(creds.apiKey)", forHTTPHeaderField: "Authorization")')).toBe(false);
+    expect(hasDisallowedPrivateApiUsage('request.setValue("v)1", forHTTPHeaderField: "X-Test")')).toBe(false);
 
     const pbxproj = readFileSync(join(IOS_APP_ROOT, 'App.xcodeproj/project.pbxproj'), 'utf8');
     expect(pbxproj).toContain('/* SceneDelegate.swift */');
     expect(pbxproj).toContain('/* SceneDelegate.swift in Sources */');
-    expect(pbxproj.match(/MARKETING_VERSION = 1\.3;/g)).toHaveLength(10);
+    expect(pbxproj.match(/MARKETING_VERSION = 1\.5;/g)).toHaveLength(10);
   });
 
   it('typechecks SceneDelegate.swift + AppDelegate.swift together on macOS Catalyst SDK', async () => {
@@ -82,9 +190,29 @@ import UIKit
 import WebKit
 import Foundation
 
-class CAPBridgePlugin: NSObject {}
-typealias CAPPlugin = CAPBridgePlugin
-protocol CAPBridgeProtocol: AnyObject {
+open class CAPBridgePlugin: NSObject {}
+public typealias CAPPlugin = CAPBridgePlugin
+public let CAPPluginReturnPromise = "promise"
+public struct CAPPluginMethod {
+    public let name: String
+    public let returnType: String
+    public init(name: String, returnType: String) {
+        self.name = name
+        self.returnType = returnType
+    }
+}
+public protocol CAPBridgedPlugin {
+    var identifier: String { get }
+    var jsName: String { get }
+    var pluginMethods: [CAPPluginMethod] { get }
+}
+public class CAPPluginCall: NSObject {
+    public func getString(_ key: String) -> String? { nil }
+    public func getBool(_ key: String) -> Bool? { nil }
+    public func resolve(_ data: [String: Any] = [:]) {}
+    public func reject(_ message: String) {}
+}
+public protocol CAPBridgeProtocol: AnyObject {
     var webView: WKWebView? { get }
     func plugin(withName: String) -> CAPPlugin?
     func registerPluginInstance(_ plugin: CAPBridgePlugin)
@@ -112,6 +240,7 @@ class ShareReceiverPlugin: CAPBridgePlugin {
 class AuthSessionPlugin: CAPBridgePlugin {}
 class WatchBridgePlugin: CAPBridgePlugin {}
 class FileTransferKeepAlivePlugin: CAPBridgePlugin {}
+class LocalTcpTunnelPlugin: CAPBridgePlugin {}
 class StreamingSpeechPlugin: CAPBridgePlugin {}
 class IosSpeechModelDownloader {
     static func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping () -> Void) -> Bool { false }

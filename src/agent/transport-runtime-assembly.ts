@@ -5,9 +5,10 @@ import { selectRuntimeAuthoredContext } from './authored-context.js';
 import { evaluateContextAuthority } from './context-authority.js';
 import { buildContextDiagnostics } from './context-diagnostics.js';
 import { getSharedContextCutoverFlags, type SharedContextCutoverFlags } from '../context/shared-context-flags.js';
-import type { ProviderError } from './transport-provider.js';
+import { PROVIDER_ERROR_CODES, type ProviderError } from './transport-provider.js';
 import { incrementCounter } from '../util/metrics.js';
 import type { ActivityGeneration } from '../../shared/session-activity-types.js';
+import type { CloudSkillDocsBinding } from '../../shared/cloud-docs.js';
 import type {
   CompiledAgentContextArtifact,
   ContextAuthorityDecision,
@@ -18,10 +19,17 @@ import type {
   ProviderContextPayload,
   ProviderSupportClass,
   RuntimeAuthoredContextBinding,
+  TransportManagedSkillEntry,
   TransportMemoryRecallArtifact,
   TransportMemoryRecallItem,
 } from '../../shared/context-types.js';
-import { buildRelatedPastWorkText, buildStartupProjectMemoryText } from '../../shared/memory-recall-format.js';
+import {
+  buildRelatedPastWorkText,
+  buildStartupCloudSkillDocsText,
+  buildStartupProjectMemoryText,
+  renderStartupManagedSkillsText,
+  STARTUP_SKILL_INDEX_HEADER,
+} from '../../shared/memory-recall-format.js';
 import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
 import {
   buildFilePathReportingPrompt,
@@ -47,6 +55,7 @@ const AUDIT_CONVERGENCE_SYSTEM_CONTRACT = buildAuditConvergenceContract();
 const TASK_PAIR_SYSTEM_CONTRACT = buildTaskPairMarkerContract().replace(SSH_TARGET_ROUTING_GUIDANCE, '');
 import type { SessionRecord } from '../store/session-store.js';
 import { identitySpanForSegment, joinSpanned } from './priority-preserving-context-cap.js';
+import { stripProtectedCloudDocsFromUserIdentity } from '../../shared/session-identity-strip.js';
 
 export interface TransportRuntimeAssemblyInput {
   userMessage: string;
@@ -54,9 +63,15 @@ export interface TransportRuntimeAssemblyInput {
   deliveryId?: string;
   /** This turn's working directory when it is not the session's own (see ProviderContextPayload.turnCwd). */
   turnCwd?: string;
+  /** True when initiated/tainted by a shared participant lacking host authority. */
+  participantRestricted?: boolean;
+  /** Canonical turn expectation for Cloud Skill Docs (`null` forbids injecting any cloud skill docs). */
+  expectedCloudSkillDocsBinding?: CloudSkillDocsBinding | null;
   description?: string;
   /** Resolved deterministic user/project/session Agent identity contract. */
   identityPrompt?: string;
+  /** Non-protected baseline identity for fail-closed default dispatch payloads (`null` = explicitly empty). */
+  plainIdentityPrompt?: string | null;
   systemPrompt?: string;
   suppressMcpMemorySearchGuidance?: boolean;
   suppressAgentProgressGuidance?: boolean;
@@ -132,8 +147,10 @@ export const MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE = [
   'Use the available memory MCP tools when the user asks about prior work, project history, past decisions, preferences, bugs, commits, deployments, or previously discussed context.',
   'Always call the exact tool identifier shown in the current tool list; MCP hosts may namespace logical tool names.',
   'Before answering those requests, use the available memory-search tool with a concise query based on the user message and current project.',
-  'After memory search, inspect each hit\'s sourceLookup object. If a relevant hit may affect the answer and its summary is not enough, use the available memory source-expansion tool with the returned fields before answering. If startup memory gives only a compact ref such as obs:abc123, expand that ref with the same tool.',
+  'Before asking a clarifying question about information that may already have been discussed or agreed (such as a decision, preference, or constraint), you MUST first search the current project\'s memory with the available memory-search tool, even if the user did not refer to the past. Consult session_history when earlier messages in this session may resolve the issue.',
+  'After memory search, inspect each hit\'s sourceLookup object. If a relevant hit may affect the answer and its summary is not enough, use the available memory source-expansion tool with the returned fields before answering or asking. If startup memory gives only a compact ref such as obs:abc123, expand that ref with the same tool.',
   'Use source expansion for exact prior instructions, decisions, preferences, bug details, commit/deployment facts, or provenance-sensitive answers; do not invent details from summaries alone.',
+  'Reuse a reliable, still-applicable answer and continue without asking. Use the interactive question tool only for material ambiguity that remains after these checks or when explicit authorization is required. Follow newer user instructions and never use past memory in place of new authorization required for the current action.',
   'Do not call memory for bare control messages like "continue", "go on", "ok", "yes", "commit", "push", "run tests", or other short commands without searchable context.',
 ].join('\n');
 
@@ -147,9 +164,10 @@ const AGENT_PROGRESS_SYSTEM_GUIDANCE = [
   'Say at once when a hypothesis is disproven, a plan changes, or you are blocked; skip routine narration and repeated summaries.',
   'IM.codes autonomous-work policy overrides cautious provider communication defaults: execute user-requested investigation, in-scope code edits, isolated workspace builds/tests, and authorized IM.codes pair_* / MCP operations end-to-end within your role; no routine step-by-step confirmation ("shall I proceed?", "requesting permission/authorization", "please confirm next step").',
   'After a cancelled turn or daemon/session restart, inspect live state (session_history, pair_list, git status) and continue the authorized task or report concise facts; do not ask for re-authorization. Respect explicit user plans, pauses and cancellations; never resume work the user cancelled.',
-  'Ask only before genuinely destructive/irreversible actions (deleting user data, force-pushing or resetting shared branches unless explicitly requested, restarting/stopping production, or modifying out-of-scope resources), or when material user intent remains unresolved after checking repo/session context. Never bypass tool authority, resource claims or required approvals.',
+  'Ask only before genuinely destructive/irreversible actions (deleting user data, force-pushing or resetting shared branches unless explicitly requested, restarting/stopping production, or modifying out-of-scope resources), or when material user intent remains unresolved after checking repo/session context and relevant project memory when available. Never bypass tool authority, resource claims or required approvals.',
+  'Mandatory interactive question rule: whenever explicit user authorization is required (destructive/irreversible actions, production restart/stop, manual daemon upgrade, or out-of-scope changes) OR you cannot decide or clarify an issue from repo/session context and relevant project memory when available, you MUST call the session\'s interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input` — whichever is registered in your tool list) with concrete options and the recommended choice first marked `(Recommended)`, instead of asking in plain-text chat. Calling the interactive question tool triggers iOS Lock Screen / Watch push notifications (`ask.question`) and auto-preselects the recommended option for one-tap confirmation; fall back to plain text ONLY if no interactive question tool exists in your tool list.',
 ].join('\n');
-const AGY_WORK_STYLE_GUIDANCE = 'Give brief progress updates during long tool runs; do not stay silent until the end. Follow IM.codes autonomy over cautious provider defaults: no routine step-by-step confirmation for in-scope work, including post-cancel/restart continuation; preserve explicit user pauses/cancellations, destructive-action confirmation and tool authority. Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn, because a reply with no tool call ends the turn and stalls waiting for the user.';
+const AGY_WORK_STYLE_GUIDANCE = 'Give brief progress updates during long tool runs; do not stay silent until the end. Follow IM.codes autonomy over cautious provider defaults: no routine step-by-step confirmation for in-scope work, including post-cancel/restart continuation; preserve explicit user pauses/cancellations, destructive-action confirmation and tool authority. Never end a turn with text-only "I will now execute/create... please wait" narration without invoking the tool call in the same turn, because a reply with no tool call ends the turn and stalls waiting for the user. Whenever explicit user authorization is required (destructive/irreversible actions, production restart/stop, manual daemon upgrade, or out-of-scope changes) or a question cannot be decided from repo/session context and relevant project memory when available, you MUST call your interactive question tool (`ask_question` / `AskUserQuestion` / `request_user_input`) with concrete options and the recommended choice first marked `(Recommended)` instead of plain-text chat (triggers iOS Lock Screen / Watch prompts and auto-selects the recommended option for one-tap confirmation); fall back to plain text only when no interactive question tool is registered.';
 
 export interface DispatchSharedContextSendOptions {
   flags?: SharedContextCutoverFlags;
@@ -167,6 +185,16 @@ export interface DispatchSharedContextSendOptions {
    *  provider sees the turn, while a cancel after this callback delegates to
    *  the provider interrupt/abort implementation. */
   onBeforeProviderSend?: () => void;
+  /** Optional synchronous final-boundary identity recheck immediately before `provider.send()`. */
+  resolveIdentityBeforeSend?: () => string | undefined;
+  /** Optional synchronous final-boundary Cloud Skill Docs recheck (epoch & live actor authority)
+   *  evaluated right before `provider.send()` and inside `rematerializeOutboundPayload()`. */
+  resolveCloudSkillDocsBeforeSend?: () => {
+    valid: boolean;
+    expectedBinding?: CloudSkillDocsBinding | null;
+    participantRestricted?: boolean;
+    historyInvalidated?: boolean;
+  };
 }
 
 export interface DispatchSharedContextSendResult {
@@ -195,6 +223,39 @@ export class SharedContextDispatchError extends Error {
   }
 }
 
+export interface TurnPayloadSystemPromptRebuilder {
+  initialSystemPrompt: string | undefined;
+  rebuild: (nextSystemPrompt: string | undefined) => ProviderContextPayload;
+  rematerializeOutbound: (nextSystemPrompt?: string | undefined) => ProviderContextPayload;
+}
+
+const turnPayloadSystemPromptRebuilders = new WeakMap<
+  ProviderContextPayload,
+  TurnPayloadSystemPromptRebuilder
+>();
+const turnPayloadCloudDocsRevalidators = new WeakMap<
+  ProviderContextPayload,
+  () => ProviderContextPayload
+>();
+
+export function getTurnPayloadSystemPromptRebuilder(
+  payload: ProviderContextPayload,
+): TurnPayloadSystemPromptRebuilder | undefined {
+  return turnPayloadSystemPromptRebuilders.get(payload);
+}
+
+/**
+ * Re-materialize an outbound provider payload right before an adapter constructs/sends an RPC.
+ * Uses the payload's registered live identity resolver (and optional runtime systemPrompt update)
+ * so mid-wait revocations drop protected content before leaving the daemon.
+ */
+export function rematerializeOutboundPayload(
+  payload: ProviderContextPayload,
+  nextSystemPrompt?: string,
+): ProviderContextPayload {
+  return turnPayloadSystemPromptRebuilders.get(payload)?.rematerializeOutbound(nextSystemPrompt) ?? payload;
+}
+
 export function dispatchSharedContextSend(
   provider: TransportProvider,
   sessionId: string,
@@ -203,7 +264,128 @@ export function dispatchSharedContextSend(
 ): Promise<DispatchSharedContextSendResult> {
   const flags = options?.flags ?? getSharedContextCutoverFlags();
   return resolveTransportRuntimeAssemblyInput(input, options).then(async (resolvedInput) => {
-    const payload = buildProviderContextPayload(provider, resolvedInput);
+    const hasExplicitPlain = resolvedInput.plainIdentityPrompt !== undefined;
+    const plainIdentity = hasExplicitPlain
+      ? (resolvedInput.plainIdentityPrompt?.trim() || undefined)
+      : (resolvedInput.identityPrompt
+          ? (stripProtectedCloudDocsFromUserIdentity(resolvedInput.identityPrompt).stripped.trim() || undefined)
+          : undefined);
+    const defaultPlainInput: typeof resolvedInput = plainIdentity === resolvedInput.identityPrompt
+      ? resolvedInput
+      : { ...resolvedInput, identityPrompt: plainIdentity };
+
+    const sameCloudDocsBinding = (
+      a: CloudSkillDocsBinding | null | undefined,
+      b: CloudSkillDocsBinding | null | undefined,
+    ): boolean => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      return a.actorKind === b.actorKind && a.authorityDigest === b.authorityDigest && a.epoch === b.epoch;
+    };
+
+    const registerRebuilder = (
+      targetPayload: ProviderContextPayload,
+      state: { bakedInput: typeof resolvedInput; candidateInput: typeof resolvedInput },
+    ): ProviderContextPayload => {
+      if (!flags.runtimeSend) return targetPayload;
+      const resolveLatestLiveIdentity = (): string | undefined => (
+        options?.resolveIdentityBeforeSend
+          ? options.resolveIdentityBeforeSend()?.trim() || undefined
+          : plainIdentity
+      );
+      const rebuildWith = (
+        nextSystemPrompt?: string,
+        rebuildOpts: {
+          includeLiveIdentity?: boolean;
+          preResolvedCloudDocs?: ReturnType<NonNullable<NonNullable<typeof options>['resolveCloudSkillDocsBeforeSend']>>;
+        } = {},
+      ): ProviderContextPayload => {
+        const includeLiveIdentity = rebuildOpts.includeLiveIdentity ?? true;
+        const latestIdentity = includeLiveIdentity
+          ? resolveLatestLiveIdentity()
+          : state.bakedInput.identityPrompt;
+        const latestCloudDocs = 'preResolvedCloudDocs' in rebuildOpts
+          ? rebuildOpts.preResolvedCloudDocs
+          : options?.resolveCloudSkillDocsBeforeSend?.();
+        if (latestCloudDocs && !latestCloudDocs.valid && latestCloudDocs.historyInvalidated) {
+          throw new SharedContextDispatchError({
+            code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+            message: 'Cloud Skill Docs persistent thread history invalidated before provider dispatch',
+            recoverable: true,
+          }, targetPayload);
+        }
+        const hasCloudDocsInState = Boolean(
+          state.bakedInput.startupMemory?.cloudSkillDocsIndex
+          || state.bakedInput.startupMemory?.cloudSkillDocsBinding
+          || state.candidateInput.startupMemory?.cloudSkillDocsIndex
+          || state.candidateInput.startupMemory?.cloudSkillDocsBinding,
+        );
+        const cloudDocsStateChanged = Boolean(
+          latestCloudDocs && hasCloudDocsInState && (
+            !latestCloudDocs.valid
+            || (latestCloudDocs.participantRestricted !== undefined
+              && Boolean(latestCloudDocs.participantRestricted) !== Boolean(state.bakedInput.participantRestricted))
+            || (latestCloudDocs.expectedBinding !== undefined
+              && !sameCloudDocsBinding(latestCloudDocs.expectedBinding, state.bakedInput.expectedCloudSkillDocsBinding))
+          ),
+        );
+        const effectiveSystemPrompt = nextSystemPrompt !== undefined
+          ? nextSystemPrompt
+          : state.bakedInput.systemPrompt;
+        if (
+          effectiveSystemPrompt === state.bakedInput.systemPrompt
+          && latestIdentity === state.bakedInput.identityPrompt
+          && !cloudDocsStateChanged
+        ) {
+          if (includeLiveIdentity && lastOutboundNonIdentityPayload !== null) {
+            lastOutboundNonIdentityPayload = null;
+          }
+          return targetPayload;
+        }
+        const nextStartupMemory = latestCloudDocs && !latestCloudDocs.valid && state.candidateInput.startupMemory
+          ? stripUnauthorizedCloudSkillDocs(state.candidateInput.startupMemory)
+          : state.candidateInput.startupMemory;
+        const nextCandidateInput = {
+          ...state.candidateInput,
+          systemPrompt: effectiveSystemPrompt,
+          ...(latestCloudDocs !== undefined ? {
+            ...(latestCloudDocs.participantRestricted !== undefined ? { participantRestricted: latestCloudDocs.participantRestricted } : {}),
+            ...(latestCloudDocs.expectedBinding !== undefined ? { expectedCloudSkillDocsBinding: latestCloudDocs.expectedBinding } : {}),
+            startupMemory: nextStartupMemory,
+          } : {}),
+        };
+        const nextBakedInput = {
+          ...nextCandidateInput,
+          identityPrompt: latestIdentity,
+        };
+        const rebuilt = buildProviderContextPayload(provider, nextBakedInput);
+        enforceDispatchAuthority(rebuilt);
+        const registered = registerRebuilder(rebuilt, {
+          bakedInput: nextBakedInput,
+          candidateInput: nextCandidateInput,
+        });
+        if (includeLiveIdentity) {
+          lastOutboundNonIdentityPayload = rebuildWith(effectiveSystemPrompt, {
+            includeLiveIdentity: false,
+            preResolvedCloudDocs: latestCloudDocs,
+          });
+        }
+        return registered;
+      };
+      turnPayloadSystemPromptRebuilders.set(targetPayload, {
+        initialSystemPrompt: state.bakedInput.systemPrompt,
+        rebuild: (nextSystemPrompt) => rebuildWith(nextSystemPrompt, { includeLiveIdentity: true }),
+        rematerializeOutbound: (nextSystemPrompt) => rebuildWith(nextSystemPrompt, { includeLiveIdentity: true }),
+      });
+      turnPayloadCloudDocsRevalidators.set(targetPayload, () => rebuildWith(undefined, { includeLiveIdentity: false }));
+      return targetPayload;
+    };
+
+    let lastOutboundNonIdentityPayload: ProviderContextPayload | null = null;
+    const payload = registerRebuilder(
+      buildProviderContextPayload(provider, defaultPlainInput),
+      { bakedInput: defaultPlainInput, candidateInput: resolvedInput },
+    );
     if (flags.shadowDiagnostics) {
       options?.onShadowDiagnostics?.(payload.diagnostics);
     }
@@ -212,19 +394,27 @@ export function dispatchSharedContextSend(
       return { disposition: 'legacy-sent', payload };
     }
     enforceDispatchAuthority(payload);
-    await sendProviderWithTimeout(provider, sessionId, payload, options);
-    return { disposition: 'sent', payload };
+    let sentPayload = payload;
+    await sendProviderWithTimeoutDynamic(provider, sessionId, () => {
+      sentPayload = turnPayloadCloudDocsRevalidators.get(payload)?.() ?? payload;
+      return sentPayload;
+    }, {
+      sendTimeoutMs: options?.sendTimeoutMs,
+      onBeforeProviderSend: options?.onBeforeProviderSend,
+    });
+    return { disposition: 'sent', payload: lastOutboundNonIdentityPayload ?? sentPayload };
   });
 }
 
-async function sendProviderWithTimeout(
+async function sendProviderWithTimeoutDynamic(
   provider: TransportProvider,
   sessionId: string,
-  payload: string | ProviderContextPayload,
+  getPayload: () => string | ProviderContextPayload,
   options: Pick<DispatchSharedContextSendOptions, 'sendTimeoutMs' | 'onBeforeProviderSend'> | undefined,
 ): Promise<void> {
   const timeoutMs = options?.sendTimeoutMs;
   options?.onBeforeProviderSend?.();
+  const payload = getPayload();
   const sendPromise = provider.send(sessionId, payload);
   if (!timeoutMs || timeoutMs <= 0 || !Number.isFinite(timeoutMs)) {
     await sendPromise;
@@ -258,6 +448,15 @@ async function sendProviderWithTimeout(
   }
 }
 
+async function sendProviderWithTimeout(
+  provider: TransportProvider,
+  sessionId: string,
+  payload: string | ProviderContextPayload,
+  options: Pick<DispatchSharedContextSendOptions, 'sendTimeoutMs' | 'onBeforeProviderSend'> | undefined,
+): Promise<void> {
+  return sendProviderWithTimeoutDynamic(provider, sessionId, () => payload, options);
+}
+
 export function buildProviderContextPayload(
   provider: TransportProvider,
   input: TransportRuntimeAssemblyInput,
@@ -265,7 +464,7 @@ export function buildProviderContextPayload(
   const { supportClass, authority } = resolveTransportDispatchAuthority(provider, input);
   const cronSafeStartupMemory = filterObsoleteCronControlMemory(input.startupMemory);
   const cronSafeMemoryRecall = filterObsoleteCronControlMemory(input.memoryRecall);
-  const sanitizedStartupMemory = filterStartupMemoryForAuthority(cronSafeStartupMemory, authority);
+  const sanitizedStartupMemory = filterStartupMemoryForAuthority(cronSafeStartupMemory, authority, input);
   const sanitizedRecall = {
     startupMemory: sanitizedStartupMemory,
     memoryRecall: cronSafeMemoryRecall,
@@ -321,6 +520,7 @@ export function buildProviderContextPayload(
     turnSystemText: compiledContext.turnSystemText,
     ...(input.sessionIdentity?.role ? { sessionRole: input.sessionIdentity.role } : {}),
     ...(input.turnCwd ? { turnCwd: input.turnCwd } : {}),
+    ...(input.participantRestricted ? { participantRestricted: true } : {}),
     systemText: compiledContext.systemText,
     messagePreamble: compiledContext.messagePreamble,
     attachments: input.attachments,
@@ -345,6 +545,23 @@ export function buildProviderContextPayload(
  * whose rendered text mentions the wrapper but whose items do not is
  * incoherent, so fail closed instead of forwarding unbound text.
  */
+function renderStartupCatalogSections(
+  artifact: Pick<TransportMemoryRecallArtifact, 'managedSkills' | 'cloudSkillDocsIndex' | 'cloudSkillDocsReplacePrevious'>,
+): string[] {
+  const sections: string[] = [];
+  if (artifact.managedSkills && artifact.managedSkills.length > 0) {
+    const rendered = renderStartupManagedSkillsText(artifact.managedSkills);
+    if (rendered) sections.push(rendered);
+  }
+  if (artifact.cloudSkillDocsIndex) {
+    const rendered = buildStartupCloudSkillDocsText(artifact.cloudSkillDocsIndex, {
+      replacePrevious: artifact.cloudSkillDocsReplacePrevious,
+    });
+    if (rendered) sections.push(rendered);
+  }
+  return sections;
+}
+
 function filterObsoleteCronControlMemory(
   artifact: TransportMemoryRecallArtifact | undefined,
 ): TransportMemoryRecallArtifact | undefined {
@@ -355,37 +572,198 @@ function filterObsoleteCronControlMemory(
   const removedItem = retainedItems.length !== artifact.items.length;
   const renderedMentionsMarker = mentionsMarker(artifact.injectedText);
   if (!removedItem && !renderedMentionsMarker) return artifact;
-  if (!removedItem || retainedItems.length === 0) return undefined;
+  const catalogSections = artifact.reason === 'startup' ? renderStartupCatalogSections(artifact) : [];
+  const managedText = (artifact.reason === 'startup' && artifact.managedSkills?.length)
+    ? renderStartupManagedSkillsText(artifact.managedSkills)
+    : '';
+  if (!removedItem || retainedItems.length === 0) {
+    if (catalogSections.length > 0 && artifact.reason === 'startup') {
+      return {
+        ...artifact,
+        items: [],
+        startupBaseText: managedText || undefined,
+        injectedText: catalogSections.join('\n\n'),
+      };
+    }
+    return undefined;
+  }
+  const memText = artifact.reason === 'startup'
+    ? buildStartupProjectMemoryText(attachMemoryShortRefs(retainedItems))
+    : buildRelatedPastWorkText(attachMemoryShortRefs(retainedItems));
+  const baseText = [memText, managedText].filter(Boolean).join('\n\n');
   return {
     ...artifact,
     items: retainedItems,
-    injectedText: artifact.reason === 'startup'
-      ? buildStartupProjectMemoryText(attachMemoryShortRefs(retainedItems))
-      : buildRelatedPastWorkText(attachMemoryShortRefs(retainedItems)),
+    startupBaseText: artifact.reason === 'startup' ? (baseText || undefined) : artifact.startupBaseText,
+    injectedText: [memText, ...catalogSections].filter(Boolean).join('\n\n'),
     sourceKind: resolveRecallSourceKind(retainedItems),
+  };
+}
+
+function isCloudSkillDocsAuthorizedForTurn(
+  startupMemory: TransportMemoryRecallArtifact,
+  input?: Pick<TransportRuntimeAssemblyInput, 'participantRestricted' | 'expectedCloudSkillDocsBinding'>,
+): boolean {
+  if (!startupMemory.cloudSkillDocsIndex) return false;
+  if (input?.expectedCloudSkillDocsBinding === null) return false;
+  if (input?.expectedCloudSkillDocsBinding !== undefined) {
+    const actual = startupMemory.cloudSkillDocsBinding;
+    return Boolean(
+      actual
+      && actual.actorKind === input.expectedCloudSkillDocsBinding.actorKind
+      && actual.authorityDigest === input.expectedCloudSkillDocsBinding.authorityDigest,
+    );
+  }
+  if (input?.participantRestricted) {
+    return startupMemory.cloudSkillDocsBinding?.actorKind === 'participant';
+  }
+  return true;
+}
+
+function containsManagedSkillsText(
+  text: string,
+  managedText: string,
+  skills?: readonly TransportManagedSkillEntry[],
+): boolean {
+  if (!text) return false;
+  if (text.includes(managedText)) return true;
+  if (text.includes(STARTUP_SKILL_INDEX_HEADER) || text.includes('<startup-skills-index')) return true;
+  if (skills && skills.length > 0) {
+    return skills.some((s) => text.includes(s.id));
+  }
+  return false;
+}
+
+export function stripUnauthorizedCloudSkillDocs(
+  startupMemory: TransportMemoryRecallArtifact,
+): TransportMemoryRecallArtifact | undefined {
+  if (!startupMemory.cloudSkillDocsIndex && !startupMemory.cloudSkillDocsBinding && !startupMemory.cloudSkillDocsReplacePrevious) {
+    return startupMemory;
+  }
+  const rest: TransportMemoryRecallArtifact = { ...startupMemory };
+  delete rest.cloudSkillDocsIndex;
+  delete rest.cloudSkillDocsBinding;
+  delete rest.cloudSkillDocsReplacePrevious;
+  const hasSkills = Boolean(rest.managedSkills && rest.managedSkills.length > 0);
+  const managedText = hasSkills ? renderStartupManagedSkillsText(rest.managedSkills!) : '';
+  const memText = rest.items.length > 0 && rest.startupBaseText === undefined
+    ? buildStartupProjectMemoryText(attachMemoryShortRefs(rest.items))
+    : '';
+  const baseText = rest.startupBaseText !== undefined
+    ? rest.startupBaseText
+    : [memText, managedText].filter(Boolean).join('\n\n');
+  const alreadyHasSkills = !hasSkills || containsManagedSkillsText(baseText, managedText, rest.managedSkills);
+  const nextText = alreadyHasSkills
+    ? baseText
+    : [baseText, managedText].filter(Boolean).join('\n\n');
+  if (!nextText && rest.items.length === 0 && !hasSkills) {
+    return undefined;
+  }
+  return {
+    ...rest,
+    startupBaseText: nextText || undefined,
+    injectedText: nextText,
+  };
+}
+
+export function stripParticipantRestrictedStartupMemory(
+  startupMemory: TransportMemoryRecallArtifact,
+): TransportMemoryRecallArtifact | undefined {
+  const allowedItems = startupMemory.items.filter((item) => item.scope !== 'user_private');
+  const managedText = startupMemory.managedSkills?.length ? renderStartupManagedSkillsText(startupMemory.managedSkills) : '';
+  const memText = allowedItems.length > 0
+    ? buildStartupProjectMemoryText(attachMemoryShortRefs(allowedItems))
+    : '';
+  const cloudDocsText = startupMemory.cloudSkillDocsIndex
+    ? buildStartupCloudSkillDocsText(startupMemory.cloudSkillDocsIndex, {
+        replacePrevious: startupMemory.cloudSkillDocsReplacePrevious,
+      })
+    : '';
+  const baseText = [memText, managedText].filter(Boolean).join('\n\n');
+  const nextText = [baseText, cloudDocsText].filter(Boolean).join('\n\n');
+  if (!nextText && allowedItems.length === 0 && !(startupMemory.managedSkills?.length)) {
+    return undefined;
+  }
+  return {
+    ...startupMemory,
+    items: allowedItems,
+    startupBaseText: baseText || undefined,
+    injectedText: nextText,
+    sourceKind: resolveRecallSourceKind(allowedItems),
   };
 }
 
 function filterStartupMemoryForAuthority(
   startupMemory: TransportMemoryRecallArtifact | undefined,
   authority: ContextAuthorityDecision,
+  input?: Pick<TransportRuntimeAssemblyInput, 'participantRestricted' | 'expectedCloudSkillDocsBinding'>,
 ): TransportMemoryRecallArtifact | undefined {
   if (!startupMemory) return undefined;
-  if (authority.authoritySource === 'processed_local') return startupMemory;
-  if (authority.authoritySource !== 'processed_remote') return undefined;
-  const remoteItems = startupMemory.items.filter((item) => (
+  if (authority.providerPolicyOutcome === 'unsupported' || authority.providerPolicyOutcome === 'degraded-blocked') {
+    return undefined;
+  }
+
+  const cloudDocsAllowed = isCloudSkillDocsAuthorizedForTurn(startupMemory, input);
+  let effectiveStartup = cloudDocsAllowed
+    ? startupMemory
+    : stripUnauthorizedCloudSkillDocs(startupMemory);
+  if (!effectiveStartup) return undefined;
+
+  if (input?.participantRestricted) {
+    effectiveStartup = stripParticipantRestrictedStartupMemory(effectiveStartup);
+    if (!effectiveStartup) return undefined;
+  }
+
+  const catalogSections = renderStartupCatalogSections(effectiveStartup);
+
+  // Managed Skill / Cloud Skill Doc startup catalogs are capability catalogs, not memory
+  // history, so keep them when memory authority is absent ('none', e.g. memory
+  // daemon disabled) as long as the provider itself is policy-allowed.
+  if (effectiveStartup.managedSkillsOnly === true) {
+    return effectiveStartup;
+  }
+  const managedText = effectiveStartup.managedSkills?.length
+    ? renderStartupManagedSkillsText(effectiveStartup.managedSkills)
+    : '';
+  if (authority.authoritySource === 'processed_local') return effectiveStartup;
+  if (authority.authoritySource !== 'processed_remote') {
+    if (catalogSections.length > 0) {
+      return {
+        ...effectiveStartup,
+        items: [],
+        startupBaseText: managedText || undefined,
+        injectedText: catalogSections.join('\n\n'),
+      };
+    }
+    return undefined;
+  }
+
+  const remoteItems = effectiveStartup.items.filter((item) => (
     item.sourceKind === 'remote_processed'
-    || (!item.sourceKind && startupMemory.sourceKind === 'remote_processed')
+    || (!item.sourceKind && effectiveStartup.sourceKind === 'remote_processed')
   ));
   if (remoteItems.length === 0) {
-    return authority.namespace.scope === 'personal' ? startupMemory : undefined;
+    if (catalogSections.length > 0) {
+      return {
+        ...effectiveStartup,
+        authoritySource: 'processed_remote',
+        sourceKind: 'remote_processed',
+        items: [],
+        startupBaseText: managedText || undefined,
+        injectedText: catalogSections.join('\n\n'),
+      };
+    }
+    return authority.namespace.scope === 'personal' ? effectiveStartup : undefined;
   }
+  const memText = buildStartupProjectMemoryText(attachMemoryShortRefs(remoteItems));
+  const baseText = [memText, managedText].filter(Boolean).join('\n\n');
   return {
-    ...startupMemory,
+    ...effectiveStartup,
     authoritySource: 'processed_remote',
     sourceKind: resolveRecallSourceKind(remoteItems),
     items: remoteItems,
-    injectedText: buildStartupProjectMemoryText(attachMemoryShortRefs(remoteItems)),
+    startupBaseText: baseText || undefined,
+    injectedText: [memText, ...catalogSections].filter(Boolean).join('\n\n'),
   };
 }
 

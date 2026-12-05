@@ -13,6 +13,8 @@
  * resolves so they can flip their UI into a "Copied!" state without having
  * to know which path succeeded.
  */
+import { getPcAppBridge } from '../native-platform.js';
+
 /** The only MIME type any of this needs, and the one every browser allows. */
 const CLIPBOARD_TEXT_TYPE = 'text/plain';
 
@@ -54,6 +56,11 @@ export function copyToClipboardWhenReady(
     );
   };
 
+  if (typeof getPcAppBridge()?.clipboard?.writeText === 'function') {
+    copyOnceResolved();
+    return;
+  }
+
   const clipboard = navigator.clipboard;
   const Item = (globalThis as { ClipboardItem?: typeof ClipboardItem }).ClipboardItem;
   if (!clipboard?.write || typeof Item !== 'function') {
@@ -84,6 +91,20 @@ export function copyToClipboardWhenReady(
   clipboard.write([item]).then(onSuccess, copyOnceResolved);
 }
 
+function copyViaBrowserClipboard(
+  text: string,
+  onSuccess: () => void,
+  onFailure: () => void,
+): void {
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text).then(onSuccess).catch(() => {
+      execCommandCopy(text, onSuccess, onFailure);
+    });
+    return;
+  }
+  execCommandCopy(text, onSuccess, onFailure);
+}
+
 export function copyToClipboard(
   text: string,
   onSuccess: () => void,
@@ -93,13 +114,23 @@ export function copyToClipboard(
     onFailure();
     return;
   }
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).then(onSuccess).catch(() => {
-      execCommandCopy(text, onSuccess, onFailure);
-    });
+  const pcAppWriteText = getPcAppBridge()?.clipboard?.writeText;
+  if (typeof pcAppWriteText === 'function') {
+    Promise.resolve(pcAppWriteText(text)).then(
+      (ok) => {
+        if (ok) {
+          onSuccess();
+          return;
+        }
+        copyViaBrowserClipboard(text, onSuccess, onFailure);
+      },
+      () => {
+        copyViaBrowserClipboard(text, onSuccess, onFailure);
+      },
+    );
     return;
   }
-  execCommandCopy(text, onSuccess, onFailure);
+  copyViaBrowserClipboard(text, onSuccess, onFailure);
 }
 
 function execCommandCopy(text: string, onSuccess: () => void, onFailure: () => void): void {
