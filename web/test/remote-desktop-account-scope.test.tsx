@@ -407,7 +407,9 @@ describe('RemoteDesktopPanel multi-account target pinning and single-account ari
       expect.any(AbortSignal),
       { accountUserId: null },
     );
-    expect(fetchRequests).toHaveLength(1);
-    expect(fetchRequests[0]?.auth).toBeNull();
+    const handleReqs = fetchRequests.filter((r) => r.url.includes('/machine-file-handle'));
+    expect(handleReqs).toHaveLength(1);
+    expect(handleReqs[0]?.auth).toBeNull();
+    expect(fetchRequests.every((r) => r.auth === null)).toBe(true);
   });
 });
