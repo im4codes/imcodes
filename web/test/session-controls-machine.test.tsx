@@ -44,6 +44,7 @@ const groupedMachines: MachineListItem[] = [
 let activeMachines: MachineListItem[] = groupedMachines;
 let activeMachinesLoaded = true;
 let refetchMachinesSpy = vi.fn(async () => activeMachines);
+const refetchMachines = () => refetchMachinesSpy();
 
 vi.mock('../src/hooks/useMachines.js', async (importOriginal) => {
   const orig = await importOriginal<typeof import('../src/hooks/useMachines.js')>();
@@ -56,7 +57,7 @@ vi.mock('../src/hooks/useMachines.js', async (importOriginal) => {
       loading: false,
       error: null,
       stale: false,
-      refetch: (...args: unknown[]) => refetchMachinesSpy(...args),
+      refetch: refetchMachines,
     }),
   };
 });
@@ -206,9 +207,12 @@ describe('SessionControls — inline ^ machine group tabs, arrow switching & mem
     fireEvent.keyDown(editor, { key: 'Tab' });
     expect(editor.textContent).toBe('^lab');
 
+    // Filtering and changing tabs stay within the same opening.
+    expect(refetchMachinesSpy).toHaveBeenCalledTimes(1);
     // Switch to Lab Team -> Lab Box appears and Tab inserts its canonical reference.
     fireEvent.keyDown(editor, { key: 'ArrowRight' });
     await waitFor(() => expect(picker.textContent).toContain('Lab Box'));
+    expect(refetchMachinesSpy).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(editor, { key: 'Tab' });
     expect(editor.textContent).toContain('^^(1000000004)-(Lab Box)');
   });
@@ -536,10 +540,11 @@ describe('Target Machine button & pinned entries', () => {
     };
 
     const { container, editor } = renderControls({ serverId: 'srv-agent-host', serverName: 'Agent Host Box' });
-    await waitFor(() => expect(getStatus).toHaveBeenCalled());
+    await waitFor(() => expect(getStatus).toHaveBeenCalledTimes(1));
     await Promise.resolve();
     editor.focus();
     typeInto(editor, '^');
+    await waitFor(() => expect(getStatus).toHaveBeenCalledTimes(2));
 
     const mergedRow = await waitFor(() => {
       const el = container.querySelector('[data-testid="controls-machine-pinned-this_computer_agent_node"]');

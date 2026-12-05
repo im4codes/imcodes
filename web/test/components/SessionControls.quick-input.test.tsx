@@ -59,6 +59,7 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
     })),
     { serverId: 'srv-offline', nodeId: CONTROLLED_NODE_ID_MAX, refName: '', displayName: 'Offline Node', os: 'windows', online: false, execEnabled: true },
   ];
+  const refetch = vi.fn(async () => machines);
   return {
     ...orig,
     useMachines: (query = '') => ({
@@ -68,7 +69,7 @@ vi.mock('../../src/hooks/useMachines.js', async (importOriginal) => {
       loading: false,
       error: null,
       stale: false,
-      refetch: vi.fn(),
+      refetch,
     }),
   };
 });

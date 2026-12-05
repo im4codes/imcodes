@@ -4393,6 +4393,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => unsubscribe?.();
   }, [pcAppLocalNodeBridge, refreshLocalNodeStatus]);
 
+  // Refresh on each visible inline picker opening, not on query/group changes.
+  // The shared machine resource keeps its current snapshot while reloading.
+  const inlineMachinePickerVisible = machinePickerOpen && Boolean(activeSession);
+  useEffect(() => {
+    if (!inlineMachinePickerVisible) return;
+    void refetchMachines().catch(() => undefined);
+    refreshLocalNodeStatus();
+  }, [inlineMachinePickerVisible, refetchMachines, refreshLocalNodeStatus]);
+
   const targetMachineSessionKey = activeSession?.name
     ? `${serverId ?? ''}:${activeSession.name}`
     : null;
