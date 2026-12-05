@@ -321,7 +321,7 @@ export class RemoteDesktopConnectionManager {
         onSnapshot: (snapshot) => this.receiveSnapshot(entry, generation, snapshot),
         onDaemonReconnected: () => this.receiveDaemonReconnected(entry, generation),
       },
-      entry.accountUserId !== undefined ? { accountUserId: entry.accountUserId } : undefined,
+      ...(entry.accountUserId !== undefined ? [{ accountUserId: entry.accountUserId }] : []),
     );
   }
 

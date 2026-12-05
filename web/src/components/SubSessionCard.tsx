@@ -352,7 +352,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       void cancelSessionViaHttp(
         serverId,
         payload,
-        explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+        ...(explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : []),
       ).catch((httpErr) => {
         const refusal = shareCancelFailureFromHttpError(httpErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: sub.sessionName });

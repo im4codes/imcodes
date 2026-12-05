@@ -8043,7 +8043,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       void cancelSessionViaHttp(
         serverId,
         payload,
-        explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : undefined,
+        ...(explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : []),
       ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
         if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });

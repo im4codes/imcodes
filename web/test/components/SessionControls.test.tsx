@@ -374,6 +374,7 @@ const patchSessionMock = vi.fn().mockResolvedValue(undefined);
 const patchSessionSupervisionMock = vi.fn().mockResolvedValue(null);
 const patchSubSessionMock = vi.fn().mockResolvedValue(undefined);
 const sendSessionViaHttpMock = vi.fn().mockResolvedValue(undefined);
+const cancelSessionViaHttpMock = vi.fn().mockResolvedValue(undefined);
 const onUserPrefChangedMock = vi.fn((cb: (key: string, value: unknown) => void) => {
   const handler = (event: Event) => {
     const detail = (event as CustomEvent<{ key?: string; value?: unknown }>).detail;
@@ -409,6 +410,7 @@ vi.mock('../../src/api.js', () => ({
   patchSessionSupervision: (...args: unknown[]) => patchSessionSupervisionMock(...args),
   patchSubSession: (...args: unknown[]) => patchSubSessionMock(...args),
   sendSessionViaHttp: (...args: unknown[]) => sendSessionViaHttpMock(...args),
+  cancelSessionViaHttp: (...args: unknown[]) => cancelSessionViaHttpMock(...args),
   onUserPrefChanged: (...args: unknown[]) => onUserPrefChangedMock(...args as Parameters<typeof onUserPrefChangedMock>),
 }));
 
@@ -688,6 +690,7 @@ afterEach(() => {
     patchSessionSupervisionMock.mockImplementation(async (_serverId: unknown, _sessionName: unknown, supervision: unknown) => ({ supervision }));
     patchSubSessionMock.mockResolvedValue(undefined);
     sendSessionViaHttpMock.mockReset().mockResolvedValue(undefined);
+    cancelSessionViaHttpMock.mockReset().mockResolvedValue(undefined);
     directFileTransferMocks.prewarmDirectFileLease.mockReset().mockReturnValue(undefined);
     directFileTransferMocks.uploadFileWithDirectFallback.mockReset();
     directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
@@ -4766,6 +4769,69 @@ afterEach(() => {
     expect(onSend).toHaveBeenCalledWith('qwen-session', 'http only send', expect.objectContaining({
       commandId: expect.any(String),
     }));
+  });
+
+  it('forwards explicit companion or primary-override accountUserId on HTTP send and cancel fallback only when defined', () => {
+    for (const accountUserId of [undefined, 'usr-comp', null] as const) {
+      sendSessionViaHttpMock.mockClear();
+      cancelSessionViaHttpMock.mockClear();
+      const ws = {
+        ...makeWs(),
+        getExplicitAccountUserId: () => accountUserId,
+      };
+      ws.sendSessionCommandUrgent.mockImplementation(() => {
+        throw new Error('WebSocket not connected');
+      });
+      const { unmount } = render(
+        <SessionControls
+          ws={ws as any}
+          activeSession={makeTransportSession({
+            name: 'qwen-session',
+            agentType: 'qwen',
+            state: 'running',
+          })}
+          quickData={makeQuickData() as any}
+          onSend={vi.fn()}
+          serverId="server-1"
+        />,
+      );
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      input.textContent = `scoped ${String(accountUserId)}`;
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+
+      if (accountUserId === undefined) {
+        expect(sendSessionViaHttpMock.mock.calls[0]).toHaveLength(2);
+        expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+          'server-1',
+          expect.objectContaining({ sessionName: 'qwen-session', text: 'scoped undefined' }),
+        );
+      } else {
+        expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+          'server-1',
+          expect.objectContaining({ sessionName: 'qwen-session', text: `scoped ${String(accountUserId)}` }),
+          { accountUserId },
+        );
+      }
+
+      const stopBtn = screen.getByRole('button', { name: /^stop$/i }) as HTMLButtonElement;
+      fireEvent.click(stopBtn);
+      if (accountUserId === undefined) {
+        expect(cancelSessionViaHttpMock.mock.calls[0]).toHaveLength(2);
+        expect(cancelSessionViaHttpMock).toHaveBeenCalledWith(
+          'server-1',
+          expect.objectContaining({ sessionName: 'qwen-session' }),
+        );
+      } else {
+        expect(cancelSessionViaHttpMock).toHaveBeenCalledWith(
+          'server-1',
+          expect.objectContaining({ sessionName: 'qwen-session' }),
+          { accountUserId },
+        );
+      }
+      unmount();
+    }
   });
 
   it('keeps a running transport send visible as failed when the socket write throws', () => {

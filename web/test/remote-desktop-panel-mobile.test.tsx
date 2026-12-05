@@ -93,7 +93,7 @@ const fileApiMocks = vi.hoisted(() => ({
 }));
 const directoryAdapters = vi.hoisted(() => [] as Array<{
   serverId: string;
-  options?: { supportsQuery?: boolean };
+  options?: { supportsQuery?: boolean; accountUserId?: string | null };
   destroy: ReturnType<typeof vi.fn>;
 }>);
 const fileBrowserProps = vi.hoisted(() => [] as Array<{ listView?: boolean; directoryQuery?: boolean }>);
@@ -281,7 +281,7 @@ vi.mock('../src/api/machines.js', () => ({
 vi.mock('../src/machine-directory-ws-adapter.js', () => ({
   MachineDirectoryWsAdapter: class {
     readonly destroy = vi.fn();
-    constructor(readonly serverId: string, readonly options?: { supportsQuery?: boolean }) {
+    constructor(readonly serverId: string, readonly options?: { supportsQuery?: boolean; accountUserId?: string | null }) {
       directoryAdapters.push(this);
     }
     asWsClient() { return {}; }
@@ -1327,6 +1327,72 @@ describe('RemoteDesktopPanel mobile gestures', () => {
       undefined,
       expect.any(AbortSignal),
     );
+  });
+
+  it('pins companion accountUserId and multi-account primary null on directory adapters and file handles without altering single-account arity', async () => {
+    fileApiMocks.createMachineFileHandle.mockResolvedValue({ id: 'comp-handle-1' });
+    fileApiMocks.downloadAttachment.mockResolvedValue(undefined);
+    const compMachine = {
+      serverId: 'server-1',
+      refName: 'controlled-1',
+      displayName: 'Windows',
+      os: 'win',
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner' as const,
+      capabilities: [REMOTE_DESKTOP_CAPABILITY, FILE_TRANSFER_PATH_HANDLE_CAPABILITY, FILE_TRANSFER_DIRECTORY_CAPABILITY],
+      accountUserId: 'usr-companion',
+    };
+    const compPanel = render(
+      <RemoteDesktopPanel
+        machine={compMachine}
+        active
+        onClose={vi.fn()}
+      />,
+    );
+    const companionAdapter = directoryAdapters.at(-1);
+    expect(companionAdapter?.options).toEqual({ supportsQuery: false, accountUserId: 'usr-companion' });
+    compPanel.rerender(<RemoteDesktopPanel machine={compMachine} active={false} onClose={vi.fn()} />);
+    expect(directoryAdapters.at(-1)).toBe(companionAdapter);
+    act(() => { (compPanel.getByRole('button', { name: 'remote_desktop.files' }) as HTMLButtonElement).click(); });
+    act(() => { (compPanel.getByRole('button', { name: 'select-remote-file' }) as HTMLButtonElement).click(); });
+    act(() => { (compPanel.getByRole('button', { name: 'remote_desktop.fetch_to_local' }) as HTMLButtonElement).click(); });
+    await vi.waitFor(() => expect(fileApiMocks.createMachineFileHandle).toHaveBeenCalledWith(
+      'server-1',
+      'C:\\Users\\admin\\Desktop\\report.txt',
+      expect.any(AbortSignal),
+      { accountUserId: 'usr-companion' },
+    ));
+    cleanup();
+    fileApiMocks.createMachineFileHandle.mockClear();
+    directoryAdapters.length = 0;
+
+    fileApiMocks.createMachineFileHandle.mockResolvedValue({ id: 'prim-handle-1' });
+    const badgedPrimary = {
+      ...compMachine,
+      accountUserId: undefined,
+      accountBadge: 'Primary',
+    };
+    const primaryPanel = render(
+      <RemoteDesktopPanel
+        machine={badgedPrimary}
+        active
+        onClose={vi.fn()}
+      />,
+    );
+    const primaryAdapter = directoryAdapters.at(-1);
+    expect(primaryAdapter?.options).toEqual({ supportsQuery: false, accountUserId: null });
+    primaryPanel.rerender(<RemoteDesktopPanel machine={badgedPrimary} active={false} onClose={vi.fn()} />);
+    expect(directoryAdapters.at(-1)).toBe(primaryAdapter);
+    act(() => { (primaryPanel.getByRole('button', { name: 'remote_desktop.files' }) as HTMLButtonElement).click(); });
+    act(() => { (primaryPanel.getByRole('button', { name: 'select-remote-file' }) as HTMLButtonElement).click(); });
+    act(() => { (primaryPanel.getByRole('button', { name: 'remote_desktop.fetch_to_local' }) as HTMLButtonElement).click(); });
+    await vi.waitFor(() => expect(fileApiMocks.createMachineFileHandle).toHaveBeenCalledWith(
+      'server-1',
+      'C:\\Users\\admin\\Desktop\\report.txt',
+      expect.any(AbortSignal),
+      { accountUserId: null },
+    ));
   });
 
   it('shows bounded connection diagnostics without rendering signaling or authority secrets', async () => {

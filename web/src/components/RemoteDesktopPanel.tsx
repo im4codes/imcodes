@@ -832,7 +832,10 @@ export function RemoteDesktopPanel({
       supportsQuery: supportsDirectoryQuery,
       ...(machineAccountScope ?? {}),
     }),
-    [machine.serverId, supportsDirectoryQuery, machine.accountUserId, machineAccountScope?.accountUserId],
+    // Re-create only when server/query capability or the machine's own accountUserId changes,
+    // so toggling global UI scope or signing a companion in/out never tears down an open browser.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [machine.serverId, supportsDirectoryQuery, machine.accountUserId],
   );
   const displayModeMenuRef = useRef<HTMLDivElement | null>(null);
   // Seeded from viewport's own (possibly restored) initial value, not the
@@ -3923,6 +3926,12 @@ export function RemoteDesktopPanel({
   const fetchFile = async (requestedPath: string) => {
     const path = requestedPath.trim();
     if (!path) return;
+    // Capture account scope at initiation so deferred file-handle creation after
+    // awaiting a save-destination picker uses the machine owner active at start.
+    const fetchAccountScope = resolveExplicitTargetAccountScope(
+      machine.accountUserId,
+      Boolean(machine.accountBadge),
+    );
     const transferWs = ws?.targetsServer(machine.serverId) ? ws : null;
     let destination: DirectPreviewDownloadDestination | null = null;
     if (transferWs) {
@@ -3952,10 +3961,6 @@ export function RemoteDesktopPanel({
     setTransferError(null);
     let handedOffToBrowser = false;
     try {
-      const fetchAccountScope = resolveExplicitTargetAccountScope(
-        machine.accountUserId,
-        Boolean(machine.accountBadge),
-      );
       const attachment = fetchAccountScope
         ? await createMachineFileHandle(machine.serverId, path, controller.signal, fetchAccountScope)
         : await createMachineFileHandle(machine.serverId, path, controller.signal);

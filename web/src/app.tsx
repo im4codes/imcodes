@@ -2656,6 +2656,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       server.accountUserId,
       companionAccountsRef.current.length > 0
         || companionServersRef.current.length > 0
+        || companionSharedEntriesRef.current.some((e) => e.serverId === server.id)
         || Boolean(server.accountBadge),
     ) ?? {}
   ), []);
@@ -2759,7 +2760,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const message = err instanceof Error ? err.message : String(err);
       try { window.alert(trans('server.delete_error', { error: message })); } catch { /* ignore */ }
     }
-  }, [selectedServerId, trans]);
+  }, [selectedServerId, serverAccountScope, trans]);
 
   const mergeSharedEntryList = useCallback((
     primaryEntries: readonly SharedEntrySummary[],

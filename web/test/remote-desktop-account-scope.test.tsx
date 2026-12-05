@@ -17,11 +17,13 @@ const {
   createMachineFileHandleSpy,
   downloadAttachmentSpy,
   fetchRequests,
+  selectPreviewDownloadDestinationSpy,
 } = vi.hoisted(() => ({
   adapterInstances: [] as Array<{ serverId: string; options?: Record<string, unknown>; destroyCount: number }>,
   createMachineFileHandleSpy: vi.fn(),
   downloadAttachmentSpy: vi.fn(async () => undefined),
   fetchRequests: [] as Array<{ url: string; auth: string | null }>,
+  selectPreviewDownloadDestinationSpy: vi.fn(async () => null),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -116,7 +118,7 @@ vi.mock('../src/direct-file-transfer.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/direct-file-transfer.js')>();
   return {
     ...actual,
-    selectPreviewDownloadDestination: vi.fn(async () => null),
+    selectPreviewDownloadDestination: (...args: unknown[]) => selectPreviewDownloadDestinationSpy(...args),
   };
 });
 
@@ -155,6 +157,7 @@ describe('RemoteDesktopPanel multi-account target pinning and single-account ari
     adapterInstances.length = 0;
     createMachineFileHandleSpy.mockClear();
     downloadAttachmentSpy.mockClear();
+    selectPreviewDownloadDestinationSpy.mockReset().mockResolvedValue(null);
     fetchRequests.length = 0;
     api.clearCompanionAccountState();
     api.setSelectedServerAccountScope(null);
@@ -291,5 +294,68 @@ describe('RemoteDesktopPanel multi-account target pinning and single-account ari
       { accountUserId: 'user_b' },
     );
     expect(fetchRequests.every((r) => r.auth === 'Bearer tok_b')).toBe(true);
+  });
+
+  it('retains adapter instance across companion login/logout rerenders and keeps initiation-time account scope for deferred file-handle creation', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fetchRequests.push({ url, auth: new Headers(init?.headers).get('Authorization') });
+      if (url.includes('/machine-directories')) {
+        return jsonResponse({ ok: true, resolvedPath: '/remote/dir', entries: [] });
+      }
+      return jsonResponse({ ok: true, attachment: { id: 'att-deferred' } });
+    }));
+    api.configure('https://app.example.com');
+    api.configureExpectedUserId('user_home');
+
+    const primaryMachine = {
+      serverId: 'srv_overlap',
+      refName: 'primary-box',
+      displayName: 'Primary Box',
+      online: true,
+      capabilities: [
+        REMOTE_DESKTOP_CAPABILITY,
+        FILE_TRANSFER_DIRECTORY_CAPABILITY,
+        FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY,
+        FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
+      ],
+    };
+
+    // Start in single-account mode -> adapter created without accountUserId.
+    const view = render(<RemoteDesktopPanel machine={primaryMachine} onClose={vi.fn()} />);
+    expect(adapterInstances).toHaveLength(1);
+    expect(adapterInstances[0]?.options).toEqual({ supportsQuery: true });
+
+    // Companion joins and active UI scope switches to user_b -> rerendering primary keeps adapter alive without recreate churn,
+    // and deferred fsListDir resolves via explicit primary null.
+    api.setCompanionTokenEntries([{ userId: 'user_b', token: 'tok_b', expiresAt: Date.now() + 60_000 }]);
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: 'user_b' });
+    view.rerender(<RemoteDesktopPanel machine={{ ...primaryMachine, accountBadge: 'Primary' }} onClose={vi.fn()} />);
+    expect(adapterInstances).toHaveLength(1);
+    expect(adapterInstances[0]?.destroyCount).toBe(0);
+
+    act(() => { (view.getByRole('button', { name: 'remote_desktop.files' }) as HTMLButtonElement).click(); });
+    act(() => { (view.getByRole('button', { name: 'trigger-ls' }) as HTMLButtonElement).click(); });
+    await vi.waitFor(() => expect(fetchRequests.length).toBeGreaterThanOrEqual(1));
+    expect(fetchRequests[0]?.auth).toBeNull();
+
+    // Deferred file fetch after awaiting destination picker keeps initiation-time companion scope even if scope toggles while waiting.
+    let resolveDest!: (val: null) => void;
+    selectPreviewDownloadDestinationSpy.mockImplementationOnce(() => new Promise<null>((r) => { resolveDest = r; }));
+    const ws = { targetsServer: () => true } as any;
+    view.rerender(<RemoteDesktopPanel machine={{ ...primaryMachine, accountUserId: 'user_b' }} ws={ws} onClose={vi.fn()} />);
+    act(() => { (view.getByRole('button', { name: 'select-file' }) as HTMLButtonElement).click(); });
+    act(() => { (view.getByRole('button', { name: 'remote_desktop.fetch_to_local' }) as HTMLButtonElement).click(); });
+    await vi.waitFor(() => expect(selectPreviewDownloadDestinationSpy).toHaveBeenCalledTimes(1));
+
+    api.setSelectedServerAccountScope({ serverId: 'srv_overlap', accountUserId: null });
+    resolveDest(null);
+    await vi.waitFor(() => expect(createMachineFileHandleSpy).toHaveBeenCalledTimes(1));
+    expect(createMachineFileHandleSpy).toHaveBeenCalledWith(
+      'srv_overlap',
+      '/remote/dir/file.txt',
+      expect.any(AbortSignal),
+      { accountUserId: 'user_b' },
+    );
   });
 });

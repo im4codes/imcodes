@@ -64,12 +64,13 @@ export class MachineDirectoryWsAdapter {
     const controller = new AbortController();
     this.controllers.add(controller);
     const query = this.options.supportsQuery ? options?.query : undefined;
+    const accountScope = resolveExplicitTargetAccountScope(this.options.accountUserId);
     void listMachineDirectories(
       this.serverId,
       path,
       controller.signal,
       query,
-      resolveExplicitTargetAccountScope(this.options.accountUserId),
+      ...(accountScope ? [accountScope] : []),
     ).then((result) => {
       this.emit({
         type: 'fs.ls_response',

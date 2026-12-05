@@ -74,6 +74,18 @@ vi.mock('../../src/components/SessionControls.js', () => ({
   SessionControls: (props: any) => sessionControlsSpy(props),
 }));
 
+const { cancelSessionViaHttpSpy } = vi.hoisted(() => ({
+  cancelSessionViaHttpSpy: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../../src/api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/api.js')>();
+  return {
+    ...actual,
+    cancelSessionViaHttp: (...args: unknown[]) => cancelSessionViaHttpSpy(...args),
+  };
+});
+
 import { takeTrackedShareCancel } from '../../src/share-cancel-feedback.js';
 import { SubSessionCard } from '../../src/components/SubSessionCard.js';
 import type { SubSession } from '../../src/hooks/useSubSessions.js';
@@ -990,5 +1002,47 @@ describe('SubSessionCard', () => {
     );
     const card = view.container.querySelector('.subcard');
     expect(card?.classList.contains('incognito')).toBe(true);
+  });
+
+  it('preserves 2-arg cancelSessionViaHttp arity in single-account mode and forwards explicit accountUserId when defined', () => {
+    for (const accountUserId of [undefined, null, 'usr-comp'] as const) {
+      cancelSessionViaHttpSpy.mockClear();
+      const ws = {
+        sendSessionCommandUrgent: vi.fn(() => {
+          throw new Error('ws disconnected');
+        }),
+        getExplicitAccountUserId: () => accountUserId,
+      };
+      const view = render(
+        <SubSessionCard
+          sub={makeSubSession({ runtimeType: 'transport' as any, type: 'claude-code-sdk', state: 'running' } as any)}
+          ws={ws as any}
+          serverId="srv-1"
+          connected={true}
+          isOpen={false}
+          onOpen={vi.fn()}
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+        />,
+      );
+
+      const stopBtn = view.container.querySelector('.subcard-stop-btn') as HTMLButtonElement;
+      expect(stopBtn).not.toBeNull();
+      fireEvent.click(stopBtn);
+
+      expect(cancelSessionViaHttpSpy).toHaveBeenCalledTimes(1);
+      if (accountUserId === undefined) {
+        expect(cancelSessionViaHttpSpy.mock.calls[0]).toHaveLength(2);
+        expect(cancelSessionViaHttpSpy).toHaveBeenCalledWith('srv-1', expect.objectContaining({ sessionName: 'deck_sub_sub-card-1' }));
+      } else {
+        expect(cancelSessionViaHttpSpy.mock.calls[0]).toHaveLength(3);
+        expect(cancelSessionViaHttpSpy).toHaveBeenCalledWith(
+          'srv-1',
+          expect.objectContaining({ sessionName: 'deck_sub_sub-card-1' }),
+          { accountUserId },
+        );
+      }
+      view.unmount();
+    }
   });
 });
