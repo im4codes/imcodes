@@ -1796,7 +1796,7 @@ function isSameLogicalSessionInstance(
 
 async function resumeTransportRuntimeAfterLoss(
   record: SessionRecord,
-  expectedOwner?: { expectedInstanceId?: string; expectedCreatedAt?: number },
+  expectedOwner?: { expectedInstanceId?: string; expectedCreatedAt?: number; skipAutoHandoff?: boolean },
 ): Promise<void> {
   if (isIncognitoSession(record)) {
     throw new Error('Incognito conversation ended; start a new session instead of resuming history.');
@@ -1828,24 +1828,43 @@ async function resumeTransportRuntimeAfterLoss(
   }
   if (isUnrecoverableAgySession({ ...latest, hasLiveRuntime: false }) && !isIncognitoSession(latest)) {
     const sm = await import('../agent/session-manager.js');
-    if (typeof sm.ensureTransportRuntimeAvailable === 'function') {
-      await sm.ensureTransportRuntimeAvailable(latest.name, {
+    if (typeof sm.ensureTransportRuntimeAvailableWithOutcome === 'function') {
+      const result = await sm.ensureTransportRuntimeAvailableWithOutcome(latest.name, {
         bypassBackoff: true,
         expectedSessionInstanceId: expectedInstanceId,
         expectedCreatedAt,
-        pendingInputInstanceId: expectedInstanceId,
-        rethrowOnAutoHandoffFailure: true,
+        skipAutoHandoff: expectedOwner?.skipAutoHandoff,
       });
       const afterRecord = getSession(latest.name);
       if (!isSameLogicalSessionInstance(afterRecord, expectedInstanceId, expectedCreatedAt)) {
         throw new Error(`Session ${latest.name} ownership changed during recovery`);
       }
-      if (!getTransportRuntime(latest.name)?.providerSessionId) {
-        throw new Error(AGY_UNRECOVERABLE_SESSION_MESSAGE);
+      if (result.runtime?.providerSessionId || getTransportRuntime(latest.name)?.providerSessionId) {
+        return;
       }
+      if (result.autoHandoffError) {
+        const handoffErr = result.autoHandoffError instanceof Error
+          ? result.autoHandoffError
+          : new Error(String(result.autoHandoffError));
+        throw Object.assign(handoffErr, { agyResumeUnavailable: true });
+      }
+      // Transient restore failure or aborted/skipped auto-handoff (e.g. STOP cleared pending input):
+      // return quietly so queued messages remain intact without emitting AGY_RESUME_UNAVAILABLE.
       return;
     }
-    await relaunchSessionWithSettings(latest, { fresh: true, handoff: true });
+    if (typeof sm.ensureTransportRuntimeAvailable === 'function') {
+      await sm.ensureTransportRuntimeAvailable(latest.name, {
+        bypassBackoff: true,
+        expectedSessionInstanceId: expectedInstanceId,
+        expectedCreatedAt,
+        skipAutoHandoff: expectedOwner?.skipAutoHandoff,
+        rethrowOnAutoHandoffFailure: true,
+      });
+      return;
+    }
+    if (!expectedOwner?.skipAutoHandoff) {
+      await relaunchSessionWithSettings(latest, { fresh: true, handoff: true });
+    }
     return;
   }
   // Resume opts (provider resume ids threaded back) are built by the shared
@@ -6595,8 +6614,6 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
   if (!transportRuntime && isTransportSession) {
     const currentEnqueueRecord = record;
-    const autoHandoffAgy = isUnrecoverableAgySession({ ...currentEnqueueRecord, hasLiveRuntime: false })
-      && !isIncognitoSession(currentEnqueueRecord);
     // No runtime — provider is still (re)connecting. Queue the message for
     // automatic redelivery once `restoreTransportSessions()` rebuilds the
     // runtime instead of dropping it on the floor.
@@ -6659,12 +6676,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       supervisionAutomation.queueTaskIntent(sessionName, effectiveId, displayText, supervisionSnapshot);
     }
     const queued = getResendEntries(sessionName);
-    const infoMsg = autoHandoffAgy
-      ? `⏳ Agent ${providerLabel} cannot resume the old session — handing off to a new conversation and sending ${queued.length} queued message${queued.length === 1 ? '' : 's'} automatically.`
-      : `⏳ Agent ${providerLabel} is restoring — ${queued.length} queued message${queued.length === 1 ? '' : 's'} will send automatically once ready.`;
-    const infoDetail = autoHandoffAgy
-      ? `Agent ${providerLabel} is handing off`
-      : `Agent ${providerLabel} is restoring`;
+    const infoMsg = `⏳ Agent ${providerLabel} is restoring — ${queued.length} queued message${queued.length === 1 ? '' : 's'} will send automatically once ready.`;
+    const infoDetail = `Agent ${providerLabel} is restoring`;
     timelineEmitter.emit(
       sessionName,
       'assistant.text',
@@ -6712,7 +6725,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
         const resumeErr = describeTransportSendError(err);
         const latestFailed = getSession(sessionName);
         if (!isSameLogicalSessionInstance(latestFailed, capturedInstanceId, capturedCreatedAt)) return;
-        const payload = isUnrecoverableAgySession({ ...latestFailed, hasLiveRuntime: false })
+        const payload = (err as { agyResumeUnavailable?: boolean } | null)?.agyResumeUnavailable === true
           ? createDaemonUserNoticePayload(DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)
           : attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED, `⚠️ Auto-resume failed: ${resumeErr}. Restart the session manually to recover.`, { detail: resumeErr });
         timelineEmitter.emit(
@@ -6727,9 +6740,6 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
   }
   if (transportRuntime && !transportRuntime.providerSessionId) {
     const currentEnqueueRecord = record;
-    const autoHandoffAgy = !!currentEnqueueRecord
-      && isUnrecoverableAgySession({ ...currentEnqueueRecord, hasLiveRuntime: false })
-      && !isIncognitoSession(currentEnqueueRecord);
     // Runtime object is registered but its provider session id is null —
     // typically after a cancel or mid-init error left it stuck. Tear it down,
     // queue the user's message for resend, and kick off a resume (or auto-handoff
@@ -6783,12 +6793,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       supervisionAutomation.queueTaskIntent(sessionName, effectiveId, displayText, supervisionSnapshot);
     }
     const queued = getResendEntries(sessionName);
-    const infoMsg = autoHandoffAgy
-      ? `⏳ Provider ${providerLabel} cannot resume the old session — handing off to a new conversation and auto-resending ${queued.length} queued message${queued.length === 1 ? '' : 's'} once ready.`
-      : `⏳ Provider ${providerLabel} runtime is recovering — will auto-resend ${queued.length} queued message${queued.length === 1 ? '' : 's'} once it is back.`;
-    const infoDetail = autoHandoffAgy
-      ? `Provider ${providerLabel} runtime is handing off`
-      : `Provider ${providerLabel} runtime is recovering`;
+    const infoMsg = `⏳ Provider ${providerLabel} runtime is recovering — will auto-resend ${queued.length} queued message${queued.length === 1 ? '' : 's'} once it is back.`;
+    const infoDetail = `Provider ${providerLabel} runtime is recovering`;
     timelineEmitter.emit(
       sessionName,
       'assistant.text',
@@ -6836,7 +6842,7 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
           const resumeErr = describeTransportSendError(err);
           const latestFailed = getSession(sessionName);
           if (!isSameLogicalSessionInstance(latestFailed, capturedInstanceId, capturedCreatedAt)) return;
-          const payload = isUnrecoverableAgySession({ ...latestFailed, hasLiveRuntime: false })
+          const payload = (err as { agyResumeUnavailable?: boolean } | null)?.agyResumeUnavailable === true
             ? createDaemonUserNoticePayload(DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)
             : attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED, `⚠️ Auto-resume failed: ${resumeErr}. Restart the session manually to recover.`, { detail: resumeErr });
           timelineEmitter.emit(
@@ -7797,9 +7803,16 @@ async function handleAppendQueuedTransportMessages(cmd: Record<string, unknown>,
   }
 
   if (!runtime.providerSessionId && record) {
+    const appendInstanceId = record.sessionInstanceId?.trim();
+    const appendCreatedAt = record.createdAt;
     void runExclusiveSessionRelaunch(sessionName, async () => {
       try {
-        await resumeTransportRuntimeAfterLoss(record);
+        const live = getSession(sessionName);
+        if (!isSameLogicalSessionInstance(live, appendInstanceId, appendCreatedAt)) return;
+        await resumeTransportRuntimeAfterLoss(live, {
+          expectedInstanceId: appendInstanceId,
+          expectedCreatedAt: appendCreatedAt,
+        });
       } catch (err) {
         logger.error({ err, sessionName }, 'auto-resume after append with missing provider session id failed');
       }
@@ -8197,6 +8210,8 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
     }
     const runtime = getTransportRuntime(session);
     if (!runtime?.providerSessionId && record && !isUnrecoverableAgySession({ ...record, hasLiveRuntime: false })) {
+      const subInstanceId = record.sessionInstanceId?.trim();
+      const subCreatedAt = record.createdAt;
       // A browser subscription is the daemon's strongest signal that this
       // transport session is active/visible after a daemon restart. Warm-restore
       // it here so the user's next message does not have to be the thing that
@@ -8206,7 +8221,13 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
       // unwanted fresh handoff sessions.
       void runExclusiveSessionRelaunch(session, async () => {
         try {
-          await resumeTransportRuntimeAfterLoss(record);
+          const live = getSession(session);
+          if (!isSameLogicalSessionInstance(live, subInstanceId, subCreatedAt)) return;
+          await resumeTransportRuntimeAfterLoss(live, {
+            expectedInstanceId: subInstanceId,
+            expectedCreatedAt: subCreatedAt,
+            skipAutoHandoff: true,
+          });
         } catch (err) {
           logger.warn({ err, session, agentType: record.agentType }, 'Transport warm restore from browser subscription failed');
         }

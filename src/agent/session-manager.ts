@@ -1380,6 +1380,8 @@ export interface LaunchOpts extends SessionIncognitoConfig {
   preparePendingHandoff?: (runtime: TransportSessionRuntime) => void;
   /** Internal: keep prior restore backoff on failed launch (used by auto-handoff fallback). */
   preserveRestoreBackoffOnFailure?: boolean;
+  /** Internal: pre-initialize guard to abort automatic handoff if queued input/owner disappeared. */
+  beforeLaunchCommit?: () => boolean;
   /** Internal: invoked after `postLaunch` and initial context injection finish. */
   onPostLaunchReady?: () => Promise<unknown> | unknown;
   /** Internal: queue-protected pre-connected provider passed by connect-time sync in provider-registry. */
@@ -1679,7 +1681,7 @@ function isPresetCompatibleAgentSwitch(sourceAgentType: string, targetAgentType:
 export async function relaunchSessionWithSettings(
   record: SessionRecord,
   overrides: SessionRelaunchOverrides = {},
-  options?: { deadlineAt?: number; preserveRestoreBackoffOnFailure?: boolean },
+  options?: { deadlineAt?: number; preserveRestoreBackoffOnFailure?: boolean; beforeLaunchCommit?: () => boolean },
 ): Promise<void> {
   assertBeforeRestartDeadline(options?.deadlineAt);
   const launchGeneration = advanceCrossVendorHandoffLaunchGeneration(record.name);
@@ -1903,6 +1905,7 @@ export async function relaunchSessionWithSettings(
       ...(isPrivate ? { incognito: true } : {}),
       handoffLaunchGeneration: launchGeneration,
       ...(options?.preserveRestoreBackoffOnFailure ? { preserveRestoreBackoffOnFailure: true } : {}),
+      ...(options?.beforeLaunchCommit ? { beforeLaunchCommit: options.beforeLaunchCommit } : {}),
       ...(handoffPromise ? {
         preparePendingHandoff: (rt: TransportSessionRuntime) => {
           preparedTransportRuntime = rt;
@@ -5525,6 +5528,9 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       throw new Error(`Provider ${agentType} changed before session initialize`);
     }
   }
+  if (opts.beforeLaunchCommit && !opts.beforeLaunchCommit()) {
+    throw Object.assign(new Error('Auto-handoff aborted: no owned pending input or session state changed'), { autoHandoffAborted: true });
+  }
   await runtime.initialize({
     ...(opts.incognito ? { incognito: true } : {}),
     sessionKey: effectiveSessionKey,
@@ -5827,11 +5833,20 @@ interface TransportRecoveryEntry {
   sessionInstanceId?: string;
   createdAt?: number;
   allowAutoHandoff: boolean;
+  outcome?: TransportRestoreOutcome;
+  autoHandoffAttempted: boolean;
+  autoHandoffError?: unknown;
+}
+
+export interface EnsureTransportRuntimeResult {
+  runtime: TransportSessionRuntime | undefined;
+  outcome?: TransportRestoreOutcome;
+  autoHandoffAttempted: boolean;
   autoHandoffError?: unknown;
 }
 
 interface TransportAutoHandoffEntry {
-  promise: Promise<void>;
+  promise: Promise<boolean>;
   sessionInstanceId?: string;
   createdAt?: number;
 }
@@ -5843,7 +5858,7 @@ function isSameSessionOwnerRecord(
   candidate: Pick<SessionRecord, 'sessionInstanceId' | 'createdAt'> | null | undefined,
   expectedInstanceId?: string,
   expectedCreatedAt?: number,
-): candidate is Pick<SessionRecord, 'sessionInstanceId' | 'createdAt'> {
+): boolean {
   if (!candidate) return false;
   if (expectedInstanceId) {
     return candidate.sessionInstanceId?.trim() === expectedInstanceId;
@@ -5891,27 +5906,32 @@ async function runCoalescedUnrecoverableAgyAutoHandoff(
   record: SessionRecord,
   expectedInstanceId?: string,
   expectedCreatedAt?: number,
-): Promise<void> {
+): Promise<boolean> {
   const ownerInstanceId = expectedInstanceId ?? record.sessionInstanceId?.trim();
   const ownerCreatedAt = expectedCreatedAt ?? record.createdAt;
   const existingHandoff = transportAgyAutoHandoffs.get(record.name);
   if (existingHandoff) {
-    await existingHandoff.promise;
+    const existingAttempted = await existingHandoff.promise;
     const afterExisting = getSession(record.name);
-    if (!isSameSessionOwnerRecord(afterExisting, ownerInstanceId, ownerCreatedAt)) return;
-    if (getTransportRuntime(record.name)?.providerSessionId) return;
+    if (!afterExisting || !isSameSessionOwnerRecord(afterExisting, ownerInstanceId, ownerCreatedAt)) return false;
+    if (getTransportRuntime(record.name)?.providerSessionId) return true;
     if (ownerInstanceId
       ? existingHandoff.sessionInstanceId === ownerInstanceId
       : !existingHandoff.sessionInstanceId && existingHandoff.createdAt === ownerCreatedAt) {
-      return;
+      return existingAttempted;
     }
   }
-  const handoff = (async () => {
+  const isAutoHandoffAuthorizedFor = (cur: SessionRecord | null | undefined): cur is SessionRecord => Boolean(
+    cur
+    && !isIncognitoSession(cur)
+    && isSameSessionOwnerRecord(cur, ownerInstanceId, ownerCreatedAt)
+    && !getTransportRuntime(cur.name)?.providerSessionId
+    && isUnrecoverableAgySession({ ...cur, hasLiveRuntime: false })
+    && hasOwnedPendingTransportInput(cur.name, cur),
+  );
+  const handoff = (async (): Promise<boolean> => {
     const latest = getSession(record.name);
-    if (!latest || isIncognitoSession(latest)) return;
-    if (!isSameSessionOwnerRecord(latest, ownerInstanceId, ownerCreatedAt)) return;
-    if (getTransportRuntime(latest.name)?.providerSessionId) return;
-    if (!isUnrecoverableAgySession({ ...latest, hasLiveRuntime: false })) return;
+    if (!isAutoHandoffAuthorizedFor(latest)) return false;
     // Preserve any unbound runtime queue before fresh handoff relaunch; never clearResend.
     const unboundRuntime = getTransportRuntime(latest.name);
     if (unboundRuntime) {
@@ -5921,8 +5941,16 @@ async function runCoalescedUnrecoverableAgyAutoHandoff(
         : stopTransportRuntimeSession(latest.name)).catch(() => {});
     }
     const afterStop = getSession(record.name);
-    if (!afterStop || !isSameSessionOwnerRecord(afterStop, ownerInstanceId, ownerCreatedAt)) return;
-    await relaunchSessionWithSettings(afterStop, { fresh: true, handoff: true }, { preserveRestoreBackoffOnFailure: true });
+    if (!isAutoHandoffAuthorizedFor(afterStop)) return false;
+    await relaunchSessionWithSettings(
+      afterStop,
+      { fresh: true, handoff: true },
+      {
+        preserveRestoreBackoffOnFailure: true,
+        beforeLaunchCommit: () => isAutoHandoffAuthorizedFor(getSession(record.name)),
+      },
+    );
+    return true;
   })();
   const entry: TransportAutoHandoffEntry = {
     promise: handoff,
@@ -5931,7 +5959,7 @@ async function runCoalescedUnrecoverableAgyAutoHandoff(
   };
   transportAgyAutoHandoffs.set(record.name, entry);
   try {
-    await handoff;
+    return await handoff;
   } finally {
     if (transportAgyAutoHandoffs.get(record.name) === entry) {
       transportAgyAutoHandoffs.delete(record.name);
@@ -5947,7 +5975,7 @@ async function runCoalescedUnrecoverableAgyAutoHandoff(
  * it in the startup queue. Concurrent callers await the same recovery instead
  * of observing the missing runtime and failing or launching duplicates.
  */
-export async function ensureTransportRuntimeAvailable(
+export async function ensureTransportRuntimeAvailableWithOutcome(
   sessionName: string,
   options: {
     /** A message was just delivered to this session: attempt the restore even inside a backoff window. */
@@ -5956,48 +5984,87 @@ export async function ensureTransportRuntimeAvailable(
     expectedSessionInstanceId?: string;
     /** Fallback owning createdAt when caller record has no sessionInstanceId. */
     expectedCreatedAt?: number;
-    /** Explicit instance id proving input was admitted for THIS logical instance. */
-    pendingInputInstanceId?: string;
     /** Skip automatic handoff fallback (e.g. passive browser subscribe warm-restore with no input). */
     skipAutoHandoff?: boolean;
     /** Rethrow auto-handoff failure so interactive callers can surface it immediately. */
     rethrowOnAutoHandoffFailure?: boolean;
   } = {},
-): Promise<TransportSessionRuntime | undefined> {
+): Promise<EnsureTransportRuntimeResult> {
   // Recovery launches/restores a runtime and drains its queue: daemon-only work.
-  if (isNonDaemonProcess()) return undefined;
+  if (isNonDaemonProcess()) return { runtime: undefined, autoHandoffAttempted: false };
   const initialRecord = getSession(sessionName);
-  if (!initialRecord) return undefined;
+  if (!initialRecord) return { runtime: undefined, autoHandoffAttempted: false };
   const expectedInstanceId = options.expectedSessionInstanceId?.trim() || initialRecord.sessionInstanceId?.trim();
   const expectedCreatedAt = options.expectedCreatedAt ?? initialRecord.createdAt;
   if (!isSameSessionOwnerRecord(initialRecord, expectedInstanceId, expectedCreatedAt)) {
-    return undefined;
+    return { runtime: undefined, autoHandoffAttempted: false };
   }
   const existing = getTransportRuntime(sessionName);
-  if (existing?.providerSessionId) return existing;
+  if (existing?.providerSessionId) {
+    return {
+      runtime: existing,
+      outcome: {
+        status: 'bound',
+        sessionInstanceId: initialRecord.sessionInstanceId?.trim(),
+        fingerprint: transportRestoreFingerprint(initialRecord),
+      },
+      autoHandoffAttempted: false,
+    };
+  }
 
   // A restore that already proved permanently unbound for this exact record
   // state is not retried until its backoff window ends or the record/provider
   // changes (fingerprint / provider reconnect). Sends bypass this.
   if (!options.bypassBackoff) {
-    if (isTransportRestoreBackedOff(sessionName, transportRestoreFingerprint(initialRecord))) return undefined;
+    if (isTransportRestoreBackedOff(sessionName, transportRestoreFingerprint(initialRecord))) {
+      return {
+        runtime: undefined,
+        outcome: {
+          status: 'definitive_unbound',
+          sessionInstanceId: initialRecord.sessionInstanceId?.trim(),
+          fingerprint: transportRestoreFingerprint(initialRecord),
+        },
+        autoHandoffAttempted: false,
+      };
+    }
   }
 
   let recoveryEntry = transportRuntimeRecoveries.get(sessionName);
   if (recoveryEntry) {
     await recoveryEntry.promise.catch(() => {});
     const afterWait = getSession(sessionName);
-    if (!isSameSessionOwnerRecord(afterWait, expectedInstanceId, expectedCreatedAt)) return undefined;
+    if (!afterWait || !isSameSessionOwnerRecord(afterWait, expectedInstanceId, expectedCreatedAt)) {
+      return { runtime: undefined, autoHandoffAttempted: false };
+    }
     const afterRuntime = getTransportRuntime(sessionName);
-    if (afterRuntime?.providerSessionId) return afterRuntime;
+    if (afterRuntime?.providerSessionId) {
+      return {
+        runtime: afterRuntime,
+        outcome: {
+          status: 'bound',
+          sessionInstanceId: afterWait.sessionInstanceId?.trim(),
+          fingerprint: transportRestoreFingerprint(afterWait),
+        },
+        autoHandoffAttempted: recoveryEntry.autoHandoffAttempted,
+      };
+    }
     const sameInstanceRecovery = expectedInstanceId
       ? recoveryEntry.sessionInstanceId === expectedInstanceId
       : !recoveryEntry.sessionInstanceId && recoveryEntry.createdAt === expectedCreatedAt;
-    if (sameInstanceRecovery && (recoveryEntry.allowAutoHandoff || options.skipAutoHandoff)) {
+    const needsRetryForNewlyQueuedOwnedInput = recoveryEntry.outcome?.status === 'definitive_unbound'
+      && !recoveryEntry.autoHandoffAttempted
+      && !options.skipAutoHandoff
+      && hasOwnedPendingTransportInput(sessionName, afterWait);
+    if (sameInstanceRecovery && (recoveryEntry.allowAutoHandoff || options.skipAutoHandoff) && !needsRetryForNewlyQueuedOwnedInput) {
       if (options.rethrowOnAutoHandoffFailure && recoveryEntry.autoHandoffError) {
         throw recoveryEntry.autoHandoffError;
       }
-      return undefined;
+      return {
+        runtime: undefined,
+        outcome: recoveryEntry.outcome,
+        autoHandoffAttempted: recoveryEntry.autoHandoffAttempted,
+        autoHandoffError: recoveryEntry.autoHandoffError,
+      };
     }
     recoveryEntry = undefined;
   }
@@ -6007,6 +6074,7 @@ export async function ensureTransportRuntimeAvailable(
     sessionInstanceId: expectedInstanceId,
     createdAt: expectedCreatedAt,
     allowAutoHandoff: !options.skipAutoHandoff,
+    autoHandoffAttempted: false,
   };
   const recovery = (async () => {
     const inFlightLaunch = transportLaunchInFlight.get(sessionName);
@@ -6017,10 +6085,24 @@ export async function ensureTransportRuntimeAvailable(
     if (inFlightHandoff) await inFlightHandoff.promise.catch(() => {});
 
     const record = getSession(sessionName);
-    if (!isSameSessionOwnerRecord(record, expectedInstanceId, expectedCreatedAt)) return;
+    if (!record || !isSameSessionOwnerRecord(record, expectedInstanceId, expectedCreatedAt)) {
+      createdEntry.outcome = {
+        status: 'stale_authority',
+        sessionInstanceId: record?.sessionInstanceId?.trim(),
+        fingerprint: record ? transportRestoreFingerprint(record) : '',
+      };
+      return;
+    }
     if (!isTransportAgent(record.agentType as AgentType) || isIncognitoSession(record)) return;
     const runtime = getTransportRuntime(sessionName);
-    if (runtime?.providerSessionId) return;
+    if (runtime?.providerSessionId) {
+      createdEntry.outcome = {
+        status: 'bound',
+        sessionInstanceId: record.sessionInstanceId?.trim(),
+        fingerprint: transportRestoreFingerprint(record),
+      };
+      return;
+    }
     if (runtime) {
       // Registered but unbound (half-dead — e.g. post-cancel / mid-init
       // error): preserve queued work before replacing it.
@@ -6031,12 +6113,18 @@ export async function ensureTransportRuntimeAvailable(
       await (preservation.preservedCount > 0
         ? stopTransportRuntimeSession(sessionName, { preserveTransportQueue: true })
         : stopTransportRuntimeSession(sessionName)).catch(() => {});
-      if (!isSameSessionOwnerRecord(getSession(sessionName), expectedInstanceId, expectedCreatedAt)) return;
+      if (!isSameSessionOwnerRecord(getSession(sessionName), expectedInstanceId, expectedCreatedAt)) {
+        createdEntry.outcome = { status: 'stale_authority', sessionInstanceId: getSession(sessionName)?.sessionInstanceId?.trim(), fingerprint: '' };
+        return;
+      }
     }
     const providerId = record.providerId ?? record.agentType;
     await ensureProviderConnected(providerId, {});
     const afterConnect = getSession(sessionName);
-    if (!isSameSessionOwnerRecord(afterConnect, expectedInstanceId, expectedCreatedAt)) return;
+    if (!afterConnect || !isSameSessionOwnerRecord(afterConnect, expectedInstanceId, expectedCreatedAt)) {
+      createdEntry.outcome = { status: 'stale_authority', sessionInstanceId: afterConnect?.sessionInstanceId?.trim(), fingerprint: '' };
+      return;
+    }
     const restoreOutcomes = new Map<string, TransportRestoreOutcome>();
     const shouldProbeViaRestore = Boolean(afterConnect.providerSessionId)
       || (providerId === AGY_SDK_PROVIDER_ID && afterConnect.agyNativeSessionState !== AGY_NATIVE_SESSION_STATE.UNSTARTED);
@@ -6047,31 +6135,40 @@ export async function ensureTransportRuntimeAvailable(
         interSessionDelayMs: 0,
         outcomes: restoreOutcomes,
       });
+      createdEntry.outcome = restoreOutcomes.get(sessionName);
     } else if (!isUnrecoverableAgySession({ ...afterConnect, hasLiveRuntime: false })) {
       await launchTransportSession(buildTransportResumeLaunchOpts(afterConnect));
     }
 
-    if (getTransportRuntime(sessionName)?.providerSessionId || options.skipAutoHandoff) return;
+    if (getTransportRuntime(sessionName)?.providerSessionId) {
+      const boundRec = getSession(sessionName) ?? afterConnect;
+      createdEntry.outcome = {
+        status: 'bound',
+        sessionInstanceId: boundRec.sessionInstanceId?.trim(),
+        fingerprint: transportRestoreFingerprint(boundRec),
+      };
+      return;
+    }
+    if (options.skipAutoHandoff) return;
     const latest = getSession(sessionName);
     if (!latest || isIncognitoSession(latest)) return;
-    if (!isSameSessionOwnerRecord(latest, expectedInstanceId, expectedCreatedAt)) return;
+    if (!isSameSessionOwnerRecord(latest, expectedInstanceId, expectedCreatedAt)) {
+      createdEntry.outcome = { status: 'stale_authority', sessionInstanceId: latest.sessionInstanceId?.trim(), fingerprint: transportRestoreFingerprint(latest) };
+      return;
+    }
     if (!isUnrecoverableAgySession({ ...latest, hasLiveRuntime: false })) return;
     if (transportLaunchInFlight.has(sessionName) || transportSessionRestoreInFlight.has(sessionName)) return;
 
     // Only auto-handoff when THIS exact restore probe confirmed a definitive unbound
     // state for THIS exact instance & fingerprint (never on transient RPC/list failures).
     const outcome = restoreOutcomes.get(sessionName);
+    createdEntry.outcome = outcome;
     if (!outcome || outcome.status !== 'definitive_unbound') return;
     if (expectedInstanceId ? outcome.sessionInstanceId !== expectedInstanceId : Boolean(outcome.sessionInstanceId)) return;
     if (outcome.fingerprint !== transportRestoreFingerprint(latest)) return;
 
-    const pendingInstanceMatch = Boolean(
-      options.pendingInputInstanceId
-      && latest.sessionInstanceId?.trim()
-      && options.pendingInputInstanceId.trim() === latest.sessionInstanceId.trim(),
-    );
-    const hasInput = pendingInstanceMatch || hasOwnedPendingTransportInput(sessionName, latest);
-    if (!hasInput) return;
+    // Require CURRENT live owned pending input (never historical capture if user stopped/cleared).
+    if (!hasOwnedPendingTransportInput(sessionName, latest)) return;
 
     // Also refuse auto-handoff if durable queued entries strictly belong to another instance.
     const pendingEntries = getResendEntries(sessionName);
@@ -6080,14 +6177,28 @@ export async function ensureTransportRuntimeAvailable(
     ));
     const bound = getTransportQueueStore().boundRecipient(sessionName);
     const hasForeignDurable = !!bound?.sessionInstanceId && bound.sessionInstanceId !== latest.sessionInstanceId;
-    if (hasForeignResend || (hasForeignDurable && !pendingInstanceMatch)) return;
+    if (hasForeignResend || hasForeignDurable) return;
 
+    createdEntry.autoHandoffAttempted = true;
     try {
-      await runCoalescedUnrecoverableAgyAutoHandoff(latest, expectedInstanceId, expectedCreatedAt);
+      const attempted = await runCoalescedUnrecoverableAgyAutoHandoff(latest, expectedInstanceId, expectedCreatedAt);
+      createdEntry.autoHandoffAttempted = attempted;
+      if (attempted && getTransportRuntime(sessionName)?.providerSessionId) {
+        const afterHandoff = getSession(sessionName) ?? latest;
+        createdEntry.outcome = {
+          status: 'bound',
+          sessionInstanceId: afterHandoff.sessionInstanceId?.trim(),
+          fingerprint: transportRestoreFingerprint(afterHandoff),
+        };
+      }
     } catch (err) {
+      if ((err as { autoHandoffAborted?: boolean } | null)?.autoHandoffAborted) {
+        createdEntry.autoHandoffAttempted = false;
+        return;
+      }
       createdEntry.autoHandoffError = err;
       const afterErr = getSession(sessionName);
-      if (isSameSessionOwnerRecord(afterErr, expectedInstanceId, expectedCreatedAt)) {
+      if (afterErr && isSameSessionOwnerRecord(afterErr, expectedInstanceId, expectedCreatedAt)) {
         noteTransportRestoreUnbound(
           afterErr.name,
           afterErr.providerId ?? afterErr.agentType,
@@ -6112,36 +6223,41 @@ export async function ensureTransportRuntimeAvailable(
     throw createdEntry.autoHandoffError;
   }
   if (!isSameSessionOwnerRecord(getSession(sessionName), expectedInstanceId, expectedCreatedAt)) {
-    return undefined;
+    return { runtime: undefined, outcome: { status: 'stale_authority', fingerprint: '' }, autoHandoffAttempted: createdEntry.autoHandoffAttempted };
   }
   const restored = getTransportRuntime(sessionName);
-  return restored?.providerSessionId ? restored : undefined;
+  return {
+    runtime: restored?.providerSessionId ? restored : undefined,
+    outcome: createdEntry.outcome,
+    autoHandoffAttempted: createdEntry.autoHandoffAttempted,
+    autoHandoffError: createdEntry.autoHandoffError,
+  };
 }
 
-/**
- * Ensure a transport session that has NO live, provider-bound runtime gets
- * (re)launched so its transport resend queue drains. This mirrors the recovery
- * the manual send path performs inline (command-handler: enqueueResend +
- * `runExclusiveSessionRelaunch` → `resumeTransportRuntimeAfterLoss`).
- *
- * Callers that deliver OUTSIDE that send path MUST call this after enqueueing to
- * resend — notably the Auto-Deliver orchestrator targeting a *deferred* transport
- * sub-session. `rebuildSubSessions` defers sub-session runtimes until first send
- * ("rebuild deferred until first send"), so a sub may have no runtime at all;
- * without this, an Auto-Deliver prompt enqueued to resend would sit there forever
- * because nothing ever creates the runtime to fire the drain. This is exactly why
- * manual sends delivered but Auto-Deliver stuck in the queue.
- *
- * No-ops when the runtime is already bound. De-duped per session; the launch
- * coalescing inside `launchTransportSession` (which drains the resend queue on
- * success) is the final concurrency guard.
- */
+export async function ensureTransportRuntimeAvailable(
+  sessionName: string,
+  options: {
+    /** A message was just delivered to this session: attempt the restore even inside a backoff window. */
+    bypassBackoff?: boolean;
+    /** Exact owning session instance id captured at ingress; aborts cleanly on replacement. */
+    expectedSessionInstanceId?: string;
+    /** Fallback owning createdAt when caller record has no sessionInstanceId. */
+    expectedCreatedAt?: number;
+    /** Skip automatic handoff fallback (e.g. passive browser subscribe warm-restore with no input). */
+    skipAutoHandoff?: boolean;
+    /** Rethrow auto-handoff failure so interactive callers can surface it immediately. */
+    rethrowOnAutoHandoffFailure?: boolean;
+  } = {},
+): Promise<TransportSessionRuntime | undefined> {
+  const result = await ensureTransportRuntimeAvailableWithOutcome(sessionName, options);
+  return result.runtime;
+}
+
 export async function ensureTransportRuntimeForPendingResend(
   sessionName: string,
   options: {
     bypassBackoff?: boolean;
     expectedSessionInstanceId?: string;
-    pendingInputInstanceId?: string;
     /**
      * A user message was just queued for this session: if the restore proves the
      * session can never be restored (permanent-by-construction), say so once per
@@ -6154,7 +6270,6 @@ export async function ensureTransportRuntimeForPendingResend(
     const runtime = await ensureTransportRuntimeAvailable(sessionName, {
       bypassBackoff: options.bypassBackoff,
       expectedSessionInstanceId: options.expectedSessionInstanceId,
-      pendingInputInstanceId: options.pendingInputInstanceId,
     });
     if (!runtime && options.notifyIfPermanentlyUnbound) emitTransportRestoreUnboundNotice(sessionName);
   } catch (err) {

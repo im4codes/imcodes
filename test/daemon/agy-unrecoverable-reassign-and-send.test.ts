@@ -781,26 +781,87 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     await flushAsync(8);
     expect(mocks.createSessionCalls.filter((c) => c.fresh)).toHaveLength(0);
     expect(getResendCount(withRouteName)).toBe(1);
+    const transientEmits = mocks.emits.filter((e) => e.session === withRouteName && e.type === 'assistant.text');
+    expect(transientEmits.some((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)).toBe(false);
+    expect(transientEmits.some((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED)).toBe(false);
+    const recoveringNotices = transientEmits.filter((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERING);
+    expect(recoveringNotices.length).toBeGreaterThan(0);
+    expect(recoveringNotices.some((e) => String(e.payload.text ?? '').includes('handing off') || String(e.payload.text ?? '').includes('cannot resume'))).toBe(false);
+
+    // Part C: unbound live runtime (!providerSessionId) + session.send while listSessions throws
+    const unboundRuntimeName = 'deck_sub_legacy_unbound_rt_transient';
+    seedLegacyAg5({
+      name: unboundRuntimeName,
+      label: 'Ag5-UnboundTransient',
+      providerSessionId: undefined,
+      providerResumeId: undefined,
+      agyNativeSessionState: AGY_NATIVE_SESSION_STATE.UNSTARTED,
+    });
+    // Start a real live runtime, then clear its bound providerSessionId & native state to enter the !providerSessionId send branch
+    await relaunchSessionWithSettings(store.getSession(unboundRuntimeName)!, { fresh: true });
+    const unboundRt = getTransportRuntime(unboundRuntimeName) as unknown as { _providerSessionId: string | null };
+    expect(unboundRt).toBeTruthy();
+    unboundRt._providerSessionId = null;
+    store.upsertSession({
+      ...store.getSession(unboundRuntimeName)!,
+      providerSessionId: undefined,
+      providerResumeId: undefined,
+      agyNativeSessionState: AGY_NATIVE_SESSION_STATE.STARTED,
+    });
+    mocks.createSessionCalls.length = 0;
+    mocks.listSessionsResult = [];
+    await handleWebCommand({ type: 'session.send', session: unboundRuntimeName, text: 'unbound runtime transient send', commandId: 'cmd-tr-unbound' }, link);
+    await flushAsync(8);
+    expect(mocks.createSessionCalls.filter((c) => c.fresh)).toHaveLength(0);
+    expect(getResendCount(unboundRuntimeName)).toBe(1);
+    const unboundTransientEmits = mocks.emits.filter((e) => e.session === unboundRuntimeName && e.type === 'assistant.text');
+    expect(unboundTransientEmits.some((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)).toBe(false);
+    expect(unboundTransientEmits.some((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED)).toBe(false);
+    const unboundRecovering = unboundTransientEmits.filter((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.TRANSPORT_RECOVERING);
+    expect(unboundRecovering.length).toBeGreaterThan(0);
+    expect(unboundRecovering.some((e) => String(e.payload.text ?? '').includes('handing off') || String(e.payload.text ?? '').includes('cannot resume'))).toBe(false);
 
     // Recovery: listSessions recovers with unique native ID -> resumes without fresh handoff & delivers queued work ONCE
     mocks.listSessionsError = undefined;
     mocks.listSessionsResult = [
       { key: 'native-recovered-no-route', displayName: 'Ag5-NoRoute', directory: home },
       { key: 'native-recovered-transient-send', displayName: 'Ag5-TransientSend', directory: home },
+      { key: 'native-recovered-unbound-rt', displayName: 'Ag5-UnboundTransient', directory: home },
     ];
     await ensureTransportRuntimeForPendingResend(noRouteName, { bypassBackoff: true });
     await ensureTransportRuntimeForPendingResend(withRouteName, { bypassBackoff: true });
+    await ensureTransportRuntimeForPendingResend(unboundRuntimeName, { bypassBackoff: true });
     await vi.waitFor(() => expect(getResendCount(noRouteName)).toBe(0));
     await vi.waitFor(() => expect(getResendCount(withRouteName)).toBe(0));
-    await vi.waitFor(() => expect(mocks.sentPayloads.length).toBeGreaterThanOrEqual(2));
+    await vi.waitFor(() => expect(getResendCount(unboundRuntimeName)).toBe(0));
+    await vi.waitFor(() => expect(mocks.sentPayloads.length).toBeGreaterThanOrEqual(3));
 
     expect(mocks.createSessionCalls.filter((c) => c.fresh)).toHaveLength(0);
     expect(mocks.createSessionCalls.map((c) => c.resumeId)).toEqual(
-      expect.arrayContaining(['native-recovered-no-route', 'native-recovered-transient-send']),
+      expect.arrayContaining(['native-recovered-no-route', 'native-recovered-transient-send', 'native-recovered-unbound-rt']),
     );
     expect(mocks.sentPayloads.map((p) => p.payload)).toEqual(
-      expect.arrayContaining(['survive transient list failure', 'send during transient list outage']),
+      expect.arrayContaining(['survive transient list failure', 'send during transient list outage', 'unbound runtime transient send']),
     );
+
+    // Part D: confirmed definitive_unbound + actual auto-handoff failure -> emits AGY_RESUME_UNAVAILABLE ONLY on real handoff failure
+    const failHandoffName = 'deck_sub_confirmed_handoff_fail';
+    seedLegacyAg5({
+      name: failHandoffName,
+      label: 'Ag5-ConfirmedHandoffFail',
+      providerSessionId: 'route-gone',
+      providerResumeId: undefined,
+      agyNativeSessionState: AGY_NATIVE_SESSION_STATE.STARTED,
+    });
+    mocks.listSessionsResult = [];
+    mocks.createSessionFails = true;
+    await handleWebCommand({ type: 'session.send', session: failHandoffName, text: 'send when handoff fails', commandId: 'cmd-hf-fail' }, link);
+    await flushAsync(8);
+    mocks.createSessionFails = false;
+    const failEmits = mocks.emits.filter((e) => e.session === failHandoffName && e.type === 'assistant.text');
+    expect(failEmits.some((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)).toBe(true);
+    expect(failEmits.some((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED)).toBe(false);
+    expect(getResendCount(failHandoffName)).toBe(1);
   });
 
   it('P0-2 counterexample: aborts cleanly without stamping or auto-handoff when session is replaced mid-send or mid-listSessions', async () => {
@@ -854,6 +915,13 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     // Gate B: listSessions RPC in-flight -> replaced mid-RPC -> must NOT launch/handoff new instance
     const gateBName = 'deck_sub_replace_mid_list';
     const gateBOld = seedLegacyAg5({ name: gateBName, agyNativeSessionState: AGY_NATIVE_SESSION_STATE.STARTED });
+    expect(enqueueResend(gateBName, {
+      text: 'pending input before replacement',
+      commandId: 'cmd-gate-b',
+      clientMessageId: 'msg-gate-b',
+      queuedAt: Date.now(),
+      recipient: { sessionInstanceId: gateBOld.sessionInstanceId!, runtimeEpoch: gateBOld.runtimeEpoch! },
+    }).accepted).toBe(true);
     const listGate = deferred();
     const listEntered = deferred();
     mocks.listSessionsGate = async () => {
@@ -863,7 +931,6 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     const pendingRecovery = ensureTransportRuntimeAvailable(gateBName, {
       bypassBackoff: true,
       expectedSessionInstanceId: gateBOld.sessionInstanceId,
-      pendingInputInstanceId: gateBOld.sessionInstanceId,
     });
     await listEntered.promise;
     store.removeSession(gateBName);
@@ -873,6 +940,57 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     expect(recoveredRuntime).toBeUndefined();
     expect(mocks.createSessionCalls).toHaveLength(0);
     expect(getTransportRuntime(gateBName)).toBeUndefined();
+
+    // Gate C: public session.send queues input -> listSessions in-flight -> user STOP (session.cancel) clears queue ->
+    // listSessions finishes returning [] (definitive_unbound) -> must NOT auto-handoff or emit AGY_RESUME_UNAVAILABLE;
+    // subsequent fresh session.send MUST still auto-handoff cleanly.
+    const stopName = 'deck_sub_stop_mid_list';
+    seedLegacyAg5({ name: stopName, agyNativeSessionState: AGY_NATIVE_SESSION_STATE.STARTED });
+    mocks.listSessionsResult = [];
+    const stopListGate = deferred();
+    const stopListEntered = deferred();
+    mocks.listSessionsGate = async () => {
+      stopListEntered.resolve();
+      await stopListGate.promise;
+    };
+    mocks.createSessionCalls.length = 0;
+    mocks.sentPayloads.length = 0;
+    await handleWebCommand({
+      type: 'session.send',
+      session: stopName,
+      text: 'stopped before handoff',
+      commandId: 'cmd-stop-send',
+      clientMessageId: 'msg-stop-send',
+    }, link);
+    await stopListEntered.promise;
+    expect(getResendCount(stopName)).toBe(1);
+
+    // User clicks STOP while listSessions() is still running
+    await handleWebCommand({ type: 'session.cancel', session: stopName, commandId: 'cmd-stop-cancel' }, link);
+    expect(getResendCount(stopName)).toBe(0);
+
+    stopListGate.resolve();
+    mocks.listSessionsGate = undefined;
+    await flushAsync(8);
+
+    expect(mocks.createSessionCalls.filter((c) => c.fresh)).toHaveLength(0);
+    expect(mocks.sentPayloads).toHaveLength(0);
+    expect(getTransportRuntime(stopName)).toBeUndefined();
+    const stopEmits = mocks.emits.filter((e) => e.session === stopName && e.type === 'assistant.text');
+    expect(stopEmits.some((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE)).toBe(false);
+    expect(stopEmits.some((e) => e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.SESSION_AUTO_RESUME_FAILED)).toBe(false);
+
+    // Subsequent message on same instance still auto-handoffs cleanly and delivers ONLY the post-stop message
+    await handleWebCommand({
+      type: 'session.send',
+      session: stopName,
+      text: 'new message after stop',
+      commandId: 'cmd-after-stop',
+      clientMessageId: 'msg-after-stop',
+    }, link);
+    await vi.waitFor(() => expect(mocks.sentPayloads).toHaveLength(1));
+    expect(mocks.createSessionCalls.filter((c) => c.fresh)).toHaveLength(1);
+    expect(mocks.sentPayloads[0]!.payload).toBe('new message after stop');
   });
 
   it('P0-3 counterexample: persists early handoff pack post-commit, prevents duplicate Turn-2 injection after early consume, and drops replaced pack builds', async () => {
