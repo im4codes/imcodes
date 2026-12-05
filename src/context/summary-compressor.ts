@@ -1226,7 +1226,7 @@ export function buildCompressionPrompt(
 [2-6 bullets max when useful. Include concrete changes, commits, important files, commands, test results, or outcomes from NEW EVENTS.]
 
 ## Decisions
-[Only durable decisions/preferences/constraints, with enough context to act on them later. Omit if none.]
+[Only durable decisions/preferences/constraints, with enough context to act on them later. Omit the entire section if none. Never write empty placeholders such as "None", "无新决策", or "N/A". Exclude task-round coordination, audit status, frozen HEAD instructions, and other temporary directives.]
 
 ## User-Pinned Notes
 ${pinnedNoteBlock || '[Copy user-pinned notes verbatim here only when present. Omit filler.]'}
@@ -1447,7 +1447,9 @@ export function serializeEvents(events: LocalContextEvent[], options: SerializeE
       : typeof event.metadata?.name === 'string'
         ? event.metadata.name
         : undefined;
-    const compressed = compressToolEvent(toolName, content, event.id, maxEventChars);
+    const compressed = toolName || event.eventType === 'tool.call' || event.eventType === 'tool.result'
+      ? compressToolEvent(toolName, content, event.id, maxEventChars)
+      : content;
     const redacted = redactSensitiveText(compressed, options.extraRedactPatterns ?? []);
     parts.push(`[${event.eventType}] ${truncateEventText(redacted, maxEventChars)}`);
   }

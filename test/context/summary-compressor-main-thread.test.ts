@@ -63,6 +63,19 @@ describe('summary compressor keeps the main thread free', () => {
     expect(text).toContain(`${prose}#299`);
   });
 
+  it('keeps both ends of oversized prose but still elides unknown tool output', async () => {
+    const { serializeEvents } = await import('../../src/context/summary-compressor.js');
+    for (const eventType of ['user.turn', 'user.message', 'assistant.text', 'assistant.turn', 'decision', 'constraint', 'preference']) {
+      const text = serializeEvents([{ ...event(`HEAD-${'Long conversational prose with spaces. '.repeat(150)}-TAIL`, 1), eventType }], { maxEventChars: 200 });
+      expect(text).toContain('HEAD-');
+      expect(text).toContain('-TAIL');
+      expect(text).toContain('...[truncated]...');
+      expect(text).not.toContain('[event:');
+    }
+    const unknownTool = serializeEvents([{ ...event('x'.repeat(5000), 1), eventType: 'tool.result' }], { maxEventChars: 200 });
+    expect(unknownTool).toContain('[event:event-1 — 5KB elided, retrievable via chat_get_event]');
+  });
+
   it('bounds an event by characters, keeping its head and tail', async () => {
     const { __testing__ } = await import('../../src/context/summary-compressor.js');
     const cut = __testing__.truncateEventText(`HEAD-${'x'.repeat(5_000)}-TAIL`, 2000);

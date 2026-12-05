@@ -17,7 +17,7 @@ import {
   type SharedContextUsageContext,
 } from '../../shared/shared-context-runtime-config.js';
 import { CompressionAdmissionClosedError, compressWithSdk, computeTargetTokens, type CompressionResult } from './summary-compressor.js';
-import { isMemoryNoiseSummary, isMemoryNoiseTurn } from '../../shared/memory-noise-patterns.js';
+import { isElidedOnlyMemoryText, isMemoryNoiseSummary, isMemoryNoiseTurn, isTransientPairDirective, parseDurableMemoryItem } from '../../shared/memory-noise-patterns.js';
 import type {
   IngestContextEventResult,
   LatestRecentSummarySession,
@@ -416,7 +416,7 @@ export class MaterializationCoordinator {
     // Only memory-eligible events are used for summary generation.
     // Streaming deltas, tool calls/results, and system events are excluded.
     const events = allEvents.filter((e) => {
-      if (!isMemoryEligibleEvent(e.eventType)) return false;
+      if (!isMemoryEligibleEvent(e.eventType) || isElidedOnlyMemoryText(e.content ?? '')) return false;
       if ((e.eventType === 'assistant.text' || e.eventType === 'assistant.turn') && isMemoryNoiseTurn(e.content)) return false;
       return true;
     });
@@ -426,7 +426,7 @@ export class MaterializationCoordinator {
     );
     const hasUsableAssistantTurn = events.some((event) => event.eventType === 'assistant.text' || event.eventType === 'assistant.turn');
 
-    if (hadNoiseAssistantTurn && !hasUsableAssistantTurn) {
+    if (events.length === 0 || (hadNoiseAssistantTurn && !hasUsableAssistantTurn)) {
       const abandoned = await this.runMaterializationAbandon({
         archiveEvents: allEvents,
         archivedAt: now,
@@ -630,10 +630,17 @@ export class MaterializationCoordinator {
       }
     }
 
+    const sanitizedSummary = !compression.fromSdk || target.namespace.scope === 'personal'
+      ? compression.summary
+      : redactSensitiveText(
+          stripPinnedNotesSection(compression.summary),
+          memoryConfig.extraRedactPatterns,
+        );
+
     // Only SDK-produced summaries are ever filtered by `isMemoryNoiseSummary`.
     // A fromSdk: false result means "no real summary was produced" — the
     // fallback branch below owns that case; we don't treat it as noise.
-    if (compression.fromSdk && isMemoryNoiseSummary(compression.summary)) {
+    if (compression.fromSdk && isMemoryNoiseSummary(sanitizedSummary)) {
       const abandoned = await this.runMaterializationAbandon({
         deleteTentativeNamespace: target.namespace,
         archiveEvents: allEvents,
@@ -734,13 +741,6 @@ export class MaterializationCoordinator {
       if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
     }
 
-    const sanitizedSummary = target.namespace.scope === 'personal'
-      ? compression.summary
-      : redactSensitiveText(
-          stripPinnedNotesSection(compression.summary),
-          memoryConfig.extraRedactPatterns,
-        );
-
     // Build the summary projection input (written atomically below).
     const summaryInput: WriteProcessedProjectionInput = {
       namespace: target.namespace,
@@ -772,7 +772,7 @@ export class MaterializationCoordinator {
     let durableInput: WriteProcessedProjectionInput | undefined;
     if (this.isSelfLearningEnabled()) {
       try {
-        durableInput = buildDurableProjectionInput(target.namespace, events, sanitizedSummary, sourceEventIds, now);
+        durableInput = buildDurableProjectionInput(target, events, sanitizedSummary, sourceEventIds, now);
       } catch (error) {
         incrementCounter('mem.materialization.durable_projection_failed', { source: 'materializeTarget' });
         warnOncePerHour('mem.materialization.durable_projection_failed', { error: error instanceof Error ? error.message : String(error) });
@@ -1185,20 +1185,24 @@ function isHighSignalMasterEvent(event: LocalContextEvent): boolean {
 }
 
 function buildDurableProjectionInput(
-  namespace: ContextNamespace,
+  target: ContextTargetRef,
   events: LocalContextEvent[],
   summary: string,
   sourceEventIds: string[],
   now: number,
 ): WriteProcessedProjectionInput | undefined {
+  const namespace = target.namespace;
   const allowPinnedNotes = namespace.scope === 'personal';
+  const allowInferredSignals = !target.sessionName?.startsWith('deck_sub_');
   const normalizedSummary = allowPinnedNotes ? summary : stripPinnedNotesSection(summary);
-  const extracted = extractDurableSignalsFromSummary(normalizedSummary, { allowPinnedNotes });
+  const extracted = extractDurableSignalsFromSummary(normalizedSummary, { allowPinnedNotes, allowInferredSignals });
   const fallback = extractDurableSignalsFromEvents(events, { allowPreferences: allowPinnedNotes });
   const signals = {
     decisions: extracted.decisions.length > 0 ? extracted.decisions : fallback.decisions,
     constraints: extracted.constraints.length > 0 ? extracted.constraints : fallback.constraints,
-    preferences: extracted.preferences.length > 0 ? extracted.preferences : fallback.preferences,
+    preferences: allowInferredSignals
+      ? (extracted.preferences.length > 0 ? extracted.preferences : fallback.preferences)
+      : [...new Set([...extracted.preferences, ...fallback.preferences])],
   };
   const candidateCount = signals.decisions.length + signals.constraints.length + signals.preferences.length;
   if (candidateCount === 0) return undefined;
@@ -1236,7 +1240,7 @@ function extractDurableSignalsFromEvents(
     const content = event.content?.trim();
     if (!content) continue;
     const items = grouped.get(event.eventType) ?? [];
-    if (!items.includes(content)) items.push(content);
+    pushUnique(items, content);
     grouped.set(event.eventType, items);
   }
 
@@ -1255,33 +1259,22 @@ type DurableSignals = {
 
 function extractDurableSignalsFromSummary(
   summary: string,
-  options: { allowPinnedNotes?: boolean } = {},
+  options: { allowPinnedNotes?: boolean; allowInferredSignals?: boolean } = {},
 ): DurableSignals {
   const signals: DurableSignals = { decisions: [], constraints: [], preferences: [] };
 
-  const decisionsSection = extractSummarySection(summary, 'Decisions')
-    ?? extractSummarySection(summary, 'Key Decisions');
+  const decisionsSection = options.allowInferredSignals !== false
+    ? extractSummarySection(summary, 'Decisions') ?? extractSummarySection(summary, 'Key Decisions')
+    : null;
   if (decisionsSection) {
     const lines = decisionsSection
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
     for (const line of lines) {
-      const normalized = line.replace(/^[*-]\s*/, '').trim();
-      if (!normalized) continue;
-      if (/^key decisions?:/i.test(normalized)) {
-        pushDurableItems(signals.decisions, normalized.replace(/^key decisions?:/i, '').trim());
-        continue;
-      }
-      if (/^constraints?:/i.test(normalized)) {
-        pushDurableItems(signals.constraints, normalized.replace(/^constraints?:/i, '').trim());
-        continue;
-      }
-      if (/^preferences?:/i.test(normalized)) {
-        pushDurableItems(signals.preferences, normalized.replace(/^preferences?:/i, '').trim());
-        continue;
-      }
-      pushUnique(signals.decisions, normalized);
+      const { kind, value } = parseDurableMemoryItem(line);
+      if (kind) pushDurableItems(signals[kind], value);
+      else pushUnique(signals.decisions, value);
     }
   }
 
@@ -1315,7 +1308,7 @@ function extractDurableSignalsFromSummary(
 /** Extract the body of a `## <title>` section up to the next `## ` or EOF. */
 function extractSummarySection(summary: string, title: string): string | null {
   const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`##\\s+${escaped}\\s*\\n([\\s\\S]*?)(?:\\n##\\s+|$)`, 'i');
+  const re = new RegExp(`^##[ \\t]+${escaped}[ \\t]*\\r?\\n([\\s\\S]*?)(?=^##[ \\t]+|(?![\\s\\S]))`, 'im');
   const match = summary.match(re);
   return match?.[1]?.trim() ?? null;
 }
@@ -1328,7 +1321,7 @@ function pushDurableItems(bucket: string[], value: string): void {
 }
 
 function pushUnique(bucket: string[], value: string): void {
-  if (!value || bucket.includes(value)) return;
+  if (bucket.includes(value) || isMemoryNoiseSummary(value) || isTransientPairDirective(value)) return;
   bucket.push(value);
 }
 

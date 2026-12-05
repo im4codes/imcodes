@@ -106,6 +106,8 @@ let archiveBackfillScheduledForPath: string | null = null;
 const PANEL_READ_CACHE_TTL_MS = 250;
 const panelReadCache = new Map<string, { expiresAt: number; value: unknown }>();
 const PROCESSED_NOISE_BACKFILL_CURSOR_KEY = 'processed_noise_backfill_rowid';
+const PROCESSED_NOISE_CLASSIFIER_VERSION_KEY = 'processed_noise_classifier_version';
+const PROCESSED_NOISE_CLASSIFIER_VERSION = '2';
 
 function panelCacheKey(kind: string, filters: unknown): string {
   return `${kind}:${JSON.stringify(filters ?? {})}`;
@@ -400,12 +402,13 @@ export function backfillNamespaceFilterColumnsBatch(limit = 256): void {
 }
 
 function initializeProcessedNoiseBackfillState(database: DatabaseSyncInstance): void {
-  if (internalGetContextMeta(database, 'processed_noise_backfill_complete') !== undefined) return;
-  // A newly-created empty table has no legacy rows to classify. Marking it
-  // complete keeps normal test/CLI writes visible immediately; existing stores
-  // retain the conservative rowid fence until idle maintenance classifies them.
-  const row = database.prepare('SELECT 1 AS present FROM context_processed_local LIMIT 1').get() as { present?: number } | undefined;
-  if (!row) internalSetContextMeta(database, 'processed_noise_backfill_complete', '1');
+  if (internalGetContextMeta(database, PROCESSED_NOISE_CLASSIFIER_VERSION_KEY) === PROCESSED_NOISE_CLASSIFIER_VERSION) return;
+  // Older stores classified only request failures. Reuse the bounded cursor
+  // pass and visibility fence to reclassify their rows with the new patterns.
+  const row = database.prepare('SELECT 1 AS present FROM context_processed_local LIMIT 1').get();
+  internalSetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY, '0');
+  internalSetContextMeta(database, 'processed_noise_backfill_complete', row ? '0' : '1');
+  internalSetContextMeta(database, PROCESSED_NOISE_CLASSIFIER_VERSION_KEY, PROCESSED_NOISE_CLASSIFIER_VERSION);
 }
 
 function ensureDb(): DatabaseSyncInstance {
@@ -968,16 +971,24 @@ export function backfillProcessedNoiseBatch(limit = 256): { processed: number; d
   const safeLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
   const cursor = Number(internalGetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY) ?? 0) || 0;
   const rows = database.prepare(`
-    SELECT rowid, summary FROM context_processed_local
+    SELECT rowid, id, summary FROM context_processed_local
     WHERE rowid > ? ORDER BY rowid ASC LIMIT ?
-  `).all(cursor, safeLimit) as Array<{ rowid: number; summary: string }>;
+  `).all(cursor, safeLimit) as Array<{ rowid: number; id: string; summary: string }>;
   if (rows.length === 0) {
     internalSetContextMeta(database, 'processed_noise_backfill_complete', '1');
     clearPanelReadCache();
     return { processed: 0, done: true };
   }
   const update = database.prepare('UPDATE context_processed_local SET is_noise = ? WHERE rowid = ?');
-  for (const row of rows) update.run(isMemoryNoiseSummary(row.summary) ? 1 : 0, row.rowid);
+  const noiseIds: string[] = [];
+  for (const row of rows) {
+    const isNoise = isMemoryNoiseSummary(row.summary);
+    update.run(isNoise ? 1 : 0, row.rowid);
+    if (isNoise) noiseIds.push(row.id);
+  }
+  // The replication reader excludes noise. Drop newly classified noise from
+  // its pending queue too, including rows the older purge cursor has passed.
+  removeProjectionIdsFromReplicationState(database, noiseIds);
   internalSetContextMeta(database, PROCESSED_NOISE_BACKFILL_CURSOR_KEY, String(rows[rows.length - 1]!.rowid));
   const done = rows.length < safeLimit;
   if (done) internalSetContextMeta(database, 'processed_noise_backfill_complete', '1');
@@ -6146,10 +6157,18 @@ export function getLocalProcessedFreshness(namespace: ContextNamespace, now = Da
  */
 export function setReplicationStateForDb(database: DatabaseSyncInstance, namespace: ContextNamespace, state: Omit<ContextReplicationState, 'namespace'>): ContextReplicationState {
   const namespaceKey = serializeContextNamespace(namespace);
+  // A materialization or replication poll may have captured pending ids
+  // before the noise reclassification batch ran. Do not re-enqueue known
+  // noise on a stale state write; genuinely missing ids still report errors.
+  const noiseIds = new Set((database.prepare(`
+    SELECT id FROM context_processed_local
+    WHERE namespace_key = ? AND is_noise = 1
+      AND id IN (SELECT value FROM json_each(?))
+  `).all(namespaceKey, JSON.stringify(state.pendingProjectionIds)) as Array<{ id: string }>).map(row => row.id));
   const value: ContextReplicationState = {
     namespace,
     lastReplicatedAt: state.lastReplicatedAt,
-    pendingProjectionIds: state.pendingProjectionIds,
+    pendingProjectionIds: state.pendingProjectionIds.filter(id => !noiseIds.has(id)),
     lastError: state.lastError,
   };
   database.prepare(`
