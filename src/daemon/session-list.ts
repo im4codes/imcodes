@@ -24,6 +24,7 @@ import { validateExecutionTemplateCandidate } from './execution-clone.js';
 import { isWorkingSessionState } from '../../shared/session-activity-types.js';
 import type { SupervisionHeartbeatSnapshot } from '../../shared/supervision-heartbeat.js';
 import { getSupervisionHeartbeatProjectionForWire } from './supervision-heartbeat-projection.js';
+import { AGY_UNRECOVERABLE_SESSION_MESSAGE, isUnrecoverableAgySession } from '../../shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
 import { resolveTaskPairEngineState } from './task-pairs/engine.js';
 import { TASK_PAIR_ENGINE_ENV, type TaskPairEngineState } from '../../shared/task-pair.js';
@@ -147,6 +148,9 @@ function resolveTransportSessionListState(
  */
 export function resolveAuthoritativeSessionListState(record: SessionRecord, projectedQueue?: QueueSnapshot | null): SessionListItem['state'] {
   const runtime = record.runtimeType === 'transport' ? getTransportRuntime(record.name) : undefined;
+  if (isUnrecoverableAgySession({ ...record, hasLiveRuntime: Boolean(runtime?.providerSessionId) })) {
+    return 'error';
+  }
   const runtimeState = resolveTransportSessionListState(record, runtime);
   if (record.runtimeType === 'transport') expireResendEntries(record.name);
   const queueSnapshot = record.runtimeType === 'transport'
@@ -183,7 +187,11 @@ function baseItem(s: SessionRecord): SessionListItem {
     agentType: s.agentType,
     agentVersion: s.agentVersion,
     state,
-    error: state === 'error' ? s.error : undefined,
+    error: state === 'error'
+      ? (s.error ?? (isUnrecoverableAgySession({ ...s, hasLiveRuntime: Boolean(getTransportRuntime(s.name)?.providerSessionId) })
+        ? AGY_UNRECOVERABLE_SESSION_MESSAGE
+        : undefined))
+      : undefined,
     projectDir: s.projectDir,
     runtimeType: s.runtimeType,
     providerId: s.providerId,

@@ -78,6 +78,7 @@ const STATE_BADGE: Record<string, string> = {
   unknown: '?',
   stopped: '■',
   idle: '●',
+  error: '⚠️',
 };
 
 

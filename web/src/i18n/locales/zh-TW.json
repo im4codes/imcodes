@@ -392,6 +392,7 @@
       "transport_recovering": "⏳ 提供者正在恢復；{{count}} 則排隊訊息將在恢復後自動重傳。",
       "transport_auto_restart_failed": "⚠️ 提供者自動重啟失敗。請手動重啟工作階段。",
       "transport_restore_unbound": "⚠️ 此工作階段無法自動恢復（沒有可恢復的持久提供者對話）。你的訊息仍在佇列中，請重新啟動該工作階段以送達。",
+      "agy_resume_unavailable": "⚠️ 此 Antigravity 工作階段無法自動續接（缺少已儲存的原生工作階段 ID）。請使用 /handoff 或重新開始（Start over）以開啟新對話。",
       "queued_messages_expired": "⚠️ {{count}} 則排隊訊息超過 {{minutes}} 分鐘未送達。請重新傳送。",
       "stale_delegation_messages_expired": "⚠️ {{count}} 則過期的代理訊息已捨棄：{{detail}}。請重新傳送相關任務。",
       "queued_messages_failed": "⚠️ 重新連線後仍有 {{count}} 則排隊訊息未送達。請重新傳送。",

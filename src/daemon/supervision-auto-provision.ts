@@ -1,6 +1,6 @@
 import { TASK_PAIR_SESSION_ID_PREFIX } from '../../shared/task-pair.js';
 import { createHash } from 'node:crypto';
-import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
+import { AGY_SDK_PROVIDER_ID, isUnrecoverableAgySession } from '../../shared/agy-agent.js';
 import { identityContentHash } from '../util/identity-prompt-hash.js';
 import {
   DELEGATION_AVAILABILITY,
@@ -248,7 +248,10 @@ function readyChildren(
   identityPrompt?: string,
   canReuseChild?: (session: SessionRecord) => boolean,
 ): SessionRecord[] {
-  const availability = resolveDelegationTargets(delegationTargetInputs(sessions), now);
+  const availability = resolveDelegationTargets(
+    delegationTargetInputs(sessions, { hasLiveRuntime: defaultHasBoundRuntime }),
+    now,
+  );
   return matchingChildren(sessions, parent, config, identityPrompt)
     .filter((session) => (
       sessionIsReady(session, availability.get(session.name)?.availability)
@@ -278,7 +281,7 @@ function configurationAvailability(
   }
   const syntheticKey = `__supervision_config_${config.capabilityId}`;
   const availability = resolveDelegationTargets([
-    ...delegationTargetInputs(sessions),
+    ...delegationTargetInputs(sessions, { hasLiveRuntime: defaultHasBoundRuntime }),
     { key: syntheticKey, agentType: config.agentType, sessionState: 'unknown' as const },
   ], now).get(syntheticKey);
   return availability?.availability === DELEGATION_AVAILABILITY.LIMITED ? 'limited' : 'available';
@@ -660,15 +663,23 @@ export type PairSubSessionResult =
 export function pairSessionNotLiveReason(
   record: SessionRecord | undefined,
   hasRuntime: (session: SessionRecord) => boolean = defaultHasRuntime,
+  hasLiveAgyRuntime: (session: SessionRecord) => boolean = defaultHasBoundRuntime,
 ): string | undefined {
   if (!record) return 'the session does not exist';
   if (record.state === 'stopped' || record.state === 'error') return `the session is ${record.state}`;
+  if (isUnrecoverableAgySession({ ...record, hasLiveRuntime: hasLiveAgyRuntime(record) })) {
+    return 'the Antigravity session cannot auto-resume (use /handoff or Start over)';
+  }
   if (record.runtimeType === 'transport' && !hasRuntime(record)) return 'the session has no running runtime';
   return undefined;
 }
 
 function defaultHasRuntime(session: SessionRecord): boolean {
   return getTransportRuntime(session.name) !== undefined;
+}
+
+export function defaultHasBoundRuntime(session: SessionRecord): boolean {
+  return Boolean(getTransportRuntime(session.name)?.providerSessionId);
 }
 
 /** Every sub-session of this project that pair_create created (the recycling selector, and the cap's count). */
@@ -734,7 +745,7 @@ export async function createPairSubSession(
   // The last gate before "created": the record is still in the store and has its runtime, then the server is told. Any miss removes the
   // session (a session this call did not create is left alone) and reports it, so no caller ever holds a name that is not a live session.
   const finishLive = async (ready: SessionRecord, created: boolean): Promise<PairSubSessionResult> => {
-    const notLive = pairSessionNotLiveReason(deps.getSession(sessionName) ?? undefined, deps.hasRuntime);
+    const notLive = pairSessionNotLiveReason(deps.getSession(sessionName) ?? undefined, deps.hasRuntime, deps.hasRuntime);
     if (notLive) {
       if (created) await discard();
       return { ok: false, reason: 'session_not_live', detail: `${sessionName}: ${notLive}` };
@@ -754,7 +765,10 @@ export async function createPairSubSession(
       || existing.pairCreatedMetadata?.pairTaskId !== request.metadata.pairTaskId) {
       return { ok: false, reason: 'identity_collision', detail: sessionName };
     }
-    const availability = resolveDelegationTargets(delegationTargetInputs(sessions), deps.now());
+    const availability = resolveDelegationTargets(
+      delegationTargetInputs(sessions, { hasLiveRuntime: deps.hasRuntime }),
+      deps.now(),
+    );
     if (sessionIsReady(existing, availability.get(existing.name)?.availability)) {
       // A retry finds the session already there: it is still verified and announced again (idempotent on the server) before it is called live.
       return finishLive(existing, false);
@@ -795,7 +809,13 @@ export async function createPairSubSession(
   const deadline = deps.now() + deps.readyTimeoutMs;
   do {
     const current = deps.getSession(sessionName);
-    if (current && sessionIsReady(current, resolveDelegationTargets(delegationTargetInputs(deps.listSessions()), deps.now()).get(sessionName)?.availability)) {
+    if (current && sessionIsReady(
+      current,
+      resolveDelegationTargets(
+        delegationTargetInputs(deps.listSessions(), { hasLiveRuntime: deps.hasRuntime }),
+        deps.now(),
+      ).get(sessionName)?.availability,
+    )) {
       return finishLive(current, !existing);
     }
     if (deps.now() >= deadline) break;

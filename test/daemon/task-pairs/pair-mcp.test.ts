@@ -460,10 +460,10 @@ describe('pair MCP projections', () => {
       transportConfig: { supervision: snapshot },
     };
     const execA: SessionRecord = {
-      ...session('deck_sub_pool_exec_a', 'w1'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high',
+      ...session('deck_sub_pool_exec_a', 'w1'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high', agyNativeSessionState: 'unstarted',
     };
     const execB: SessionRecord = {
-      ...session('deck_sub_pool_exec_b', 'w2'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high',
+      ...session('deck_sub_pool_exec_b', 'w2'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high', agyNativeSessionState: 'unstarted',
     };
     const audPool: SessionRecord = {
       ...session('deck_sub_pool_aud', 'w3'), parentSession: BRAIN, agentType: 'codex-sdk', runtimeType: 'transport', activeModel: 'gpt-6.2-sol',
@@ -544,13 +544,13 @@ describe('pair MCP projections', () => {
       transportConfig: { supervision: snapshot },
     };
     const execHeld: SessionRecord = {
-      ...session('deck_sub_q_exec_held', 'w1'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high',
+      ...session('deck_sub_q_exec_held', 'w1'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high', agyNativeSessionState: 'unstarted',
     };
     const audHeld: SessionRecord = {
       ...session('deck_sub_q_aud_held', 'w2'), parentSession: BRAIN, agentType: 'codex-sdk', runtimeType: 'transport', activeModel: 'gpt-6.2-sol',
     };
     const execFree: SessionRecord = {
-      ...session('deck_sub_q_exec_free', 'w3'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high',
+      ...session('deck_sub_q_exec_free', 'w3'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high', agyNativeSessionState: 'unstarted',
     };
     const all = [brain, execHeld, audHeld, execFree];
     all.forEach(upsertSession);
@@ -723,7 +723,7 @@ describe('pair MCP projections', () => {
       transportConfig: { supervision: snapshot },
     };
     const execS: SessionRecord = {
-      ...session('deck_sub_dep_exec', 'w1'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high',
+      ...session('deck_sub_dep_exec', 'w1'), parentSession: BRAIN, agentType: 'agy-sdk', runtimeType: 'transport', activeModel: 'gemini-4-hydrogen-high', agyNativeSessionState: 'unstarted',
     };
     const audS: SessionRecord = {
       ...session('deck_sub_dep_aud', 'w2'), parentSession: BRAIN, agentType: 'codex-sdk', runtimeType: 'transport', activeModel: 'gpt-6.2-sol',

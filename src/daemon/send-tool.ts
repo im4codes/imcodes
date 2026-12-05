@@ -582,6 +582,7 @@ export interface SendToolDeps {
   now?: () => number;
   listSessions?: () => SessionRecord[];
   getSession?: (name: string) => SessionRecord | undefined;
+  hasLiveRuntime?: (session: SessionRecord) => boolean;
   dispatchMessage?: (target: SessionRecord, message: string, options: SendDispatchMessageOptions) => Promise<SendDispatchMessageResult>;
   /** Force-stop a resolved target's active turn. Returns false when the target
    *  could not be stopped (e.g. session not found). Used by send_stop. */
@@ -1167,7 +1168,10 @@ export function listSendTargets(
   // report a limited family as healthy precisely when the caller narrowed its
   // search. Same resolver as `dispatchSendMessage`, so a target this list
   // offers is never one the next send refuses.
-  const availability = resolveDelegationTargets(delegationTargetInputs(allSessions), d.now());
+  const availability = resolveDelegationTargets(
+    delegationTargetInputs(allSessions, { hasLiveRuntime: deps?.hasLiveRuntime }),
+    d.now(),
+  );
   const authoritativeSnapshot = resolveProjectAuthoritativeSupervisionSnapshot(callerProjectName, allSessions);
   return {
     status: 'ok',
@@ -1983,6 +1987,7 @@ export async function dispatchSendMessage(
       || Boolean(input.task && !existingTaskContinuation)
       || Boolean(input.audit)
       || autoProvision,
+    hasLiveRuntime: deps?.hasLiveRuntime,
   });
   const blockedTargets = gate.blocked;
   const dispatchable = gate.dispatchable;

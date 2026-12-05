@@ -15,6 +15,8 @@ import type { QueueSnapshot } from '../../shared/transport-queue-types.js';
 import { buildTransportQueueSnapshotPayload, type TransportQueueSnapshotPayload } from './transport-queue-projection.js';
 import { getSupervisionHeartbeatProjectionForWire } from './supervision-heartbeat-projection.js';
 import { isClaudeCodeSdkAgentType } from '../../shared/agent-types.js';
+import { isUnrecoverableAgySession } from '../../shared/agy-agent.js';
+import { getTransportRuntime } from '../agent/session-manager.js';
 import {
   scheduleBackgroundQuotaRefresh,
   serializeQuotaSnapshot,
@@ -281,7 +283,9 @@ export async function buildSubSessionSyncPayload(
     ...(incognito ? { incognito: true } : {}),
     sessionInstanceId: r.sessionInstanceId ?? null,
     runtimeEpoch: r.runtimeEpoch ?? null,
-    state: r.state ?? null,
+    state: isUnrecoverableAgySession({ ...r, hasLiveRuntime: Boolean(getTransportRuntime(sessionName)?.providerSessionId) })
+      ? 'error'
+      : (r.state ?? null),
     sessionType: r.agentType,
     cwd: r.projectDir ?? null,
     // shell/script launch binary is CONFIG (not identity): send the real value so

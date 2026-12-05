@@ -37,7 +37,7 @@ import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projec
 import { taskPairAutomation } from './task-pairs/scheduler.js';
 import { describeExecutionSelection } from './task-pairs/pool.js';
 import { discardCreatedPairSessions, ensurePairSessions, type PairSessionCreateSpec } from './task-pairs/session-creation.js';
-import { pairSessionNotLiveReason } from './supervision-auto-provision.js';
+import { defaultHasBoundRuntime, pairSessionNotLiveReason } from './supervision-auto-provision.js';
 import { runExclusive } from '../util/keyed-mutex.js';
 import logger from '../util/logger.js';
 import { randomUUID } from 'node:crypto';
@@ -2363,6 +2363,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     executePairCreate,
   } = createPairSupportHelpers(caller, sendSessions);
   const sendDepsWithSessions = (sessions: SessionRecord[], extra: Partial<SendToolDeps> = {}): SendToolDeps => ({
+    hasLiveRuntime: defaultHasBoundRuntime,
     ...deps.sendDeps,
     ...extra,
     // Keep the authority-filtered call snapshot stable, but admit sessions

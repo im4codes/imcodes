@@ -18,7 +18,10 @@ export const TRANSPORT_RESTORE_BACKOFF_STEPS_MS = [5_000, 60_000, 300_000] as co
 
 export type TransportRestoreUnboundReason =
   | 'provider_cannot_list_sessions'
-  | 'project_directory_required';
+  | 'project_directory_required'
+  | 'legacy_session_unidentifiable'
+  | 'conflicting_resume_owner'
+  | 'auto_handoff_failed';
 
 interface BackoffEntry {
   providerId: string;
@@ -40,7 +43,7 @@ const entries = new Map<string, BackoffEntry>();
 export function transportRestoreFingerprint(
   record: Pick<SessionRecord,
     'sessionInstanceId' | 'runtimeEpoch' | 'providerId' | 'agentType' | 'providerSessionId'
-    | 'providerResumeId' | 'agyNativeSessionState' | 'projectDir' | 'transportConfig'>,
+    | 'providerResumeId' | 'agyNativeSessionState' | 'projectDir' | 'transportConfig' | 'label'>,
 ): string {
   return JSON.stringify([
     record.sessionInstanceId ?? '',
@@ -51,6 +54,7 @@ export function transportRestoreFingerprint(
     record.providerResumeId ?? '',
     record.agyNativeSessionState ?? '',
     canonicalizeTransportCwd(record.projectDir) ?? '',
+    record.label ?? '',
     record.transportConfig ?? null,
   ]);
 }

@@ -167,6 +167,7 @@ describe('owner preference HTTP → SQLite mirror → MCP → automatic pool sel
         role: 'w1',
         state: 'idle',
         activeModel: 'gemini-3.8-flash-high',
+        agyNativeSessionState: 'unstarted',
         sessionInstanceId: 'i1',
         runtimeEpoch: 'r1',
         updatedAt: 100,

@@ -259,7 +259,12 @@ export function listTaskPairCandidates(input: {
   if (!parent) return [];
   const pools = configuredPools(parent);
   const definition = pools ? poolDefinition(parent, input.role === 'auditor' ? 'primary' : input.pool) : undefined;
-  const availability = resolveDelegationTargets(delegationTargetInputs(sessions), (deps.now ?? Date.now)());
+  const availability = resolveDelegationTargets(
+    delegationTargetInputs(sessions, {
+      hasLiveRuntime: (s) => Boolean(getTransportRuntime(s.name)?.providerSessionId),
+    }),
+    (deps.now ?? Date.now)(),
+  );
   const hasPending = deps.hasPendingMessages ?? defaultHasPendingMessages;
   const isWorking = deps.isWorking ?? (deps.listSessions || deps.getSession ? (() => false) : isSessionWorking);
   const store = getTaskPairStore();
@@ -413,7 +418,12 @@ export function roleEligibleProvisionConfig(input: {
 /** Provider rate/usage limit as seen by delegation availability. */
 export function isSessionProviderLimited(sessionName: string, deps: TaskPairPoolDeps = {}): boolean {
   const sessions = (deps.listSessions ?? (() => listSessions()))();
-  const availability = resolveDelegationTargets(delegationTargetInputs(sessions), (deps.now ?? Date.now)());
+  const availability = resolveDelegationTargets(
+    delegationTargetInputs(sessions, {
+      hasLiveRuntime: (s) => Boolean(getTransportRuntime(s.name)?.providerSessionId),
+    }),
+    (deps.now ?? Date.now)(),
+  );
   return availability.get(sessionName)?.availability === DELEGATION_AVAILABILITY.LIMITED;
 }
 
@@ -442,7 +452,12 @@ export function describeLimitedProviderFamilies(input: {
   if (!parent) return undefined;
   const pools = configuredPools(parent);
   const definition = pools ? poolDefinition(parent, input.role === 'auditor' ? 'primary' : input.pool) : undefined;
-  const availability = resolveDelegationTargets(delegationTargetInputs(sessions), (deps.now ?? Date.now)());
+  const availability = resolveDelegationTargets(
+    delegationTargetInputs(sessions, {
+      hasLiveRuntime: (s) => Boolean(getTransportRuntime(s.name)?.providerSessionId),
+    }),
+    (deps.now ?? Date.now)(),
+  );
   const eligibleForRole = (session: SessionRecord): boolean => {
     if (input.requestedModel) return sameModelId(resolveEffectiveSessionModel(session), input.requestedModel);
     if (!pools) return isDefaultSecondarySession(parent, session);

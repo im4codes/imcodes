@@ -1,7 +1,7 @@
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED, type SessionIncognitoConfig } from '../../shared/session-incognito-types.js';
 import { notifySessionTeardown, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import { reclaimOrphanedAgyIncognitoHomes } from './agy-incognito-isolation.js';
-import { AGY_DEFAULT_MODEL_ID, AGY_NATIVE_SESSION_STATE, AGY_SDK_PROVIDER_ID, sanitizeAgyStartupModel } from '../../shared/agy-agent.js';
+import { AGY_DEFAULT_MODEL_ID, AGY_NATIVE_SESSION_STATE, AGY_SDK_PROVIDER_ID, isUnrecoverableAgySession, sanitizeAgyStartupModel } from '../../shared/agy-agent.js';
 import { agyNativeStartNotAttemptedError, persistAgyNativeSessionStart } from './agy-session-persistence.js';
 import { queuedUserMessageAttribution } from './transport-queued-user-message.js';
 import { paceByEventLoopHealth } from '../util/event-loop-backpressure.js';
@@ -1376,6 +1376,10 @@ export interface LaunchOpts extends SessionIncognitoConfig {
   userCreated?: boolean;
   /** Internal: launch generation already allocated by `relaunchSessionWithSettings`. */
   handoffLaunchGeneration?: number;
+  /** Internal: attach handoff hooks to a newly-launched transport runtime before resend drain. */
+  preparePendingHandoff?: (runtime: TransportSessionRuntime) => void;
+  /** Internal: keep prior restore backoff on failed launch (used by auto-handoff fallback). */
+  preserveRestoreBackoffOnFailure?: boolean;
   /** Internal: invoked after `postLaunch` and initial context injection finish. */
   onPostLaunchReady?: () => Promise<unknown> | unknown;
   /** Internal: queue-protected pre-connected provider passed by connect-time sync in provider-registry. */
@@ -1675,7 +1679,7 @@ function isPresetCompatibleAgentSwitch(sourceAgentType: string, targetAgentType:
 export async function relaunchSessionWithSettings(
   record: SessionRecord,
   overrides: SessionRelaunchOverrides = {},
-  options?: { deadlineAt?: number },
+  options?: { deadlineAt?: number; preserveRestoreBackoffOnFailure?: boolean },
 ): Promise<void> {
   assertBeforeRestartDeadline(options?.deadlineAt);
   const launchGeneration = advanceCrossVendorHandoffLaunchGeneration(record.name);
@@ -1814,6 +1818,53 @@ export async function relaunchSessionWithSettings(
   await teardownSessionRuntime(record);
   assertSessionOwnership();
 
+  let preparedTransportRuntime: TransportSessionRuntime | undefined;
+  let guardedHandoffPromise: Promise<import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack | undefined> | undefined;
+  const persistPendingHandoffPack = (pack: import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack): void => {
+    const current = getSession(record.name);
+    if (!current || !isCrossVendorHandoffLaunchCurrent({
+      expectedGeneration: launchGeneration,
+      currentGeneration: crossVendorHandoffLaunchGenerations.get(record.name),
+      currentAgentType: current.agentType,
+      targetAgentType,
+    })) {
+      return;
+    }
+    const state = current.crossVendorHandoff ?? {};
+    upsertSession({ ...current, crossVendorHandoff: { ...state, pending: pack }, updatedAt: Date.now() });
+  };
+  const markHandoffConsumed = (pack: import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack): void => {
+    const current = getSession(record.name);
+    if (!current || !isCrossVendorHandoffLaunchCurrent({
+      expectedGeneration: launchGeneration,
+      currentGeneration: crossVendorHandoffLaunchGenerations.get(record.name),
+      currentAgentType: current.agentType,
+      targetAgentType,
+    })) {
+      return;
+    }
+    const state = current.crossVendorHandoff ?? {};
+    if (state.pending && state.pending.cutoff.epoch === pack.cutoff.epoch
+      && state.pending.cutoff.seq === pack.cutoff.seq) {
+      upsertSession({ ...current, crossVendorHandoff: { ...state, pending: undefined, cutoffs: { ...(state.cutoffs ?? {}), [targetAgentType]: pack.cutoff } }, updatedAt: Date.now() });
+    }
+    incrementCounter('handoff.injected', { runtime: targetRuntimeType });
+  };
+  if (handoffPromise) {
+    guardedHandoffPromise = handoffPromise.then((pack) => {
+      if (!isCrossVendorHandoffLaunchCurrent({
+        expectedGeneration: launchGeneration,
+        currentGeneration: crossVendorHandoffLaunchGenerations.get(record.name),
+        currentAgentType: getSession(record.name)?.agentType,
+        targetAgentType,
+      })) {
+        return undefined;
+      }
+      if (pack) persistPendingHandoffPack(pack);
+      return pack;
+    });
+  }
+
   try {
     await launchSession({
       name: record.name,
@@ -1845,6 +1896,18 @@ export async function relaunchSessionWithSettings(
       ...(targetFresh ? { fresh: true } : {}),
       ...(isPrivate ? { incognito: true } : {}),
       handoffLaunchGeneration: launchGeneration,
+      ...(options?.preserveRestoreBackoffOnFailure ? { preserveRestoreBackoffOnFailure: true } : {}),
+      ...(guardedHandoffPromise ? {
+        preparePendingHandoff: (rt: TransportSessionRuntime) => {
+          preparedTransportRuntime = rt;
+          rt.setPendingHandoffConsumedHandler(() => {
+            const current = getSession(record.name);
+            const pending = current?.crossVendorHandoff?.pending;
+            if (pending) markHandoffConsumed(pending);
+          });
+          rt.setPendingHandoffReady(guardedHandoffPromise!, effectiveHandoffConfig.providerWaitMs);
+        },
+      } : {}),
     });
   } catch (err) {
     if (isGenerationCurrent()) advanceCrossVendorHandoffLaunchGeneration(record.name);
@@ -1874,41 +1937,16 @@ export async function relaunchSessionWithSettings(
     }
     return true;
   };
-  if (handoffPromise && isCurrentLaunch()) {
-    const persistPending = (pack: import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack): void => {
-      if (!isCurrentLaunch()) return;
-      const current = getSession(record.name);
-      if (!current) return;
-      const state = current.crossVendorHandoff ?? {};
-      upsertSession({ ...current, crossVendorHandoff: { ...state, pending: pack }, updatedAt: Date.now() });
-    };
-    const markConsumed = (pack: import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack): void => {
-      if (!isCurrentLaunch()) return;
-      const current = getSession(record.name);
-      if (!current) return;
-      const state = current.crossVendorHandoff ?? {};
-      // Clear only the exact pack that was accepted; a newer restart may have
-      // replaced pending while this callback was in flight.
-      if (state.pending && state.pending.cutoff.epoch === pack.cutoff.epoch
-        && state.pending.cutoff.seq === pack.cutoff.seq) {
-        upsertSession({ ...current, crossVendorHandoff: { ...state, pending: undefined, cutoffs: { ...(state.cutoffs ?? {}), [targetAgentType]: pack.cutoff } }, updatedAt: Date.now() });
-      }
-      incrementCounter('handoff.injected', { runtime: targetRuntimeType });
-    };
-    const guardedPromise = handoffPromise.then((pack) => {
-      if (pack && isCurrentLaunch()) persistPending(pack);
-      return pack && isCurrentLaunch() ? pack : undefined;
-    });
-    if (launchedTransport) {
+  if (guardedHandoffPromise && isCurrentLaunch()) {
+    if (launchedTransport && launchedTransport !== preparedTransportRuntime) {
       launchedTransport.setPendingHandoffConsumedHandler(() => {
-        // The accepted pack is tracked by the runtime callback below.
         const current = getSession(record.name);
         const pending = current?.crossVendorHandoff?.pending;
-        if (pending) markConsumed(pending);
+        if (pending) markHandoffConsumed(pending);
       });
-      launchedTransport.setPendingHandoffReady(guardedPromise, effectiveHandoffConfig.providerWaitMs);
+      launchedTransport.setPendingHandoffReady(guardedHandoffPromise, effectiveHandoffConfig.providerWaitMs);
     }
-    void guardedPromise.then(async (pack) => {
+    void guardedHandoffPromise.then(async (pack) => {
       if (!pack || !isCurrentLaunch()) return;
       if (targetRuntimeType === RUNTIME_TYPES.TRANSPORT) {
         launchedTransport?.setPendingHandoff(pack);
@@ -1924,7 +1962,7 @@ export async function relaunchSessionWithSettings(
           writePrivate(pack.text);
           injected = true;
         });
-        if (injected) markConsumed(pack);
+        if (injected) markHandoffConsumed(pack);
       } catch (err) {
         logger.debug({ err, session: record.name }, 'cross-vendor process handoff injection failed');
         incrementCounter('handoff.injection_failed', { runtime: targetRuntimeType });
@@ -3865,7 +3903,12 @@ export async function restoreTransportSessions(
   // A permanent-by-construction failure (see transport-restore-backoff.ts):
   // recorded so on-demand callers stop retrying it every few seconds, and
   // warned once per backoff step rather than once per attempt.
-  const noteUnboundRestore = (s: Restorable, reason: TransportRestoreUnboundReason, message: string): void => {
+  const noteUnboundRestore = (
+    s: Restorable,
+    reason: TransportRestoreUnboundReason,
+    message: string,
+    extraLog: Record<string, unknown> = {},
+  ): void => {
     const current = getSession(s.name);
     if (!current) return;
     const note = noteTransportRestoreUnbound(s.name, s.providerId, transportRestoreFingerprint(current), reason);
@@ -3875,6 +3918,7 @@ export async function restoreTransportSessions(
       providerId: s.providerId,
       backoffStep: note.attempts,
       nextRetryInMs: note.retryInMs,
+      ...extraLog,
     }, message);
   };
   const restoreOne = async (s: Restorable, index: number): Promise<void> => {
@@ -3903,11 +3947,12 @@ export async function restoreTransportSessions(
     if (latestPersistedResumeId) {
       const owners = storedProviderResumeIdOwners(s.providerId, latestPersistedResumeId);
       if (owners.length !== 1 || owners[0] !== s.name) {
-        logger.warn({
-          session: s.name,
-          providerId: s.providerId,
-          conflictingSessions: owners,
-        }, 'Transport restore refused a provider resume id owned by multiple local sessions');
+        noteUnboundRestore(
+          s,
+          'conflicting_resume_owner',
+          'Transport restore refused a provider resume id owned by multiple local sessions',
+          { conflictingSessions: owners },
+        );
         return;
       }
       s.providerResumeId = latestPersistedResumeId;
@@ -3979,11 +4024,20 @@ export async function restoreTransportSessions(
           expectedDirectory,
         );
         if (!recoveredResumeId) {
-          logger.warn({
-            session: s.name,
-            providerId: s.providerId,
-            label: s.label,
-          }, 'Transport restore could not identify one exact legacy provider session; refusing to start a fresh conversation');
+          if (s.providerId === AGY_SDK_PROVIDER_ID) {
+            noteUnboundRestore(
+              s,
+              'legacy_session_unidentifiable',
+              'Transport restore could not identify one exact legacy provider session; refusing to start a fresh conversation',
+              { label: s.label },
+            );
+          } else {
+            logger.warn({
+              session: s.name,
+              providerId: s.providerId,
+              label: s.label,
+            }, 'Transport restore could not identify one exact legacy provider session; refusing to start a fresh conversation');
+          }
           return;
         }
         providerRestoreDirectory = remoteSessions.find((session) => (
@@ -4003,11 +4057,12 @@ export async function restoreTransportSessions(
         if (currentResumeId) {
           const currentOwners = storedProviderResumeIdOwners(s.providerId, currentResumeId);
           if (currentOwners.length !== 1 || currentOwners[0] !== s.name) {
-            logger.warn({
-              session: s.name,
-              providerId: s.providerId,
-              conflictingSessions: currentOwners,
-            }, 'Transport restore refused a concurrently persisted provider resume id with conflicting ownership');
+            noteUnboundRestore(
+              s,
+              'conflicting_resume_owner',
+              'Transport restore refused a concurrently persisted provider resume id with conflicting ownership',
+              { conflictingSessions: currentOwners },
+            );
             return;
           }
         }
@@ -4027,20 +4082,22 @@ export async function restoreTransportSessions(
             ) === recoveredResumeId)
             .map((record) => record.name);
           if (legacyClaimants.length !== 1 || legacyClaimants[0] !== s.name) {
-            logger.warn({
-              session: s.name,
-              providerId: s.providerId,
-              competingSessions: legacyClaimants,
-            }, 'Transport restore found multiple local legacy sessions claiming one provider conversation');
+            noteUnboundRestore(
+              s,
+              'conflicting_resume_owner',
+              'Transport restore found multiple local legacy sessions claiming one provider conversation',
+              { competingSessions: legacyClaimants },
+            );
             return;
           }
           const existingOwners = storedProviderResumeIdOwners(s.providerId, recoveredResumeId);
           if (existingOwners.some((owner) => owner !== s.name)) {
-            logger.warn({
-              session: s.name,
-              providerId: s.providerId,
-              conflictingSessions: existingOwners,
-            }, 'Transport restore refused a provider conversation already owned by another local session');
+            noteUnboundRestore(
+              s,
+              'conflicting_resume_owner',
+              'Transport restore refused a provider conversation already owned by another local session',
+              { conflictingSessions: existingOwners },
+            );
             return;
           }
           const recoveredRecord = {
@@ -4704,7 +4761,11 @@ export async function launchTransportSession(opts: LaunchOpts): Promise<void> {
     invalidateFreshCrossVendorHandoff(name);
   }
   // A (re)launch is an explicit session change: forget any restore backoff.
-  clearTransportRestoreBackoff(name);
+  // Auto-handoff preserves backoff if launch fails so the 5s sweep does not
+  // reset its own escalation schedule.
+  if (!opts.preserveRestoreBackoffOnFailure) {
+    clearTransportRestoreBackoff(name);
+  }
   const inFlight = transportLaunchInFlight.get(name);
   if (inFlight) {
     const inFlightState = transportLaunchStates.get(inFlight);
@@ -4748,6 +4809,7 @@ export async function launchTransportSession(opts: LaunchOpts): Promise<void> {
   const launch = withSessionPrivacy(name, incognito, () => launchTransportSessionInner(opts, launchState));
   try {
     await launch;
+    clearTransportRestoreBackoff(name);
   } finally {
     if (transportLaunchInFlight.get(name) === tracked) transportLaunchInFlight.delete(name);
     settleTracked();
@@ -5610,6 +5672,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       if (recipient && runtime.recipientIdentity && !runtime.adoptOrRebindQueueRecipient()) throw new Error('AG launch recipient changed');
     }
     agyLaunchCommitted = true;
+    opts.preparePendingHandoff?.(runtime);
     if (agentType === AGY_SDK_PROVIDER_ID) wireTransportProviderReadyDrain(runtime, name);
     emitSessionEvent('started', name, 'idle');
     logger.info({ session: name, agentType, providerId: provider.id }, 'Launched transport session');
@@ -5641,6 +5704,73 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
 }
 
 const transportRuntimeRecoveries = new Map<string, Promise<void>>();
+const transportAgyAutoHandoffs = new Map<string, Promise<void>>();
+
+/**
+ * True only when `sessionName` has queued resend/durable input owned by the
+ * given session instance (never by a prior replaced same-named instance).
+ */
+export function hasOwnedPendingTransportInput(
+  sessionName: string,
+  record?: Pick<SessionRecord, 'sessionInstanceId' | 'runtimeEpoch'> | null,
+): boolean {
+  const resendEntries = getResendEntries(sessionName);
+  const instanceId = record?.sessionInstanceId?.trim();
+  if (resendEntries.some((entry) => (
+    !entry.recipient?.sessionInstanceId
+      ? true
+      : (!!instanceId && entry.recipient.sessionInstanceId === instanceId)
+  ))) {
+    return true;
+  }
+  const recipient = recipientFromSessionRecord(record);
+  const queueStore = getTransportQueueStore();
+  if (recipient) {
+    if (queueStore.queueBelongsTo(sessionName, recipient)) {
+      return queueStore.hasQueuedEntries(sessionName);
+    }
+    const bound = queueStore.boundRecipient(sessionName);
+    if (bound && instanceId && bound.sessionInstanceId === instanceId) {
+      return queueStore.hasQueuedEntries(sessionName);
+    }
+    if (!bound && queueStore.hasLegacyRecipientRows(sessionName)) {
+      return queueStore.hasQueuedEntries(sessionName);
+    }
+    return false;
+  }
+  return queueStore.hasLegacyRecipientRows(sessionName) && queueStore.hasQueuedEntries(sessionName);
+}
+
+async function runCoalescedUnrecoverableAgyAutoHandoff(record: SessionRecord): Promise<void> {
+  const existingHandoff = transportAgyAutoHandoffs.get(record.name);
+  if (existingHandoff) {
+    await existingHandoff;
+    return;
+  }
+  const handoff = (async () => {
+    const latest = getSession(record.name);
+    if (!latest || isIncognitoSession(latest)) return;
+    if (getTransportRuntime(latest.name)?.providerSessionId) return;
+    if (!isUnrecoverableAgySession({ ...latest, hasLiveRuntime: false })) return;
+    // Preserve any unbound runtime queue before fresh handoff relaunch; never clearResend.
+    const unboundRuntime = getTransportRuntime(latest.name);
+    if (unboundRuntime) {
+      const preservation = preserveTransportRuntimeQueuesToResend(latest.name, unboundRuntime);
+      await stopTransportRuntimeSession(latest.name, {
+        preserveTransportQueue: preservation.preservedCount > 0,
+      }).catch(() => {});
+    }
+    await relaunchSessionWithSettings(latest, { fresh: true, handoff: true }, { preserveRestoreBackoffOnFailure: true });
+  })();
+  transportAgyAutoHandoffs.set(record.name, handoff);
+  try {
+    await handoff;
+  } finally {
+    if (transportAgyAutoHandoffs.get(record.name) === handoff) {
+      transportAgyAutoHandoffs.delete(record.name);
+    }
+  }
+}
 
 /**
  * Ensure one persisted transport session has a live provider-bound runtime.
@@ -5655,6 +5785,12 @@ export async function ensureTransportRuntimeAvailable(
   options: {
     /** A message was just delivered to this session: attempt the restore even inside a backoff window. */
     bypassBackoff?: boolean;
+    /** Explicit signal from a send/dispatch caller that input is waiting for this session. */
+    hasPendingInput?: boolean;
+    /** Skip automatic handoff fallback (e.g. passive browser subscribe warm-restore with no input). */
+    skipAutoHandoff?: boolean;
+    /** Rethrow auto-handoff failure so interactive callers can surface it immediately. */
+    rethrowOnAutoHandoffFailure?: boolean;
   } = {},
 ): Promise<TransportSessionRuntime | undefined> {
   const existing = getTransportRuntime(sessionName);
@@ -5670,9 +5806,17 @@ export async function ensureTransportRuntimeAvailable(
     if (current && isTransportRestoreBackedOff(sessionName, transportRestoreFingerprint(current))) return undefined;
   }
 
+  let autoHandoffError: unknown;
   let recovery = transportRuntimeRecoveries.get(sessionName);
   if (!recovery) {
     recovery = (async () => {
+      const inFlightLaunch = transportLaunchInFlight.get(sessionName);
+      if (inFlightLaunch) await inFlightLaunch.catch(() => {});
+      const inFlightRestore = transportSessionRestoreInFlight.get(sessionName);
+      if (inFlightRestore) await inFlightRestore.catch(() => {});
+      const inFlightHandoff = transportAgyAutoHandoffs.get(sessionName);
+      if (inFlightHandoff) await inFlightHandoff.catch(() => {});
+
       const record = getSession(sessionName);
       if (!record || !isTransportAgent(record.agentType as AgentType) || isIncognitoSession(record)) return;
       const runtime = getTransportRuntime(sessionName);
@@ -5696,8 +5840,38 @@ export async function ensureTransportRuntimeAvailable(
           concurrency: 1,
           interSessionDelayMs: 0,
         });
-      } else {
+      } else if (!isUnrecoverableAgySession({ ...record, hasLiveRuntime: false })) {
         await launchTransportSession(buildTransportResumeLaunchOpts(record));
+      }
+
+      if (getTransportRuntime(sessionName)?.providerSessionId || options.skipAutoHandoff) return;
+      const latest = getSession(sessionName);
+      if (!latest || isIncognitoSession(latest)) return;
+      if (!isUnrecoverableAgySession({ ...latest, hasLiveRuntime: false })) return;
+      if (transportLaunchInFlight.has(sessionName) || transportSessionRestoreInFlight.has(sessionName)) return;
+      const hasInput = options.hasPendingInput === true || hasOwnedPendingTransportInput(sessionName, latest);
+      if (!hasInput) return;
+
+      // Also refuse auto-handoff if durable queued entries strictly belong to another instance.
+      const pendingEntries = getResendEntries(sessionName);
+      const hasForeignResend = pendingEntries.length > 0 && pendingEntries.every((entry) => (
+        !!entry.recipient?.sessionInstanceId && entry.recipient.sessionInstanceId !== latest.sessionInstanceId
+      ));
+      const bound = getTransportQueueStore().boundRecipient(sessionName);
+      const hasForeignDurable = !!bound?.sessionInstanceId && bound.sessionInstanceId !== latest.sessionInstanceId;
+      if (hasForeignResend || (hasForeignDurable && !options.hasPendingInput)) return;
+
+      try {
+        await runCoalescedUnrecoverableAgyAutoHandoff(latest);
+      } catch (err) {
+        autoHandoffError = err;
+        noteTransportRestoreUnbound(
+          latest.name,
+          latest.providerId ?? latest.agentType,
+          transportRestoreFingerprint(latest),
+          'auto_handoff_failed',
+        );
+        logger.warn({ err, sessionName: latest.name }, 'AGY unrecoverable session automatic handoff failed; preserving queued messages');
       }
     })();
     transportRuntimeRecoveries.set(sessionName, recovery);
@@ -5709,6 +5883,9 @@ export async function ensureTransportRuntimeAvailable(
     if (transportRuntimeRecoveries.get(sessionName) === recovery) {
       transportRuntimeRecoveries.delete(sessionName);
     }
+  }
+  if (options.rethrowOnAutoHandoffFailure && autoHandoffError) {
+    throw autoHandoffError;
   }
   const restored = getTransportRuntime(sessionName);
   return restored?.providerSessionId ? restored : undefined;
@@ -5736,6 +5913,7 @@ export async function ensureTransportRuntimeForPendingResend(
   sessionName: string,
   options: {
     bypassBackoff?: boolean;
+    hasPendingInput?: boolean;
     /**
      * A user message was just queued for this session: if the restore proves the
      * session can never be restored (permanent-by-construction), say so once per
@@ -5745,7 +5923,10 @@ export async function ensureTransportRuntimeForPendingResend(
   } = {},
 ): Promise<void> {
   try {
-    const runtime = await ensureTransportRuntimeAvailable(sessionName, { bypassBackoff: options.bypassBackoff });
+    const runtime = await ensureTransportRuntimeAvailable(sessionName, {
+      bypassBackoff: options.bypassBackoff,
+      hasPendingInput: options.hasPendingInput,
+    });
     if (!runtime && options.notifyIfPermanentlyUnbound) emitTransportRestoreUnboundNotice(sessionName);
   } catch (err) {
     logger.error({ err, sessionName }, 'ensureTransportRuntimeForPendingResend failed');
@@ -5756,8 +5937,11 @@ function emitTransportRestoreUnboundNotice(sessionName: string): void {
   const record = getSession(sessionName);
   if (!record) return;
   if (!claimTransportRestoreNotice(sessionName, transportRestoreFingerprint(record))) return;
+  const noticeCode = isUnrecoverableAgySession({ ...record, hasLiveRuntime: false })
+    ? DAEMON_USER_NOTICE_CODE.AGY_RESUME_UNAVAILABLE
+    : DAEMON_USER_NOTICE_CODE.TRANSPORT_RESTORE_UNBOUND;
   timelineEmitter.emit(sessionName, 'assistant.text', {
-    ...createDaemonUserNoticePayload(DAEMON_USER_NOTICE_CODE.TRANSPORT_RESTORE_UNBOUND),
+    ...createDaemonUserNoticePayload(noticeCode),
     streaming: false,
     memoryExcluded: true,
   }, { source: 'daemon', confidence: 'high' });

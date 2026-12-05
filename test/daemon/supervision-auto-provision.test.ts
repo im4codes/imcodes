@@ -103,6 +103,7 @@ function harness(initial: SessionRecord[], override: Partial<SupervisionAutoProv
       runtimeType: sub.runtimeType ?? 'transport',
       providerId: sub.providerId ?? sub.type,
       activeModel: sub.requestedModel ?? undefined,
+      ...(sub.type === 'agy-sdk' ? { agyNativeSessionState: 'unstarted' as const } : {}),
       ccPreset: sub.ccPreset ?? undefined,
       provisionedIdentityHash: sub.provisionedIdentityHash ?? undefined,
       pairCreatedMetadata: sub.pairCreatedMetadata ?? undefined,
@@ -393,6 +394,7 @@ describe('supervision auto provisioning', () => {
       agentType: 'agy-sdk',
       providerId: 'google',
       activeModel: 'gemini-4-hydrogen-high',
+      agyNativeSessionState: 'unstarted',
     });
     const h = harness([brain, wrongProvider, wrongAgent, wrongModel, exact]);
 

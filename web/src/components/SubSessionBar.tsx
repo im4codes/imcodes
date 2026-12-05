@@ -483,6 +483,9 @@ function CollapsedSubSessionButtonImpl({ sub, accentColor, sequenceNumber, isOpe
           glance next to idle/starting. */}
       {isVisuallyBusy(sub.state, false) && <span class="subcard-running" aria-hidden="true">●</span>}
       {sub.state === 'starting' && <span class="subsession-card-badge">…</span>}
+      {sub.state === 'error' && (
+        <span class="subsession-card-badge" aria-label={t('session.state_error')} title={t('session.state_error')}>⚠️</span>
+      )}
       {pinned && <span class="subsession-card-pin" aria-label={t('session.pinned', { defaultValue: 'Pinned' })}>📌</span>}
       {ctxPct > 0 && (
         <span class="subsession-card-ctx" style={{ width: '100%' }}>

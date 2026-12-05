@@ -238,3 +238,33 @@ export const AGY_NATIVE_START_NOT_ATTEMPTED = 'agyNativeStartNotAttempted' as co
 
 /** An RPC rejection without a returned native id is not proof of non-creation. */
 export const AGY_NATIVE_START_RECOVERY_HINT = 'Use Start over (session_restart reset=true) to explicitly create a new conversation. The previous native creation outcome is unknown; automatic fresh retry is disabled.';
+
+export const AGY_UNRECOVERABLE_SESSION_MESSAGE =
+  'This Antigravity session cannot auto-resume (missing native session id). Use /handoff or Start over to create a new conversation.';
+
+export interface AgySessionRecoverabilityInput {
+  agentType?: string | null;
+  providerId?: string | null;
+  providerResumeId?: string | null;
+  agyNativeSessionState?: AgyNativeSessionState | string | null;
+  hasLiveRuntime?: boolean;
+}
+
+/**
+ * True when an `agy-sdk` session cannot safely auto-start or auto-resume
+ * (no live bound runtime, no persisted `providerResumeId`, and no explicit
+ * `UNSTARTED` proof). Recovery requires `/handoff` or `Start over (reset=true)`.
+ */
+export function isUnrecoverableAgySession(input: AgySessionRecoverabilityInput): boolean {
+  if (input.agentType !== AGY_SDK_PROVIDER_ID && input.providerId !== AGY_SDK_PROVIDER_ID) {
+    return false;
+  }
+  if (input.hasLiveRuntime) return false;
+  if (typeof input.providerResumeId === 'string' && input.providerResumeId.trim().length > 0) {
+    return false;
+  }
+  if (input.agyNativeSessionState === AGY_NATIVE_SESSION_STATE.UNSTARTED) {
+    return false;
+  }
+  return true;
+}

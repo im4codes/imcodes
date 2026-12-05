@@ -40,6 +40,7 @@ import {
 } from '../../shared/session-scope.js';
 import { isExecutionClone } from './execution-clone.js';
 import type { SessionRecord } from '../store/session-store.js';
+import { isUnrecoverableAgySession } from '../../shared/agy-agent.js';
 
 /** Minimal caller identity the authorized-candidate resolver needs. */
 export interface DelegationCallerScope {
@@ -126,6 +127,8 @@ export interface DelegationAdmissionOptions {
    * only grows a backlog nobody is draining.
    */
   newWorkload?: boolean;
+  /** Live-runtime predicate for transport sessions that lack durable resume ids yet. */
+  hasLiveRuntime?: (s: SessionRecord) => boolean;
 }
 
 const MAX_ALTERNATIVES = 5;
@@ -141,11 +144,12 @@ const MAX_ALTERNATIVES = 5;
  */
 export function delegationTargetInputs(
   sessions: readonly SessionRecord[],
+  options?: { hasLiveRuntime?: (s: SessionRecord) => boolean },
 ): DelegationTargetInput[] {
   return sessions.map((s) => ({
     key: s.name,
     agentType: s.agentType,
-    sessionState: sessionDelegationState(s),
+    sessionState: sessionDelegationState(s, options?.hasLiveRuntime),
     ownLimit: s.providerLimit ?? null,
   }));
 }
@@ -156,7 +160,13 @@ export function delegationTargetInputs(
  * `error` maps to offline rather than unknown: a session in error cannot take
  * work, and reporting it as unknown would invite an orchestrator to try it.
  */
-export function sessionDelegationState(s: SessionRecord): DelegationTargetInput['sessionState'] {
+export function sessionDelegationState(
+  s: SessionRecord,
+  hasLiveRuntime?: (s: SessionRecord) => boolean,
+): DelegationTargetInput['sessionState'] {
+  if (isUnrecoverableAgySession({ ...s, hasLiveRuntime: hasLiveRuntime?.(s) ?? false })) {
+    return 'offline';
+  }
   switch (s.state) {
     case 'idle': return 'ready';
     case 'running': return 'busy';
@@ -178,7 +188,10 @@ export function evaluateDelegationAdmission(
   nowMs: number,
   options: DelegationAdmissionOptions = {},
 ): DelegationAdmission {
-  const availability = resolveDelegationTargets(delegationTargetInputs(evidenceSessions), nowMs);
+  const availability = resolveDelegationTargets(
+    delegationTargetInputs(evidenceSessions, { hasLiveRuntime: options.hasLiveRuntime }),
+    nowMs,
+  );
   const newWorkload = options.newWorkload === true;
   const blocked: DelegationBlockedTarget[] = [];
   const dispatchable: SessionRecord[] = [];
