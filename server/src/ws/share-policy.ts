@@ -3,6 +3,7 @@ import { TASK_PAIR_SCHEDULING_FIELD } from '../../../shared/task-pair-suspension
 import { TASK_PAIR_TITLE_ACCESS_FIELD } from '../../../shared/task-pair-title-access.js';
 import type { Database } from '../db/client.js';
 import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
+import { companionTicketClaims, parseCompanionTicketClaims } from '../security/companion-ws.js';
 import { evaluateP2pSendTargetScope } from '../share/p2p-send-scope.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { TRANSPORT_SESSION_AGENT_TYPES } from '../../../shared/agent-types.js';
@@ -1269,6 +1270,8 @@ export function parseShareWsTicketClaims(payload: Record<string, unknown> | null
   if (payload.serverId !== serverId || typeof payload.sub !== 'string' || typeof payload.jti !== 'string') return null;
   if (typeof payload.expiresAt !== 'number' || !Number.isFinite(payload.expiresAt)) return null;
   if (typeof payload.issuedAt !== 'number' || !Number.isFinite(payload.issuedAt)) return null;
+  const companion = parseCompanionTicketClaims(payload, payload.sub);
+  if (companion.kind === 'invalid') return null;
   const target = normalizeShareTarget(payload.target, serverId);
   const snapshot = normalizeSnapshot(payload.snapshot, serverId);
   if (!target || !snapshot || shareTargetKey(target) !== shareTargetKey(snapshot.target)) return null;
@@ -1282,6 +1285,7 @@ export function parseShareWsTicketClaims(payload: Record<string, unknown> | null
     issuedAt: payload.issuedAt,
     expiresAt: payload.expiresAt,
     ...(typeof payload.sva === 'number' && Number.isFinite(payload.sva) ? { sva: payload.sva } : {}),
+    ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
   };
 }
 

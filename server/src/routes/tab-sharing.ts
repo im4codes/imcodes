@@ -5,6 +5,7 @@ import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { randomHex, signJwt } from '../security/crypto.js';
 import { requireAuth, resolveServerMembershipRole } from '../security/authorization.js';
+import { companionTicketClaims, resolveCompanionProvenanceFromContext } from '../security/companion-ws.js';
 import {
   isEnterpriseSchemaGuardHttpError,
   withEnterpriseGuardedTransaction,
@@ -426,6 +427,10 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
 
 tabSharingRoutes.post('/shares/ws-ticket', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
+  const companion = resolveCompanionProvenanceFromContext(c);
+  if (companion.kind === 'invalid') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
   const body = await c.req.json().catch(() => null);
   const parsed = ticketSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
@@ -457,6 +462,7 @@ tabSharingRoutes.post('/shares/ws-ticket', requireAuth(), async (c) => {
     issuedAt,
     expiresAt,
     sva: userAccess?.sessionsValidAfter ?? 0,
+    ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
   };
   const ttlSeconds = Math.max(1, Math.ceil((expiresAt - issuedAt) / 1000));
   const ticket = signJwt(claims as unknown as Record<string, unknown>, c.env.JWT_SIGNING_KEY, ttlSeconds);

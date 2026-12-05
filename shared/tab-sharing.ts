@@ -1,4 +1,5 @@
 import { DAEMON_COMMAND_TYPES } from './daemon-command-types.js';
+import type { CompanionAccountSource } from './multi-account.js';
 
 export const SHARE_ROLES = ['viewer', 'participant'] as const;
 export type ShareRole = (typeof SHARE_ROLES)[number];
@@ -93,6 +94,10 @@ export interface ShareScopedTicketClaims {
   issuedAt: number;
   expiresAt: number;
   sva?: number;
+  companionParentUserId?: string;
+  source?: CompanionAccountSource;
+  slotFamilyHash?: string;
+  parentIat?: number;
 }
 
 export interface SharedActorEnvelope {

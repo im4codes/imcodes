@@ -6,6 +6,12 @@ import type { Env } from '../env.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { TCP_TUNNEL_LIMITS, parseTcpTunnelPort } from '../../../shared/local-tcp-tunnel.js';
 import { requireAuth } from '../security/authorization.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  resolveCompanionProvenanceFromContext,
+  verifyCompanionAuthorization,
+  type CompanionProvenance,
+} from '../security/companion-ws.js';
 import { randomHex } from '../security/crypto.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { getAccountRevocationPodEpoch } from '../ws/account-watch.js';
@@ -20,6 +26,8 @@ interface TcpTunnelTicketRecord {
   port: number;
   sessionsValidAfter: number;
   expiresAt: number;
+  companion?: CompanionProvenance;
+  targetIssuedAt?: number;
 }
 
 const MAX_OUTSTANDING_TICKETS = 4096;
@@ -60,6 +68,10 @@ localTcpTunnelRoutes.post(
     const userId = c.get('userId' as never) as string;
     const authIssuedAt = c.get('authIssuedAt' as never) as number | undefined;
     const authSva = c.get('authSessionsValidAfter' as never) as number | undefined;
+    const companion = resolveCompanionProvenanceFromContext(c);
+    if (companion.kind === 'invalid') {
+      return c.json({ error: 'forbidden' }, 403);
+    }
     const serverId = c.req.param('id')!;
 
     const body = (await c.req.json().catch(() => null)) as { port?: unknown } | null;
@@ -80,16 +92,34 @@ localTcpTunnelRoutes.post(
         return c.json({ error: 'invalid_port' }, 400);
       }
 
-      const userAccess = await loadUserAccess(c.env.DB, userId);
-      const decision = evaluateUserAccess(userAccess, authIssuedAt);
-      if (!decision.ok) {
-        return c.json({ error: decision.code }, 401);
+      let userAccess = await loadUserAccess(c.env.DB, userId);
+      if (companion.kind === 'companion') {
+        const compCheck = await verifyCompanionAuthorization(c.env.DB, {
+          targetUserId: userId,
+          ...companion.provenance,
+          ...(authIssuedAt !== undefined ? { targetIat: authIssuedAt } : {}),
+        });
+        if (!compCheck.ok) {
+          if (compCheck.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED) {
+            return c.json({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }, 403);
+          }
+          if (compCheck.denied) {
+            return c.json({ error: compCheck.denied }, 401);
+          }
+          return c.json({ error: 'forbidden', reason: COMPANION_REVOKED_WS_REASON }, 403);
+        }
+        userAccess = compCheck.targetAccess;
+      } else {
+        const decision = evaluateUserAccess(userAccess, authIssuedAt);
+        if (!decision.ok) {
+          return c.json({ error: decision.code }, 401);
+        }
+        if (userAccess?.passwordMustChange) {
+          return c.json({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }, 403);
+        }
       }
       if (authSva !== undefined && userAccess && userAccess.sessionsValidAfter > authSva) {
         return c.json({ error: 'session_revoked' }, 401);
-      }
-      if (userAccess?.passwordMustChange) {
-        return c.json({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }, 403);
       }
 
       const bridge = WsBridge.get(serverId);
@@ -130,6 +160,8 @@ localTcpTunnelRoutes.post(
       port: port!,
       sessionsValidAfter: ticketSva,
       expiresAt,
+      ...(companion.kind === 'companion' ? { companion: companion.provenance } : {}),
+      ...(authIssuedAt !== undefined ? { targetIssuedAt: authIssuedAt } : {}),
     });
 
     c.header('Cache-Control', 'no-store');
@@ -190,7 +222,12 @@ export async function handleTcpTunnelWsUpgrade(
   }
 
   const bridge = WsBridge.get(serverId);
-  const pending = bridge.beginPendingTcpTunnelRegistration(entry.userId, entry.sessionsValidAfter);
+  const pending = bridge.beginPendingTcpTunnelRegistration(
+    entry.userId,
+    entry.sessionsValidAfter,
+    entry.companion,
+    entry.targetIssuedAt,
+  );
   let pendingReleased = false;
   const releasePending = () => {
     if (!pendingReleased) {
@@ -214,22 +251,55 @@ export async function handleTcpTunnelWsUpgrade(
       const beforeGroupEpoch = getMachineGroupInvalidationPodEpoch();
       const beforeAccountEpoch = getAccountRevocationPodEpoch();
 
-      const userAccess = await loadUserAccess(env.DB, entry.userId);
-      if (pending.revoked) {
-        rejectAndRelease(pending.revokedHttpStatus, pending.revokedBody);
-        return;
-      }
-      const decision = evaluateUserAccess(userAccess);
-      if (!decision.ok || (userAccess && userAccess.sessionsValidAfter > entry.sessionsValidAfter)) {
-        rejectAndRelease('401 Unauthorized');
-        return;
-      }
-      if (userAccess?.passwordMustChange) {
-        rejectAndRelease(
-          '403 Forbidden',
-          JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }),
-        );
-        return;
+      let userAccess = null;
+      if (entry.companion) {
+        const compCheck = await verifyCompanionAuthorization(env.DB, {
+          targetUserId: entry.userId,
+          ...entry.companion,
+          ...(entry.targetIssuedAt !== undefined ? { targetIat: entry.targetIssuedAt } : {}),
+        });
+        if (pending.revoked) {
+          rejectAndRelease(pending.revokedHttpStatus, pending.revokedBody);
+          return;
+        }
+        if (!compCheck.ok) {
+          if (compCheck.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED) {
+            rejectAndRelease(
+              '403 Forbidden',
+              JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }),
+            );
+            return;
+          }
+          if (compCheck.reason === 'plugin_denied' || compCheck.reason === 'slot_denied') {
+            rejectAndRelease('403 Forbidden');
+            return;
+          }
+          rejectAndRelease('401 Unauthorized');
+          return;
+        }
+        userAccess = compCheck.targetAccess;
+        if (userAccess.sessionsValidAfter > entry.sessionsValidAfter) {
+          rejectAndRelease('401 Unauthorized');
+          return;
+        }
+      } else {
+        userAccess = await loadUserAccess(env.DB, entry.userId);
+        if (pending.revoked) {
+          rejectAndRelease(pending.revokedHttpStatus, pending.revokedBody);
+          return;
+        }
+        const decision = evaluateUserAccess(userAccess, entry.targetIssuedAt);
+        if (!decision.ok || (userAccess && userAccess.sessionsValidAfter > entry.sessionsValidAfter)) {
+          rejectAndRelease('401 Unauthorized');
+          return;
+        }
+        if (userAccess?.passwordMustChange) {
+          rejectAndRelease(
+            '403 Forbidden',
+            JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }),
+          );
+          return;
+        }
       }
       currentSva = Math.max(entry.sessionsValidAfter, userAccess?.sessionsValidAfter ?? 0);
 
@@ -292,6 +362,8 @@ export async function handleTcpTunnelWsUpgrade(
           currentSva,
           env.DB,
           pending,
+          entry.companion,
+          entry.targetIssuedAt,
         );
       } finally {
         releasePending();

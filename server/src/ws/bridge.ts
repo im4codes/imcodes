@@ -67,6 +67,15 @@ import {
   isTurnAuthorityRevokeMessage,
 } from '../../../shared/shared-machine-authority.js';
 import { resolveServerRole, resolveServerWebSocketAccess } from '../security/authorization.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  matchesCompanionFilter,
+  verifyCompanionAuthorization,
+  type CompanionCredentialRecord,
+  type CompanionProvenance,
+  type CompanionWsFilter,
+  type LiveCompanionConnectionEntry,
+} from '../security/companion-ws.js';
 import { isEffectiveTeamMembershipPluginActive } from '../security/effective-team-membership.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import type { CliControlRuntimeStatus } from '../../../shared/cli-control.js';
@@ -1467,6 +1476,8 @@ interface TcpTunnelRuntimeLimits {
 export interface PendingTcpTunnelRegistration {
   userId: string;
   sessionEpoch: number;
+  companion?: CompanionProvenance;
+  targetIssuedAt?: number;
   revoked: boolean;
   revokedHttpStatus: '401 Unauthorized' | '403 Forbidden' | '503 Service Unavailable';
   revokedBody?: string;
@@ -1481,6 +1492,8 @@ interface TcpTunnelSessionState {
   userId: string;
   port: number;
   sessionEpoch: number;
+  companion?: CompanionProvenance;
+  targetIssuedAt?: number;
   daemonGeneration: number;
   createdAt: number;
   lastActivityAt: number;
@@ -2901,6 +2914,8 @@ export class WsBridge {
   private browserUserIds = new Map<WebSocket, string>();
   /** browser socket → user's sessions_valid_after epoch at connection time */
   private browserSessionEpochs = new Map<WebSocket, number>();
+  /** browser socket → companion credential provenance when connected as a companion */
+  private browserCompanionProvenance = new Map<WebSocket, CompanionCredentialRecord>();
   /** Sockets admitted through Owner/Participant controlled-machine access. */
   private controlledTargetBrowserSockets = new Set<WebSocket>();
   /** Non-owner standard FULL sockets admitted via machine-group membership. */
@@ -7697,6 +7712,7 @@ export class WsBridge {
       snapshot: EffectiveCoverage;
       isMobile?: boolean;
       sessionEpoch?: number;
+      companion?: CompanionCredentialRecord;
     },
   ): void {
     const effectiveTarget = options.snapshot.serverParticipantAuthority === true
@@ -7716,7 +7732,7 @@ export class WsBridge {
       coveredProjectDirs,
     });
     this.syncShareSweepRegistration();
-    this.handleBrowserConnection(ws, userId, db, options.isMobile ?? false, false, options.sessionEpoch ?? 0);
+    this.handleBrowserConnection(ws, userId, db, options.isMobile ?? false, false, options.sessionEpoch ?? 0, false, options.companion);
     void this.refreshShareActorDisplayName(ws);
     void this.refreshShareCoveredSessions(ws);
   }
@@ -8001,6 +8017,7 @@ export class WsBridge {
     controlledTarget = false,
     sessionEpoch = 0,
     standardGroupAuthorized = false,
+    companion?: CompanionCredentialRecord,
   ): void {
     const isStandardGroupSocket = !controlledTarget && !this.browserShareStates.has(ws) && standardGroupAuthorized;
     if (isStandardGroupSocket && isEffectiveTeamMembershipPluginActive() && !machineGroupInvalidationReady(db)) {
@@ -8015,6 +8032,9 @@ export class WsBridge {
     this.timelineSubscriptions.set(ws, new Map());
     this.browserUserIds.set(ws, userId);
     this.browserSessionEpochs.set(ws, sessionEpoch);
+    if (companion) {
+      this.browserCompanionProvenance.set(ws, companion);
+    }
     if (isStandardGroupSocket) {
       this.standardGroupBrowserSockets.add(ws);
     }
@@ -12484,6 +12504,7 @@ export class WsBridge {
     this.mobileSockets.delete(ws);
     this.browserUserIds.delete(ws);
     this.browserSessionEpochs.delete(ws);
+    this.browserCompanionProvenance.delete(ws);
     this.controlledTargetBrowserSockets.delete(ws);
     this.standardGroupBrowserSockets.delete(ws);
     this.controlledBrowserReads.remove(ws);
@@ -14755,6 +14776,78 @@ export class WsBridge {
     if (this.daemonWs && this.daemonOwnerUserId) into.add(this.daemonOwnerUserId);
   }
 
+  collectLiveCompanionConnections(): LiveCompanionConnectionEntry[] {
+    const out: LiveCompanionConnectionEntry[] = [];
+    for (const [ws, record] of this.browserCompanionProvenance) {
+      const targetUserId = this.browserUserIds.get(ws);
+      if (!targetUserId) continue;
+      out.push({
+        targetUserId,
+        provenance: record.provenance,
+        ...(record.targetIssuedAt !== undefined ? { targetIssuedAt: record.targetIssuedAt } : {}),
+      });
+    }
+    for (const pending of this.pendingTcpTunnelRegistrations) {
+      if (pending.revoked || !pending.companion) continue;
+      out.push({
+        targetUserId: pending.userId,
+        provenance: pending.companion,
+        ...(pending.targetIssuedAt !== undefined ? { targetIssuedAt: pending.targetIssuedAt } : {}),
+      });
+    }
+    for (const session of this.tcpTunnelSessions) {
+      if (session.closed || !session.companion) continue;
+      out.push({
+        targetUserId: session.userId,
+        provenance: session.companion,
+        ...(session.targetIssuedAt !== undefined ? { targetIssuedAt: session.targetIssuedAt } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Selectively close only live browser, share, pending/active TCP tunnel WS connections that were
+   * derived from companion credentials matching `filter`. Never touches the target user's native
+   * sessions or daemon connections.
+   */
+  closeCompanionSockets(filter: CompanionWsFilter, reason = COMPANION_REVOKED_WS_REASON): number {
+    this.revokePendingTcpTunnelRegistrations(
+      (p) => matchesCompanionFilter(
+        p.companion ? { provenance: p.companion, targetIssuedAt: p.targetIssuedAt } : null,
+        p.userId,
+        filter,
+      ),
+      '403 Forbidden',
+      ACCOUNT_WS_CLOSE_CODE,
+      reason,
+    );
+    let closed = 0;
+    for (const [ws, record] of [...this.browserCompanionProvenance]) {
+      const userId = this.browserUserIds.get(ws);
+      if (!matchesCompanionFilter(record, userId, filter)) continue;
+      closed += 1;
+      this.cleanupBrowserSocket(ws);
+      try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* already closing */ }
+    }
+    for (const session of [...this.tcpTunnelSessions]) {
+      if (!session.companion) continue;
+      if (!matchesCompanionFilter(
+        { provenance: session.companion, targetIssuedAt: session.targetIssuedAt },
+        session.userId,
+        filter,
+      )) {
+        continue;
+      }
+      closed += 1;
+      this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, reason);
+    }
+    if (closed > 0) {
+      this.maybeCleanup();
+    }
+    return closed;
+  }
+
   closeTcpTunnelsForUsers(userIds: ReadonlySet<string>, code: number, reason: string): number {
     this.revokePendingTcpTunnelRegistrations(
       (p) => userIds.has(p.userId),
@@ -16477,10 +16570,17 @@ export class WsBridge {
     return 0;
   }
 
-  beginPendingTcpTunnelRegistration(userId: string, sessionEpoch: number): PendingTcpTunnelRegistration {
+  beginPendingTcpTunnelRegistration(
+    userId: string,
+    sessionEpoch: number,
+    companion?: CompanionProvenance,
+    targetIssuedAt?: number,
+  ): PendingTcpTunnelRegistration {
     const pending: PendingTcpTunnelRegistration = {
       userId,
       sessionEpoch,
+      ...(companion ? { companion } : {}),
+      ...(targetIssuedAt !== undefined ? { targetIssuedAt } : {}),
       revoked: false,
       revokedHttpStatus: '401 Unauthorized',
       revokedCloseCode: ACCOUNT_WS_CLOSE_CODE,
@@ -16796,6 +16896,8 @@ export class WsBridge {
     sessionEpoch: number,
     db?: Database,
     pendingRegistration?: PendingTcpTunnelRegistration,
+    companion?: CompanionProvenance,
+    targetIssuedAt?: number,
   ): void {
     if (db && !this.db) this.db = db;
     if (pendingRegistration?.revoked) {
@@ -16815,12 +16917,16 @@ export class WsBridge {
       return;
     }
 
+    const effectiveCompanion = companion ?? pendingRegistration?.companion;
+    const effectiveTargetIssuedAt = targetIssuedAt ?? pendingRegistration?.targetIssuedAt;
     const now = Date.now();
     const session: TcpTunnelSessionState = {
       ws,
       userId,
       port,
       sessionEpoch,
+      ...(effectiveCompanion ? { companion: effectiveCompanion } : {}),
+      ...(effectiveTargetIssuedAt !== undefined ? { targetIssuedAt: effectiveTargetIssuedAt } : {}),
       daemonGeneration: this.daemonGeneration,
       createdAt: now,
       lastActivityAt: now,
@@ -17176,6 +17282,18 @@ export class WsBridge {
             pending.revokedHttpStatus = '403 Forbidden';
             pending.revokedCloseCode = 1008;
             pending.revokedReason = 'access_revoked';
+          } else if (pending.companion) {
+            const compRes = await verifyCompanionAuthorization(activeDb, {
+              targetUserId: uid,
+              ...pending.companion,
+              ...(pending.targetIssuedAt !== undefined ? { targetIat: pending.targetIssuedAt } : {}),
+            });
+            if (!compRes.ok) {
+              pending.revoked = true;
+              pending.revokedHttpStatus = '403 Forbidden';
+              pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+              pending.revokedReason = COMPANION_REVOKED_WS_REASON;
+            }
           }
         }
         for (const session of candidates) {
@@ -17192,6 +17310,16 @@ export class WsBridge {
           } else if (!tunnelAccess.ok) {
             closedCount += 1;
             this.closeTcpTunnelSession(session, 1008, 'access_revoked');
+          } else if (session.companion) {
+            const compRes = await verifyCompanionAuthorization(activeDb, {
+              targetUserId: uid,
+              ...session.companion,
+              ...(session.targetIssuedAt !== undefined ? { targetIat: session.targetIssuedAt } : {}),
+            });
+            if (!compRes.ok) {
+              closedCount += 1;
+              this.closeTcpTunnelSession(session, ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON);
+            }
           }
         }
       } catch {

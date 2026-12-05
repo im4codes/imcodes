@@ -3,6 +3,7 @@ import { GLOBAL_TASK_WS_TICKET_TYPE } from '../../../shared/global-task-mode.js'
 import { listGlobalTaskSnapshotForUser } from '../db/global-task-summaries.js';
 import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
+import { companionTicketClaims, resolveCompanionProvenanceFromContext } from '../security/companion-ws.js';
 import { randomHex, signJwt } from '../security/crypto.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 
@@ -56,6 +57,10 @@ globalTasksRoutes.get('/', async (c) => {
 globalTasksRoutes.post('/ws-ticket', async (c) => {
   const userId = c.get('userId' as never) as string;
   const callerIssuedAt = c.get('authIssuedAt' as never) as number | undefined;
+  const companion = resolveCompanionProvenanceFromContext(c);
+  if (companion.kind === 'invalid') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
   const access = await loadUserAccess(c.env.DB, userId);
   const decision = evaluateUserAccess(access, callerIssuedAt);
   if (!decision.ok) {
@@ -72,6 +77,7 @@ globalTasksRoutes.post('/ws-ticket', async (c) => {
       iat: alignedSessionIssuedAt(access!.sessionsValidAfter, nowMs),
       exp: nowSec + 15,
       sva: access!.sessionsValidAfter,
+      ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
     },
     c.env.JWT_SIGNING_KEY,
     15,

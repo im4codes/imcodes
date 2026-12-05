@@ -22,6 +22,7 @@ import { getSetting, getUserById, getUserPref, setSetting, setUserPref } from '.
 import type { Env } from '../env.js';
 import { logAudit } from '../security/audit.js';
 import { requireAuth } from '../security/authorization.js';
+import { companionTicketClaims, resolveCompanionProvenanceFromContext } from '../security/companion-ws.js';
 import { randomHex, signJwt } from '../security/crypto.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import {
@@ -53,6 +54,10 @@ function parseStoredPrimaryDeviceId(raw: string | null): string | null {
 remoteVoiceRoutes.post('/ws-ticket', async (c) => {
   const userId = c.get('userId' as never) as string;
   const callerIssuedAt = c.get('authIssuedAt' as never) as number | undefined;
+  const companion = resolveCompanionProvenanceFromContext(c);
+  if (companion.kind === 'invalid') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
   const access = await loadUserAccess(c.env.DB, userId);
   const decision = evaluateUserAccess(access, callerIssuedAt);
   if (!decision.ok) {
@@ -71,6 +76,7 @@ remoteVoiceRoutes.post('/ws-ticket', async (c) => {
       iat: alignedSessionIssuedAt(access!.sessionsValidAfter, nowMs),
       exp: nowSec + 30,
       sva: access!.sessionsValidAfter,
+      ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
     },
     c.env.JWT_SIGNING_KEY,
     30,

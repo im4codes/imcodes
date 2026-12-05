@@ -46,9 +46,19 @@ import {
 import {
   closeConnectionsOfInactiveUsers,
   evictStaleUserBrowserSockets,
+  getAccountRevocationPodEpoch,
   revokeAccountEverywhere,
+  revokeCompanionWsSessions,
   startAccountConnectionWatch,
 } from './ws/account-watch.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  parseCompanionTicketClaims,
+  verifyCompanionAuthorization,
+  type CompanionCredentialRecord,
+} from './security/companion-ws.js';
+import { ACCOUNT_WS_CLOSE_CODE } from '../../shared/user-status.js';
+import { AUTH_ERROR_CODES } from '../../shared/auth-error-codes.js';
 import { serve } from '@hono/node-server';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono, type Context } from 'hono';
@@ -244,6 +254,7 @@ export function buildEnterpriseHostDeps(options: {
     pauseRevokedSharedCronJobs,
     revokeAllGuestLinksForOwnerTx,
     revokeAccountEverywhere,
+    revokeCompanionWsSessions: (db, opts) => revokeCompanionWsSessions(db, opts),
     pushEffectiveUserIdentityToOnlineDaemons: (db, userId) =>
       WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId),
     pushSharedContextRuntimeConfigToUserDaemons: async (db, userId) => {
@@ -1119,7 +1130,13 @@ async function authenticateUserWsTicketUpgrade(
   url: URL,
   env: Env,
   expectedTicketType: string,
-): Promise<{ userId: string; sessionsValidAfter: number; authKind: 'api_key' | 'browser_session' } | null> {
+): Promise<{
+  userId: string;
+  sessionsValidAfter: number;
+  authKind: 'api_key' | 'browser_session';
+  authPodEpoch?: number;
+  companion?: CompanionCredentialRecord;
+} | null> {
   const origin = req.headers['origin'] ?? '';
   if (!validateOrigin(origin, env)) {
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -1138,6 +1155,12 @@ async function authenticateUserWsTicketUpgrade(
     socket.destroy();
     return null;
   }
+  const companionParsed = parseCompanionTicketClaims(payload, payload.sub);
+  if (companionParsed.kind === 'invalid') {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return null;
+  }
   const jti = typeof payload.jti === 'string' ? payload.jti : '';
   if (!jti || !rateLimiter.consumeJti(jti, 30_000)) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -1145,24 +1168,62 @@ async function authenticateUserWsTicketUpgrade(
     return null;
   }
   let sessionsValidAfter = 0;
+  let authPodEpoch: number | undefined;
+  const targetIat = typeof payload.iat === 'number' ? payload.iat : undefined;
   try {
-    const access = await loadUserAccess(env.DB, payload.sub);
-    const decision = evaluateUserAccess(
-      access,
-      typeof payload.iat === 'number' ? payload.iat : undefined,
-    );
-    const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
-    if (!decision.ok || epochStale) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return null;
+    if (companionParsed.kind === 'companion') {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const beforeEpoch = getAccountRevocationPodEpoch();
+        const check = await verifyCompanionAuthorization(env.DB, {
+          targetUserId: payload.sub,
+          ...companionParsed.provenance,
+          ...(targetIat !== undefined ? { targetIat } : {}),
+        });
+        if (!check.ok) {
+          const statusLine = check.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED
+            || check.reason === 'plugin_denied'
+            || check.reason === 'slot_denied'
+            ? 'HTTP/1.1 403 Forbidden\r\n\r\n'
+            : 'HTTP/1.1 401 Unauthorized\r\n\r\n';
+          socket.write(statusLine);
+          socket.destroy();
+          return null;
+        }
+        const epochStale = typeof payload.sva === 'number' && check.targetAccess.sessionsValidAfter > payload.sva;
+        if (epochStale) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return null;
+        }
+        if (getAccountRevocationPodEpoch() !== beforeEpoch) {
+          if (attempt === 0) continue;
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return null;
+        }
+        sessionsValidAfter = check.targetAccess.sessionsValidAfter;
+        authPodEpoch = beforeEpoch;
+        break;
+      }
+    } else {
+      const access = await loadUserAccess(env.DB, payload.sub);
+      const decision = evaluateUserAccess(
+        access,
+        targetIat,
+      );
+      const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
+      if (!decision.ok || epochStale) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return null;
+      }
+      if (access?.passwordMustChange) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return null;
+      }
+      sessionsValidAfter = access?.sessionsValidAfter ?? 0;
     }
-    if (access?.passwordMustChange) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      socket.destroy();
-      return null;
-    }
-    sessionsValidAfter = access?.sessionsValidAfter ?? 0;
   } catch {
     socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
     socket.destroy();
@@ -1172,6 +1233,15 @@ async function authenticateUserWsTicketUpgrade(
     userId: payload.sub,
     sessionsValidAfter,
     authKind: payload.authKind === 'api_key' ? 'api_key' : 'browser_session',
+    ...(authPodEpoch !== undefined ? { authPodEpoch } : {}),
+    ...(companionParsed.kind === 'companion'
+      ? {
+          companion: {
+            provenance: companionParsed.provenance,
+            ...(targetIat !== undefined ? { targetIssuedAt: targetIat } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -1305,8 +1375,17 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
     if (url.pathname === GLOBAL_TASK_WS_PATH) {
       const wsAuth = await authenticateUserWsTicketUpgrade(req, socket, url, env, GLOBAL_TASK_WS_TICKET_TYPE);
       if (!wsAuth) return;
+      if (wsAuth.companion && getAccountRevocationPodEpoch() !== wsAuth.authPodEpoch) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        void globalTaskHub.handleConnection(ws, wsAuth.userId, env.DB, wsAuth.sessionsValidAfter);
+        if (wsAuth.companion && getAccountRevocationPodEpoch() !== wsAuth.authPodEpoch) {
+          try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+          return;
+        }
+        void globalTaskHub.handleConnection(ws, wsAuth.userId, env.DB, wsAuth.sessionsValidAfter, wsAuth.companion);
       });
       return;
     }
@@ -1337,9 +1416,31 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
         socket.destroy();
         return;
       }
+      const docCompanion = parseCompanionTicketClaims(
+        claims as unknown as Record<string, unknown>,
+        claims.userId ?? null,
+      );
+      if (docCompanion.kind === 'invalid') {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       let allowed = false;
+      let docAuthPodEpoch = 0;
+      let docEpochStabilized = true;
       try {
-        allowed = await verifyLiveDocWsTicketAccess(env.DB, claims);
+        for (let attempt = 0; attempt < (docCompanion.kind === 'companion' ? 2 : 1); attempt++) {
+          const beforeEpoch = getAccountRevocationPodEpoch();
+          allowed = await verifyLiveDocWsTicketAccess(env.DB, claims);
+          if (!allowed) break;
+          if (docCompanion.kind === 'companion' && getAccountRevocationPodEpoch() !== beforeEpoch) {
+            docEpochStabilized = false;
+            continue;
+          }
+          docEpochStabilized = true;
+          docAuthPodEpoch = beforeEpoch;
+          break;
+        }
       } catch {
         socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
         socket.destroy();
@@ -1350,7 +1451,19 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
         socket.destroy();
         return;
       }
+      if (
+        docCompanion.kind === 'companion'
+        && (!docEpochStabilized || getAccountRevocationPodEpoch() !== docAuthPodEpoch)
+      ) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
+        if (docCompanion.kind === 'companion' && getAccountRevocationPodEpoch() !== docAuthPodEpoch) {
+          try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+          return;
+        }
         void globalTaskHub.handleDocWsConnection(ws, claims, env.DB);
       });
       return;
@@ -1359,8 +1472,17 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
     if (url.pathname === REMOTE_VOICE_WS_PATH) {
       const wsAuth = await authenticateUserWsTicketUpgrade(req, socket, url, env, REMOTE_VOICE_WS_TICKET_TYPE);
       if (!wsAuth) return;
+      if (wsAuth.companion && getAccountRevocationPodEpoch() !== wsAuth.authPodEpoch) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        remoteVoiceHub.handleConnection(ws, wsAuth.userId, env.DB, env, wsAuth.sessionsValidAfter, wsAuth.authKind);
+        if (wsAuth.companion && getAccountRevocationPodEpoch() !== wsAuth.authPodEpoch) {
+          try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+          return;
+        }
+        remoteVoiceHub.handleConnection(ws, wsAuth.userId, env.DB, env, wsAuth.sessionsValidAfter, wsAuth.authKind, wsAuth.companion);
       });
       return;
     }
@@ -1503,40 +1625,96 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           socket.destroy();
           return;
         }
+        const shareCompanion = parseCompanionTicketClaims(
+          shareTicket as unknown as Record<string, unknown>,
+          shareTicket.sub,
+        );
+        if (shareCompanion.kind === 'invalid') {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const shareTargetIat = typeof payload?.iat === 'number' ? payload.iat : undefined;
         let shareSessionEpoch = shareTicket.sva ?? 0;
+        let coverage: Awaited<ReturnType<typeof resolveShareCoverageFromDb>> = null;
+        let shareAccountPodEpoch = 0;
+        let shareEpochStabilized = true;
         try {
-          const shareUserAccess = await loadUserAccess(env.DB, shareTicket.sub);
-          const shareUserDecision = evaluateUserAccess(shareUserAccess);
-          const epochStale = shareUserAccess !== null && shareUserAccess.sessionsValidAfter > 0 && (
-            typeof shareTicket.sva === 'number'
-              ? shareUserAccess.sessionsValidAfter > shareTicket.sva
-              : shareTicket.issuedAt < shareUserAccess.sessionsValidAfter
-          );
-          if (!shareUserDecision.ok || epochStale) {
-            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-            socket.destroy();
-            return;
+          for (let attempt = 0; attempt < (shareCompanion.kind === 'companion' ? 2 : 1); attempt++) {
+            const beforeAccountEpoch = getAccountRevocationPodEpoch();
+            let shareUserAccess: Awaited<ReturnType<typeof loadUserAccess>> = null;
+            if (shareCompanion.kind === 'companion') {
+              const compCheck = await verifyCompanionAuthorization(env.DB, {
+                targetUserId: shareTicket.sub,
+                ...shareCompanion.provenance,
+                ...(shareTargetIat !== undefined ? { targetIat: shareTargetIat } : {}),
+              });
+              if (!compCheck.ok) {
+                const statusLine = compCheck.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED
+                  || compCheck.reason === 'plugin_denied'
+                  || compCheck.reason === 'slot_denied'
+                  ? 'HTTP/1.1 403 Forbidden\r\n\r\n'
+                  : 'HTTP/1.1 401 Unauthorized\r\n\r\n';
+                socket.write(statusLine);
+                socket.destroy();
+                return;
+              }
+              shareUserAccess = compCheck.targetAccess;
+            } else {
+              shareUserAccess = await loadUserAccess(env.DB, shareTicket.sub);
+              const shareUserDecision = evaluateUserAccess(shareUserAccess);
+              if (!shareUserDecision.ok) {
+                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                socket.destroy();
+                return;
+              }
+              if (shareUserAccess?.passwordMustChange) {
+                socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+                socket.destroy();
+                return;
+              }
+            }
+            const epochStale = shareUserAccess !== null && shareUserAccess.sessionsValidAfter > 0 && (
+              typeof shareTicket.sva === 'number'
+                ? shareUserAccess.sessionsValidAfter > shareTicket.sva
+                : shareTicket.issuedAt < shareUserAccess.sessionsValidAfter
+            );
+            if (epochStale) {
+              socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+              socket.destroy();
+              return;
+            }
+            shareSessionEpoch = shareUserAccess?.sessionsValidAfter ?? shareSessionEpoch;
+            coverage = await resolveShareCoverageFromDb({
+              db: env.DB,
+              serverId,
+              userId: shareTicket.sub,
+              target: shareTicket.target,
+              now,
+            });
+            if (!coverage) {
+              socket.write(`HTTP/1.1 403 Forbidden\r\nX-IMCodes-Share-Denial: ${SHARE_REASONS.REVOKED}\r\n\r\n`);
+              socket.destroy();
+              return;
+            }
+            if (shareCompanion.kind === 'companion' && getAccountRevocationPodEpoch() !== beforeAccountEpoch) {
+              shareEpochStabilized = false;
+              continue;
+            }
+            shareEpochStabilized = true;
+            shareAccountPodEpoch = beforeAccountEpoch;
+            break;
           }
-          if (shareUserAccess?.passwordMustChange) {
-            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-            socket.destroy();
-            return;
-          }
-          shareSessionEpoch = shareUserAccess?.sessionsValidAfter ?? shareSessionEpoch;
         } catch {
           socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
           socket.destroy();
           return;
         }
-        const coverage = await resolveShareCoverageFromDb({
-          db: env.DB,
-          serverId,
-          userId: shareTicket.sub,
-          target: shareTicket.target,
-          now,
-        });
-        if (!coverage) {
-          socket.write(`HTTP/1.1 403 Forbidden\r\nX-IMCodes-Share-Denial: ${SHARE_REASONS.REVOKED}\r\n\r\n`);
+        if (
+          shareCompanion.kind === 'companion'
+          && (!shareEpochStabilized || getAccountRevocationPodEpoch() !== shareAccountPodEpoch)
+        ) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
           socket.destroy();
           return;
         }
@@ -1549,19 +1727,35 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
         if (!WsBridge.find(serverId)?.isDaemonConnected()) {
           daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
         }
+        const shareCompanionRecord: CompanionCredentialRecord | undefined = shareCompanion.kind === 'companion'
+          ? {
+              provenance: shareCompanion.provenance,
+              ...(shareTargetIat !== undefined ? { targetIssuedAt: shareTargetIat } : {}),
+            }
+          : undefined;
         wss.handleUpgrade(req, socket, head, (ws) => {
+          if (shareCompanionRecord && getAccountRevocationPodEpoch() !== shareAccountPodEpoch) {
+            try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+            return;
+          }
           WsBridge.get(serverId).handleShareBrowserConnection(ws, shareTicket.sub, env.DB, {
             ticketId: shareTicket.jti,
             target: shareTicket.target,
-            snapshot: coverage,
+            snapshot: coverage!,
             isMobile,
             sessionEpoch: shareSessionEpoch,
+            ...(shareCompanionRecord ? { companion: shareCompanionRecord } : {}),
           });
         });
         return;
       }
 
-      if (!payload || payload.type !== 'ws-ticket' || payload.sid !== serverId) {
+      if (!payload || payload.type !== 'ws-ticket' || payload.sid !== serverId || typeof payload.sub !== 'string' || !payload.sub) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
+      }
+
+      const compParsed = parseCompanionTicketClaims(payload, payload.sub);
+      if (compParsed.kind === 'invalid') {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
 
@@ -1570,54 +1764,80 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
 
+      const userId = payload.sub;
+      const targetIat = typeof payload.iat === 'number' ? payload.iat : undefined;
       let sessionsValidAfter = 0;
-      try {
-        const access = await loadUserAccess(env.DB, payload.sub as string);
-        const decision = evaluateUserAccess(
-          access,
-          typeof payload.iat === 'number' ? payload.iat : undefined,
-        );
-        const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
-        if (!decision.ok || epochStale) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
-        }
-        if (access?.passwordMustChange) {
-          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
-        }
-        sessionsValidAfter = access?.sessionsValidAfter ?? 0;
-      } catch {
-        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); socket.destroy(); return;
-      }
-
-      const userId = payload.sub as string;
       const recheckTeamAuth = isEffectiveTeamMembershipPluginActive();
       const maxGroupAuthAttempts = 3;
       let websocketAccess: Awaited<ReturnType<typeof resolveServerWebSocketAccess>> = null;
       let authPodEpoch = 0;
+      let authAccountPodEpoch = 0;
       let epochStabilized = true;
       try {
         for (let attempt = 0; attempt < maxGroupAuthAttempts; attempt++) {
           epochStabilized = true;
           const beforeEpoch = getMachineGroupInvalidationPodEpoch();
+          const beforeAccountEpoch = getAccountRevocationPodEpoch();
+
+          if (compParsed.kind === 'companion') {
+            const compCheck = await verifyCompanionAuthorization(env.DB, {
+              targetUserId: userId,
+              ...compParsed.provenance,
+              ...(targetIat !== undefined ? { targetIat } : {}),
+            });
+            if (!compCheck.ok) {
+              const statusLine = compCheck.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED
+                || compCheck.reason === 'plugin_denied'
+                || compCheck.reason === 'slot_denied'
+                ? 'HTTP/1.1 403 Forbidden\r\n\r\n'
+                : 'HTTP/1.1 401 Unauthorized\r\n\r\n';
+              socket.write(statusLine); socket.destroy(); return;
+            }
+            const epochStale = typeof payload.sva === 'number' && compCheck.targetAccess.sessionsValidAfter > payload.sva;
+            if (epochStale) {
+              socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
+            }
+            sessionsValidAfter = compCheck.targetAccess.sessionsValidAfter;
+          } else {
+            const access = await loadUserAccess(env.DB, userId);
+            const decision = evaluateUserAccess(access, targetIat);
+            const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
+            if (!decision.ok || epochStale) {
+              socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
+            }
+            if (access?.passwordMustChange) {
+              socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+            }
+            sessionsValidAfter = access?.sessionsValidAfter ?? 0;
+          }
+
           const candidate = await resolveServerWebSocketAccess(env.DB, serverId, userId);
           if (!candidate) {
             websocketAccess = null;
+            if (compParsed.kind === 'companion' && getAccountRevocationPodEpoch() !== beforeAccountEpoch) {
+              epochStabilized = false;
+              continue;
+            }
             break;
           }
           const isStandardGroup = candidate.kind === 'standard' && candidate.role !== 'owner';
-          if (!recheckTeamAuth || !isStandardGroup) {
-            websocketAccess = candidate;
-            break;
+          if (recheckTeamAuth && isStandardGroup) {
+            if (!machineGroupInvalidationReady(env.DB)) {
+              socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return;
+            }
+            if (getMachineGroupInvalidationPodEpoch() !== beforeEpoch) {
+              epochStabilized = false;
+              continue;
+            }
           }
-          if (!machineGroupInvalidationReady(env.DB)) {
-            socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return;
+          if (compParsed.kind === 'companion' && getAccountRevocationPodEpoch() !== beforeAccountEpoch) {
+            epochStabilized = false;
+            continue;
           }
-          if (getMachineGroupInvalidationPodEpoch() === beforeEpoch) {
-            websocketAccess = candidate;
-            authPodEpoch = beforeEpoch;
-            break;
-          }
-          epochStabilized = false;
+          websocketAccess = candidate;
+          authPodEpoch = beforeEpoch;
+          authAccountPodEpoch = beforeAccountEpoch;
+          break;
         }
       } catch {
         socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); socket.destroy(); return;
@@ -1627,6 +1847,15 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       }
       if (!websocketAccess) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+      }
+      const companionRecord: CompanionCredentialRecord | undefined = compParsed.kind === 'companion'
+        ? {
+            provenance: compParsed.provenance,
+            ...(targetIat !== undefined ? { targetIssuedAt: targetIat } : {}),
+          }
+        : undefined;
+      if (companionRecord && getAccountRevocationPodEpoch() !== authAccountPodEpoch) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
       const standardGroupAuthorized = websocketAccess.kind === 'standard' && websocketAccess.role !== 'owner';
 
@@ -1642,6 +1871,10 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           try { ws.close(1008, 'machine_group_authority_changed'); } catch { /* ignore */ }
           return;
         }
+        if (companionRecord && getAccountRevocationPodEpoch() !== authAccountPodEpoch) {
+          try { ws.close(ACCOUNT_WS_CLOSE_CODE, COMPANION_REVOKED_WS_REASON); } catch { /* ignore */ }
+          return;
+        }
         WsBridge.get(serverId).handleBrowserConnection(
           ws,
           userId,
@@ -1650,6 +1883,7 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           websocketAccess?.kind === 'controlled',
           sessionsValidAfter,
           standardGroupAuthorized,
+          companionRecord,
         );
       });
     }

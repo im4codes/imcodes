@@ -7,6 +7,12 @@ import { deleteCookie, getCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { authFailureResponse, resolveAuthOutcome } from '../security/authorization.js';
+import {
+  companionTicketClaims,
+  parseCompanionTicketClaims,
+  resolveCompanionProvenanceFromAuth,
+  verifyCompanionAuthorization,
+} from '../security/companion-ws.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import {
   getDocumentShareById,
@@ -1682,6 +1688,10 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
     return authFailureResponse(c, outcome);
   }
   const auth = outcome.auth;
+  const companion = resolveCompanionProvenanceFromAuth(auth);
+  if (companion.kind === 'invalid') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
   const shareToken = extractShareToken(c);
   const rawSuppliedDeviceToken = extractDeviceToken(c);
   const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
@@ -3134,6 +3144,10 @@ onlyofficeRoutes.get('/onlyoffice/doc-state', async (c): Promise<Response> => {
     return authFailureResponse(c, outcome);
   }
   const auth = outcome.auth;
+  const companion = resolveCompanionProvenanceFromAuth(auth);
+  if (companion.kind === 'invalid') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
   const shareToken = extractShareToken(c);
   const rawSuppliedDeviceToken = extractDeviceToken(c);
   const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
@@ -3274,6 +3288,10 @@ onlyofficeRoutes.post('/onlyoffice/doc-ws-ticket', async (c): Promise<Response> 
     return authFailureResponse(c, outcome);
   }
   const auth = outcome.auth;
+  const companion = resolveCompanionProvenanceFromAuth(auth);
+  if (companion.kind === 'invalid') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
   const shareToken =
     (typeof body.shareToken === 'string' ? body.shareToken.trim() : null)
     || extractShareToken(c);
@@ -3346,6 +3364,7 @@ onlyofficeRoutes.post('/onlyoffice/doc-ws-ticket', async (c): Promise<Response> 
     sessionName,
     sva: effectiveSva ?? null,
     iat: effectiveIat ?? nowSec,
+    ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
   };
   await issueCloudDocWsTicket(c.env.DB, {
     tokenHash: sha256Hex(ticket),
@@ -3379,10 +3398,15 @@ export async function consumeOnlyOfficeDocWsTicket(
   if (!serverId || !filePath) {
     return null;
   }
+  const claimsUserId = typeof payload.userId === 'string' ? payload.userId : null;
+  const companion = parseCompanionTicketClaims(payload, claimsUserId);
+  if (companion.kind === 'invalid') {
+    return null;
+  }
   return {
     serverId,
     path: filePath,
-    userId: typeof payload.userId === 'string' ? payload.userId : null,
+    userId: claimsUserId,
     userScope: typeof payload.userScope === 'string' ? payload.userScope : null,
     shareId: typeof payload.shareId === 'string' ? payload.shareId : null,
     externalShareToken: typeof payload.externalShareToken === 'string' ? payload.externalShareToken : null,
@@ -3391,6 +3415,7 @@ export async function consumeOnlyOfficeDocWsTicket(
     sessionName: typeof payload.sessionName === 'string' ? payload.sessionName : null,
     sva: typeof payload.sva === 'number' ? payload.sva : null,
     iat: typeof payload.iat === 'number' ? payload.iat : null,
+    ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
   };
 }
 
@@ -3398,6 +3423,27 @@ export async function verifyLiveDocWsTicketAccess(
   db: Database,
   claims: import('../services/global-task-hub.js').DocWsSocketClaims,
 ): Promise<boolean> {
+  const companion = parseCompanionTicketClaims(
+    claims as unknown as Record<string, unknown>,
+    claims.userId ?? null,
+  );
+  if (companion.kind === 'invalid') {
+    return false;
+  }
+  if (companion.kind === 'companion') {
+    const targetUserId = claims.userId ?? '';
+    const check = await verifyCompanionAuthorization(db, {
+      targetUserId,
+      ...companion.provenance,
+      ...(typeof claims.iat === 'number' ? { targetIat: claims.iat } : {}),
+    });
+    if (!check.ok) {
+      return false;
+    }
+    if (typeof claims.sva === 'number' && check.targetAccess.sessionsValidAfter > claims.sva) {
+      return false;
+    }
+  }
   if (claims.shareId) {
     const share = await getDocumentShareById(db, claims.shareId, claims.serverId);
     if (!share || share.revokedAt !== null || (share.expiresAt !== null && share.expiresAt <= Date.now())) {

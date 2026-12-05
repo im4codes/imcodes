@@ -24,7 +24,8 @@ import {
   isCompanionAccountSessionJwt,
   type CompanionAccountSessionJwtPayload,
 } from './account-session-jwt.js';
-import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import type { CompanionAccountSource } from '../../../shared/multi-account.js';
+import { verifyCompanionAuthorization } from './companion-ws.js';
 import { evaluateUserAccess, loadUserAccess } from './user-status.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
@@ -54,6 +55,12 @@ export interface AuthContext {
   serverId?: string;
   /** Set when authenticated via a companion-account JWT; parent interactive account id. */
   companionParentUserId?: string;
+  /** Companion credential origin (`'slot'` | `'plugin'`). */
+  companionSource?: CompanionAccountSource;
+  /** For `'slot'` companion credentials, SHA-256 hex digest of the active slot family_id. */
+  companionSlotFamilyHash?: string;
+  /** Parent interactive session `iat` (seconds) carried by the companion credential. */
+  companionParentIssuedAt?: number;
 }
 
 /**
@@ -275,45 +282,18 @@ async function resolveCompanionTokenUser(
 ): Promise<AuthResolution> {
   if ('scope' in payload && payload.scope) return { auth: null };
 
-  const parentAccess = await loadUserAccess(db, payload.parentSub);
-  const parentDecision = evaluateUserAccess(
-    parentAccess,
-    typeof payload.parentIat === 'number' ? payload.parentIat : undefined,
-  );
-  if (!parentDecision.ok) return { auth: null, denied: parentDecision.code };
-  if (parentAccess?.passwordMustChange) {
-    return { auth: null, denied: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED };
-  }
-
-  const targetAccess = await loadUserAccess(db, payload.sub);
-  const targetDecision = evaluateUserAccess(
-    targetAccess,
-    typeof payload.iat === 'number' ? payload.iat : undefined,
-  );
-  if (!targetDecision.ok) return { auth: null, denied: targetDecision.code };
-  if (targetAccess?.passwordMustChange) {
-    return { auth: null, denied: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED };
-  }
-
-  const now = Date.now();
-  if (payload.source === 'plugin') {
-    const plugin = getLoadedEnterpriseServerPlugin();
-    const allowed = plugin?.canActAsCompanionAccount
-      ? await plugin.canActAsCompanionAccount(db, payload.parentSub, payload.sub, now).catch(() => false)
-      : false;
-    if (!allowed) return { auth: null };
-  } else {
-    const rows = await db.query<{ family_id?: string | null }>(
-      'SELECT family_id FROM refresh_tokens WHERE user_id = $1 AND used_at IS NULL AND expires_at > $2',
-      [payload.sub, now],
-    );
-    const hasMatchingSlot = rows.some((row) =>
-      typeof row.family_id === 'string'
-      && row.family_id.length > 0
-      && !row.family_id.startsWith('doc_collab:')
-      && sha256Hex(row.family_id) === payload.slotFamilyHash,
-    );
-    if (!hasMatchingSlot) return { auth: null };
+  const targetIat = typeof payload.iat === 'number' ? payload.iat : undefined;
+  const parentIat = typeof payload.parentIat === 'number' ? payload.parentIat : undefined;
+  const check = await verifyCompanionAuthorization(db, {
+    targetUserId: payload.sub,
+    parentUserId: payload.parentSub,
+    source: payload.source,
+    ...(payload.source === 'slot' ? { slotFamilyHash: payload.slotFamilyHash } : {}),
+    ...(parentIat !== undefined ? { parentIat } : {}),
+    ...(targetIat !== undefined ? { targetIat } : {}),
+  });
+  if (!check.ok) {
+    return check.denied ? { auth: null, denied: check.denied } : { auth: null };
   }
 
   return {
@@ -321,9 +301,12 @@ async function resolveCompanionTokenUser(
       userId: payload.sub,
       role: 'member',
       credentialKind: 'companion',
-      ...(typeof payload.iat === 'number' ? { issuedAt: payload.iat } : {}),
-      sva: targetAccess?.sessionsValidAfter ?? 0,
+      ...(targetIat !== undefined ? { issuedAt: targetIat } : {}),
+      sva: check.targetAccess.sessionsValidAfter ?? 0,
       companionParentUserId: payload.parentSub,
+      companionSource: payload.source,
+      ...(payload.source === 'slot' && payload.slotFamilyHash ? { companionSlotFamilyHash: payload.slotFamilyHash } : {}),
+      ...(parentIat !== undefined ? { companionParentIssuedAt: parentIat } : {}),
     },
   };
 }
@@ -568,6 +551,9 @@ function applyAuthContextVars(c: Context<{ Bindings: Env }>, auth: AuthContext):
   if (auth.nodeRole) c.set('nodeRole' as never, auth.nodeRole);
   if (auth.serverId) c.set('authServerId' as never, auth.serverId);
   if (auth.companionParentUserId) c.set('companionParentUserId' as never, auth.companionParentUserId);
+  if (auth.companionSource) c.set('companionSource' as never, auth.companionSource);
+  if (auth.companionSlotFamilyHash) c.set('companionSlotFamilyHash' as never, auth.companionSlotFamilyHash);
+  if (auth.companionParentIssuedAt !== undefined) c.set('companionParentIssuedAt' as never, auth.companionParentIssuedAt);
 }
 
 export function requireAuth(options: RequireAuthOptions = {}) {

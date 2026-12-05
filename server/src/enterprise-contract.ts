@@ -22,7 +22,7 @@ import type {
   EnterpriseDelegationReceipt,
 } from '../../shared/enterprise-delegation.js';
 import type { ContextModelConfig } from '../../shared/context-types.js';
-import type { CompanionAccountInfo } from '../../shared/multi-account.js';
+import type { CompanionAccountInfo, CompanionAccountSource } from '../../shared/multi-account.js';
 
 export type {
   EnterpriseDelegationPayload,
@@ -369,6 +369,17 @@ export interface EnterpriseHostDeps {
     userId: string,
     opts: { kind: 'disable' | 'session_reset'; sessionsValidAfter?: number },
   ) => Promise<void>;
+  revokeCompanionWsSessions: (
+    db: Database,
+    opts: {
+      parentUserId: string;
+      targetUserId?: string;
+      source?: CompanionAccountSource;
+      slotFamilyHash?: string;
+      reason?: string;
+      notifyPg?: boolean;
+    },
+  ) => Promise<number>;
   pushEffectiveUserIdentityToOnlineDaemons: (db: Database, userId: string) => Promise<void>;
   pushSharedContextRuntimeConfigToUserDaemons: (db: Database, userId: string) => Promise<void>;
   resolveDaemonCallerAuthority: typeof import('./security/daemon-scope.js').resolveDaemonCallerAuthority;

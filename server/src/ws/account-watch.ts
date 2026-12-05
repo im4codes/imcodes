@@ -18,6 +18,14 @@ import {
 } from '../enterprise-host.js';
 import { ACCOUNT_CONNECTION_WATCH_INTERVAL_MS, ACCOUNT_WS_CLOSE_CODE, USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
+import type { CompanionAccountSource } from '../../../shared/multi-account.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  isValidCompanionFilter,
+  verifyCompanionAuthorization,
+  type CompanionWsFilter,
+  type LiveCompanionConnectionEntry,
+} from '../security/companion-ws.js';
 import { findInactiveUsers, loadUserSessionValidAfters } from '../security/user-status.js';
 import logger from '../util/logger.js';
 import { WsBridge } from './bridge.js';
@@ -129,6 +137,101 @@ export interface RevokeAccountEverywhereOptions {
   notifyPg?: boolean;
 }
 
+export interface RevokeCompanionWsSessionsOptions {
+  parentUserId?: string;
+  targetUserId?: string;
+  source?: CompanionAccountSource;
+  slotFamilyHash?: string;
+  reason?: string;
+  notifyPg?: boolean;
+  bridges?: Iterable<WsBridge>;
+}
+
+function collectAllLiveCompanionConnections(
+  bridges: readonly WsBridge[],
+): LiveCompanionConnectionEntry[] {
+  const out: LiveCompanionConnectionEntry[] = [
+    ...globalTaskHub.collectLiveCompanionConnections(),
+    ...remoteVoiceHub.collectLiveCompanionConnections(),
+  ];
+  for (const bridge of bridges) {
+    out.push(...bridge.collectLiveCompanionConnections());
+  }
+  return out;
+}
+
+function closeCompanionSocketsLocally(
+  filter: CompanionWsFilter,
+  bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
+  reason: string = COMPANION_REVOKED_WS_REASON,
+): number {
+  if (!isValidCompanionFilter(filter)) return 0;
+  let closed = 0;
+  closed += globalTaskHub.closeCompanionSockets(filter, reason);
+  closed += remoteVoiceHub.closeCompanionSockets(filter, reason);
+  for (const bridge of bridges) {
+    closed += bridge.closeCompanionSockets(filter, reason);
+  }
+  return closed;
+}
+
+/** Emit a selective companion WS revocation PG NOTIFY within an active DB statement or transaction. */
+export async function publishCompanionRevocationTx(
+  dbOrTx: Database,
+  filter: CompanionWsFilter,
+  reason: string = COMPANION_REVOKED_WS_REASON,
+): Promise<void> {
+  if (!isValidCompanionFilter(filter)) return;
+  const payload = JSON.stringify({
+    kind: 'companion_revoke',
+    ...(filter.parentUserId ? { parentUserId: filter.parentUserId } : {}),
+    ...(filter.targetUserId ? { targetUserId: filter.targetUserId } : {}),
+    ...(filter.source ? { source: filter.source } : {}),
+    ...(filter.slotFamilyHash ? { slotFamilyHash: filter.slotFamilyHash } : {}),
+    reason,
+  });
+  await dbOrTx.execute('SELECT pg_notify($1, $2)', [ACCOUNT_REVOCATION_CHANNEL, payload]);
+}
+
+/**
+ * Selectively revoke live WebSocket sessions derived from companion credentials matching
+ * `(parentUserId, targetUserId?, source?, slotFamilyHash?)` locally and across replicas via PG NOTIFY.
+ * Never touches `targetUserId`'s native sessions, `sessions_valid_after`, `refresh_tokens`, or daemons.
+ */
+export async function revokeCompanionWsSessions(
+  db: Database,
+  options: RevokeCompanionWsSessionsOptions,
+): Promise<number> {
+  const parentUserId = typeof options.parentUserId === 'string' && options.parentUserId.trim()
+    ? options.parentUserId.trim()
+    : undefined;
+  const targetUserId = typeof options.targetUserId === 'string' && options.targetUserId.trim()
+    ? options.targetUserId.trim()
+    : undefined;
+  const source = options.source === 'slot' || options.source === 'plugin' ? options.source : undefined;
+  const slotFamilyHash = typeof options.slotFamilyHash === 'string' && options.slotFamilyHash.trim()
+    ? options.slotFamilyHash.trim()
+    : undefined;
+  const filter: CompanionWsFilter = {
+    ...(parentUserId ? { parentUserId } : {}),
+    ...(targetUserId ? { targetUserId } : {}),
+    ...(source ? { source } : {}),
+    ...(slotFamilyHash ? { slotFamilyHash } : {}),
+  };
+  if (!isValidCompanionFilter(filter)) return 0;
+
+  bumpAccountRevocationPodEpoch();
+  const reason = options.reason ?? COMPANION_REVOKED_WS_REASON;
+  const closed = closeCompanionSocketsLocally(filter, options.bridges, reason);
+
+  if (options.notifyPg !== false) {
+    await publishCompanionRevocationTx(db, filter, reason).catch((err) => {
+      logger.warn({ err, ...filter }, 'failed to publish pg_notify companion ws revocation');
+    });
+  }
+  return closed;
+}
+
 function closeInactiveUserConnectionsForSet(
   targets: ReadonlySet<string>,
   bridges: readonly WsBridge[],
@@ -155,7 +258,9 @@ function closeAllUserConnectionsLocally(
 ): AccountWatchResult {
   if (!userId) return { inactiveUsers: 0, browserSockets: 0, daemons: 0 };
   bumpAccountRevocationPodEpoch();
-  const closed = closeInactiveUserConnectionsForSet(new Set([userId]), [...bridges], reason);
+  const all = [...bridges];
+  const closed = closeInactiveUserConnectionsForSet(new Set([userId]), all, reason);
+  closed.browserSockets += closeCompanionSocketsLocally({ parentUserId: userId }, all, COMPANION_REVOKED_WS_REASON);
   return { inactiveUsers: 1, ...closed };
 }
 
@@ -171,13 +276,27 @@ export function evictStaleUserBrowserSockets(
 ): number {
   if (!userId || sessionsValidAfter <= 0) return 0;
   bumpAccountRevocationPodEpoch();
+  const all = [...bridges];
   const epochMap = new Map([[userId, sessionsValidAfter]]);
   let closed = 0;
   closed += globalTaskHub.closeBrowserSocketsForSessionReset(epochMap, reason);
   closed += pushStreamHub.closeSubscriptionsForSessionReset(epochMap);
   closed += remoteVoiceHub.closeBrowserSocketsForSessionReset(epochMap, reason);
-  for (const bridge of bridges) {
+  for (const bridge of all) {
     closed += bridge.closeBrowserSocketsForSessionReset(epochMap, reason);
+  }
+  const staleParentIats = new Set<number>();
+  for (const entry of collectAllLiveCompanionConnections(all)) {
+    if (
+      entry.provenance.parentUserId === userId
+      && typeof entry.provenance.parentIat === 'number'
+      && entry.provenance.parentIat * 1000 < sessionsValidAfter
+    ) {
+      staleParentIats.add(entry.provenance.parentIat);
+    }
+  }
+  for (const parentIat of staleParentIats) {
+    closed += closeCompanionSocketsLocally({ parentUserId: userId, parentIat }, all, COMPANION_REVOKED_WS_REASON);
   }
   return closed;
 }
@@ -395,6 +514,54 @@ export async function closeConnectionsOfInactiveUsers(
       result.browserSockets += await bridge.revalidateTcpTunnelSessions(undefined, db);
     }
   }
+
+  const liveCompanions = collectAllLiveCompanionConnections(all);
+  if (liveCompanions.length > 0) {
+    const uniqueEntries = new Map<string, LiveCompanionConnectionEntry>();
+    for (const entry of liveCompanions) {
+      const key = [
+        entry.targetUserId,
+        entry.provenance.parentUserId,
+        entry.provenance.source,
+        entry.provenance.slotFamilyHash ?? '',
+        entry.provenance.parentIat ?? '',
+        entry.targetIssuedAt ?? '',
+      ].join('\0');
+      if (!uniqueEntries.has(key)) uniqueEntries.set(key, entry);
+    }
+    const now = Date.now();
+    let companionClosed = 0;
+    for (const entry of uniqueEntries.values()) {
+      const check = await verifyCompanionAuthorization(db, {
+        targetUserId: entry.targetUserId,
+        parentUserId: entry.provenance.parentUserId,
+        source: entry.provenance.source,
+        ...(entry.provenance.slotFamilyHash ? { slotFamilyHash: entry.provenance.slotFamilyHash } : {}),
+        ...(entry.provenance.parentIat !== undefined ? { parentIat: entry.provenance.parentIat } : {}),
+        ...(entry.targetIssuedAt !== undefined ? { targetIat: entry.targetIssuedAt } : {}),
+        now,
+      });
+      if (!check.ok) {
+        bumpAccountRevocationPodEpoch();
+        companionClosed += closeCompanionSocketsLocally(
+          {
+            parentUserId: entry.provenance.parentUserId,
+            targetUserId: entry.targetUserId,
+            source: entry.provenance.source,
+            ...(entry.provenance.slotFamilyHash ? { slotFamilyHash: entry.provenance.slotFamilyHash } : {}),
+            ...(entry.provenance.parentIat !== undefined ? { parentIat: entry.provenance.parentIat } : {}),
+            ...(entry.targetIssuedAt !== undefined ? { targetIssuedAt: entry.targetIssuedAt } : {}),
+          },
+          all,
+          COMPANION_REVOKED_WS_REASON,
+        );
+      }
+    }
+    if (companionClosed > 0) {
+      result.browserSockets += companionClosed;
+      logger.warn({ closedCompanionSockets: companionClosed }, 'closed companion sockets whose authorization expired or was revoked');
+    }
+  }
   return result;
 }
 
@@ -409,7 +576,37 @@ export function handleAccountNotifyPayload(db: Database, payloadRaw?: string): v
       userId?: string;
       kind?: string;
       sessionsValidAfter?: number;
+      parentUserId?: string;
+      targetUserId?: string;
+      source?: unknown;
+      slotFamilyHash?: string;
+      reason?: string;
     };
+    if (parsed.kind === 'companion_revoke') {
+      const parentUserId = typeof parsed.parentUserId === 'string' && parsed.parentUserId.trim()
+        ? parsed.parentUserId.trim()
+        : undefined;
+      const targetUserId = typeof parsed.targetUserId === 'string' && parsed.targetUserId.trim()
+        ? parsed.targetUserId.trim()
+        : undefined;
+      const source = parsed.source === 'slot' || parsed.source === 'plugin' ? parsed.source : undefined;
+      const slotFamilyHash = typeof parsed.slotFamilyHash === 'string' && parsed.slotFamilyHash.trim()
+        ? parsed.slotFamilyHash.trim()
+        : undefined;
+      const reason = typeof parsed.reason === 'string' && parsed.reason.trim()
+        ? parsed.reason.trim()
+        : COMPANION_REVOKED_WS_REASON;
+      const filter: CompanionWsFilter = {
+        ...(parentUserId ? { parentUserId } : {}),
+        ...(targetUserId ? { targetUserId } : {}),
+        ...(source ? { source } : {}),
+        ...(slotFamilyHash ? { slotFamilyHash } : {}),
+      };
+      if (isValidCompanionFilter(filter)) {
+        closeCompanionSocketsLocally(filter, undefined, reason);
+      }
+      return;
+    }
     const userId = typeof parsed.userId === 'string' ? parsed.userId.trim() : '';
     if (!userId) {
       void closeConnectionsOfInactiveUsers(db).catch(() => {});

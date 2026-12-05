@@ -37,6 +37,14 @@ import type { Database } from '../db/client.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { getSetting, getUserById, getUserPref } from '../db/queries.js';
 import {
+  COMPANION_REVOKED_WS_REASON,
+  matchesCompanionFilter,
+  type CompanionCredentialRecord,
+  type CompanionWsFilter,
+  type LiveCompanionConnectionEntry,
+} from '../security/companion-ws.js';
+import { ACCOUNT_WS_CLOSE_CODE } from '../../../shared/user-status.js';
+import {
   encodePcm16MonoToWav,
   loadRuntimeServerAsrServices,
   normalizeAsrLanguage,
@@ -248,6 +256,7 @@ export class RemoteVoiceHub {
   private readonly userSockets = new Map<string, Set<WebSocket>>();
   private readonly socketSessionEpochs = new Map<WebSocket, number>();
   private readonly socketAuthKinds = new Map<WebSocket, 'api_key' | 'browser_session'>();
+  private readonly socketCompanions = new Map<WebSocket, { userId: string; credential: CompanionCredentialRecord }>();
   private readonly socketProviderKeys = new Map<WebSocket, { userId: string; deviceId: string }>();
   private readonly providers = new Map<string, Map<string, ProviderConnection>>();
   private readonly sessions = new Map<string, ActiveVoiceSession>();
@@ -659,6 +668,33 @@ export class RemoteVoiceHub {
     return closed;
   }
 
+  collectLiveCompanionConnections(): LiveCompanionConnectionEntry[] {
+    const out: LiveCompanionConnectionEntry[] = [];
+    for (const { userId, credential } of this.socketCompanions.values()) {
+      out.push({
+        targetUserId: userId,
+        provenance: credential.provenance,
+        ...(credential.targetIssuedAt !== undefined ? { targetIssuedAt: credential.targetIssuedAt } : {}),
+      });
+    }
+    return out;
+  }
+
+  closeCompanionSockets(filter: CompanionWsFilter, reason = COMPANION_REVOKED_WS_REASON): number {
+    let closed = 0;
+    for (const [ws, entry] of [...this.socketCompanions]) {
+      if (!matchesCompanionFilter(entry.credential, entry.userId, filter)) continue;
+      this.teardownSocket(ws, entry.userId, REMOTE_VOICE_ERROR_CODES.UNAUTHORIZED);
+      try {
+        ws.close(ACCOUNT_WS_CLOSE_CODE, reason);
+      } catch {
+        // Ignore close errors.
+      }
+      closed += 1;
+    }
+    return closed;
+  }
+
   stop(): void {
     if (this.providerLivenessTimer) {
       clearInterval(this.providerLivenessTimer);
@@ -689,6 +725,7 @@ export class RemoteVoiceHub {
     this.userSockets.clear();
     this.socketSessionEpochs.clear();
     this.socketAuthKinds.clear();
+    this.socketCompanions.clear();
     this.providers.clear();
     this.socketProviderKeys.clear();
     this.sessions.clear();
@@ -706,6 +743,7 @@ export class RemoteVoiceHub {
     env?: ServerAsrEnvInput,
     sessionEpoch = 0,
     authKind: 'api_key' | 'browser_session' = 'browser_session',
+    companion?: CompanionCredentialRecord,
   ): void {
     if (db) {
       this.db = db;
@@ -722,6 +760,9 @@ export class RemoteVoiceHub {
     }
     this.socketSessionEpochs.set(ws, sessionEpoch);
     this.socketAuthKinds.set(ws, authKind);
+    if (companion) {
+      this.socketCompanions.set(ws, { userId, credential: companion });
+    }
     let sockets = this.userSockets.get(userId);
     if (!sockets) {
       sockets = new Set<WebSocket>();
@@ -1406,6 +1447,7 @@ export class RemoteVoiceHub {
   private teardownSocket(ws: WebSocket, userId: string, disconnectErrorCode: RemoteVoiceErrorCode): void {
     this.socketSessionEpochs.delete(ws);
     this.socketAuthKinds.delete(ws);
+    this.socketCompanions.delete(ws);
     const sockets = this.userSockets.get(userId);
     if (sockets) {
       sockets.delete(ws);

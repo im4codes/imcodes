@@ -68,6 +68,17 @@ import type { Env } from '../env.js';
 import type { CloudDocStorage } from '../storage/cloud-doc-storage.js';
 import { getDocumentShareById, resolveEffectiveDocumentAccess } from '../db/document-sharing.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
+import {
+  COMPANION_REVOKED_WS_REASON,
+  matchesCompanionFilter,
+  parseCompanionTicketClaims,
+  type CompanionCredentialRecord,
+  type CompanionProvenance,
+  type CompanionWsFilter,
+  type LiveCompanionConnectionEntry,
+} from '../security/companion-ws.js';
+import type { CompanionAccountSource } from '../../../shared/multi-account.js';
+import { ACCOUNT_WS_CLOSE_CODE } from '../../../shared/user-status.js';
 import logger from '../util/logger.js';
 
 interface CloudDocSubMeta {
@@ -97,6 +108,8 @@ interface ClientSubscription {
   userId: string;
   db: Database;
   sessionEpoch: number;
+  companion?: CompanionProvenance;
+  targetIssuedAt?: number;
   invalidationEpoch: number;
   effectiveAclGeneration: number;
   latestAclSeq: number;
@@ -269,6 +282,10 @@ export interface DocWsSocketClaims {
   sessionName?: string | null;
   sva?: number | null;
   iat?: number | null;
+  companionParentUserId?: string;
+  source?: CompanionAccountSource;
+  slotFamilyHash?: string;
+  parentIat?: number;
 }
 
 interface DocWsSubscription {
@@ -787,7 +804,13 @@ export class GlobalTaskHub {
     this.reconnectTimer.unref?.();
   }
 
-  async handleConnection(ws: WebSocket, userId: string, db: Database, sessionEpoch = 0): Promise<void> {
+  async handleConnection(
+    ws: WebSocket,
+    userId: string,
+    db: Database,
+    sessionEpoch = 0,
+    companion?: CompanionCredentialRecord,
+  ): Promise<void> {
     if (!this.db) this.db = db;
     const sub: ClientSubscription = {
       ws,
@@ -795,6 +818,10 @@ export class GlobalTaskHub {
       userId,
       db,
       sessionEpoch,
+      ...(companion ? {
+        companion: companion.provenance,
+        ...(companion.targetIssuedAt !== undefined ? { targetIssuedAt: companion.targetIssuedAt } : {}),
+      } : {}),
       invalidationEpoch: 0,
       effectiveAclGeneration: 0,
       latestAclSeq: 0,
@@ -1748,6 +1775,80 @@ export class GlobalTaskHub {
       this.docWsClients.delete(ws);
       closed += 1;
       try { ws.close(4003, reason); } catch { /* ignore */ }
+    }
+    return closed;
+  }
+
+  collectLiveCompanionConnections(): LiveCompanionConnectionEntry[] {
+    const out: LiveCompanionConnectionEntry[] = [];
+    for (const sub of this.clients.values()) {
+      if (!sub.companion) continue;
+      out.push({
+        targetUserId: sub.userId,
+        provenance: sub.companion,
+        ...(sub.targetIssuedAt !== undefined ? { targetIssuedAt: sub.targetIssuedAt } : {}),
+      });
+    }
+    for (const sub of this.docWsClients.values()) {
+      if (!sub.claims.userId) continue;
+      const parsed = parseCompanionTicketClaims(
+        sub.claims as unknown as Record<string, unknown>,
+        sub.claims.userId,
+      );
+      if (parsed.kind !== 'companion') continue;
+      out.push({
+        targetUserId: sub.claims.userId,
+        provenance: parsed.provenance,
+        ...(typeof sub.claims.iat === 'number' ? { targetIssuedAt: sub.claims.iat } : {}),
+      });
+    }
+    return out;
+  }
+
+  closeCompanionSockets(filter: CompanionWsFilter, reason = COMPANION_REVOKED_WS_REASON): number {
+    let closed = 0;
+    for (const [ws, sub] of [...this.clients]) {
+      if (!sub.companion) continue;
+      if (!matchesCompanionFilter(
+        { provenance: sub.companion, targetIssuedAt: sub.targetIssuedAt },
+        sub.userId,
+        filter,
+      )) {
+        continue;
+      }
+      this.clearClientExpiryTimer(sub);
+      const wasConnected = this.clients.delete(ws);
+      if (sub.docSubs.size > 0) {
+        if (wasConnected) {
+          for (const [docId, meta] of sub.docSubs) this.scheduleDisconnectedEditorRelease(sub, docId, meta);
+        }
+        sub.docSubs.clear();
+        void deleteCloudDocLiveSocketsForConn(sub.db, this.podId, sub.connId).catch(() => {});
+      }
+      closed += 1;
+      try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* ignore */ }
+    }
+    for (const [ws, sub] of [...this.docWsClients]) {
+      const userId = sub.claims.userId ?? null;
+      if (!userId) continue;
+      const parsed = parseCompanionTicketClaims(
+        sub.claims as unknown as Record<string, unknown>,
+        userId,
+      );
+      if (parsed.kind !== 'companion') continue;
+      if (!matchesCompanionFilter(
+        {
+          provenance: parsed.provenance,
+          ...(typeof sub.claims.iat === 'number' ? { targetIssuedAt: sub.claims.iat } : {}),
+        },
+        userId,
+        filter,
+      )) {
+        continue;
+      }
+      this.docWsClients.delete(ws);
+      closed += 1;
+      try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* ignore */ }
     }
     return closed;
   }

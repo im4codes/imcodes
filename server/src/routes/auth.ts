@@ -37,7 +37,8 @@ import {
 } from '../../../shared/desktop-setup-auth.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, isUserActive, loadUserAccess, nextSessionValidAfter } from '../security/user-status.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
-import { publishAccountRevocationTx, revokeAccountEverywhere } from '../ws/account-watch.js';
+import { publishAccountRevocationTx, revokeAccountEverywhere, revokeCompanionWsSessions } from '../ws/account-watch.js';
+import { companionTicketClaims, resolveCompanionProvenanceFromAuth } from '../security/companion-ws.js';
 import { WsBridge } from '../ws/bridge.js';
 import { invalidatePushReplyBindingsForUser } from './push.js';
 import { COOKIE_SESSION, COOKIE_CSRF, COOKIE_ACCOUNTS, HEADER_CSRF } from '../../../shared/cookie-names.js';
@@ -568,6 +569,11 @@ authRoutes.post('/ws-ticket', async (c) => {
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) return c.json({ error: 'unauthorized' }, 401);
 
+  const companion = resolveCompanionProvenanceFromAuth(resolution.auth);
+  if (companion.kind === 'invalid') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
+
   const body = await c.req.json().catch(() => null);
   const parsed = wsTicketSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
@@ -591,6 +597,7 @@ authRoutes.post('/ws-ticket', async (c) => {
       jti,
       iat: alignedSessionIssuedAt(validAfter, nowMs),
       sva: validAfter,
+      ...(companion.kind === 'companion' ? companionTicketClaims(companion.provenance) : {}),
     },
     c.env.JWT_SIGNING_KEY,
     15, // 15 seconds
@@ -1810,7 +1817,7 @@ const logoutSchema = z.object({
 async function revokeVerifiedSlotFamiliesTx(
   db: Database,
   candidates: Array<{ expectedUserId: string | null; token: string }>,
-): Promise<void> {
+): Promise<Array<{ userId: string; familyId: string; slotFamilyHash: string }>> {
   const seenTokenHashes = new Set<string>();
   const verifiedFamilies = new Map<string, { userId: string; familyId: string }>();
 
@@ -1834,7 +1841,7 @@ async function revokeVerifiedSlotFamiliesTx(
     });
   }
 
-  if (verifiedFamilies.size === 0) return;
+  if (verifiedFamilies.size === 0) return [];
 
   const sortedFamilies = [...verifiedFamilies.values()].sort((a, b) => (
     a.userId === b.userId ? a.familyId.localeCompare(b.familyId) : a.userId.localeCompare(b.userId)
@@ -1854,6 +1861,24 @@ async function revokeVerifiedSlotFamiliesTx(
       );
     }
   });
+  return sortedFamilies.map((f) => ({
+    userId: f.userId,
+    familyId: f.familyId,
+    slotFamilyHash: sha256Hex(f.familyId),
+  }));
+}
+
+async function revokeCompanionSocketsForSlotFamilies(
+  db: Database,
+  families: ReadonlyArray<{ userId: string; slotFamilyHash: string }>,
+): Promise<void> {
+  for (const family of families) {
+    await revokeCompanionWsSessions(db, {
+      targetUserId: family.userId,
+      source: 'slot',
+      slotFamilyHash: family.slotFamilyHash,
+    });
+  }
 }
 
 // POST /api/auth/logout — clear session cookies + invalidate refresh tokens (single account by default, or all)
@@ -1912,7 +1937,8 @@ authRoutes.post('/logout', async (c) => {
     if (!isTargetBrowserActive) {
       const targetSlot = existingSlots.find((s) => s.u === targetUserId);
       if (targetSlot) {
-        await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: targetUserId, token: targetSlot.t }]);
+        const revoked = await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: targetUserId, token: targetSlot.t }]);
+        await revokeCompanionSocketsForSlotFamilies(c.env.DB, revoked);
       }
       invalidatePushReplyBindingsForUser(targetUserId);
       const remaining = removeAccountSlotCookie(c, targetUserId, isSecure);
@@ -1962,7 +1988,8 @@ authRoutes.post('/logout', async (c) => {
     if (cookieRefresh) {
       candidates.push({ expectedUserId: activeUserId, token: cookieRefresh });
     }
-    await revokeVerifiedSlotFamiliesTx(c.env.DB, candidates);
+    const revoked = await revokeVerifiedSlotFamiliesTx(c.env.DB, candidates);
+    await revokeCompanionSocketsForSlotFamilies(c.env.DB, revoked);
     for (const candidate of candidates) {
       invalidatePushReplyBindingsForUser(candidate.expectedUserId);
     }
@@ -1975,11 +2002,13 @@ authRoutes.post('/logout', async (c) => {
   const loggedOutUserId = targetUserId ?? cookieSessionUserId ?? cookieRefreshUserId ?? activeUserId;
 
   if (cookieRefresh) {
-    await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: cookieRefresh }]);
+    const revoked = await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: cookieRefresh }]);
+    await revokeCompanionSocketsForSlotFamilies(c.env.DB, revoked);
   } else if (loggedOutUserId) {
     const slotForUser = existingSlots.find((s) => s.u === loggedOutUserId);
     if (slotForUser) {
-      await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: slotForUser.t }]);
+      const revoked = await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: slotForUser.t }]);
+      await revokeCompanionSocketsForSlotFamilies(c.env.DB, revoked);
     }
   }
 
