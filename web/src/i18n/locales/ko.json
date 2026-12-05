@@ -1351,7 +1351,15 @@
     "daemon_auto_upgrade_reason_install_failed": "daemon 호스트에서 설치에 실패했습니다",
     "daemon_auto_upgrade_reason_toolchain_unavailable": "daemon 호스트에 Node가 없습니다",
     "daemon_auto_upgrade_reason_unknown": "daemon이 지금은 업그레이드할 수 없습니다",
-    "daemon_offline": "데몬 오프라인"
+    "daemon_offline": "데몬 오프라인",
+    "cli_control_toggle": "CLI 제어 허용",
+    "cli_control_hint": "이 호스트에서 imcodes send 등으로 전달된 에이전트 턴이 속도 제한 없이 허용된 제어 노드를 사용할 수 있도록 합니다.",
+    "cli_control_groups_label": "허용된 그룹",
+    "cli_control_scope_selected": "선택한 그룹 내의 제어 노드만 엄격히 허용됩니다(미선택 그룹 및 개인 노드 제외).",
+    "cli_control_scope_empty_warning": "선택된 그룹이 없어 그룹 소속 제어 노드를 제어할 수 없습니다.",
+    "cli_control_scope_solo": "소속된 그룹이 없어 본인 소유의 제어 노드만 제어할 수 있습니다.",
+    "cli_control_loading": "그룹 불러오는 중…",
+    "cli_control_save_failed": "CLI 제어 설정 업데이트에 실패했습니다."
   },
   "mobile_menu": {
     "home": "← 홈",

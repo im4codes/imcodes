@@ -1351,7 +1351,15 @@
     "daemon_auto_upgrade_reason_install_failed": "daemon 主机上安装失败",
     "daemon_auto_upgrade_reason_toolchain_unavailable": "daemon 主机缺少 Node",
     "daemon_auto_upgrade_reason_unknown": "daemon 暂时无法升级",
-    "daemon_offline": "Daemon 离线"
+    "daemon_offline": "Daemon 离线",
+    "cli_control_toggle": "开放 CLI 控制",
+    "cli_control_hint": "允许本机 imcodes send 等入口驱动的大模型免限流使用 MCP 工具控制授权范围内的受控节点。",
+    "cli_control_groups_label": "授权分组",
+    "cli_control_scope_selected": "严格仅限所选分组内的受控节点（不含未勾选分组与私有未分组节点）。",
+    "cli_control_scope_empty_warning": "未勾选任何分组——当前不可控制任何分组受控节点。",
+    "cli_control_scope_solo": "当前账号与机器无所属分组，允许控制自身自有受控节点。",
+    "cli_control_loading": "正在加载分组…",
+    "cli_control_save_failed": "更新 CLI 控制授权设置失败，请重试。"
   },
   "mobile_menu": {
     "home": "← 首页",

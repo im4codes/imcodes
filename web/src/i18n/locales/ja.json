@@ -1351,7 +1351,15 @@
     "daemon_auto_upgrade_reason_install_failed": "daemon ホストでインストールに失敗しました",
     "daemon_auto_upgrade_reason_toolchain_unavailable": "daemon ホストに Node がありません",
     "daemon_auto_upgrade_reason_unknown": "daemon は現在アップグレードできません",
-    "daemon_offline": "daemon はオフラインです"
+    "daemon_offline": "daemon はオフラインです",
+    "cli_control_toggle": "CLI 制御を開放",
+    "cli_control_hint": "このホスト上の imcodes send などから起動されたエージェントが、制限やレート制限なしで対象ノードを操作できるようにします。",
+    "cli_control_groups_label": "許可グループ",
+    "cli_control_scope_selected": "選択したグループ内の制御ノードのみに厳密制限されます（未選択グループや個人ノードは除外）。",
+    "cli_control_scope_empty_warning": "グループが選択されていないため、グループ配下の制御ノードにはアクセスできません。",
+    "cli_control_scope_solo": "所属グループがないため、自身の制御ノードのみ操作できます。",
+    "cli_control_loading": "グループを読み込み中…",
+    "cli_control_save_failed": "CLI 制御設定の更新に失敗しました。"
   },
   "mobile_menu": {
     "home": "← ホーム",

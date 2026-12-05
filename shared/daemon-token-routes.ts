@@ -25,6 +25,7 @@ import { USAGE_INGEST_ROUTE_SUFFIX } from './usage-analytics.js';
 import { PORT_FORWARD_API_PATH } from './port-forward.js';
 import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
 import { CRON_RESTRICTED_ROUTE_SEGMENT } from './shared-machine-authority.js';
+import { CLI_CONTROL_DAEMON_SUBPATH } from './cli-control.js';
 import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-extensions.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
@@ -108,6 +109,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${server}/shared-context/resolve-namespace`),
   full('GET', `${server}/supervision/user-defaults/daemon`),
   full('PUT', `${server}/supervision/user-defaults/daemon`),
+  full('GET', `${server}/${CLI_CONTROL_DAEMON_SUBPATH}`),
   full('GET', `${server}/repo-callbacks/daemon`),
   full('POST', `${server}/${USAGE_INGEST_ROUTE_SUFFIX}`),
   full('POST', '/api/outbound'),

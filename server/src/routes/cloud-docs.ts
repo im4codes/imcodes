@@ -27,6 +27,7 @@ import {
 } from '../ws/daemon-pod-rebalance.js';
 import { resolveMachineOperationalUser } from '../share/shared-machine-authority.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
+import { isHostCliControlEnabled } from '../share/host-cli-control.js';
 import { listSharedSessionAudienceUserIds } from '../security/server-share-boundary.js';
 import type { Database } from '../db/client.js';
 import {
@@ -2075,7 +2076,11 @@ async function resolveRegularUserAuthWithReason(c: RouteContext): Promise<Regula
     if (!operational) {
       return { ok: false, response: c.json({ error: 'forbidden', reason: 'invalid_shared_machine_authority' }, 403), reason: 'invalid_shared_machine_authority' };
     }
-    if (operational.authorityKind === 'absent' && await isSharedOrContributedServer(c.env.DB, outcome.auth.serverId)) {
+    if (
+      operational.authorityKind === 'absent'
+      && !await isHostCliControlEnabled(c.env.DB, outcome.auth.serverId, outcome.auth.userId, operational.authorityKind)
+      && await isSharedOrContributedServer(c.env.DB, outcome.auth.serverId)
+    ) {
       return { ok: false, response: c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403), reason: 'shared_host_daemon_authority_required' };
     }
     return {

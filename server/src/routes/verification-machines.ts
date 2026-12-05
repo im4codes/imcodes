@@ -13,9 +13,15 @@ import {
   type VerificationMachineCursor,
 } from '../db/verification-machine-queries.js';
 import {
-  resolveControlledMachineAccess,
+  resolveControlledMachineOperatorAccess,
+  resolveHostCliControlledMachineOperatorAccess,
   resolveMachineTargetServerId,
 } from '../share/machine-access.js';
+import {
+  isControlledTargetWithinHostCliControlPolicy,
+  resolveHostCliControlPolicy,
+  type HostCliControlPolicy,
+} from '../share/host-cli-control.js';
 import {
   getServerPrivateDeviceBlock,
   isPrivateDeviceBlockedForActorOnSource,
@@ -41,7 +47,13 @@ import { NODE_ROLE } from '../../../shared/remote-exec.js';
 
 export const verificationMachineRoutes = new Hono<{
   Bindings: Env;
-  Variables: { userId: string; authServerId?: string; nodeRole?: string; effectiveActorUserId?: string };
+  Variables: {
+    userId: string;
+    authServerId?: string;
+    nodeRole?: string;
+    effectiveActorUserId?: string;
+    authorityKind?: 'absent' | 'owner' | 'participant';
+  };
 }>();
 
 verificationMachineRoutes.use('/*', requireAuth());
@@ -52,6 +64,7 @@ verificationMachineRoutes.use('/*', async (c, next) => {
   const authority = await resolveDaemonCallerAuthority(c);
   if (!authority.ok) return daemonScopeFailure(c, authority);
   c.set('effectiveActorUserId', authority.actorUserId);
+  c.set('authorityKind', authority.kind === 'participant_daemon' ? 'participant' : authority.kind === 'owner_daemon' ? (authority.hasTurnAuthority ? 'owner' : 'absent') : undefined);
   await next();
   return;
 });
@@ -173,14 +186,25 @@ verificationMachineRoutes.put('/', async (c) => {
     const target = normalizeVerificationMachineTarget(String(body.target));
     const now = Date.now();
     const targetServerId = await resolveMachineTargetServerId(c.env.DB, target);
+    const cliPolicy: HostCliControlPolicy = authServerId
+      ? await resolveHostCliControlPolicy(c.env.DB, {
+          sourceServerId: authServerId,
+          sourceOwnerUserId: c.get('userId' as never) as string,
+          authorityKind: c.get('authorityKind'),
+          now,
+        })
+      : { enabled: false };
     const access = targetServerId
-      ? await resolveControlledMachineAccess(c.env.DB, userId, targetServerId, now)
+      ? (cliPolicy.enabled
+          ? await resolveHostCliControlledMachineOperatorAccess(c.env.DB, cliPolicy, targetServerId)
+          : await resolveControlledMachineOperatorAccess(c.env.DB, userId, targetServerId, now))
       : null;
     if (!targetServerId || !access || access.node_id !== target) {
       return c.json({ error: 'verification_machine_target_unauthorized' }, 403);
     }
     if (
       authServerId
+      && !cliPolicy.enabled
       && await isPrivateDeviceBlockedForActorOnSource(c.env.DB, {
         sourceServerId: authServerId,
         actingUserId: userId,
@@ -255,7 +279,17 @@ verificationMachineRoutes.post('/:id/verification', async (c) => {
   if (!existing) return c.json({ error: 'verification_machine_not_found' }, 404);
   if (existing.kind === VERIFICATION_MACHINE_KINDS.CONTROLLED_NODE) {
     const targetServerId = await resolveMachineTargetServerId(c.env.DB, existing.target);
-    if (
+    const cliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
+      sourceServerId: authServerId,
+      sourceOwnerUserId: userId,
+      authorityKind: c.get('authorityKind'),
+      now: Date.now(),
+    });
+    if (cliPolicy.enabled) {
+      if (!targetServerId || !(await isControlledTargetWithinHostCliControlPolicy(c.env.DB, cliPolicy, targetServerId))) {
+        return c.json({ error: 'verification_machine_target_unauthorized' }, 403);
+      }
+    } else if (
       targetServerId
       && await isPrivateDeviceBlockedForActorOnSource(c.env.DB, {
         sourceServerId: authServerId,

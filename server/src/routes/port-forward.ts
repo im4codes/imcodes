@@ -14,9 +14,15 @@ import {
 } from '../security/server-share-boundary.js';
 import {
   listAccessibleControlledMachines,
+  listHostCliControlledMachines,
   resolveMachineTargetServerId,
 } from '../share/machine-access.js';
 import { resolveMachineOperationalUser } from '../share/shared-machine-authority.js';
+import {
+  isControlledTargetWithinHostCliControlPolicy,
+  resolveHostCliControlPolicy,
+  type HostCliControlPolicy,
+} from '../share/host-cli-control.js';
 import { MACHINE_ACTION, MACHINE_DENIAL_REASON } from '../../../shared/machine-access-policy.js';
 import { classifyMachineTarget } from '../../../shared/machine-reference.js';
 import {
@@ -50,6 +56,78 @@ type EndpointResolveResult =
   | { ok: true; serverId: string; nodeId?: string; nodeRole: string; controlledAdmission?: ControlledAdmission }
   | { ok: false; status: 400 | 403 | 404 | 409 | 429; reason: PortForwardErrorCode; error: string };
 
+async function findControlledIdsOutsideHostCliPolicy(
+  db: Database,
+  policy: Extract<HostCliControlPolicy, { enabled: true }>,
+  endpointIds: readonly string[],
+): Promise<Set<string>> {
+  const unique = [...new Set(endpointIds.filter((id) => typeof id === 'string' && id.length > 0))];
+  if (unique.length === 0) return new Set();
+  const controlledRows = await db.query<{ id: string }>(
+    'SELECT id FROM servers WHERE id = ANY($1::text[]) AND node_role = $2',
+    [unique, NODE_ROLE.CONTROLLED],
+  );
+  const blocked = new Set<string>();
+  for (const row of controlledRows) {
+    if (!(await isControlledTargetWithinHostCliControlPolicy(db, policy, row.id))) {
+      blocked.add(row.id);
+    }
+  }
+  return blocked;
+}
+
+async function resolveNodeFilterServerId(
+  db: Database,
+  caller: {
+    userId: string;
+    sourceServerId: string;
+    now: number;
+    operational: { delegatedActorUserId?: string };
+    cliPolicy: HostCliControlPolicy;
+  },
+  rawNode: string | undefined,
+): Promise<
+  | { ok: true; filterServerId: string | undefined }
+  | { ok: false; status: 400 | 403; reason: PortForwardErrorCode; error: string }
+> {
+  if (!rawNode) return { ok: true, filterServerId: undefined };
+  const ref = validatePortForwardNodeRef(rawNode);
+  if (!ref) {
+    return { ok: false, status: 400, reason: PORT_FORWARD_ERRORS.INVALID_REQUEST, error: 'invalid node filter' };
+  }
+  const filterServerId = isPortForwardSelfAlias(ref)
+    ? caller.sourceServerId
+    : ((await resolveMachineTargetServerId(db, ref)) ?? ref);
+  if (!filterServerId) return { ok: true, filterServerId: undefined };
+  if (caller.cliPolicy.enabled) {
+    const blocked = await findControlledIdsOutsideHostCliPolicy(db, caller.cliPolicy, [filterServerId]);
+    if (blocked.has(filterServerId)) {
+      return {
+        ok: false,
+        status: 403,
+        reason: PORT_FORWARD_ERRORS.TARGET_FORBIDDEN,
+        error: `access denied for node "${rawNode}"`,
+      };
+    }
+    return { ok: true, filterServerId };
+  }
+  const actingUserId = caller.operational.delegatedActorUserId ?? caller.userId;
+  if (await isPrivateDeviceBlockedForActorOnSource(db, {
+    sourceServerId: caller.sourceServerId,
+    actingUserId,
+    targetServerId: filterServerId,
+    now: caller.now,
+  })) {
+    return {
+      ok: false,
+      status: 403,
+      reason: PORT_FORWARD_ERRORS.TARGET_FORBIDDEN,
+      error: MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST,
+    };
+  }
+  return { ok: true, filterServerId };
+}
+
 async function resolveEndpointServer(
   db: Database,
   rawRef: string,
@@ -59,6 +137,7 @@ async function resolveEndpointServer(
     signingKey: string;
     sharedMachineAuthorityHeader: string | undefined;
     operational: { userId: string; delegatedActorUserId?: string; authorityKind: 'absent' | 'owner' | 'participant' };
+    cliPolicy: HostCliControlPolicy;
     now: number;
   },
   auditDescription: string,
@@ -73,14 +152,16 @@ async function resolveEndpointServer(
     const classified = classifyMachineTarget(rawRef);
     if (classified?.kind === 'legacy_ref_name') {
       const actorId = auth.operational.delegatedActorUserId ?? auth.operational.userId;
-      const accessible = await listAccessibleControlledMachines(
-        db,
-        actorId,
-        auth.now,
-        MACHINE_LIST_MAX_ITEMS + 1,
-        false,
-        { excludePrivateOnSourceServerId: auth.sourceServerId },
-      );
+      const accessible = auth.cliPolicy.enabled
+        ? await listHostCliControlledMachines(db, auth.cliPolicy, MACHINE_LIST_MAX_ITEMS + 1)
+        : await listAccessibleControlledMachines(
+            db,
+            actorId,
+            auth.now,
+            MACHINE_LIST_MAX_ITEMS + 1,
+            false,
+            { excludePrivateOnSourceServerId: auth.sourceServerId },
+          );
       const matches = accessible.filter((row) => row.ref_name === classified.value);
       if (matches.length > 1) {
         return {
@@ -162,6 +243,7 @@ async function resolveEndpointServer(
   // or any unowned FULL daemon, and never allowing absent authority on a shared host).
   const effectiveActorUserId = auth.operational.delegatedActorUserId ?? auth.userId;
   if (auth.operational.authorityKind === 'absent'
+    && !auth.cliPolicy.enabled
     && await isSharedOrContributedServer(db, auth.sourceServerId, auth.now)) {
     return {
       ok: false,
@@ -178,7 +260,7 @@ async function resolveEndpointServer(
       error: `access denied for node "${rawRef}"`,
     };
   }
-  if (await isPrivateDeviceBlockedForActorOnSource(db, {
+  if (!auth.cliPolicy.enabled && await isPrivateDeviceBlockedForActorOnSource(db, {
     sourceServerId: auth.sourceServerId,
     actingUserId: auth.operational.delegatedActorUserId ?? auth.operational.userId,
     targetServerId: row.id,
@@ -247,6 +329,12 @@ export function createPortForwardRoutes(
         error: 'invalid shared machine authority',
       };
     }
+    const cliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
+      sourceServerId: auth.serverId,
+      sourceOwnerUserId: operational.userId,
+      authorityKind: operational.authorityKind,
+      now,
+    });
     return {
       ok: true as const,
       userId: auth.userId,
@@ -254,6 +342,7 @@ export function createPortForwardRoutes(
       signingKey: c.env.JWT_SIGNING_KEY,
       sharedMachineAuthorityHeader,
       operational,
+      cliPolicy,
       now,
     };
   };
@@ -263,10 +352,12 @@ export function createPortForwardRoutes(
     caller: {
       sourceServerId: string;
       operational: { delegatedActorUserId?: string; authorityKind: 'absent' | 'owner' | 'participant' };
+      cliPolicy: HostCliControlPolicy;
       now: number;
     },
     actionLabel: string,
   ): Promise<{ ok: true } | { ok: false; status: 403; reason: PortForwardErrorCode; error: string }> => {
+    if (caller.cliPolicy.enabled) return { ok: true };
     if (caller.operational.authorityKind === 'absent'
       && await isSharedOrContributedServer(db, caller.sourceServerId, caller.now)) {
       return {
@@ -389,43 +480,22 @@ export function createPortForwardRoutes(
       return c.json({ ok: false, reason: sourceAuth.reason, error: sourceAuth.error }, sourceAuth.status);
     }
     const effectiveActorUserId = caller.operational.delegatedActorUserId ?? caller.userId;
-    const rawNode = c.req.query('node');
-    const actingUserId = caller.operational.delegatedActorUserId ?? caller.userId;
-    let filterServerId: string | undefined;
-    if (rawNode) {
-      const ref = validatePortForwardNodeRef(rawNode);
-      if (!ref) {
-        return c.json({ ok: false, reason: PORT_FORWARD_ERRORS.INVALID_REQUEST, error: 'invalid node filter' }, 400);
-      }
-      if (isPortForwardSelfAlias(ref)) {
-        filterServerId = caller.sourceServerId;
-      } else {
-        filterServerId = (await resolveMachineTargetServerId(c.env.DB, ref)) ?? ref;
-      }
-      if (
-        filterServerId
-        && await isPrivateDeviceBlockedForActorOnSource(c.env.DB, {
-          sourceServerId: caller.sourceServerId,
-          actingUserId,
-          targetServerId: filterServerId,
-          now: caller.now,
-        })
-      ) {
-        return c.json({
-          ok: false,
-          reason: PORT_FORWARD_ERRORS.TARGET_FORBIDDEN,
-          error: MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST,
-        }, 403);
-      }
+    const actingUserId = effectiveActorUserId;
+    const nodeFilter = await resolveNodeFilterServerId(c.env.DB, caller, c.req.query('node'));
+    if (!nodeFilter.ok) {
+      return c.json({ ok: false, reason: nodeFilter.reason, error: nodeFilter.error }, nodeFilter.status);
     }
+    const filterServerId = nodeFilter.filterServerId;
     let tunnels = await router.listTunnels(effectiveActorUserId, filterServerId);
     if (tunnels.length > 0) {
       const endpointIds = [...new Set(tunnels.flatMap((t) => [t.listenServerId, t.targetServerId]))];
-      const blockedIds = await findBlockedPrivateDeviceServerIds(c.env.DB, {
-        sourceServerId: caller.sourceServerId,
-        actingUserId,
-        targetServerIds: endpointIds,
-      });
+      const blockedIds = caller.cliPolicy.enabled
+        ? await findControlledIdsOutsideHostCliPolicy(c.env.DB, caller.cliPolicy, endpointIds)
+        : await findBlockedPrivateDeviceServerIds(c.env.DB, {
+            sourceServerId: caller.sourceServerId,
+            actingUserId,
+            targetServerIds: endpointIds,
+          });
       if (blockedIds.size > 0) {
         tunnels = tunnels.filter((t) => !blockedIds.has(t.listenServerId) && !blockedIds.has(t.targetServerId));
       }
@@ -447,6 +517,22 @@ export function createPortForwardRoutes(
     }
     const actingUserId = effectiveActorUserId;
     const res = await router.closeTunnelForUser(effectiveActorUserId, tunnelId, 'closed_by_user', async (record) => {
+      if (caller.cliPolicy.enabled) {
+        const blockedIds = await findControlledIdsOutsideHostCliPolicy(
+          c.env.DB,
+          caller.cliPolicy,
+          [record.listenServerId, record.targetServerId],
+        );
+        if (blockedIds.size > 0) {
+          return {
+            ok: false as const,
+            status: 403,
+            reason: PORT_FORWARD_ERRORS.TARGET_FORBIDDEN,
+            error: `access denied for tunnel "${tunnelId}"`,
+          };
+        }
+        return { ok: true as const };
+      }
       const blockedIds = await findBlockedPrivateDeviceServerIds(c.env.DB, {
         sourceServerId: caller.sourceServerId,
         actingUserId,
@@ -482,36 +568,27 @@ export function createPortForwardRoutes(
       return c.json({ ok: false, reason: sourceAuth.reason, error: sourceAuth.error }, sourceAuth.status);
     }
     const effectiveActorUserId = caller.operational.delegatedActorUserId ?? caller.userId;
-    const rawNode = c.req.query('node');
-    const actingUserId = caller.operational.delegatedActorUserId ?? caller.userId;
-    let filterServerId: string | undefined;
-    if (rawNode) {
-      const ref = validatePortForwardNodeRef(rawNode);
-      if (!ref) {
-        return c.json({ ok: false, reason: PORT_FORWARD_ERRORS.INVALID_REQUEST, error: 'invalid node filter' }, 400);
-      }
-      filterServerId = isPortForwardSelfAlias(ref)
-        ? caller.sourceServerId
-        : ((await resolveMachineTargetServerId(c.env.DB, ref)) ?? ref);
-      if (
-        filterServerId
-        && await isPrivateDeviceBlockedForActorOnSource(c.env.DB, {
-          sourceServerId: caller.sourceServerId,
-          actingUserId,
-          targetServerId: filterServerId,
-          now: caller.now,
-        })
-      ) {
-        return c.json({
-          ok: false,
-          reason: PORT_FORWARD_ERRORS.TARGET_FORBIDDEN,
-          error: MACHINE_DENIAL_REASON.PRIVATE_DEVICE_BLOCKED_FOR_HOST,
-        }, 403);
-      }
+    const actingUserId = effectiveActorUserId;
+    const nodeFilter = await resolveNodeFilterServerId(c.env.DB, caller, c.req.query('node'));
+    if (!nodeFilter.ok) {
+      return c.json({ ok: false, reason: nodeFilter.reason, error: nodeFilter.error }, nodeFilter.status);
     }
+    const filterServerId = nodeFilter.filterServerId;
     const closeResult = await router.closeAllForUser(effectiveActorUserId, filterServerId, 'closed_by_user', async (openTunnels) => {
       if (openTunnels.length === 0) return { ok: true as const };
       const endpointIds = [...new Set(openTunnels.flatMap((t) => [t.listenServerId, t.targetServerId]))];
+      if (caller.cliPolicy.enabled) {
+        const blockedIds = await findControlledIdsOutsideHostCliPolicy(c.env.DB, caller.cliPolicy, endpointIds);
+        if (blockedIds.size > 0) {
+          return {
+            ok: false as const,
+            status: 403,
+            reason: PORT_FORWARD_ERRORS.TARGET_FORBIDDEN,
+            error: 'access denied for one or more tunnels',
+          };
+        }
+        return { ok: true as const };
+      }
       const blockedIds = await findBlockedPrivateDeviceServerIds(c.env.DB, {
         sourceServerId: caller.sourceServerId,
         actingUserId,

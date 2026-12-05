@@ -16,6 +16,7 @@ import {
 } from '../../../shared/remote-exec.js';
 import type { ControlledNodeCapability } from '../../../shared/controlled-node-capabilities.js';
 import type { MachineAccessSource } from '../../../shared/machine-access-policy.js';
+import type { HostCliControlPolicy } from './host-cli-control.js';
 
 export interface ControlledMachineAccessRow {
   id: string;
@@ -563,4 +564,110 @@ export function canOperateControlledMachine(
   accessRole: MachineAccessRole,
 ): accessRole is Extract<MachineAccessRole, 'owner' | 'participant'> {
   return accessRole === 'owner' || accessRole === 'participant';
+}
+
+function asOwnerEquivalentRow(row: ControlledMachineAccessRow): ControlledMachineOperatorAccessRow {
+  return {
+    ...row,
+    access_role: 'owner',
+    access_source: 'owner',
+    exec_granted: false,
+  };
+}
+
+const HOST_CLI_CONTROLLED_MACHINE_SELECT = `
+  SELECT s.id, s.user_id, s.node_id, s.ref_name, s.display_name, s.status, s.node_role, s.host_server_id,
+         s.last_heartbeat_at, s.created_at, s.last_online_at, s.last_offline_at, s.exec_enabled, s.os, s.arch, s.abi_profile, s.daemon_version, s.revoked_at,
+         s.auto_unlock_configured, s.controlled_capabilities,
+         s.controlled_upgrade_status, s.controlled_upgrade_target_version, s.controlled_upgrade_reason,
+         s.controlled_worker_refresh_attempt_id, s.controlled_worker_refresh_phase,
+         s.controlled_worker_refresh_installed_version, s.controlled_worker_refresh_target_version,
+         s.controlled_worker_refresh_artifact_sha256, s.controlled_worker_refresh_reason,
+         s.controlled_worker_refresh_recorded_at,
+         rdhe.host_id AS remote_desktop_host_id,
+         (
+           SELECT COALESCE(array_agg(g.team_id ORDER BY gt.name), '{}')
+             FROM machine_groups g JOIN teams gt ON gt.id = g.team_id
+            WHERE g.server_id = s.id
+         ) AS team_ids,
+         (
+           SELECT COALESCE(array_agg(gt.name ORDER BY gt.name), '{}')
+             FROM machine_groups g JOIN teams gt ON gt.id = g.team_id
+            WHERE g.server_id = s.id
+         ) AS team_names,
+         'owner'::text AS access_role,
+         'owner'::text AS access_source,
+         FALSE AS exec_granted,
+         TRUE AS can_rename,
+         NULL::bigint AS access_expires_at
+    FROM servers s
+    LEFT JOIN remote_desktop_host_endpoints rdhe
+      ON rdhe.server_id = s.id
+`;
+
+function hostCliScopePredicate(
+  policy: Extract<HostCliControlPolicy, { enabled: true }>,
+  teamIdsParam: string,
+): string {
+  return policy.mode === 'teams'
+    ? `EXISTS (
+         SELECT 1 FROM machine_groups mg
+          WHERE mg.server_id = s.id
+            AND mg.team_id = ANY(${teamIdsParam}::text[])
+       )`
+    : 's.user_id = $1';
+}
+
+/**
+ * Resolve one controlled machine under an active host CLI control policy.
+ * Enforces the policy's strict team scope (or owner-only solo fallback),
+ * `revoked_at IS NULL`, active source/target accounts, and leaves `exec_enabled`
+ * for `evaluateMachineAction`.
+ */
+export async function resolveHostCliControlledMachineOperatorAccess(
+  db: Database,
+  policy: Extract<HostCliControlPolicy, { enabled: true }>,
+  targetServerId: string,
+): Promise<ControlledMachineOperatorAccessRow | null> {
+  if (!targetServerId) return null;
+  if (policy.mode === 'teams' && policy.authorizedTeamIds.length === 0) return null;
+  const params: unknown[] = policy.mode === 'teams'
+    ? [policy.ownerUserId, targetServerId, NODE_ROLE.CONTROLLED, policy.authorizedTeamIds]
+    : [policy.ownerUserId, targetServerId, NODE_ROLE.CONTROLLED];
+  const row = await db.queryOne<ControlledMachineAccessRow>(
+    `${HOST_CLI_CONTROLLED_MACHINE_SELECT}
+      WHERE s.id = $2
+        AND s.node_role = $3
+        AND s.revoked_at IS NULL
+        AND ${ACTIVE_ACCOUNTS_ACCESS_PREDICATE}
+        AND ${hostCliScopePredicate(policy, '$4')}
+      LIMIT 1`,
+    params,
+  );
+  return row ? asOwnerEquivalentRow(row) : null;
+}
+
+/**
+ * List controlled machines visible/operable under an active host CLI control policy.
+ */
+export async function listHostCliControlledMachines(
+  db: Database,
+  policy: Extract<HostCliControlPolicy, { enabled: true }>,
+  limit: number,
+): Promise<ControlledMachineOperatorAccessRow[]> {
+  if (policy.mode === 'teams' && policy.authorizedTeamIds.length === 0) return [];
+  const params: unknown[] = policy.mode === 'teams'
+    ? [policy.ownerUserId, NODE_ROLE.CONTROLLED, limit, policy.authorizedTeamIds]
+    : [policy.ownerUserId, NODE_ROLE.CONTROLLED, limit];
+  const rows = await db.query<ControlledMachineAccessRow>(
+    `${HOST_CLI_CONTROLLED_MACHINE_SELECT}
+      WHERE s.node_role = $2
+        AND s.revoked_at IS NULL
+        AND ${ACTIVE_ACCOUNTS_ACCESS_PREDICATE}
+        AND ${hostCliScopePredicate(policy, '$4')}
+      ORDER BY s.display_name NULLS LAST, s.id
+      LIMIT $3`,
+    params,
+  );
+  return rows.map(asOwnerEquivalentRow);
 }

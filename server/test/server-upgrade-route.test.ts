@@ -131,6 +131,9 @@ describe('server routes', () => {
         createdAt: 99,
         isOwner: true,
         blockMyPrivateDevices: false,
+        cliControlEnabled: false,
+        cliControlTeamIds: null,
+        defaultCliControlTeamIds: [],
       }],
     });
   });
@@ -201,6 +204,9 @@ describe('server routes', () => {
         latestDaemonVersion: '2026.4.905-dev.877',
         isOwner: true,
         blockMyPrivateDevices: false,
+        cliControlEnabled: false,
+        cliControlTeamIds: null,
+        defaultCliControlTeamIds: [],
       }],
     });
   });

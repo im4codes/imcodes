@@ -83,6 +83,7 @@ import {
   parseFileTransferContentRange,
 } from '@shared/transport/file-transfer.js';
 import { getSessionRuntimeType } from '@shared/agent-types.js';
+import type { CliControlTeamOption, HostCliControlPolicyResponse } from '@shared/cli-control.js';
 import type {
   TimelineCursor,
   TimelineDetailRef,
@@ -1894,6 +1895,28 @@ export async function revokeShare(serverId: string, shareId: string): Promise<Sh
     { method: 'DELETE' },
   );
   return normalizeShareGrantSummary(res.share);
+}
+
+export type { CliControlTeamOption, HostCliControlPolicyResponse };
+
+export async function getServerCliControl(serverId: string): Promise<HostCliControlPolicyResponse> {
+  return apiFetch<HostCliControlPolicyResponse>(
+    `/api/server/${encodeURIComponent(serverId)}/cli-control`,
+    { method: 'GET' },
+  );
+}
+
+export async function updateServerCliControl(
+  serverId: string,
+  payload: { enabled: boolean; teamIds?: string[] },
+): Promise<HostCliControlPolicyResponse> {
+  return apiFetch<HostCliControlPolicyResponse>(
+    `/api/server/${encodeURIComponent(serverId)}/cli-control`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export interface MyPrivateDevicePolicyResponse {

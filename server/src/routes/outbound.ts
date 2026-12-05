@@ -9,6 +9,7 @@ import { WsBridge } from '../ws/bridge.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
 import { resolveSharedMachineAuthority } from '../share/shared-machine-authority.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
+import { isHostCliControlEnabled } from '../share/host-cli-control.js';
 import logger from '../util/logger.js';
 
 export const outboundRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
@@ -76,7 +77,11 @@ outboundRoutes.post('/', async (c) => {
   if (authority.kind === 'participant') {
     return c.json({ error: 'forbidden', reason: 'shared_participant_forbidden' }, 403);
   }
-  if (authority.kind === 'absent' && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)) {
+  if (
+    authority.kind === 'absent'
+    && !await isHostCliControlEnabled(c.env.DB, serverRow.serverId, serverRow.userId, authority.kind)
+    && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)
+  ) {
     return c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403);
   }
 

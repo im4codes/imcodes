@@ -23,8 +23,10 @@ import {
   canOperateControlledMachine,
   listAccessibleControlledMachines,
   resolveControlledMachineOperatorAccess,
+  resolveHostCliControlledMachineOperatorAccess,
   type ControlledMachineOperatorAccessRow,
 } from './machine-access.js';
+import { resolveHostCliControlPolicy } from './host-cli-control.js';
 
 /** Active turn-grant idle ceiling; verified use slides the expiry forward while full-tree idle or sender switch deletes it immediately. */
 export const TURN_AUTHORITY_TTL_MS = 30 * 60 * 1000;
@@ -694,6 +696,7 @@ export type MachineActionAdmission =
       ok: true;
       target: ControlledMachineOperatorAccessRow;
       delegatedActorUserId?: string;
+      cliControlBypassRateLimit?: boolean;
     }
   | {
       ok: false;
@@ -711,6 +714,47 @@ export async function admitMachineAction(
   // An invalid / expired / foreign turn authority never falls back to the owner.
   if (!operational) return { ok: false, reason: MACHINE_DENIAL_REASON.NO_ACCESS, accessSource: null };
   const delegatedActorUserId = operational.delegatedActorUserId;
+  const deny = (reason: MachineDenialReason, accessSource: string | null): MachineActionAdmission => ({
+    ok: false, reason, accessSource, ...(delegatedActorUserId ? { delegatedActorUserId } : {}),
+  });
+  const cliPolicy = input.authenticatedSourceServerId
+    ? await resolveHostCliControlPolicy(db, {
+        sourceServerId: input.authenticatedSourceServerId,
+        sourceOwnerUserId: operational.userId,
+        authorityKind: operational.authorityKind,
+        now: input.now,
+      })
+    : { enabled: false as const };
+  if (cliPolicy.enabled) {
+    const target = await resolveHostCliControlledMachineOperatorAccess(
+      db,
+      cliPolicy,
+      input.targetServerId,
+    );
+    if (!target) return deny(MACHINE_DENIAL_REASON.NO_ACCESS, null);
+    const decision = evaluateMachineAction({
+      accessRole: target.access_role,
+      accessSource: target.access_source,
+      execGranted: target.exec_granted === true,
+      execEnabled: target.exec_enabled === true,
+      participantTurn: false,
+    }, input.action);
+    if (!decision.allowed) return deny(decision.reason, target.access_source);
+    if (operational.authorityKind !== 'absent' && operational.tokenHash && operational.grantCreatedAt !== undefined) {
+      const stillLive = reconfirmLocalTurnAuthorityGrantLiveness({
+        tokenHash: operational.tokenHash,
+        serverId: input.authenticatedSourceServerId,
+        expectedCreatedAt: operational.grantCreatedAt,
+        now: input.now,
+      });
+      if (!stillLive) return deny(MACHINE_DENIAL_REASON.NO_ACCESS, null);
+    }
+    return {
+      ok: true,
+      target,
+      cliControlBypassRateLimit: true,
+    };
+  }
   // A shared or group-contributed source host must never use absent-header owner credentials
   // to operate/execute against other devices or without explicit per-turn owner or participant authority.
   if (
@@ -720,9 +764,6 @@ export async function admitMachineAction(
   ) {
     return { ok: false, reason: MACHINE_DENIAL_REASON.NO_ACCESS, accessSource: null };
   }
-  const deny = (reason: MachineDenialReason, accessSource: string | null): MachineActionAdmission => ({
-    ok: false, reason, accessSource, ...(delegatedActorUserId ? { delegatedActorUserId } : {}),
-  });
   // Source session/project authority has already been verified. Resolve the
   // actor's own target, never an intersection with the source owner's fleet.
   const actingUserId = delegatedActorUserId ?? operational.userId;

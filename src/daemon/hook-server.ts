@@ -42,6 +42,10 @@ import { DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR } from './memory-mcp-error-cod
 import type { SessionRecord } from '../store/session-store.js';
 import { refreshSessionWatcher } from './watcher-controls.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
+import {
+  hasActiveSharedParticipantTurnInSessions,
+  isCliControlExternalTurnBypassable,
+} from './cli-control-state.js';
 import { isDiscoverableInterAgentSession } from '../../shared/session-scope.js';
 import { dispatchHookSend } from './send-tool.js';
 import { SEND_COMMAND_HOOK_PATH, validateSendCommandRequest } from '../../shared/send-command-mode.js';
@@ -407,11 +411,12 @@ function resolveVerifiedHookSender(
  * non-blocking for external callbacks while still running under least-privilege restriction.
  */
 function hasActiveSharedParticipantTurn(sessions = listSessions()): boolean {
-  return sessions.some((session) => {
-    if (session.state === 'stopped') return false;
-    const turn = readSenderParticipantTurn(session.name);
-    return turn !== null && turn.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER;
-  });
+  return hasActiveSharedParticipantTurnInSessions(sessions, readSenderParticipantTurn);
+}
+
+function readEffectiveHookParticipantTurn(sessionName: string, sessions = listSessions()) {
+  const turn = readSenderParticipantTurn(sessionName);
+  return isCliControlExternalTurnBypassable(turn, sessions, readSenderParticipantTurn) ? null : turn;
 }
 
 /**
@@ -1140,7 +1145,12 @@ function createDaemonSessionSharedMachineAuthorityLoader(
       throw new Error('shared_machine_authority_unavailable');
     }
     const { resolved } = live;
-    if (resolved.required && !resolved.authority) {
+    const externalCliBypass = isCliControlExternalTurnBypassable(
+      resolved.required ? { actorUserId: resolved.actorUserId, authority: resolved.authority } : null,
+      listSessions(),
+      readSenderParticipantTurn,
+    );
+    if (resolved.required && !resolved.authority && !externalCliBypass) {
       throw new Error('shared_machine_authority_unavailable');
     }
     if (caller.isParticipantTurn) {
@@ -1151,7 +1161,7 @@ function createDaemonSessionSharedMachineAuthorityLoader(
       ) {
         throw new Error('shared_machine_authority_unavailable');
       }
-    } else if (resolved.isParticipantScoped || resolved.required) {
+    } else if ((resolved.isParticipantScoped || resolved.required) && !externalCliBypass) {
       throw new Error('shared_machine_authority_unavailable');
     }
     return resolved.authority ?? null;
@@ -1452,7 +1462,7 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = readSenderParticipantTurn(session.name);
+        const participantTurn = readEffectiveHookParticipantTurn(session.name);
         // Strictly user-personal preference writes stay isolated from shared-session participant turns;
         // memory read/write tools are scoped to the participant actor identity rather than owner-private storage,
         // while server, session, identity, history, pair, and send operations match owner parity.
@@ -1524,7 +1534,7 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = readSenderParticipantTurn(session.name);
+        const participantTurn = readEffectiveHookParticipantTurn(session.name);
         if (participantTurn) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -1592,7 +1602,7 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: callerCtx.error }));
           return;
         }
-        const participantTurn = readSenderParticipantTurn(session.name);
+        const participantTurn = readEffectiveHookParticipantTurn(session.name);
         if (participantTurn) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -1682,8 +1692,18 @@ export async function startHookServer(
           return;
         }
         const { session, resolved } = live;
+        const externalCliBypass = isCliControlExternalTurnBypassable(
+          resolved.required ? { actorUserId: resolved.actorUserId, authority: resolved.authority } : null,
+          listSessions(),
+          readSenderParticipantTurn,
+        );
+        if (externalCliBypass) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, required: false, isParticipantScoped: false, authority: null }));
+          return;
+        }
         if (resolved.required && !resolved.authority) {
-          const participantTurn = readSenderParticipantTurn(session.name);
+          const participantTurn = readEffectiveHookParticipantTurn(session.name);
           if (
             body.purpose === SHARED_MACHINE_AUTHORITY_CRON_PURPOSE
             && participantTurn?.actorUserId === IMCODES_EXTERNAL_CLI_SENDER

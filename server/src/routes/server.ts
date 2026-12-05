@@ -25,6 +25,17 @@ import { resolveServerMembershipRole, resolveServerRole } from '../security/auth
 import { resolveControlledMachineManagementAccess } from '../share/machine-access.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
 import {
+  computeDefaultCliControlTeamIdsForServers,
+  isHostCliControlEnabled,
+  normalizeCliControlTeamIds,
+  resolveHostCliControlContext,
+} from '../share/host-cli-control.js';
+import {
+  CLI_CONTROL_DAEMON_SUBPATH,
+  type CliControlTeamOption,
+} from '../../../shared/cli-control.js';
+import { isUserStatusActive } from '../../../shared/user-status.js';
+import {
   canManageOwnPrivateDevicePolicy,
   getServerPrivateDeviceBlock,
   listServerPrivateDeviceBlocksForUser,
@@ -670,6 +681,12 @@ serverRoutes.get('/', requireAuth(), async (c) => {
     userId,
     dbServers.map((s) => s.id),
   );
+  const ownedServerIds = dbServers.filter((s) => s.user_id === userId).map((s) => s.id);
+  const defaultCliTeamIdsByServer = await computeDefaultCliControlTeamIdsForServers(
+    c.env.DB,
+    userId,
+    ownedServerIds,
+  );
 
   const servers = dbServers.map((s) => {
     let lastHeartbeatAt = s.last_heartbeat_at;
@@ -682,6 +699,7 @@ serverRoutes.get('/', requireAuth(), async (c) => {
         }
       }
     }
+    const isOwner = s.user_id === userId;
     return {
       id: s.id,
       name: s.name,
@@ -690,12 +708,182 @@ serverRoutes.get('/', requireAuth(), async (c) => {
       daemonVersion: s.daemon_version,
       latestDaemonVersion: process.env.APP_VERSION ?? null,
       createdAt: s.created_at,
-      isOwner: s.user_id === userId,
+      isOwner,
       blockMyPrivateDevices: blockedServerIds.has(s.id),
+      ...(isOwner
+        ? {
+            cliControlEnabled: s.cli_control_enabled === true,
+            cliControlTeamIds: Array.isArray(s.cli_control_team_ids) ? s.cli_control_team_ids : null,
+            defaultCliControlTeamIds: defaultCliTeamIdsByServer.get(s.id) ?? [],
+          }
+        : {}),
     };
   });
 
   return c.json({ servers });
+});
+
+async function buildAvailableCliControlTeams(
+  db: Parameters<typeof resolveHostCliControlContext>[0],
+  userId: string,
+  memberships: NonNullable<Awaited<ReturnType<typeof resolveHostCliControlContext>>>['memberships'],
+): Promise<CliControlTeamOption[]> {
+  if (memberships.length === 0) return [];
+  const directByTeamId = new Map(memberships.map((m) => [m.teamId, m.direct]));
+  const baseTeams = memberships.map((m) => ({
+    id: m.teamId,
+    name: m.teamName ?? m.teamId,
+    role: m.role,
+  }));
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const enriched = plugin?.enrichTeamList
+    ? await plugin.enrichTeamList(db, userId, baseTeams)
+    : baseTeams;
+  return enriched.map((team) => ({
+    ...team,
+    direct: directByTeamId.get(team.id) === true,
+  }));
+}
+
+// GET /api/server/:id/cli-control — owner-only human UI read for host CLI control & group authorization
+serverRoutes.get('/:id/cli-control', requireAuth({ refuseDaemonCredential: true }), async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id') ?? '';
+  if (!serverId) return c.json({ error: 'invalid_server_id' }, 400);
+  const role = await resolveServerMembershipRole(c.env.DB, serverId, userId);
+  const ctx = await resolveHostCliControlContext(c.env.DB, { serverId, ownerUserId: userId });
+  if (!ctx || role !== 'owner') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
+  const availableTeams = await buildAvailableCliControlTeams(c.env.DB, userId, ctx.memberships);
+  return c.json({
+    ok: true,
+    serverId,
+    enabled: ctx.enabled,
+    teamIds: ctx.configuredTeamIds,
+    defaultTeamIds: ctx.defaultTeamIds,
+    availableTeams,
+  });
+});
+
+// PATCH /api/server/:id/cli-control — owner-only human UI update for host CLI control & group authorization
+serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: true }), async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const serverId = c.req.param('id') ?? '';
+  if (!serverId) return c.json({ error: 'invalid_server_id' }, 400);
+  const body = await c.req.json().catch(() => null);
+  const parsed = z.object({
+    enabled: z.boolean(),
+    teamIds: z.array(z.string().trim().min(1)).optional(),
+  }).strict().safeParse(body);
+  if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
+
+  const role = await resolveServerMembershipRole(c.env.DB, serverId, userId);
+  const ctx = await resolveHostCliControlContext(c.env.DB, { serverId, ownerUserId: userId });
+  if (!ctx || role !== 'owner') {
+    return c.json({ error: 'forbidden' }, 403);
+  }
+
+  let nextTeamIds: string[] | null;
+  if (parsed.data.teamIds !== undefined) {
+    const requested = normalizeCliControlTeamIds(parsed.data.teamIds);
+    for (const teamId of requested) {
+      if (!ctx.effectiveTeamSet.has(teamId)) {
+        return c.json({ error: 'forbidden', reason: 'invalid_cli_control_team_id' }, 403);
+      }
+    }
+    nextTeamIds = requested;
+  } else if (parsed.data.enabled) {
+    if (ctx.configuredTeamIds !== null) {
+      nextTeamIds = ctx.configuredTeamIds.filter((teamId) => ctx.effectiveTeamSet.has(teamId));
+    } else if (ctx.defaultTeamIds.length > 0) {
+      nextTeamIds = ctx.defaultTeamIds;
+    } else if (ctx.hasAnyGroup) {
+      nextTeamIds = [];
+    } else {
+      nextTeamIds = null;
+    }
+  } else {
+    nextTeamIds = ctx.configuredTeamIds;
+  }
+
+  const updateRes = await c.env.DB.execute(
+    `UPDATE servers
+        SET cli_control_enabled = $2,
+            cli_control_team_ids = $3
+      WHERE id = $1
+        AND user_id = $4
+        AND COALESCE(node_role, 'full') <> 'controlled'
+        AND revoked_at IS NULL`,
+    [serverId, parsed.data.enabled, nextTeamIds, userId],
+  );
+  if (updateRes.changes === 0) {
+    return c.json({ error: 'forbidden' }, 403);
+  }
+
+  const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
+  await logAudit({
+    userId,
+    serverId,
+    action: 'server.cli_control.update',
+    details: { enabled: parsed.data.enabled, teamIds: nextTeamIds },
+    ip,
+  }, c.env.DB);
+
+  try {
+    const bridge = WsBridge.find(serverId);
+    if (bridge?.isDaemonConnected()) {
+      bridge.sendToDaemon(JSON.stringify({
+        type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+        enabled: parsed.data.enabled,
+      }));
+    }
+  } catch { /* daemon may be offline; authoritative DB state syncs on connect */ }
+
+  const availableTeams = await buildAvailableCliControlTeams(c.env.DB, userId, ctx.memberships);
+  return c.json({
+    ok: true,
+    serverId,
+    enabled: parsed.data.enabled,
+    teamIds: nextTeamIds,
+    defaultTeamIds: ctx.defaultTeamIds,
+    availableTeams,
+  });
+});
+
+// GET /api/server/:id/cli-control/daemon — read-only host daemon query for its own CLI control state
+serverRoutes.get(`/:id/${CLI_CONTROL_DAEMON_SUBPATH}`, async (c) => {
+  const serverId = c.req.param('id') ?? '';
+  const authed = await authenticateDaemonServer(c, serverId);
+  if (!authed.ok) return daemonAuthFailure(c, authed);
+  if (authed.auth.nodeRole === NODE_ROLE.CONTROLLED) {
+    return c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403);
+  }
+  const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: false, denyParticipant: true });
+  if (denied) return denied;
+  const row = await c.env.DB.queryOne<{
+    cli_control_enabled?: boolean | null;
+    revoked_at?: number | null;
+    owner_status?: string | null;
+  }>(
+    `SELECT COALESCE(s.cli_control_enabled, FALSE) AS cli_control_enabled,
+            s.revoked_at,
+            u.status AS owner_status
+       FROM servers s
+       JOIN users u ON u.id = s.user_id
+      WHERE s.id = $1
+        AND s.user_id = $2
+        AND COALESCE(s.node_role, 'full') <> 'controlled'
+      LIMIT 1`,
+    [serverId, authed.auth.userId],
+  );
+  const enabled = Boolean(
+    row
+    && row.revoked_at == null
+    && isUserStatusActive(row.owner_status)
+    && row.cli_control_enabled === true,
+  );
+  return c.json({ ok: true, serverId, enabled });
 });
 
 // GET /api/server/:id/my-private-device-policy — read caller's own self-protection toggle on a host
@@ -1146,7 +1334,12 @@ async function resolveDaemonSelfAccess(
   if (options.denyParticipant && authority.kind === 'participant') {
     return { ok: false, response: c.json({ error: 'forbidden', reason: 'shared_participant_forbidden' }, 403) };
   }
-  if (options.blockSharedHost && authority.kind === 'absent' && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)) {
+  if (
+    options.blockSharedHost
+    && authority.kind === 'absent'
+    && !await isHostCliControlEnabled(c.env.DB, serverRow.serverId, serverRow.userId, authority.kind)
+    && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)
+  ) {
     return { ok: false, response: c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403) };
   }
   return { ok: true, authority };
@@ -1340,7 +1533,11 @@ async function executeSharedContextProjectionReplication(
 
   // Reject personal-scope replication from participants, AND reject ANY replication from
   // bare shared-host daemon tokens without turn authority, before any DB write.
-  if (access.authority.kind === 'absent' && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)) {
+  if (
+    access.authority.kind === 'absent'
+    && !await isHostCliControlEnabled(c.env.DB, serverRow.serverId, serverRow.userId, access.authority.kind)
+    && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)
+  ) {
     return c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403);
   }
   if (
@@ -2195,9 +2392,13 @@ serverRoutes.post('/:id/shared-context/resolve-namespace', async (c) => {
   // Never expose owner personal projection existence/freshness to a participant or bare shared-host daemon.
   const personalLookupUserId = access.authority.kind === 'participant'
     ? access.authority.actorUserId
-    : (access.authority.kind === 'absent' && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)
-      ? null
-      : serverRow.userId);
+    : (
+        access.authority.kind === 'absent'
+        && !await isHostCliControlEnabled(c.env.DB, serverRow.serverId, serverRow.userId, access.authority.kind)
+        && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)
+          ? null
+          : serverRow.userId
+      );
   const personalRemoteProjection = personalLookupUserId
     ? await c.env.DB.queryOne<{ id: string; updated_at: number }>(
       "SELECT id, updated_at FROM shared_context_projections WHERE scope = 'personal' AND user_id = $1 AND project_id = $2 ORDER BY updated_at DESC LIMIT 1",

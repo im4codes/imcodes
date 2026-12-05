@@ -6,6 +6,7 @@ import {
   type SharedMachineAuthorityClaims,
 } from '../../../shared/shared-machine-authority.js';
 import { resolveSharedMachineAuthority } from '../share/shared-machine-authority.js';
+import { isHostCliControlEnabled } from '../share/host-cli-control.js';
 import { isSharedOrContributedServer, isWholeServerShareUser } from './server-share-boundary.js';
 
 export { isSharedOrContributedServer, isWholeServerShareUser };
@@ -139,7 +140,16 @@ export async function resolveDaemonCallerAuthority<
   }
 
   const restrictedSharedHost = await isSharedOrContributedServer(c.env.DB, authServerId, now);
-  if (delegated.kind === 'absent' && restrictedSharedHost && options.denySharedHostAbsentAuthority !== false) {
+  const hostCliControlEnabled = restrictedSharedHost
+    ? await isHostCliControlEnabled(
+        c.env.DB,
+        authServerId,
+        userId,
+        delegated.kind,
+      )
+    : false;
+  const effectiveRestrictedSharedHost = restrictedSharedHost && !hostCliControlEnabled;
+  if (delegated.kind === 'absent' && effectiveRestrictedSharedHost && options.denySharedHostAbsentAuthority !== false) {
     return {
       ok: false,
       status: 403,
@@ -151,7 +161,7 @@ export async function resolveDaemonCallerAuthority<
   if (
     options.targetServerId
     && options.targetServerId !== authServerId
-    && ((restrictedSharedHost && delegated.kind !== 'owner') || !options.allowOwnerCrossServer)
+    && ((effectiveRestrictedSharedHost && delegated.kind !== 'owner') || !options.allowOwnerCrossServer)
   ) {
     return {
       ok: false,

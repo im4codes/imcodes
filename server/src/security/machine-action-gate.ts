@@ -112,14 +112,16 @@ export async function gateMachineAction(db: Database, input: MachineActionGateIn
       reason: admission.reason,
     };
   }
-  const actorKey = `${input.sourceOwnerUserId}\0${input.targetServerId}`;
-  const withinActor = actorBudget.tryHit(actorKey, MACHINE_ACTION_RATE_LIMIT.PER_ACTOR_PER_DEVICE, input.now);
-  const withinDevice = withinActor && deviceBudget.tryHit(input.targetServerId, MACHINE_ACTION_RATE_LIMIT.PER_DEVICE, input.now);
-  if (!withinActor || !withinDevice) {
-    await auditDenial(db, input, MACHINE_ACTION_RATE_LIMITED, admission.delegatedActorUserId
-      ? { accessSource: admission.target.access_source, delegatedActorUserId: admission.delegatedActorUserId }
-      : { accessSource: admission.target.access_source });
-    return { ok: false, status: 429, wireReason: 'target_unavailable', reason: MACHINE_ACTION_RATE_LIMITED };
+  if (!admission.cliControlBypassRateLimit) {
+    const actorKey = `${input.sourceOwnerUserId}\0${input.targetServerId}`;
+    const withinActor = actorBudget.tryHit(actorKey, MACHINE_ACTION_RATE_LIMIT.PER_ACTOR_PER_DEVICE, input.now);
+    const withinDevice = withinActor && deviceBudget.tryHit(input.targetServerId, MACHINE_ACTION_RATE_LIMIT.PER_DEVICE, input.now);
+    if (!withinActor || !withinDevice) {
+      await auditDenial(db, input, MACHINE_ACTION_RATE_LIMITED, admission.delegatedActorUserId
+        ? { accessSource: admission.target.access_source, delegatedActorUserId: admission.delegatedActorUserId }
+        : { accessSource: admission.target.access_source });
+      return { ok: false, status: 429, wireReason: 'target_unavailable', reason: MACHINE_ACTION_RATE_LIMITED };
+    }
   }
   return { ok: true, admission };
 }

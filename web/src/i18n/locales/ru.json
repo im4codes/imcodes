@@ -1351,7 +1351,15 @@
     "daemon_auto_upgrade_reason_install_failed": "установка на хосте daemon не удалась",
     "daemon_auto_upgrade_reason_toolchain_unavailable": "на хосте daemon отсутствует Node",
     "daemon_auto_upgrade_reason_unknown": "daemon пока не может обновиться",
-    "daemon_offline": "Daemon отключён"
+    "daemon_offline": "Daemon отключён",
+    "cli_control_toggle": "Открыть управление через CLI",
+    "cli_control_hint": "Разрешает локальным вызовам imcodes send на этом хосте управлять разрешёнными узлами через MCP без понижения прав и ограничений частоты.",
+    "cli_control_groups_label": "Разрешённые группы",
+    "cli_control_scope_selected": "Строго ограничено управляемыми узлами в выбранных группах (приватные узлы без группы исключены).",
+    "cli_control_scope_empty_warning": "Группы не выбраны — управление узлами в группах запрещено.",
+    "cli_control_scope_solo": "Нет назначенных групп — разрешено управление только собственными управляемыми узлами.",
+    "cli_control_loading": "Загрузка групп…",
+    "cli_control_save_failed": "Не удалось обновить настройки управления CLI."
   },
   "mobile_menu": {
     "home": "← Главная",

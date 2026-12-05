@@ -1351,7 +1351,15 @@
     "daemon_auto_upgrade_reason_install_failed": "la instalación falló en el host del daemon",
     "daemon_auto_upgrade_reason_toolchain_unavailable": "falta Node en el host del daemon",
     "daemon_auto_upgrade_reason_unknown": "el daemon no puede actualizarse por ahora",
-    "daemon_offline": "Daemon desconectado"
+    "daemon_offline": "Daemon desconectado",
+    "cli_control_toggle": "Permitir control por CLI",
+    "cli_control_hint": "Permite que las sesiones locales activadas mediante imcodes send usen herramientas MCP sobre los nodos autorizados sin límites de frecuencia.",
+    "cli_control_groups_label": "Grupos autorizados",
+    "cli_control_scope_selected": "Estrictamente limitado a los nodos controlados de los grupos seleccionados (excluye nodos privados sin grupo).",
+    "cli_control_scope_empty_warning": "No hay grupos seleccionados: no se permite controlar ningún nodo de grupo.",
+    "cli_control_scope_solo": "Sin grupos asignados: se permite controlar tus propios nodos controlados.",
+    "cli_control_loading": "Cargando grupos…",
+    "cli_control_save_failed": "No se pudo actualizar la configuración de control CLI."
   },
   "mobile_menu": {
     "home": "← Inicio",

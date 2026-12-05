@@ -493,6 +493,7 @@ import {
 } from '../../shared/cloud-docs.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { loadCredentials } from '../bind/bind-flow.js';
+import { setDaemonCliControlEnabled } from './cli-control-state.js';
 import { closeLiveContextMaterializationAdmission, reopenLiveContextMaterializationAdmission } from '../context/live-context-ingestion.js';
 import { getInflightMasterCompactionCount, resumeAcceptingMasterCompactions, stopAcceptingMasterCompactions } from './master-compaction-registry.js';
 import { detectRepo, parseRemotes } from '../repo/detector.js';
@@ -2891,6 +2892,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       void refreshSupervisorDefaultsCache().catch((err) => {
         logger.debug({ err }, 'supervisor defaults changed push: refresh failed');
       });
+      break;
+    case DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY:
+      setDaemonCliControlEnabled(cmd.enabled === true);
       break;
     case DAEMON_COMMAND_TYPES.DAEMON_UPGRADE:
       try {

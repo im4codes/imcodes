@@ -178,6 +178,11 @@ import {
   type PendingAuditDeliveryAuthority,
 } from './delegation-reply-store.js';
 import { buildExternalCliSharedActorOption, buildServerMemberSharedActorOption as buildSharedServerMemberSharedActorOption, buildSessionDispatchMessage, dispatchSessionMessage, type SessionDispatchMessageResult, type SessionDispatchOptions } from './session-dispatch.js';
+import {
+  hasActiveSharedParticipantTurnInSessions,
+  isDaemonCliControlEnabled,
+} from './cli-control-state.js';
+import { readSenderParticipantTurn } from './sender-participant-turn.js';
 import type { SupervisionWorktreeProvisionResult } from './supervision-worktree-provision.js';
 import {
   inspectSupervisionAssignmentWorktree,
@@ -6041,6 +6046,8 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
       ...(input.command ? { command: true } : {}),
     });
     try {
+      const canBypassExternalCliRestriction = isDaemonCliControlEnabled()
+        && !hasActiveSharedParticipantTurnInSessions(hookSessions, readSenderParticipantTurn);
       const actorOption = callerRecord
         ? buildSharedServerMemberSharedActorOption(
             {
@@ -6054,7 +6061,9 @@ export async function dispatchHookSend(input: HookSendDispatchInput, deps?: Send
             messageId,
             now,
           )
-        : buildExternalCliSharedActorOption(input.from, target, messageId, now);
+        : (canBypassExternalCliRestriction
+            ? {}
+            : buildExternalCliSharedActorOption(input.from, target, messageId, now));
       const result = await d.dispatchMessage(target, message, {
         dispatchId,
         messageId,

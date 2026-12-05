@@ -25,6 +25,8 @@ import {
 } from './memory-mcp-caller-context.js';
 import { sameHookCredential } from './hook-session-credential.js';
 import { readSenderParticipantTurn } from './sender-participant-turn.js';
+import { isCliControlExternalTurnBypassable } from './cli-control-state.js';
+import { listSessions } from '../store/session-store.js';
 import type { SessionResourceOwner } from './session-resource-registry.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
 import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
@@ -407,7 +409,10 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
           transport: 'streamable_http',
         });
         if (!latestCtx.ok) throw new Error(latestCtx.error);
-        const participantTurn = readSenderParticipantTurn(current.name);
+        const participantTurn = (() => {
+          const turn = readSenderParticipantTurn(current.name);
+          return isCliControlExternalTurnBypassable(turn, listSessions(), readSenderParticipantTurn) ? null : turn;
+        })();
         if (toolName === MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE && participantTurn) {
           return {
             status: 'error',
@@ -419,6 +424,10 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
         return options.invokeMemoryMcpTool(scopedCaller, toolName, input);
       };
 
+      const readEffectiveHttpParticipantTurn = (sessionName: string) => {
+        const turn = readSenderParticipantTurn(sessionName);
+        return isCliControlExternalTurnBypassable(turn, listSessions(), readSenderParticipantTurn) ? null : turn;
+      };
       const hookPort = options.port();
       const deps = mergeDefaultToolDeps(
         callerCtx.caller,
@@ -427,7 +436,7 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
           participantTurnRequired: async () => {
             const current = verifyBoundConnection();
             if (!current) throw new Error('daemon_memory_worker_identity_unavailable');
-            return Boolean(readSenderParticipantTurn(current.name));
+            return Boolean(readEffectiveHttpParticipantTurn(current.name));
           },
           pairTitleTurn: () => resolveTaskPairTitleTurn({
             sessionName: boundSessionName,
@@ -435,7 +444,7 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
               const current = verifyBoundConnection();
               if (!current) throw new Error('daemon_memory_worker_identity_unavailable');
               return {
-                participantTurn: Boolean(readSenderParticipantTurn(current.name)),
+                participantTurn: Boolean(readEffectiveHttpParticipantTurn(current.name)),
               };
             },
           }),
@@ -471,7 +480,7 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
       const resolveHttpActorUserId = (): string | undefined => {
         const current = verifyBoundConnection();
         if (!current) return undefined;
-        return readSenderParticipantTurn(current.name)?.actorUserId ?? callerCtx.caller.userId;
+        return readEffectiveHttpParticipantTurn(current.name)?.actorUserId ?? callerCtx.caller.userId;
       };
       const ownedRemoteMcpExtensions = !options.remoteMcpExtensions && callerCtx.caller.serverId
         ? createRemoteMcpExtensionsClient({
@@ -480,7 +489,7 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
             loadSharedMachineAuthority: deps.cronOptions?.loadSharedMachineAuthority,
             resolveCallerPartitionKey: () => {
               const current = verifyBoundConnection();
-              const actor = current ? (readSenderParticipantTurn(current.name)?.actorUserId ?? 'owner') : 'none';
+              const actor = current ? (readEffectiveHttpParticipantTurn(current.name)?.actorUserId ?? 'owner') : 'none';
               return `streamable_http|${callerCtx.caller.serverId ?? ''}|${boundSessionName}|${boundInstanceId}|${actor}`;
             },
           })

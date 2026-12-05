@@ -1351,7 +1351,15 @@
     "daemon_auto_upgrade_reason_install_failed": "daemon 主機上安裝失敗",
     "daemon_auto_upgrade_reason_toolchain_unavailable": "daemon 主機缺少 Node",
     "daemon_auto_upgrade_reason_unknown": "daemon 暫時無法升級",
-    "daemon_offline": "Daemon 離線"
+    "daemon_offline": "Daemon 離線",
+    "cli_control_toggle": "開放 CLI 控制",
+    "cli_control_hint": "允許本機 imcodes send 等入口驅動的大模型免限流使用 MCP 工具控制授權範圍內的受控節點。",
+    "cli_control_groups_label": "授權分組",
+    "cli_control_scope_selected": "嚴格僅限所選分組內的受控節點（不含未勾選分組與私有未分組節點）。",
+    "cli_control_scope_empty_warning": "未勾選任何分組——目前無法控制任何分組受控節點。",
+    "cli_control_scope_solo": "目前帳號與機器無所屬分組，允許控制自身自有受控節點。",
+    "cli_control_loading": "正在載入分組…",
+    "cli_control_save_failed": "更新 CLI 控制授權設定失敗，請重試。"
   },
   "mobile_menu": {
     "home": "← 首頁",

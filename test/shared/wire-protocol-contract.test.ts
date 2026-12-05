@@ -107,6 +107,7 @@ describe('shared daemon/server/web wire protocol contracts', () => {
       PEER_AUDIT_CANCEL: 'peer_audit.cancel',
       PEER_AUDIT_REPLY: 'peer_audit.reply',
       SUPERVISOR_DEFAULTS_CHANGED: 'supervisor_defaults.changed',
+      CLI_CONTROL_POLICY: 'cli_control.policy',
     });
   });
 

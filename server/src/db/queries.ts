@@ -67,6 +67,8 @@ export interface DbServer {
    * credentials.
    */
   revoked_at?: number | null;
+  cli_control_enabled?: boolean;
+  cli_control_team_ids?: string[] | null;
 }
 
 export interface DbChannelBinding {

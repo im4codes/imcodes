@@ -19,6 +19,7 @@ import {
 } from '../../shared/shared-context-runtime-config.js';
 import { setTransportRelaySend } from './transport-relay.js';
 import { invalidateSharedMemoryAclForReconnect } from './shared-context-acl-state.js';
+import { refreshDaemonCliControlState, resetDaemonCliControlState } from './cli-control-state.js';
 import { cleanupTcpTunnelsForLink } from './tcp-tunnel-relay.js';
 import { cleanupStagedTempFilesForLink } from './file-transfer-handler.js';
 import { setProviderRegistryServerLink } from '../agent/provider-registry.js';
@@ -333,6 +334,11 @@ export function setServerLinkDisconnectSecurityHandler(handler: (() => void) | n
   serverLinkDisconnectSecurityHandler = handler;
 }
 function clearServerLinkSecurity(reason: string): void {
+  try {
+    resetDaemonCliControlState();
+  } catch (err) {
+    logger.warn({ err, reason }, 'ServerLink: CLI control state reset failed');
+  }
   try {
     invalidateSharedMemoryAclForReconnect();
   } catch (err) {
@@ -804,6 +810,7 @@ export class ServerLink {
       // Same link for code that is not handed one, plus a replay of any sub-session close the server missed while we were offline.
       setActiveServerLink(this);
       flushPendingSubSessionClosedNotices(this);
+      void refreshDaemonCliControlState().catch(() => {});
       this.startHeartbeat(useCoreLaneWorker);
       this.startWatchdog(useCoreLaneWorker);
       this.scheduleTestMainThreadBlock();

@@ -26,8 +26,13 @@ import {
 } from '../../../shared/machine-reference.js';
 import {
   listAccessibleControlledMachines,
+  listHostCliControlledMachines,
   resolveControlledMachineManagementAccess,
 } from '../share/machine-access.js';
+import {
+  resolveHostCliControlPolicy,
+  type HostCliControlPolicy,
+} from '../share/host-cli-control.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import {
   isImcodesVersionOutdated,
@@ -106,7 +111,7 @@ export async function listControlledMachines(
   nowMs: number,
   /** A shared-session participant driving the owner's agent: only machines they can operate themselves are listed. */
   delegatedActorUserId?: string,
-  options?: { sourceServerId?: string },
+  options?: { sourceServerId?: string; hostCliPolicy?: HostCliControlPolicy },
 ): Promise<{ machines: (MachineSummary & {
   nodeId: string;
   refName: string;
@@ -132,7 +137,9 @@ export async function listControlledMachines(
   const sourceFilter = options?.sourceServerId ? { excludePrivateOnSourceServerId: options.sourceServerId } : undefined;
   const rows = delegatedActorUserId
     ? [...(await listActorOperableMachineAccess(db, delegatedActorUserId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, options?.sourceServerId)).values()]
-    : await listAccessibleControlledMachines(db, userId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, false, sourceFilter);
+    : options?.hostCliPolicy?.enabled
+      ? await listHostCliControlledMachines(db, options.hostCliPolicy, MACHINE_LIST_MAX_ITEMS + 1)
+      : await listAccessibleControlledMachines(db, userId, nowMs, MACHINE_LIST_MAX_ITEMS + 1, false, sourceFilter);
   // The bound is on the authenticated actual actor's fleet, not the source owner's.
   const overLimit = rows.length > MACHINE_LIST_MAX_ITEMS;
   const page = rows.slice(0, MACHINE_LIST_MAX_ITEMS);
@@ -309,6 +316,7 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
   // the additive identity field.
   const authenticatedDaemon = c.get('nodeRole') === NODE_ROLE.FULL
     && typeof c.get('authServerId') === 'string';
+  let hostCliPolicy: HostCliControlPolicy | undefined;
   if (authenticatedDaemon) {
     sourceServerId = c.get('authServerId') as string;
     const operational = await resolveMachineOperationalUser(c.env.DB, {
@@ -319,7 +327,17 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
       now,
     });
     if (!operational) return c.json({ error: 'forbidden' }, 403);
-    if (operational.authorityKind === 'absent' && await isSharedOrContributedServer(c.env.DB, sourceServerId, now)) {
+    hostCliPolicy = await resolveHostCliControlPolicy(c.env.DB, {
+      sourceServerId,
+      sourceOwnerUserId: operational.userId,
+      authorityKind: operational.authorityKind,
+      now,
+    });
+    if (
+      operational.authorityKind === 'absent'
+      && !hostCliPolicy.enabled
+      && await isSharedOrContributedServer(c.env.DB, sourceServerId, now)
+    ) {
       return c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403);
     }
     userId = operational.userId;
@@ -338,7 +356,7 @@ machinesRoutes.get('/', requireAuth(), async (c) => {
     userId,
     now,
     delegatedActorUserId,
-    authenticatedDaemon ? { sourceServerId } : undefined,
+    authenticatedDaemon ? { sourceServerId, hostCliPolicy } : undefined,
   );
   if (overLimit) {
     return c.json({ error: 'machine_list_over_limit', maxItems: MACHINE_LIST_MAX_ITEMS }, 413);

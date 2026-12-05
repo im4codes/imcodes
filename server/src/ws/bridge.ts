@@ -6796,6 +6796,21 @@ export class WsBridge {
           const authUserId = server.user_id;
           postAuthTasks.push((async () => {
             try {
+              const cliRow = await db.queryOne<{ cli_control_enabled?: boolean | null; revoked_at?: number | null }>(
+                'SELECT COALESCE(cli_control_enabled, FALSE) AS cli_control_enabled, revoked_at FROM servers WHERE id = $1 LIMIT 1',
+                [this.serverId],
+              );
+              if (!isCurrentAuthConnection()) return;
+              this.sendToDaemon(JSON.stringify({
+                type: DAEMON_COMMAND_TYPES.CLI_CONTROL_POLICY,
+                enabled: Boolean(cliRow && cliRow.revoked_at == null && cliRow.cli_control_enabled === true),
+              }));
+            } catch (err) {
+              logger.warn({ err, serverId: this.serverId }, 'failed to push CLI control policy on daemon auth');
+            }
+          })());
+          postAuthTasks.push((async () => {
+            try {
               const memoryFeatureFlags = await this.readUserMemoryFeatureFlags(authUserId);
               if (!isCurrentAuthConnection()) return;
               this.sendMemoryFeatureConfigApply(memoryFeatureFlags);
