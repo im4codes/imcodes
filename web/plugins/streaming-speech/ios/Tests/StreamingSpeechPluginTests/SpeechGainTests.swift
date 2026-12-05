@@ -25,30 +25,36 @@ final class SpeechGainTests: XCTestCase {
     }
 
     func testWarmInboxKeepsFirstTwentyMilliseconds() throws {
-        let opening = sineWave(count: SpeechInbox.warmupSamples, rms: 0.02)
+        XCTAssertEqual(SpeechInbox.warmupSamples, 320)
+        let opening = sineWave(count: 320, rms: 0.02)
         var cold = SpeechInbox()
         XCTAssertFalse(try cold.offer(opening))
         var warm = SpeechInbox()
         warm.preserveFirstSamples()
         _ = try warm.offer(opening)
+        var unclipped = SpeechInbox(warmupSamples: 0)
+        _ = try unclipped.offer(opening)
         XCTAssertEqual(warm.pending.count, opening.count)
+        XCTAssertEqual(warm.pending, unclipped.pending)
     }
 
     func testQuietShortWordSurvivesReleaseAndTrailingSilence() throws {
-        let opening = sineWave(count: 1600, rms: 0.003)
-        for silenceLength in [0, 16000] {
-            var window = SpeechWindow()
-            var decoded: [Float] = []
-            let decode: SpeechWindow.DecodeFn = { samples, _ in
-                decoded = samples
-                return ("word", [1])
+        for voicedLength in [1200, 1600] { // 75ms and 100ms, below the ordinary 150ms onset threshold.
+            let opening = sineWave(count: voicedLength, rms: 0.003)
+            for silenceLength in [0, 16000] {
+                var window = SpeechWindow()
+                var decoded: [Float] = []
+                let decode: SpeechWindow.DecodeFn = { samples, _ in
+                    decoded = samples
+                    return ("word", [1])
+                }
+                try window.append(opening, speech: true, activeSamples: opening.count, decode: decode) { _ in }
+                if silenceLength > 0 {
+                    try window.append(Array(repeating: 0, count: silenceLength), speech: false, activeSamples: 0, decode: decode) { _ in }
+                }
+                XCTAssertEqual(try window.finish(decode: decode), "word")
+                XCTAssertEqual(Array(decoded.prefix(opening.count)), opening)
             }
-            try window.append(opening, speech: true, activeSamples: opening.count, decode: decode) { _ in }
-            if silenceLength > 0 {
-                try window.append(Array(repeating: 0, count: silenceLength), speech: false, activeSamples: 0, decode: decode) { _ in }
-            }
-            XCTAssertEqual(try window.finish(decode: decode), "word")
-            XCTAssertEqual(Array(decoded.prefix(opening.count)), opening)
         }
     }
 
@@ -64,9 +70,17 @@ final class SpeechGainTests: XCTestCase {
         XCTAssertEqual(window.samples, first + gap + continuation)
         XCTAssertEqual(try window.finish(decode: decode), "word")
 
-        var transient = SpeechWindow()
-        try transient.append(Array(first.prefix(400)), speech: true, activeSamples: 400, decode: decode) { _ in }
-        XCTAssertEqual(try transient.finish(decode: decode), "")
+        for popLength in [400, 800] {
+            var transient = SpeechWindow()
+            var decodeCalls = 0
+            let rejectedDecode: SpeechWindow.DecodeFn = { _, _ in
+                decodeCalls += 1
+                return ("unexpected", [1])
+            }
+            try transient.append(Array(first.prefix(popLength)), speech: true, activeSamples: popLength, decode: rejectedDecode) { _ in }
+            XCTAssertEqual(try transient.finish(decode: rejectedDecode), "")
+            XCTAssertEqual(decodeCalls, 0)
+        }
     }
 
     func testQuietSpeechIsAmplifiedSafelyAndTriggersVAD() throws {

@@ -8,6 +8,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -59,6 +60,85 @@ public final class StreamingSpeechPluginLifecycleTest {
         Assert.assertTrue(gate.isAttemptValid(consumed));
         gate.invalidateAll();
         Assert.assertFalse(gate.isAttemptValid(consumed));
+    }
+
+    @Test
+    public void promptFreeDenialsNeverTouchActiveOrPendingCaptureOwnership() {
+        // Mirror both entrypoints: a denied speculative press must never displace
+        // an active capture or a real OS permission callback already in flight.
+        for (boolean raw : new boolean[]{false, true}) {
+            StreamingSpeechPlugin.CaptureOwnershipController controller = new StreamingSpeechPlugin.CaptureOwnershipController();
+            StreamingSpeechPlugin.RawPcmStartGate gate = raw ? controller.rawPcmStartGate : controller.speechStartGate;
+            Object pendingCall = new Object();
+            AtomicLong activeToken = new AtomicLong();
+            Assert.assertTrue(raw
+                ? controller.beginRawPcm(new Object(), true, activeToken::set)
+                : controller.beginSpeech(new Object(), true, activeToken::set));
+            AtomicInteger begins = new AtomicInteger();
+            AtomicInteger rejects = new AtomicInteger();
+            AtomicInteger prompts = new AtomicInteger();
+
+            StreamingSpeechPlugin.dispatchCaptureStart(false, false, () -> {
+                begins.incrementAndGet();
+                return raw ? controller.beginRawPcm(pendingCall, false, token -> Assert.fail("unexpected capture"))
+                    : controller.beginSpeech(pendingCall, false, token -> Assert.fail("unexpected capture"));
+            }, rejects::incrementAndGet, prompts::incrementAndGet);
+
+            Assert.assertEquals(0, begins.get());
+            Assert.assertEquals(1, rejects.get());
+            Assert.assertEquals(0, prompts.get());
+            Assert.assertTrue(gate.isAttemptValid(activeToken.get()));
+            Assert.assertEquals(0L, gate.consumePermissionCallback(pendingCall));
+
+            // The same check must not invalidate a legitimate pending permission request.
+            Object legitimateCall = new Object();
+            Assert.assertFalse(raw ? controller.beginRawPcm(legitimateCall, false, token -> {})
+                : controller.beginSpeech(legitimateCall, false, token -> {}));
+            StreamingSpeechPlugin.dispatchCaptureStart(false, false, () -> {
+                Assert.fail("denied speculative press must not start an attempt");
+                return false;
+            }, rejects::incrementAndGet, prompts::incrementAndGet);
+            Assert.assertTrue(gate.consumePermissionCallback(legitimateCall) != 0L);
+            Assert.assertEquals(2, rejects.get());
+            Assert.assertEquals(0, prompts.get());
+        }
+    }
+
+    @Test
+    public void promptFreeGrantStartsImmediatelyAndConfirmedDenialStillRequestsPermission() {
+        for (boolean raw : new boolean[]{false, true}) {
+            StreamingSpeechPlugin.CaptureOwnershipController controller = new StreamingSpeechPlugin.CaptureOwnershipController();
+            AtomicLong token = new AtomicLong();
+            AtomicInteger rejects = new AtomicInteger();
+            AtomicInteger prompts = new AtomicInteger();
+            Object call = new Object();
+
+            StreamingSpeechPlugin.dispatchCaptureStart(false, true, () ->
+                raw ? controller.beginRawPcm(call, true, token::set)
+                    : controller.beginSpeech(call, true, token::set),
+                rejects::incrementAndGet, prompts::incrementAndGet);
+            Assert.assertTrue(token.get() != 0L);
+            Assert.assertEquals(0, rejects.get());
+            Assert.assertEquals(0, prompts.get());
+
+            // Even if capture ownership refuses a granted attempt, the speculative
+            // entrypoint must not turn that refusal into an OS dialog.
+            StreamingSpeechPlugin.dispatchCaptureStart(false, true, () -> false,
+                rejects::incrementAndGet, prompts::incrementAndGet);
+            Assert.assertEquals(1, rejects.get());
+            Assert.assertEquals(0, prompts.get());
+            rejects.set(0);
+
+            Object confirmedCall = new Object();
+            StreamingSpeechPlugin.dispatchCaptureStart(true, false, () ->
+                raw ? controller.beginRawPcm(confirmedCall, false, ignored -> Assert.fail("capture before permission"))
+                    : controller.beginSpeech(confirmedCall, false, ignored -> Assert.fail("capture before permission")),
+                rejects::incrementAndGet, prompts::incrementAndGet);
+            Assert.assertEquals(1, prompts.get());
+            Assert.assertEquals(0, rejects.get());
+            StreamingSpeechPlugin.RawPcmStartGate gate = raw ? controller.rawPcmStartGate : controller.speechStartGate;
+            Assert.assertTrue(gate.consumePermissionCallback(confirmedCall) != 0L);
+        }
     }
 
     @Test

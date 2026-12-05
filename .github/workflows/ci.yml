@@ -2486,6 +2486,8 @@ jobs:
           npx cap sync android
           (
             cd android
+            # Gate both release flavors on native speech lifecycle/permission tests.
+            ../../scripts/ci-retry.sh 2 180 ./gradlew :imcodes-streaming-speech:testDebugUnitTest --stacktrace
             for attempt in 1 2 3; do
               extra_flag=""
               if [ "$attempt" -gt 1 ]; then

@@ -44,6 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.DoubleConsumer;
 import java.util.function.LongConsumer;
 
@@ -337,6 +338,28 @@ public class StreamingSpeechPlugin extends Plugin {
         call.resolve(result);
     }
 
+    // Both fast-start entrypoints must reject before acquiring a new ownership
+    // token, and must never dispatch a permission request from a speculative press.
+    static void dispatchCaptureStart(
+        boolean allowPrompt,
+        boolean granted,
+        BooleanSupplier beginCapture,
+        Runnable reject,
+        Runnable requestPermission
+    ) {
+        if (!allowPrompt && !granted) {
+            reject.run();
+            return;
+        }
+        if (!beginCapture.getAsBoolean()) {
+            if (allowPrompt) {
+                requestPermission.run();
+            } else {
+                reject.run();
+            }
+        }
+    }
+
     @PluginMethod
     public void start(PluginCall call) {
         start(call, true);
@@ -349,18 +372,13 @@ public class StreamingSpeechPlugin extends Plugin {
 
     private void start(PluginCall call, boolean allowPrompt) {
         final boolean granted = getPermissionState("speechRecognition") == PermissionState.GRANTED;
-        if (!allowPrompt && !granted) {
-            call.reject("Microphone permission denied");
-            return;
-        }
-        final boolean started = ownership.beginSpeech(
-            call,
+        dispatchCaptureStart(
+            allowPrompt,
             granted,
-            (token) -> beginLocked(call, token)
+            () -> ownership.beginSpeech(call, granted, (token) -> beginLocked(call, token)),
+            () -> call.reject("Microphone permission denied"),
+            () -> requestPermissionForAlias("speechRecognition", call, "microphonePermission")
         );
-        if (!started) {
-            requestPermissionForAlias("speechRecognition", call, "microphonePermission");
-        }
     }
 
     @PermissionCallback
@@ -604,18 +622,13 @@ public class StreamingSpeechPlugin extends Plugin {
 
     private void startRawPcmCapture(PluginCall call, boolean allowPrompt) {
         final boolean granted = getPermissionState("speechRecognition") == PermissionState.GRANTED;
-        if (!allowPrompt && !granted) {
-            call.reject("Microphone permission denied");
-            return;
-        }
-        final boolean started = ownership.beginRawPcm(
-            call,
+        dispatchCaptureStart(
+            allowPrompt,
             granted,
-            (token) -> beginRawPcmCaptureLocked(call, token)
+            () -> ownership.beginRawPcm(call, granted, (token) -> beginRawPcmCaptureLocked(call, token)),
+            () -> call.reject("Microphone permission denied"),
+            () -> requestPermissionForAlias("speechRecognition", call, "rawPcmPermission")
         );
-        if (!started) {
-            requestPermissionForAlias("speechRecognition", call, "rawPcmPermission");
-        }
     }
 
     @PermissionCallback
