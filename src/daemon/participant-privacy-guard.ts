@@ -69,6 +69,12 @@ export function isSharedParticipantActor(raw: unknown): boolean {
   return (raw as { effectiveActorRole?: unknown }).effectiveActorRole === 'participant';
 }
 
+/** Read-only shared viewers need the same filesystem privacy boundary as participants. */
+export function isSharedRestrictedReadActor(raw: unknown): boolean {
+  return isSharedParticipantActor(raw) || (!!raw && typeof raw === 'object'
+    && !Array.isArray(raw) && (raw as { effectiveActorRole?: unknown }).effectiveActorRole === 'viewer');
+}
+
 function stripOuterQuotes(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length >= 2) {

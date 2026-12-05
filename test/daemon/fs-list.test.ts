@@ -268,8 +268,8 @@ describe('fs.ls handler', () => {
     await flushAsync();
 
     expect(sent).toEqual([]);
-    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(uploadPath, 'read-shared-upload-regular', expect.any(Function));
-    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(uploadPath, 'read-shared-upload-chat', expect.any(Function));
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(uploadPath, 'read-shared-upload-regular', expect.any(Function), expect.objectContaining({ uploadId: expect.any(String) }));
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(uploadPath, 'read-shared-upload-chat', expect.any(Function), expect.objectContaining({ uploadId: expect.any(String) }));
   });
 
   it('rejects cross-session uploads, unbound legacy entries, and process/transport timeline text or legacy attachments for non-server shares while preserving owner and whole-server previews', async () => {
@@ -425,9 +425,9 @@ describe('fs.ls handler', () => {
     }, mockServerLink as any);
     await flushAsync();
     expect(sent).toEqual([]);
-    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(unboundLegacyUploadPath, 'read-owner-legacy-chat', expect.any(Function));
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(unboundLegacyUploadPath, 'read-owner-legacy-chat', expect.any(Function), expect.objectContaining({ uploadId: expect.any(String) }));
     expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-whole-server-upload', expect.any(Function));
-    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-shared-server-upload', expect.any(Function));
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-shared-server-upload', expect.any(Function), expect.objectContaining({ uploadId: expect.any(String) }));
 
     // 4) Owner and whole-server share participant can read cross-session registered uploads even when another sessionName is passed.
     sent.length = 0;
@@ -470,10 +470,10 @@ describe('fs.ls handler', () => {
     }, mockServerLink as any);
     await flushAsync();
     expect(sent).toEqual([]);
-    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-owner-cross-session-regular', expect.any(Function));
-    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-owner-cross-session-chat', expect.any(Function));
-    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-shared-server-cross-session-regular', expect.any(Function));
-    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-shared-server-cross-session-chat', expect.any(Function));
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-owner-cross-session-regular', expect.any(Function), expect.objectContaining({ uploadId: expect.any(String) }));
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-owner-cross-session-chat', expect.any(Function), expect.objectContaining({ uploadId: expect.any(String) }));
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-shared-server-cross-session-regular', expect.any(Function), expect.objectContaining({ uploadId: expect.any(String) }));
+    expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(crossSessionUploadPath, 'read-shared-server-cross-session-chat', expect.any(Function), expect.objectContaining({ uploadId: expect.any(String) }));
   });
 
   it('stamps sharedActor onto process user.message and blocks @upload attachment smuggling across sessions', async () => {

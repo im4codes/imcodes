@@ -213,6 +213,22 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     sessionStorage.clear();
   });
 
+  it.each(['owner', 'participant'] as const)('binds %s composer image uploads to the active session', async (role) => {
+    const session = makeSession('bound-image-session');
+    render(<SessionControls
+      ws={makeWs() as never} connected={true}
+      activeSession={role === 'owner' ? session : {
+        ...session, sharedState: { targetKind: 'main', effectiveRole: 'participant', status: 'active' },
+      }}
+      quickData={makeQuickData() as never} serverId="srv-1" />);
+    const file = new File(['image fixture'], 'preview.png', { type: 'image/png' });
+    fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { files: [file], getData: () => '' } });
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+    expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).toMatchObject({
+      serverId: 'srv-1', sessionName: session.name, file,
+    });
+  });
+
   it('uploads immediately on paste and drop without prompting when R2 relay is disabled', async () => {
     setServerR2RelayEnabled(false);
     render(

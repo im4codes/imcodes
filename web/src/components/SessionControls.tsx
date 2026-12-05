@@ -11024,7 +11024,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const uploadKey = composerUploadKey;
     const uploadAttachmentDraftKey = attachmentDraftKey;
     const uploadScope: UploadScope = { userId: getFileRelayUser(), serverId, sessionName: activeSession?.name ?? null };
-    const uploadSessionName = isShareScopedSession && activeSession?.name ? activeSession.name : undefined;
+    const uploadSessionName = activeSession?.name || undefined;
     const prepared = entries.map((entry) => {
       const now = Date.now();
       const id = createComposerUploadId();
@@ -11270,7 +11270,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadClientIds.delete(id);
     }
     return successfulAttachments.length > 0;
-  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, composerUploadKey, isShareScopedSession, serverId, t, ws]);
+  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, composerUploadKey, serverId, t, ws]);
 
   const uploadAttachmentFiles = useCallback(async (
     files: readonly File[],

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { FILE_TRANSFER_LIMITS, FILE_TRANSFER_MSG } from '../../shared/transport/file-transfer.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 
@@ -24,6 +26,7 @@ import {
 import {
   createProjectFileHandle,
   handleFileDownload,
+  handleFileDownloadStream,
   handleFileUpload,
 } from '../../src/daemon/file-transfer-handler.js';
 import {
@@ -482,6 +485,136 @@ describe('daemon file API participant privacy guard', () => {
     });
   });
 
+  async function uploadPreviewFixture(bytes: Buffer, sessionName = 'deck_priv_test') {
+    const uploadId = randomBytes(16).toString('hex');
+    await handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId,
+      filename: uploadId,
+      originalName: 'preview.png',
+      mime: 'image/png',
+      size: bytes.length,
+      content: bytes.toString('base64'),
+      sessionName,
+    }, serverLink as never);
+    const done = sent.find(m => m.uploadId === uploadId);
+    expect(done?.type).toBe(FILE_TRANSFER_MSG.UPLOAD_DONE);
+    return (done?.attachment as { daemonPath: string }).daemonPath;
+  }
+
+  async function readPreview(filePath: string, sharedActor: SharedActorEnvelope, extra = {}) {
+    const requestId = randomBytes(16).toString('hex');
+    handleWebCommand({
+      type: 'fs.read', requestId, path: filePath, chatFileReference: true,
+      sessionName: 'deck_priv_test', sharedActor, ...extra,
+    }, serverLink as never);
+    await vi.waitFor(() => expect(sent.find(m => m.requestId === requestId)).toBeDefined());
+    return sent.find(m => m.requestId === requestId)!;
+  }
+
+  it.each([
+    ['shared-tab', 'participant'], ['shared-tab', 'viewer'],
+    ['shared-server', 'participant'], ['shared-server', 'viewer'],
+  ] as const)('previews same-session registered images for %s %s through both download transports', async (origin, role) => {
+    const actor = makeParticipantActor(origin);
+    actor.effectiveActorRole = role;
+    actor.snapshot.effectiveRole = role;
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    for (const bytes of [png, Buffer.concat([png, Buffer.alloc(FILE_TRANSFER_LIMITS.DOWNLOAD_INLINE_MAX_BYTES)])]) {
+      const file = await uploadPreviewFixture(bytes);
+      const result = await readPreview(file, actor);
+      expect(result).toMatchObject({
+        status: 'ok', previewMode: 'stream', mimeType: 'image/png', size: bytes.length, downloadId: expect.any(String),
+      });
+      // Legacy and modern inline/streaming requests consume the same minted handle.
+      await handleFileDownload({
+        type: FILE_TRANSFER_MSG.DOWNLOAD, downloadId: 'legacy', attachmentId: result.downloadId, sharedActor: actor,
+      }, serverLink as never);
+      expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_DONE, mime: 'image/png', content: bytes.toString('base64') });
+      fetchSpy.mockClear();
+      let streamed = Buffer.alloc(0);
+      fetchSpy.mockImplementation(async (_input, init) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of init?.body as unknown as AsyncIterable<Buffer>) chunks.push(chunk);
+        streamed = Buffer.concat(chunks);
+        expect(new Headers(init?.headers).get('content-type')).toBe('image/png');
+        return new Response(null, { status: 200 });
+      });
+      await handleFileDownloadStream({
+        type: FILE_TRANSFER_MSG.DOWNLOAD_STREAM, downloadId: 'modern', attachmentId: result.downloadId,
+        sharedActor: actor, uploadUrl: 'https://relay.example.test/preview',
+      }, serverLink as never);
+      if (bytes.length <= FILE_TRANSFER_LIMITS.DOWNLOAD_INLINE_MAX_BYTES) {
+        expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_DONE, content: bytes.toString('base64') });
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } else {
+        expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_STREAM_READY, mime: 'image/png', size: bytes.length });
+        expect(streamed.equals(bytes)).toBe(true);
+      }
+    }
+  });
+
+  it.each([
+    ['shared-tab', 'participant'], ['shared-tab', 'viewer'],
+    ['shared-server', 'participant'], ['shared-server', 'viewer'],
+  ] as const)('keeps private paths and changed files outside %s %s preview authority', async (origin, role) => {
+    const actor = makeParticipantActor(origin);
+    actor.effectiveActorRole = role;
+    actor.snapshot.effectiveRole = role;
+    if (origin === 'shared-tab') {
+      const foreign = await uploadPreviewFixture(Buffer.from('fixture image'), 'deck_priv_other');
+      expect(await readPreview(foreign, actor)).toMatchObject({ status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH });
+    }
+    const unrelated = path.join(fakeHome, '.imcodes', 'uploads', 'unregistered.png');
+    await mkdir(path.dirname(unrelated), { recursive: true });
+    await writeFile(unrelated, 'fixture');
+    const denied = [unrelated, path.join(fakeHome, '.imcodes', 'server.json')];
+    for (const file of denied) {
+      const rejected = await readPreview(file, actor);
+      expect(rejected.status).toBe('error');
+      expect([FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN, FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH]).toContain(rejected.error);
+      const handle = createProjectFileHandle(file, path.basename(file));
+      const request = { attachmentId: handle.id, downloadId: 'denied', sharedActor: actor };
+      await handleFileDownload({ ...request, type: FILE_TRANSFER_MSG.DOWNLOAD }, serverLink as never);
+      expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+      await handleFileDownloadStream({ ...request, type: FILE_TRANSFER_MSG.DOWNLOAD_STREAM, uploadUrl: 'https://relay.example.test/preview' }, serverLink as never);
+      expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+    }
+    const sameSession = await uploadPreviewFixture(Buffer.from('fixture image'));
+    expect(await readPreview(sameSession, actor, { allowedRoot: projectDir })).toMatchObject({ status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH });
+    const preview = await readPreview(sameSession, actor);
+    expect(preview).toMatchObject({ status: 'ok', downloadId: expect.any(String) });
+    const otherSessionActor = makeParticipantActor('shared-tab');
+    otherSessionActor.effectiveActorRole = role;
+    otherSessionActor.snapshot.effectiveRole = role;
+    otherSessionActor.snapshot.target = { kind: 'main', serverId: 'srv-1', sessionName: 'deck_priv_other' };
+    const wrongSession = { attachmentId: preview.downloadId, downloadId: 'wrong-session', sharedActor: otherSessionActor };
+    await handleFileDownload({ ...wrongSession, type: FILE_TRANSFER_MSG.DOWNLOAD }, serverLink as never);
+    expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+    await handleFileDownloadStream({ ...wrongSession, type: FILE_TRANSFER_MSG.DOWNLOAD_STREAM, uploadUrl: 'https://relay.example.test/preview' }, serverLink as never);
+    expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+    const request = { attachmentId: preview.downloadId, downloadId: 'changed', sharedActor: actor };
+    await writeFile(sameSession, 'changed fixture bytes');
+    await handleFileDownload({ ...request, type: FILE_TRANSFER_MSG.DOWNLOAD }, serverLink as never);
+    expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: 'download_failed' });
+    await handleFileDownloadStream({ ...request, type: FILE_TRANSFER_MSG.DOWNLOAD_STREAM, uploadUrl: 'https://relay.example.test/preview' }, serverLink as never);
+    expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: 'download_failed' });
+
+    // A newly issued handle still binds the exact file identity, including
+    // when the file is replaced with a symlink to another harmless fixture.
+    const another = await uploadPreviewFixture(Buffer.from('fixture image'));
+    const second = await readPreview(another, actor);
+    expect(second).toMatchObject({ status: 'ok', downloadId: expect.any(String) });
+    await rm(another);
+    await symlink(sameSession, another);
+    const replacement = { attachmentId: second.downloadId, downloadId: 'replacement', sharedActor: actor };
+    await handleFileDownload({ ...replacement, type: FILE_TRANSFER_MSG.DOWNLOAD }, serverLink as never);
+    expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: 'download_failed' });
+    await handleFileDownloadStream({ ...replacement, type: FILE_TRANSFER_MSG.DOWNLOAD_STREAM, uploadUrl: 'https://relay.example.test/preview' }, serverLink as never);
+    expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: 'download_failed' });
+  });
+
   it('enforces explicit allowedRoot strictly before upload exemption in fs.read (F4)', async () => {
     const serverParticipant = makeParticipantActor('shared-server');
     const tabParticipant = makeParticipantActor('shared-tab');
@@ -787,6 +920,24 @@ describe('daemon file API participant privacy guard', () => {
       status: 'error',
       error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH,
     });
+    const authorized = sent.find(m => m.requestId === 'read-symlink-upload-tab')!;
+    await handleFileDownload({
+      type: FILE_TRANSFER_MSG.DOWNLOAD, downloadId: 'alias', attachmentId: authorized.downloadId, sharedActor,
+    }, serverLink as never);
+    expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_DONE, content: uploadBytes.toString('base64') });
+    const unregistered = path.join(aliasUploadsDir, 'unregistered.txt');
+    await writeFile(unregistered, 'fixture');
+    handleWebCommand({
+      type: 'fs.read', requestId: 'unregistered-alias', sessionName: 'deck_priv_test',
+      path: unregistered, sharedActor: serverParticipant,
+    }, serverLink as never);
+    await vi.waitFor(() => expect(sent.find(m => m.requestId === 'unregistered-alias')).toMatchObject({
+      status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+    }));
+    const local = createProjectFileHandle(unregistered, 'unregistered.txt');
+    await handleFileDownload({ type: FILE_TRANSFER_MSG.DOWNLOAD, downloadId: 'alias-denied',
+      attachmentId: local.id, sharedActor: serverParticipant }, serverLink as never);
+    expect(sent.at(-1)).toMatchObject({ type: FILE_TRANSFER_MSG.DOWNLOAD_ERROR, message: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
   });
 
   it('checks full root-relative paths for both registered and assistant-published uploads across nested multi-segment protected trees (F4-R4)', async () => {

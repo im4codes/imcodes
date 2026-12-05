@@ -1,5 +1,6 @@
 import { sniffAttachmentFileMime } from '../../shared/attachment-mime-file.js';
 import { FILE_RELAY_MODE, R2_RELAY_MSG, R2_RELAY_LIMITS, createR2Progress, type R2RelayDownloadRequest, type R2RelayProgressMessage } from '../../shared/r2-relay.js';
+import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 /**
  * Daemon-side file transfer handler.
@@ -63,6 +64,7 @@ import {
   isParticipantSensitivePath,
   isParticipantSensitiveRealPath,
   isSharedParticipantActor,
+  isSharedRestrictedReadActor,
 } from './participant-privacy-guard.js';
 import {
   createDelegatedListingProvider,
@@ -371,6 +373,34 @@ export interface TryCreateProjectFileHandleOptions {
 
 type LocalDownloadErrorMessage = 'not_found' | 'expired' | 'download_failed';
 
+/** Internal provenance captured only after an exact registered-upload read is authorized. */
+export interface RegisteredUploadPreview {
+  uploadId: string;
+  realPath: string;
+  sessionName?: string;
+  device: number;
+  inode: number;
+  size: number;
+  mtimeMs: number;
+}
+
+export function isSafeRelativePathInsideUploadRoot(root: string, candidate: string): boolean {
+  const relative = path.relative(path.resolve(root), path.resolve(candidate));
+  const rel = relative.replace(/\\/g, '/');
+  return !!relative && relative !== '.' && !relative.startsWith('..') && !path.isAbsolute(relative)
+    && !rel.split('/').includes('..') && !isParticipantSensitivePath(rel);
+}
+
+/** Canonical upload storage can be on a symlinked volume outside .imcodes. */
+export async function isInsideCanonicalUploadRoot(realPath: string): Promise<boolean> {
+  try {
+    const relative = path.relative(await fsRealpath(uploadDir()), realPath);
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  } catch {
+    return false;
+  }
+}
+
 interface AttachmentEntry {
   id: string;
   daemonPath: string;
@@ -384,6 +414,8 @@ interface AttachmentEntry {
   clientUploadId?: string;
   /** Authorized session name bound at upload time for single-tab share isolation. */
   sessionName?: string;
+  /** An exact registered upload read, not a general local-file handle. */
+  registeredUploadId?: string;
   /** Local-handle identity prevents path replacement between mint and read. */
   device?: number;
   inode?: number;
@@ -549,6 +581,28 @@ export async function resolveDirectFileDownloadSource(attachmentId: string): Pro
     }
   }
   const readPath = entry.source === 'local' ? await validateProjectFilePath(entry.daemonPath) : resolved;
+  if (entry.registeredUploadId) {
+    // Do not exempt a local handle merely because its current path is in uploads.
+    // The original registration, canonical path and minted identity must still agree.
+    const upload = attachmentRegistry.get(entry.registeredUploadId);
+    if (!upload || upload.source !== 'upload' || Date.now() > upload.expiresAt
+      || upload.sessionName !== entry.sessionName
+      || !isSafeRelativePathInsideUploadRoot(uploadDirResolved, upload.daemonPath)) {
+      throw new Error('download_failed');
+    }
+    const [realRoot, realUploadPath, uploadStat] = await Promise.all([
+      fsRealpath(uploadDirResolved),
+      fsRealpath(upload.daemonPath),
+      lstat(upload.daemonPath),
+    ]);
+    if (readPath !== entry.daemonPath || realUploadPath !== readPath
+      || !isSafeRelativePathInsideUploadRoot(realRoot, readPath)
+      || !uploadStat.isFile() || uploadStat.isSymbolicLink()
+      || uploadStat.dev !== entry.device || uploadStat.ino !== entry.inode
+      || uploadStat.size !== entry.size || uploadStat.mtimeMs !== entry.mtimeMs) {
+      throw new Error('download_failed');
+    }
+  }
   const fileStat = await stat(readPath);
   if (!fileStat.isFile()) throw new Error('download_failed');
 
@@ -567,11 +621,20 @@ async function resolveDownloadTarget(
   sharedActor?: unknown,
 ): Promise<DownloadTarget | null> {
   const entry = attachmentRegistry.get(attachmentId);
-  if (
-    isSharedParticipantActor(sharedActor)
+  const restrictedRead = isSharedRestrictedReadActor(sharedActor);
+  const actor = sharedActor as SharedActorEnvelope | undefined;
+  const target = actor?.snapshot?.target;
+  // Server-wide shares can read registered uploads across sessions. A tab
+  // share must use the exact session binding carried by a preview handle.
+  const wrongUploadSession = restrictedRead && entry?.registeredUploadId
+    && target?.kind !== 'server' && actor?.origin !== 'shared-server'
+    && (target?.kind !== 'main' || !entry.sessionName || target.sessionName !== entry.sessionName);
+  if (wrongUploadSession || (
+    restrictedRead
     && entry?.source === 'local'
+    && !entry.registeredUploadId
     && await isParticipantSensitiveRealPath(entry.daemonPath)
-  ) {
+  )) {
     serverLink.send({
       type: 'file.download_error',
       downloadId,
@@ -582,9 +645,11 @@ async function resolveDownloadTarget(
   try {
     const source = await resolveDirectFileDownloadSource(attachmentId);
     if (
-      isSharedParticipantActor(sharedActor)
+      restrictedRead
       && entry?.source === 'local'
-      && (await isParticipantSensitiveRealPath(entry.daemonPath) || isParticipantSensitivePath(source.readPath))
+      && !entry.registeredUploadId
+      && (await isParticipantSensitiveRealPath(entry.daemonPath) || isParticipantSensitivePath(source.readPath)
+        || await isInsideCanonicalUploadRoot(source.readPath))
     ) {
       serverLink.send({
         type: 'file.download_error',
@@ -1600,10 +1665,17 @@ export function createProjectFileHandleFromValidatedPath(
   size?: number,
   identity?: { device: number; inode: number; mtimeMs?: number },
   clientUploadId?: string,
+  registeredUploadPreview?: RegisteredUploadPreview,
 ): AttachmentRef {
   const daemonPath = String(validatedRealPath);
   const validated = validateCanonicalRealPath(daemonPath);
   if (!validated) throw new Error(FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH);
+  if (registeredUploadPreview) {
+    if (registeredUploadPreview.realPath !== daemonPath || registeredUploadPreview.size !== size) {
+      throw new Error(FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH);
+    }
+    identity = registeredUploadPreview;
+  }
 
   const id = randomHex(16);
   const now = Date.now();
@@ -1623,6 +1695,10 @@ export function createProjectFileHandleFromValidatedPath(
       ...(identity.mtimeMs !== undefined ? { mtimeMs: identity.mtimeMs } : {}),
     } : {}),
     ...(clientUploadId ? { clientUploadId } : {}),
+    ...(registeredUploadPreview ? {
+      registeredUploadId: registeredUploadPreview.uploadId,
+      sessionName: registeredUploadPreview.sessionName,
+    } : {}),
   });
 
   return {

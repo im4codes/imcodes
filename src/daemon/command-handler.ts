@@ -127,6 +127,7 @@ import {
   isParticipantSensitivePath,
   isParticipantSensitiveRealPath,
   isSharedParticipantActor,
+  isSharedRestrictedReadActor,
 } from './participant-privacy-guard.js';
 import { loadDirectIgnoredChildren, scanFsGitStatusSnapshot } from './fs-git-status-worker.js';
 import { shapeTimelineDetailValueForTransport, shapeTimelineEventsForTransport } from './timeline-response-shaper.js';
@@ -373,7 +374,7 @@ import {
 } from '../../shared/memory-ws.js';
 import { buildMemoryProjectionFallbackSource } from '../../shared/memory-projection-source-fallback.js';
 import { parseOpenSpecTasksMarkdown } from '../../shared/openspec-auto-deliver-validators.js';
-import { capFsGitStatusFiles, FS_SESSION_ROOT_PATH, FS_WRITE_ERROR, mergeFsGitStatusWithIgnored } from '../shared/transport/fs.js';
+import { capFsGitStatusFiles, FS_SESSION_ROOT_PATH, FS_WRITE_ERROR, mergeFsGitStatusWithIgnored, type FsReadResponse } from '../shared/transport/fs.js';
 import { P2P_CONFIG_ERROR, P2P_CONFIG_MSG, MAX_P2P_PARTICIPANTS } from '../../shared/p2p-config-events.js';
 import { P2P_PRESET_DEFAULT_SUMMARY_PROMPT, P2P_WORKFLOW_SCHEMA_VERSION } from '../../shared/p2p-workflow-constants.js';
 import { makeP2pWorkflowDiagnostic, type P2pWorkflowDiagnostic } from '../../shared/p2p-workflow-diagnostics.js';
@@ -598,6 +599,9 @@ import {
   handleFileDelete,
   tryCreateProjectFileHandle,
   lookupAttachment,
+  isSafeRelativePathInsideUploadRoot,
+  isInsideCanonicalUploadRoot,
+  type RegisteredUploadPreview,
   consumeStagedTempFileLease,
   consumeStagedTempFileLeasesUnderDirectory,
   registerStagedTempFileLease,
@@ -11799,17 +11803,6 @@ function isSameOrInsidePath(root: string, candidate: string): boolean {
   return relative === '' || (!!relative && !relative.startsWith('..') && !nodePath.isAbsolute(relative));
 }
 
-function isSafeRelativePathInsideUploadRoot(root: string, candidate: string): boolean {
-  const normalizedRoot = nodePath.resolve(root);
-  const normalizedCandidate = nodePath.resolve(candidate);
-  if (normalizedCandidate === normalizedRoot || !isSameOrInsidePath(normalizedRoot, normalizedCandidate)) {
-    return false;
-  }
-  const rel = nodePath.relative(normalizedRoot, normalizedCandidate).replace(/\\/g, '/');
-  if (!rel || rel === '.' || rel.split('/').includes('..')) return false;
-  return !isParticipantSensitivePath(rel);
-}
-
 function extractAttachmentEntrySessionName(entry: unknown): string {
   if (!entry || typeof entry !== 'object') return '';
   const raw = (entry as { sessionName?: unknown }).sessionName;
@@ -11831,6 +11824,7 @@ interface RegisteredUploadTarget {
   realPath: string;
   realUploadRoot: string;
   lexicalUploadRoot: string;
+  preview: RegisteredUploadPreview;
 }
 
 async function resolveRegisteredUploadReadTarget(
@@ -11859,7 +11853,20 @@ async function resolveRegisteredUploadReadTarget(
       fsRealpath(registeredPath),
     ]);
     if (!isSafeRelativePathInsideUploadRoot(realRoot, realTarget) || !isPathAllowed(realTarget)) return null;
-    return { realPath: realTarget, realUploadRoot: realRoot, lexicalUploadRoot: uploadRoot };
+    return {
+      realPath: realTarget,
+      realUploadRoot: realRoot,
+      lexicalUploadRoot: uploadRoot,
+      preview: {
+        uploadId: entry.id,
+        realPath: realTarget,
+        sessionName: entrySessionName || undefined,
+        device: linkStats.dev,
+        inode: linkStats.ino,
+        size: linkStats.size,
+        mtimeMs: linkStats.mtimeMs,
+      },
+    };
   } catch {
     return null;
   }
@@ -11877,6 +11884,7 @@ async function resolveAuthorizedSessionOutOfRootReadTarget(input: {
       attemptedLocations?: string[];
       matchCount?: number;
       registeredUpload?: boolean;
+      registeredUploadPreview?: RegisteredUploadPreview;
       uploadRoot?: string;
       lexicalUploadRoot?: string;
     }
@@ -11904,6 +11912,7 @@ async function resolveAuthorizedSessionOutOfRootReadTarget(input: {
       realPath: registeredUpload.realPath,
       matchCount: 1,
       registeredUpload: true,
+      registeredUploadPreview: registeredUpload.preview,
       uploadRoot: registeredUpload.realUploadRoot,
       lexicalUploadRoot: registeredUpload.lexicalUploadRoot,
     };
@@ -11957,6 +11966,7 @@ async function resolveAuthorizedSessionOutOfRootReadTarget(input: {
     realPath: published.resolution.realPath,
     attemptedLocations: published.resolution.attemptedLocations,
     matchCount: published.resolution.matchCount,
+    ...(registeredPublishedUpload ? { registeredUploadPreview: registeredPublishedUpload.preview } : {}),
     ...(authorizedUploadRoots ? {
       registeredUpload: true,
       uploadRoot: authorizedUploadRoots.uploadRoot,
@@ -12051,6 +12061,7 @@ async function resolveUnconfinedSessionReadTarget(input: {
       attemptedLocations?: string[];
       matchCount?: number;
       registeredUpload?: boolean;
+      registeredUploadPreview?: RegisteredUploadPreview;
       uploadRoot?: string;
       lexicalUploadRoot?: string;
     }
@@ -12080,6 +12091,7 @@ async function resolveUnconfinedSessionReadTarget(input: {
         realPath: registeredUpload.realPath,
         matchCount: 1,
         registeredUpload: true,
+        registeredUploadPreview: registeredUpload.preview,
         uploadRoot: registeredUpload.realUploadRoot,
         lexicalUploadRoot: registeredUpload.lexicalUploadRoot,
       };
@@ -13144,7 +13156,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
   const rawPath = typeof cmd.path === 'string' ? cmd.path : '';
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : '';
   if (!rawPath || !requestId) return;
-  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
+  const isParticipant = isSharedRestrictedReadActor(cmd.sharedActor);
   const hasExplicitAllowedRoot = typeof cmd.allowedRoot === 'string' && cmd.allowedRoot.trim().length > 0;
   const confinedToSessionRoot = isNonServerSharedActor(cmd.sharedActor) || hasExplicitAllowedRoot;
   const sessionRoot = await resolveFsSessionRoot(cmd);
@@ -13174,6 +13186,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
       attemptedLocations?: string[];
       matchCount?: number;
       registeredUpload?: boolean;
+      registeredUploadPreview?: RegisteredUploadPreview;
       uploadRoot?: string;
       lexicalUploadRoot?: string;
     },
@@ -13211,6 +13224,15 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
       return;
     }
     const deliverResolvedRead = async () => {
+      // An uploads directory may be redirected to a separate volume. The
+      // registered-upload exception must not depend on its lexical .imcodes name.
+      if (isParticipant && !allowExactRegisteredUpload && await isInsideCanonicalUploadRoot(realPath)) {
+        serverLink.send({
+          type: 'fs.read_response', requestId, path: rawPath, status: 'error',
+          error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+        });
+        return;
+      }
       const requestedMaxBytes =
         typeof cmd.maxBytes === 'number' && Number.isFinite(cmd.maxBytes) && cmd.maxBytes > 0
           ? cmd.maxBytes
@@ -13292,17 +13314,16 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
           return;
         }
       }
-      if (!isChatFileReference) {
-        getDefaultPreviewReadCoordinator().handle(realPath, requestId, (message) => serverLink.send(message));
-        return;
-      }
-      getDefaultPreviewReadCoordinator().handle(realPath, requestId, (message) => serverLink.send({
+      const previewUpload = allowExactRegisteredUpload ? metadata?.registeredUploadPreview : undefined;
+      const send = (message: FsReadResponse) => serverLink.send(isChatFileReference ? {
         ...message,
         path: rawPath,
         resolvedPath: realPath,
         ...(metadata?.attemptedLocations ? { attemptedLocations: metadata.attemptedLocations } : {}),
         resolutionMatchCount: metadata?.matchCount ?? 1,
-      }));
+      } : message);
+      if (previewUpload) getDefaultPreviewReadCoordinator().handle(realPath, requestId, send, previewUpload);
+      else getDefaultPreviewReadCoordinator().handle(realPath, requestId, send);
     };
     void deliverResolvedRead();
   };
@@ -13324,6 +13345,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
         attemptedLocations: outOfRoot.attemptedLocations,
         matchCount: outOfRoot.matchCount,
         registeredUpload: outOfRoot.registeredUpload,
+        registeredUploadPreview: outOfRoot.registeredUploadPreview,
         uploadRoot: outOfRoot.uploadRoot,
         lexicalUploadRoot: outOfRoot.lexicalUploadRoot,
       });
@@ -13360,6 +13382,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
         attemptedLocations: resolvedTarget.attemptedLocations,
         matchCount: resolvedTarget.matchCount,
         registeredUpload: resolvedTarget.registeredUpload,
+        registeredUploadPreview: resolvedTarget.registeredUploadPreview,
         uploadRoot: resolvedTarget.uploadRoot,
         lexicalUploadRoot: resolvedTarget.lexicalUploadRoot,
       });
@@ -13391,6 +13414,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
       sendReadResult(registeredUpload.realPath, {
         matchCount: 1,
         registeredUpload: true,
+        registeredUploadPreview: registeredUpload.preview,
         uploadRoot: registeredUpload.realUploadRoot,
         lexicalUploadRoot: registeredUpload.lexicalUploadRoot,
       });
