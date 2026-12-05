@@ -96,6 +96,7 @@ import {
   stopOpenCodeServerAndWait,
   type OpenCodeCliLaunchPlan,
 } from './opencode-cli.js';
+import { getTransportQueueStore } from '../../daemon/transport-queue-store.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
 const MODEL_CACHE_TTL_MS = 30_000;
@@ -748,15 +749,80 @@ function cacheDeliveryMessageId(cacheKey: string, messageId: string): string {
   return messageId;
 }
 
-function openCodePromptMessageId(providerSessionId: string, deliveryId: string | undefined): string {
+function readDurableDeliveryMessageId(
+  sessionName: string | undefined,
+  providerId: string,
+  providerSessionId: string,
+  deliveryId: string,
+): string | null {
+  try {
+    return getTransportQueueStore().readProviderDeliveryMessageId({
+      ...(sessionName ? { sessionName } : {}),
+      providerId,
+      providerSessionId,
+      deliveryId,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function persistDurableDeliveryMessageId(
+  sessionName: string | undefined,
+  providerId: string,
+  providerSessionId: string,
+  deliveryId: string,
+  messageId: string,
+): void {
+  try {
+    getTransportQueueStore().writeProviderDeliveryMessageId({
+      ...(sessionName ? { sessionName } : {}),
+      providerId,
+      providerSessionId,
+      deliveryId,
+      messageId,
+    });
+  } catch {
+    // Best-effort durable binding; full provider history scan remains the fallback.
+  }
+}
+
+function resolveOpenCodePromptMessageId(
+  providerSessionId: string,
+  deliveryId: string | undefined,
+  options?: { sessionName?: string; providerId?: string },
+): { messageId: string; restoredFromStore: boolean } {
   const trimmed = deliveryId?.trim();
   if (trimmed) {
     const cacheKey = `${providerSessionId}\0${trimmed}`;
     const cached = openCodeDeliveryMessageIdCache.get(cacheKey);
-    if (cached) return cached;
-    return cacheDeliveryMessageId(cacheKey, mintOpenCodeAscendingMessageId(providerSessionId, trimmed));
+    if (cached) return { messageId: cached, restoredFromStore: false };
+    if (options?.providerId) {
+      const persisted = readDurableDeliveryMessageId(
+        options.sessionName,
+        options.providerId,
+        providerSessionId,
+        trimmed,
+      );
+      if (persisted) {
+        return { messageId: cacheDeliveryMessageId(cacheKey, persisted), restoredFromStore: true };
+      }
+    }
+    const minted = cacheDeliveryMessageId(cacheKey, mintOpenCodeAscendingMessageId(providerSessionId, trimmed));
+    if (options?.providerId) {
+      persistDurableDeliveryMessageId(options.sessionName, options.providerId, providerSessionId, trimmed, minted);
+    }
+    return { messageId: minted, restoredFromStore: false };
   }
-  return mintOpenCodeAscendingMessageId(providerSessionId, randomUUID());
+  return { messageId: mintOpenCodeAscendingMessageId(providerSessionId, randomUUID()), restoredFromStore: false };
+}
+
+function openCodePromptMessageId(
+  providerSessionId: string,
+  deliveryId: string | undefined,
+  options?: { sessionName?: string; providerId?: string },
+): string {
+  return resolveOpenCodePromptMessageId(providerSessionId, deliveryId, options).messageId;
 }
 
 function openCodeRecoveryMessageId(providerSessionId: string, deliveryMessageId: string): string {
@@ -1880,7 +1946,11 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state.lastUsageMessageId = null;
     this.emitStatus(state.routeId, { status: 'working', label: 'OpenCode is working…' });
 
-    const messageId = openCodePromptMessageId(state.providerSessionId, payload.deliveryId);
+    const { messageId, restoredFromStore } = resolveOpenCodePromptMessageId(
+      state.providerSessionId,
+      payload.deliveryId,
+      { sessionName: state.runtimeConfig.sessionName, providerId: this.id },
+    );
     state.deliveryMessageId = messageId;
     const preAdmissionAbort = new AbortController();
     state.pendingAdmissionAbort = preAdmissionAbort;
@@ -1943,6 +2013,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       const submission = {
         messageId,
         deliveryId: payload.deliveryId,
+        restoredDeliveryMessageId: restoredFromStore,
         model,
         variant,
         payload,
@@ -2096,7 +2167,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     if (typeof promptFn !== 'function') return AGENT_DELEGATION_NOTIFICATION_RESULTS.UNSUPPORTED;
     const messageId = notification.notificationId.startsWith('msg_')
       ? notification.notificationId
-      : openCodePromptMessageId(state.providerSessionId, notification.notificationId);
+      : openCodePromptMessageId(state.providerSessionId, notification.notificationId, {
+          sessionName: state.runtimeConfig.sessionName,
+          providerId: this.id,
+        });
     try {
       await promptFn.call(state.client.notificationSession, {
         sessionID: state.providerSessionId,
@@ -2568,11 +2642,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     }
   }
 
-  private async hasAcceptedPrompt(
+  private async queryExactAcceptedUserMessage(
     state: OpenCodeSessionState,
     messageId: string,
     signal?: AbortSignal,
-    deliveryMatch?: OpenCodeDeliveryMatch,
   ): Promise<string | null> {
     try {
       const result = await withOpenCodeRequestTimeout(
@@ -2591,20 +2664,42 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       if (safeString(result.data?.info?.id) === messageId && result.data?.info?.role === 'user') {
         return messageId;
       }
+      return null;
     } catch (error) {
-      if (!isNotFoundError(error)) throw error;
+      if (isNotFoundError(error)) return null;
+      throw error;
     }
+  }
 
-    if (!deliveryMatch || typeof state.client.session?.messages !== 'function') {
+  private async hasAcceptedPrompt(
+    state: OpenCodeSessionState,
+    messageId: string,
+    signal?: AbortSignal,
+    deliveryMatch?: OpenCodeDeliveryMatch,
+  ): Promise<string | null> {
+    const exactMatch = await this.queryExactAcceptedUserMessage(state, messageId, signal);
+    if (exactMatch) return exactMatch;
+
+    if (!deliveryMatch) {
       return null;
     }
+
+    if (deliveryMatch.legacyMessageId !== messageId) {
+      const legacyMatch = await this.queryExactAcceptedUserMessage(state, deliveryMatch.legacyMessageId, signal);
+      if (legacyMatch) return legacyMatch;
+    }
+
+    if (typeof state.client.session?.messages !== 'function') {
+      throw new Error('OpenCode session.messages is unavailable to verify prompt delivery history');
+    }
+
     try {
       const listResult = await withOpenCodeRequestTimeout(
         invokeWithOptionalAbort(
           state.client.session.messages.bind(state.client.session),
           {
             path: { id: state.providerSessionId },
-            query: { directory: state.cwd, limit: 100 },
+            ...(state.cwd ? { query: { directory: state.cwd } } : {}),
             throwOnError: true,
           },
           signal,
@@ -2612,16 +2707,27 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         'prompt delivery deduplication check',
         signal,
       );
-      const rows = Array.isArray(listResult?.data) ? listResult.data : [];
+      const listRecord = (listResult && typeof listResult === 'object')
+        ? listResult as Record<string, unknown>
+        : null;
+      const rows = listRecord?.data;
+      if (
+        !Array.isArray(rows)
+        || listRecord?.truncated === true
+        || listRecord?.hasMore === true
+        || Boolean(listRecord?.nextCursor)
+      ) {
+        throw new Error('OpenCode session.messages returned an incomplete history response during prompt delivery deduplication check');
+      }
       const matched = [...rows].reverse().find((msg) => {
-        const info = msg?.info;
+        const info = (msg as { info?: { role?: unknown; id?: unknown } } | undefined)?.info;
         if (info?.role !== 'user') return false;
         const id = safeString(info.id);
         if (!id) return false;
         return id === deliveryMatch.legacyMessageId
           || (id.length === 30 && /^msg_[0-9a-f]{26}$/.test(id) && id.endsWith(deliveryMatch.suffix14));
       });
-      return matched ? safeString(matched.info?.id) ?? null : null;
+      return matched ? safeString((matched as { info?: { id?: unknown } }).info?.id) ?? null : null;
     } catch (error) {
       if (isNotFoundError(error)) return null;
       throw error;
@@ -2650,7 +2756,15 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
             state.activeTurnParams.messageId = acceptedId;
           }
           if (deliveryId?.trim()) {
-            cacheDeliveryMessageId(`${state.providerSessionId}\0${deliveryId.trim()}`, acceptedId);
+            const trimmedDeliveryId = deliveryId.trim();
+            cacheDeliveryMessageId(`${state.providerSessionId}\0${trimmedDeliveryId}`, acceptedId);
+            persistDurableDeliveryMessageId(
+              state.runtimeConfig.sessionName,
+              this.id,
+              state.providerSessionId,
+              trimmedDeliveryId,
+              acceptedId,
+            );
           }
           logger.warn(
             { provider: this.id, sessionId: state.routeId, messageId: acceptedId },
@@ -3819,6 +3933,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     submission: {
       messageId: string;
       deliveryId?: string;
+      restoredDeliveryMessageId?: boolean;
       model?: { providerID: string; modelID: string };
       variant?: string;
       payload?: ProviderContextPayload;
@@ -3839,9 +3954,34 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           state.activeTurnParams.messageId = acceptedId;
         }
         if (submission.deliveryId?.trim()) {
-          cacheDeliveryMessageId(`${state.providerSessionId}\0${submission.deliveryId.trim()}`, acceptedId);
+          const trimmedDeliveryId = submission.deliveryId.trim();
+          cacheDeliveryMessageId(`${state.providerSessionId}\0${trimmedDeliveryId}`, acceptedId);
+          persistDurableDeliveryMessageId(
+            state.runtimeConfig.sessionName,
+            this.id,
+            state.providerSessionId,
+            trimmedDeliveryId,
+            acceptedId,
+          );
         }
         return;
+      }
+      if (submission.restoredDeliveryMessageId && submission.deliveryId?.trim()) {
+        const trimmedDeliveryId = submission.deliveryId.trim();
+        const freshId = mintOpenCodeAscendingMessageId(state.providerSessionId, trimmedDeliveryId, submission.messageId);
+        submission.messageId = freshId;
+        state.deliveryMessageId = freshId;
+        if (state.activeTurnParams?.generation === generation) {
+          state.activeTurnParams.messageId = freshId;
+        }
+        cacheDeliveryMessageId(`${state.providerSessionId}\0${trimmedDeliveryId}`, freshId);
+        persistDurableDeliveryMessageId(
+          state.runtimeConfig.sessionName,
+          this.id,
+          state.providerSessionId,
+          trimmedDeliveryId,
+          freshId,
+        );
       }
     }
     try {

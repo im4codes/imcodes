@@ -52,6 +52,8 @@ const QUEUE_CANCELLATION_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 /** How long an accepted session.send commandId is remembered across restarts. */
 export const SESSION_COMMAND_LEDGER_TTL_MS = 24 * 60 * 60 * 1000;
 const SESSION_COMMAND_LEDGER_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+/** How long provider deliveryId -> provider messageId bindings are kept for restart dedup. */
+export const PROVIDER_DELIVERY_MESSAGE_ID_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Number of durable sweeps allowed before an ownerless queue is terminally dropped. */
 export const MAX_ORPHAN_QUEUE_RESTORE_ATTEMPTS = 3;
@@ -300,11 +302,19 @@ interface RamQueueAuthorities {
   authorityIssueSeq?: number;
 }
 
+export interface ProviderDeliveryMessageIdBindingInput {
+  sessionName?: string;
+  providerId: string;
+  providerSessionId: string;
+  deliveryId: string;
+}
+
 export class TransportQueueStore {
   private readonly db: DatabaseSyncInstance;
   private readonly ownsDb: boolean;
   private closed = false;
   private lastSessionCommandPruneAt = 0;
+  private lastProviderDeliveryPruneAt = 0;
   /**
    * Both owner and participant machine authority JWTs stay strictly in daemon RAM
    * (never persisted to SQLite). Keyed by session + message id + normalized recipient identity.
@@ -449,6 +459,19 @@ export class TransportQueueStore {
         name TEXT PRIMARY KEY,
         completed_at INTEGER NOT NULL
       );
+
+      -- Durable mapping from stable outbound deliveryId -> provider-specific messageId
+      -- (for providers whose wire messageID embeds monotonic timestamps rather than fixed hashes).
+      CREATE TABLE IF NOT EXISTS provider_delivery_message_ids (
+        provider_id TEXT NOT NULL,
+        provider_session_id TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (provider_id, provider_session_id, delivery_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_provider_delivery_message_ids_updated_at
+        ON provider_delivery_message_ids (updated_at);
     `);
     this.migrateRecipientIdentityColumns();
     this.migrateSupervisionReferenceColumn();
@@ -662,6 +685,48 @@ export class TransportQueueStore {
         WHERE session_command_ledger.created_at < ?
     `).run(sessionName, commandId, now, cutoff);
     return Number(claimed.changes ?? 0) === 1;
+  }
+
+  /**
+   * Look up a durably bound provider wire messageId for a stable deliveryId.
+   * Leading `sessionName` lets the incognito store proxy route private sessions to `:memory:`.
+   */
+  readProviderDeliveryMessageId(input: ProviderDeliveryMessageIdBindingInput): string | null {
+    const providerId = input.providerId.trim();
+    const providerSessionId = input.providerSessionId.trim();
+    const deliveryId = input.deliveryId.trim();
+    if (!providerId || !providerSessionId || !deliveryId) return null;
+    const row = this.db.prepare(`
+      SELECT message_id AS messageId
+      FROM provider_delivery_message_ids
+      WHERE provider_id = ? AND provider_session_id = ? AND delivery_id = ?
+      LIMIT 1
+    `).get(providerId, providerSessionId, deliveryId) as { messageId?: unknown } | undefined;
+    return typeof row?.messageId === 'string' && row.messageId.trim() ? row.messageId.trim() : null;
+  }
+
+  /** Persist a binding from `(providerId, providerSessionId, deliveryId)` to wire `messageId`. */
+  writeProviderDeliveryMessageId(
+    input: ProviderDeliveryMessageIdBindingInput & { messageId: string; now?: number },
+  ): void {
+    const providerId = input.providerId.trim();
+    const providerSessionId = input.providerSessionId.trim();
+    const deliveryId = input.deliveryId.trim();
+    const messageId = input.messageId.trim();
+    if (!providerId || !providerSessionId || !deliveryId || !messageId) return;
+    const now = input.now ?? Date.now();
+    if (now - this.lastProviderDeliveryPruneAt >= SESSION_COMMAND_LEDGER_PRUNE_INTERVAL_MS) {
+      this.lastProviderDeliveryPruneAt = now;
+      this.db.prepare('DELETE FROM provider_delivery_message_ids WHERE updated_at < ?')
+        .run(now - PROVIDER_DELIVERY_MESSAGE_ID_TTL_MS);
+    }
+    this.db.prepare(`
+      INSERT INTO provider_delivery_message_ids (provider_id, provider_session_id, delivery_id, message_id, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (provider_id, provider_session_id, delivery_id) DO UPDATE SET
+        message_id = excluded.message_id,
+        updated_at = excluded.updated_at
+    `).run(providerId, providerSessionId, deliveryId, messageId, now);
   }
 
   /**

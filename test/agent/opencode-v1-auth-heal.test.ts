@@ -21,6 +21,7 @@ import {
   invalidateCloudSkillDocsIndexCache,
   readCloudSkillDocsCacheEpoch,
 } from '../../src/daemon/cloud-docs-mcp-client.js';
+import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 import { buildCloudSkillDocsBinding } from '../../src/agent/runtime-context-bootstrap.js';
 
 function createAsyncQueue<T>() {
@@ -1791,103 +1792,172 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     const xdg = join(root, 'xdg');
     writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-order-expired' } });
     const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const prevQueueDbPath = process.env.IMCODES_TRANSPORT_QUEUE_DB_PATH;
+    process.env.IMCODES_TRANSPORT_QUEUE_DB_PATH = join(root, 'transport-queue.sqlite');
+    resetTransportQueueStoreForTests();
     const h = makeV1Harness();
     const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
     const completes: string[] = [];
     provider.onComplete((_s, m) => completes.push(m.content));
 
-    await provider.connect({ binaryPath: v1Bin });
-    const r1 = await provider.createSession({ sessionKey: 'order-1', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    let provider2: OpenCodeV1CliProvider | null = null;
+    let provider3: OpenCodeV1CliProvider | null = null;
+    let provider4: OpenCodeV1CliProvider | null = null;
+    let provider5: OpenCodeV1CliProvider | null = null;
+    try {
+      await provider.connect({ binaryPath: v1Bin });
+      const r1 = await provider.createSession({ sessionKey: 'order-1', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
 
-    const payload = {
-      userMessage: 'first attempt',
-      assembledMessage: 'first attempt',
-      deliveryId: 'order-delivery-1',
-      attachments: [],
-      authority: {
-        namespace: { scope: 'personal' as const, projectId: 'p1', userId: 'u1' },
-        authoritySource: 'processed_local' as const,
-        freshness: 'fresh' as const,
-        fallbackMode: 'none' as const,
-        providerId: 'opencode',
-      },
-      context: {
-        requiredAuthoredContext: [],
-        advisoryAuthoredContext: [],
-        appliedDocumentVersionIds: [],
-        diagnostics: [],
-      },
-    };
-    const beforeOrderKey = ((BigInt(Date.now()) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
-    await provider.send(r1, payload);
-    const afterOrderKey = ((BigInt(Date.now()) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
-    const firstMsgId = h.promptCalls[0]!.body.messageID as string;
-    expect(firstMsgId).toMatch(/^msg_[0-9a-f]{26}$/);
-    const firstPrefix = firstMsgId.slice(4, 16);
-    expect(firstPrefix >= beforeOrderKey).toBe(true);
-    expect(firstPrefix <= afterOrderKey).toBe(true);
-    // OpenCode's Identifier.ascending starts at counter=1 within the ms -> strictly greater than counter=0 prompt.
-    const sameMsAssistantId = `msg_${firstPrefix.slice(0, 9)}001aaaaaaaaaaaaaa`;
-    expect(sameMsAssistantId > firstMsgId).toBe(true);
+      const payload = {
+        userMessage: 'first attempt',
+        assembledMessage: 'first attempt',
+        deliveryId: 'order-delivery-1',
+        attachments: [],
+        authority: {
+          namespace: { scope: 'personal' as const, projectId: 'p1', userId: 'u1' },
+          authoritySource: 'processed_local' as const,
+          freshness: 'fresh' as const,
+          fallbackMode: 'none' as const,
+          providerId: 'opencode',
+        },
+        context: {
+          requiredAuthoredContext: [],
+          advisoryAuthoredContext: [],
+          appliedDocumentVersionIds: [],
+          diagnostics: [],
+        },
+      };
+      const beforeOrderKey = ((BigInt(Date.now()) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
+      await provider.send(r1, payload);
+      const afterOrderKey = ((BigInt(Date.now()) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
+      const firstMsgId = h.promptCalls[0]!.body.messageID as string;
+      expect(firstMsgId).toMatch(/^msg_[0-9a-f]{26}$/);
+      const firstPrefix = firstMsgId.slice(4, 16);
+      expect(firstPrefix >= beforeOrderKey).toBe(true);
+      expect(firstPrefix <= afterOrderKey).toBe(true);
+      // OpenCode's Identifier.ascending starts at counter=1 within the ms -> strictly greater than counter=0 prompt.
+      const sameMsAssistantId = `msg_${firstPrefix.slice(0, 9)}001aaaaaaaaaaaaaa`;
+      expect(sameMsAssistantId > firstMsgId).toBe(true);
 
-    h.getQueueForSession('oc-v1-heal-ses-1').push({
-      type: 'session.error',
-      properties: { sessionID: 'oc-v1-heal-ses-1', messageID: firstMsgId, error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
-    });
-    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2));
-    const retryMsgId = h.promptCalls[1]!.body.messageID as string;
-    expect(retryMsgId).toMatch(/^msg_[0-9a-f]{26}$/);
-    expect(retryMsgId > firstMsgId).toBe(true);
+      h.getQueueForSession('oc-v1-heal-ses-1').push({
+        type: 'session.error',
+        properties: { sessionID: 'oc-v1-heal-ses-1', messageID: firstMsgId, error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+      });
+      await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2));
+      const retryMsgId = h.promptCalls[1]!.body.messageID as string;
+      expect(retryMsgId).toMatch(/^msg_[0-9a-f]{26}$/);
+      expect(retryMsgId > firstMsgId).toBe(true);
 
-    const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
-    q2.push({ type: 'message.updated', properties: { info: { id: 'm-ord-ok', sessionID: 'oc-v1-heal-ses-1', parentID: retryMsgId, role: 'assistant' } } });
-    q2.push({ type: 'message.part.updated', properties: { part: { id: 'p-ord-ok', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-ord-ok', type: 'text', text: 'ORDER_OK' } } });
-    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
-    await vi.waitFor(() => expect(completes).toEqual(['ORDER_OK']));
+      const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
+      q2.push({ type: 'message.updated', properties: { info: { id: 'm-ord-ok', sessionID: 'oc-v1-heal-ses-1', parentID: retryMsgId, role: 'assistant' } } });
+      q2.push({ type: 'message.part.updated', properties: { part: { id: 'p-ord-ok', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-ord-ok', type: 'text', text: 'ORDER_OK' } } });
+      q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+      await vi.waitFor(() => expect(completes).toEqual(['ORDER_OK']));
 
-    // Cold-restart / wiped module-cache deduplication: even when provider2 mints a new Date.now()
-    // prefix (`secondMsgId !== firstMsgId`), persisted OpenCode session history deduplicates by stable tag.
-    await new Promise((r) => setTimeout(r, 5));
-    __clearOpenCodeDeliveryMessageIdCacheForTests();
-    h.client.session.message.mockResolvedValue({ data: null });
-    h.client.session.messages.mockClear();
-    h.client.session.messages.mockResolvedValueOnce({
-      data: [{ info: { id: firstMsgId, role: 'user' } }],
-    });
-    const provider2 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
-    await provider2.connect({ binaryPath: v1Bin });
-    const r2 = await provider2.createSession({ sessionKey: 'order-1', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
-    await provider2.send(r2, payload);
-    const checkedId2 = (h.client.session.message.mock.calls.at(-1)?.[0] as { path?: { messageID?: string } })?.path?.messageID;
-    expect(checkedId2).toMatch(/^msg_[0-9a-f]{26}$/);
-    expect(checkedId2).not.toBe(firstMsgId);
-    expect(checkedId2!.endsWith(firstMsgId.slice(-14))).toBe(true);
-    expect(h.client.session.messages).toHaveBeenCalledTimes(1);
-    expect(h.promptCalls).toHaveLength(2);
-    expect((provider2 as any).sessions.get(r2)?.deliveryMessageId).toBe(firstMsgId);
+      // 1. Cold restart WITH durable SQLite binding + >150 later messages: resolves firstMsgId in O(1) via session.message without history scan.
+      await new Promise((r) => setTimeout(r, 5));
+      __clearOpenCodeDeliveryMessageIdCacheForTests();
+      resetTransportQueueStoreForTests();
+      h.client.session.messages.mockClear();
+      h.client.session.message.mockImplementation(async (req: any) => {
+        if (req?.path?.messageID === firstMsgId) {
+          return { data: { info: { id: firstMsgId, role: 'user' } } };
+        }
+        return { data: null };
+      });
+      provider2 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+      await provider2.connect({ binaryPath: v1Bin });
+      const r2 = await provider2.createSession({ sessionKey: 'order-1', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
+      await provider2.send(r2, payload);
+      expect((h.client.session.message.mock.calls.at(-1)?.[0] as { path?: { messageID?: string } })?.path?.messageID).toBe(firstMsgId);
+      expect(h.client.session.messages).not.toHaveBeenCalled();
+      expect(h.promptCalls).toHaveLength(2);
+      expect((provider2 as any).sessions.get(r2)?.deliveryMessageId).toBe(firstMsgId);
 
-    // Pre-upgrade legacy full-sha256 message ID persisted in session history also deduplicates after cold restart.
-    __clearOpenCodeDeliveryMessageIdCacheForTests();
-    const legacyDigest = createHash('sha256')
-      .update('oc-v1-heal-ses-1')
-      .update('\0')
-      .update('legacy-delivery-1')
-      .digest('hex')
-      .slice(0, 26);
-    const legacyId = `msg_${legacyDigest}`;
-    h.client.session.messages.mockResolvedValueOnce({
-      data: [{ info: { id: legacyId, role: 'user' } }],
-    });
-    const provider3 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
-    await provider3.connect({ binaryPath: v1Bin });
-    const r3 = await provider3.createSession({ sessionKey: 'order-2', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
-    await provider3.send(r3, { ...payload, deliveryId: 'legacy-delivery-1' });
-    expect(h.client.session.messages).toHaveBeenCalledTimes(2);
-    expect(h.promptCalls).toHaveLength(2);
-    expect((provider3 as any).sessions.get(r3)?.deliveryMessageId).toBe(legacyId);
+      // 2. Cold restart WITHOUT durable binding when session history exceeds old 100-message window (>150 later messages):
+      // full provider history query finds accepted record at index 0 and does NOT re-issue promptAsync.
+      __clearOpenCodeDeliveryMessageIdCacheForTests();
+      const overflowDeliveryId = 'window-overflow-1';
+      const overflowSuffix = createHash('sha256')
+        .update('oc-v1-heal-ses-1')
+        .update('\0')
+        .update(overflowDeliveryId)
+        .digest('hex')
+        .slice(0, 14);
+      const olderTsPrefix = ((BigInt(Date.now() - 60_000) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0');
+      const overflowAcceptedId = `msg_${olderTsPrefix}${overflowSuffix}`;
+      const overflowHistory = [
+        { info: { id: overflowAcceptedId, role: 'user' } },
+        ...Array.from({ length: 150 }, (_, idx) => ({
+          info: { id: `msg_later_${idx}`, role: idx % 2 === 0 ? 'assistant' : 'user' },
+        })),
+      ];
+      h.client.session.message.mockResolvedValue({ data: null });
+      h.client.session.messages.mockClear();
+      h.client.session.messages.mockImplementation(async (req: any) => {
+        if (typeof req?.query?.limit === 'number') {
+          return { data: overflowHistory.slice(-req.query.limit) };
+        }
+        return { data: overflowHistory };
+      });
+      provider3 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+      await provider3.connect({ binaryPath: v1Bin });
+      const r3 = await provider3.createSession({ sessionKey: 'order-overflow', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
+      await provider3.send(r3, { ...payload, deliveryId: overflowDeliveryId });
+      expect(h.client.session.messages).toHaveBeenCalledTimes(1);
+      expect((h.client.session.messages.mock.calls[0]?.[0] as { query?: { limit?: unknown } })?.query?.limit).toBeUndefined();
+      expect(h.promptCalls).toHaveLength(2);
+      expect((provider3 as any).sessions.get(r3)?.deliveryMessageId).toBe(overflowAcceptedId);
 
-    await provider3.disconnect();
-    await provider2.disconnect();
-    await provider.disconnect();
+      // 3. Direct exact lookup of pre-upgrade legacy full-SHA256 messageID at arbitrary depth (>150 messages): resolves via session.message without history scan.
+      __clearOpenCodeDeliveryMessageIdCacheForTests();
+      const legacyDigest = createHash('sha256')
+        .update('oc-v1-heal-ses-1')
+        .update('\0')
+        .update('legacy-delivery-1')
+        .digest('hex')
+        .slice(0, 26);
+      const legacyId = `msg_${legacyDigest}`;
+      h.client.session.messages.mockClear();
+      h.client.session.message.mockImplementation(async (req: any) => {
+        if (req?.path?.messageID === legacyId) {
+          return { data: { info: { id: legacyId, role: 'user' } } };
+        }
+        return { data: null };
+      });
+      provider4 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+      await provider4.connect({ binaryPath: v1Bin });
+      const r4 = await provider4.createSession({ sessionKey: 'order-legacy', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
+      await provider4.send(r4, { ...payload, deliveryId: 'legacy-delivery-1' });
+      expect((h.client.session.message.mock.calls.at(-1)?.[0] as { path?: { messageID?: string } })?.path?.messageID).toBe(legacyId);
+      expect(h.client.session.messages).not.toHaveBeenCalled();
+      expect(h.promptCalls).toHaveLength(2);
+      expect((provider4 as any).sessions.get(r4)?.deliveryMessageId).toBe(legacyId);
+
+      // 4. Incomplete / truncated session.messages response MUST NOT be treated as unaccepted (never re-submits promptAsync).
+      __clearOpenCodeDeliveryMessageIdCacheForTests();
+      h.client.session.message.mockResolvedValue({ data: null });
+      h.client.session.messages.mockResolvedValueOnce({
+        data: overflowHistory.slice(-100),
+        truncated: true,
+      } as any);
+      provider5 = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+      await provider5.connect({ binaryPath: v1Bin });
+      const r5 = await provider5.createSession({ sessionKey: 'order-incomplete', cwd: root, skipCreate: true, resumeId: 'oc-v1-heal-ses-1' });
+      await expect(provider5.send(r5, { ...payload, deliveryId: 'incomplete-history-1' })).rejects.toThrow();
+      expect(h.promptCalls).toHaveLength(2);
+    } finally {
+      await provider5?.disconnect();
+      await provider4?.disconnect();
+      await provider3?.disconnect();
+      await provider2?.disconnect();
+      await provider.disconnect();
+      if (prevQueueDbPath === undefined) {
+        delete process.env.IMCODES_TRANSPORT_QUEUE_DB_PATH;
+      } else {
+        process.env.IMCODES_TRANSPORT_QUEUE_DB_PATH = prevQueueDbPath;
+      }
+      resetTransportQueueStoreForTests();
+    }
   });
 });
